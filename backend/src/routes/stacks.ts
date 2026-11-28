@@ -60,6 +60,7 @@ import {
   type DriftFindingFacts,
 } from '../services/driftDismissals';
 import { MAX_TARGET_COUNT, readDismissalMode } from '../helpers/dismissalMode';
+import { MAX_COMPOSE_ALIAS_COUNT } from '../helpers/composeInputParse';
 import { ComposeDoctorService } from '../services/ComposeDoctorService';
 import { RULE_IDS, isPreflightNoteFinding } from '../services/preflight/rules';
 import { parseServiceImages, isPreflightAckActive } from '../utils/preflight-ack-filter';
@@ -1739,7 +1740,10 @@ stacksRouter.get('/:stackName/services', async (req: Request, res: Response) => 
       res.status(413).json({ error: 'Compose file too large to parse' });
       return;
     }
-    const parsed = YAML.parse(content);
+    // The alias budget shared with the capture parser admits ordinary anchor
+    // reuse while still refusing a nested alias bomb before it can exhaust
+    // memory.
+    const parsed = YAML.parse(content, { maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
     const services = parsed?.services ? Object.keys(parsed.services) : [];
     res.json(services);
   } catch (error) {
