@@ -382,6 +382,11 @@ function AlertsTab({ stackName, initialService }: { stackName: string; initialSe
             || missingInitialService !== null
             || servicesNodeId !== activeNodeId);
 
+    // The missing-service notice describes the current choice only: once a
+    // listed service is picked it clears, and it returns with the all-services
+    // confirmation when the choice goes back to empty.
+    const showMissingInitialService = missingInitialService !== null && service === '';
+
     const renderTargetLabel = (alert: StackAlert) => {
         if (!alert.service_name) {
             return <span className="text-muted-foreground font-sans">All services</span>;
@@ -541,11 +546,13 @@ function AlertsTab({ stackName, initialService }: { stackName: string; initialSe
                                     emptyText="No services found."
                                     disabled={servicesState.status === 'loading'}
                                 />
-                                {missingInitialService && (
+                                {showMissingInitialService && (
                                     <>
-                                        <p className="text-xs text-warning">
-                                            Service "{missingInitialService}" is not in this stack's compose file. Choose a service, or confirm all services below.
-                                        </p>
+                                        {!targetAllServices && (
+                                            <p className="text-xs text-warning">
+                                                Service "{missingInitialService}" is not in this stack's compose file. Choose a service, or confirm all services below.
+                                            </p>
+                                        )}
                                         <label className="flex items-center gap-2 text-sm cursor-pointer">
                                             <Checkbox
                                                 checked={targetAllServices}
@@ -682,6 +689,7 @@ function AutoHealTab({
     const activeNodeId = activeNode?.id ?? null;
     const canEditAutoHeal = can('stack:edit', 'stack', stackName, activeNode?.id);
     const [policies, setPolicies] = useState<AutoHealPolicy[]>([]);
+    const [policiesNodeId, setPoliciesNodeId] = useState<number | null>(null);
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
     const [deleting, setDeleting] = useState(false);
@@ -701,23 +709,32 @@ function AutoHealTab({
     useEffect(() => {
         if (!open || !stackName) return;
         let cancelled = false;
+        const nodeId = activeNodeId;
         setLoading(true);
         setService('');
         setServiceOptions([]);
         setServicesLoading(true);
-        setServicesNodeId(activeNodeId);
+        setServicesNodeId(nodeId);
         setServicesError(null);
         setTargetAllServices(false);
         setMissingInitialService(null);
-        apiFetch(`/auto-heal/policies?stackName=${encodeURIComponent(stackName)}`, { nodeId: activeNodeId })
+        apiFetch(`/auto-heal/policies?stackName=${encodeURIComponent(stackName)}`, { nodeId })
             .then(res => res.json() as Promise<AutoHealPolicy[]>)
-            .then(data => { if (!cancelled) setPolicies(data); })
+            .then(data => {
+                if (!cancelled) {
+                    setPolicies(data);
+                    // policy.node_id is the id inside the instance that served
+                    // the list (every instance calls itself node 1), so the
+                    // list's actions must use the node that answered instead.
+                    setPoliciesNodeId(nodeId);
+                }
+            })
             .catch(() => { if (!cancelled) toast.error('Failed to load auto-heal policies.'); })
             .finally(() => { if (!cancelled) setLoading(false); });
 
         void (async () => {
             try {
-                const res = await apiFetch(`/stacks/${encodeURIComponent(stackName)}/services`, { nodeId: activeNodeId });
+                const res = await apiFetch(`/stacks/${encodeURIComponent(stackName)}/services`, { nodeId });
                 if (cancelled) return;
                 if (!res.ok) {
                     const refusal = await readComposeInputsRefusal(res);
@@ -748,12 +765,11 @@ function AutoHealTab({
 
     const handleToggle = async (id: number, enabled: boolean) => {
         setSaving(true);
-        const policyNodeId = policies.find(policy => policy.id === id)?.node_id;
         try {
             const res = await apiFetch(`/auto-heal/policies/${id}`, {
                 method: 'PATCH',
                 body: JSON.stringify({ enabled: enabled ? 1 : 0 }),
-                nodeId: policyNodeId,
+                nodeId: policiesNodeId,
             });
             if (res.ok) {
                 setPolicies(prev =>
@@ -773,9 +789,8 @@ function AutoHealTab({
 
     const handleDelete = async (id: number) => {
         setDeleting(true);
-        const policyNodeId = policies.find(policy => policy.id === id)?.node_id;
         try {
-            const res = await apiFetch(`/auto-heal/policies/${id}`, { method: 'DELETE', nodeId: policyNodeId });
+            const res = await apiFetch(`/auto-heal/policies/${id}`, { method: 'DELETE', nodeId: policiesNodeId });
             if (res.ok) {
                 toast.success('Policy deleted.');
                 setPolicies(prev => prev.filter(p => p.id !== id));
@@ -818,9 +833,13 @@ function AutoHealTab({
                 setCooldown('5');
                 setMaxRestarts('3');
                 setAutoDisableAfter('5');
-                apiFetch(`/auto-heal/policies?stackName=${encodeURIComponent(stackName)}`, { nodeId: servicesNodeId })
+                const reloadNodeId = servicesNodeId;
+                apiFetch(`/auto-heal/policies?stackName=${encodeURIComponent(stackName)}`, { nodeId: reloadNodeId })
                     .then(res => res.json() as Promise<AutoHealPolicy[]>)
-                    .then(data => setPolicies(data))
+                    .then(data => {
+                        setPolicies(data);
+                        setPoliciesNodeId(reloadNodeId);
+                    })
                     .catch(() => toast.error('Failed to reload policies.'));
             } else {
                 const err = await res.json().catch(() => ({})) as Record<string, unknown>;
@@ -848,6 +867,11 @@ function AutoHealTab({
         && (servicesLoading || servicesError !== null || missingInitialService !== null
             || servicesNodeId !== activeNodeId);
 
+    // The missing-service notice describes the current choice only: once a
+    // listed service is picked it clears, and it returns with the all-services
+    // confirmation when the choice goes back to empty.
+    const showMissingInitialService = missingInitialService !== null && service === '';
+
     return (
         <>
             <SheetSection title="Active policies">
@@ -871,6 +895,7 @@ function AutoHealTab({
                                 deleting={deleting}
                                 saving={saving}
                                 canEdit={canEditAutoHeal}
+                                nodeId={policiesNodeId}
                             />
                         ))}
                     </div>
@@ -912,11 +937,13 @@ function AutoHealTab({
                                 emptyText="No services found."
                                 disabled={servicesLoading}
                             />
-                            {missingInitialService && (
+                            {showMissingInitialService && (
                                 <>
-                                    <p className="text-xs text-warning">
-                                        Service "{missingInitialService}" is not in this stack's compose file. Choose a service, or confirm all services below.
-                                    </p>
+                                    {!targetAllServices && (
+                                        <p className="text-xs text-warning">
+                                            Service "{missingInitialService}" is not in this stack's compose file. Choose a service, or confirm all services below.
+                                        </p>
+                                    )}
                                     <label className="flex items-center gap-2 text-sm cursor-pointer">
                                         <Checkbox
                                             checked={targetAllServices}
@@ -1008,9 +1035,11 @@ interface PolicyRowProps {
     saving: boolean;
     /** True when the caller may toggle/delete this policy (stack:edit). */
     canEdit: boolean;
+    /** Node that served the policy list; history must be read from the same one. */
+    nodeId: number | null;
 }
 
-function PolicyRow({ policy, onDelete, onToggle, deleting, saving, canEdit }: PolicyRowProps) {
+function PolicyRow({ policy, onDelete, onToggle, deleting, saving, canEdit, nodeId }: PolicyRowProps) {
     const [historyOpen, setHistoryOpen] = useState(false);
     const [history, setHistory] = useState<AutoHealHistoryEntry[]>([]);
     const [loadingHistory, setLoadingHistory] = useState(false);
@@ -1019,7 +1048,7 @@ function PolicyRow({ policy, onDelete, onToggle, deleting, saving, canEdit }: Po
         if (!historyOpen && history.length === 0 && policy.id != null) {
             setLoadingHistory(true);
             try {
-                const res = await apiFetch(`/auto-heal/policies/${policy.id}/history`);
+                const res = await apiFetch(`/auto-heal/policies/${policy.id}/history`, { nodeId });
                 if (res.ok) {
                     const data: AutoHealHistoryEntry[] = await res.json();
                     setHistory(data);

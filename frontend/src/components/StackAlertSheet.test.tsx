@@ -87,6 +87,26 @@ function mockHappyPath(services: string[] = ['api', 'database'], alerts: unknown
   });
 }
 
+function autoHealPolicy(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 6,
+    node_id: 1,
+    proxy_entitled_until: 0,
+    stack_name: 'my-stack',
+    service_name: 'rdb',
+    unhealthy_duration_mins: 5,
+    cooldown_mins: 5,
+    max_restarts_per_hour: 3,
+    auto_disable_after_failures: 5,
+    enabled: 1,
+    consecutive_failures: 0,
+    last_fired_at: 0,
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
 describe('StackAlertSheet Alerts tab', () => {
   it('POSTs selected service_name when capability is present', async () => {
     mockHappyPath();
@@ -466,6 +486,13 @@ describe('StackAlertSheet Alerts tab', () => {
     await screen.findByText(/Service "on" is not in this stack's compose file/);
     await user.click(screen.getAllByRole('combobox')[0]);
     await user.click(await screen.findByRole('button', { name: 'api' }));
+    expect(screen.queryByText(/Service "on" is not in this stack's compose file/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('checkbox', { name: /Target all services in this stack/ }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('combobox')[0]);
+    await user.click(await screen.findByRole('button', { name: 'All services' }));
     const targetAll = screen.getByRole('checkbox', { name: /Target all services in this stack/ });
     expect(targetAll).not.toBeChecked();
 
@@ -496,16 +523,19 @@ describe('StackAlertSheet Alerts tab', () => {
     await user.click(targetAll);
     await user.click(screen.getAllByRole('combobox')[0]);
     await user.click(await screen.findByRole('button', { name: 'api' }));
-    expect(targetAll).not.toBeChecked();
     expect(screen.getAllByRole('combobox')[0]).toHaveTextContent('api');
+    expect(
+      screen.queryByRole('checkbox', { name: /Target all services in this stack/ }),
+    ).not.toBeInTheDocument();
 
     await user.click(screen.getAllByRole('combobox')[0]);
     await user.click(await screen.findByRole('button', { name: 'All services' }));
-    expect(targetAll).not.toBeChecked();
+    const targetAllAfterReset = screen.getByRole('checkbox', { name: /Target all services in this stack/ });
+    expect(targetAllAfterReset).not.toBeChecked();
     const addRule = screen.getByRole('button', { name: 'Add Rule' });
     expect(addRule).toBeDisabled();
 
-    await user.click(targetAll);
+    await user.click(targetAllAfterReset);
     expect(addRule).toBeEnabled();
     fireEvent.change(screen.getByPlaceholderText('e.g. 90'), { target: { value: '80' } });
     await user.click(addRule);
@@ -531,7 +561,10 @@ describe('StackAlertSheet Alerts tab', () => {
     await user.click(targetAll);
     await user.click(screen.getAllByRole('combobox')[0]);
     await user.click(await screen.findByRole('button', { name: 'api' }));
-    expect(targetAll).not.toBeChecked();
+    expect(
+      screen.queryByRole('checkbox', { name: /Target all services in this stack/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole('combobox')[0]).toHaveTextContent('api');
     fireEvent.change(screen.getByPlaceholderText('e.g. 90'), { target: { value: '80' } });
     await user.click(screen.getByRole('button', { name: 'Add Rule' }));
 
@@ -617,6 +650,38 @@ describe('StackAlertSheet Alerts tab', () => {
 
     await userEvent.click(screen.getByRole('checkbox', { name: /Target all services in this stack/ }));
     expect(addRule).toBeEnabled();
+  });
+
+  it('clears the missing-service notice after a replacement service is picked', async () => {
+    mockHappyPath(['api', 'database']);
+    const user = userEvent.setup();
+    render(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialService="on" />,
+    );
+
+    await screen.findByText(/Service "on" is not in this stack's compose file/);
+    expect(screen.getByRole('checkbox', { name: /Target all services in this stack/ })).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('combobox')[0]);
+    await user.click(await screen.findByRole('button', { name: 'api' }));
+
+    expect(screen.queryByText(/Service "on" is not in this stack's compose file/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('checkbox', { name: /Target all services in this stack/ }),
+    ).not.toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('e.g. 90'), { target: { value: '80' } });
+    expect(screen.getByRole('button', { name: 'Add Rule' })).toBeEnabled();
+
+    await user.click(screen.getAllByRole('combobox')[0]);
+    await user.click(await screen.findByRole('button', { name: 'All services' }));
+    expect(screen.getByText(/Service "on" is not in this stack's compose file/)).toBeInTheDocument();
+    const targetAll = screen.getByRole('checkbox', { name: /Target all services in this stack/ });
+    expect(targetAll).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add Rule' })).toBeDisabled();
+
+    await user.click(targetAll);
+    expect(screen.queryByText(/Service "on" is not in this stack's compose file/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add Rule' })).toBeEnabled();
   });
 
   it('ignores Alerts initialService when service-scoped capability is absent', async () => {
@@ -742,6 +807,43 @@ describe('StackAlertSheet Alerts tab', () => {
 
     await userEvent.click(screen.getByRole('checkbox', { name: /Target all services in this stack/ }));
     expect(addPolicy).toBeEnabled();
+  });
+
+  it('clears the missing-service notice in auto-heal after a replacement service is picked', async () => {
+    mockedFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/auto-heal/policies')) return jsonRes([]);
+      if (url.includes('/services')) return jsonRes(['api', 'database']);
+      return jsonRes(null, false);
+    });
+
+    const user = userEvent.setup();
+    render(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" initialService="on" />,
+    );
+
+    await screen.findByText(/Service "on" is not in this stack's compose file/);
+    expect(screen.getByRole('checkbox', { name: /Target all services in this stack/ })).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('combobox')[0]);
+    await user.click(await screen.findByRole('button', { name: 'api' }));
+
+    expect(screen.queryByText(/Service "on" is not in this stack's compose file/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('checkbox', { name: /Target all services in this stack/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add Policy' })).toBeEnabled();
+
+    await user.click(screen.getAllByRole('combobox')[0]);
+    await user.click(await screen.findByRole('button', { name: 'All services' }));
+    expect(screen.getByText(/Service "on" is not in this stack's compose file/)).toBeInTheDocument();
+    const targetAll = screen.getByRole('checkbox', { name: /Target all services in this stack/ });
+    expect(targetAll).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add Policy' })).toBeDisabled();
+
+    await user.click(targetAll);
+    expect(screen.queryByText(/Service "on" is not in this stack's compose file/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add Policy' })).toBeEnabled();
   });
 
   it('requires an explicit all-services choice after a generic auto-heal service failure', async () => {
@@ -881,6 +983,87 @@ describe('StackAlertSheet Alerts tab', () => {
     });
   });
 
+  it('toggles, deletes, and reads history on the node that served the remote policy list', async () => {
+    const policyCalls: Array<{ url: string; method: string; nodeId: number | null | undefined }> = [];
+    mockedFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const nodeId = (init as { nodeId?: number | null } | undefined)?.nodeId;
+      if (url.endsWith('/history')) {
+        policyCalls.push({ url, method, nodeId });
+        return jsonRes([]);
+      }
+      if (url === '/auto-heal/policies/6') {
+        policyCalls.push({ url, method, nodeId });
+        return jsonRes({ ok: true });
+      }
+      if (url.startsWith('/auto-heal/policies?')) return jsonRes([autoHealPolicy()]);
+      if (url.includes('/services')) return jsonRes(['rweb', 'rdb']);
+      return jsonRes(null, false);
+    });
+
+    nodeState.activeNode = { id: 2, type: 'remote', name: 'Remote' };
+    render(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />,
+    );
+
+    await userEvent.click(await screen.findByRole('switch', { name: 'Toggle policy for rdb' }));
+    await waitFor(() => expect(policyCalls).toContainEqual({
+      url: '/auto-heal/policies/6',
+      method: 'PATCH',
+      nodeId: 2,
+    }));
+
+    await userEvent.click(screen.getByLabelText('Toggle history'));
+    await waitFor(() => expect(policyCalls).toContainEqual({
+      url: '/auto-heal/policies/6/history',
+      method: 'GET',
+      nodeId: 2,
+    }));
+
+    await userEvent.click(screen.getByLabelText('Delete policy'));
+    await waitFor(() => expect(policyCalls).toContainEqual({
+      url: '/auto-heal/policies/6',
+      method: 'DELETE',
+      nodeId: 2,
+    }));
+    // policy.node_id is 1 (every instance calls itself node 1); no action
+    // may follow it to the hub.
+    expect(policyCalls.every(call => call.nodeId === 2)).toBe(true);
+  });
+
+  it('moves a policy action to the node whose list replaced it after a node switch', async () => {
+    const toggleCalls: Array<{ nodeId: number | null | undefined }> = [];
+    mockedFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const nodeId = (init as { nodeId?: number | null } | undefined)?.nodeId;
+      if (url === '/auto-heal/policies/6' && method === 'PATCH') {
+        toggleCalls.push({ nodeId });
+        return jsonRes({ ok: true });
+      }
+      if (url.startsWith('/auto-heal/policies?')) {
+        return jsonRes([autoHealPolicy({ service_name: nodeId === 12 ? 'pilot' : 'hub' })]);
+      }
+      if (url.includes('/services')) return jsonRes(['hub', 'pilot']);
+      return jsonRes(null, false);
+    });
+
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />,
+    );
+    await user.click(await screen.findByRole('switch', { name: 'Toggle policy for hub' }));
+
+    nodeState.activeNode = { id: 12, type: 'remote', name: 'Pilot' };
+    rerender(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />,
+    );
+    await user.click(await screen.findByRole('switch', { name: 'Toggle policy for pilot' }));
+
+    await waitFor(() => expect(toggleCalls).toEqual([{ nodeId: 1 }, { nodeId: 12 }]));
+  });
+
   it('drops a late auto-heal service list from the previous node', async () => {
     let resolveOld: ((res: Response) => void) | undefined;
     const oldPending = new Promise<Response>((resolve) => { resolveOld = resolve; });
@@ -987,6 +1170,13 @@ describe('StackAlertSheet Alerts tab', () => {
     await screen.findByText(/Service "on" is not in this stack's compose file/);
     await user.click(screen.getAllByRole('combobox')[0]);
     await user.click(await screen.findByRole('button', { name: 'api' }));
+    expect(screen.queryByText(/Service "on" is not in this stack's compose file/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('checkbox', { name: /Target all services in this stack/ }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('combobox')[0]);
+    await user.click(await screen.findByRole('button', { name: 'All services' }));
     const targetAll = screen.getByRole('checkbox', { name: /Target all services in this stack/ });
     expect(targetAll).not.toBeChecked();
 
@@ -1026,16 +1216,19 @@ describe('StackAlertSheet Alerts tab', () => {
     await user.click(targetAll);
     await user.click(screen.getAllByRole('combobox')[0]);
     await user.click(await screen.findByRole('button', { name: 'api' }));
-    expect(targetAll).not.toBeChecked();
     expect(screen.getAllByRole('combobox')[0]).toHaveTextContent('api');
+    expect(
+      screen.queryByRole('checkbox', { name: /Target all services in this stack/ }),
+    ).not.toBeInTheDocument();
 
     await user.click(screen.getAllByRole('combobox')[0]);
     await user.click(await screen.findByRole('button', { name: 'All services' }));
-    expect(targetAll).not.toBeChecked();
+    const targetAllAfterReset = screen.getByRole('checkbox', { name: /Target all services in this stack/ });
+    expect(targetAllAfterReset).not.toBeChecked();
     const addPolicy = screen.getByRole('button', { name: 'Add Policy' });
     expect(addPolicy).toBeDisabled();
 
-    await user.click(targetAll);
+    await user.click(targetAllAfterReset);
     expect(addPolicy).toBeEnabled();
     await user.click(addPolicy);
 
