@@ -125,16 +125,34 @@ function text(spy: { mock: { calls: unknown[][] } }): string {
 
 // Captured before a test installs fake timers: boot must be allowed to reach
 // the real I/O that runs before it arms the helper-pull wait, and only a real
-// turn of the event loop gives it that chance.
+// turn of the event loop gives it that chance. A fixed number of those turns is
+// not a bound on anything: under CPU contention the loop can spend all of them
+// in a few milliseconds while boot is still reading /proc to identify itself.
+// Keep the test on the real clock for its budget.
 const realSetImmediate = setImmediate;
+const realNow = Date.now.bind(Date);
+const SETTLE_BUDGET_MS = 10_000;
 
-/** Moves the fake clock until the boot promise settles, however many timers boot arms on the way. */
+/**
+ * Moves the fake clock until the boot promise settles, however many timers boot
+ * arms on the way.
+ *
+ * Boot does real asynchronous work before it arms the helper-pull wait. If this
+ * loop stopped before that, the fake clock would freeze with boot waiting on a
+ * timer nobody advances, and the caller would hang until vitest's timeout.
+ * Rounds are bounded by real time, and running out reports why instead of
+ * hanging.
+ */
 async function settleBootWith(booting: Promise<unknown>): Promise<void> {
   let settled = false;
   void booting.then(() => { settled = true; }, () => { settled = true; });
-  for (let i = 0; i < 200 && !settled; i += 1) {
+  const deadline = realNow() + SETTLE_BUDGET_MS;
+  while (!settled && realNow() < deadline) {
     await vi.advanceTimersByTimeAsync(PAST_THE_WAIT_MS);
     await new Promise<void>((resolve) => { realSetImmediate(resolve); });
+  }
+  if (!settled) {
+    throw new Error(`boot did not settle within ${SETTLE_BUDGET_MS}ms of real time`);
   }
 }
 
