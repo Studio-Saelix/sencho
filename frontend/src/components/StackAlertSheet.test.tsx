@@ -984,7 +984,7 @@ describe('StackAlertSheet Alerts tab', () => {
   });
 
   it('toggles, deletes, and reads history on the node that served the remote policy list', async () => {
-    const policyCalls: Array<{ url: string; method: string; nodeId: number | null | undefined }> = [];
+    const policyCalls: Array<{ url: string; method: string; nodeId: number | null | undefined; body?: string }> = [];
     mockedFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? 'GET';
@@ -994,7 +994,7 @@ describe('StackAlertSheet Alerts tab', () => {
         return jsonRes([]);
       }
       if (url === '/auto-heal/policies/6') {
-        policyCalls.push({ url, method, nodeId });
+        policyCalls.push({ url, method, nodeId, body: init?.body ? String(init.body) : undefined });
         return jsonRes({ ok: true });
       }
       if (url.startsWith('/auto-heal/policies?')) return jsonRes([autoHealPolicy()]);
@@ -1008,11 +1008,13 @@ describe('StackAlertSheet Alerts tab', () => {
     );
 
     await userEvent.click(await screen.findByRole('switch', { name: 'Toggle policy for rdb' }));
-    await waitFor(() => expect(policyCalls).toContainEqual({
+    await waitFor(() => expect(policyCalls).toContainEqual(expect.objectContaining({
       url: '/auto-heal/policies/6',
       method: 'PATCH',
       nodeId: 2,
-    }));
+    })));
+    const toggle = policyCalls.find(call => call.method === 'PATCH');
+    expect(JSON.parse(String(toggle?.body)).enabled).toBe(0);
 
     await userEvent.click(screen.getByLabelText('Toggle history'));
     await waitFor(() => expect(policyCalls).toContainEqual({
@@ -1027,8 +1029,8 @@ describe('StackAlertSheet Alerts tab', () => {
       method: 'DELETE',
       nodeId: 2,
     }));
-    // policy.node_id is 1 (every instance calls itself node 1); no action
-    // may follow it to the hub.
+    // The policy's node_id is 1, the remote instance's own default node id;
+    // no action may follow it to node 1 on the hub.
     expect(policyCalls.every(call => call.nodeId === 2)).toBe(true);
   });
 
@@ -1062,6 +1064,87 @@ describe('StackAlertSheet Alerts tab', () => {
     await user.click(await screen.findByRole('switch', { name: 'Toggle policy for pilot' }));
 
     await waitFor(() => expect(toggleCalls).toEqual([{ nodeId: 1 }, { nodeId: 12 }]));
+  });
+
+  it('clears the previous node policies when the new list fails', async () => {
+    const toggleCalls: Array<{ nodeId: number | null | undefined }> = [];
+    mockedFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const nodeId = (init as { nodeId?: number | null } | undefined)?.nodeId;
+      if (url === '/auto-heal/policies/6' && method === 'PATCH') {
+        toggleCalls.push({ nodeId });
+        return jsonRes({ ok: true });
+      }
+      if (url.startsWith('/auto-heal/policies?')) {
+        if (nodeId === 12) return jsonRes({ error: 'Policy listing denied' }, false, 403);
+        return jsonRes([autoHealPolicy({ service_name: 'rweb' })]);
+      }
+      if (url.includes('/services')) return jsonRes(['rweb']);
+      return jsonRes(null, false);
+    });
+
+    const { rerender } = render(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />,
+    );
+    expect(await screen.findByRole('switch', { name: 'Toggle policy for rweb' })).toBeInTheDocument();
+
+    nodeState.activeNode = { id: 12, type: 'remote', name: 'Pilot' };
+    rerender(<StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />);
+
+    await waitFor(() => expect(vi.mocked(toast.error)).toHaveBeenCalledWith('Failed to load auto-heal policies.'));
+    expect(screen.queryByRole('switch', { name: 'Toggle policy for rweb' })).not.toBeInTheDocument();
+    expect(screen.getByText('No auto-heal policies configured for this stack.')).toBeInTheDocument();
+    expect(toggleCalls).toEqual([]);
+  });
+
+  it('drops a late policy list from the previous node', async () => {
+    let resolveOld: ((res: Response) => void) | undefined;
+    const oldPending = new Promise<Response>((resolve) => { resolveOld = resolve; });
+    mockedFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const nodeId = (init as { nodeId?: number | null } | undefined)?.nodeId;
+      if (url.startsWith('/auto-heal/policies?')) {
+        return nodeId === 12 ? jsonRes([autoHealPolicy({ service_name: 'pilot' })]) : oldPending;
+      }
+      if (url.includes('/services')) return jsonRes(['hub', 'pilot']);
+      return jsonRes(null, false);
+    });
+
+    const { rerender } = render(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />,
+    );
+    await waitFor(() => {
+      expect(mockedFetch.mock.calls.some(([url]) => String(url).includes('/auto-heal/policies'))).toBe(true);
+    });
+
+    nodeState.activeNode = { id: 12, type: 'remote', name: 'Pilot' };
+    rerender(<StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />);
+    expect(await screen.findByRole('switch', { name: 'Toggle policy for pilot' })).toBeInTheDocument();
+
+    await act(async () => {
+      resolveOld!(jsonRes([autoHealPolicy({ service_name: 'stale-hub' })]));
+      await oldPending;
+    });
+
+    expect(screen.queryByRole('switch', { name: 'Toggle policy for stale-hub' })).not.toBeInTheDocument();
+    expect(screen.getByRole('switch', { name: 'Toggle policy for pilot' })).toBeInTheDocument();
+  });
+
+  it('keeps the sheet alive when the policy list is not a list', async () => {
+    mockedFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/auto-heal/policies?')) return jsonRes({ error: 'not a list' });
+      if (url.includes('/services')) return jsonRes(['api']);
+      return jsonRes(null, false);
+    });
+
+    render(
+      <StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />,
+    );
+
+    await waitFor(() => expect(vi.mocked(toast.error)).toHaveBeenCalledWith('Failed to load auto-heal policies.'));
+    expect(screen.getByText('No auto-heal policies configured for this stack.')).toBeInTheDocument();
   });
 
   it('drops a late auto-heal service list from the previous node', async () => {

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { SystemSheet, SheetSection } from '@/components/ui/system-sheet';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import {
@@ -382,9 +382,9 @@ function AlertsTab({ stackName, initialService }: { stackName: string; initialSe
             || missingInitialService !== null
             || servicesNodeId !== activeNodeId);
 
-    // The missing-service notice describes the current choice only: once a
-    // listed service is picked it clears, and it returns with the all-services
-    // confirmation when the choice goes back to empty.
+    // The missing-service block describes the current choice only: it clears
+    // when a listed service is picked, and the sentence also hides when all
+    // services is confirmed, leaving the checkbox as the visible confirmation.
     const showMissingInitialService = missingInitialService !== null && service === '';
 
     const renderTargetLabel = (alert: StackAlert) => {
@@ -706,11 +706,42 @@ function AutoHealTab({
     const [maxRestarts, setMaxRestarts] = useState('3');
     const [autoDisableAfter, setAutoDisableAfter] = useState('5');
 
+    // Every policy-list load supersedes the one before it, so a late response
+    // for an older node or an older reload cannot replace the visible list.
+    const policyListRequest = useRef(0);
+
+    const loadPolicies = useCallback((nodeId: number | null) => {
+        const requestId = ++policyListRequest.current;
+        return apiFetch(`/auto-heal/policies?stackName=${encodeURIComponent(stackName)}`, { nodeId })
+            .then(async res => {
+                if (!res.ok) throw new Error(`policies ${res.status}`);
+                const data = await res.json() as unknown;
+                if (requestId !== policyListRequest.current) return;
+                if (!Array.isArray(data)) throw new Error('unexpected policies response');
+                setPolicies(data as AutoHealPolicy[]);
+                // policy.node_id is the id inside the instance that served the
+                // list (the serving instance's own default node id), so the
+                // list's actions must use the node that answered instead.
+                setPoliciesNodeId(nodeId);
+            })
+            .catch(() => {
+                if (requestId !== policyListRequest.current) return;
+                toast.error('Failed to load auto-heal policies.');
+            })
+            .finally(() => {
+                if (requestId === policyListRequest.current) setLoading(false);
+            });
+    }, [stackName]);
+
     useEffect(() => {
         if (!open || !stackName) return;
         let cancelled = false;
         const nodeId = activeNodeId;
+        // Drop the previous node's rows before the new lookup runs: an empty
+        // list has no action to send, and a failed lookup leaves none behind.
         setLoading(true);
+        setPolicies([]);
+        setPoliciesNodeId(null);
         setService('');
         setServiceOptions([]);
         setServicesLoading(true);
@@ -718,19 +749,7 @@ function AutoHealTab({
         setServicesError(null);
         setTargetAllServices(false);
         setMissingInitialService(null);
-        apiFetch(`/auto-heal/policies?stackName=${encodeURIComponent(stackName)}`, { nodeId })
-            .then(res => res.json() as Promise<AutoHealPolicy[]>)
-            .then(data => {
-                if (!cancelled) {
-                    setPolicies(data);
-                    // policy.node_id is the id inside the instance that served
-                    // the list (every instance calls itself node 1), so the
-                    // list's actions must use the node that answered instead.
-                    setPoliciesNodeId(nodeId);
-                }
-            })
-            .catch(() => { if (!cancelled) toast.error('Failed to load auto-heal policies.'); })
-            .finally(() => { if (!cancelled) setLoading(false); });
+        void loadPolicies(nodeId);
 
         void (async () => {
             try {
@@ -760,8 +779,12 @@ function AutoHealTab({
             }
         })();
 
-        return () => { cancelled = true; };
-    }, [open, stackName, initialService, activeNodeId]);
+        return () => {
+            cancelled = true;
+            // Invalidate a policy response still in flight for this sheet state.
+            policyListRequest.current += 1;
+        };
+    }, [open, stackName, initialService, activeNodeId, loadPolicies]);
 
     const handleToggle = async (id: number, enabled: boolean) => {
         setSaving(true);
@@ -833,14 +856,7 @@ function AutoHealTab({
                 setCooldown('5');
                 setMaxRestarts('3');
                 setAutoDisableAfter('5');
-                const reloadNodeId = servicesNodeId;
-                apiFetch(`/auto-heal/policies?stackName=${encodeURIComponent(stackName)}`, { nodeId: reloadNodeId })
-                    .then(res => res.json() as Promise<AutoHealPolicy[]>)
-                    .then(data => {
-                        setPolicies(data);
-                        setPoliciesNodeId(reloadNodeId);
-                    })
-                    .catch(() => toast.error('Failed to reload policies.'));
+                void loadPolicies(servicesNodeId);
             } else {
                 const err = await res.json().catch(() => ({})) as Record<string, unknown>;
                 toast.error((err?.message as string) || (err?.error as string) || 'Failed to add policy.');
@@ -867,9 +883,9 @@ function AutoHealTab({
         && (servicesLoading || servicesError !== null || missingInitialService !== null
             || servicesNodeId !== activeNodeId);
 
-    // The missing-service notice describes the current choice only: once a
-    // listed service is picked it clears, and it returns with the all-services
-    // confirmation when the choice goes back to empty.
+    // The missing-service block describes the current choice only: it clears
+    // when a listed service is picked, and the sentence also hides when all
+    // services is confirmed, leaving the checkbox as the visible confirmation.
     const showMissingInitialService = missingInitialService !== null && service === '';
 
     return (
