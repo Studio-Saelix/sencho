@@ -9,7 +9,7 @@ The tab is read-only with respect to stack deployments: it never alters a contai
 
 This tab stays stack-scoped: it models one deployment at a time. For a node-wide inventory of every Docker network, an interactive topology graph, and cross-stack findings, see the [Networking](/features/networking) page instead. A **view node networking** link at the bottom of this tab jumps there directly.
 
-Compose Networking reads structure: network names, service-to-network membership, published ports, network modes, and the *names* of environment variables and labels, never their values. A secret injected through `environment:` or `env_file:` never appears in the view or the logs. One caveat: a structural field assembled by interpolating a secret (a network `name:`, a published port, or an `extra_hosts` entry built from `${VAR}`) is resolved before the inspector reads it, so its value does show. Keep secrets in `environment:` or `env_file:` rather than interpolating them into structural fields. See [Environment and Secrets Guardrails](/features/environment-guardrails).
+Compose Networking reads structure: network names, service-to-network membership, published ports, network modes, and the *names* of environment variables and labels, never their values. A secret injected through `environment:` or `env_file:` never appears in the view or the logs. Reverse-proxy routing labels are the one label-value exception: Sencho reads them to show the hostnames a proxy publishes (see [Reverse-proxy routes](#reverse-proxy-routes)), and only validated hosts, origins, and route names leave that reader. One more caveat: a structural field assembled by interpolating a secret (a network `name:`, a published port, or an `extra_hosts` entry built from `${VAR}`) is resolved before the inspector reads it, so its value does show. Keep secrets in `environment:` or `env_file:` rather than interpolating them into structural fields. See [Environment and Secrets Guardrails](/features/environment-guardrails).
 
 <img
   src="/images/compose-networking/networking-tab-overview.png"
@@ -79,12 +79,13 @@ The intent is what you *want*; Sencho also reads what the stack actually says an
 
 ## Detected exposure
 
-Every service row in the exposure-intent section also shows one quiet line: **detected:** the exposure Sencho can actually see, worked out from the rendered Compose model, the tunnel connectors in it, and, when Docker is reachable, the running containers. It is read-only: nothing is written unless you choose an intent, and Sencho never sets one for you.
+Every service row in the exposure-intent section also shows one quiet line: **detected:** the exposure Sencho can actually see, worked out from the rendered Compose model (including reverse-proxy routing labels), the tunnel connectors in it, and, when Docker is reachable, the running containers. It is read-only: nothing is written unless you choose an intent, and Sencho never sets one for you.
 
 | Detected answer | What Sencho saw |
 |-----------------|-----------------|
 | **public edge** | A Cloudflare Tunnel connector in the stack reaches this service. Always marked **unverified**: Cloudflare's ingress rules choose which origin a request reaches, and Sencho cannot read them. |
 | **private overlay** | A Tailscale or WireGuard connector reaches this service. A shared network namespace is marked certain, because the peers address the connector directly; a shared or host network is unverified, because Serve, ACLs and AllowedIPs decide the routing. Peer authorization is never claimed. |
+| **reverse proxy** | Traefik, Caddy, Pangolin, or DockFlare labels declare a route to this service. Always marked **unverified**: the labels ask a proxy to route, and Sencho does not check that it runs or that it routes here. |
 | **host-published** | The service publishes a host port, uses the host network, or shares the namespace of a service that does. When the bind is on every interface it is described as broad, never as reachable from the internet. |
 | **same host only** | The only publish is a loopback-bound port (`127.0.0.1` / `::1`). |
 | **no known exposure path** | Sencho found no path at all. This is absence of evidence, not a safety claim: it never means internal, isolated or safe. A service on an external network carries the caveat that a connector in another stack on that network could reach it. |
@@ -104,6 +105,7 @@ When the reach is only partly known, the known paths stay listed and the answer 
 | **conflicts with internal: host network** | The intent is `internal` or `same-node` and the service uses the host network. |
 | **conflicts with internal: tunnel** | The intent is `internal` or `same-node` and a tunnel reaches the service with certainty, such as a Tailscale shared namespace whose peers address it directly. |
 | **may conflict with internal: tunnel** | The intent is `internal` or `same-node` and a tunnel could route here, but its routing is configured outside the Compose file. |
+| **may conflict with internal: reverse proxy route** | The intent is `internal` or `same-node` and the labels declare a reverse-proxy route. Sencho cannot see whether the proxy routes here, so this is a possible conflict, never a certain one. |
 | **broad bind alongside reverse-proxy** (or **temporary**) | The intent is `reverse-proxy` or `temporary` and the service binds on every interface or uses the host network. This is a note, not a contradiction: those intents may deliberately bind broadly. |
 | **shared namespace with …**, **host network through …** | The service reaches the host only through another service's namespace. This stays a note, because no other Sencho engine counts it. |
 
@@ -198,6 +200,12 @@ Sencho treats a Tailscale container on the stack's networks as forwarding beyond
 
 Reach is worked out within one stack. A connector on an external network may also reach services of other stacks on that network, and a connector on the Sencho Mesh network (declared in Compose, or added because the stack is opted into Mesh) may route to services on other nodes through Mesh aliases. Sencho cannot see those routes from the Compose file, so those services are not marked; the connector's Doctor finding names the networks instead. Tunnel detection never changes Mesh routing.
 
+### Reverse-proxy routes
+
+A label-configured reverse proxy publishes a service under a hostname written in its labels. Sencho reads those labels from the rendered Compose model for Traefik, caddy-docker-proxy, Pangolin, and DockFlare, and treats each route as evidence that the labels ask a proxy to route. It shows the route as a path named **reverse proxy**, always unverified, and the service card carries a badge such as **Traefik route web → app.example.com (unverified)**. When the labels name no host Sencho can read, the badge reads **host not readable** and the route still counts, so the unknown stays visible. A wildcard host is shown but never linked, and the service card shows at most four route links, with the rest summarized as a count.
+
+Sencho never claims that the proxy is running, that it shares the service's network, or that it routes to the service. It reads the labels only: Traefik's `exposedByDefault=false` static setting, Traefik v1 `frontend.rule`, Swarm `deploy.labels`, and nginx-proxy's `VIRTUAL_HOST` environment value are outside what it can see. A route with no readable host (`HostRegexp`, a rule with no positive `Host`, a router with no rule, a Pangolin resource that is not HTTP) still counts. The full label set and its limits are on [Sencho Labels](/features/sencho-labels#reverse-proxy-routing-labels).
+
 ### Extra hosts
 
 When a service declares `extra_hosts:`, the resolved hostname-to-IP mappings are listed at the bottom of the card. These entries are injected into the container's `/etc/hosts` file at startup.
@@ -234,11 +242,12 @@ When Compose Doctor is available on the active node, a prompt at the bottom of t
 
 1. A service classified **internal** or **same-node** that publishes a host port.
 2. A service classified **internal** or **same-node** that a tunnel connector reaches.
-3. A database or admin image published on all interfaces.
-4. A tunnel connector, with its provider, scope, the services it reaches, and what Sencho cannot verify.
-5. A stack that publishes ports or is reachable through a tunnel but has no exposure intent set.
-6. A published port that the Stack Dossier's documented access URLs do not mention.
-7. Reverse-proxy labels with no documented URL or reverse-proxy intent set.
+3. A service classified **internal** or **same-node** whose labels declare a reverse-proxy route.
+4. A database or admin image published on all interfaces.
+5. A tunnel connector, with its provider, scope, the services it reaches, and what Sencho cannot verify.
+6. A stack that publishes ports, is reachable through a tunnel, or has a reverse-proxy route but has no exposure intent set.
+7. A published port that the Stack Dossier's documented access URLs do not mention.
+8. Reverse-proxy labels that name no readable host, with no documented URL or reverse-proxy intent set.
 
 See [Compose Doctor](/features/compose-doctor) for the complete check set and severity levels.
 
@@ -273,7 +282,7 @@ After the network is created, the Networking tab refreshes automatically. The ne
 ## Limitations
 
 - **No modify or delete from the stack tab.** Sencho can create networks (via the create network dialog on the stack tab or the operator Networking page) but never modifies or deletes existing networks from the stack tab. Cleanup is handled by `docker compose down`, the operator [Networking](/features/networking) page for inventory, or Resources prune actions.
-- **Structural fields only.** Environment variable values and label values are never returned. Secrets interpolated into structural fields (network `name:`, ports, `extra_hosts`) are resolved and do appear.
+- **Structural fields only.** Environment variable values and other label values are never returned. Reverse-proxy routing labels are the one exception: their validated hostnames, origins, and route names are returned. Secrets interpolated into structural fields (network `name:`, ports, `extra_hosts`, or a proxy route host) are resolved and do appear.
 - **Runtime drift requires Docker reachability.** When the node is not reachable, the tab shows the declared model but cannot compare against the live state.
 - **Capability-gated tab.** The Networking tab only appears when the active node reports that it supports Compose Networking. Older nodes hide the tab until they are updated.
 - **Render failure blocks all facts.** If `docker compose config` fails, the tab cannot show any networking information until the model can be rendered. The error message is shown, but raw Docker output is redacted.

@@ -35,7 +35,7 @@ The top of the tab shows a read-only summary derived live from the stack's Compo
 
 A port set through a variable, such as `${WEB_PORT:-8080}`, shows the resolved port when Compose can render the stack, the same value the Anatomy tab shows.
 
-Environment and label values are never read or shown: only variable names and counts appear, exactly as in the Anatomy tab. The one exception is a value interpolated into a structural field such as `${DB_PORT}` in a port declaration, which Compose resolves before the facts are read. Keep secrets in `environment:` or `env_file:` rather than interpolating them into structural fields. See [Environment and Secrets Guardrails](/features/environment-guardrails).
+Environment and label values are never read or shown: only variable names and counts appear, exactly as in the Anatomy tab. Two exceptions: a value interpolated into a structural field such as `${DB_PORT}` in a port declaration, which Compose resolves before the facts are read, and the validated hostnames from a Traefik, Caddy, Pangolin, or DockFlare routing label, which appear as service links in the Anatomy and container views. Keep secrets in `environment:` or `env_file:` rather than interpolating them into structural fields or routing labels. See [Environment and Secrets Guardrails](/features/environment-guardrails).
 
 ## Operator notes
 

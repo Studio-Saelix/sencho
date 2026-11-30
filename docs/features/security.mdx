@@ -130,15 +130,18 @@ When you arrive
 from a Security posture action that named specific images, the list opens already filtered to those
 images and shows a clearable banner with the reason and count. Images configured beyond loopback (a
 published port on a non-loopback address, host networking, or a Cloudflare Tunnel, Tailscale, or
-WireGuard connector in the same stack that can reach the service) carry a **Network exposed** evidence
+WireGuard connector in the same stack that can reach the service, or a Traefik, Caddy, Pangolin, or
+DockFlare route declared in its labels) carry a **Network exposed** evidence
 label on the row during ordinary browsing, not only after a posture drill-down. That label means the
 Compose model makes the service reachable beyond loopback; it is not a claim that the service is
 reachable from the Internet. It reflects the Compose model captured at the stack's last deploy or update.
 When a tunnel is why the service counts as exposed, the label reads **Network exposed · tunnel** and its
 tooltip names the connector and says when the tunnel's routing is unverified; with several contexts, the
-networking list under the label names the connector instead. A service you classified internal or
+networking list under the label names the connector instead. When a reverse-proxy route is why it counts,
+the label reads **Network exposed · reverse proxy** and the tooltip and list row name the provider. A service you classified internal or
 same-node that a tunnel can reach only with unverified routing is taken at your word and not counted as
-exposed; one that a Tailscale or WireGuard connector reaches directly from a shared network namespace is, and shows an intent mismatch. A service that shares a network namespace with a cloudflared connector can be reached on localhost, but Cloudflare's ingress still decides what incoming requests reach, so that path stays unverified like a shared network. Security deliberately reads exposure differently from the stack's [detected exposure](/features/compose-networking#detected-exposure) in four places: `temporary` and `reverse-proxy` count as intentional, an intent of `internal` is taken at the operator's word for an unverified tunnel, loopback-only services never appear here because they are not exposed beyond the host, and a connector the stack itself runs counts for the services it reaches rather than for its own row. When Networking exposure intent is
+exposed, and a reverse-proxy route is settled the same way because the labels do not prove the proxy
+routes; one that a Tailscale or WireGuard connector reaches directly from a shared network namespace is, and shows an intent mismatch. A service that shares a network namespace with a cloudflared connector can be reached on localhost, but Cloudflare's ingress still decides what incoming requests reach, so that path stays unverified like a shared network. Security deliberately reads exposure differently from the stack's [detected exposure](/features/compose-networking#detected-exposure) in four places: `temporary` and `reverse-proxy` count as intentional, an intent of `internal` is taken at the operator's word for an unverified tunnel or reverse-proxy route, loopback-only services never appear here because they are not exposed beyond the host, and a connector the stack itself runs counts for the services it reaches rather than for its own row. The node Networking inventory also differs on one point: a reverse-proxy route does not mark the network it shares as broad, because the proxy's own network is outside the Compose model. A stack's exposure descriptor, and so this row, changes on its next deploy or update, as it does for a tunnel. When Networking exposure intent is
 available, the row also shows compact intent evidence (for example Intent: public, Intent mismatch,
 or Intent: not classified). Select the **Network exposed** label to set or change that service's
 intent from a popover without leaving Security; the popover also links to the stack's networking
