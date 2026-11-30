@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ServiceSenchoLinks } from './ServiceSenchoLinks';
 import { serviceUpdateButtonState, updatePolicyChip } from './serviceUpdatePolicy';
 import { readSenchoLabels } from '@/lib/senchoLabels';
+import { readProxyRouteList } from '@/lib/proxyRoutes';
 
 function resolution(services: Record<string, unknown>, entries: unknown[] = []) {
   return readSenchoLabels({ renderable: true, services, entries });
@@ -109,6 +110,97 @@ describe('update policy', () => {
     expect(serviceUpdateButtonState(policy('invalid'), 'web')).toEqual({ disabled: false });
     expect(serviceUpdateButtonState(policy('auto'), 'web')).toEqual({ disabled: false });
     expect(serviceUpdateButtonState(policy('disabled'), 'db')).toEqual({ disabled: false });
+  });
+});
+
+describe('reverse-proxy route links', () => {
+  const route = (over: Record<string, unknown> = {}) => ({
+    provider: 'traefik', name: 'web', urls: ['https://proxy.example.com'], wildcards: [], unreadHosts: false, ...over,
+  });
+  const routesOf = (raw: unknown) => {
+    const routes = readProxyRouteList(raw);
+    if (routes === undefined) throw new Error('expected a route list');
+    return routes;
+  };
+
+  it('renders the host as a link titled with the provider, route name and URL', () => {
+    render(
+      <ServiceSenchoLinks
+        resolution={resolution({ web: { links: [], order: null, hidden: false } })}
+        service="web"
+        applicationLinkShown={false}
+        proxyRoutes={routesOf([route()])}
+      />,
+    );
+    const link = screen.getByRole('link', { name: 'proxy.example.com' });
+    expect(link).toHaveAttribute('href', 'https://proxy.example.com');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(link).toHaveAttribute('title', 'Traefik route web: https://proxy.example.com');
+  });
+
+  it('does not repeat the application link origin, whether or not that link shows', () => {
+    const base = resolution({ web: { links: [{ name: null, url: 'https://app.example.com' }], order: null, hidden: false } });
+    const { rerender } = render(
+      <ServiceSenchoLinks resolution={base} service="web" applicationLinkShown={false} proxyRoutes={routesOf([route({ urls: ['https://app.example.com'] })])} />,
+    );
+    expect(screen.getAllByRole('link').filter(a => a.getAttribute('href') === 'https://app.example.com')).toHaveLength(1);
+    rerender(
+      <ServiceSenchoLinks resolution={base} service="web" applicationLinkShown proxyRoutes={routesOf([route({ urls: ['https://app.example.com'] })])} />,
+    );
+    expect(screen.queryByRole('link', { name: 'app.example.com' })).toBeNull();
+    expect(screen.queryAllByRole('link')).toHaveLength(0);
+  });
+
+  it('shows at most four proxy links and summarizes the rest', () => {
+    const urls = [1, 2, 3, 4, 5, 6].map(index => `https://app${index}.example.com`);
+    render(
+      <ServiceSenchoLinks
+        resolution={resolution({ web: { links: [], order: null, hidden: false } })}
+        service="web"
+        applicationLinkShown={false}
+        proxyRoutes={routesOf([route({ urls })])}
+      />,
+    );
+    expect(screen.getAllByTestId('service-proxy-link')).toHaveLength(4);
+    const more = screen.getByTestId('service-proxy-more');
+    expect(more).toHaveTextContent('+2');
+    expect(more.getAttribute('title')).toContain('https://app5.example.com');
+    expect(more.getAttribute('title')).toContain('https://app6.example.com');
+    expect(more.getAttribute('title')).not.toContain('https://app1.example.com');
+  });
+
+  it('drops an unsafe URL and an unknown provider, and renders nothing when every route is dropped', () => {
+    const { rerender } = render(
+      <ServiceSenchoLinks
+        resolution={resolution({ web: { links: [], order: null, hidden: false } })}
+        service="web"
+        applicationLinkShown={false}
+        proxyRoutes={routesOf([
+          route({ urls: ['javascript:alert(1)', 'https://user:pass@secret.example.com', 'https://ok.example.com'] }),
+          { provider: 'nginx', name: null, urls: ['https://unknown.example.com'], wildcards: [], unreadHosts: false },
+        ])}
+      />,
+    );
+    const links = screen.getAllByTestId('service-proxy-link');
+    expect(links.map(link => link.getAttribute('href'))).toEqual(['https://ok.example.com']);
+    expect(screen.queryByRole('link', { name: /secret/ })).toBeNull();
+    rerender(
+      <ServiceSenchoLinks
+        resolution={resolution({ web: { links: [], order: null, hidden: false } })}
+        service="web"
+        applicationLinkShown={false}
+        proxyRoutes={routesOf([{ provider: 'nginx', name: null, urls: ['https://unknown.example.com'], wildcards: [], unreadHosts: false }])}
+      />,
+    );
+    expect(screen.queryByTestId('service-sencho-links')).toBeNull();
+  });
+
+  it('renders nothing for an entry without the field', () => {
+    const { container } = render(
+      <ServiceSenchoLinks resolution={resolution({ web: { links: [], order: null, hidden: false } })} service="web" applicationLinkShown={false} />,
+    );
+    expect(container).toBeEmptyDOMElement();
   });
 });
 

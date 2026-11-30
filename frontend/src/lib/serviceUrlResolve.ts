@@ -3,6 +3,7 @@ import { serviceUrlFromLabelValue } from './serviceUrlLabel';
 import { interpolatedVariableNames } from './anatomy';
 import type { PortRow } from './anatomyMarkdown';
 import { readSenchoLabels, type SenchoLabelResolution } from './senchoLabels';
+import { readProxyRouteList, type ProxyRoute } from './proxyRoutes';
 
 export interface AnatomyPortRef {
   /** Published host port, `''` when the saved file omits one, or `'0'` for explicit automatic allocation. */
@@ -50,6 +51,11 @@ export interface ServiceUrlEntry {
    * link, order, or hidden state is applied from it.
    */
   senchoLabels?: SenchoLabelResolution;
+  /**
+   * Validated reverse-proxy routes keyed by service, present on a `ready` entry
+   * from a node that reports them. Absent from an older node, which means none.
+   */
+  proxyRoutes?: Record<string, ProxyRoute[]>;
   /** The last refresh failed. This entry is still the previous ready model. */
   refreshFailed?: boolean;
 }
@@ -57,6 +63,12 @@ export interface ServiceUrlEntry {
 /** The node's `io.sencho.*` resolution for an entry that rendered and reported one, else null. */
 export function senchoLabelsOf(entry: ServiceUrlEntry | null | undefined): SenchoLabelResolution | null {
   return entry?.renderable ? entry.senchoLabels ?? null : null;
+}
+
+/** A service's reverse-proxy routes, from an entry that rendered and reported any. */
+export function proxyRoutesOf(entry: ServiceUrlEntry | null | undefined, service: string | undefined): ProxyRoute[] | undefined {
+  if (!entry?.renderable || service === undefined) return undefined;
+  return serviceKeyGet(entry.proxyRoutes ?? createServiceKeyMap<ProxyRoute[]>(), service);
 }
 
 export type PortClick =
@@ -457,11 +469,23 @@ export function parseServiceUrlResponse(
     ports,
     renderable: true,
     senchoLabels,
+    proxyRoutes: readProxyRouteMap(record.proxyRoutes),
     services,
     volumes,
     restart,
     networks,
   };
+}
+
+/** Copy a service-keyed map of route lists; malformed entries are dropped, never fatal. */
+function readProxyRouteMap(value: unknown): Record<string, ProxyRoute[]> {
+  const routes = createServiceKeyMap<ProxyRoute[]>();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return routes;
+  for (const [name, list] of Object.entries(value)) {
+    const parsed = readProxyRouteList(list);
+    if (parsed && parsed.length > 0) routes[name] = parsed;
+  }
+  return routes;
 }
 
 /** Copy a service-keyed map onto a null prototype; only array entries are kept. */

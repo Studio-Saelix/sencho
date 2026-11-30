@@ -18,6 +18,9 @@ const COMPOSE = `services:
     labels:
       io.sencho.url: https://app.example.com
       io.sencho.order: "\${WEB_ORDER:-20}"
+      traefik.enable: "true"
+      traefik.http.routers.web.rule: "Host(\`proxy.example.com\`)"
+      traefik.http.routers.web.tls: "true"
   api:
     image: nginx:alpine
     # List syntax, so the rendered list form is exercised end to end too.
@@ -26,6 +29,8 @@ const COMPOSE = `services:
       - io.sencho.url.docs=https://\${DOCS_HOST:-docs.example.com}/api
       - io.sencho.hidden=maybe
       - io.sencho.future=1
+      - dockflare.enable=true
+      - dockflare.hostname=api.example.com
   helper:
     image: nginx:alpine
     labels:
@@ -160,6 +165,28 @@ test.describe('io.sencho.* labels', () => {
     expect(senchoLabels.services.api.hidden).toBe(false);
     const states = Object.fromEntries(senchoLabels.entries.filter(e => e.service === 'api').map(e => [e.key, e.state]));
     expect(states).toMatchObject({ 'io.sencho.hidden': 'invalid', 'io.sencho.order': 'active', 'io.sencho.future': 'unsupported', 'io.sencho.url.docs': 'active' });
+  });
+
+  test('shows Traefik and DockFlare hosts as links on desktop and at phone width', async ({ page }) => {
+    await openStack(page);
+    // The proxy origin is not the io.sencho.url origin, so both links show.
+    const traefik = page.getByRole('link', { name: 'proxy.example.com' });
+    await expect(traefik).toHaveCount(1);
+    await expect(traefik).toHaveAttribute('href', 'https://proxy.example.com');
+    await expect(traefik).toHaveAttribute('title', 'Traefik route web: https://proxy.example.com');
+    const dockflare = page.getByRole('link', { name: 'api.example.com' });
+    await expect(dockflare).toHaveCount(1);
+    await expect(dockflare).toHaveAttribute('href', 'https://api.example.com');
+
+    // The phone reuses the same service links in the shared health pane. Setting
+    // the viewport switches the open stack to the mobile detail in place.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const healthTab = page.getByRole('tab', { name: 'Health' });
+    await expect(healthTab).toBeVisible();
+    await healthTab.click();
+    const phoneTraefik = page.getByRole('link', { name: 'proxy.example.com' });
+    await expect(phoneTraefik).toHaveCount(1);
+    await expect(phoneTraefik).toHaveAttribute('href', 'https://proxy.example.com');
   });
 
   test('the stack view lists services in label order and marks each label status', async ({ page }) => {

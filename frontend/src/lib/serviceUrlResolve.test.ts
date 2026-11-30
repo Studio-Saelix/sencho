@@ -830,6 +830,56 @@ describe('parseServiceUrlResponse', () => {
     expect(entry.ports.web).toEqual([{ host: '8080', proto: 'tcp' }]);
     expect(entry.networks).toEqual(['proxy']);
   });
+
+  it('reads proxy routes only from a ready response, dropping malformed entries', () => {
+    const entry = parseCurrent(1, 'web', true, {
+      renderable: true,
+      serviceUrls: {},
+      ports: {},
+      senchoLabels: { renderable: true, services: {}, entries: [] },
+      proxyRoutes: {
+        web: [{ provider: 'traefik', name: 'web', urls: ['https://app.example.com'], wildcards: [], unreadHosts: false }],
+        api: [{ provider: 'nginx', name: null, urls: ['https://unknown.example.com'], wildcards: [], unreadHosts: false }, 'not-a-route'],
+        broken: { not: 'a list' },
+        constructor: [{ provider: 'caddy', name: null, urls: [], wildcards: ['*.example.com'], unreadHosts: false }],
+      },
+    });
+    expect(entry.status).toBe('ready');
+    expect(entry.proxyRoutes?.web).toEqual([{
+      provider: 'traefik', name: 'web', urls: ['https://app.example.com'], wildcards: [], unreadHosts: false,
+    }]);
+    // An unknown provider is dropped; an inherited name is read as an own key.
+    expect(entry.proxyRoutes?.api).toBeUndefined();
+    expect(entry.proxyRoutes?.broken).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(entry.proxyRoutes, 'constructor')).toBe(true);
+    expect(serviceKeyGet(entry.proxyRoutes ?? {}, 'constructor')?.[0].wildcards).toEqual(['*.example.com']);
+  });
+
+  it('treats an absent or malformed proxyRoutes field as none, never an error', () => {
+    for (const proxyRoutes of [undefined, null, [], 'nope', { web: 'nope' }]) {
+      const entry = parseCurrent(1, 'web', true, {
+        renderable: true,
+        serviceUrls: {},
+        ports: {},
+        senchoLabels: { renderable: true, services: {}, entries: [] },
+        ...(proxyRoutes === undefined ? {} : { proxyRoutes }),
+      });
+      expect(entry.status).toBe('ready');
+      expect(entry.proxyRoutes).toEqual({});
+    }
+  });
+
+  it('does not carry proxy routes from an unrenderable response', () => {
+    const entry = parseServiceUrlResponse(1, 'web', true, {
+      renderable: false,
+      serviceUrls: {},
+      ports: {},
+      senchoLabels: { renderable: true, services: {}, entries: [] },
+      proxyRoutes: { web: [{ provider: 'traefik', name: 'web', urls: ['https://app.example.com'], wildcards: [], unreadHosts: false }] },
+    });
+    expect(entry.status).toBe('unavailable');
+    expect(entry.proxyRoutes).toBeUndefined();
+  });
 });
 
 describe('patchServiceUrlLabel', () => {
