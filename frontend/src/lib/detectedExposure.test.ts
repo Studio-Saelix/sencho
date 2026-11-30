@@ -161,6 +161,9 @@ describe('proofLine', () => {
       .toBe('partly undetermined: the running container and the Compose file disagree about the published ports.');
     expect(proofLine(detected({ paths: [broadPort], incomplete: ['some-future-reason'] as never })))
       .toBe('partly undetermined: the node reported a reason this version of Sencho does not recognize.');
+    // An inherited object key is not a reason word.
+    expect(proofLine(detected({ paths: [broadPort], incomplete: ['constructor'] as never })))
+      .toBe('partly undetermined: the node reported a reason this version of Sencho does not recognize.');
   });
 
   it('reads the reasons in a fixed order whatever order the node sends them', () => {

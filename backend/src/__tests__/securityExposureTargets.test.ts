@@ -13,10 +13,42 @@ import {
   IMAGE_EXPOSURE_CONTEXT_CAP,
   type ImageExposureContext,
 } from '../services/securityExposureTargets';
-import type { StackExposure } from '../services/preflight/exposure';
+import type { ExposureReason, StackExposure } from '../services/preflight/exposure';
 import type { ExposureContext } from '../services/network/exposureContext';
 import type { PostureTarget } from '../services/securityPosture';
-import { EXPOSURE_SETTLEMENT_CASES } from './fixtures/exposure-settlement-cases';
+import type { ServiceTunnelExposure } from '../services/network/tunnelDetection';
+import type { ProxyProvider } from '../services/network/proxyRoutes';
+import type { ExposureIntent } from '../services/network/types';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+
+interface SettlementCaseRow {
+  name: string;
+  exposureReason: ExposureReason;
+  proxy: { provider: ProxyProvider } | null;
+  tunnel: ServiceTunnelExposure | null;
+  intent: ExposureIntent | null;
+  settled: boolean;
+}
+
+/**
+ * The same rows the frontend test imports. Read from the repo at runtime rather
+ * than imported: the frontend image build copies only `frontend/`, so a
+ * cross-package module import would break it.
+ */
+function settlementCases(): SettlementCaseRow[] {
+  const candidates = [
+    path.resolve(process.cwd(), '../frontend/src/lib/__fixtures__/exposure-settlement-cases.json'),
+    path.resolve(process.cwd(), 'frontend/src/lib/__fixtures__/exposure-settlement-cases.json'),
+  ];
+  const file = candidates.find(candidate => existsSync(candidate));
+  if (file === undefined) throw new Error('Shared exposure settlement cases not found.');
+  const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  if (!Array.isArray(parsed)) throw new Error('Shared exposure settlement cases are not a list.');
+  return parsed as SettlementCaseRow[];
+}
+
+const EXPOSURE_SETTLEMENT_CASES = settlementCases();
 
 function exposure(stack: string, services: StackExposure['services']): StackExposure {
   return { stack, services, computedAt: 1 };

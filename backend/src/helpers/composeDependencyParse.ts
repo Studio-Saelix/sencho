@@ -1,6 +1,6 @@
 import YAML from 'yaml';
 import { cloudflaredCommandHints, tailscaleForwardFlags, type TailscaleForwardFlag } from '../services/network/tunnelDetection';
-import { disabledProxyProviders, proxyRoutesOf, type ProxyProvider } from '../services/network/proxyRoutes';
+import { proxyEnableSwitches, proxyRoutesOf, type ProxyProvider } from '../services/network/proxyRoutes';
 import { parseLabelEntries } from './senchoLabels';
 import { ComposeEnvFileError, expandComposeEnvTemplate, type ComposeEnvLookup } from '../utils/composeDotenv';
 import { containerPortRange, isDynamicHostPort, isFixedHostPort, normalizePortProtocol, splitShortPortSpec, type ContainerPortRange } from './composePortSpec';
@@ -109,8 +109,9 @@ export interface DeclaredService {
   /** Providers whose labels declare a route in this layer. Provider names only,
    *  never a host, so a merge can apply a later layer's `enable=false`. */
   proxyProviders?: ProxyProvider[];
-  /** Providers whose global enable switch this layer turns off. */
-  proxyDisabled?: ProxyProvider[];
+  /** Global proxy enable switches this layer sets, so the merge can apply the
+   *  last value for each provider. */
+  proxySwitches?: Partial<Record<ProxyProvider, boolean>>;
 }
 
 /** A top-level networks:/volumes: entry. */
@@ -625,7 +626,7 @@ export function parseComposeDependencies(
     const unresolvedDetection = needsInterpolation && detectionInputs.some(value => !expandsFully(value, lookup));
     const proxyLabels = parseLabelEntries(svc.labels);
     const proxyProviders = [...new Set(proxyRoutesOf(proxyLabels).map(route => route.provider))];
-    const proxyDisabled = disabledProxyProviders(proxyLabels);
+    const proxySwitches = proxyEnableSwitches(proxyLabels);
     services.push({
       name,
       dependsOn: collectKeys(svc.depends_on),
@@ -650,7 +651,7 @@ export function parseComposeDependencies(
       unresolvedDetection,
       restart: asString(svc.restart) ?? null,
       ...(proxyProviders.length > 0 ? { proxyRouted: true as const, proxyProviders } : {}),
-      ...(proxyDisabled.length > 0 ? { proxyDisabled } : {}),
+      ...(Object.keys(proxySwitches).length > 0 ? { proxySwitches } : {}),
     });
   }
 
@@ -688,6 +689,20 @@ function unionKeys(a: string[] | undefined, b: string[] | undefined): string[] {
  * `command`, `entrypoint`, and `TS_EXTRA_ARGS` replace when the later layer
  * declares them.
  */
+/**
+ * Whether a provider's merged switch leaves it on. Traefik is on unless a layer
+ * set `enable=false`; DockFlare is on only when a layer set `enable=true`;
+ * Caddy and Pangolin have no global switch.
+ */
+function proxyProviderEnabled(
+  provider: ProxyProvider,
+  switches: Partial<Record<ProxyProvider, boolean>>,
+): boolean {
+  if (provider === 'dockflare') return switches.dockflare === true;
+  if (provider === 'traefik') return switches.traefik !== false;
+  return true;
+}
+
 export function mergeDeclaredCompose(layers: DeclaredCompose[]): DeclaredCompose {
   const failed = layers.find(layer => layer.parseError);
   if (failed) return { services: [], networks: {}, volumes: {}, parseError: failed.parseError };
@@ -730,8 +745,11 @@ export function mergeDeclaredCompose(layers: DeclaredCompose[]): DeclaredCompose
       }
       const proxyProviders = new Set(prior.proxyProviders ?? []);
       for (const provider of svc.proxyProviders ?? []) proxyProviders.add(provider);
-      // A later layer's explicit enable=false cancels an earlier route.
-      for (const provider of svc.proxyDisabled ?? []) proxyProviders.delete(provider);
+      // The merged labels decide the switch, so an earlier `enable=false` still
+      // applies when a later layer adds routers, and a later `enable=true`
+      // re-enables a provider an earlier layer turned off.
+      const proxySwitches = { ...prior.proxySwitches, ...svc.proxySwitches };
+      const proxyRouted = [...proxyProviders].some(provider => proxyProviderEnabled(provider, proxySwitches));
       const merged: DeclaredService = {
         ...prior,
         dependsOn: unionKeys(prior.dependsOn, svc.dependsOn),
@@ -756,17 +774,16 @@ export function mergeDeclaredCompose(layers: DeclaredCompose[]): DeclaredCompose
         needsInterpolation: prior.needsInterpolation === true || svc.needsInterpolation === true,
         unresolvedDetection: prior.unresolvedDetection === true || svc.unresolvedDetection === true,
         restart: svc.restart ?? prior.restart,
-        // A route any layer declares counts, unless a later layer turns that
-        // provider off. Provider names only; no host is retained.
-        ...(proxyProviders.size > 0 ? { proxyRouted: true as const, proxyProviders: [...proxyProviders] } : {}),
-        // The merged layer set is not forwarded; the next merge reads only the
-        // incoming layer's switches, and `proxyProviders` already reflects them.
-        proxyDisabled: undefined,
+        // Provider names only, never a host. The route flag follows the merged
+        // switch state; the provider list survives so a later layer can turn it
+        // back on.
+        ...(proxyRouted ? { proxyRouted: true as const } : {}),
+        ...(proxyProviders.size > 0 ? { proxyProviders: [...proxyProviders] } : {}),
+        ...(Object.keys(proxySwitches).length > 0 ? { proxySwitches } : {}),
       };
-      if (proxyProviders.size === 0) {
-        delete merged.proxyRouted;
-        delete merged.proxyProviders;
-      }
+      if (!proxyRouted) delete merged.proxyRouted;
+      if (proxyProviders.size === 0) delete merged.proxyProviders;
+      if (Object.keys(proxySwitches).length === 0) delete merged.proxySwitches;
       byName.set(svc.name, merged);
     }
   }

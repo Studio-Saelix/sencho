@@ -51,7 +51,7 @@ const MAX_LABEL_LENGTH = 63;
  *  corrupt label from turning the tokenizer and the recursive parser into
  *  unbounded work; a longer rule is kept as a route with unread hosts. */
 const MAX_RULE_LENGTH = 4096;
-/** Parenthesis nesting the parser accepts; deeper rules are unread. */
+/** Nesting depth (parentheses and negation) the parser accepts; deeper rules are unread. */
 const MAX_RULE_DEPTH = 32;
 
 const PROVIDER_ORDER: readonly ProxyProvider[] = ['traefik', 'caddy', 'pangolin', 'dockflare'];
@@ -235,10 +235,18 @@ interface RuleMatcher {
 
 interface ParsedRule {
   matchers: RuleMatcher[];
-  /** A top-level `||` operand names no positive host, so the rule can match a
-   *  host Sencho cannot name even though another operand names one. */
-  unhostedBranch: boolean;
+  /** True when every request the rule matches names a host Sencho could link:
+   *  an AND is satisfied as soon as one operand names a host, while an OR needs
+   *  every branch to name one. */
+  namesHost: boolean;
 }
+
+interface ParseResult {
+  ok: boolean;
+  namesHost: boolean;
+}
+
+const PARSE_FAILED: ParseResult = { ok: false, namesHost: false };
 
 /** Recursive-descent parse of Traefik's v2/v3 rule syntax. Returns null for a
  *  rule it does not accept, so the caller keeps the route as unread. */
@@ -248,75 +256,76 @@ function parseRuleMatchers(rule: string): ParsedRule | null {
   const matchers: RuleMatcher[] = [];
   let position = 0;
   let depth = 0;
-  let unhostedBranch = false;
 
   const peek = (): RuleToken | undefined => tokens[position];
   const isOp = (value: RuleToken['value']): boolean => {
     const token = peek();
     return token?.kind === 'op' && token.value === value;
   };
-  const operandNamesHost = (start: number): boolean =>
-    matchers.slice(start).some(matcher => !matcher.negated && matcher.name === 'host' && matcher.args.length > 0);
 
-  function parseOr(): boolean {
-    if (depth >= MAX_RULE_DEPTH) return false;
-    const topLevel = depth === 0;
+  function parseOr(): ParseResult {
+    if (depth >= MAX_RULE_DEPTH) return PARSE_FAILED;
     depth += 1;
-    let start = matchers.length;
-    let ok = parseAnd();
-    let sawOr = false;
-    while (ok && isOp('||')) {
-      sawOr = true;
-      if (topLevel && !operandNamesHost(start)) unhostedBranch = true;
+    let result = parseAnd();
+    while (result.ok && isOp('||')) {
       position += 1;
-      start = matchers.length;
-      ok = parseAnd();
+      const next = parseAnd();
+      // An OR is fully named only when every branch names a host.
+      result = { ok: next.ok, namesHost: result.namesHost && next.namesHost };
     }
-    if (ok && sawOr && topLevel && !operandNamesHost(start)) unhostedBranch = true;
     depth -= 1;
-    return ok;
+    return result;
   }
 
-  function parseAnd(): boolean {
-    if (!parseUnary()) return false;
-    while (isOp('&&')) {
+  function parseAnd(): ParseResult {
+    let result = parseUnary();
+    while (result.ok && isOp('&&')) {
       position += 1;
-      if (!parseUnary()) return false;
+      const next = parseUnary();
+      // An AND is fully named as soon as one operand names a host.
+      result = { ok: next.ok, namesHost: result.namesHost || next.namesHost };
     }
-    return true;
+    return result;
   }
 
-  function parseUnary(): boolean {
+  function parseUnary(): ParseResult {
     if (isOp('!')) {
       position += 1;
+      if (depth >= MAX_RULE_DEPTH) return PARSE_FAILED;
+      depth += 1;
       const before = matchers.length;
-      if (!parseUnary()) return false;
+      const inner = parseUnary();
+      depth -= 1;
+      if (!inner.ok) return inner;
       for (let index = before; index < matchers.length; index += 1) {
         matchers[index] = { ...matchers[index], negated: !matchers[index].negated };
       }
-      return true;
+      // A negated matcher never guarantees a host: it can match hosts Sencho
+      // cannot name.
+      return { ok: true, namesHost: false };
     }
     if (isOp('(')) {
       position += 1;
-      if (!parseOr()) return false;
-      if (!isOp(')')) return false;
+      const inner = parseOr();
+      if (!inner.ok) return inner;
+      if (!isOp(')')) return PARSE_FAILED;
       position += 1;
-      return true;
+      return inner;
     }
     return parseMatcher();
   }
 
-  function parseMatcher(): boolean {
+  function parseMatcher(): ParseResult {
     const token = peek();
-    if (token?.kind !== 'ident') return false;
+    if (token?.kind !== 'ident') return PARSE_FAILED;
     position += 1;
-    if (!isOp('(')) return false;
+    if (!isOp('(')) return PARSE_FAILED;
     position += 1;
     const args: string[] = [];
     if (!isOp(')')) {
       for (;;) {
         const arg = peek();
-        if (arg?.kind !== 'string') return false;
+        if (arg?.kind !== 'string') return PARSE_FAILED;
         args.push(arg.value);
         position += 1;
         if (isOp(',')) {
@@ -326,14 +335,16 @@ function parseRuleMatchers(rule: string): ParsedRule | null {
         break;
       }
     }
-    if (!isOp(')')) return false;
+    if (!isOp(')')) return PARSE_FAILED;
     position += 1;
-    matchers.push({ name: token.value.toLowerCase(), args, negated: false });
-    return true;
+    const name = token.value.toLowerCase();
+    matchers.push({ name, args, negated: false });
+    return { ok: true, namesHost: name === 'host' && args.length > 0 };
   }
 
-  if (!parseOr() || position !== tokens.length) return null;
-  return { matchers, unhostedBranch };
+  const parsed = parseOr();
+  if (!parsed.ok || position !== tokens.length) return null;
+  return { matchers, namesHost: parsed.namesHost };
 }
 
 /** Hosts a Traefik rule names positively, and whether anything it matches has
@@ -344,15 +355,13 @@ function hostsFromTraefikRule(rule: string): { hosts: string[]; unread: boolean 
   if (parsed === null) return { hosts: [], unread: true };
   const hosts: string[] = [];
   let unread = false;
-  let namedHost = false;
   for (const matcher of parsed.matchers) {
     if (matcher.negated) continue;
     if (matcher.name === 'hostregexp') unread = true;
     if (matcher.name !== 'host') continue;
-    if (matcher.args.length > 0) namedHost = true;
     hosts.push(...matcher.args);
   }
-  return { hosts, unread: unread || !namedHost || parsed.unhostedBranch };
+  return { hosts, unread: unread || !parsed.namesHost };
 }
 
 function traefikScheme(router: TraefikRouter): Scheme {
@@ -609,20 +618,22 @@ export function proxyRoutesFromLabels(labels: unknown): ProxyRoute[] {
 }
 
 /**
- * Providers whose global enable switch these labels turn off. The node summary
- * merges authored layers without a render, so it needs to know that a later
- * `enable=false` cancels a route an earlier layer declared.
+ * The global enable switches these labels set, per provider, in the reader's
+ * own semantics: Traefik is on unless the value is `false`, DockFlare is on
+ * only for `true`. The node summary merges authored layers without a render, so
+ * it needs the switch value itself: a later `enable=false` cancels a route an
+ * earlier layer declared, and a later `enable=true` cancels an earlier off.
  */
-export function disabledProxyProviders(labels: ReadonlyMap<string, string>): ProxyProvider[] {
+export function proxyEnableSwitches(labels: ReadonlyMap<string, string>): Partial<Record<ProxyProvider, boolean>> {
   // Last value wins, as it does inside the readers.
-  const switchState = new Map<ProxyProvider, boolean>();
+  const switches: Partial<Record<ProxyProvider, boolean>> = {};
   for (const [key, value] of labels) {
-    const lower = key.trim().toLowerCase();
+    const lower = key.toLowerCase();
     const text = value.trim().toLowerCase();
-    if (lower === 'traefik.enable') switchState.set('traefik', text !== 'false');
-    else if (lower === 'dockflare.enable') switchState.set('dockflare', text === 'true');
+    if (lower === 'traefik.enable') switches.traefik = text !== 'false';
+    else if (lower === 'dockflare.enable') switches.dockflare = text === 'true';
   }
-  return [...switchState].filter(([, enabled]) => !enabled).map(([provider]) => provider);
+  return switches;
 }
 
 /** True when a label key names a reverse proxy's routing or enable setting.

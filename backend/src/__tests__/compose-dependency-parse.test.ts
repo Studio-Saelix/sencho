@@ -73,6 +73,22 @@ describe('parseComposeDependencies - reverse-proxy routes', () => {
     );
     expect(mergeDeclaredCompose([base, override]).services[0].proxyRouted).toBe(true);
   });
+
+  it('keeps an earlier layer\'s enable=false when a later layer adds routers', () => {
+    const base = parseComposeDependencies('services:\n  web:\n    image: nginx\n    labels:\n      - "traefik.enable=false"\n');
+    const override = parseComposeDependencies(
+      'services:\n  web:\n    labels:\n      - \'traefik.http.routers.web.rule=Host(`app.example.com`)\'\n',
+    );
+    expect(mergeDeclaredCompose([base, override]).services[0].proxyRouted).toBeUndefined();
+  });
+
+  it('lets a later layer re-enable a provider an earlier layer turned off', () => {
+    const base = parseComposeDependencies('services:\n  web:\n    image: nginx\n    labels:\n      - "traefik.enable=false"\n');
+    const override = parseComposeDependencies(
+      'services:\n  web:\n    labels:\n      - "traefik.enable=true"\n      - \'traefik.http.routers.web.rule=Host(`app.example.com`)\'\n',
+    );
+    expect(mergeDeclaredCompose([base, override]).services[0].proxyRouted).toBe(true);
+  });
 });
 
 describe('parseComposeDependencies - volumes', () => {

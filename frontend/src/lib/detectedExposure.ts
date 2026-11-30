@@ -54,9 +54,9 @@ const LEGACY_REASON_TEXT: Record<string, string> = {
  *  name this build does not know. Say what is certain rather than dropping the
  *  sentence. */
 function reasonText(reason: UndeterminedReason): string {
-  return (REASON_TEXT as Record<string, string | undefined>)[reason]
-    ?? LEGACY_REASON_TEXT[reason]
-    ?? 'the node reported a reason this version of Sencho does not recognize';
+  if (Object.hasOwn(REASON_TEXT, reason)) return REASON_TEXT[reason];
+  if (Object.hasOwn(LEGACY_REASON_TEXT, reason)) return LEGACY_REASON_TEXT[reason];
+  return 'the node reported a reason this version of Sencho does not recognize';
 }
 
 export interface ExposureChip {

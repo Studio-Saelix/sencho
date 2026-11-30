@@ -12,7 +12,7 @@ import {
 } from '../imagesTargeting';
 import type { ServiceTunnelExposure } from '@/types/networking';
 import type { ImageExposureContext, PostureTarget, ScanSummary } from '@/types/security';
-import { EXPOSURE_SETTLEMENT_CASES } from '../../../../../backend/src/__tests__/fixtures/exposure-settlement-cases';
+import { EXPOSURE_SETTLEMENT_CASES } from '../../../lib/__fixtures__/exposureSettlementCases';
 
 function summary(o: Partial<ScanSummary> & { image_ref?: string } = {}): ScanSummary {
   return {

@@ -73,6 +73,17 @@ describe('Traefik', () => {
     expect(route.unreadHosts).toBe(true);
   });
 
+  it('marks a nested OR branch with no host unread', () => {
+    for (const rule of [
+      'Host(`a.example.com`) || (Host(`b.example.com`) || PathPrefix(`/x`))',
+      '(Host(`a.example.com`) || PathPrefix(`/x`)) || Host(`b.example.com`)',
+    ]) {
+      const route = one({ 'traefik.http.routers.web.rule': rule });
+      expect(route.urls, rule).toEqual(['http://a.example.com', 'http://b.example.com']);
+      expect(route.unreadHosts, rule).toBe(true);
+    }
+  });
+
   it('marks a zero-argument Host unread', () => {
     const route = one({ 'traefik.http.routers.web.rule': 'Host()' });
     expect(route.urls).toEqual([]);
@@ -353,7 +364,7 @@ describe('label forms and safety', () => {
     expect(found[0].name).toBe('__proto__');
   });
 
-  it('keeps the last four origins and marks the overflow', () => {
+  it('keeps the first four origins and marks the overflow', () => {
     const hosts = Array.from({ length: 6 }, (_, index) => `h${index}.example.com`).map(host => `\`${host}\``).join(', ');
     const route = one({ 'traefik.http.routers.many.rule': `Host(${hosts})` });
     expect(route.urls).toHaveLength(4);
@@ -361,7 +372,7 @@ describe('label forms and safety', () => {
     expect(route.unreadHosts).toBe(true);
   });
 
-  it('keeps the last four wildcards and marks the overflow', () => {
+  it('keeps the first four wildcards and marks the overflow', () => {
     const wildcards = Array.from({ length: 6 }, (_, index) => `\`*.w${index}.example.com\``).join(', ');
     const route = one({ 'traefik.http.routers.wild.rule': `Host(${wildcards})` });
     expect(route.wildcards).toHaveLength(4);
