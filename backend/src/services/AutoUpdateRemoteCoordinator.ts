@@ -7,11 +7,18 @@ import { safeRemoteFetch } from '../utils/outboundTarget';
 import { LicenseService } from './LicenseService';
 import { PROXY_TIER_HEADER } from './license-headers';
 import { prepareOutboundRegistryDeliveryBody, throwRegistryDeliveryRefusal } from '../helpers/registryDeliveryOutbound';
-import { createAutoUpdateDigestGateState, recordAutoUpdateImageCheck, messageWhenNoDigestUpdate, messageWhenDigestApplyBlockedByCheckErrors } from '../helpers/autoUpdateDigestGate';
+import { alsoPullsNote, evaluateAutoUpdateTrigger, messageWhenNoDigestUpdate, messageWhenDigestApplyBlockedByCheckErrors } from '../helpers/autoUpdateDigestGate';
+import { directivesFromFacts } from './updateDetectionDirectives';
+import type { RemoteImageUpdateFactsOptions } from './remoteImageUpdateClient';
 import { awaitHubPostUpdateVerification, type HubVerificationTransport } from './hubPostUpdateVerification';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
-import { SENCHO_LABEL_POLICY_CAPABILITY, SENCHO_UPDATE_LABEL } from '../helpers/senchoLabels';
+import {
+  SENCHO_CHECKED_CANDIDATE_DIGEST_CAPABILITY,
+  SENCHO_LABEL_DETECTION_CAPABILITY,
+  SENCHO_LABEL_POLICY_CAPABILITY,
+  SENCHO_UPDATE_LABEL,
+} from '../helpers/senchoLabels';
 import { buildSystemPolicyGateOptions, remoteCandidateGateRefusal } from '../helpers/policyGate';
 import {
   describePolicySkip,
@@ -21,7 +28,7 @@ import {
 } from './updatePolicy';
 
 export interface RemoteAutoUpdateScanner extends HubVerificationTransport {
-  inspectRemoteStack(nodeId: number, stack: string, signal: AbortSignal): Promise<{
+  inspectRemoteStack(nodeId: number, stack: string, signal: AbortSignal, options?: RemoteImageUpdateFactsOptions): Promise<{
     facts: ImageUpdateStackFacts;
     imageResults: Map<string, ImageCheckResult>;
   }>;
@@ -47,6 +54,8 @@ interface CheckedResult {
   healthGateId: string | null;
   /** Why the target's Docker endpoint guard refused the update, on a `rejected` result. */
   endpointRefusal?: string;
+  /** Why the target refused the update while a data restore overwrites what it reads, on a `rejected` result. */
+  dataRestoreRefusal?: string;
   /** The target's decision, on an `update_policy_skipped` result. Re-validated, never trusted raw. */
   updatePolicy?: RemoteUpdatePolicy;
 }
@@ -63,6 +72,9 @@ function checkedResult(value: unknown, stack: string): CheckedResult | null {
   const endpointRefusal = body.result === 'rejected' && typeof body.endpointRefusal === 'string'
     ? body.endpointRefusal.replace(/\s+/g, ' ').trim().slice(0, ENDPOINT_REFUSAL_MAX_LENGTH)
     : '';
+  const dataRestoreRefusal = body.result === 'rejected' && body.code === 'data_restore' && typeof body.error === 'string'
+    ? body.error.replace(/\s+/g, ' ').trim().slice(0, ENDPOINT_REFUSAL_MAX_LENGTH)
+    : '';
   // The target's decision is rebuilt field by field. A skip that cannot be read
   // is an unconfirmed outcome, so the whole envelope is refused.
   const updatePolicy = body.updatePolicy === undefined ? undefined : readRemoteUpdatePolicy(body.updatePolicy);
@@ -72,6 +84,7 @@ function checkedResult(value: unknown, stack: string): CheckedResult | null {
   return {
     contractVersion: 1, stack, applied: body.applied, result: body.result as CheckedResult['result'], healthGateId: body.healthGateId,
     ...(endpointRefusal ? { endpointRefusal } : {}),
+    ...(dataRestoreRefusal ? { dataRestoreRefusal } : {}),
     ...(updatePolicy ? { updatePolicy } : {}),
   };
 }
@@ -110,10 +123,15 @@ export class AutoUpdateRemoteCoordinator {
     const stacks = [...new Set(selected)];
     await input.caller.authorizeAll(input.nodeId, stacks);
     if (!ImageUpdateService.isChecksEnabled()) return { handled: true, result: 'Image update detection is disabled for this node; skipped.' };
+    // The pre-flight verifies every image it would pull, so the target is asked
+    // for its detection labels and still probes every image.
+    const detection = meta.meta.capabilities.includes(SENCHO_LABEL_DETECTION_CAPABILITY);
+    const digestCandidates = detection
+      && meta.meta.capabilities.includes(SENCHO_CHECKED_CANDIDATE_DIGEST_CAPABILITY);
     const results: string[] = [];
     for (const stack of stacks) {
       try {
-        results.push(await this.executeStack(input, stack));
+        results.push(await this.executeStack(input, stack, detection, digestCandidates));
       } catch (error) {
         console.error(
           `[AutoUpdateCoordinator] Remote stack update failed for ${sanitizeForLog(stack)}:`,
@@ -163,7 +181,12 @@ export class AutoUpdateRemoteCoordinator {
       .join('\n');
   }
 
-  private async executeStack(input: RemoteAutoUpdateInput, stack: string): Promise<string> {
+  private async executeStack(
+    input: RemoteAutoUpdateInput,
+    stack: string,
+    detection: boolean,
+    digestCandidates: boolean,
+  ): Promise<string> {
     // The target's own gate decides the candidate when its build can see one. A
     // build that cannot is a different decision, and it is the hub's to make:
     // there is nobody on the target to ask. Checking here, before the forward,
@@ -178,7 +201,7 @@ export class AutoUpdateRemoteCoordinator {
     );
     if (candidateRefusal) return `Stack "${stack}": ${candidateRefusal}`;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const prepared = await this.prepare(input, stack);
+      const prepared = await this.prepare(input, stack, detection, digestCandidates);
       if ('message' in prepared) return prepared.message;
       const target = NodeRegistry.getInstance().getProxyTarget(input.nodeId);
       if (!target) throw new Error('Remote target is unavailable');
@@ -200,6 +223,7 @@ export class AutoUpdateRemoteCoordinator {
       }
       // A refusal fails the run for this stack, with the target's reason, so it is not mistaken for a skipped update.
       if (result.endpointRefusal) return `Stack "${stack}" failed: ${result.endpointRefusal}`;
+      if (result.dataRestoreRefusal) return `Stack "${stack}" failed: ${result.dataRestoreRefusal}`;
       // A declared policy is an outcome, not a failure, and the target's own
       // reason is relayed so a local and a remote run read the same.
       if (result.result === 'update_policy_skipped') {
@@ -209,30 +233,55 @@ export class AutoUpdateRemoteCoordinator {
       const verification = await awaitHubPostUpdateVerification({
         nodeId: input.nodeId, stack, targetResponse: { status: response.status, body: result }, caller: 'coordinator', transport: input.scanner,
       });
-      const message = `Stack "${stack}": updated (${prepared.images.join(', ')}).`;
+      const message = `Stack "${stack}": updated (${prepared.images.join(', ')}).${prepared.alsoPulls}`;
       return verification.detail ? `${message} ${verification.detail}` : message;
     }
     throw new Error('Automatic update observation retry exhausted');
   }
 
-  private async prepare(input: RemoteAutoUpdateInput, stack: string): Promise<{ message: string } | { body: Record<string, unknown>; images: string[] }> {
+  private async prepare(
+    input: RemoteAutoUpdateInput,
+    stack: string,
+    detection: boolean,
+    digestCandidates: boolean,
+  ): Promise<{ message: string } | { body: Record<string, unknown>; images: string[]; alsoPulls: string }> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => { controller.abort(); reject(new Error('Automatic update preparation timed out')); }, 90_000);
     });
-    const work = async (): Promise<{ message: string } | { body: Record<string, unknown>; images: string[] }> => {
-      const { facts, imageResults } = await input.scanner.inspectRemoteStack(input.nodeId, stack, controller.signal);
+    const work = async (): Promise<{ message: string } | { body: Record<string, unknown>; images: string[]; alsoPulls: string }> => {
+      const { facts, imageResults } = await input.scanner.inspectRemoteStack(
+        input.nodeId, stack, controller.signal, detection ? { detection: true, probeAll: true } : undefined,
+      );
       if (controller.signal.aborted) throw new Error('Automatic update preparation aborted');
       if (!facts.model.renderable || facts.name !== stack || facts.images.length > IMAGE_UPDATE_FACTS_IMAGE_LIMIT) {
         return { message: `Stack "${stack}": image facts are incomplete; skipped auto-update.` };
       }
-      const gate = createAutoUpdateDigestGateState();
-      for (const image of facts.images) {
-        const result = imageResults.get(image.ref);
-        if (!result) gate.checkErrors.push('Update check incomplete');
-        else recordAutoUpdateImageCheck(gate, image.ref, result);
+      const owners = new Map<string, string[]>();
+      for (const service of facts.services) {
+        // A build-backed service is built, not pulled by a build-aware update.
+        if (service.hasBuild) continue;
+        for (const ref of new Set([...(service.declaredImage ? [service.declaredImage] : []), ...service.runtimeImages])) {
+          owners.set(ref, [...(owners.get(ref) ?? []), service.name]);
+        }
       }
+      const triggerImages = facts.images.flatMap(image => {
+        const refOwners = owners.get(image.ref);
+        if (refOwners) return [{ ref: image.ref, owners: refOwners.slice().sort() }];
+        // No owner recorded: the ref still counts, unless every service that
+        // uses it builds its image and a build-aware update never pulls it.
+        const using = facts.services.filter(service =>
+          service.declaredImage === image.ref || service.runtimeImages.includes(image.ref));
+        return using.length > 0 && using.every(service => service.hasBuild)
+          ? [] : [{ ref: image.ref, owners: [] }];
+      });
+      const gate = await evaluateAutoUpdateTrigger(
+        triggerImages,
+        directivesFromFacts(facts),
+        async ref => imageResults.get(ref) ?? null,
+        { buildServices: facts.services.filter(service => service.hasBuild).map(service => service.name) },
+      );
       if (!gate.hasDigestUpdate) return { message: messageWhenNoDigestUpdate(stack, gate, facts.images.length) };
       const blocked = messageWhenDigestApplyBlockedByCheckErrors(stack, gate);
       if (blocked) return { message: blocked };
@@ -242,6 +291,13 @@ export class AutoUpdateRemoteCoordinator {
           contractVersion: 1,
           stack,
           digestUpdateImages: gate.updatedImages,
+          // A target that evaluates the labels can enforce a digest ignore
+          // under its lock without holding the hub's registry credentials.
+          ...(digestCandidates ? {
+            digestCandidates: Object.fromEntries(gate.updatedImages.map(ref => [
+              ref, imageResults.get(ref)?.detection?.candidateDigest ?? null,
+            ])),
+          } : {}),
           observationToken: facts.observationToken,
           // The trigger travels with the request so a remote run is recorded as
           // the scheduled or automatic run it actually was.
@@ -251,7 +307,7 @@ export class AutoUpdateRemoteCoordinator {
       });
       if (!augmented.ok) throwRegistryDeliveryRefusal(augmented);
       if (controller.signal.aborted) throw new Error('Automatic update preparation aborted');
-      return { body: augmented.body, images: gate.updatedImages };
+      return { body: augmented.body, images: gate.updatedImages, alsoPulls: alsoPullsNote(gate) };
     };
     try { return await Promise.race([work(), deadline]); }
     finally { clearTimeout(timer); }

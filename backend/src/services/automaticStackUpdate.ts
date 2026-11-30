@@ -3,6 +3,7 @@ import { describePolicyBlock, verifyPulledCandidates } from '../helpers/policyGa
 import { StackOpLockService, stackOpSkipMessage } from './StackOpLockService';
 import { StackUpdateOrchestrator } from './StackUpdateOrchestrator';
 import { ComposeService } from './ComposeService';
+import { FileSystemService } from './FileSystemService';
 import { HealthGateService } from './HealthGateService';
 import { StackUpdateRecoveryService } from './StackUpdateRecoveryService';
 import { ImageUpdateService, UPDATE_VERIFICATION_INCOMPLETE_WARNING } from './ImageUpdateService';
@@ -28,6 +29,13 @@ export interface AutomaticStackUpdateInput {
   policyOptions: PolicyEnforcementOptions;
   verificationOwner: 'hub_authority' | 'target_local';
   observation?: { verify: () => Promise<void>; consume: () => Promise<void> };
+  /**
+   * Re-evaluates the trigger under the stack lock, immediately before Compose.
+   * Returns why the update must not run, or null to proceed. The local API
+   * route uses it; the scheduler calls the same revalidation directly because
+   * it owns its lock.
+   */
+  revalidateTrigger?: () => Promise<string | null>;
   /** Defaults to `automatic`; a scheduled run carries `scheduled` so the two never blur. */
   trigger?: AutomaticUpdateTrigger;
 }
@@ -56,6 +64,11 @@ export async function applyAutomaticStackUpdate(input: AutomaticStackUpdateInput
       const updatePolicy = await resolveUpdatePolicy(nodeId, {
         stack: stackName, target: { scope: 'stack' }, trigger,
       });
+      // A compose file a data restore is swapping does not render: the fence
+      // answers before the skip is recorded, leaving the observation unspent.
+      if (updatePolicy.evaluation === 'unrenderable') {
+        await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
+      }
       if (updatePolicy.decision !== 'allow') {
         recordUpdatePolicyDecision(nodeId, updatePolicy, input.policyOptions.actor ?? null);
         return {
@@ -66,6 +79,10 @@ export async function applyAutomaticStackUpdate(input: AutomaticStackUpdateInput
           updatePolicy: toUpdatePolicyWire(updatePolicy),
         };
       }
+      // A compose file a data restore is overwriting refuses the update. Asked
+      // before the gate and before the observation is spent, so the refusal
+      // records no scan and leaves the observation for a later attempt.
+      await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
       await input.observation?.verify();
       // An automatic update runs without a person present and pulls every
       // pullable service, so the gate evaluates the registry image and holds it
@@ -95,11 +112,20 @@ export async function applyAutomaticStackUpdate(input: AutomaticStackUpdateInput
       // Before the observation is spent: a refused update leaves it usable for a
       // later attempt, and the caller is told why instead of seeing a failure.
       const endpointRefusal = await ComposeService.getInstance(nodeId).evaluateDockerEndpoint(stackName, { kind: 'update' });
+      // A compose file a data restore is swapping does not render: the fence answers.
+      if (endpointRefusal?.renderFailed) await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
       if (endpointRefusal) {
         return {
           result: 'rejected' as const, applied: false, healthGateId: null,
           message: `Stack "${stackName}": ${endpointRefusal.message}`, endpointRefusal: endpointRefusal.message,
         };
+      }
+      // Last point before mutation: the labels that justified this run could
+      // have changed while the run waited for the lock. A suppressed trigger
+      // leaves Compose uncalled and the observation unspent.
+      const triggerRefusal = await input.revalidateTrigger?.();
+      if (triggerRefusal) {
+        return { result: 'rejected' as const, applied: false, healthGateId: null, message: triggerRefusal };
       }
       await input.observation?.consume();
       const mutation = await StackUpdateOrchestrator.getInstance().execute(
@@ -130,7 +156,7 @@ async function finishAutomaticUpdate(input: AutomaticStackUpdateInput, healthGat
   let recheckWarning: string | undefined;
   if (input.verificationOwner === 'target_local') {
     try {
-      const recheck = await ImageUpdateService.getInstance().recheckStack(nodeId, stackName);
+      const recheck = await ImageUpdateService.getInstance().recheckStack(nodeId, stackName, { verification: true });
       recheckWarning = recheck.warning ?? undefined;
     } catch (error) {
       console.warn('[AutoUpdate] Post-update verification failed for %s:', sanitizeForLog(stackName), error);

@@ -2,6 +2,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import type Docker from 'dockerode';
 import { parse as parseYaml } from 'yaml';
 import WebSocket from 'ws';
 import DockerController from './DockerController';
@@ -19,7 +20,7 @@ import { recordRegistryDeliveryEvent } from '../helpers/registryDeliveryEvidence
 import { resolveRegistryAuthAtSeam } from '../helpers/registryDeliverySeam';
 import { DriftLedgerService } from './DriftLedgerService';
 import SelfIdentityService from './SelfIdentityService';
-import { parseEffectiveModel, type EffectiveModel } from './preflight/effectiveModel';
+import { parseEffectiveModel, type EffectiveModel, type EffResource } from './preflight/effectiveModel';
 import {
   RecoveryVolumeProtectedError,
   recoveryVolumeNamesIn,
@@ -46,7 +47,7 @@ import {
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
-import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
+import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { randomUUID } from 'crypto';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
@@ -58,6 +59,14 @@ import {
   type DeployInvocationContext,
 } from './network/missingExternalNetworksError';
 import { digestPinsOverlayYaml, type DigestPinsMap } from './gitops/digestPins';
+import {
+  admitComposeProcess,
+  prepareComposeAdmission,
+  refuseIfComposeArgvFenced,
+  spawnUnderLease,
+  type FsWorkLeaseLike,
+} from '../helpers/composeArgvFence';
+import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { DIGEST_PIN_TEMP_PREFIX } from '../helpers/digestPinTempDir';
 import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
 import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
@@ -95,6 +104,21 @@ import {
 import { withTimeout } from '../utils/withTimeout';
 import type { NotificationCategory } from './NotificationService';
 import type { DeployCandidateVerification } from '../helpers/policyGate';
+import {
+  SECRET_VOLUME_LABEL,
+  SecretVolumeProtectedError,
+  isReservedSecretVolumeName,
+  secretVolumeNames,
+} from '../helpers/secretVolume';
+import {
+  evaluateSecretVolumeUse,
+  isSecretVolumeExemptKind,
+  modelReferencesContainers,
+  secretVolumeUnverifiedMessage,
+  secretVolumeUseRefusalMessage,
+  type SecretConsumerContainer,
+  type SecretVolumeNodeFacts,
+} from './preflight/secretVolumeUse';
 
 /** True when a generation capture recorded an invocation object (prefix may be empty). */
 function hasUsableCapturedInvocation(
@@ -176,10 +200,11 @@ async function compensateOrSwallow(
   try {
     return await compensate();
   } catch (compError) {
-    // The Docker endpoint guard refused the recovery up before it ran: the
-    // failed operation's own error is what the caller must see, with the reason
-    // the rollback did not happen.
-    if (compError instanceof DockerEndpointProtectedError) {
+    // The Docker endpoint guard, or a data restore's fence on a compose file
+    // the recovery up names, refused that up before Compose ran: the failed
+    // operation's own error is what the caller must see, with the reason the
+    // rollback did not happen.
+    if (compError instanceof DockerEndpointProtectedError || isDataRestoreFenceError(compError)) {
       onRefused?.(compError.message);
       return false;
     }
@@ -215,6 +240,31 @@ function renderErrorLine(stderr: string): string {
   const lines = stderr.split('\n').map(line => line.trim()).filter(Boolean);
   const isWarning = (line: string) => /level=warning|^warn/i.test(line);
   return (lines.find(line => !isWarning(line)) ?? lines[0] ?? '').slice(0, 300);
+}
+
+/** What `renderConfig` answers for one render. */
+type RenderOutcome = {
+  rendered: string | null;
+  stderr: string;
+  code: number | null;
+  timedOut: boolean;
+  withheld?: boolean;
+  refusal?: string;
+};
+
+/**
+ * One `docker compose config` render shared by the guards of one operation.
+ * The first caller spawns it; every later caller reads the same outcome, so
+ * adding a guard to an entry point costs no second render.
+ */
+export type SharedRender = () => Promise<RenderOutcome>;
+
+/** Why a render produced no model, in words safe to show (Compose diagnostics of an overlay are withheld). */
+function renderFailureReason(result: RenderOutcome): string {
+  return result.refusal ? result.refusal
+    : result.timedOut ? 'docker compose config timed out'
+      : result.withheld ? 'docker compose config failed; its diagnostics are withheld'
+        : renderErrorLine(result.stderr) || `docker compose config exited with code ${result.code ?? 'unknown'}`;
 }
 
 function getComposeStallTimeoutMs(): number {
@@ -283,6 +333,116 @@ export type GitOpsDeployHandle = {
   failed: (failureClass: 'pre_mutation' | 'post_mutation') => void;
 };
 
+/** The project a `down --volumes` acts on, as the guard needs it. */
+interface DownProject {
+  /** The project name Compose runs the down under. */
+  projectName: string;
+  /** The services the rendered project enables. */
+  services: ReadonlySet<string>;
+  /** Whether the down lists one-off `run` containers (`--remove-orphans` does). */
+  removesOneOffs: boolean;
+}
+
+interface SecretMount {
+  name: string;
+  destination: string;
+}
+
+/**
+ * The label Docker puts on a volume it created for a mount that named none.
+ * Removing a container with its volumes deletes only such anonymous volumes;
+ * a volume created by name is kept.
+ */
+const DOCKER_ANONYMOUS_VOLUME_LABEL = 'com.docker.volume.anonymous';
+
+/** Docker names an anonymous volume with a random 64-hex id. */
+const DOCKER_ANONYMOUS_VOLUME_NAME = /^[0-9a-f]{64}$/;
+
+/** Compose's container labels the teardown and hook checks read. */
+const COMPOSE_SERVICE_LABEL = 'com.docker.compose.service';
+const COMPOSE_CONFIG_HASH_LABEL = 'com.docker.compose.config-hash';
+const COMPOSE_ONEOFF_LABEL = 'com.docker.compose.oneoff';
+const COMPOSE_HOOK_LABEL = 'com.docker.compose.hook';
+const COMPOSE_PRE_START_HOOK = 'pre_start';
+
+/**
+ * True when a secret volume could be one Docker created anonymously, the only
+ * kind removing a container with its volumes deletes.
+ *
+ * The automatic label proves anonymity, but its absence proves nothing: Docker
+ * daemons before the label existed created anonymous volumes with no labels at
+ * all, and an upgrade preserves the stored metadata. Those volumes keep the
+ * 64-hex name Docker generated for them, so a volume without the label stays a
+ * candidate when its name has that shape. A volume created by name is never
+ * removed with a container; the mount provenance check then clears a genuine
+ * named 64-hex volume.
+ */
+function couldBeAnonymousVolume(
+  name: string,
+  labelsByName: ReadonlyMap<string, Record<string, string> | null>,
+): boolean {
+  const labels = labelsByName.get(name);
+  if (labels && Object.prototype.hasOwnProperty.call(labels, DOCKER_ANONYMOUS_VOLUME_LABEL)) return true;
+  return DOCKER_ANONYMOUS_VOLUME_NAME.test(name);
+}
+
+/** True for a retained `pre_start` hook runner, which Compose removes apart from the service containers. */
+function isPreStartHookContainer(labels: Record<string, string> | undefined): boolean {
+  return labels?.[COMPOSE_HOOK_LABEL] === COMPOSE_PRE_START_HOOK;
+}
+
+/**
+ * Whether Compose's `down --volumes` removes an ordinary container of the
+ * project with its volumes. Compose lists those containers by a present
+ * config-hash label and, for a plain down, by `oneoff=False`; a one-off is
+ * listed only when `--remove-orphans` is in effect. Orphans are left alone, or,
+ * with `--remove-orphans`, removed but with their volumes kept.
+ */
+function downRemovesWithVolumes(labels: Record<string, string> | undefined, project: DownProject): boolean {
+  // A hook runner and any container Compose did not create lack the hash and
+  // are invisible to the per-service teardown.
+  if (!labels?.[COMPOSE_CONFIG_HASH_LABEL]) return false;
+  const service = labels[COMPOSE_SERVICE_LABEL];
+  if (!service || !project.services.has(service)) return false;
+  return project.removesOneOffs || labels[COMPOSE_ONEOFF_LABEL] === 'False';
+}
+
+/**
+ * Compose reads `COMPOSE_REMOVE_ORPHANS` as the default of `down
+ * --remove-orphans`, with the same loose boolean parsing as its other flags.
+ * A down Sencho runs must model the value its child will actually get, or the
+ * guard and the command disagree about which one-offs are removed.
+ */
+function envEnablesRemoveOrphans(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env.COMPOSE_REMOVE_ORPHANS ?? '').trim().toLowerCase();
+  // strconv.ParseBool plus Compose's own "y".
+  return raw === 'y' || raw === '1' || raw === 't' || raw === 'true';
+}
+
+/** Which retained `pre_start` hook containers an operation removes with their volumes. */
+type HookCleanupScope =
+  | { kind: 'teardown' }
+  | { kind: 'project-up' }
+  | { kind: 'up'; services: ReadonlySet<string> };
+
+/** True when `container`'s own create spec names `mount`'s volume at its path (a `volume` mount or a bind entry). */
+function specNamesMount(container: Docker.ContainerInspectInfo, mount: SecretMount): boolean {
+  const specMounts = container.HostConfig?.Mounts ?? [];
+  const binds = container.HostConfig?.Binds ?? [];
+  return specMounts.some((spec) => spec.Type === 'volume' && spec.Source === mount.name && samePath(spec.Target) === mount.destination)
+    || binds.some((bind) => {
+      const [source, target] = bind.split(':');
+      return source === mount.name && samePath(target) === mount.destination;
+    });
+}
+
+/** A container path as Docker reports it: `/token/` and `//token` are `/token`. */
+function samePath(value: string | undefined): string {
+  if (!value) return '';
+  const normalized = path.posix.normalize(value);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+}
+
 export class ComposeService {
   private baseDir: string;
   private nodeId: number;
@@ -330,6 +490,7 @@ export class ComposeService {
     stackName: string,
     mutation: EndpointMutation,
     stackDirOverride?: string,
+    render: SharedRender = this.sharedRender(stackName, stackDirOverride),
   ): Promise<DockerEndpointRefusal | null> {
     return evaluateDockerEndpointGuard({
       nodeId: this.nodeId,
@@ -337,16 +498,12 @@ export class ComposeService {
       mutation,
       probes: {
         renderConfig: async () => {
-          const result = await this.renderConfig(stackName, stackDirOverride ? { stackDirOverride } : undefined);
+          const result = await render();
           if (result.rendered) return result.rendered;
           // The guard refuses what it cannot see, so say why the render failed. The
           // diagnostics are withheld for an overlay render (they quote secrets);
           // Sencho's own refusal names the file and the reason, so it is safe.
-          const why = result.refusal ? result.refusal
-            : result.timedOut ? 'docker compose config timed out'
-              : result.withheld ? 'docker compose config failed; its diagnostics are withheld'
-                : renderErrorLine(result.stderr) || `docker compose config exited with code ${result.code ?? 'unknown'}`;
-          throw new Error(why);
+          throw new Error(renderFailureReason(result));
         },
         configHash: (service) => this.composeConfigHash(stackName, service, stackDirOverride),
         localImage: (imageRef) => this.localImageLookup(imageRef),
@@ -359,11 +516,15 @@ export class ComposeService {
     stackName: string,
     mutation: EndpointMutation,
     stackDirOverride?: string,
+    render?: SharedRender,
   ): Promise<void> {
     let refusal: DockerEndpointRefusal | null;
     try {
-      refusal = await this.evaluateDockerEndpoint(stackName, mutation, stackDirOverride);
+      refusal = await this.evaluateDockerEndpoint(stackName, mutation, stackDirOverride, render);
     } catch (error) {
+      // The guard's `config --hash` was refused by a data restore's fence
+      // before Compose ran: the fence answers, not the guard.
+      if (isDataRestoreFenceError(error)) throw error;
       // A guard that cannot run is not a pass. Raised as a refusal so callers
       // that tolerate other teardown failures (delete, template rollback) keep
       // the stack's files and records.
@@ -375,6 +536,282 @@ export class ComposeService {
       });
     }
     if (refusal) throw new DockerEndpointProtectedError(refusal);
+  }
+
+  /** A memoized render of the stack's authored model, for a caller that runs several checks on one operation. */
+  public createSharedRender(stackName: string): SharedRender {
+    return this.sharedRender(stackName);
+  }
+
+  /**
+   * A memoized render for one operation: the stack's authored model, its
+   * overlay, or the exact global flags of a rebuilt invocation (`composePrefix`).
+   */
+  private sharedRender(stackName: string, stackDirOverride?: string, composePrefix?: string[]): SharedRender {
+    let pending: Promise<RenderOutcome> | null = null;
+    const opts = composePrefix
+      ? { stackDirOverride, composePrefix }
+      : stackDirOverride ? { stackDirOverride } : undefined;
+    return () => (pending ??= this.renderConfig(stackName, opts));
+  }
+
+  /**
+   * The refusal when the model this operation will run reaches a volume that
+   * holds a secret Sencho keeps on this node, else null. See
+   * `preflight/secretVolumeUse.ts` for what counts. The stack Sencho recorded
+   * as the secret's consumer is exempt. A render or Docker read that fails is
+   * a refusal, because what cannot be seen cannot be promised. The labels
+   * dry-run preview calls this too, so the preview answers what the run will.
+   */
+  public async evaluateSecretVolumeUse(
+    stackName: string,
+    render: SharedRender = this.sharedRender(stackName),
+  ): Promise<string | null> {
+    try {
+      // Same scope as the Docker endpoint guard: a remote node's operation runs
+      // on that node, which applies this check itself.
+      if (NodeRegistry.getInstance().getNode(this.nodeId)?.type === 'remote') return null;
+      if (isSecretVolumeExemptKind(DatabaseService.getInstance().getManagedStackKind(stackName))) return null;
+      const result = await render();
+      if (result.rendered === null) return secretVolumeUnverifiedMessage(stackName, renderFailureReason(result));
+      const parsed: unknown = JSON.parse(result.rendered);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return secretVolumeUnverifiedMessage(stackName, 'the rendered configuration is not a model');
+      }
+      const model = parseEffectiveModel(parsed, stackName);
+      const findings = evaluateSecretVolumeUse(model, await this.secretVolumeNodeFacts(model));
+      return findings.length > 0 ? secretVolumeUseRefusalMessage(stackName, findings) : null;
+    } catch (error) {
+      console.error('[ComposeService] Secret volume check failed for %s:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return secretVolumeUnverifiedMessage(stackName, getErrorMessage(error, 'check failed'));
+    }
+  }
+
+  private async assertNoSecretVolumeUse(stackName: string, render?: SharedRender): Promise<void> {
+    const refusal = await this.evaluateSecretVolumeUse(stackName, render);
+    if (refusal) throw new SecretVolumeProtectedError(refusal);
+  }
+
+  /**
+   * The refusal when the operation would remove a retained `pre_start` hook
+   * container together with a secret volume it mounts anonymously, else null.
+   *
+   * The bundled Compose keeps a failed hook container for inspection and
+   * removes it later with `RemoveVolumes: true`: `down` sweeps every hook of
+   * the project whatever `--volumes` says, and `up` purges the hooks of a
+   * service that has no running replica to survive the plan, then removes each
+   * runner after a successful hook. A hook inherits its service container's
+   * mounts, so a secret volume the service mounts anonymously reaches the hook
+   * too, and the hook's volume removal deletes it.
+   *
+   * A teardown sweeps every hook in the project, including one whose service
+   * retired or was disabled. An up only checks the enabled services it visits:
+   * a hook of a service outside the model is an orphan, removed without its
+   * volumes. The check is deliberately conservative for up: a retained hook
+   * is refused even when a running replica might survive, because Compose can
+   * still recreate that replica and purge the hook.
+   */
+  public async evaluateHookVolumeCleanup(
+    stackName: string,
+    cleanup: HookCleanupScope,
+    render: SharedRender = this.sharedRender(stackName),
+  ): Promise<string | null> {
+    try {
+      // Same scope as the other node-side guards: a remote node's operation
+      // runs on that node, which applies this check itself.
+      if (NodeRegistry.getInstance().getNode(this.nodeId)?.type === 'remote') return null;
+      let result: Awaited<ReturnType<SharedRender>>;
+      let projectNames: ReadonlySet<string> | null = null;
+      let services: ReadonlySet<string> | null = null;
+      try {
+        result = await render();
+      } catch (error) {
+        if (cleanup.kind !== 'teardown') throw error;
+        if (error instanceof ComposeExpansionRefusal || error instanceof SecretVolumeProtectedError) throw error;
+        // The Compose CLI could not be spawned, so the project the teardown
+        // would act on cannot be resolved. A retained hook of any project on
+        // the node could be one this stack owns, so allow the teardown only
+        // when the node has no hook container at all.
+        let hooks: Docker.ContainerInfo[];
+        try {
+          hooks = await DockerController.getInstance(this.nodeId).getDocker().listContainers({
+            all: true,
+            filters: { label: [`${COMPOSE_HOOK_LABEL}=${COMPOSE_PRE_START_HOOK}`] },
+          });
+        } catch (listError) {
+          return this.hookCleanupUnreadable(stackName, listError);
+        }
+        if ((hooks ?? []).length === 0) return null;
+        return 'Sencho could not spawn Compose to resolve the project of this stack, and a retained pre_start hook container exists on the node, so taking the stack down could delete a secret volume it holds. '
+          + 'Fix the Compose configuration, or remove the retained hook container without deleting its volumes.';
+      }
+      // Sencho's own refusal of the Compose inputs is a refusal of the
+      // operation itself, not a missing model: keep its type and wording so
+      // the route maps it like every other lifecycle caller.
+      if (result.refusal) throw new ComposeExpansionRefusal(result.refusal);
+      if (result.rendered !== null) {
+        const parsed: unknown = JSON.parse(result.rendered);
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const model = parseEffectiveModel(parsed, stackName);
+          projectNames = new Set([model.projectName]);
+          services = new Set(model.services.map((service) => service.name));
+        } else if (cleanup.kind !== 'teardown') {
+          return secretVolumeUnverifiedMessage(stackName, 'the rendered configuration is not a model');
+        }
+      }
+      if (projectNames === null) {
+        if (cleanup.kind !== 'teardown') {
+          // Up already refused an unreadable render in the deploy guard, which
+          // runs first.
+          return null;
+        }
+        // A teardown loads the project with fewer checks than `config` (it
+        // discards service env files and skips environment resolution), so it
+        // can still run under a project name the full render cannot report.
+        // Resolve that name with the same loading rules, or refuse: the hook
+        // sweep cannot be checked against an unknown project.
+        const resolved = await this.downProjectName(stackName);
+        if (resolved === null) {
+          return 'Sencho could not resolve the Compose project of this stack, so it could not check that taking it down does not delete a secret volume, and the operation was not run. '
+            + 'Fix the Compose configuration, then try again.';
+        }
+        projectNames = new Set([resolved]);
+      }
+      if (projectNames.size === 0) return null;
+
+      const docker = DockerController.getInstance(this.nodeId).getDocker();
+      const listed: Docker.ContainerInfo[] = [];
+      try {
+        for (const name of projectNames) {
+          const projectContainers = await docker.listContainers({ all: true, filters: { label: [`com.docker.compose.project=${name}`] } });
+          listed.push(...projectContainers);
+        }
+      } catch (error) {
+        return this.hookCleanupUnreadable(stackName, error);
+      }
+      const inScope = (container: Docker.ContainerInfo): boolean => {
+        if (!isPreStartHookContainer(container.Labels)) return false;
+        if (cleanup.kind === 'teardown') return true;
+        const service = container.Labels?.[COMPOSE_SERVICE_LABEL];
+        if (!service || !services?.has(service)) return false;
+        return cleanup.kind === 'project-up' || cleanup.services.has(service);
+      };
+      const hooks = (listed ?? []).filter(
+        (container) => inScope(container) && (container.Mounts ?? []).some((mount) => mount.Type === 'volume'),
+      );
+      // No hook has a volume to delete: the common case costs one container list.
+      if (hooks.length === 0) return null;
+
+      let labelledVolumeNames: Set<string>;
+      const secretVolumeLabels = new Map<string, Record<string, string> | null>();
+      try {
+        const volumes = await docker.listVolumes({ filters: { label: [SECRET_VOLUME_LABEL] } });
+        labelledVolumeNames = new Set();
+        for (const volume of volumes?.Volumes ?? []) {
+          labelledVolumeNames.add(volume.Name);
+          secretVolumeLabels.set(volume.Name, volume.Labels ?? null);
+        }
+      } catch (error) {
+        return this.hookCleanupUnreadable(stackName, error);
+      }
+      const isSecretName = (name: string): boolean => isReservedSecretVolumeName(name) || labelledVolumeNames.has(name);
+      const couldBeAnonymous = (name: string): boolean => couldBeAnonymousVolume(name, secretVolumeLabels);
+      const unreadable = (error: unknown): SecretVolumeProtectedError => (
+        new SecretVolumeProtectedError(this.hookCleanupUnreadable(stackName, error))
+      );
+      for (const hook of hooks) {
+        const mounts: SecretMount[] = (hook.Mounts ?? [])
+          .filter((mount) => mount.Type === 'volume' && typeof mount.Name === 'string'
+            && isSecretName(mount.Name) && couldBeAnonymous(mount.Name))
+          .map((mount) => ({ name: mount.Name as string, destination: samePath(mount.Destination) }));
+        if (mounts.length === 0) continue;
+        let info: Docker.ContainerInspectInfo;
+        try {
+          info = await docker.getContainer(hook.Id).inspect();
+        } catch (error) {
+          // Gone since the listing: Docker has nothing of it left to remove.
+          if ((error as { statusCode?: number })?.statusCode === 404) continue;
+          return this.hookCleanupUnreadable(stackName, error);
+        }
+        for (const mount of mounts) {
+          if (!(await this.mountIsNamed(docker, info, mount, new Set([hook.Id]), unreadable))) {
+            return 'A retained pre_start hook container of this stack holds a secret Sencho keeps on this node in a volume it mounts without naming it, '
+              + 'which Compose deletes when it cleans up hook containers, so the operation was not run. '
+              + 'Remove the retained hook container without deleting its volumes, or mount the secret volume by name.';
+          }
+        }
+      }
+      return null;
+    } catch (error) {
+      if (error instanceof ComposeExpansionRefusal) throw error;
+      if (error instanceof SecretVolumeProtectedError) return error.message;
+      console.error('[ComposeService] Secret hook cleanup check failed for %s:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return this.hookCleanupUnreadable(stackName, error);
+    }
+  }
+
+  private hookCleanupUnreadable(stackName: string, error: unknown): string {
+    console.warn('[ComposeService] Could not check hook containers of %s for secret volumes:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+    return 'Sencho could not read the hook containers of this stack to check that cleaning them up does not delete a secret volume, so the operation was not run. '
+      + 'Check the Docker connection and try again, or remove the retained hook container without deleting its volumes.';
+  }
+
+  /**
+   * The Compose project name a teardown will run under when the full render
+   * cannot produce a model. Compose's down loads the project with service env
+   * files discarded and environment resolution off, so a service `env_file`
+   * the full render rejects does not stop it. `config --no-env-resolution`
+   * applies the same loading rules and still reports the top-level name and the
+   * `-p` pin. Null when even that load fails; the caller then refuses, because
+   * the hook sweep cannot be checked against an unknown project.
+   */
+  private async downProjectName(stackName: string): Promise<string | null> {
+    try {
+      const args = await this.authoredComposeArgs(stackName, ['config', '--format', 'json', '--no-env-resolution']);
+      const stdout = await this.captureCompose(args.slice(1), path.join(this.baseDir, stackName));
+      const parsed: unknown = JSON.parse(stdout);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      return parseEffectiveModel(parsed, stackName).projectName;
+    } catch (error) {
+      if (error instanceof ComposeExpansionRefusal) throw error;
+      console.warn(
+        '[ComposeService] Could not resolve the Compose project of %s for the teardown check:',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return null;
+    }
+  }
+
+  private async assertNoHookVolumeCleanup(
+    stackName: string,
+    cleanup: HookCleanupScope,
+    render: SharedRender,
+  ): Promise<void> {
+    const refusal = await this.evaluateHookVolumeCleanup(stackName, cleanup, render);
+    if (refusal) throw new SecretVolumeProtectedError(refusal);
+  }
+
+  /**
+   * The node facts the secret volume evaluator needs: one label-filtered
+   * volume list, plus the container list only when the model names a
+   * container with `volumes_from` or `pid`.
+   */
+  private async secretVolumeNodeFacts(model: EffectiveModel): Promise<SecretVolumeNodeFacts> {
+    const docker = DockerController.getInstance(this.nodeId).getDocker();
+    const listed = await docker.listVolumes({ filters: { label: [SECRET_VOLUME_LABEL] } });
+    const labelledVolumeNames = new Set(
+      (listed?.Volumes ?? []).map((volume) => volume.Name).filter((name): name is string => typeof name === 'string' && name !== ''),
+    );
+    if (!modelReferencesContainers(model)) return { labelledVolumeNames, consumers: null };
+    const secretNames = new Set([...labelledVolumeNames, ...secretVolumeNames()]);
+    const containers = await docker.listContainers({ all: true });
+    const consumers: SecretConsumerContainer[] = containers
+      .filter((container) => (container.Mounts ?? []).some(
+        (mount) => mount.Type === 'volume' && typeof mount.Name === 'string' && secretNames.has(mount.Name),
+      ))
+      .map((container) => ({ id: container.Id, names: (container.Names ?? []).map((name) => name.replace(/^\//, '')) }));
+    return { labelledVolumeNames, consumers };
   }
 
   /**
@@ -393,11 +830,29 @@ export class ComposeService {
    * The exception is an input Sencho refused to hand to Compose: that throws
    * `ComposeExpansionRefusal` instead, because the same guard refuses the down
    * without volumes too.
+   *
+   * A secret volume is refused too (`SecretVolumeProtectedError`), whether the
+   * stack's declaration shows it (reserved name, authored label) or only the
+   * Docker volume of that name carries the label, and whether it is declared or
+   * a container the down removes with its volumes mounts it anonymously,
+   * directly or through `volumes_from`; a label or container read that fails
+   * refuses. The stack Sencho recorded as the secret's consumer may declare it,
+   * but only as `external` and mounted by name, which Compose never removes.
+   * See `assertNoSecretVolumeRemoval`.
+   *
+   * `down.removesOneOffs` says whether the down lists one-off `run` containers
+   * with its volumes (`--remove-orphans` does).
    */
-  private async assertNoRecoveryVolumeRemoval(stackName: string): Promise<void> {
-    let declared: string[] | null = null;
+  private async assertNoRecoveryVolumeRemoval(
+    stackName: string,
+    down: { removesOneOffs: boolean },
+    render: SharedRender = this.sharedRender(stackName),
+  ): Promise<void> {
+    let declaredVolumes: EffResource[] | null = null;
+    let projectName = stackName;
+    let services = new Set<string>();
     try {
-      const result = await this.renderConfig(stackName);
+      const result = await render();
       // Sencho's own refusal says why the volumes cannot be read, which is a
       // different answer from "they could not be checked": name the refused
       // input instead of the generic unverified-volumes wording.
@@ -407,7 +862,10 @@ export class ComposeService {
         // The model parser tolerates anything and returns an empty model, which
         // would read as "declares nothing"; only an object is a model.
         if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          declared = Object.values(parseEffectiveModel(parsed, stackName).volumes).map((volume) => volume.name);
+          const model = parseEffectiveModel(parsed, stackName);
+          declaredVolumes = Object.values(model.volumes);
+          projectName = model.projectName;
+          services = new Set(model.services.map((service) => service.name));
         } else {
           console.warn('[ComposeService] The render of %s was not a model, so its volumes cannot be checked for the recovery repository.', sanitizeForLog(stackName));
         }
@@ -419,13 +877,179 @@ export class ComposeService {
       }
     } catch (error) {
       if (error instanceof ComposeExpansionRefusal) throw error;
+      // A data restore's fence refused the render: the fence answers for the
+      // down, not "its volumes could not be verified".
+      if (isDataRestoreFenceError(error)) throw error;
       console.warn('[ComposeService] Could not read the volumes of %s for the recovery repository check:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
     }
-    if (declared === null) throw new RecoveryVolumeProtectedError(recoveryVolumeUnverifiedMessage());
+    if (declaredVolumes === null) throw new RecoveryVolumeProtectedError(recoveryVolumeUnverifiedMessage());
     const self = SelfIdentityService.getInstance();
-    if (recoveryVolumeNamesIn(declared, (name) => self.isRecoveryVolume(name)).length > 0) {
+    if (recoveryVolumeNamesIn(declaredVolumes.map((volume) => volume.name), (name) => self.isRecoveryVolume(name)).length > 0) {
       throw new RecoveryVolumeProtectedError(recoveryVolumeRefusalMessage());
     }
+    await this.assertNoSecretVolumeRemoval(stackName, { projectName, services, removesOneOffs: down.removesOneOffs }, declaredVolumes);
+  }
+
+  /**
+   * The secret half of the `down --volumes` guard, over both kinds of volume
+   * `down --volumes` removes.
+   *
+   * Declared volumes: a stack that is not the secret's recorded consumer is
+   * refused when it declares a secret volume at all, external or not, exactly
+   * as its deploy is refused. The consumer is refused only when it declares
+   * one that is not `external`, because that is the declaration Compose
+   * removes.
+   *
+   * Anonymous volumes: removing a container with its volumes also removes
+   * every volume it mounted without naming it, whatever the stack's file now
+   * says, so each container the down removes with its volumes is checked for a
+   * secret volume mounted that way. The consumer gets no exemption here: an
+   * anonymous mount is exactly what the removal deletes.
+   *
+   * A volume or container read that fails refuses.
+   */
+  private async assertNoSecretVolumeRemoval(stackName: string, project: DownProject, declaredVolumes: readonly EffResource[]): Promise<void> {
+    let docker: Docker;
+    let labelledVolumeNames: Set<string>;
+    const secretVolumeLabels = new Map<string, Record<string, string> | null>();
+    try {
+      docker = DockerController.getInstance(this.nodeId).getDocker();
+      const listed = await docker.listVolumes({ filters: { label: [SECRET_VOLUME_LABEL] } });
+      labelledVolumeNames = new Set();
+      for (const volume of listed?.Volumes ?? []) {
+        labelledVolumeNames.add(volume.Name);
+        // null when the daemon reports none; the name fallback then applies.
+        secretVolumeLabels.set(volume.Name, volume.Labels ?? null);
+      }
+    } catch (error) {
+      console.warn('[ComposeService] Could not read the volume labels of this node for the secret volume check of %s:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      throw new SecretVolumeProtectedError(
+        'Sencho could not read the volumes on this node to check that this stack does not reach a secret volume, so its volumes were not removed. '
+        + 'Check the Docker connection and try again, or run the operation without removing volumes.',
+      );
+    }
+    const isSecretName = (name: string): boolean => isReservedSecretVolumeName(name) || labelledVolumeNames.has(name);
+    const secret = declaredVolumes.filter((volume) => isSecretName(volume.name) || volume.hasSecretLabel === true);
+    if (secret.length > 0) {
+      const isConsumer = isSecretVolumeExemptKind(DatabaseService.getInstance().getManagedStackKind(stackName));
+      if (!isConsumer || !secret.every((volume) => volume.external)) {
+        throw new SecretVolumeProtectedError(
+          'This stack declares a volume that holds, or is reserved for, a secret Sencho keeps on this node, so its volumes were not removed. '
+          + 'Run the operation without removing volumes, or rename that volume or remove its io.sencho.secret label first. '
+          + 'The stack that consumes the secret must declare the volume as external.',
+        );
+      }
+    }
+    const couldBeAnonymous = (name: string): boolean => couldBeAnonymousVolume(name, secretVolumeLabels);
+    if (await this.mountsSecretVolumeAnonymously(docker, stackName, project, isSecretName, couldBeAnonymous)) {
+      throw new SecretVolumeProtectedError(
+        'A container of this stack holds a secret Sencho keeps on this node in a volume it mounts without naming it, which removing volumes would delete, so its volumes were not removed. '
+        + 'Run the operation without removing volumes.',
+      );
+    }
+  }
+
+  /**
+   * True when a container the down removes with its volumes mounts a secret
+   * volume anonymously, the mount Docker deletes with the container.
+   *
+   * Which containers: see `downRemovesWithVolumes`. They are looked up under
+   * the project name the render gives, which is the one Compose runs the down
+   * under and can differ from the stack name.
+   *
+   * Which mounts: only a secret volume Docker could have created anonymously
+   * (`couldBeAnonymousVolume`) is checked. A volume created by name is kept
+   * when its container is removed, so its mount cannot lose the secret and its
+   * provenance does not matter. For a possibly-anonymous volume, Docker keeps
+   * a mount whose spec names its volume. A mount counts as named when the
+   * container's own create spec names the volume at that path, or when it came
+   * through `volumes_from` from a container whose same mount is named, since
+   * Docker copies the donor's spec. Anything else is taken as anonymous.
+   *
+   * Throws `SecretVolumeProtectedError` when a container that is still present
+   * cannot be read, or a donor it inherits a possibly-anonymous secret mount
+   * from cannot be read; a holder gone since the listing is skipped.
+   */
+  private async mountsSecretVolumeAnonymously(
+    docker: Docker,
+    stackName: string,
+    project: DownProject,
+    isSecretName: (name: string) => boolean,
+    couldBeAnonymous: (name: string) => boolean,
+  ): Promise<boolean> {
+    const unreadable = (error: unknown): SecretVolumeProtectedError => {
+      console.warn('[ComposeService] Could not read the containers of %s for the secret volume check:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      return new SecretVolumeProtectedError(
+        'Sencho could not read the containers of this stack to check that removing its volumes does not delete a secret volume, so its volumes were not removed. '
+        + 'Check the Docker connection and try again, or run the operation without removing volumes.',
+      );
+    };
+    let listed: Docker.ContainerInfo[];
+    try {
+      listed = await docker.listContainers({ all: true, filters: { label: [`com.docker.compose.project=${project.projectName}`] } });
+    } catch (error) {
+      throw unreadable(error);
+    }
+    const holders: Array<{ id: string; mounts: SecretMount[] }> = [];
+    for (const container of listed ?? []) {
+      if (!downRemovesWithVolumes(container.Labels, project)) continue;
+      const mounts = (container.Mounts ?? [])
+        .filter((mount) => mount.Type === 'volume' && typeof mount.Name === 'string'
+          && isSecretName(mount.Name) && couldBeAnonymous(mount.Name))
+        .map((mount) => ({ name: mount.Name as string, destination: samePath(mount.Destination) }));
+      if (mounts.length > 0) holders.push({ id: container.Id, mounts });
+    }
+    for (const holder of holders) {
+      let info: Docker.ContainerInspectInfo;
+      try {
+        info = await docker.getContainer(holder.id).inspect();
+      } catch (error) {
+        // Gone since the listing: Docker has nothing of it left to remove.
+        if ((error as { statusCode?: number })?.statusCode === 404) continue;
+        throw unreadable(error);
+      }
+      for (const mount of holder.mounts) {
+        if (!(await this.mountIsNamed(docker, info, mount, new Set([holder.id]), unreadable))) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * True when `container`'s mount of a possibly-anonymous `mount.name` at
+   * `mount.destination` is named in its own spec, or was inherited through
+   * `volumes_from` from a container whose same mount is named, followed through
+   * chains of donors. A donor that cannot be read, or is gone, throws: the spec
+   * the mount was copied from is then unknown, and unknown is not a pass.
+   */
+  private async mountIsNamed(
+    docker: Docker,
+    container: Docker.ContainerInspectInfo,
+    mount: SecretMount,
+    seen: Set<string>,
+    unreadable: (error: unknown) => SecretVolumeProtectedError,
+  ): Promise<boolean> {
+    if (specNamesMount(container, mount)) return true;
+    for (const entry of container.HostConfig?.VolumesFrom ?? []) {
+      // `container[:mode]`; a container name or id never holds a colon.
+      const ref = entry.split(':')[0];
+      if (!ref || seen.has(ref)) continue;
+      seen.add(ref);
+      let donor: Docker.ContainerInspectInfo;
+      try {
+        donor = await docker.getContainer(ref).inspect();
+      } catch (error) {
+        throw unreadable(error);
+      }
+      // The same donor reached again under its id rather than its name.
+      if (donor.Id && donor.Id !== ref) {
+        if (seen.has(donor.Id)) continue;
+        seen.add(donor.Id);
+      }
+      const provides = (donor.Mounts ?? []).some((own) => own.Type === 'volume' && own.Name === mount.name && samePath(own.Destination) === mount.destination);
+      if (provides && await this.mountIsNamed(docker, donor, mount, seen, unreadable)) return true;
+    }
+    return false;
   }
 
   /** The local image id behind `imageRef`, unknown when it cannot be inspected (Compose would then pull). */
@@ -451,6 +1075,9 @@ export class ComposeService {
       }
       return null;
     } catch (error) {
+      // A file the render names is under a data restore's fence: that is the
+      // answer, not a hash the guard could not compute.
+      if (isDataRestoreFenceError(error)) throw error;
       console.warn('[ComposeService] config hash for %s/%s unavailable:', sanitizeForLog(stackName), sanitizeForLog(service), sanitizeForLog(getErrorMessage(error, 'unknown')));
       return null;
     }
@@ -514,6 +1141,36 @@ export class ComposeService {
         sanitizeForLog(stackName), operation, sanitizeForLog(getErrorMessage(error, 'unknown')),
       );
     }
+  }
+
+  /**
+   * Ask a data restore's fence for the compose files a deploy, an update, or
+   * an image pull opens, before the operation starts any Compose process (the
+   * required-env render, the endpoint guard's `config --hash`, the capture's
+   * `config --quiet`, a pull) and before it opens a GitOps deploy operation, so
+   * a fence already held is refused before this method starts any Compose
+   * process or records anything. (The deploy and image-pull routes ask before
+   * their own connection check and policy render, too.)
+   * On the live stack this is the fence's own file list for the command
+   * (`FileSystemService.refuseIfComposeFenced`: an applied spec's files, the
+   * root and overrides a Mesh or Pilot layer pins, or a COMPOSE_FILE
+   * selection); `pinsComposeFiles` is set when the command names the root and
+   * override itself (a digest-pinned up). A decrypt overlay's copies are asked
+   * by the argv prefix that names them. A fence recorded after this ask is
+   * answered at each command's own argv (`authoredComposeArgs`) and, whatever
+   * the argv names or leaves to discovery, when each Compose process is
+   * admitted at its spawn (`prepareComposeAdmission`).
+   */
+  private async refuseIfMutationFilesFenced(
+    stackName: string,
+    overlayDir: string | undefined,
+    pinsComposeFiles: boolean,
+  ): Promise<void> {
+    if (overlayDir) {
+      await refuseIfComposeArgvFenced(overlayDir, await this.authoredComposePrefix(stackName, overlayDir));
+      return;
+    }
+    await FileSystemService.getInstance(this.nodeId).refuseIfComposeFenced(stackName, { pinsComposeFiles });
   }
 
   public async validateStackForMutation(stackName: string): Promise<void> {
@@ -607,6 +1264,10 @@ export class ComposeService {
       refuseIfUnreadable || action.includes('up') || action.includes('create'),
     );
     args.push(...action);
+    // Every command built here opens the files its argv names, a `config`
+    // render or a `pull` as much as an `up`, so each argv that names files
+    // with `-f` is asked against a data restore's fence before it is spawned.
+    await refuseIfComposeArgvFenced(stackDirOverride ?? path.join(this.baseDir, stackName), args);
     // Every command built here runs Compose, which expands YAML aliases with
     // no bound. The check is last, after every layer is appended, so it sees
     // the files, env selection, and project directory in the argv the CLI is
@@ -769,6 +1430,12 @@ export class ComposeService {
       const args = await this.authoredComposeArgs(stackName, [], stackDirOverride, true);
       await this.ensureExplicitComposeFiles(stackName, args, true);
       args.push('-f', overlayPath, ...action, '--pull', 'never');
+      // The pin names the root file and override itself. deployStack asks the
+      // fence for those up front (`pinsComposeFiles`); this asks the assembled
+      // argv, overlay included, before anything else runs. The deploy then
+      // admits the up's files before its first irreversible step and launches
+      // it under that lease.
+      await refuseIfComposeArgvFenced(stackDirOverride ?? path.join(this.baseDir, stackName), args);
       return { args, overlayDir };
     } catch (err) {
       await fs.promises.rm(overlayDir, { recursive: true, force: true }).catch(() => undefined);
@@ -776,7 +1443,7 @@ export class ComposeService {
     }
   }
 
-  private execute(
+  private async execute(
     command: string,
     args: string[],
     cwd: string,
@@ -788,6 +1455,14 @@ export class ComposeService {
     // registry-auth call sites that pass `env` are unaffected.
     idleTimeoutMs?: number,
     abortSignal?: AbortSignal,
+    /**
+     * A lease the caller already holds on this command's inputs
+     * (`admitComposeProcess`), taken before an irreversible step that must not
+     * be followed by a refusal; the caller releases it. Without one, the
+     * command is admitted here, in the same step as its spawn, and released
+     * when the child exits.
+     */
+    admitted?: FsWorkLeaseLike,
   ): Promise<void> {
     const deliveryAbortSignal = getRegistryDeliveryContext()?.abortSignal;
     const effectiveAbortSignal = abortSignal ?? deliveryAbortSignal;
@@ -797,10 +1472,24 @@ export class ComposeService {
     const withholdOutput = decryptedComposeOutputWithheld();
 
     if (effectiveAbortSignal?.aborted) {
-      return Promise.reject(new Error('OPERATION_ABORTED: client disconnected'));
+      throw new Error('OPERATION_ABORTED: client disconnected');
     }
 
-    return new Promise((resolve, reject) => {
+    // The files this command opens are matched against a data restore's
+    // directory fences here, whatever its caller asked earlier, and admitted
+    // in the same synchronous step as the spawn below (the Promise executor
+    // runs at once, with no await between the two).
+    const ready = admitted
+      ? null
+      : await prepareComposeAdmission({ cwd, args: command === 'docker' ? args : [], ...(env ? { env } : {}) });
+    // The admission awaited file work, and an abort listener added after the
+    // signal fired is never called: an abort in that window stops the command
+    // here, before it starts.
+    if (effectiveAbortSignal?.aborted) {
+      throw new Error('OPERATION_ABORTED: client disconnected');
+    }
+    const lease: FsWorkLeaseLike | null = ready ? ready.admit() : null;
+    const run = new Promise<void>((resolve, reject) => {
       const child = spawn(command, args, {
         cwd,
         env: env ?? {
@@ -879,6 +1568,7 @@ export class ComposeService {
         if (settled) return;
         settled = true;
         cleanup();
+        lease?.release();
         complete();
       };
 
@@ -968,6 +1658,10 @@ export class ComposeService {
         });
       });
     });
+    // A spawn that throws rejects the executor before any listener exists;
+    // the lease is released then too (release is idempotent).
+    run.catch(() => lease?.release());
+    return run;
   }
 
   private async withRegistryAuth<T>(
@@ -1117,9 +1811,13 @@ export class ComposeService {
   }
 
   async runCommand(stackName: string, action: 'down' | 'start' | 'stop' | 'restart', ws?: WebSocket): Promise<void> {
+    const render = this.sharedRender(stackName);
     if (action !== 'start') {
-      await this.assertDockerEndpointSafe(stackName, { kind: action === 'restart' ? 'restart' : 'stop' });
+      await this.assertDockerEndpointSafe(stackName, { kind: action === 'restart' ? 'restart' : 'stop' }, undefined, render);
     }
+    // A scheduled down is still a Compose down: it sweeps retained hook
+    // containers with their volumes even without `--volumes`.
+    if (action === 'down') await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
     const stackDir = path.join(this.baseDir, stackName);
     // Resolve the arguments first: a stack whose compose cannot be resolved is
     // refused before anything is touched, and must not cost a live gate.
@@ -1139,10 +1837,23 @@ export class ComposeService {
 
   /** Interactive compose down (Take down UI / POST /down). Plain `down` by default. */
   async runDown(stackName: string, options?: { removeVolumes?: boolean }, ws?: WebSocket): Promise<void> {
-    await this.assertDockerEndpointSafe(stackName, { kind: 'stop' });
-    if (options?.removeVolumes) await this.assertNoRecoveryVolumeRemoval(stackName);
+    const render = this.sharedRender(stackName);
+    await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
+    // Compose's down command takes `--remove-orphans` from COMPOSE_REMOVE_ORPHANS
+    // when the flag is absent, and a one-off of a declared service is then
+    // removed with its volumes. Resolve the policy once, use it for the guard
+    // and pass the explicit flag, so the two cannot disagree.
+    const removeOrphans = envEnablesRemoveOrphans();
+    if (options?.removeVolumes) {
+      await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: removeOrphans }, render);
+    }
+    // Compose sweeps retained hook containers with their volumes whatever
+    // `--volumes` says.
+    await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
     const stackDir = path.join(this.baseDir, stackName);
-    const args = options?.removeVolumes ? ['down', '--volumes'] : ['down'];
+    const args = ['down'];
+    if (options?.removeVolumes) args.push('--volumes');
+    if (removeOrphans) args.push('--remove-orphans');
     const composeArgs = await this.authoredComposeArgs(stackName, args);
     await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
     await this.execute('docker', composeArgs, stackDir, ws);
@@ -1236,17 +1947,18 @@ export class ComposeService {
       let code: number | null;
       try {
         const args = await this.authoredComposeArgs(stackName, ['config', '--quiet'], stackDirOverride);
+        const admission = await prepareComposeAdmission({ cwd: stackDirOverride, args });
         code = await new Promise<number | null>((resolve, reject) => {
           // Both streams to /dev/null: no pipe to fill, and no collected text
           // that could later be mistaken for something safe to publish.
-          const child = spawn('docker', args, {
+          const child = spawnUnderLease(admission, () => spawn('docker', args, {
             cwd: stackDirOverride,
             stdio: 'ignore',
             env: {
               ...process.env,
               PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
             },
-          });
+          }));
           // The exit code is the only signal this check gets, so a wedged
           // Compose is bounded here rather than left to hang the deploy.
           const timer = setTimeout(() => child.kill('SIGKILL'), ComposeService.REQUIRED_ENV_CHECK_TIMEOUT_MS);
@@ -1265,6 +1977,9 @@ export class ComposeService {
         )) {
           throw err;
         }
+        // A file the render names is under a data restore's fence: the
+        // render did not start, and the fence answers for the deploy.
+        if (isDataRestoreFenceError(err)) throw err;
         return; // a launch failure is not a missing variable
       }
       // A render that resolved reports no required-variable error at all, so
@@ -1310,6 +2025,7 @@ export class ComposeService {
     stackName: string,
     overlayDir?: string,
     composeArgsPrefix?: string[],
+    render?: SharedRender,
   ): Promise<void> {
     if (process.env.SENCHO_MODE !== 'pilot') return;
 
@@ -1326,7 +2042,7 @@ export class ComposeService {
     const hostComposeDir = resolveHostBindPath(composeDir, mounts);
     if (!hostComposeDir || pathsMatch(hostComposeDir, composeDir)) return;
 
-    const analysis = await this.renderPilotBinds(stackName, overlayDir, composeArgsPrefix);
+    const analysis = await this.renderPilotBinds(stackName, overlayDir, composeArgsPrefix, render);
     if (!analysis) return;
 
     const unsafeBind = analysis.model.services
@@ -1391,9 +2107,13 @@ export class ComposeService {
     stackName: string,
     overlayDir?: string,
     composeArgsPrefix?: string[],
+    render?: SharedRender,
   ): Promise<{ model: EffectiveModel; bases: string[]; deviceSources: string[] } | null> {
     let rendered: Awaited<ReturnType<ComposeService['renderConfig']>>;
-    if (composeArgsPrefix) {
+    if (render) {
+      // The caller's render of this exact file set, shared with its other checks.
+      rendered = await render();
+    } else if (composeArgsPrefix) {
       // A rebuilt invocation is the project this command runs, so the render
       // reuses its exact global flags instead of deriving a second one.
       rendered = await this.renderConfig(stackName, { stackDirOverride: overlayDir, composePrefix: composeArgsPrefix });
@@ -1699,14 +2419,26 @@ export class ComposeService {
       }
     }
     await this.assertSopsOverlayOrRefuse(stackName, ctx?.overlayDir);
+    // A digest-pinned up names the root file and override itself.
+    await this.refuseIfMutationFilesFenced(
+      stackName,
+      ctx?.overlayDir,
+      Object.keys(ctx?.digestPins ?? {}).length > 0,
+    );
     // Before the guard: a render that fails on a missing required variable
     // should say so, not that the guard could not read the model.
     await this.assertRequiredEnvPresent(stackName, ctx?.overlayDir);
+    const render = this.sharedRender(stackName, ctx?.overlayDir);
     await this.assertDockerEndpointSafe(
       stackName,
       { kind: 'up', pinnedServices: Object.keys(ctx?.digestPins ?? {}) },
       ctx?.overlayDir,
+      render,
     );
+    await this.assertNoSecretVolumeUse(stackName, render);
+    // Compose's reconciliation purges retained pre_start hook containers with
+    // their volumes for a service with no replica left to survive the plan.
+    await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -1738,14 +2470,11 @@ export class ComposeService {
         await recoverySvc.abandon(candidate.id);
         throw new Error('Failed to mark recovery generation as acquired');
       }
-      if (!recoverySvc.handoff(candidate.id, this.nodeId, stackName)) {
-        await recoverySvc.abandon(candidate.id);
-        throw new Error('Failed to hand off recovery generation');
-      }
-      handedOff = true;
-      if (!recoverySvc.markReconciling(candidate.id)) {
-        throw new Error('Failed to mark recovery generation as reconciling after handoff');
-      }
+      // The handoff comes later, after the verification pulls and the up's
+      // admission, as in updateStack: a handoff supersedes the stack's previous
+      // rollback point, so a refusal that comes first (a data restore's fence, a
+      // policy block) abandons a candidate that is still a candidate and leaves
+      // the previous point current.
     }
 
     // ComposeService is the only producer of deploy events: every deploy path
@@ -1756,7 +2485,16 @@ export class ComposeService {
     // at all), so recovery of an interrupted attempt finds this deploy's
     // rows by exact id; every other caller lets an id be minted here,
     // unchanged.
-    const gitopsDeploy = this.beginGitOpsDeploy(stackName, ctx?.gitopsDeployOperationId);
+    // Armed once the up's argv is assembled and opened only after the up's
+    // admission, just before the first irreversible step. A data restore's
+    // fence refusing a command before Compose is handed the up opens no record;
+    // any other failure after arming opens it in the catch, so it is recorded
+    // as a failed pre_mutation deploy, and a failure before arming records
+    // nothing.
+    // Assigned inside the registry-auth callback, so the type is held open here.
+    let gitopsDeploy = null as GitOpsDeployHandle | null;
+    let gitopsArmed = false;
+    let upLease = null as FsWorkLeaseLike | null;
     let composeHandedOff = false;
 
     try {
@@ -1783,6 +2521,9 @@ export class ComposeService {
           } else {
             args = await this.authoredComposeArgs(stackName, upAction, stackDir);
           }
+          // From here a failure other than a fence refusal is a failed deploy
+          // (the record is opened in the catch when it is not open yet).
+          gitopsArmed = true;
           // The notice runs before the gates are superseded: a crash inside this
           // bounded, best-effort check must not leave a running workload with its
           // gate already retired.
@@ -1818,14 +2559,46 @@ export class ComposeService {
             }
             if (verification.verifyPulled) await verification.verifyPulled();
           }
-          // Legacy orphans are removed only once the candidate check has passed,
-          // so a refused image leaves the running containers it found untouched.
+          // The up's own files are admitted against a data restore's directory
+          // fences here, after the pulls and the verification and before the
+          // first irreversible step (orphan removal, retiring the gates), and
+          // the lease is held until the up has exited. A fence recorded during
+          // the pulls is refused here with nothing changed; one recorded after
+          // the legacy-orphan lookup below waits for the up instead of landing
+          // under it, and one recorded between the two is refused by the lookup.
+          upLease = await admitComposeProcess({ cwd: stackDir, args, env });
+          // Legacy orphans are looked up here, read-only, and removed only once
+          // the candidate check has passed, so a refused image leaves the
+          // running containers it found untouched. The lookup's `compose ps` is
+          // fenced work too: a data restore's refusal of it leaves this method
+          // as the refusal, before the handoff and before the GitOps record,
+          // instead of being logged as a Compose error and read as no orphans.
+          let legacyOrphans: Array<{ Id: string }> = [];
           try {
-            const dockerController = DockerController.getInstance(this.nodeId);
-            const legacyOrphans = await dockerController.getLegacyOrphanContainersByStack(stackName);
+            legacyOrphans = await DockerController.getInstance(this.nodeId)
+              .getLegacyOrphanContainersByStack(stackName);
+          } catch (e) {
+            if (isDataRestoreFenceError(e)) throw e;
+            console.warn('Failed to look up legacy containers for %s: %s', sanitizeForLog(stackName), errorMessageForLog(e));
+          }
+          // Nothing has been refused past this point: the previous rollback point
+          // is superseded here and not earlier, once the deploy is committed to
+          // running.
+          if (atomic && recoverySvc && recoveryId) {
+            if (!recoverySvc.handoff(recoveryId, this.nodeId, stackName)) {
+              throw new Error('Failed to hand off recovery generation');
+            }
+            handedOff = true;
+            if (!recoverySvc.markReconciling(recoveryId)) {
+              throw new Error('Failed to mark recovery generation as reconciling after handoff');
+            }
+          }
+          gitopsDeploy = this.beginGitOpsDeploy(stackName, ctx?.gitopsDeployOperationId);
+          try {
             if (legacyOrphans.length > 0) {
               sendOutput(`=== Cleaning up legacy orphan containers before deployment ===\n`);
-              await dockerController.removeContainers(legacyOrphans.map((c) => c.Id));
+              await DockerController.getInstance(this.nodeId)
+                .removeContainers(legacyOrphans.map((c) => c.Id));
             }
           } catch (e) {
             console.warn('Failed to clean up legacy containers for %s:', sanitizeForLog(stackName), e);
@@ -1838,8 +2611,10 @@ export class ComposeService {
           // succeeded.
           await this.supersedeGatesForContainerOp(stackName, 'the stack was redeployed during the observation');
           composeHandedOff = true;
-          await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs());
+          await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, upLease);
         } finally {
+          upLease?.release();
+          upLease = null;
           if (overlayDir) {
             await fs.promises.rm(overlayDir, { recursive: true, force: true }).catch(() => undefined);
           }
@@ -1884,6 +2659,16 @@ export class ComposeService {
       if (debug) console.debug(`[ComposeService:debug] deployStack completed in ${Date.now() - t0}ms`, { stackName });
       gitopsDeploy?.bound();
     } catch (deployError) {
+      // A data restore's fence refusing a command before Compose was handed
+      // the up (the verification pull, the up's own admission, or the legacy
+      // orphan lookup's `compose ps`) is a
+      // refusal, not a failed deploy: no GitOps deploy record is opened for it.
+      // Any other failure once the up's argv was assembled opens the record if
+      // the admission had not yet, so it is recorded as before.
+      const fenceRefusedBeforeUp = isDataRestoreFenceError(deployError) && !composeHandedOff;
+      if (gitopsArmed && !gitopsDeploy && !fenceRefusedBeforeUp) {
+        gitopsDeploy = this.beginGitOpsDeploy(stackName, ctx?.gitopsDeployOperationId);
+      }
       // Classified by whether Compose was handed the mutation. Only a failure
       // before that leaves the previous workload provably intact.
       gitopsDeploy?.failed(composeHandedOff ? 'post_mutation' : 'pre_mutation');
@@ -1899,6 +2684,20 @@ export class ComposeService {
       // runtime that is still the one it captured, so a block cannot recreate
       // running containers.
       if (deployError instanceof Error && deployError.name === 'PulledCandidateBlockedError') {
+        if (atomic && recoverySvc && recoveryId) {
+          await recoverySvc.abandon(recoveryId);
+        }
+        throw deployError;
+      }
+      // A data restore's fence refused a file the up opens, or the legacy
+      // orphan lookup before it, ahead of Compose being handed the up: the
+      // previous runtime is still the one the
+      // generation captured, so it is abandoned, not compensated (which would
+      // restore files under the fence and be refused the same way), and the
+      // refusal leaves this method as itself. The handoff has not happened yet
+      // on this path, so the abandon takes effect and the stack's previous
+      // rollback point stays current.
+      if (isDataRestoreFenceError(deployError) && !composeHandedOff) {
         if (atomic && recoverySvc && recoveryId) {
           await recoverySvc.abandon(recoveryId);
         }
@@ -2216,18 +3015,22 @@ export class ComposeService {
       invocation ?? null,
       stackDir,
     );
-    // The recovery is about to run this exact invocation, so the Pilot host-path
-    // guard reads the same one: the captured file set, the env selection, the
-    // recovery layer, and the decrypt overlay, all as assembled. Ordinary
-    // deployment already refuses a mismapped overlay; a rollback restoring a
-    // relative mount has the same consequence, so it refuses on the same terms.
+    // The recovery is about to run this exact invocation, so both checks below
+    // read the same one, from one render: the captured file set, the env
+    // selection, the recovery layer, and the decrypt overlay, all as assembled.
     // `buildComposeArgsWithRecoveryOverride` appends the action last, so the
     // global-flag prefix is this argv without those tokens.
-    await this.assertSafePilotBindMapping(
-      stackName,
-      overlay?.overlayDir,
-      args.slice(0, args.length - upAction.length),
-    );
+    const composeArgsPrefix = args.slice(0, args.length - upAction.length);
+    const render = this.sharedRender(stackName, overlay?.overlayDir, composeArgsPrefix);
+    // A captured generation that reached a secret volume is refused even when
+    // the current files no longer do.
+    await this.assertNoSecretVolumeUse(stackName, render);
+    // A recovery up runs the same hook purge as any other up.
+    await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
+    // Ordinary deployment already refuses a mismapped overlay; a rollback
+    // restoring a relative mount has the same consequence, so the Pilot
+    // host-path guard refuses on the same terms.
+    await this.assertSafePilotBindMapping(stackName, overlay?.overlayDir, composeArgsPrefix, render);
     await this.withRegistryAuth(async (env) => {
       // The child inherits COMPOSE_ENV_FILES from this process whether or not
       // the invocation names that file, so check it at the last moment before
@@ -2286,6 +3089,10 @@ export class ComposeService {
       action.includes('up') || action.includes('create'),
     );
     out.push(...action);
+    // The recovery layer pins the root file and override (or the captured
+    // file set) after the caller's own ask, so the argv itself is asked,
+    // whatever the action.
+    await refuseIfComposeArgvFenced(stackDirOverride ?? path.join(this.baseDir, stackName), out);
     // A captured recovery invocation builds its file set without the authored
     // prefix, so the check has to run here as well: a restored generation can
     // name a compose layer that was never validated by this guard. Its captured
@@ -2778,8 +3585,14 @@ export class ComposeService {
     beforeUp?: () => Promise<void>,
   ): Promise<{ recoveryId: string | null; deployedGenerationId: string | null; gitopsOperationId: string | null }> {
     await this.assertSopsOverlayOrRefuse(stackName);
+    await this.refuseIfMutationFilesFenced(stackName, undefined, false);
     await this.assertRequiredEnvPresent(stackName);
-    await this.assertDockerEndpointSafe(stackName, { kind: 'update' });
+    const render = this.sharedRender(stackName);
+    await this.assertDockerEndpointSafe(stackName, { kind: 'update' }, undefined, render);
+    await this.assertNoSecretVolumeUse(stackName, render);
+    // Compose's reconciliation purges retained pre_start hook containers with
+    // their volumes for a service with no replica left to survive the plan.
+    await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const debug = isDebugEnabled();
@@ -2794,6 +3607,7 @@ export class ComposeService {
     // Compose, so there is no deploy to record.
     let gitopsDeploy: ReturnType<ComposeService['beginGitOpsDeploy']> = null;
     let composeHandedOff = false;
+    let upLease: FsWorkLeaseLike | null = null;
 
     // Dynamic import avoids a static cycle (recovery imports getComposeCommandTimeoutMs).
     const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
@@ -2863,6 +3677,20 @@ export class ComposeService {
       // abandoned, never a compensating rollback of an update that never ran.
       if (beforeUp) await beforeUp();
 
+      // The pulls this update needs already ran above, and a build-backed
+      // service runs the image it just built. `up` must not fetch again:
+      // `pull_policy: always` would otherwise pull a registry image over the
+      // built one, after the gate proved the installed image. Built, and its
+      // files admitted against a data restore's directory fences, before the
+      // generation is handed off and before any legacy orphan is removed: a
+      // fence refusal here leaves every container in place and the candidate
+      // abandoned. A fence recorded after it either refuses the update at the
+      // orphan classification's own `compose ps`, still before any container
+      // is removed, or waits for this lease, which is held until the up has
+      // exited.
+      const upArgs = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never']);
+      upLease = await admitComposeProcess({ cwd: stackDir, args: upArgs });
+
       const dockerController = DockerController.getInstance(this.nodeId);
       sendOutput('=== Classifying legacy orphans ===\n');
       const classified = await dockerController.classifyLegacyOrphansForUpdate(stackName);
@@ -2898,11 +3726,7 @@ export class ComposeService {
       gitopsDeploy = this.beginGitOpsDeploy(stackName);
       await this.withRegistryAuth(async (env) => {
         sendOutput('=== Recreating containers ===\n');
-        // The pulls this update needs already ran above, and a build-backed
-        // service runs the image it just built. `up` must not fetch again:
-        // `pull_policy: always` would otherwise pull a registry image over the
-        // built one, after the gate proved the installed image.
-        const args = await this.authoredComposeArgs(stackName, ['up', '-d', '--remove-orphans', '--pull', 'never']);
+        const args = upArgs;
         // Before the gates are superseded: a crash inside this bounded,
         // best-effort check must not leave a running workload with its gate
         // already retired.
@@ -2916,8 +3740,10 @@ export class ComposeService {
         // reading compose args or resolving registry auth can still fail with
         // the previous workload provably intact.
         composeHandedOff = true;
-        await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs());
+        await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, upLease ?? undefined);
       }, sendOutput);
+      upLease?.release();
+      upLease = null;
 
       // Immediate verification probe
       await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -2978,6 +3804,8 @@ export class ComposeService {
       }
       gitopsDeploy?.bound();
     } catch (updateError) {
+      upLease?.release();
+      upLease = null;
       gitopsDeploy?.failed(composeHandedOff ? 'post_mutation' : 'pre_mutation');
       // Mirrors the deployStack stamp so any caller correlating a failed
       // deploy to its GitOps record reads the id off the thrown error,
@@ -2988,6 +3816,16 @@ export class ComposeService {
       if (!handedOff && recoveryId) {
         await recoverySvc.abandon(recoveryId);
         recoveryId = null;
+      }
+      // As in deployStack: a fence refusal before Compose was handed the
+      // update leaves the captured runtime running, so it is abandoned rather
+      // than compensated, and the refusal is thrown as itself.
+      if (isDataRestoreFenceError(updateError) && !composeHandedOff) {
+        if (recoveryId) {
+          await recoverySvc.abandon(recoveryId);
+          recoveryId = null;
+        }
+        throw updateError;
       }
       if (handedOff && recoveryId) {
         sendOutput('\n=== Update failed - restoring previous runtime from recovery generation ===\n');
@@ -3073,6 +3911,9 @@ export class ComposeService {
     // an image reference resolves against still-encrypted files on a SOPS stack,
     // so the pull can fetch a different image than a deploy would use.
     await this.assertSopsOverlayOrRefuse(stackName);
+    // The pull opens the same files an update does; one a data restore is
+    // overwriting refuses it before any Compose process starts.
+    await this.refuseIfMutationFilesFenced(stackName, undefined, false);
     // No `blocked` clause: the editor surfaces this behind its own "Image pull
     // failed:" prefix, and the remedy names the action the operator actually chose.
     await this.assertRequiredEnvPresent(stackName, undefined, {
@@ -3121,7 +3962,12 @@ export class ComposeService {
   ): Promise<void> {
     await this.assertSopsOverlayOrRefuse(stackName);
     await this.assertRequiredEnvPresent(stackName);
-    await this.assertDockerEndpointSafe(stackName, { kind: 'service', service: serviceName });
+    const render = this.sharedRender(stackName);
+    await this.assertDockerEndpointSafe(stackName, { kind: 'service', service: serviceName }, undefined, render);
+    await this.assertNoSecretVolumeUse(stackName, render);
+    // The up names one service with --no-deps --force-recreate, so Compose
+    // visits only that service and purges its retained hook containers.
+    await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -3153,10 +3999,24 @@ export class ComposeService {
    * uses the just-retagged local image). Always `--no-deps --force-recreate`,
    * never `--remove-orphans`.
    */
-  async recreateServiceFromLocal(stackName: string, serviceName: string, ws?: WebSocket): Promise<void> {
+  async recreateServiceFromLocal(
+    stackName: string,
+    serviceName: string,
+    ws?: WebSocket,
+    // Runs once the up's argv is built and its files are admitted against a
+    // data restore's directory fences, immediately before Compose is started.
+    // The restore retags the recovery image here, so a refusal that comes first
+    // leaves the declared tag where it was.
+    beforeUp?: () => Promise<void>,
+  ): Promise<void> {
     await this.assertSopsOverlayOrRefuse(stackName);
     await this.assertRequiredEnvPresent(stackName);
-    await this.assertDockerEndpointSafe(stackName, { kind: 'service', service: serviceName });
+    const render = this.sharedRender(stackName);
+    await this.assertDockerEndpointSafe(stackName, { kind: 'service', service: serviceName }, undefined, render);
+    await this.assertNoSecretVolumeUse(stackName, render);
+    // The up names one service with --no-deps --force-recreate, so Compose
+    // visits only that service and purges its retained hook containers.
+    await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -3164,14 +4024,27 @@ export class ComposeService {
     };
     await this.withRegistryAuth(async (env) => {
       sendOutput(`=== Restoring ${serviceName} ===\n`);
-      await this.execute('docker', await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]), stackDir, ws, true, env, getComposeStallTimeoutMs());
+      const args = await this.authoredComposeArgs(stackName, ['up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', '--no-build', serviceName]);
+      const lease = await admitComposeProcess({ cwd: stackDir, args, env });
+      try {
+        if (beforeUp) await beforeUp();
+        await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
+      } finally {
+        lease.release();
+      }
     }, sendOutput);
   }
 
   public async downStack(stackName: string, options?: { removeVolumes?: boolean }): Promise<void> {
     // Outside the try: the catch below swallows teardown failures, and a refusal must not be one.
-    await this.assertDockerEndpointSafe(stackName, { kind: 'stop' });
-    if (options?.removeVolumes) await this.assertNoRecoveryVolumeRemoval(stackName);
+    const render = this.sharedRender(stackName);
+    await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
+    // `--remove-orphans` lists one-off `run` containers too: a one-off of a declared
+    // service is removed with its volumes, an orphan without them.
+    if (options?.removeVolumes) await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: true }, render);
+    // Compose sweeps retained hook containers with their volumes whatever
+    // `--volumes` says.
+    await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
     const stackPath = path.join(this.baseDir, stackName);
     try {
       const args = options?.removeVolumes
@@ -3189,7 +4062,7 @@ export class ComposeService {
       // Sencho's refusal to run Compose is not "nothing to clean up": the stack
       // may be running, and the caller decides what is left (stack deletion
       // keeps the files, a template rollback has nothing started to remove).
-      if (error instanceof ComposeExpansionRefusal) throw error;
+      if (error instanceof ComposeExpansionRefusal || isDataRestoreFenceError(error)) throw error;
       console.warn(`[Teardown] Docker down failed or nothing to clean up for ${sanitizeForLog(stackName)}`);
     }
   }
@@ -3271,15 +4144,16 @@ export class ComposeService {
     );
   }
 
-  private captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
+  private async captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
+    const admission = await prepareComposeAdmission({ cwd, args: ['compose', ...args] });
     return new Promise((resolve, reject) => {
-      const child = spawn('docker', ['compose', ...args], {
+      const child = spawnUnderLease(admission, () => spawn('docker', ['compose', ...args], {
         cwd,
         env: {
           ...process.env,
           PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         },
-      });
+      }));
       let stdout = '';
       let stderr = '';
       let timer: NodeJS.Timeout | null = null;
@@ -3345,13 +4219,14 @@ export class ComposeService {
       cwd: stackDir,
       invocation: renderArgs,
     });
-    const child = spawn('docker', [...renderArgs, 'config'], {
+    const admission = await prepareComposeAdmission({ cwd: stackDir, args: [...renderArgs, 'config'] });
+    const child = spawnUnderLease(admission, () => spawn('docker', [...renderArgs, 'config'], {
       cwd: stackDir,
       env: {
         ...process.env,
         PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       },
-    });
+    }));
     return new Promise((resolve, reject) => {
       const MAX_OUTPUT = 5 * 1024 * 1024; // 5 MiB cap on each stream
       const TIMEOUT_MS = 30_000;
@@ -3424,7 +4299,9 @@ export class ComposeService {
    * Captures stderr (where Compose reports unset variables) and never rejects
    * on a non-zero exit, so the Compose Doctor can turn a failed render into a
    * finding rather than an exception. Bounded by a timeout and an output cap.
-   * Rejects only when the docker binary cannot be spawned.
+   * Rejects when the docker binary cannot be spawned, and with the fence's
+   * `DataRestoreFenceError` when a file the render opens is under a data
+   * restore (the render is then never started).
    *
    * `opts.stackDirOverride` renders the model the deployment it gates will
    * actually use: a GitOps decrypt overlay, whose env files are plaintext while
@@ -3535,13 +4412,17 @@ export class ComposeService {
       }
       throw err;
     }
-    const child = spawn('docker', composeArgs, {
+    // The render opens the same files a mutation would, so a data restore's
+    // directory fence refuses it (a typed rejection every mutating caller
+    // passes on) or waits for it, as for any Compose process.
+    const admission = await prepareComposeAdmission({ cwd: cwdResolved, args: composeArgs });
+    const child = spawnUnderLease(admission, () => spawn('docker', composeArgs, {
       cwd: cwdResolved,
       env: {
         ...process.env,
         PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       },
-    });
+    }));
     return new Promise((resolve, reject) => {
       const MAX_OUTPUT = 5 * 1024 * 1024; // 5 MiB cap on each stream
       const TIMEOUT_MS = 20_000;

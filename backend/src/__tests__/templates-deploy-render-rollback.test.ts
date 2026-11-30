@@ -9,7 +9,7 @@
  * so it must always roll back, and its own message must reach the operator
  * rather than being replaced by a rule's paraphrase.
  */
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
@@ -65,6 +65,18 @@ beforeAll(async () => {
 afterAll(() => {
   vi.restoreAllMocks();
   cleanupTestDb(tmpDir);
+});
+
+// These tests are about the external-network gate and the rollback. The secret
+// volume guard renders the stack on its own and would refuse an unrenderable
+// one first; secret-volume-deploy-guard.test.ts covers it.
+function passSecretVolumeGuard(): void {
+  vi.spyOn(ComposeService.prototype, 'evaluateSecretVolumeUse').mockResolvedValue(null);
+  vi.spyOn(ComposeService.prototype, 'evaluateHookVolumeCleanup').mockResolvedValue(null);
+}
+
+beforeEach(() => {
+  passSecretVolumeGuard();
 });
 
 describe('POST /api/templates/deploy refused by the external-network gate', () => {
@@ -150,6 +162,7 @@ describe('POST /api/templates/deploy refused after the candidate pull', () => {
 describe('POST /api/templates/deploy rolled back through the real teardown', () => {
   it('still removes the files of a stack Compose cannot render, taking it down without volumes, so the same name can be retried', async () => {
     vi.restoreAllMocks();
+    passSecretVolumeGuard();
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
@@ -276,6 +289,96 @@ describe('POST /api/templates/deploy when the rollback teardown is refused', () 
   });
 });
 
+describe('POST /api/templates/deploy when a data restore fence refuses the rollback teardown', () => {
+  it('keeps the stack files, because nothing was taken down, and reports no rollback', async () => {
+    const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(
+      new DataRestoreFenceError('/srv/data', 'browse', 'directory'),
+    );
+    mockResolveMissingExternalNetworks.mockResolvedValue({
+      status: 'render_unavailable',
+      autoCreateEnabled: false,
+      stackName: 'fenced-down',
+      networks: [],
+      declaredExternalCount: 0,
+      renderError: YAML_WORDED_RENDER_ERROR,
+    });
+
+    const res = await request(app)
+      .post('/api/templates/deploy')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ stackName: 'fenced-down', template: minimalTemplate });
+
+    expect(res.body.rolledBack).toBe(false);
+    // The deploy failed for its own reason; the teardown's refusal is named as the fence's.
+    expect(res.status).toBe(500);
+    expect(res.body.rollbackRefusal).toMatchObject({ code: 'data_restore' });
+    const { FileSystemService } = await import('../services/FileSystemService');
+    expect(await FileSystemService.getInstance().getStacks()).toContain('fenced-down');
+  });
+});
+
+describe('POST /api/templates/deploy when a data restore fence refuses the deploy itself', () => {
+  it('answers 409 data_restore, takes nothing down, and removes the files it wrote', async () => {
+    const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const down = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    const deploy = vi.spyOn(ComposeService.prototype, 'deployStack')
+      .mockRejectedValueOnce(new DataRestoreFenceError('/srv/data', 'browse', 'directory'));
+    try {
+      const res = await request(app)
+        .post('/api/templates/deploy')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ stackName: 'fenced-deploy', template: minimalTemplate });
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'data_restore', rolledBack: true });
+      expect(down).not.toHaveBeenCalled();
+      expect(errors.mock.calls.filter(([first]) => String(first).includes('Deploy failed'))).toEqual([]);
+      const { FileSystemService } = await import('../services/FileSystemService');
+      expect(await FileSystemService.getInstance().getStacks()).not.toContain('fenced-deploy');
+    } finally {
+      deploy.mockRestore();
+      down.mockRestore();
+      errors.mockRestore();
+    }
+  });
+
+  it('answers 409 data_restore when the save is refused, and says whether the files it wrote could be removed', async () => {
+    const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const deploy = vi.spyOn(ComposeService.prototype, 'deployStack');
+    const save = vi.spyOn(FileSystemService.prototype, 'saveStackContent')
+      .mockRejectedValueOnce(new DataRestoreFenceError('/srv/data', 'browse', 'directory'));
+    try {
+      const res = await request(app)
+        .post('/api/templates/deploy')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ stackName: 'fenced-save', template: minimalTemplate });
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'data_restore', rolledBack: true });
+      expect(deploy).not.toHaveBeenCalled();
+      expect(await FileSystemService.getInstance().getStacks()).not.toContain('fenced-save');
+
+      // The cleanup is file work the same fence can refuse: the files stay, and the answer says so.
+      const remove = vi.spyOn(FileSystemService.prototype, 'deleteStack')
+        .mockRejectedValueOnce(new DataRestoreFenceError('/srv/data', 'browse', 'directory'));
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      save.mockRejectedValueOnce(new DataRestoreFenceError('/srv/data', 'browse', 'directory'));
+      const kept = await request(app)
+        .post('/api/templates/deploy')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ stackName: 'fenced-save-kept', template: minimalTemplate });
+      expect(kept.status).toBe(409);
+      expect(kept.body).toMatchObject({ code: 'data_restore', rolledBack: false });
+      remove.mockRestore();
+    } finally {
+      save.mockRestore();
+      deploy.mockRestore();
+    }
+  });
+});
+
 describe('POST /api/templates/deploy refused by the alias-expansion guard', () => {
   const REFUSAL = 'Compose file "compose.yaml" expands to more than 250,000 nodes, normally through nested YAML aliases. Sencho refused to run it.';
 
@@ -301,5 +404,32 @@ describe('POST /api/templates/deploy refused by the alias-expansion guard', () =
     const { FileSystemService } = await import('../services/FileSystemService');
     expect(await FileSystemService.getInstance().getStacks()).not.toContain('refused-template');
     expect(res.body.rolledBack).toBe(true);
+  });
+});
+
+describe('POST /api/templates/deploy when the template reaches a reserved secret volume', () => {
+  it('answers 423, takes the stack down without removing volumes, and removes its files', async () => {
+    const { SecretVolumeProtectedError } = await import('../helpers/secretVolume');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(ComposeService.prototype, 'deployStack')
+      .mockRejectedValueOnce(new SecretVolumeProtectedError('Sencho refused to run "secret-template" because it would reach a secret volume.'));
+    const downStack = vi.spyOn(ComposeService.prototype, 'downStack')
+      .mockRejectedValueOnce(new SecretVolumeProtectedError('This stack declares a volume Sencho reserves for a secret.'))
+      .mockResolvedValue(undefined);
+
+    const res = await request(app)
+      .post('/api/templates/deploy')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ stackName: 'secret-template', template: minimalTemplate });
+
+    expect(res.status).toBe(423);
+    expect(res.body).toMatchObject({ code: 'secret_volume_protected', rolledBack: true });
+    expect(downStack.mock.calls).toEqual([
+      ['secret-template', { removeVolumes: true }],
+      ['secret-template'],
+    ]);
+    const { FileSystemService } = await import('../services/FileSystemService');
+    expect(await FileSystemService.getInstance().getStacks()).not.toContain('secret-template');
   });
 });

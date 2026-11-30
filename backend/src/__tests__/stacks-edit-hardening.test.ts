@@ -34,6 +34,11 @@ vi.mock('../services/FileSystemService', () => ({
       getBaseDir: () => '/tmp/compose',
       hasComposeFile: vi.fn().mockResolvedValue(true),
       getStackContent: mockGetStackContent,
+      getStackContentWithMtime: async () => ({
+        content: await mockGetStackContent(),
+        mtimeMs: 0,
+        filename: 'compose.yaml',
+      }),
     }),
   },
 }));
@@ -138,9 +143,10 @@ describe('GET /:stackName/services: YAML alias budget', () => {
     const res = await request(app)
       .get('/api/stacks/myapp/services')
       .set('Cookie', authCookie);
-    // The route reports any parse failure with its generic 500; the point is
-    // that the file is refused, not the message.
-    expect(res.status).toBe(500);
-    expect(res.body.error).toBe('Failed to fetch services');
+    // The route answers the alias budget as a structured refusal, naming the
+    // budget rather than reporting a generic failure.
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('compose_inputs_refused');
+    expect(res.body.error).toContain('beyond the 10,000-reference budget');
   });
 });

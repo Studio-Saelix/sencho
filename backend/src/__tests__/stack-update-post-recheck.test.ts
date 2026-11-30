@@ -56,6 +56,7 @@ vi.mock('../services/FileSystemService', () => ({
   FileSystemService: {
     getInstance: () => ({
       getBaseDir: () => '/tmp/compose',
+      refuseIfComposeFenced: vi.fn().mockResolvedValue(undefined),
       hasComposeFile: vi.fn().mockResolvedValue(true),
     }),
   },
@@ -154,6 +155,7 @@ describe('POST /api/stacks/:name/update post-compose verification', () => {
     expect(callOrder.indexOf('recheckStack')).toBeLessThan(callOrder.indexOf('broadcastEvent'));
     expect(callOrder).not.toContain('clearStackUpdateStatus');
     expect(mockClearStackUpdateStatus).not.toHaveBeenCalled();
+    expect(mockRecheckStack).toHaveBeenCalledWith(expect.any(Number), 'web', { verification: true });
   });
 
   it('returns recheckWarning when the update condition remains', async () => {

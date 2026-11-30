@@ -62,6 +62,8 @@ export const CAPABILITIES = [
   'container-label-inventory',
   'sencho-labels-v1',
   'sencho-label-policy-v1',
+  'sencho-label-detection-v1',
+  'sencho-checked-candidate-digest-v1',
   'project-env-files',
   'compose-storage',
   'cross-node-rbac',
@@ -91,6 +93,15 @@ export const CAPABILITIES = [
   // an older remote as "this node cannot report its socket access", not as a
   // clean inventory with nothing to show.
   'socket-inventory-v1',
+  // A node that accepts a sealed long-lived secret from its hub and keeps it in
+  // a labelled volume no Sencho reader opens. An older node is unsupported, and
+  // the hub refuses to send rather than falling back to plaintext.
+  'sealed-secret-delivery-v1',
+  // A node that re-reads its own Compose image pin on request, so a hub's Recheck
+  // can refresh the pin /api/meta reports without waiting for a restart. An older
+  // node lacks it, and a pin only its helper container can read stays as it was
+  // read until that node restarts or re-reads it itself.
+  'image-pin-refresh-v1',
 ] as const;
 
 /**
@@ -103,6 +114,13 @@ export const CAPABILITIES = [
 export const CROSS_NODE_RBAC_CAPABILITY = 'cross-node-rbac';
 
 export type Capability = (typeof CAPABILITIES)[number];
+
+/**
+ * Advertised by a node that answers `POST /api/system/image-pin-refresh`. The hub
+ * sends that request on a Fleet Recheck only to nodes that advertise this; an
+ * older node is left alone instead of being sent a path it does not serve.
+ */
+export const IMAGE_PIN_REFRESH_CAPABILITY = 'image-pin-refresh-v1' as const satisfies Capability;
 
 /**
  * Read-only observation projections for AI clients (`/api/stacks/platform/
@@ -257,6 +275,10 @@ export const HOST_USAGE_UNKNOWN_HEADER_VALUE = '1';
  */
 export const BLUEPRINT_DIGEST_PINS_V1_CAPABILITY =
   'blueprint-digest-pins-v1' as const satisfies Capability;
+
+/** Sealed long-lived secret delivery to one node (`/api/sealed-secrets/*`). */
+export const SEALED_SECRET_DELIVERY_V1_CAPABILITY =
+  'sealed-secret-delivery-v1' as const satisfies Capability;
 
 /** Contract version the hub and target negotiate for exact-ref proof. */
 export const REMOTE_REGISTRY_EXACT_REF_CONTRACT_VERSION = 1;
