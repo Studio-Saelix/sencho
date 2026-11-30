@@ -25,6 +25,7 @@ import { getErrorMessage } from '../utils/errors';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { errorMessageForLog, sanitizeForLog } from '../utils/safeLog';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
+import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import { isRecoveryVolumeProtectedError } from '../helpers/recoveryVolumeGuard';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { ComposeExpansionRefusal } from '../helpers/composeExpansionGuard';
@@ -69,7 +70,7 @@ export type DeleteDeployedStackResult =
   | { ok: true; status: 'deleted' | 'already_absent' }
   | {
       ok: false;
-      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'compose_inputs_refused' | 'data_restore' | 'failed';
+      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'data_restore' | 'failed';
       error: string;
       existingAction?: string;
     };
@@ -324,6 +325,12 @@ export class DeployedStackDeletionService {
         if (isRecoveryVolumeProtectedError(downErr)) {
           db.updateCleanupPendingStatus(intentId, 'cancelled');
           return { ok: false, code: 'recovery_volume_protected', error: downErr.message };
+        }
+        // A stack that declares a secret volume Sencho keeps on this node was
+        // refused, so nothing was torn down.
+        if (isSecretVolumeProtectedError(downErr)) {
+          db.updateCleanupPendingStatus(intentId, 'cancelled');
+          return { ok: false, code: 'secret_volume_protected', error: downErr.message };
         }
         // A compose file the down names is under a data restore's fence: the
         // down was refused before Compose ran, so nothing was stopped and the

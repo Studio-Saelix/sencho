@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import DockerController from './DockerController';
 import { ComposeService } from './ComposeService';
 import { FileSystemService } from './FileSystemService';
@@ -388,7 +389,7 @@ export class StackUpdateOrchestrator {
             { serviceName, mutationStage: 'policy', recoveryId },
           );
         }
-        if (isDockerEndpointProtectedError(composeError)) {
+        if (isDockerEndpointProtectedError(composeError) || isSecretVolumeProtectedError(composeError)) {
           return serviceFailed(
             composeError.code,
             composeError.message,
@@ -573,7 +574,7 @@ export class StackUpdateOrchestrator {
         }
         // As for a service update: the fence's refusal is not a failed restore.
         if (isDataRestoreFenceError(composeError)) throw composeError;
-        if (isDockerEndpointProtectedError(composeError)) {
+        if (isDockerEndpointProtectedError(composeError) || isSecretVolumeProtectedError(composeError)) {
           return serviceFailed(
             composeError.code,
             composeError.message,
