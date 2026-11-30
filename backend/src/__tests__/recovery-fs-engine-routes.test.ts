@@ -27,6 +27,22 @@ vi.mock('../services/ComposeService', () => ({
     getInstance: () => ({
       renderConfig: async (stackName: string) => {
         if (stackName === 'broken') return { rendered: null, stderr: 'yaml: line 3: bad', timedOut: false };
+        // Compose resolves the stack's own root files, so a stack whose file was
+        // removed or left dangling mid-swap does not render. The services list
+        // and the editors read through the real FileSystemService; this keeps
+        // the render's answer faithful to theirs.
+        const fs = await import('fs');
+        const nodePath = await import('path');
+        const stackDir = nodePath.join(process.env.COMPOSE_DIR as string, stackName);
+        const readable = ['compose.yaml', 'compose.yml', 'docker-compose.yml', 'docker-compose.yaml']
+          .some((name) => {
+            try {
+              return fs.statSync(nodePath.join(stackDir, name)).isFile();
+            } catch {
+              return false;
+            }
+          });
+        if (!readable) return { rendered: null, stderr: 'no compose file', timedOut: false };
         const binds = models.byStack[stackName] ?? [];
         return {
           rendered: JSON.stringify({
