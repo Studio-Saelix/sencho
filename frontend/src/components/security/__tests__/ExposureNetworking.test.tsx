@@ -63,6 +63,26 @@ describe('NetworkExposedControl with one context', () => {
   });
 });
 
+describe('NetworkExposedControl with a reverse-proxy context', () => {
+  const proxy: ImageExposureContextRef = {
+    imageRef: 'exp:1', stackName: 'web', serviceName: 'app', exposureReason: 'reverse-proxy',
+    proxy: { provider: 'traefik' }, intentStatus: 'unset',
+  };
+
+  it('marks the badge with the reason and names the provider in its title and label', () => {
+    render(<NetworkExposedControl contexts={[proxy]} imageRef="exp:1" nodeId={1} onIntentSaved={vi.fn()} />);
+    const button = screen.getByRole('button', { name: 'View networking for web/app, via Traefik' });
+    expect(button).toHaveTextContent('Network exposed · reverse proxy');
+    expect(button).toHaveAttribute('title', 'via Traefik');
+  });
+
+  it('shows the provider under the service in a multi-context list', async () => {
+    render(<NetworkExposedControl contexts={[proxy, contexts[2]!]} imageRef="exp:1" nodeId={1} onIntentSaved={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'View networking contexts' }));
+    expect(await screen.findByText('via Traefik')).toBeInTheDocument();
+  });
+});
+
 describe('exposure intent in place', () => {
   const unset: ImageExposureContextRef = { imageRef: 'exp:1', stackName: 'web', serviceName: 'app', exposureReason: 'published-port', intentStatus: 'unset' };
   const conflict: ImageExposureContextRef = {

@@ -10,6 +10,7 @@ import { getExposureContext } from './network/exposureContext';
 import type { ExposureIntent } from './network/types';
 import type { ExposureReason, StackExposure } from './preflight/exposure';
 import { isCertainTunnelPath, type ServiceTunnelExposure } from './network/tunnelDetection';
+import type { ProxyProvider } from './network/proxyRoutes';
 import type { PostureTarget } from './securityPosture';
 
 /** Max contexts returned per image on /image-summaries (display list only). */
@@ -28,6 +29,8 @@ export interface ImageExposureContext {
   serviceName: string;
   exposureReason: ExposureReason | null;
   tunnel?: ServiceTunnelExposure;
+  /** The reverse-proxy provider, when that is why the service is exposed. No hostname. */
+  proxy?: { provider: ProxyProvider };
   exposureIntent?: ExposureIntent;
   intentStatus: 'set' | 'unset' | 'unavailable';
   intentConflict?: boolean;
@@ -72,13 +75,15 @@ function effectiveIntent(
 }
 
 /**
- * Settle unverified tunnel exposure against the operator's intent. A service
- * exposed only by a tunnel whose routing Sencho cannot see (a Cloudflare
- * namespace, a shared network, or the host network) and classified internal or
- * same-node is taken at the operator's word and not counted as exposed; Compose
- * Doctor still asks them to confirm the routing. A certain reach (a shared
- * network namespace behind a Tailscale or WireGuard connector) stays exposed
- * and conflicts with that intent. Security reads cached descriptors
+ * Settle unverified exposure against the operator's intent. A service exposed
+ * only by a tunnel whose routing Sencho cannot see (a Cloudflare namespace, a
+ * shared network, or the host network) and classified internal or same-node is
+ * taken at the operator's word and not counted as exposed. A reverse-proxy
+ * route is unverified in the same way: the labels ask a proxy to route, and
+ * Sencho never checks that it does, so `internal` or `same-node` settles it too.
+ * Compose Doctor still asks them to confirm the routing. A certain reach (a
+ * shared network namespace behind a Tailscale or WireGuard connector) stays
+ * exposed and conflicts with that intent. Security reads cached descriptors
  * through `readSettledExposures`, so the exposed-image map and the exposure
  * targets agree.
  */
@@ -89,7 +94,8 @@ export function settleTunnelExposure(
 ): StackExposure[] {
   return exposures.map((exp) => {
     const unverified = exp.services.filter((svc) =>
-      svc.reason === 'tunnel' && svc.tunnel !== undefined && !isCertainTunnelPath(svc.tunnel));
+      svc.reason === 'reverse-proxy'
+      || (svc.reason === 'tunnel' && svc.tunnel !== undefined && !isCertainTunnelPath(svc.tunnel)));
     if (unverified.length === 0) return exp;
     const ctx = getContext(nodeId, exp.stack);
     if (!ctx.available) return exp;
@@ -271,6 +277,8 @@ export function buildImageExposureContextRows(
       };
       // Name the tunnel only when it is why the service counts as exposed.
       if (svc.reason === 'tunnel' && svc.tunnel) row.tunnel = svc.tunnel;
+      // Same for the proxy: provider only, never a hostname.
+      if (svc.reason === 'reverse-proxy' && svc.proxy) row.proxy = svc.proxy;
 
       if (ctx.available) {
         const intent = effectiveIntent(svc.service, ctx.stackIntent, ctx.serviceIntents);
@@ -321,6 +329,7 @@ export function toPostureTarget(row: ImageExposureContextRow): PostureTarget {
     intentStatus: row.intentStatus,
   };
   if (row.tunnel) target.tunnel = row.tunnel;
+  if (row.proxy) target.proxy = row.proxy;
   if (row.exposureIntent) target.exposureIntent = row.exposureIntent;
   if (row.intentConflict) target.intentConflict = true;
   return target;
@@ -346,6 +355,7 @@ function contextsFromTargets(targets: PostureTarget[] | undefined): ImageExposur
       serviceName: t.serviceName,
       exposureReason: t.exposureReason ?? null,
       ...(t.tunnel ? { tunnel: t.tunnel } : {}),
+      ...(t.proxy ? { proxy: t.proxy } : {}),
       exposureIntent: t.exposureIntent,
       intentStatus: t.intentStatus,
       intentConflict: t.intentConflict,

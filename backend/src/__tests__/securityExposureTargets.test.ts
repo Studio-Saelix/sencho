@@ -4,6 +4,8 @@ import {
   buildSecurityExposureTargets,
   buildImageExposureContextRows,
   packageImageExposureContexts,
+  settleTunnelExposure,
+  toPostureTarget,
   allTargetsIntentionallyClassified,
   allContextsAbsolutelyIntentional,
   partialIntentionalWithUnavailable,
@@ -14,6 +16,7 @@ import {
 import type { StackExposure } from '../services/preflight/exposure';
 import type { ExposureContext } from '../services/network/exposureContext';
 import type { PostureTarget } from '../services/securityPosture';
+import { EXPOSURE_SETTLEMENT_CASES } from './fixtures/exposure-settlement-cases';
 
 function exposure(stack: string, services: StackExposure['services']): StackExposure {
   return { stack, services, computedAt: 1 };
@@ -212,5 +215,71 @@ describe('buildImageExposureContextRows', () => {
       getContext,
     });
     expect(getContext).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('reverse-proxy exposure settlement', () => {
+  const routed: StackExposure['services'][number] = {
+    service: 'app',
+    image: 'nginx:1',
+    publiclyExposed: true,
+    reason: 'reverse-proxy',
+    bindings: [],
+    proxy: { provider: 'traefik' },
+  };
+
+  function context(intent: ImageExposureContext['exposureIntent'] | null): ExposureContext {
+    return {
+      available: true,
+      stackIntent: intent ?? null,
+      serviceIntents: {},
+      accessUrlPorts: new Set(),
+      hasAccessUrls: false,
+    };
+  }
+
+  // One case table, shared with the frontend's `settledAwayByIntent` test, so
+  // the server settlement and the post-save client projection cannot drift.
+  for (const item of EXPOSURE_SETTLEMENT_CASES) {
+    it(`${item.settled ? 'settles' : 'keeps'} ${item.name}`, () => {
+      const service: StackExposure['services'][number] = {
+        service: 'app',
+        image: 'nginx:1',
+        publiclyExposed: true,
+        reason: item.exposureReason,
+        bindings: [],
+        ...(item.proxy ? { proxy: item.proxy } : {}),
+        ...(item.tunnel ? { tunnel: item.tunnel } : {}),
+      };
+      const settled = settleTunnelExposure(1, [exposure('web', [service])], () => context(item.intent));
+      expect(settled[0].services[0].publiclyExposed).toBe(!item.settled);
+    });
+  }
+
+  it('carries the provider through the context row, the posture target and back', () => {
+    const [row] = buildImageExposureContextRows({
+      nodeId: 1,
+      exposures: [exposure('web', [routed])],
+      qualifyingImageRefs: new Set(['nginx:1']),
+      getContext: () => context('public'),
+    });
+    expect(row.proxy).toEqual({ provider: 'traefik' });
+    const target = toPostureTarget(row);
+    expect(target.proxy).toEqual({ provider: 'traefik' });
+    // The posture reason is persisted and read again, so the target must survive JSON.
+    expect(JSON.parse(JSON.stringify(target)).proxy).toEqual({ provider: 'traefik' });
+    // And it must not carry a hostname.
+    expect(JSON.stringify(target)).not.toContain('example.com');
+    expect(allTargetsIntentionallyClassified([target])).toBe(true);
+  });
+
+  it('names the provider only when the route is why the service is exposed', () => {
+    const [row] = buildImageExposureContextRows({
+      nodeId: 1,
+      exposures: [exposure('web', [{ ...routed, reason: 'published-port' }])],
+      getContext: () => context('public'),
+    });
+    expect(row.proxy).toBeUndefined();
+    expect(toPostureTarget(row).proxy).toBeUndefined();
   });
 });

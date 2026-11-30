@@ -7,10 +7,12 @@ import {
   intentionalBannerKind,
   afterIntentSaved,
   applySavedIntents,
+  settledAwayByIntent,
   type ImagesTargetingState,
 } from '../imagesTargeting';
 import type { ServiceTunnelExposure } from '@/types/networking';
 import type { ImageExposureContext, PostureTarget, ScanSummary } from '@/types/security';
+import { EXPOSURE_SETTLEMENT_CASES } from '../../../../../backend/src/__tests__/fixtures/exposure-settlement-cases';
 
 function summary(o: Partial<ScanSummary> & { image_ref?: string } = {}): ScanSummary {
   return {
@@ -1843,5 +1845,49 @@ describe('applySavedIntents resolves a warning once every hidden context is save
     // How many contexts are hidden is unknown, so nothing proves them all saved.
     expect(summaries['exp:1']?.exposure_context_summary?.hasUnclassified).toBe(true);
     expect(summaries['exp:1']?.exposure_contexts_truncated).toBe(true);
+  });
+});
+
+describe('reverse-proxy settlement and the shared server table', () => {
+  const proxyContext = (serviceName = 'api'): ImageExposureContext => ctx({
+    stackName: 'web',
+    serviceName,
+    exposureReason: 'reverse-proxy',
+    proxy: { provider: 'traefik' },
+    intentStatus: 'unset',
+  });
+
+  // One case table, shared with the server's `settleTunnelExposure` test, so the
+  // post-save client projection cannot drift from what Security counts.
+  for (const item of EXPOSURE_SETTLEMENT_CASES) {
+    it(`${item.settled ? 'settles' : 'keeps'} ${item.name}`, () => {
+      const context: ImageExposureContext = ctx({
+        stackName: 'web',
+        serviceName: 'api',
+        exposureReason: item.exposureReason,
+        ...(item.proxy ? { proxy: item.proxy } : {}),
+        ...(item.tunnel ? { tunnel: item.tunnel } : {}),
+        intentStatus: 'unset',
+      });
+      expect(settledAwayByIntent(context, item.intent)).toBe(item.settled);
+    });
+  }
+
+  it('drops a settled proxy context from the summary on a save', () => {
+    const before = { 'exp:1': exposedSummary('exp:1', [proxyContext()]) };
+    const after = applySavedIntents(before, 'web', [{ service: 'api', intent: 'internal' }]);
+    expect(after['exp:1']?.publicly_exposed).toBe(false);
+    expect(after['exp:1']?.exposure_contexts).toEqual([]);
+  });
+
+  it('keeps the provider on a saved context, including under an intentional intent', () => {
+    const before = { 'exp:1': exposedSummary('exp:1', [proxyContext()]) };
+    const after = applySavedIntents(before, 'web', [{ service: 'api', intent: 'public' }]);
+    expect(after['exp:1']?.exposure_contexts?.[0]).toMatchObject({
+      exposureReason: 'reverse-proxy',
+      proxy: { provider: 'traefik' },
+      exposureIntent: 'public',
+      intentStatus: 'set',
+    });
   });
 });
