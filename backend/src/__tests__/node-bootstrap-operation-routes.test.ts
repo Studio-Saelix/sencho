@@ -182,6 +182,51 @@ describe('bootstrap operation routes: refusals', () => {
     for (const id of ids) db.transitionNodeBootstrapOperation(id, ['partial'], { active: 0 }, Date.now());
   });
 
+  it('tells the release dialog and event whether the node is still in Fleet', async () => {
+    const db = DatabaseService.getInstance();
+    const now = Date.now();
+    const nodeId = db.addNode({ name: 'route-release-node', type: 'remote', compose_dir: '/opt/docker/sencho', is_default: false, api_url: '', api_token: '', mode: 'pilot_agent' });
+    const id = '00000000-0000-4000-8000-000000003003';
+    db.insertNodeBootstrapOperation({
+      id, target_key: 'route-release-node.example.com:22', host: 'route-release-node.example.com', port: 22, username: 'ubuntu', address: '192.168.1.92',
+      target_name: 'route-release-node', host_key_fingerprint: 'SHA256:route-release-node', compose_dir: '/opt/docker/sencho', agent_dir: '/opt/sencho-agent',
+      plan_json: '{}', plan_digest: 'd', approved_by: 'admin', approved_at: now, attempt: 1, state: 'partial', stage: null, step: null,
+      node_id: nodeId, changes_made: 1, agent_started: 1, active: 1, cancel_requested: 0, error_code: null, error_message: null, enrollment_expires_at: null,
+      created_at: now, updated_at: now, finished_at: now,
+    });
+    const held = await request(app).get(`/api/nodes/bootstrap/operations/${id}`).set('Authorization', adminAuth);
+    expect(held.status).toBe(200);
+    expect(held.body).toMatchObject({ nodeId, nodeExists: true, actions: { release: true } });
+
+    db.deleteNode(nodeId);
+    const deleted = await request(app).get(`/api/nodes/bootstrap/operations/${id}`).set('Authorization', adminAuth);
+    expect(deleted.status).toBe(200);
+    expect(deleted.body).toMatchObject({ nodeId, nodeExists: false, actions: { release: true } });
+
+    const released = await request(app).post(`/api/nodes/bootstrap/operations/${id}/release`).set('Authorization', adminAuth).send({});
+    expect(released.status).toBe(200);
+    expect(released.body.nodeExists).toBe(false);
+    expect(released.body.events.at(-1).message).toMatch(/node record is no longer in Fleet/);
+    expect(released.body.events.at(-1).message).not.toMatch(/stays in Fleet/);
+  });
+
+  it('leaves the node sentence out when the run never registered a node', async () => {
+    const db = DatabaseService.getInstance();
+    const now = Date.now();
+    const id = '00000000-0000-4000-8000-000000003004';
+    db.insertNodeBootstrapOperation({
+      id, target_key: 'route-null-node.example.com:22', host: 'route-null-node.example.com', port: 22, username: 'ubuntu', address: '192.168.1.93',
+      target_name: 'route-null-node', host_key_fingerprint: 'SHA256:route-null-node', compose_dir: '/opt/docker/sencho', agent_dir: '/opt/sencho-agent',
+      plan_json: '{}', plan_digest: 'd', approved_by: 'admin', approved_at: now, attempt: 1, state: 'partial', stage: null, step: null,
+      node_id: null, changes_made: 1, agent_started: 0, active: 1, cancel_requested: 0, error_code: null, error_message: null, enrollment_expires_at: null,
+      created_at: now, updated_at: now, finished_at: now,
+    });
+    const released = await request(app).post(`/api/nodes/bootstrap/operations/${id}/release`).set('Authorization', adminAuth).send({});
+    expect(released.status).toBe(200);
+    expect(released.body.nodeExists).toBe(false);
+    expect(released.body.events.at(-1).message).not.toMatch(/Fleet/);
+  });
+
   it('checks an enrolled run\'s node and answers with the verdict, never ready without a tunnel', async () => {
     const db = DatabaseService.getInstance();
     const now = Date.now();
@@ -209,6 +254,31 @@ describe('bootstrap operation routes: refusals', () => {
     const gone = await request(app).post(`/api/nodes/bootstrap/operations/${id}/verify`).set('Authorization', adminAuth).send({});
     expect(gone.status).toBe(409);
     expect(gone.body.code).toBe('OPERATION_NOT_VERIFIABLE');
+  });
+
+  it('stops listing an enrolled run once its node is deleted from Fleet, and still opens the run by id', async () => {
+    const db = DatabaseService.getInstance();
+    // Newer than the held runs the paging test above leaves behind with future creation times, so this run is among the newest finished ones.
+    const now = Date.now() + 60_000;
+    const nodeId = db.addNode({ name: 'route-deleted', type: 'remote', compose_dir: '/opt/docker/sencho', is_default: false, api_url: '', api_token: '', mode: 'pilot_agent' });
+    const id = '00000000-0000-4000-8000-000000003002';
+    db.insertNodeBootstrapOperation({
+      id, target_key: 'route-deleted.example.com:22', host: 'route-deleted.example.com', port: 22, username: 'ubuntu', address: '192.168.1.92',
+      target_name: 'route-deleted', host_key_fingerprint: 'SHA256:route-deleted', compose_dir: '/opt/docker/sencho', agent_dir: '/opt/sencho-agent',
+      plan_json: '{}', plan_digest: 'd', approved_by: 'admin', approved_at: now, attempt: 1, state: 'enrolled', stage: null, step: null,
+      node_id: nodeId, changes_made: 1, agent_started: 1, active: 0, cancel_requested: 0, error_code: null, error_message: null, enrollment_expires_at: null,
+      created_at: now, updated_at: now, finished_at: now,
+    });
+    const listedIds = async () => ((await request(app).get('/api/nodes/bootstrap/operations').set('Authorization', adminAuth)).body.operations as Array<{ id: string }>).map((entry) => entry.id);
+    expect(await listedIds()).toContain(id);
+
+    const removed = await request(app).delete(`/api/nodes/${nodeId}`).set('Authorization', adminAuth);
+    expect(removed.status).toBe(200);
+
+    expect(await listedIds()).not.toContain(id);
+    const opened = await request(app).get(`/api/nodes/bootstrap/operations/${id}`).set('Authorization', adminAuth);
+    expect(opened.status).toBe(200);
+    expect(opened.body).toMatchObject({ id, state: 'enrolled', nodeId });
   });
 
   it('refuses a page cursor that is not one the list returned', async () => {

@@ -419,7 +419,7 @@ export class WebhookService {
                     transport: {
                         recheckRemoteStack: (id, stack, signal) =>
                             import('./RemoteImageUpdateService').then(
-                                m => m.RemoteImageUpdateService.getInstance().recheckRemoteStack(id, stack, signal),
+                                m => m.RemoteImageUpdateService.getInstance().recheckRemoteStack(id, stack, signal, { verification: true }),
                             ),
                     },
                 });

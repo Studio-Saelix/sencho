@@ -82,6 +82,20 @@ export interface StackServiceStatus {
     hasUpdate: boolean;
     checkStatus: ServiceCheckStatus;
     lastError: string | null;
+    /**
+     * What the service's update detection labels did on this check: `off` when
+     * `io.sencho.update.check` is false (`hasUpdate: false`, `not_checkable`),
+     * `ignored` when every pending update was skipped by
+     * `io.sencho.update.ignore`. Absent when no label changed the result.
+     */
+    detection?: 'off' | 'ignored';
+    /**
+     * The service image refs whose every pending candidate this check skipped
+     * with `io.sencho.update.ignore`. Reporting reads `detection`; Security
+     * reads this list so a skipped declared ref is not attributed to a
+     * different runtime ref the service also runs.
+     */
+    ignoredRefs?: string[];
 }
 
 /**
@@ -227,7 +241,22 @@ function parseServicesJson(raw: string | null | undefined): StackServiceStatus[]
     try {
         const parsed = JSON.parse(raw) as { version?: unknown; services?: unknown };
         if (parsed?.version !== SERVICES_JSON_VERSION || !Array.isArray(parsed.services)) return [];
-        return parsed.services.filter(isStackServiceStatus);
+        return parsed.services.filter(isStackServiceStatus).map(service => {
+            // A detection value or ref list this version does not know drops
+            // only that field, never the whole row.
+            const { detection, ...rest } = service;
+            const clean: StackServiceStatus = detection === undefined || detection === 'off' || detection === 'ignored'
+                ? service : rest;
+            if (!Array.isArray(clean.ignoredRefs)) {
+                if (clean.ignoredRefs === undefined) return clean;
+                const { ignoredRefs: _ignored, ...withoutRefs } = clean;
+                return withoutRefs;
+            }
+            const ignoredRefs = clean.ignoredRefs.filter((ref): ref is string => typeof ref === 'string' && ref.length > 0);
+            if (ignoredRefs.length > 0) return { ...clean, ignoredRefs };
+            const { ignoredRefs: _ignored, ...withoutRefs } = clean;
+            return withoutRefs;
+        });
     } catch {
         return [];
     }
@@ -6485,6 +6514,11 @@ stmt.run('gitops_schema_version', '1');
         return this.decryptNodeRow(row);
     }
 
+    /** Whether a node row still exists, without decrypting its credentials. */
+    public nodeExists(id: number): boolean {
+        return this.db.prepare('SELECT 1 FROM nodes WHERE id = ?').get(id) !== undefined;
+    }
+
     public getDefaultNode(): Node | undefined {
         const stmt = this.db.prepare(`SELECT ${DatabaseService.NODE_COLUMNS} FROM nodes WHERE is_default = 1 LIMIT 1`);
         const row = stmt.get() as any;
@@ -6901,10 +6935,19 @@ stmt.run('gitops_schema_version', '1');
         ).all(after.createdAt, after.id, limit) as NodeBootstrapOperation[];
     }
 
-    /** The latest operations that no longer hold their server. */
+    /**
+     * The latest operations that no longer hold their server, without those
+     * whose node was deleted: a finished run has nothing left to follow, retry,
+     * release or verify once its node is gone. A run that never registered a
+     * node (`node_id` is null) stays. The record itself is kept, and is still
+     * read by id. The filter runs before the limit, so hidden runs never take
+     * a place from a run that is shown. Node ids are never reused.
+     */
     public listFinishedNodeBootstrapOperations(limit: number): NodeBootstrapOperation[] {
         return this.db.prepare(
-            'SELECT * FROM node_bootstrap_operations WHERE active = 0 ORDER BY created_at DESC, id DESC LIMIT ?'
+            `SELECT * FROM node_bootstrap_operations
+             WHERE active = 0 AND (node_id IS NULL OR node_id IN (SELECT id FROM nodes))
+             ORDER BY created_at DESC, id DESC LIMIT ?`
         ).all(limit) as NodeBootstrapOperation[];
     }
 
