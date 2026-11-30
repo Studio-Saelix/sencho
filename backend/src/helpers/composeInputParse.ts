@@ -65,6 +65,10 @@ const MAX_COMPOSE_PARSE_BYTES = 1_048_576; // 1 MiB
 // retaining the library's nested-expansion accounting (an anchor's cost is
 // multiplied by the aliases nested inside it, so this is not a raw
 // document-wide reference quota and does not disable hostility checks).
+// The capture parser (`parseComposeYaml` below), the services route
+// (routes/stacks.ts imports this constant) and Stack Anatomy
+// (frontend/src/lib/anatomy.ts mirrors the value; change both together) use
+// this budget. Other Compose readers keep the library default.
 export const MAX_COMPOSE_ALIAS_COUNT = 10_000;
 
 // Compose expands YAML merge keys (`<<`), but the inventory parser does not:

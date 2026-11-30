@@ -151,6 +151,13 @@ function parseServiceBlock(svc: Record<string, unknown>): ServiceAnatomy {
   return { ports, volumes, restart, envFiles, networks };
 }
 
+// Matches MAX_COMPOSE_ALIAS_COUNT in backend/src/helpers/composeInputParse.ts,
+// which the capture parser and the services route use; change both together.
+// The yaml library's default budget of 100 references is too low for ordinary
+// anchor reuse; this finite cap admits that reuse and still refuses a nested
+// alias bomb.
+const MAX_COMPOSE_ALIAS_COUNT = 10_000;
+
 // `:-` and `-` forms supply a default value (no env entry required);
 // `:?` and `?` forms signal a required variable (the user still needs to define it).
 function extractInterpolations(yamlText: string): string[] {
@@ -167,7 +174,7 @@ export function parseAnatomy(yamlText: string): Anatomy | null {
   if (!yamlText.trim()) return null;
   let parsed: unknown;
   try {
-    parsed = parseYaml(yamlText);
+    parsed = parseYaml(yamlText, { maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
   } catch {
     return null;
   }

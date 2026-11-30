@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import {
   assembleAnatomyInput,
   interpolatedVariableNames,
@@ -117,6 +118,42 @@ describe('parseAnatomy', () => {
   it('marks container-only short-form ports as not published', () => {
     const a = parseAnatomy('services:\n  web:\n    image: x\n    ports:\n      - "80"\n')!;
     expect(a.ports.web).toEqual([{ host: '80', container: '80', proto: 'tcp', published: false }]);
+  });
+});
+
+describe('parseAnatomy YAML alias budget', () => {
+  /** One scalar anchor referenced by `count` services. */
+  function anchoredCompose(count: number): string {
+    let compose = 'x-restart: &restart unless-stopped\nservices:\n';
+    for (let i = 1; i <= count; i++) compose += `  svc${i}:\n    restart: *restart\n`;
+    return compose;
+  }
+
+  /** Nested alias chain whose weighted expansion exceeds the alias budget. */
+  function nestedAliasBomb(width: number, depth: number): string {
+    let compose = 'x-l0: &l0\n';
+    for (let i = 0; i < width; i++) compose += `  - ${i}\n`;
+    for (let level = 1; level <= depth; level++) {
+      compose += `x-l${level}: &l${level}\n`;
+      for (let i = 0; i < width; i++) compose += `  - *l${level - 1}\n`;
+    }
+    return compose + 'services:\n  web:\n    image: nginx\n';
+  }
+
+  it('reads every service when one anchor is referenced more than 100 times', () => {
+    const a = parseAnatomy(anchoredCompose(101))!;
+    expect(a.services).toHaveLength(101);
+    expect(a.services).toContain('svc101');
+    expect(a.restart).toBe('unless-stopped');
+  });
+
+  it('still refuses a nested alias bomb above the finite budget', () => {
+    const bomb = nestedAliasBomb(11, 4);
+    // The fixture is valid YAML: with the budget disabled it parses, so the
+    // refusal below comes from the alias budget rather than a syntax error.
+    expect(parseYaml(bomb, { maxAliasCount: -1 })).toBeTruthy();
+    expect(parseYaml(nestedAliasBomb(11, 3), { maxAliasCount: 10_000 })).toBeTruthy();
+    expect(parseAnatomy(bomb)).toBeNull();
   });
 });
 
