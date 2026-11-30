@@ -679,17 +679,6 @@ function unionKeys(a: string[] | undefined, b: string[] | undefined): string[] {
 }
 
 /**
- * Merge the parsed layers of a multi-file Compose run in load order, applying
- * the parts of Compose's merge rules that tunnel detection reads: maps merge by
- * key (top-level networks and volumes merge field by field), a later scalar
- * replaces an earlier one, `ports` and `env_file` entries append, and the other
- * lists (`depends_on`, networks, volumes, `cap_add`, `devices`) union.
- * `environment` is represented by its KEY names, so later layers add keys and
- * a later value-less entry the environment does not answer removes an earlier one;
- * `command`, `entrypoint`, and `TS_EXTRA_ARGS` replace when the later layer
- * declares them.
- */
-/**
  * Whether a provider's merged switch leaves it on. Traefik is on unless a layer
  * set `enable=false`; DockFlare is on only when a layer set `enable=true`;
  * Caddy and Pangolin have no global switch.
@@ -703,6 +692,17 @@ function proxyProviderEnabled(
   return true;
 }
 
+/**
+ * Merge the parsed layers of a multi-file Compose run in load order, applying
+ * the parts of Compose's merge rules that tunnel detection reads: maps merge by
+ * key (top-level networks and volumes merge field by field), a later scalar
+ * replaces an earlier one, `ports` and `env_file` entries append, and the other
+ * lists (`depends_on`, networks, volumes, `cap_add`, `devices`) union.
+ * `environment` is represented by its KEY names, so later layers add keys and
+ * a later value-less entry the environment does not answer removes an earlier one;
+ * `command`, `entrypoint`, and `TS_EXTRA_ARGS` replace when the later layer
+ * declares them.
+ */
 export function mergeDeclaredCompose(layers: DeclaredCompose[]): DeclaredCompose {
   const failed = layers.find(layer => layer.parseError);
   if (failed) return { services: [], networks: {}, volumes: {}, parseError: failed.parseError };

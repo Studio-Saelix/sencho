@@ -31,6 +31,39 @@ interface SettlementCaseRow {
   settled: boolean;
 }
 
+const CASE_REASONS: ReadonlySet<string> = new Set(['published-port', 'host-network', 'tunnel', 'reverse-proxy']);
+const CASE_INTENTS: ReadonlySet<string> = new Set(['internal', 'same-node', 'lan', 'reverse-proxy', 'public', 'temporary', 'unknown']);
+const CASE_PROVIDERS: ReadonlySet<string> = new Set(['traefik', 'caddy', 'pangolin', 'dockflare']);
+
+/** One row, checked so a malformed fixture fails here instead of testing nothing. */
+function readSettlementCase(value: unknown): SettlementCaseRow {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('A shared exposure settlement case is not an object.');
+  }
+  const row = value as Record<string, unknown>;
+  if (typeof row.name !== 'string' || typeof row.settled !== 'boolean') {
+    throw new Error('A shared exposure settlement case is missing its name or expectation.');
+  }
+  if (typeof row.exposureReason !== 'string' || !CASE_REASONS.has(row.exposureReason)) {
+    throw new Error(`Unknown exposure reason in the shared cases: ${String(row.exposureReason)}`);
+  }
+  if (row.intent !== null && (typeof row.intent !== 'string' || !CASE_INTENTS.has(row.intent))) {
+    throw new Error(`Unknown intent in the shared cases: ${String(row.intent)}`);
+  }
+  const proxy = row.proxy === null ? null : row.proxy as { provider?: unknown };
+  if (proxy !== null && (typeof proxy.provider !== 'string' || !CASE_PROVIDERS.has(proxy.provider))) {
+    throw new Error(`Unknown provider in the shared cases: ${String(proxy.provider)}`);
+  }
+  return {
+    name: row.name,
+    exposureReason: row.exposureReason as ExposureReason,
+    proxy: proxy === null ? null : { provider: proxy.provider as ProxyProvider },
+    tunnel: row.tunnel as ServiceTunnelExposure | null,
+    intent: row.intent as ExposureIntent | null,
+    settled: row.settled,
+  };
+}
+
 /**
  * The same rows the frontend test imports. Read from the repo at runtime rather
  * than imported: the frontend image build copies only `frontend/`, so a
@@ -44,8 +77,8 @@ function settlementCases(): SettlementCaseRow[] {
   const file = candidates.find(candidate => existsSync(candidate));
   if (file === undefined) throw new Error('Shared exposure settlement cases not found.');
   const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-  if (!Array.isArray(parsed)) throw new Error('Shared exposure settlement cases are not a list.');
-  return parsed as SettlementCaseRow[];
+  if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('Shared exposure settlement cases are not a non-empty list.');
+  return parsed.map(readSettlementCase);
 }
 
 const EXPOSURE_SETTLEMENT_CASES = settlementCases();

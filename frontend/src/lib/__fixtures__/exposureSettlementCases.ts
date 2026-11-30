@@ -23,12 +23,21 @@ export interface SettlementCase {
 const REASONS: ReadonlySet<string> = new Set(['published-port', 'host-network', 'tunnel', 'reverse-proxy']);
 const INTENTS: ReadonlySet<string> = new Set(['internal', 'same-node', 'lan', 'reverse-proxy', 'public', 'temporary', 'unknown']);
 const PROVIDERS: ReadonlySet<string> = new Set(['traefik', 'caddy', 'pangolin', 'dockflare']);
+const TUNNEL_PROVIDERS: ReadonlySet<string> = new Set(['cloudflared', 'tailscale', 'wireguard']);
+const TUNNEL_SCOPES: ReadonlySet<string> = new Set(['public-edge', 'private-overlay']);
+const TUNNEL_PATHS: ReadonlySet<string> = new Set(['shared-network', 'shared-namespace', 'host-network']);
 
 /** Fail the test on a row this build cannot represent, rather than testing nothing. */
 function readRow(row: (typeof rows)[number]): SettlementCase {
   if (!REASONS.has(row.exposureReason)) throw new Error(`Unknown exposure reason: ${row.exposureReason}`);
   if (row.intent !== null && !INTENTS.has(row.intent)) throw new Error(`Unknown intent: ${row.intent}`);
   if (row.proxy !== null && !PROVIDERS.has(row.proxy.provider)) throw new Error(`Unknown provider: ${row.proxy.provider}`);
+  if (row.tunnel !== null) {
+    const tunnel = row.tunnel;
+    if (!TUNNEL_PROVIDERS.has(tunnel.provider) || !TUNNEL_SCOPES.has(tunnel.scope) || !TUNNEL_PATHS.has(tunnel.path)) {
+      throw new Error(`Unknown tunnel in the settlement cases: ${tunnel.connector}`);
+    }
+  }
   return {
     name: row.name,
     exposureReason: row.exposureReason as ExposureReason,
