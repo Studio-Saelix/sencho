@@ -47,7 +47,7 @@ import {
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
-import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
+import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { randomUUID } from 'crypto';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
@@ -2579,7 +2579,7 @@ export class ComposeService {
               .getLegacyOrphanContainersByStack(stackName);
           } catch (e) {
             if (isDataRestoreFenceError(e)) throw e;
-            console.warn('Failed to look up legacy containers for %s:', sanitizeForLog(stackName), e);
+            console.warn('Failed to look up legacy containers for %s: %s', sanitizeForLog(stackName), errorMessageForLog(e));
           }
           // Nothing has been refused past this point: the previous rollback point
           // is superseded here and not earlier, once the deploy is committed to
