@@ -130,6 +130,37 @@ describe('parseEffectiveModel', () => {
     expect(JSON.stringify(m)).not.toContain(LABEL_SECRET);
   });
 
+  it('keeps validated reverse-proxy routes only for a service whose labels declare one', () => {
+    const m = parseEffectiveModel({
+      name: 'proxy',
+      services: {
+        web: {
+          labels: {
+            'traefik.http.routers.web.rule': 'Host(`app.example.com`) && Headers(`X-Token`, `MODEL-HEADER-MUST-NOT-LEAK`)',
+            'traefik.http.routers.web.tls': 'true',
+            'traefik.http.middlewares.auth.basicauth.users': 'admin:BASIC-AUTH-MUST-NOT-LEAK',
+          },
+        },
+        plain: { labels: { 'io.sencho.url': 'https://plain.example.com' } },
+      },
+    }, 'proxy');
+    const web = m.services.find(service => service.name === 'web');
+    const plain = m.services.find(service => service.name === 'plain');
+    expect(web?.proxyRoutes).toEqual([{
+      provider: 'traefik',
+      name: 'web',
+      urls: ['https://app.example.com'],
+      wildcards: [],
+      unreadHosts: false,
+    }]);
+    // Absent, not empty, for a service without a route.
+    expect(plain && 'proxyRoutes' in plain).toBe(false);
+    // No value from the rule, nor the credential label's value, reaches the model.
+    const serialized = JSON.stringify(m);
+    expect(serialized).not.toContain('BASIC-AUTH-MUST-NOT-LEAK');
+    expect(serialized).not.toContain('MODEL-HEADER-MUST-NOT-LEAK');
+  });
+
   it('reads environment KEY names only, never values', () => {
     const m = parseEffectiveModel(render(), 'fallback');
     expect(m.services[0].envKeys).toEqual(['DB_PASSWORD', 'PUID']);

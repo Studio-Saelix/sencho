@@ -8,14 +8,16 @@
  * those signals honest.
  *
  * Reads structural fields (service keys, ports, volumes, restart, network keys)
- * plus the registered `io.sencho.*` labels (`helpers/senchoLabels.ts`). Of those,
- * only link values leave the model, and only as http(s) URLs with no userinfo;
- * order and hidden values are parsed and only their results are returned. It
+ * plus the registered `io.sencho.*` labels (`helpers/senchoLabels.ts`) and the
+ * reverse-proxy routing labels (`network/proxyRoutes.ts`). Of those, only link
+ * values and validated proxy hosts leave the model: proxy routes are reduced to
+ * http(s) origins with no userinfo, validated hosts, and a validated name.
+ * Order and hidden values are parsed and only their results are returned. It
  * never reads `environment`, `command`, `entrypoint`, other label values,
  * `secrets`, or `configs`, so a secret INJECTED through those fields can never
  * reach this payload. The exception is a secret interpolated INTO a structural
- * field or into a link label (a bind path, network name, published port, or URL
- * built from a `${VAR}`):
+ * field, a link label, or a proxy route label (a bind path, network name,
+ * published port, or URL/host built from a `${VAR}`):
  * `docker compose config` resolves it before this parse, leaving no provenance
  * to distinguish it, so the resolved value is returned. That value is already
  * readable at the same `stack:read` scope via the stack's files, so this is a
@@ -31,6 +33,7 @@ import { composeFileEnvVarSelectsLayers } from '../utils/authoredComposeArgs';
 import { getErrorMessage } from '../utils/errors';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { resolveSenchoLabels, unrenderableSenchoLabels, type SenchoLabelResolution } from '../helpers/senchoLabels';
+import { proxyRoutesFromLabels, type ProxyRoute } from './network/proxyRoutes';
 import { resolveServiceUrlEditState, resolveServiceUrlClearState, chainFilesAroundRoot, type ServiceUrlEditState } from './serviceUrlSource';
 
 const MAX_RENDER_ERROR = 600;
@@ -61,6 +64,9 @@ export interface EffectiveAnatomy {
   networks: string[];
   /** Validated `io.sencho.url` values, keyed by service. Omitted services have none. */
   serviceUrls: Record<string, string>;
+  /** Reverse-proxy routes keyed by service. Omitted services have none. Only
+   *  validated hosts, origins and route names are present. */
+  proxyRoutes: Record<string, ProxyRoute[]>;
   /** Resolved `io.sencho.*` metadata: links, order, hidden, and per-label diagnostics. */
   senchoLabels: SenchoLabelResolution;
 }
@@ -86,7 +92,7 @@ export interface EffectiveAnatomyResult extends EffectiveAnatomy {
 
 /** Fresh empty anatomy, with fresh maps, so a returned result never shares state. */
 function emptyAnatomy(): EffectiveAnatomy {
-  return { services: [], ports: serviceMap(), volumes: serviceMap(), restart: null, networks: [], serviceUrls: serviceMap(), senchoLabels: unrenderableSenchoLabels() };
+  return { services: [], ports: serviceMap(), volumes: serviceMap(), restart: null, networks: [], serviceUrls: serviceMap(), proxyRoutes: serviceMap(), senchoLabels: unrenderableSenchoLabels() };
 }
 
 function asString(v: unknown): string | undefined {
@@ -159,6 +165,7 @@ export function parseEffectiveAnatomy(parsed: unknown): EffectiveAnatomy {
   let restart: string | null = null;
   const networks = new Set<string>();
   const serviceUrls: Record<string, string> = serviceMap();
+  const proxyRoutes: Record<string, ProxyRoute[]> = serviceMap();
 
   for (const name of serviceNames) {
     const svc = servicesObj[name];
@@ -173,6 +180,8 @@ export function parseEffectiveAnatomy(parsed: unknown): EffectiveAnatomy {
       : [];
     if (p.length) ports[name] = p;
     if (v.length) volumes[name] = v;
+    const routes = proxyRoutesFromLabels(o.labels);
+    if (routes.length) proxyRoutes[name] = routes;
     if (restart === null && typeof o.restart === 'string') restart = o.restart;
     for (const n of networkKeys(o.networks)) networks.add(n);
   }
@@ -189,7 +198,7 @@ export function parseEffectiveAnatomy(parsed: unknown): EffectiveAnatomy {
     for (const n of Object.keys(root.networks as Record<string, unknown>)) networks.add(n);
   }
 
-  return { services: serviceNames, ports, volumes, restart, networks: Array.from(networks), serviceUrls, senchoLabels };
+  return { services: serviceNames, ports, volumes, restart, networks: Array.from(networks), serviceUrls, proxyRoutes, senchoLabels };
 }
 
 /** One other chain file's label contribution; null content means it could not be read. */

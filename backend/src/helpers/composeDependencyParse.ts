@@ -1,5 +1,7 @@
 import YAML from 'yaml';
 import { cloudflaredCommandHints, tailscaleForwardFlags, type TailscaleForwardFlag } from '../services/network/tunnelDetection';
+import { disabledProxyProviders, proxyRoutesOf, type ProxyProvider } from '../services/network/proxyRoutes';
+import { parseLabelEntries } from './senchoLabels';
 import { ComposeEnvFileError, expandComposeEnvTemplate, type ComposeEnvLookup } from '../utils/composeDotenv';
 import { containerPortRange, isDynamicHostPort, isFixedHostPort, normalizePortProtocol, splitShortPortSpec, type ContainerPortRange } from './composePortSpec';
 
@@ -101,6 +103,14 @@ export interface DeclaredService {
   unresolvedDetection?: boolean;
   /** Service `restart` from raw YAML parse. The effective-model path may set this via normalizeComposeRestartIntent (including deploy.restart_policy). Null when unset. */
   restart?: string | null;
+  /** Present only when a reverse-proxy routing label names a route. Hosts are
+   *  not kept: the node networking summary only needs the fact. */
+  proxyRouted?: true;
+  /** Providers whose labels declare a route in this layer. Provider names only,
+   *  never a host, so a merge can apply a later layer's `enable=false`. */
+  proxyProviders?: ProxyProvider[];
+  /** Providers whose global enable switch this layer turns off. */
+  proxyDisabled?: ProxyProvider[];
 }
 
 /** A top-level networks:/volumes: entry. */
@@ -613,6 +623,9 @@ export function parseComposeDependencies(
     ];
     const needsInterpolation = detectionInputs.some(holdsTemplate) || rawEnvironment.needsLookup;
     const unresolvedDetection = needsInterpolation && detectionInputs.some(value => !expandsFully(value, lookup));
+    const proxyLabels = parseLabelEntries(svc.labels);
+    const proxyProviders = [...new Set(proxyRoutesOf(proxyLabels).map(route => route.provider))];
+    const proxyDisabled = disabledProxyProviders(proxyLabels);
     services.push({
       name,
       dependsOn: collectKeys(svc.depends_on),
@@ -636,6 +649,8 @@ export function parseComposeDependencies(
       needsInterpolation,
       unresolvedDetection,
       restart: asString(svc.restart) ?? null,
+      ...(proxyProviders.length > 0 ? { proxyRouted: true as const, proxyProviders } : {}),
+      ...(proxyDisabled.length > 0 ? { proxyDisabled } : {}),
     });
   }
 
@@ -713,7 +728,11 @@ export function mergeDeclaredCompose(layers: DeclaredCompose[]): DeclaredCompose
         });
         continue;
       }
-      byName.set(svc.name, {
+      const proxyProviders = new Set(prior.proxyProviders ?? []);
+      for (const provider of svc.proxyProviders ?? []) proxyProviders.add(provider);
+      // A later layer's explicit enable=false cancels an earlier route.
+      for (const provider of svc.proxyDisabled ?? []) proxyProviders.delete(provider);
+      const merged: DeclaredService = {
         ...prior,
         dependsOn: unionKeys(prior.dependsOn, svc.dependsOn),
         networks: unionKeys(prior.networks, svc.networks),
@@ -737,7 +756,18 @@ export function mergeDeclaredCompose(layers: DeclaredCompose[]): DeclaredCompose
         needsInterpolation: prior.needsInterpolation === true || svc.needsInterpolation === true,
         unresolvedDetection: prior.unresolvedDetection === true || svc.unresolvedDetection === true,
         restart: svc.restart ?? prior.restart,
-      });
+        // A route any layer declares counts, unless a later layer turns that
+        // provider off. Provider names only; no host is retained.
+        ...(proxyProviders.size > 0 ? { proxyRouted: true as const, proxyProviders: [...proxyProviders] } : {}),
+        // The merged layer set is not forwarded; the next merge reads only the
+        // incoming layer's switches, and `proxyProviders` already reflects them.
+        proxyDisabled: undefined,
+      };
+      if (proxyProviders.size === 0) {
+        delete merged.proxyRouted;
+        delete merged.proxyProviders;
+      }
+      byName.set(svc.name, merged);
     }
   }
 
