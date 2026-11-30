@@ -313,6 +313,64 @@ describe('buildExposedImageMap', () => {
  * On refresh failure ComposeService returns without upserting, so the prior
  * beyond-loopback descriptor is retained (best-effort; not asserted here).
  */
+describe('reverse-proxy exposure', () => {
+  const route = {
+    provider: 'traefik' as const,
+    name: 'web',
+    urls: ['https://app.example.com'],
+    wildcards: [],
+    unreadHosts: false,
+  };
+
+  it('counts a route-only service as exposed, with the provider and no hostname', () => {
+    const result = deriveStackExposure(model({ services: [svc({ proxyRoutes: [route] })] }), 'test', NOW);
+    expect(result.services[0].publiclyExposed).toBe(true);
+    expect(result.services[0].reason).toBe('reverse-proxy');
+    expect(result.services[0].proxy).toEqual({ provider: 'traefik' });
+    // Security payloads carry no hostname.
+    expect(JSON.stringify(result)).not.toContain('app.example.com');
+  });
+
+  it('keeps the existing precedence: host network, then published port, then tunnel, then route', () => {
+    const host = deriveStackExposure(model({
+      services: [svc({ networkMode: 'host', proxyRoutes: [route] })],
+    }), 'test', NOW);
+    expect(host.services[0].reason).toBe('host-network');
+
+    const published = deriveStackExposure(model({
+      services: [svc({ ports: [{ startPort: 8080, endPort: 8080, hostIp: '0.0.0.0', protocol: 'tcp' }], proxyRoutes: [route] })],
+    }), 'test', NOW);
+    expect(published.services[0].reason).toBe('published-port');
+
+    const tunneled = deriveStackExposure(model({
+      services: [
+        svc({ name: 'cf', image: 'cloudflare/cloudflared:latest', envKeys: ['TUNNEL_TOKEN'] }),
+        svc({ name: 'applied', proxyRoutes: [route], networks: [{ key: 'default', aliases: [] }] }),
+      ],
+      networks: { default: { name: 'test_default', external: false, internal: false } },
+    }), 'test', NOW);
+    expect(tunneled.services.find(service => service.service === 'applied')?.reason).toBe('tunnel');
+  });
+
+  it('names the provider of the route that publishes a host before an unread one', () => {
+    const result = deriveStackExposure(model({
+      services: [svc({
+        proxyRoutes: [
+          { provider: 'caddy', name: null, urls: [], wildcards: [], unreadHosts: true },
+          { provider: 'dockflare', name: null, urls: ['https://app.example.com'], wildcards: [], unreadHosts: false },
+        ],
+      })],
+    }), 'test', NOW);
+    expect(result.services[0].proxy).toEqual({ provider: 'dockflare' });
+  });
+});
+
+/**
+ * Mirrors ComposeService.refreshExposureCache success path:
+ * deriveStackExposure → upsertStackExposure (replace row) → buildExposedImageMap.
+ * On refresh failure ComposeService returns without upserting, so the prior
+ * beyond-loopback descriptor is retained (best-effort; not asserted here).
+ */
 describe('exposure cache refresh success path', () => {
   it('clears prior beyond-loopback exposure after Compose correction', () => {
     const prior = deriveStackExposure(

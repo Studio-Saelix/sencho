@@ -60,6 +60,28 @@ describe('conflictChip', () => {
     expect(chip).toEqual({ level: 'possible', text: 'may conflict with internal: tunnel' });
   });
 
+  it('softens a reverse-proxy route to a possible conflict and names the route', () => {
+    const proxyRoute: DetectedPath = {
+      kind: 'proxy-route', scope: 'reverse-proxy', provider: 'traefik', name: 'web',
+      hosts: ['app.example.com'], wildcards: [], unreadHosts: false,
+    };
+    const chip = conflictChip(detected({
+      paths: [proxyRoute],
+      conflicts: { ...EMPTY_CONFLICTS, internal: [{ level: 'possible', reason: 'reverse-proxy', paths: [0] }] },
+    }), 'internal');
+    expect(chip).toEqual({ level: 'possible', text: 'may conflict with internal: reverse proxy route' });
+    expect(conflictChipText(detected({ paths: [proxyRoute] }), { level: 'possible', reason: 'reverse-proxy', paths: [0] }, 'same-node'))
+      .toBe('may conflict with same-node: reverse proxy route');
+  });
+
+  it('renders a fallback for a conflict reason this build does not know', () => {
+    expect(conflictChipText(
+      detected({ paths: [broadPort] }),
+      { level: 'possible', reason: 'some-future-path' as never, paths: [0] },
+      'internal',
+    )).toBe('may conflict with internal: an exposure path this version of Sencho does not recognize');
+  });
+
   it('notes a broad bind under reverse-proxy and temporary', () => {
     const conflicts = { ...EMPTY_CONFLICTS, 'reverse-proxy': [{ level: 'note' as const, reason: 'broad-bind' as const, paths: [0] }], temporary: [{ level: 'note' as const, reason: 'broad-bind' as const, paths: [0] }] };
     expect(conflictChip(detected({ paths: [broadPort], conflicts }), 'reverse-proxy')?.text).toBe('broad bind alongside reverse-proxy');
@@ -163,7 +185,7 @@ describe('proofLine', () => {
 describe('never claims more than Sencho can see', () => {
   it('uses no reachability, safety or verified-routing language', () => {
     const intensities: IntentConflict['level'][] = ['conflict', 'possible', 'note'];
-    const reasons: IntentConflict['reason'][] = ['host-port', 'loopback-port', 'host-network', 'tunnel', 'broad-bind', 'shared-namespace'];
+    const reasons: IntentConflict['reason'][] = ['host-port', 'loopback-port', 'host-network', 'tunnel', 'reverse-proxy', 'broad-bind', 'shared-namespace'];
     const texts: string[] = [];
     for (const level of intensities) {
       for (const reason of reasons) {

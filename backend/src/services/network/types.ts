@@ -2,7 +2,9 @@
  * Types for the Compose Network Inspector: the structural networking facts a
  * Community user can read for a stack, derived from the rendered effective model
  * and the live Docker snapshot. Like the preflight model, these facts never
- * carry an environment value or a label value.
+ * carry an environment value or a label value. The one label-value exception is
+ * the detected exposure's validated reverse-proxy hosts, which come through
+ * `network/proxyRoutes.ts` and never include a raw label value.
  */
 
 /** Valid exposure-intent values (stored separately from these facts). The

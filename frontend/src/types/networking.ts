@@ -1,4 +1,5 @@
 import type { DismissPolicy } from '@/types/findingDismissal';
+import type { ProxyProvider } from '@/lib/proxyRoutes';
 
 /** How an operator classifies what a service publishes. Mirrors the backend `ExposureIntent`. */
 export const EXPOSURE_INTENTS = ['internal', 'same-node', 'lan', 'reverse-proxy', 'public', 'temporary', 'unknown'] as const;
@@ -41,7 +42,7 @@ export interface ServiceTunnelExposure {
 }
 
 /** Detected exposure. Mirrors the backend `exposureClassification` types. */
-export type DetectedScope = 'public-edge' | 'private-overlay' | 'host-published' | 'host-loopback';
+export type DetectedScope = 'public-edge' | 'private-overlay' | 'reverse-proxy' | 'host-published' | 'host-loopback';
 
 export interface DetectedPortFacts {
   hostIp: string;
@@ -59,6 +60,17 @@ export interface DetectedPortFacts {
 export type DetectedPath =
   | { kind: 'tunnel'; scope: TunnelScope; provider: TunnelProvider; connector: string; path: TunnelPath; certain: boolean }
   | { kind: 'connector'; scope: 'private-overlay'; provider: 'tailscale' | 'wireguard' }
+  | {
+    kind: 'proxy-route';
+    scope: 'reverse-proxy';
+    provider: ProxyProvider;
+    name: string | null;
+    /** Hostnames (with a non-default port) from the route's validated origins. */
+    hosts: string[];
+    /** Validated wildcard patterns; shown, never linked. */
+    wildcards: string[];
+    unreadHosts: boolean;
+  }
   | ({ kind: 'host-port'; scope: 'host-published'; bind: 'all-interfaces' | 'address' } & DetectedPortFacts)
   | ({ kind: 'host-port'; scope: 'host-loopback'; bind: 'loopback' } & DetectedPortFacts)
   | { kind: 'host-network'; scope: 'host-published'; via?: string };
@@ -70,7 +82,7 @@ export type UndeterminedReason =
   | 'runtime-ports-extra'
   | 'runtime-ports-missing';
 
-export type ConflictReason = 'host-port' | 'loopback-port' | 'host-network' | 'tunnel' | 'broad-bind' | 'shared-namespace';
+export type ConflictReason = 'host-port' | 'loopback-port' | 'host-network' | 'tunnel' | 'reverse-proxy' | 'broad-bind' | 'shared-namespace';
 
 export interface IntentConflict {
   level: 'conflict' | 'possible' | 'note';

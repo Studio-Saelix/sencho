@@ -19,6 +19,8 @@ import { assembleStackNetworkFacts } from '../services/network/composeNetworkIns
 import { buildNodeNetworkingFindings } from '../services/network/networkingFindings';
 import { buildOverview } from '../services/network/networkingAggregate';
 import { computeNodeNetworkingSummary } from '../services/network/networkingSummary';
+import { enrichNetworkRows } from '../services/network/networkingInventory';
+import type { DependencySnapshot } from '../services/DockerController';
 import { intentConflicts, type DetectedPath, type DetectedServiceExposure } from '../services/network/exposureClassification';
 import type { StackNetworkFacts } from '../services/network/types';
 
@@ -103,6 +105,19 @@ const CASES: ParityCase[] = [
     }),
     compose: 'services:\n  web:\n    image: nginx:alpine\n    ports:\n      - "8080:80"\n  mid:\n    image: nginx:alpine\n    network_mode: service:web\n  top:\n    image: nginx:alpine\n    network_mode: service:mid\n',
   },
+  {
+    name: 'a reverse-proxy route',
+    model: render({
+      web: {
+        ...app,
+        labels: {
+          'traefik.http.routers.web.rule': 'Host(`app.example.com`)',
+          'traefik.http.routers.web.tls': 'true',
+        },
+      },
+    }),
+    compose: 'services:\n  web:\n    image: nginx:alpine\n    labels:\n      - "traefik.http.routers.web.rule=Host(`app.example.com`)"\n      - "traefik.http.routers.web.tls=true"\n',
+  },
 ];
 
 function ctx(model: EffectiveModel, over: Partial<PreflightContext> = {}): PreflightContext {
@@ -135,10 +150,11 @@ function contradicted(intent: 'internal' | 'same-node', paths: readonly Detected
 }
 
 /** The count both the node overview and the Fleet summary use: a non-loopback
- *  own path or a tunnel path. `via` and connector paths are evidence, not
- *  exposure another stack or node can reach. */
+ *  own path, a tunnel path, or a reverse-proxy route. `via` and connector paths
+ *  are evidence, not exposure another stack or node can reach. */
 function countsAsExposed(value: DetectedServiceExposure): boolean {
-  return value.paths.some(path => path.kind === 'tunnel'
+  return value.paths.some(path => path.kind === 'proxy-route'
+    || path.kind === 'tunnel'
     || ((path.kind === 'host-network' || (path.kind === 'host-port' && path.scope === 'host-published')) && path.via === undefined));
 }
 
@@ -155,7 +171,7 @@ function doctorRuleServices(model: EffectiveModel, intent: 'internal' | 'same-no
     serviceIntents: {},
   }));
   return new Set(findings
-    .filter(f => f.ruleId === 'exposure-internal-published' || f.ruleId === 'exposure-internal-tunneled')
+    .filter(f => f.ruleId === 'exposure-internal-published' || f.ruleId === 'exposure-internal-tunneled' || f.ruleId === 'exposure-internal-proxied')
     .map(f => f.service ?? ''));
 }
 
@@ -173,7 +189,7 @@ describe('parity with the Compose Doctor exposure rules', () => {
       for (const intent of ['internal', 'same-node'] as const) {
         const doctor = doctorRuleServices(item.model, intent);
         for (const service of facts.services) {
-          const expected = contradicted(intent, detected.get(service.name)?.paths ?? [], ['host-port', 'loopback-port', 'tunnel']);
+          const expected = contradicted(intent, detected.get(service.name)?.paths ?? [], ['host-port', 'loopback-port', 'tunnel', 'reverse-proxy']);
           expect(doctor.has(service.name)).toBe(expected);
         }
       }
@@ -196,12 +212,24 @@ describe('parity with the live Networking findings', () => {
       for (const intent of ['internal', 'same-node'] as const) {
         const flagged = liveMismatch(intent, facts);
         for (const service of facts.services) {
-          const expected = contradicted(intent, detected.get(service.name)?.paths ?? [], ['host-port', 'tunnel']);
+          const expected = contradicted(intent, detected.get(service.name)?.paths ?? [], ['host-port', 'tunnel', 'reverse-proxy']);
           expect(flagged.has(service.name)).toBe(expected);
         }
       }
     });
   }
+
+  it('raises a live unclassified card for a proxy-only service without a Doctor run', () => {
+    DatabaseService.getInstance().deleteStackExposureIntents(1, STACK);
+    const facts = factsOf(render({
+      web: { ...app, labels: { 'traefik.http.routers.web.rule': 'Host(`app.example.com`)' } },
+    }));
+    const findings = buildNodeNetworkingFindings(1, null, [facts], []);
+    const card = findings.find(f => f.kind === 'exposure-unclassified' && f.service === 'web');
+    expect(card).toBeDefined();
+    expect(card?.message).toContain('Detected exposure: reverse proxy (unverified).');
+    expect(card?.recommendedActions.map(a => a.kind)).toContain('set-exposure-intent');
+  });
 
   it('leaves an internal loopback-only port to Doctor, which reads it more strictly', () => {
     const model = render({ web: { ...app, ports: ['127.0.0.1:9000:9000'] } });
@@ -261,4 +289,60 @@ describe('parity with the exposed-stack counters', () => {
       expect(summary.unreadable?.stacks ?? []).toEqual([]);
     });
   }
+});
+
+describe('deliberate difference: the network inventory', () => {
+  const baseRow = {
+    id: 'net-id',
+    name: `${STACK}_default`,
+    driver: 'bridge',
+    scope: 'local',
+    isSystem: false,
+    ingress: false,
+    composeProject: STACK,
+    stack: STACK,
+    connectedCount: 1,
+    isSencho: false,
+    ownership: 'compose-managed' as const,
+    declaredByStacks: [STACK],
+    declaredExternalByStacks: [],
+    isExternalDependency: false,
+  };
+
+  function snapshotFor(service: string): DependencySnapshot {
+    return {
+      containers: [{
+        id: `${service}-id`,
+        name: `${STACK}-${service}-1`,
+        service,
+        composeProject: STACK,
+        stack: STACK,
+        state: 'running',
+        exitCode: null,
+        image: 'nginx:alpine',
+        networks: [{ name: `${STACK}_default`, id: 'net-id', ip: '' }],
+        volumes: [],
+        ports: [],
+      }],
+      networks: [],
+      volumes: [],
+    };
+  }
+
+  it('does not mark a network broad for a reverse-proxy route', () => {
+    // The proxy's own network is unknown: the route names a host, not a path out
+    // of this network. A published port on the same network is the control.
+    const proxyOnly = render({
+      web: { ...app, labels: { 'traefik.http.routers.web.rule': 'Host(`app.example.com`)' } },
+    });
+    const routed = enrichNetworkRows(1, [baseRow], [factsOf(proxyOnly)], snapshotFor('web'), []);
+    expect(routed[0].exposureSummary).toEqual({
+      publishingStackCount: 1,
+      broadExposureCount: 0,
+      unclassifiedStackCount: 0,
+    });
+
+    const published = enrichNetworkRows(1, [baseRow], [factsOf(render({ web: { ...app, ports: ['8080:80'] } }))], snapshotFor('web'), []);
+    expect(published[0].exposureSummary?.broadExposureCount).toBe(1);
+  });
 });

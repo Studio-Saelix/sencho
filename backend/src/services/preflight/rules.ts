@@ -13,6 +13,7 @@ import {
   tunnelExposureByService,
   type TunnelConnector,
 } from '../network/tunnelDetection';
+import { isProxyLabelKey, PROXY_PROVIDER_LABEL } from '../network/proxyRoutes';
 import { redactImageForDisplay } from '../../utils/safeLog';
 import { describeSecretVolumeUse, evaluateSecretVolumeUse, SECRET_VOLUME_REMEDY } from './secretVolumeUse';
 import { describeComposeVersionSkew } from '../../helpers/composeVersionSkew';
@@ -1061,8 +1062,6 @@ const SENSITIVE_IMAGE_HINTS = [
   'postgres', 'mysql', 'mariadb', 'mongo', 'redis', 'memcached', 'elasticsearch',
   'adminer', 'phpmyadmin', 'portainer', 'docker-socket-proxy',
 ];
-/** Reverse-proxy label-key base names; matched as the key itself or a `base.` prefix (case-insensitive). */
-const REVERSE_PROXY_LABEL_HINTS = ['traefik', 'caddy', 'virtual.host'];
 
 /** A service's effective intent: its own override, else the stack-level intent. */
 function effectiveIntent(ctx: PreflightContext, service: string): ExposureIntent | null {
@@ -1110,6 +1109,43 @@ function tunnelsOf(ctx: PreflightContext): TunnelConnector[] {
   }
   return tunnels;
 }
+
+/** The first named host of a route, for copy: an origin without its scheme. */
+function firstRouteHost(urls: readonly string[]): string | undefined {
+  return urls[0]?.replace(/^https?:\/\//, '');
+}
+
+const exposureInternalProxied: PreflightRule = {
+  id: 'exposure-internal-proxied',
+  run(ctx) {
+    if (!ctx.model) return [];
+    const findings: RuleHit[] = [];
+    for (const svc of ctx.model.services) {
+      const routes = svc.proxyRoutes ?? [];
+      if (routes.length === 0) continue;
+      const intent = effectiveIntent(ctx, svc.name);
+      if (intent !== 'internal' && intent !== 'same-node') continue;
+      const route = routes.find(candidate => candidate.urls.length > 0) ?? routes[0];
+      const provider = PROXY_PROVIDER_LABEL[route.provider];
+      const host = firstRouteHost(route.urls) ?? route.wildcards[0];
+      const named = route.name === null ? '' : ` "${route.name}"`;
+      // A label asks a proxy to route; whether the proxy does is outside the
+      // model, so this is a possible conflict, never a certain one.
+      findings.push({
+        ruleId: 'exposure-internal-proxied',
+        severity: 'warning',
+        title: `"${svc.name}" is classified ${intent} but has a reverse-proxy route`,
+        message: host === undefined
+          ? `Service "${svc.name}" is classified as ${intent} exposure, but its ${provider} labels declare a route${named} whose host Sencho cannot read. Sencho cannot verify that the proxy routes here.`
+          : `Service "${svc.name}" is classified as ${intent} exposure, but its ${provider} labels declare a route${named} to ${host}. Sencho cannot verify that the proxy routes here.`,
+        sourcePath: svc.name,
+        service: svc.name,
+        remediation: 'Confirm the proxy does not route here and acknowledge this finding, remove the labels, or reclassify the exposure intent.',
+      });
+    }
+    return findings;
+  },
+};
 
 const exposureInternalTunneled: PreflightRule = {
   id: 'exposure-internal-tunneled',
@@ -1170,7 +1206,8 @@ const exposureUnclassified: PreflightRule = {
     // A read failure leaves every intent null; do not read that as "unclassified".
     if (!ctx.exposureAvailable) return [];
     const tunneled = tunnelExposureByService(tunnelsOf(ctx));
-    const exposed = ctx.model.services.filter(s => s.ports.length > 0 || tunneled.has(s.name));
+    const exposed = ctx.model.services.filter(s =>
+      s.ports.length > 0 || tunneled.has(s.name) || (s.proxyRoutes?.length ?? 0) > 0);
     if (exposed.length === 0) return [];
     // Fire only when an exposed service is still effectively unclassified: a
     // service-level intent suppresses the warning for that service even when the
@@ -1193,7 +1230,7 @@ const exposureUnclassified: PreflightRule = {
       ruleId: 'exposure-unclassified',
       severity: 'warning',
       title: 'Stack is reachable without an exposure intent',
-      message: 'This stack publishes host ports or is reachable through a tunnel connector, but has no exposure intent set. Classifying it (internal, LAN, reverse proxy, public) lets Sencho flag mismatches later.',
+      message: 'This stack publishes host ports, is reachable through a tunnel connector, or has a reverse-proxy route, but has no exposure intent set. Classifying it (internal, LAN, reverse proxy, public) lets Sencho flag mismatches later.',
       remediation: 'Set the stack exposure intent in the Networking tab.',
     }];
   },
@@ -1234,16 +1271,17 @@ const reverseProxyUndocumented: PreflightRule = {
     for (const svc of ctx.model.services) {
       if (effectiveIntent(ctx, svc.name) === 'reverse-proxy') continue;
       if (svc.hasServiceUrl) continue;
-      const hasRpLabel = svc.labelKeys.some(k => {
-        const lk = k.toLowerCase();
-        return REVERSE_PROXY_LABEL_HINTS.some(h => lk === h || lk.startsWith(`${h}.`));
-      });
+      const hasRpLabel = svc.labelKeys.some(isProxyLabelKey);
       if (!hasRpLabel) continue;
+      // A route whose labels name a linkable host is shown on the service card,
+      // so the access URL is no longer undocumented for this service. A route
+      // with no readable host still leaves the reader guessing.
+      if ((svc.proxyRoutes ?? []).some(route => route.urls.length > 0)) continue;
       findings.push({
         ruleId: 'reverse-proxy-undocumented',
         severity: 'warning',
-        title: `"${svc.name}" has reverse-proxy labels but no documented URL`,
-        message: `Service "${svc.name}" carries reverse-proxy labels, but the stack has no documented access URL or reverse-proxy intent, so how it is reached is unclear.`,
+        title: `"${svc.name}" has reverse-proxy labels but no readable hostname`,
+        message: `Service "${svc.name}" carries reverse-proxy labels, but Sencho cannot read a hostname from them, and the stack has no documented access URL or reverse-proxy intent, so how it is reached is unclear.`,
         sourcePath: svc.name,
         service: svc.name,
         remediation: 'Document the access URL in the Stack Dossier or set the exposure intent to reverse proxy.',
@@ -1326,6 +1364,7 @@ export const PREFLIGHT_RULES: PreflightRule[] = [
   reverseProxyUndocumented,
   effectiveModelExpanded,
   selfManagedStack,
+  exposureInternalProxied,
 ];
 
 export const RULE_IDS: readonly CanonicalRuleId[] = PREFLIGHT_RULES.map(r => r.id);

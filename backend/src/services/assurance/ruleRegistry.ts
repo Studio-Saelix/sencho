@@ -29,6 +29,8 @@ interface DoctorRuleSeed {
   defaultSeverity: AssuranceSeverity;
   /** Every severity the rule may emit; defaults to the default severity alone. */
   severities?: readonly AssuranceSeverity[];
+  /** What the rule detects, when it changed. Defaults to 1. */
+  version?: number;
   findingClass: FindingClass;
   /** Defaults to true; `false` marks a note. */
   affectsVerdict?: boolean;
@@ -67,7 +69,7 @@ function doctorRule(seed: DoctorRuleSeed): AssuranceRule {
   const affectsVerdict = seed.affectsVerdict ?? true;
   return {
     id: seed.id,
-    version: 1,
+    version: seed.version ?? 1,
     status: 'active',
     engine: 'compose-doctor',
     title: seed.title,
@@ -553,7 +555,8 @@ export const ASSURANCE_RULES: readonly AssuranceRule[] = [
   doctorRule({
     id: 'reverse-proxy-undocumented',
     title: 'Reverse-proxy labels without a documented URL',
-    description: 'A service carries reverse-proxy labels but the stack has no documented access URL or reverse-proxy intent.',
+    description: 'A service carries reverse-proxy labels but Sencho cannot read a hostname from them, and the stack has no documented access URL or reverse-proxy intent.',
+    version: 2,
     category: 'exposure',
     defaultSeverity: 'warning',
     findingClass: 'exposure',
@@ -578,6 +581,17 @@ export const ASSURANCE_RULES: readonly AssuranceRule[] = [
     findingClass: 'change-risk',
     evidenceLayers: ['runtime'],
     subject: 'stack',
+  }),
+  doctorRule({
+    id: 'exposure-internal-proxied',
+    title: 'Service classified internal has a reverse-proxy route',
+    description: 'A service classified internal or same-node has reverse-proxy labels that declare a route. Sencho cannot verify that the proxy routes here.',
+    category: 'exposure',
+    defaultSeverity: 'warning',
+    severities: ['warning'],
+    findingClass: 'exposure',
+    requires: ['effective-model', 'exposure-context'],
+    confidence: 'inferred',
   }),
 
   // ----- Catalog (declared, not evaluated) ----------------------------------

@@ -63,13 +63,22 @@ function maximalServices(): EffService[] {
       enabledProxyApiFlags: ['POST'],
       ...socketMount(false),
     }),
-    // Points at the proxy and carries reverse-proxy labels with no documented URL.
+    // Points at the proxy and carries reverse-proxy labels with no readable host.
     svc({
       name: 'client',
       image: 'curlimages/curl:8.10.0',
       dockerEndpointHosts: ['socketproxy'],
       networks: [{ key: 'frontend', aliases: [] }],
       labelKeys: ['traefik.enable'],
+    }),
+    // Has a reverse-proxy route and is classified internal.
+    svc({
+      name: 'proxied',
+      image: 'nginx:1.27',
+      labelKeys: ['traefik.http.routers.proxied.rule'],
+      proxyRoutes: [{
+        provider: 'traefik', name: 'proxied', urls: ['https://proxied.example.com'], wildcards: [], unreadHosts: false,
+      }],
     }),
     // A database on all interfaces, with its healthcheck explicitly disabled.
     svc({
@@ -163,7 +172,7 @@ export function maximalContext(over: Partial<PreflightContext> = {}): PreflightC
       { service: 'web', source: '/outside/data', target: '/outside', withinBase: false, exists: false, ownerUid: null },
     ],
     stackIntent: null,
-    serviceIntents: { web: 'internal', tunneled: 'internal' },
+    serviceIntents: { web: 'internal', tunneled: 'internal', proxied: 'internal' },
     accessUrlPorts: new Set(),
     hasAccessUrls: false,
     exposureAvailable: true,

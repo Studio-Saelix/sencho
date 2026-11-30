@@ -223,7 +223,7 @@ const FIXTURES: Fixture[] = [
       ts: { image: 'tailscale/tailscale', environment: { TS_AUTHKEY: TS_KEY } },
       app,
     }),
-    expected: { cf: 'no known exposure path', ts: 'public edge (unverified) + private overlay', app: 'public edge (unverified)' },
+    expected: { cf: 'reverse proxy (unverified)', ts: 'public edge (unverified) + private overlay', app: 'public edge (unverified)' },
   },
 ];
 
@@ -717,7 +717,14 @@ describe('assembleStackNetworkFacts: detected exposure', () => {
 
   it('carries no environment or label value', () => {
     const model = render({
-      cf: { ...cloudflared, labels: { 'example.label': LABEL_SECRET } },
+      cf: {
+        ...cloudflared,
+        labels: {
+          'example.label': LABEL_SECRET,
+          // A value read from a routing key: the matched argument must not survive.
+          'traefik.http.routers.cf.rule': `Host(\`app.example.com\`) && Headers(\`X-Key\`, \`${LABEL_SECRET}\`)`,
+        },
+      },
       ts: { image: 'tailscale/tailscale', environment: { TS_AUTHKEY: TS_KEY } },
       app,
     });
@@ -782,5 +789,86 @@ describe('the live Networking findings carry the detected answer', () => {
         expect(text.replace(/unverified/g, '')).not.toMatch(/verified/);
       }
     }
+  });
+});
+
+describe('classifyStackExposure: reverse-proxy routes', () => {
+  const routed = (labels: Record<string, string>) =>
+    render({ web: { ...app, labels } });
+
+  it('keeps the route as an unverified path with its provider, name and hosts', () => {
+    const detected = classify({
+      name: 'proxy',
+      model: routed({
+        'traefik.http.routers.web.rule': 'Host(`app.example.com`, `*.example.com`)',
+        'traefik.http.routers.web.tls': 'true',
+      }),
+      expected: {},
+    });
+    expect(detected.get('web')?.paths).toEqual([{
+      kind: 'proxy-route',
+      scope: 'reverse-proxy',
+      provider: 'traefik',
+      name: 'web',
+      hosts: ['app.example.com'],
+      wildcards: ['*.example.com'],
+      unreadHosts: false,
+    }]);
+    expect(detected.get('web')?.answer).toBe('reverse proxy (unverified)');
+  });
+
+  it('still counts a route whose host it cannot read', () => {
+    const detected = classify({
+      name: 'regexp',
+      model: routed({ 'traefik.http.routers.web.rule': 'HostRegexp(`{sub:[a-z]+}.example.com`)' }),
+      expected: {},
+    });
+    expect(detected.get('web')?.paths).toEqual([{
+      kind: 'proxy-route',
+      scope: 'reverse-proxy',
+      provider: 'traefik',
+      name: 'web',
+      hosts: [],
+      wildcards: [],
+      unreadHosts: true,
+    }]);
+    expect(detected.get('web')?.answer).toBe('reverse proxy (unverified)');
+  });
+
+  it('can conflict only possibly with internal and same-node, and with nothing else', () => {
+    const detected = classify({
+      name: 'conflicts',
+      model: routed({ 'traefik.http.routers.web.rule': 'Host(`app.example.com`)' }),
+      expected: {},
+    }).get('web');
+    expect(detected?.conflicts.internal).toEqual([{ level: 'possible', reason: 'reverse-proxy', paths: [0] }]);
+    expect(detected?.conflicts['same-node']).toEqual([{ level: 'possible', reason: 'reverse-proxy', paths: [0] }]);
+    for (const intent of ['public', 'lan', 'reverse-proxy', 'temporary', 'unknown'] as const) {
+      expect(detected?.conflicts[intent]).toEqual([]);
+    }
+  });
+
+  it('never suggests an adoption from a route', () => {
+    const model = routed({ 'traefik.http.routers.web.rule': 'Host(`app.example.com`)' });
+    const withLoopback = render({
+      web: {
+        ...app,
+        ports: ['127.0.0.1:3000:3000'],
+        labels: { 'traefik.http.routers.web.rule': 'Host(`app.example.com`)' },
+      },
+    });
+    expect(classify({ name: 'route', model, expected: {} }).get('web')?.suggestedIntent).toBeNull();
+    expect(classify({ name: 'routeAndPort', model: withLoopback, runtime: LOOPBACK_RUNTIME, expected: {} }).get('web')?.suggestedIntent)
+      .toBeNull();
+  });
+
+  it('keeps the hidden-connector caveat beside a proxy path', () => {
+    const model = render({
+      cf: { ...cloudflared, network_mode: 'container:proxy' },
+      web: { ...app, labels: { 'traefik.http.routers.web.rule': 'Host(`app.example.com`)' } },
+    });
+    const detected = classify({ name: 'hidden', model, expected: {} }).get('web');
+    expect(detected?.status).toBe('paths');
+    expect(detected?.status === 'paths' ? detected.incomplete : []).toContain('hidden-connector');
   });
 });

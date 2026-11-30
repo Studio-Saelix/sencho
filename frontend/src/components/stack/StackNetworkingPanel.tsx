@@ -15,6 +15,7 @@ import { ExposureIntentPicker } from '@/components/networking/ExposureIntentPick
 import { asIntents, saveExposureIntent, type IntentEntry } from '@/hooks/useExposureIntent';
 import { conflictChip, exposureAnswer, proofLine, runtimeUnchecked, runtimeUncheckedMixed, type ExposureAnswer } from '@/lib/detectedExposure';
 import { isRoutingUnverified, tunnelProviderLabel, tunnelScopeLabel } from '@/lib/tunnelExposure';
+import { isProvider, PROXY_PROVIDER_LABEL } from '@/lib/proxyRoutes';
 import type {
   DetectedPath, DetectedServiceExposure, ExposureIntent, ServiceTunnelExposure, TunnelConnector,
 } from '@/types/networking';
@@ -105,6 +106,12 @@ function tunnelPathsOf(service: NetworkFactService): ServiceTunnelExposure[] {
     .map(path => ({ connector: path.connector, provider: path.provider, scope: path.scope, path: path.path }));
 }
 
+/** Every reverse-proxy route the node read for a service. Older nodes report none. */
+function proxyPathsOf(service: NetworkFactService): DetectedProxyPath[] {
+  const paths: DetectedPath[] = service.detected?.paths ?? [];
+  return paths.filter(isProxyPath);
+}
+
 /** Pairs every tunnel with a key built from the four facts that identify one
  *  tunnel path (provider, connector, path, scope), so two paths that share a
  *  connector and a path value stay apart. A payload that repeats the whole
@@ -141,6 +148,65 @@ function TunnelBadges({ connector, tunnels }: { connector?: TunnelConnector; tun
           {isRoutingUnverified(tunnel) && (
             <span className={cn(CHIP_CLASS, 'border-muted bg-card/40 text-stat-subtitle')}>routing unverified</span>
           )}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+type DetectedProxyPath = Extract<DetectedPath, { kind: 'proxy-route' }>;
+
+function isProxyPath(path: DetectedPath): path is DetectedProxyPath {
+  return path.kind === 'proxy-route';
+}
+
+/** Path kinds this build renders. A newer node may report another one. */
+const KNOWN_PATH_KINDS: ReadonlySet<string> = new Set(['tunnel', 'connector', 'proxy-route', 'host-port', 'host-network']);
+
+/** Path kinds this build does not render, so the unknown stays visible. */
+function unknownPathKindsOf(service: NetworkFactService): string[] {
+  const paths: DetectedPath[] = service.detected?.paths ?? [];
+  return paths
+    .map(path => path.kind as string)
+    .filter(kind => !KNOWN_PATH_KINDS.has(kind));
+}
+
+/** Proxy facts for one service: which proxy's labels declare a route, and the
+ *  hosts they name. A route is never claimed as verified or reachable. */
+function ProxyRouteBadges({ routes }: { routes: DetectedProxyPath[] }) {
+  if (routes.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {routes.map((route, index) => {
+        const provider = isProvider(route.provider) ? PROXY_PROVIDER_LABEL[route.provider] : 'Unknown proxy';
+        const name = route.name === null ? '' : ` ${route.name}`;
+        const named = [...route.hosts, ...route.wildcards];
+        return (
+          <span
+            key={`${route.provider}:${route.name ?? ''}#${index}`}
+            className={cn(CHIP_CLASS, 'border-muted bg-card/40 text-foreground/80')}
+            data-testid="proxy-route-badge"
+          >
+            {provider} route{name} → {named.length === 0 ? 'host not readable' : `${named.join(', ')} (unverified)`}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+/** A quiet marker for a path kind a newer node sends and this build cannot read. */
+function UnknownPathBadges({ kinds }: { kinds: string[] }) {
+  if (kinds.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {kinds.map((kind, index) => (
+        <span
+          key={`${kind}#${index}`}
+          className={cn(CHIP_CLASS, 'border-muted bg-card/40 text-stat-subtitle')}
+          data-testid="unknown-path-badge"
+        >
+          an exposure path this version of Sencho does not recognize
         </span>
       ))}
     </div>
@@ -472,6 +538,8 @@ export default function StackNetworkingPanel({ stackName, canEdit, doctorEnabled
                 </div>
               )}
               <TunnelBadges connector={facts.tunnels?.find(c => c.service === svc.name)} tunnels={tunnelPathsOf(svc)} />
+              <ProxyRouteBadges routes={proxyPathsOf(svc)} />
+              <UnknownPathBadges kinds={unknownPathKindsOf(svc)} />
               {svc.networkMode === 'host' && (
                 // Host networking publishes every container port on the host, so
                 // the service is host-exposed even with no published-port rows.

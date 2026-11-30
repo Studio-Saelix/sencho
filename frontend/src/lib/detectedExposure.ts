@@ -18,9 +18,18 @@ const FACT_WORD: Record<ConflictReason, string> = {
   'loopback-port': 'published port',
   'host-network': 'host network',
   tunnel: 'tunnel',
+  'reverse-proxy': 'reverse proxy route',
   'broad-bind': 'broad bind',
   'shared-namespace': 'shared namespace',
 };
+
+/** The reason set travels with the node, so a newer node may name a path this
+ *  build does not know. Say what is certain instead of rendering nothing, and
+ *  never read an inherited key (`constructor`) as a word. */
+function factWord(reason: ConflictReason): string {
+  if (Object.hasOwn(FACT_WORD, reason)) return FACT_WORD[reason];
+  return 'an exposure path this version of Sencho does not recognize';
+}
 
 const REASON_TEXT: Record<UndeterminedReason, string> = {
   'foreign-namespace': 'it shares a network namespace with a container outside this stack',
@@ -73,8 +82,8 @@ export function strongestConflict(detected: DetectedServiceExposure, intent: Exp
 
 /** The single chip for a declared intent: what the facts say about it, in one line. */
 export function conflictChipText(detected: DetectedServiceExposure, conflict: IntentConflict, intent: ExposureIntent): string {
-  if (conflict.level === 'conflict') return `conflicts with ${intent}: ${FACT_WORD[conflict.reason]}`;
-  if (conflict.level === 'possible') return `may conflict with ${intent}: ${FACT_WORD[conflict.reason]}`;
+  if (conflict.level === 'conflict') return `conflicts with ${intent}: ${factWord(conflict.reason)}`;
+  if (conflict.level === 'possible') return `may conflict with ${intent}: ${factWord(conflict.reason)}`;
   switch (conflict.reason) {
     case 'broad-bind':
       return `broad bind alongside ${intent}`;
