@@ -82,6 +82,20 @@ export interface StackServiceStatus {
     hasUpdate: boolean;
     checkStatus: ServiceCheckStatus;
     lastError: string | null;
+    /**
+     * What the service's update detection labels did on this check: `off` when
+     * `io.sencho.update.check` is false (`hasUpdate: false`, `not_checkable`),
+     * `ignored` when every pending update was skipped by
+     * `io.sencho.update.ignore`. Absent when no label changed the result.
+     */
+    detection?: 'off' | 'ignored';
+    /**
+     * The service image refs whose every pending candidate this check skipped
+     * with `io.sencho.update.ignore`. Reporting reads `detection`; Security
+     * reads this list so a skipped declared ref is not attributed to a
+     * different runtime ref the service also runs.
+     */
+    ignoredRefs?: string[];
 }
 
 /**
@@ -227,7 +241,22 @@ function parseServicesJson(raw: string | null | undefined): StackServiceStatus[]
     try {
         const parsed = JSON.parse(raw) as { version?: unknown; services?: unknown };
         if (parsed?.version !== SERVICES_JSON_VERSION || !Array.isArray(parsed.services)) return [];
-        return parsed.services.filter(isStackServiceStatus);
+        return parsed.services.filter(isStackServiceStatus).map(service => {
+            // A detection value or ref list this version does not know drops
+            // only that field, never the whole row.
+            const { detection, ...rest } = service;
+            const clean: StackServiceStatus = detection === undefined || detection === 'off' || detection === 'ignored'
+                ? service : rest;
+            if (!Array.isArray(clean.ignoredRefs)) {
+                if (clean.ignoredRefs === undefined) return clean;
+                const { ignoredRefs: _ignored, ...withoutRefs } = clean;
+                return withoutRefs;
+            }
+            const ignoredRefs = clean.ignoredRefs.filter((ref): ref is string => typeof ref === 'string' && ref.length > 0);
+            if (ignoredRefs.length > 0) return { ...clean, ignoredRefs };
+            const { ignoredRefs: _ignored, ...withoutRefs } = clean;
+            return withoutRefs;
+        });
     } catch {
         return [];
     }
@@ -6761,6 +6790,11 @@ stmt.run('gitops_schema_version', '1');
             "SELECT id FROM nodes WHERE type = 'local' ORDER BY is_default DESC, id ASC LIMIT 1",
         ).get() as { id: number } | undefined;
         return row?.id ?? null;
+    }
+
+    /** Whether a node row still exists, without decrypting its credentials. */
+    public nodeExists(id: number): boolean {
+        return this.db.prepare('SELECT 1 FROM nodes WHERE id = ?').get(id) !== undefined;
     }
 
     public getDefaultNode(): Node | undefined {
