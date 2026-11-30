@@ -263,6 +263,11 @@ describe('the fence asks the files an assembled Compose argv names', () => {
       // Past the connection check (its hash is asked above), a plain deploy
       // is refused at its up's argv.
       vi.spyOn(svc, 'evaluateDockerEndpoint').mockResolvedValue(null);
+      // The secret volume guard reads the node's volumes and containers; it
+      // has its own tests.
+      const guard = svc as unknown as Record<string, () => Promise<void>>;
+      vi.spyOn(guard, 'assertNoSecretVolumeUse').mockResolvedValue(undefined);
+      vi.spyOn(guard, 'assertNoHookVolumeCleanup').mockResolvedValue(undefined);
       const begin = vi.spyOn(svc as unknown as { beginGitOpsDeploy: () => null }, 'beginGitOpsDeploy');
       const deployed = await refusal(svc.deployStack('app', undefined, false));
       expect(isDataRestoreFenceError(deployed), String(deployed)).toBe(true);

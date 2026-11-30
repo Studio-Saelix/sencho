@@ -192,7 +192,7 @@ function harness(over: { fenceAtCapture?: boolean } = {}) {
   // DockerController.getInstance builds a new controller per call, so the
   // stand-ins sit on the prototype.
   const dockerController = m.DockerController.prototype;
-  vi.spyOn(dockerController, 'getDocker').mockReturnValue({ listContainers: async () => [] } as never);
+  vi.spyOn(dockerController, 'getDocker').mockReturnValue({ listVolumes: async () => ({ Volumes: [] }), listContainers: async () => [] } as never);
   const removed = vi.spyOn(dockerController, 'removeContainers').mockResolvedValue([]);
 
   const recovery = m.StackUpdateRecoveryService.getInstance();

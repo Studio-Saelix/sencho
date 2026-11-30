@@ -305,6 +305,10 @@ describe('a Compose process is admitted by the files it opens, and held until it
       vi.spyOn(inner, 'ensureExternalNetworksForDeploy').mockResolvedValue(undefined);
       vi.spyOn(inner, 'noteComposeVersionSkew').mockResolvedValue(undefined);
       vi.spyOn(inner, 'supersedeGatesForContainerOp').mockResolvedValue(undefined);
+      // The secret volume guard reads the node's volumes; it has its own tests.
+      vi.spyOn(inner, 'assertNoSecretVolumeUse').mockResolvedValue(undefined);
+      // Its hook-cleanup half lists the node's containers; so does it.
+      vi.spyOn(inner, 'assertNoHookVolumeCleanup').mockResolvedValue(undefined);
       vi.spyOn(svc, 'evaluateDockerEndpoint').mockResolvedValue(null);
       return { execute: vi.spyOn(inner, 'execute').mockResolvedValue(undefined) };
     }
@@ -386,6 +390,10 @@ describe('a Compose process is admitted by the files it opens, and held until it
       vi.spyOn(inner, 'assertSopsOverlayOrRefuse').mockResolvedValue(undefined);
       vi.spyOn(inner, 'assertRequiredEnvPresent').mockResolvedValue(undefined);
       vi.spyOn(inner, 'assertDockerEndpointSafe').mockResolvedValue(undefined);
+      // The secret volume guard reads the node's volumes; it has its own tests.
+      vi.spyOn(inner, 'assertNoSecretVolumeUse').mockResolvedValue(undefined);
+      // Its hook-cleanup half lists the node's containers; so does it.
+      vi.spyOn(inner, 'assertNoHookVolumeCleanup').mockResolvedValue(undefined);
       let atLastCheck: () => void = () => undefined;
       // The last check before the up's argv is built: a fence recorded here is
       // recorded after every early ask the restore made.
