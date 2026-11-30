@@ -1,4 +1,5 @@
 import DockerController from './DockerController';
+import { FileSystemService } from './FileSystemService';
 import { RegistryService } from './RegistryService';
 import {
     configIdForLocalBuild,
@@ -476,11 +477,24 @@ export class UpdatePreviewService {
             const { RemoteImageUpdateService } = await import('./RemoteImageUpdateService');
             return RemoteImageUpdateService.getInstance().getPreview(nodeId, stackName, AbortSignal.timeout(90_000));
         }
+        // A compose file the preview's render opens is asked against a data
+        // restore's directory fences first, so a fence recorded before the
+        // request answers as its own refusal (the route's 409) instead of as a
+        // render failure. The render is admitted at its own spawn too, but a
+        // refusal there is read as an unrenderable model by the effective-facts
+        // reader, so the ask above is what keeps the fence's answer typed.
+        await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
         // One effective snapshot for the image roster, the build services and
         // the labels, so the preview describes exactly what a whole-stack
         // Compose update would pull and rebuild (includes and overrides alike).
         const facts = await readEffectiveStackFacts(nodeId, stackName);
-        if (!facts.model.renderable) throw new Error(facts.model.error);
+        if (!facts.model.renderable) {
+            // A fence recorded while the render ran is answered as the fence, as
+            // an update or a deploy does, rather than as a model that did not
+            // render.
+            await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
+            throw new Error(facts.model.error);
+        }
         // A build-backed service is built, not pulled, so its registry image is
         // not part of the update operation and must not hold or drive it.
         const stackImages = facts.model.services.flatMap(service =>

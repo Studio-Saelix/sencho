@@ -49,7 +49,7 @@ vi.mock('../services/effectiveServiceModel', () => ({
 vi.mock('../services/RegistryService', () => ({
     RegistryService: { getInstance: () => ({ getAuthForRegistry: vi.fn().mockResolvedValue(null) }) },
 }));
-vi.mock('../services/FileSystemService', () => ({ FileSystemService: { getInstance: () => ({}) } }));
+vi.mock('../services/FileSystemService', () => ({ FileSystemService: { getInstance: () => ({ refuseIfComposeFenced: async () => undefined }) } }));
 vi.mock('../services/DockerController', () => ({
     default: { getInstance: () => ({ getDocker: () => ({ getImage: (ref: string) => ({ inspect: () => mocks.inspect(ref) }) }) }) },
 }));
