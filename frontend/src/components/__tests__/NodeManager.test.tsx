@@ -149,7 +149,9 @@ describe('NodeManager sealing key affordance', () => {
     expect(screen.getByText('Seal abcdefghijkl…')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Sealing key/ })).not.toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: 'Reset seal pin' }));
+    const reset = screen.getByRole('button', { name: 'Reset seal pin' });
+    expect(reset.className).toContain('max-md:min-h-11');
+    await userEvent.click(reset);
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/nodes/2/sealing-key', { method: 'DELETE', localOnly: true }));
     // One click, no confirmation dialog.
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
@@ -162,7 +164,9 @@ describe('NodeManager sealing key affordance', () => {
     useAuthMock.mockReturnValue({ isAdmin: true, can: canFor('node:manage') });
     render(<NodeManager />);
 
-    expect(screen.getAllByRole('button', { name: /Sealing key/ })).toHaveLength(2);
+    const sealingKeyButtons = screen.getAllByRole('button', { name: /Sealing key/ });
+    expect(sealingKeyButtons).toHaveLength(2);
+    for (const button of sealingKeyButtons) expect(button.className).toContain('max-md:min-h-11');
     expect(screen.queryByText(/^Seal /)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reset seal pin' })).not.toBeInTheDocument();
   });

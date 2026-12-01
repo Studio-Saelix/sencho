@@ -377,7 +377,7 @@ export function NodeManager() {
                           <Button
                             size="sm"
                             variant="ghost"
-                            className="h-6 px-2 text-xs"
+                            className="h-6 px-2 text-xs max-md:min-h-11"
                             onClick={() => void handleResetSealingKey(node)}
                             disabled={resettingSealPin === node.id}
                           >
@@ -391,7 +391,7 @@ export function NodeManager() {
                         <Button
                           size="sm"
                           variant="ghost"
-                          className="h-6 gap-1 px-2 text-xs text-muted-foreground"
+                          className="h-6 gap-1 px-2 text-xs text-muted-foreground max-md:min-h-11"
                           onClick={() => { setSealingKeyNodeId(node.id); setSealingKeyOpen(true); }}
                         >
                           <KeyRound className="h-3 w-3" strokeWidth={1.5} />

@@ -34,7 +34,7 @@ function FingerprintRow({ label, fingerprint, testId }: { label: string; fingerp
       <Button
         size="icon"
         variant="ghost"
-        className="h-6 w-6 shrink-0"
+        className="h-6 w-6 shrink-0 max-md:min-h-11 max-md:min-w-11"
         aria-label={`Copy ${label.toLowerCase()} fingerprint`}
         onClick={() => void copy()}
       >
