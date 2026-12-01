@@ -266,6 +266,46 @@ describe('GET/POST /api/stacks/:stackName/update-preview reconcile', () => {
     }
   });
 
+  it('answers a clear refusal instead of a generic 500 for an over-cap compose file', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const refusal = 'Compose file "compose.yaml" is larger than 1 MiB, so Sencho did not hand it to Docker Compose. Split it into smaller files or reduce its size, then try again.';
+    vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+      rendered: null,
+      stderr: '',
+      code: null,
+      timedOut: false,
+      refusal,
+    });
+
+    const res = await request(app)
+      .get('/api/stacks/web/update-preview')
+      .set('Cookie', adminCookie);
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('compose_inputs_refused');
+    expect(res.body.error).toBe(refusal);
+  });
+
+  it('POST answers the same refusal for an over-cap compose file', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const refusal = 'Compose file "compose.yaml" is larger than 1 MiB, so Sencho did not hand it to Docker Compose. Split it into smaller files or reduce its size, then try again.';
+    vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+      rendered: null,
+      stderr: '',
+      code: null,
+      timedOut: false,
+      refusal,
+    });
+
+    const res = await request(app)
+      .post('/api/stacks/web/update-preview')
+      .set('Cookie', adminCookie);
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('compose_inputs_refused');
+    expect(res.body.error).toBe(refusal);
+  });
+
   it('GET does not mutate sticky state even for authoritative-negative preview', async () => {
     const db = DatabaseService.getInstance();
     const nodeId = db.getDefaultNode()!.id!;

@@ -3385,6 +3385,7 @@ stacksRouter.get('/:stackName/update-preview', async (req: Request, res: Respons
       res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE });
       return;
     }
+    if (sendIfComposeInputsRefused(res, error)) return;
     console.error('[Stacks] Update preview failed: %s', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
     res.status(500).json({ error: 'Failed to compute update preview' });
   }
@@ -3433,6 +3434,7 @@ stacksRouter.post('/:stackName/update-preview', async (req: Request, res: Respon
       res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE });
       return;
     }
+    if (sendIfComposeInputsRefused(res, error)) return;
     console.error('[Stacks] Update preview reconcile failed: %s', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
     res.status(500).json({ error: 'Failed to compute update preview' });
   }
