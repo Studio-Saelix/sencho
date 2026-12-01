@@ -457,26 +457,30 @@ const CADDY_SNIPPET_NAME = /^\([^()\s]+\)$/;
  * Split a caddy site-address label into the part before its first brace and
  * whether the label has brace content or text after it.
  *
- * caddy-docker-proxy documents `caddy`/`caddy_<n>` as site-address keys and
- * keeps directives in separate `caddy.<directive>` labels. A `{ ... }` block in
- * one of those values is outside the documented form: its body is directive
- * text, never a list of site addresses, and text after the block is not read
- * either. A brace glued to the preceding token (`api.{$DOMAIN}`) makes that
- * token a placeholder, not a complete address, so it is left out too. Keeping
- * all of these out of the address list stops an upstream such as `app:8080`
- * from becoming a link.
+ * Sencho reads `caddy`/`caddy_<n>` as site-address keys; caddy-docker-proxy
+ * puts directives in separate `caddy.<directive>` labels. A `{ ... }` block in
+ * one of those values is outside that form: its body is directive text, never a
+ * list of site addresses, and text after the block is not read either. A brace
+ * glued to the preceding token can be a placeholder (`api.{$DOMAIN}`) or an
+ * incomplete address, so that token is left out too. Keeping all of these out
+ * of the address list stops an upstream such as `app:8080` from becoming a
+ * link.
  */
 function caddyLabelContent(value: string): { header: string; block: boolean; trailing: boolean } {
   const open = value.indexOf('{');
   const close = value.indexOf('}');
-  // The first brace of either kind ends the address list. A stray `}` before
-  // any `{` closes nothing, so text after it is unread too.
+  // The first brace of either kind ends the address list. A stray `}` starts
+  // the unread tail, and an unclosed `{` leaves everything after it unread.
   if (open === -1 && close === -1) return { header: value, block: false, trailing: false };
   const boundary = open === -1 ? close : close === -1 ? open : Math.min(open, close);
   let header = value.slice(0, boundary);
   // Keep only earlier, separated addresses when the brace is glued to a token.
+  // A snippet name stays, so a pure glued snippet definition is still skipped.
   if (header !== '' && !/[\s,]$/.test(header)) {
-    header = header.replace(/[^\s,]*$/, '');
+    const partial = /[^\s,]*$/.exec(header)?.[0] ?? '';
+    if (!CADDY_SNIPPET_NAME.test(partial)) {
+      header = header.replace(/[^\s,]*$/, '');
+    }
   }
   let depth = 0;
   for (let index = boundary; index < value.length; index += 1) {

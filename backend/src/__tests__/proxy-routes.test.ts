@@ -185,13 +185,14 @@ describe('Caddy', () => {
   it('skips a snippet definition', () => {
     expect(routes({ caddy_0: '(snippet) {' })).toEqual([]);
     expect(routes({ caddy_0: '(snippet) { respond "hi" }' })).toEqual([]);
+    expect(routes({ caddy_0: '(snippet){ respond "hi" }' })).toEqual([]);
   });
 
   it('never links a block body as a site address', () => {
     const spaced = one({ caddy_0: 'example.com {\n  reverse_proxy app:8080\n}' });
     expect(spaced.urls).toEqual(['https://example.com']);
     expect(spaced.unreadHosts).toBe(true);
-    // A brace glued to the address is not a block after a complete address.
+    // A brace glued to the address leaves that token incomplete.
     const attached = one({ caddy_0: 'example.com{reverse_proxy app:8080}' });
     expect(attached.urls).toEqual([]);
     expect(attached.unreadHosts).toBe(true);
@@ -234,6 +235,11 @@ describe('Caddy', () => {
   it('does not read past a stray closing brace', () => {
     expect(one({ caddy: 'example.com } app:8080' })).toMatchObject({
       urls: ['https://example.com'],
+      unreadHosts: true,
+    });
+    // A glued close makes that token incomplete, so even its prefix is unread.
+    expect(one({ caddy: 'example.com} app:8080' })).toMatchObject({
+      urls: [],
       unreadHosts: true,
     });
   });
