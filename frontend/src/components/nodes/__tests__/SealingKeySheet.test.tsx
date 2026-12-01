@@ -75,6 +75,11 @@ describe('SealingKeySheet', () => {
     await answer();
     expect(screen.getByTestId('sealing-fp-pinned')).toHaveTextContent(PINNED);
     expect(screen.getByTestId('sealing-fp-presented')).toHaveTextContent(PRESENTED);
+    for (const name of ['Copy pinned fingerprint', 'Copy presented fingerprint']) {
+      const copy = screen.getByRole('button', { name });
+      expect(copy.className).toContain('max-md:min-h-11');
+      expect(copy.className).toContain('max-md:min-w-11');
+    }
   });
 
   it('offers Confirm fingerprint to an Admin and sends the presented fingerprint', async () => {
