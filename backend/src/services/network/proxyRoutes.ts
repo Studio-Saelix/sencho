@@ -450,6 +450,41 @@ function parseSiteAddress(raw: string): SiteAddressResult | null {
   return { kind: 'address', host: normalized.host, scheme: effective };
 }
 
+/** A snippet definition's name token, `(name)`, never a site address. */
+const CADDY_SNIPPET_NAME = /^\([^()\s]+\)$/;
+
+/**
+ * Split a caddy site-address label into the part before its first `{ ... }`
+ * block and whether the label has a block or content after one.
+ *
+ * caddy-docker-proxy keeps directives in separate `caddy.<directive>` labels,
+ * so a block in a `caddy`/`caddy_<n>` value is out of grammar. Its body is
+ * directive text, never a list of site addresses, and content after the block
+ * (a snippet definition followed by a site, say) is not read either. Keeping
+ * both out of the address list stops an upstream such as `app:8080` from
+ * becoming a link.
+ */
+function caddyLabelContent(value: string): { header: string; block: boolean; trailing: boolean } {
+  const open = value.indexOf('{');
+  if (open === -1) {
+    const stray = value.indexOf('}');
+    if (stray === -1) return { header: value, block: false, trailing: false };
+    return { header: value.slice(0, stray), block: true, trailing: value.slice(stray + 1).trim() !== '' };
+  }
+  let depth = 0;
+  for (let index = open; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === '{') depth += 1;
+    else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return { header: value.slice(0, open), block: true, trailing: value.slice(index + 1).trim() !== '' };
+      }
+    }
+  }
+  return { header: value.slice(0, open), block: true, trailing: false };
+}
+
 function caddyRoutes(labels: ReadonlyMap<string, string>): ProxyRoute[] {
   const routes: ProxyRoute[] = [];
   for (const [key, value] of labels) {
@@ -462,13 +497,24 @@ function caddyRoutes(labels: ReadonlyMap<string, string>): ProxyRoute[] {
       name = nameOrNull(match[1]);
     }
     const trimmed = value.trim();
-    // A snippet definition (`(name) { ... }`) carries no site address.
-    if (trimmed === '' || trimmed.startsWith('(')) continue;
+    if (trimmed === '') continue;
+    const { header, block, trailing } = caddyLabelContent(trimmed);
+    const pieces = header.split(/[\s,]+/).filter(piece => piece !== '');
+    // A snippet definition (`(name) { ... }`) carries no site address. One that
+    // also carries a site is out of grammar; keep it visible as unread rather
+    // than dropping the label's route silently.
+    if (pieces.length > 0 && pieces.every(piece => CADDY_SNIPPET_NAME.test(piece))) {
+      if (trailing) {
+        routes.push({ provider: 'caddy', name, urls: [], wildcards: [], unreadHosts: true });
+      }
+      continue;
+    }
     const urls: string[] = [];
     const wildcards: string[] = [];
-    let unread = false;
-    for (const piece of trimmed.split(/[\s,]+/)) {
-      if (piece === '') continue;
+    // Block content and anything after it are unread, never address candidates.
+    let unread = block || pieces.length === 0;
+    for (const piece of pieces) {
+      if (CADDY_SNIPPET_NAME.test(piece)) continue;
       const parsed = parseSiteAddress(piece);
       if (parsed === null) continue;
       if (parsed.kind === 'unread') {

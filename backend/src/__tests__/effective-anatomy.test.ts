@@ -218,6 +218,23 @@ describe('parseEffectiveAnatomy', () => {
     expect(serialized).not.toContain('ANATOMY-HEADER-MUST-NOT-LEAK');
   });
 
+  it('drops a caddy block body from the rendered routes', () => {
+    const anatomy = parseEffectiveAnatomy({
+      services: {
+        web: {
+          labels: { caddy_0: 'app.example.com {\n  reverse_proxy app:8080\n}' },
+        },
+      },
+    });
+    expect(anatomy.proxyRoutes.web).toEqual([{
+      provider: 'caddy',
+      name: '0',
+      urls: ['https://app.example.com'],
+      wildcards: [],
+      unreadHosts: true,
+    }]);
+  });
+
   it('keeps legal service names that shadow Object properties out of the prototype chain', () => {
     // JSON.parse, like the docker compose render, defines `__proto__` as an own key.
     const rendered = JSON.parse([

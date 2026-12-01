@@ -186,6 +186,27 @@ describe('Caddy', () => {
     expect(routes({ caddy_0: '(snippet) {' })).toEqual([]);
   });
 
+  it('never links a block body as a site address', () => {
+    for (const value of [
+      'example.com {\n  reverse_proxy app:8080\n}',
+      'example.com{reverse_proxy app:8080}',
+    ]) {
+      const route = one({ caddy_0: value });
+      expect(route.urls, value).toEqual(['https://example.com']);
+      expect(route.unreadHosts, value).toBe(true);
+    }
+  });
+
+  it('keeps a block with no site address as unread without linking its upstream', () => {
+    expect(one({ caddy: '{ reverse_proxy app:8080 }' }))
+      .toMatchObject({ urls: [], wildcards: [], unreadHosts: true });
+  });
+
+  it('marks a snippet and site in one label unread instead of dropping it', () => {
+    expect(one({ caddy_1: '(snippet) {\n  respond "hi"\n}\nexample.com' }))
+      .toMatchObject({ name: '1', urls: [], unreadHosts: true });
+  });
+
   it('keeps a template as unread', () => {
     expect(one({ caddy_1: '{{ $host }}' })).toMatchObject({ name: '1', urls: [], unreadHosts: true });
   });
