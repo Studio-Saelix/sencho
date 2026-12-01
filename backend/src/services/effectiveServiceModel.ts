@@ -152,6 +152,8 @@ export interface EffectiveStackFacts {
    * model does for every other label reader.
    */
   labels: SenchoLabelResolution | null;
+  /** Sencho refused to hand the inputs to Compose; the refusal keeps its type. */
+  refusal?: true;
 }
 
 function unreadableLabels(result: Awaited<ReturnType<ComposeService['renderConfig']>>): boolean {
@@ -195,7 +197,11 @@ export async function readEffectiveStackFacts(nodeId: number, stackName: string)
     }
 
     if (result.refusal) {
-      return { model: { renderable: false, code: 'effective_model_render_failed', error: result.refusal }, labels: null };
+      return {
+        model: { renderable: false, code: 'effective_model_render_failed', error: result.refusal },
+        labels: null,
+        refusal: true,
+      };
     }
 
     // Raw stderr can echo file content/secrets and is never surfaced; only the

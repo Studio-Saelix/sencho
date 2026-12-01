@@ -27,6 +27,7 @@ import {
     type TagEnumOutcome,
 } from './imageUpdateDetect';
 import { readEffectiveStackFacts } from './effectiveServiceModel';
+import { ComposeExpansionRefusal } from '../helpers/composeExpansionGuard';
 import {
     applyIgnore,
     directiveFor,
@@ -493,7 +494,11 @@ export class UpdatePreviewService {
             // an update or a deploy does, rather than as a model that did not
             // render.
             await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
-            throw new Error(facts.model.error);
+            // Sencho's own refusal keeps its type so the route answers a clear
+            // 4xx instead of a generic render failure.
+            throw facts.refusal
+                ? new ComposeExpansionRefusal(facts.model.error)
+                : new Error(facts.model.error);
         }
         // A build-backed service is built, not pulled, so its registry image is
         // not part of the update operation and must not hold or drive it.
