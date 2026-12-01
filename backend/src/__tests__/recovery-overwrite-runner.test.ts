@@ -2187,6 +2187,121 @@ describe('a container that cannot be placed by the time the fence goes up', () =
   });
 });
 
+describe('an unowned container admitted on a directory root', () => {
+  async function directoryFixture(): Promise<{
+    dir: string;
+    generationToken: string;
+    helper: ReturnType<typeof successHelper>;
+  }> {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(tmpDir, 'unowned-dir-')));
+    vi.spyOn(SelfIdentityService.getInstance(), 'getBindMounts').mockResolvedValue(null);
+    const roots = await import('../services/recovery/fsRoots');
+    const stat = fs.statSync(dir, { bigint: true });
+    const probeLine = JSON.stringify({
+      dev: 1, ino: 1, uid: 0, gid: 0, mode: 16877, free: 10 ** 9,
+      dev_s: stat.dev.toString(), ino_s: stat.ino.toString(), btime: '1700000000.000000001',
+    });
+    const scripted = successHelper();
+    const helper = {
+      ...scripted,
+      helper: {
+        ...scripted.helper,
+        run: async (spec: { profile: string; onStdoutLine?: (line: string) => void }) => {
+          if (spec.profile !== 'probe') return scripted.helper.run(spec as never);
+          spec.onStdoutLine?.(probeLine);
+          return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+        },
+      },
+    } as unknown as typeof scripted;
+    const report = roots.parseFsProbeReport(probeLine);
+    if (!report) throw new Error('probe report did not parse');
+    return { dir, generationToken: roots.fsGenerationToken(report), helper };
+  }
+
+  function unowned(dir: string, Id: string, State: 'running' | 'exited' = 'running') {
+    return container({
+      Id,
+      State,
+      Labels: {},
+      Mounts: [{ Type: 'bind', Source: dir, RW: true }] as never,
+    });
+  }
+
+  it.each(['running', 'exited'] as const)(
+    'overwrites the directory instead of failing dependents_changed with a %s unowned container',
+    async (state) => {
+      const fixture = await directoryFixture();
+      const member = unowned(fixture.dir, 'c1', state);
+      const fake = fakeDocker({ volumes: [], containers: [member] });
+      const seeded = seed({
+        createdAt: '',
+        members: [member],
+        directory: { path: fixture.dir, generationToken: fixture.generationToken },
+      });
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const { outcomes } = await run({ fake, helper: fixture.helper, engine: scriptedEngine(), seeded });
+        expect(outcomes).toEqual([{ state: 'succeeded' }]);
+      } finally {
+        fs.rmSync(fixture.dir, { recursive: true, force: true });
+      }
+      const intent = intents.RestoreIntentStore.getInstance().get(seeded.intentId);
+      expect(intent?.phase).toBe('committed');
+    },
+  );
+
+  it('still refuses when another unowned container appears after the fence', async () => {
+    const fixture = await directoryFixture();
+    const member = unowned(fixture.dir, 'c1');
+    const fake = fakeDocker({ volumes: [], containers: [member] });
+    const seeded = seed({
+      createdAt: '',
+      members: [member],
+      directory: { path: fixture.dir, generationToken: fixture.generationToken },
+    });
+    afterFence(fake, () => {
+      fake.containers.set('c2', unowned(fixture.dir, 'c2'));
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { outcomes } = await run({ fake, helper: fixture.helper, engine: scriptedEngine(), seeded });
+      expect(outcomes).toEqual([{ state: 'failed', errorClass: 'dependents_changed' }]);
+    } finally {
+      fs.rmSync(fixture.dir, { recursive: true, force: true });
+    }
+    const intent = intents.RestoreIntentStore.getInstance().get(seeded.intentId);
+    expect(intent?.phase).toBe('rolled_back');
+    expect(intent?.fenceState).toBe('released');
+    expect(fake.containers.get('c2')?.State).toBe('running');
+  });
+
+  it('still refuses when one unowned container replaces another after the fence', async () => {
+    const fixture = await directoryFixture();
+    const member = unowned(fixture.dir, 'c1');
+    const fake = fakeDocker({ volumes: [], containers: [member] });
+    const seeded = seed({
+      createdAt: '',
+      members: [member],
+      directory: { path: fixture.dir, generationToken: fixture.generationToken },
+    });
+    // The count stays the same, so only the recorded id can tell the set moved.
+    afterFence(fake, () => {
+      fake.containers.delete('c1');
+      fake.containers.set('c2', unowned(fixture.dir, 'c2', 'exited'));
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { outcomes } = await run({ fake, helper: fixture.helper, engine: scriptedEngine(), seeded });
+      expect(outcomes).toEqual([{ state: 'failed', errorClass: 'dependents_changed' }]);
+    } finally {
+      fs.rmSync(fixture.dir, { recursive: true, force: true });
+    }
+    const intent = intents.RestoreIntentStore.getInstance().get(seeded.intentId);
+    expect(intent?.phase).toBe('rolled_back');
+    expect(intent?.fenceState).toBe('released');
+  });
+});
+
 describe('the staging volume around the other phases', () => {
   const stagingName = (intentId: string) => overwrite.stagingVolumeFor(intentId);
 
