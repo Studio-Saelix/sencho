@@ -454,35 +454,42 @@ function parseSiteAddress(raw: string): SiteAddressResult | null {
 const CADDY_SNIPPET_NAME = /^\([^()\s]+\)$/;
 
 /**
- * Split a caddy site-address label into the part before its first `{ ... }`
- * block and whether the label has a block or content after one.
+ * Split a caddy site-address label into the part before its first brace and
+ * whether the label has brace content or text after it.
  *
- * caddy-docker-proxy keeps directives in separate `caddy.<directive>` labels,
- * so a block in a `caddy`/`caddy_<n>` value is out of grammar. Its body is
- * directive text, never a list of site addresses, and content after the block
- * (a snippet definition followed by a site, say) is not read either. Keeping
- * both out of the address list stops an upstream such as `app:8080` from
- * becoming a link.
+ * caddy-docker-proxy documents `caddy`/`caddy_<n>` as site-address keys and
+ * keeps directives in separate `caddy.<directive>` labels. A `{ ... }` block in
+ * one of those values is outside the documented form: its body is directive
+ * text, never a list of site addresses, and text after the block is not read
+ * either. A brace glued to the preceding token (`api.{$DOMAIN}`) makes that
+ * token a placeholder, not a complete address, so it is left out too. Keeping
+ * all of these out of the address list stops an upstream such as `app:8080`
+ * from becoming a link.
  */
 function caddyLabelContent(value: string): { header: string; block: boolean; trailing: boolean } {
   const open = value.indexOf('{');
-  if (open === -1) {
-    const stray = value.indexOf('}');
-    if (stray === -1) return { header: value, block: false, trailing: false };
-    return { header: value.slice(0, stray), block: true, trailing: value.slice(stray + 1).trim() !== '' };
+  const close = value.indexOf('}');
+  // The first brace of either kind ends the address list. A stray `}` before
+  // any `{` closes nothing, so text after it is unread too.
+  if (open === -1 && close === -1) return { header: value, block: false, trailing: false };
+  const boundary = open === -1 ? close : close === -1 ? open : Math.min(open, close);
+  let header = value.slice(0, boundary);
+  // Keep only earlier, separated addresses when the brace is glued to a token.
+  if (header !== '' && !/[\s,]$/.test(header)) {
+    header = header.replace(/[^\s,]*$/, '');
   }
   let depth = 0;
-  for (let index = open; index < value.length; index += 1) {
+  for (let index = boundary; index < value.length; index += 1) {
     const char = value[index];
     if (char === '{') depth += 1;
     else if (char === '}') {
       depth -= 1;
-      if (depth === 0) {
-        return { header: value.slice(0, open), block: true, trailing: value.slice(index + 1).trim() !== '' };
+      if (depth <= 0) {
+        return { header, block: true, trailing: value.slice(index + 1).trim() !== '' };
       }
     }
   }
-  return { header: value.slice(0, open), block: true, trailing: false };
+  return { header, block: true, trailing: false };
 }
 
 function caddyRoutes(labels: ReadonlyMap<string, string>): ProxyRoute[] {
@@ -500,9 +507,10 @@ function caddyRoutes(labels: ReadonlyMap<string, string>): ProxyRoute[] {
     if (trimmed === '') continue;
     const { header, block, trailing } = caddyLabelContent(trimmed);
     const pieces = header.split(/[\s,]+/).filter(piece => piece !== '');
-    // A snippet definition (`(name) { ... }`) carries no site address. One that
-    // also carries a site is out of grammar; keep it visible as unread rather
-    // than dropping the label's route silently.
+    const hasSnippetName = pieces.some(piece => CADDY_SNIPPET_NAME.test(piece));
+    // A pure snippet definition (`(name) { ... }`) carries no site address. One
+    // with any content after its block is out of grammar; keep the route as
+    // unread rather than dropping it silently.
     if (pieces.length > 0 && pieces.every(piece => CADDY_SNIPPET_NAME.test(piece))) {
       if (trailing) {
         routes.push({ provider: 'caddy', name, urls: [], wildcards: [], unreadHosts: true });
@@ -511,8 +519,9 @@ function caddyRoutes(labels: ReadonlyMap<string, string>): ProxyRoute[] {
     }
     const urls: string[] = [];
     const wildcards: string[] = [];
-    // Block content and anything after it are unread, never address candidates.
-    let unread = block || pieces.length === 0;
+    // A block body, text after a block, a glued placeholder, a mixed snippet
+    // name, and a header with no address are unread; none is an address.
+    let unread = block || pieces.length === 0 || hasSnippetName;
     for (const piece of pieces) {
       if (CADDY_SNIPPET_NAME.test(piece)) continue;
       const parsed = parseSiteAddress(piece);

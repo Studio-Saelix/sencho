@@ -218,7 +218,7 @@ describe('parseEffectiveAnatomy', () => {
     expect(serialized).not.toContain('ANATOMY-HEADER-MUST-NOT-LEAK');
   });
 
-  it('drops a caddy block body from the rendered routes', () => {
+  it('does not link a caddy block body from the rendered routes', () => {
     const anatomy = parseEffectiveAnatomy({
       services: {
         web: {

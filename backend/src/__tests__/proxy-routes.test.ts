@@ -184,22 +184,65 @@ describe('Caddy', () => {
 
   it('skips a snippet definition', () => {
     expect(routes({ caddy_0: '(snippet) {' })).toEqual([]);
+    expect(routes({ caddy_0: '(snippet) { respond "hi" }' })).toEqual([]);
   });
 
   it('never links a block body as a site address', () => {
+    const spaced = one({ caddy_0: 'example.com {\n  reverse_proxy app:8080\n}' });
+    expect(spaced.urls).toEqual(['https://example.com']);
+    expect(spaced.unreadHosts).toBe(true);
+    // A brace glued to the address is not a block after a complete address.
+    const attached = one({ caddy_0: 'example.com{reverse_proxy app:8080}' });
+    expect(attached.urls).toEqual([]);
+    expect(attached.unreadHosts).toBe(true);
+  });
+
+  it('keeps addresses and wildcards before a block', () => {
+    const route = one({
+      caddy_0: 'https://a.example.com, b.example.com:8443, *.wild.example.com {\n  reverse_proxy app:8080\n}',
+    });
+    expect(route.urls).toEqual(['https://a.example.com', 'https://b.example.com:8443']);
+    expect(route.wildcards).toEqual(['*.wild.example.com']);
+    expect(route.unreadHosts).toBe(true);
+  });
+
+  it('keeps a block with no site address as unread without linking its upstream', () => {
+    for (const key of ['caddy', 'caddy_2']) {
+      expect(one({ [key]: '{ reverse_proxy app:8080 }' }))
+        .toMatchObject({ urls: [], wildcards: [], unreadHosts: true });
+    }
+  });
+
+  it('keeps a placeholder inside a host unread without linking its prefix', () => {
     for (const value of [
-      'example.com {\n  reverse_proxy app:8080\n}',
-      'example.com{reverse_proxy app:8080}',
+      'sub.{$DOMAIN}',
+      'sub.{$DOMAIN} {\n  reverse_proxy app:8080\n}',
+      'example.com{$PORT}',
     ]) {
       const route = one({ caddy_0: value });
-      expect(route.urls, value).toEqual(['https://example.com']);
+      expect(route.urls, value).toEqual([]);
       expect(route.unreadHosts, value).toBe(true);
     }
   });
 
-  it('keeps a block with no site address as unread without linking its upstream', () => {
-    expect(one({ caddy: '{ reverse_proxy app:8080 }' }))
-      .toMatchObject({ urls: [], wildcards: [], unreadHosts: true });
+  it('keeps an address before a glued placeholder', () => {
+    const route = one({ caddy: 'a.example.com, sub.{$DOMAIN}' });
+    expect(route.urls).toEqual(['https://a.example.com']);
+    expect(route.unreadHosts).toBe(true);
+  });
+
+  it('does not read past a stray closing brace', () => {
+    expect(one({ caddy: 'example.com } app:8080' })).toMatchObject({
+      urls: ['https://example.com'],
+      unreadHosts: true,
+    });
+  });
+
+  it('marks a snippet name mixed with a site unread', () => {
+    expect(one({ caddy: '(snippet) example.com' })).toMatchObject({
+      urls: ['https://example.com'],
+      unreadHosts: true,
+    });
   });
 
   it('marks a snippet and site in one label unread instead of dropping it', () => {

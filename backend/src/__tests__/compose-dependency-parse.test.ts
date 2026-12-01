@@ -45,6 +45,22 @@ describe('parseComposeDependencies - reverse-proxy routes', () => {
     expect(hostless.services[0].proxyRouted).toBeUndefined();
   });
 
+  it('counts a snippet-plus-site label as a routed service', () => {
+    const r = parseComposeDependencies([
+      'services:',
+      '  web:',
+      '    labels:',
+      '      caddy_1: |-',
+      '        (snippet) {',
+      '          respond "hi"',
+      '        }',
+      '        example.com',
+      '',
+    ].join('\n'));
+    expect(r.services[0].proxyRouted).toBe(true);
+    expect(r.services[0].proxyProviders).toEqual(['caddy']);
+  });
+
   it('keeps the fact when any merged layer declares the route', () => {
     const base = parseComposeDependencies('services:\n  web:\n    image: nginx\n', { allowEmptyServices: true });
     const override = parseComposeDependencies(

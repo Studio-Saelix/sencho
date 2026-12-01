@@ -161,6 +161,23 @@ describe('parseEffectiveModel', () => {
     expect(serialized).not.toContain('MODEL-HEADER-MUST-NOT-LEAK');
   });
 
+  it('does not carry a caddy block body into the effective model', () => {
+    const m = parseEffectiveModel({
+      name: 'proxy',
+      services: {
+        web: { labels: { caddy_1: 'app.example.com {\n  reverse_proxy app:8080\n}' } },
+      },
+    }, 'proxy');
+    expect(m.services[0].proxyRoutes).toEqual([{
+      provider: 'caddy',
+      name: '1',
+      urls: ['https://app.example.com'],
+      wildcards: [],
+      unreadHosts: true,
+    }]);
+    expect(JSON.stringify(m)).not.toContain('app:8080');
+  });
+
   it('reads environment KEY names only, never values', () => {
     const m = parseEffectiveModel(render(), 'fallback');
     expect(m.services[0].envKeys).toEqual(['DB_PASSWORD', 'PUID']);
