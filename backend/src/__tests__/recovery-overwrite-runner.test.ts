@@ -2227,25 +2227,28 @@ describe('an unowned container admitted on a directory root', () => {
     });
   }
 
-  it('overwrites the directory instead of failing dependents_changed', async () => {
-    const fixture = await directoryFixture();
-    const member = unowned(fixture.dir, 'c1');
-    const fake = fakeDocker({ volumes: [], containers: [member] });
-    const seeded = seed({
-      createdAt: '',
-      members: [member],
-      directory: { path: fixture.dir, generationToken: fixture.generationToken },
-    });
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    try {
-      const { outcomes } = await run({ fake, helper: fixture.helper, engine: scriptedEngine(), seeded });
-      expect(outcomes).toEqual([{ state: 'succeeded' }]);
-    } finally {
-      fs.rmSync(fixture.dir, { recursive: true, force: true });
-    }
-    const intent = intents.RestoreIntentStore.getInstance().get(seeded.intentId);
-    expect(intent?.phase).toBe('committed');
-  });
+  it.each(['running', 'exited'] as const)(
+    'overwrites the directory instead of failing dependents_changed with a %s unowned container',
+    async (state) => {
+      const fixture = await directoryFixture();
+      const member = unowned(fixture.dir, 'c1', state);
+      const fake = fakeDocker({ volumes: [], containers: [member] });
+      const seeded = seed({
+        createdAt: '',
+        members: [member],
+        directory: { path: fixture.dir, generationToken: fixture.generationToken },
+      });
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const { outcomes } = await run({ fake, helper: fixture.helper, engine: scriptedEngine(), seeded });
+        expect(outcomes).toEqual([{ state: 'succeeded' }]);
+      } finally {
+        fs.rmSync(fixture.dir, { recursive: true, force: true });
+      }
+      const intent = intents.RestoreIntentStore.getInstance().get(seeded.intentId);
+      expect(intent?.phase).toBe('committed');
+    },
+  );
 
   it('still refuses when another unowned container appears after the fence', async () => {
     const fixture = await directoryFixture();
@@ -2270,6 +2273,32 @@ describe('an unowned container admitted on a directory root', () => {
     expect(intent?.phase).toBe('rolled_back');
     expect(intent?.fenceState).toBe('released');
     expect(fake.containers.get('c2')?.State).toBe('running');
+  });
+
+  it('still refuses when one unowned container replaces another after the fence', async () => {
+    const fixture = await directoryFixture();
+    const member = unowned(fixture.dir, 'c1');
+    const fake = fakeDocker({ volumes: [], containers: [member] });
+    const seeded = seed({
+      createdAt: '',
+      members: [member],
+      directory: { path: fixture.dir, generationToken: fixture.generationToken },
+    });
+    // The count stays the same, so only the recorded id can tell the set moved.
+    afterFence(fake, () => {
+      fake.containers.delete('c1');
+      fake.containers.set('c2', unowned(fixture.dir, 'c2', 'exited'));
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { outcomes } = await run({ fake, helper: fixture.helper, engine: scriptedEngine(), seeded });
+      expect(outcomes).toEqual([{ state: 'failed', errorClass: 'dependents_changed' }]);
+    } finally {
+      fs.rmSync(fixture.dir, { recursive: true, force: true });
+    }
+    const intent = intents.RestoreIntentStore.getInstance().get(seeded.intentId);
+    expect(intent?.phase).toBe('rolled_back');
+    expect(intent?.fenceState).toBe('released');
   });
 });
 
