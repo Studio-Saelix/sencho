@@ -496,7 +496,7 @@ export class UpdatePreviewService {
             await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
             // Sencho's own refusal keeps its type so the route answers a clear
             // 4xx instead of a generic render failure.
-            throw facts.model.refusal
+            throw facts.refusal
                 ? new ComposeExpansionRefusal(facts.model.error)
                 : new Error(facts.model.error);
         }

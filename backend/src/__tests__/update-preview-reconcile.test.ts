@@ -306,6 +306,24 @@ describe('GET/POST /api/stacks/:stackName/update-preview reconcile', () => {
     expect(res.body.error).toBe(refusal);
   });
 
+  it.each(['get', 'post'] as const)('%s keeps an ordinary render failure on the generic 500 path', async (method) => {
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+      rendered: null,
+      stderr: 'services.web: additional property typo is not allowed',
+      code: 1,
+      timedOut: false,
+    });
+
+    const res = await (method === 'get'
+      ? request(app).get('/api/stacks/web/update-preview')
+      : request(app).post('/api/stacks/web/update-preview')
+    ).set('Cookie', adminCookie);
+
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: 'Failed to compute update preview' });
+  });
+
   it('GET does not mutate sticky state even for authoritative-negative preview', async () => {
     const db = DatabaseService.getInstance();
     const nodeId = db.getDefaultNode()!.id!;

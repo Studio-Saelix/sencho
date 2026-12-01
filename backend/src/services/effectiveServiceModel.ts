@@ -62,13 +62,7 @@ export type EffectiveServiceModelResult =
        */
       projectName?: string | null;
     }
-  | {
-      renderable: false;
-      code: 'effective_model_render_failed';
-      error: string;
-      /** Sencho refused to hand the inputs to Compose; the refusal keeps its type. */
-      refusal?: true;
-    };
+  | { renderable: false; code: 'effective_model_render_failed'; error: string };
 
 function asString(v: unknown): string | undefined {
   if (typeof v === 'string') return v;
@@ -158,6 +152,8 @@ export interface EffectiveStackFacts {
    * model does for every other label reader.
    */
   labels: SenchoLabelResolution | null;
+  /** Sencho refused to hand the inputs to Compose; the refusal keeps its type. */
+  refusal?: true;
 }
 
 function unreadableLabels(result: Awaited<ReturnType<ComposeService['renderConfig']>>): boolean {
@@ -202,8 +198,9 @@ export async function readEffectiveStackFacts(nodeId: number, stackName: string)
 
     if (result.refusal) {
       return {
-        model: { renderable: false, code: 'effective_model_render_failed', error: result.refusal, refusal: true },
+        model: { renderable: false, code: 'effective_model_render_failed', error: result.refusal },
         labels: null,
+        refusal: true,
       };
     }
 
