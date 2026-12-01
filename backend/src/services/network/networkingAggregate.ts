@@ -127,13 +127,16 @@ export function buildOverview(
     );
 
     // A service reached through a tunnel connector is exposed even with no
-    // published port, and needs an exposure intent like a publishing one.
+    // published port, and needs an exposure intent like a publishing one. A
+    // reverse-proxy route counts the same way.
     const publishes = (service: (typeof facts.services)[number]): boolean =>
-      service.publishedPorts.length > 0 || isHostNetwork(service.networkMode) || service.tunnel !== undefined;
+      service.publishedPorts.length > 0 || isHostNetwork(service.networkMode) || service.tunnel !== undefined
+      || (service.detected?.paths ?? []).some(path => path.kind === 'proxy-route');
 
     if (facts.services.some((service) =>
       isHostNetwork(service.networkMode) || service.tunnel !== undefined
-      || service.publishedPorts.some((port) => !isLoopback(port.hostIp)),
+      || service.publishedPorts.some((port) => !isLoopback(port.hostIp))
+      || (service.detected?.paths ?? []).some(path => path.kind === 'proxy-route'),
     )) {
       exposedStackCount += 1;
     }

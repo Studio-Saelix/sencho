@@ -5,6 +5,7 @@ import { useAuth } from '@/context/AuthContext';
 import { cn } from '@/lib/utils';
 import { SENCHO_OPEN_STACK_EVENT, type SenchoOpenStackDetail } from '@/lib/events';
 import { tunnelPathLabel } from '@/lib/tunnelExposure';
+import { isProvider, PROXY_PROVIDER_LABEL } from '@/lib/proxyRoutes';
 import type { ImageExposureContext } from '@/types/security';
 import type { ImageExposureContextRef, IntentSavedHandler } from './imagesTargeting';
 
@@ -20,6 +21,13 @@ const BADGE_TRIGGER_CLASS = 'hover:underline max-md:inline-flex max-md:min-h-11 
 
 function networkingActionLabel(ctx: ImageExposureContext): string {
   return ctx.intentConflict ? 'Review networking' : 'View networking';
+}
+
+/** The proxy a context is exposed through, in copy, or null when it is not a proxy context. */
+function proxyViaLabel(proxy: ImageExposureContext['proxy']): string | null {
+  if (!proxy) return null;
+  const provider = isProvider(proxy.provider) ? PROXY_PROVIDER_LABEL[proxy.provider] : null;
+  return `via ${provider ?? 'a reverse proxy'}`;
 }
 
 /**
@@ -106,6 +114,8 @@ function NetworkingContextList({
                 </span>
                 {ctx.tunnel ? (
                   <span className="block font-mono text-[10px] text-stat-subtitle">{tunnelPathLabel(ctx.tunnel)}</span>
+                ) : ctx.proxy ? (
+                  <span className="block font-mono text-[10px] text-stat-subtitle">{proxyViaLabel(ctx.proxy)}</span>
                 ) : null}
                 {showConflictHint && ctx.intentConflict ? (
                   <span className="font-mono text-[10px] text-warning">Intent mismatch</span>
@@ -163,9 +173,14 @@ export function NetworkExposedControl({
   const intentVerb = useIntentVerb(nodeId ?? 0);
   // Every row shares this image, so a save the summary cap hides still names it.
   const refs = contexts.map((ctx) => ({ ...ctx, imageRef }));
-  // With one context there is no list to open, so a tunnel says so on the badge itself.
+  // With one context there is no list to open, so a tunnel or a reverse proxy says so on the badge itself.
   const singleTunnel = refs.length === 1 ? refs[0]!.tunnel : undefined;
-  const badgeText = singleTunnel ? 'Network exposed · tunnel' : 'Network exposed';
+  const singleProxy = refs.length === 1 ? refs[0]!.proxy : undefined;
+  const badgeText = singleTunnel
+    ? 'Network exposed · tunnel'
+    : singleProxy
+      ? 'Network exposed · reverse proxy'
+      : 'Network exposed';
   const badge = (
     <span className={cn('font-mono text-[10px] uppercase tracking-[0.14em] text-warning whitespace-nowrap', className)}>
       {badgeText}
@@ -180,14 +195,16 @@ export function NetworkExposedControl({
     const only = refs[0]!;
     const verb = intentVerb(only);
     const tunnelLabel = only.tunnel ? tunnelPathLabel(only.tunnel) : undefined;
-    const via = tunnelLabel ? `, ${tunnelLabel}` : '';
-    // A name that opens the picker starts with the badge's visible text, tunnel marker included, so a voice-control user can say what they read.
+    const proxyLabel = proxyViaLabel(only.proxy) ?? undefined;
+    const detail = tunnelLabel ?? proxyLabel;
+    const via = detail ? `, ${detail}` : '';
+    // A name that opens the picker starts with the badge's visible text, tunnel or proxy marker included, so a voice-control user can say what they read.
     const action = verb === null ? networkingActionLabel(only) : `${badgeText}: ${verb.toLowerCase()}`;
     const badgeButton = (
       <button
         type="button"
         className={BADGE_TRIGGER_CLASS}
-        title={tunnelLabel}
+        title={detail}
         onClick={(e) => {
           e.stopPropagation();
           if (verb === null) openNetworking(nodeId, only.stackName);

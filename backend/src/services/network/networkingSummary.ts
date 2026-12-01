@@ -1,8 +1,8 @@
 /**
  * A cheap per-node networking summary for the Fleet view filter: which stacks
- * are exposed beyond loopback (published ports, host networking, or a tunnel
- * connector), which are exposed without an exposure intent,
- * and which have network drift. It reads each stack's authored Compose layers
+ * are exposed beyond loopback (published ports, host networking, a tunnel
+ * connector, or a reverse-proxy route), which are exposed without an exposure
+ * intent, and which have network drift. It reads each stack's authored Compose layers
  * with the light dependency parser (no `docker compose config` render) and one
  * Docker snapshot, so it stays inexpensive across a node's full stack set.
  *
@@ -59,9 +59,9 @@ export interface NetworkingSummaryBucket {
 }
 
 export interface NodeNetworkingSummary {
-  /** Stacks that publish a host port on a non-loopback interface, use host networking, or are reached through a tunnel. */
+  /** Stacks that publish a host port on a non-loopback interface, use host networking, are reached through a tunnel, or have a service whose labels declare a reverse-proxy route. */
   exposed: NetworkingSummaryBucket;
-  /** Stacks with an exposed service (published port, host networking, or tunnel) that has no effective exposure intent. */
+  /** Stacks with an exposed service (published port, host networking, tunnel, or reverse-proxy route) that has no effective exposure intent. */
   unknownExposure: NetworkingSummaryBucket;
   /** Stacks whose running networking disagrees with the Compose file. */
   networkDrift: NetworkingSummaryBucket;
@@ -425,14 +425,17 @@ export async function computeNodeNetworkingSummary(nodeId: number): Promise<Node
     // so it counts as exposed (beyond loopback) and as publishing even with no
     // declared `ports:`. This keeps the summary honest about host networking,
     // matching the Compose Doctor's host-network finding.
-    // A service a tunnel connector reaches is exposed without a published port.
+    // A service reached through a tunnel connector or a reverse-proxy route is
+    // exposed without a published port.
     // A port whose host side is still a template is not counted: this run could
     // not read the environment that decides it, so the stack is reported in the
     // unreadable bucket rather than claimed exposed or not exposed.
     const publishes = (s: typeof declared.services[number]): boolean =>
-      s.ports.some(p => !p.unresolvedHost) || isHostNetwork(s.networkMode) || inputs.tunneled.has(s.name);
+      s.ports.some(p => !p.unresolvedHost) || isHostNetwork(s.networkMode) || inputs.tunneled.has(s.name)
+      || s.proxyRouted === true;
     const publishesPort = declared.services.some(publishes);
     if (declared.services.some(s => isHostNetwork(s.networkMode) || inputs.tunneled.has(s.name)
+      || s.proxyRouted === true
       || s.ports.some(p => !p.unresolvedHost && !isLoopback(p.hostIp)))) exposed.push(stack);
 
     if (publishesPort) {

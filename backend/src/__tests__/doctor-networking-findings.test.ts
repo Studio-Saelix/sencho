@@ -64,6 +64,82 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('reverse-proxy intent cards', () => {
+  function proxyDetected(): NonNullable<StackNetworkFacts['services'][number]['detected']> {
+    const conflicts: Record<import('../services/network/types').ExposureIntent, []> = {
+      internal: [], 'same-node': [], lan: [], 'reverse-proxy': [], public: [], temporary: [], unknown: [],
+    };
+    return {
+      status: 'paths',
+      paths: [{
+        kind: 'proxy-route', scope: 'reverse-proxy', provider: 'traefik', name: 'web',
+        hosts: ['app.example.com'], wildcards: [], unreadHosts: false,
+      }],
+      incomplete: [],
+      answer: 'reverse proxy (unverified)',
+      externalNetworks: [],
+      runtimeChecked: false,
+      conflicts,
+      suggestedIntent: null,
+    };
+  }
+
+  const proxiedReport = stubReport({
+    stack: 'stack1',
+    findings: [{
+      ruleId: 'exposure-internal-proxied', severity: 'warning',
+      title: '"web" is classified internal but has a reverse-proxy route',
+      message: 'Service "web" is classified as internal exposure, but its Traefik labels declare a route to app.example.com.',
+      service: 'web', sourcePath: 'web',
+    }],
+  });
+
+  it('retires a cached proxied-intent card once the service has no route', async () => {
+    vi.spyOn(ComposeDoctorService, 'getInstance').mockReturnValue({
+      getLatest: vi.fn().mockReturnValue(proxiedReport),
+    } as unknown as ComposeDoctorService);
+
+    const withRoute = stubFacts({
+      services: [{ name: 'web', networks: [], publishedPorts: [], extraHosts: [], detected: proxyDetected() }],
+    });
+    const kept = await applyDoctorNetworkingFindings([], {
+      nodeId: 1, stackNames: ['stack1'], stackFacts: [withRoute], snapshot: null,
+    });
+    expect(kept.map(f => f.kind)).toEqual(['exposure-intent-mismatch']);
+
+    const withoutRoute = stubFacts({
+      services: [{
+        name: 'web', networks: [], publishedPorts: [], extraHosts: [],
+        detected: { ...proxyDetected(), status: 'none-known', paths: [] },
+      }],
+    });
+    const retired = await applyDoctorNetworkingFindings([], {
+      nodeId: 1, stackNames: ['stack1'], stackFacts: [withoutRoute], snapshot: null,
+    });
+    expect(retired).toEqual([]);
+  });
+
+  it('merges a cached proxied-intent card into an unrelated live mismatch card for the service', async () => {
+    vi.spyOn(ComposeDoctorService, 'getInstance').mockReturnValue({
+      getLatest: vi.fn().mockReturnValue(proxiedReport),
+    } as unknown as ComposeDoctorService);
+    const live: NetworkingFinding = {
+      ...liveHostFinding('stack1', 'web'),
+      kind: 'exposure-intent-mismatch',
+      sources: ['live'],
+    };
+    const facts = stubFacts({
+      services: [{ name: 'web', networks: [], publishedPorts: [], extraHosts: [], detected: proxyDetected() }],
+    });
+    const merged = await applyDoctorNetworkingFindings([live], {
+      nodeId: 1, stackNames: ['stack1'], stackFacts: [facts], snapshot: null,
+    });
+    expect(merged).toHaveLength(1);
+    expect(merged[0].sources).toContain('doctor');
+    expect(merged[0].doctorFindings.map(f => f.ruleId)).toEqual(['exposure-internal-proxied']);
+  });
+});
+
 describe('applyDoctorNetworkingFindings', () => {
   it('never calls runPreflight; reads only getLatest', async () => {
     const getLatest = vi.spyOn(ComposeDoctorService, 'getInstance').mockReturnValue({

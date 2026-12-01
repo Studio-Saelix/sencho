@@ -40,7 +40,7 @@ import { Sparkline } from '../ui/sparkline';
 import { ImageSourceMenu } from '../ImageSourceMenu';
 import { cn } from '@/lib/utils';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { resolvePublishedPortClick, senchoLabelsOf, type ServiceUrlEditBlock, type ServiceUrlEntry } from '@/lib/serviceUrlResolve';
+import { resolvePublishedPortClick, proxyRoutesOf, senchoLabelsOf, type ServiceUrlEditBlock, type ServiceUrlEntry } from '@/lib/serviceUrlResolve';
 import { ServicePortLink } from './ServicePortLink';
 import { ServiceSenchoLinks } from './ServiceSenchoLinks';
 import { applicationLink, presentServices } from '@/lib/senchoLabels';
@@ -788,6 +788,7 @@ export function ContainersHealth({
                                                     resolution={sencho}
                                                     service={composeService}
                                                     applicationLinkShown={portLinkOpensApplication([container], composeService, serviceUrlEntry, activeNode)}
+                                                    proxyRoutes={proxyRoutesOf(serviceUrlEntry, composeService)}
                                                     onRenameRetiredUrl={renameRetiredUrlFor(composeService)}
                                                     updateStatus={serviceUpdateStatuses.find(s => s.service === composeService)}
                                                 />
@@ -1044,7 +1045,7 @@ export function ContainersHealth({
                                                 </span>
                                             )}
                                         </div>
-                                        <ServiceSenchoLinks resolution={sencho} service={spec.name} applicationLinkShown={false} onRenameRetiredUrl={renameRetiredUrlFor(spec.name)} updateStatus={status} />
+                                        <ServiceSenchoLinks resolution={sencho} service={spec.name} applicationLinkShown={false} proxyRoutes={proxyRoutesOf(serviceUrlEntry, spec.name)} onRenameRetiredUrl={renameRetiredUrlFor(spec.name)} updateStatus={status} />
                                     </div>
                                     <div className="flex shrink-0 items-center gap-1">
                                         {renderServiceUpdateButton(updateAffordance)}
@@ -1075,6 +1076,7 @@ export function ContainersHealth({
                                             resolution={sencho}
                                             service={spec.name}
                                             applicationLinkShown={portLinkOpensApplication(group, spec.name, serviceUrlEntry, activeNode)}
+                                            proxyRoutes={proxyRoutesOf(serviceUrlEntry, spec.name)}
                                             onRenameRetiredUrl={renameRetiredUrlFor(spec.name)}
                                             updateStatus={status}
                                         />

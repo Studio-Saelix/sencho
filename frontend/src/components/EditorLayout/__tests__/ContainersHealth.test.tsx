@@ -1023,11 +1023,12 @@ describe('io.sencho.* labels on the container list', () => {
   }
 
   /** An answer from a current node; `resolution` undefined models one that predates the contract. */
-  function entryFor(resolution: unknown, serviceUrls: Record<string, string> = {}): ServiceUrlEntry {
+  function entryFor(resolution: unknown, serviceUrls: Record<string, string> = {}, proxyRoutes?: Record<string, unknown>): ServiceUrlEntry {
     return parseServiceUrlResponse(1, 'demo', true, {
       renderable: true, services: [], ports: {}, volumes: {}, networks: [], restart: null,
       serviceUrls, serviceUrlEdit: {}, serviceUrlClear: {},
       ...(resolution === undefined ? {} : { senchoLabels: resolution }),
+      ...(proxyRoutes === undefined ? {} : { proxyRoutes }),
     });
   }
 
@@ -1276,6 +1277,51 @@ describe('io.sencho.* labels on the container list', () => {
     it('still shows the application link when the port link opens a different address', () => {
       renderStack(entryWithPorts({}), [published(), box('api'), box('redis')], specs());
       expect(screen.getByRole('link', { name: 'app.example.com' })).toHaveAttribute('href', 'https://app.example.com');
+    });
+  });
+
+  describe('reverse-proxy links', () => {
+    const routes = (over: Record<string, unknown> = {}) => ({
+      web: [{ provider: 'traefik', name: 'web', urls: ['https://proxy.example.com'], wildcards: [], unreadHosts: false, ...over }],
+    });
+
+    it('shows a proxy route link on the container card', () => {
+      renderStack(entryFor(resolution, {}, routes()), stack(), specs());
+      const link = screen.getByRole('link', { name: 'proxy.example.com' });
+      expect(link).toHaveAttribute('href', 'https://proxy.example.com');
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+      expect(link).toHaveAttribute('title', 'Traefik route web: https://proxy.example.com');
+    });
+
+    it('shows it on the zero-container row and once on a multi-replica header', () => {
+      renderStack(entryFor(resolution, {}, routes()), [box('api'), box('redis')], [svc('api'), svc('redis'), svc('web', { expectedReplicas: 2 })]);
+      expect(screen.getByRole('link', { name: 'proxy.example.com' })).toBeInTheDocument();
+      cleanup();
+      renderStack(
+        entryFor(resolution, {}, routes()),
+        [box('web', { Id: 'id-web-1', Names: ['/web-1'] }), box('web', { Id: 'id-web-2', Names: ['/web-2'] }), box('api'), box('redis')],
+        [svc('api'), svc('redis'), svc('web', { expectedReplicas: 2 })],
+      );
+      expect(screen.getAllByRole('link', { name: 'proxy.example.com' })).toHaveLength(1);
+    });
+
+    it('does not repeat the application origin, whether or not the port link shows it', () => {
+      const sameOrigin = routes({ urls: ['https://app.example.com'] });
+      renderStack(entryFor(resolution, {}, sameOrigin), stack(), specs());
+      expect(screen.getAllByRole('link').filter(a => a.getAttribute('href') === 'https://app.example.com')).toHaveLength(1);
+      cleanup();
+      const published = box('web', { Ports: [{ PrivatePort: 80, PublicPort: 8080 }] } as Partial<ContainerInfo>);
+      const entry = { ...entryFor(resolution, { web: 'https://app.example.com' }, sameOrigin), ports: { web: [{ host: '8080', proto: 'tcp', published: true }] } };
+      renderStack(entry, [published, box('api'), box('redis')], specs());
+      expect(screen.getAllByRole('link').filter(a => a.getAttribute('href') === 'https://app.example.com')).toHaveLength(1);
+      // The published-port link still opens the configured address, unchanged.
+      expect(screen.getByRole('link', { name: /8080/ })).toHaveAttribute('href', 'https://app.example.com');
+    });
+
+    it('renders nothing when the entry has no proxy routes', () => {
+      renderStack(entryFor(resolution), stack(), specs());
+      expect(screen.queryByTestId('service-proxy-link')).toBeNull();
     });
   });
 

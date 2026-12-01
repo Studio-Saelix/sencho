@@ -343,6 +343,38 @@ describe('StackNetworkingPanel: detected exposure', () => {
     expect(await screen.findByText('broad bind alongside reverse-proxy')).toBeInTheDocument();
   });
 
+  it('shows a proxy route badge with the provider, route, hosts, and an unread host', async () => {
+    const routePath = {
+      kind: 'proxy-route', scope: 'reverse-proxy', provider: 'traefik', name: 'web',
+      hosts: ['app.example.com'], wildcards: [], unreadHosts: false,
+    };
+    mockApi(facts({ services: [service('api', { detected: detected({ paths: [routePath], answer: 'reverse proxy (unverified)' }) })] }), []);
+    const first = render(<StackNetworkingPanel stackName="web" canEdit doctorEnabled />);
+    expect(await screen.findByText('Traefik route web → app.example.com (unverified)')).toBeInTheDocument();
+    first.unmount();
+
+    const unreadPath = { ...routePath, provider: 'caddy', name: null, hosts: [], wildcards: [], unreadHosts: true };
+    mockApi(facts({ services: [service('api', { detected: detected({ paths: [unreadPath], answer: 'reverse proxy (unverified)' }) })] }), []);
+    render(<StackNetworkingPanel stackName="web" canEdit doctorEnabled />);
+    expect(await screen.findByText('Caddy route → host not readable')).toBeInTheDocument();
+  });
+
+  it('shows a fallback for a path kind and a provider this build does not know', async () => {
+    const unknownPath = { kind: 'quantum-tunnel', scope: 'elsewhere' };
+    const unknownProvider = {
+      kind: 'proxy-route', scope: 'reverse-proxy', provider: 'constructor', name: null,
+      hosts: [], wildcards: [], unreadHosts: true,
+    };
+    mockApi(facts({
+      services: [service('api', { detected: detected({ paths: [unknownPath, unknownProvider], answer: 'reverse proxy (unverified)' }) })],
+    }), []);
+    render(<StackNetworkingPanel stackName="web" canEdit doctorEnabled />);
+    expect(await screen.findByTestId('unknown-path-badge'))
+      .toHaveTextContent('an exposure path this version of Sencho does not recognize');
+    expect(await screen.findByText('Unknown proxy route → host not readable')).toBeInTheDocument();
+    expect(screen.queryByText(/function Object/)).not.toBeInTheDocument();
+  });
+
   it('shows no chip for an intent the facts agree with', async () => {
     mockApi(facts({ services: [service('api', { detected: detected() })] }), [{ service: '', intent: 'public' }]);
     render(<StackNetworkingPanel stackName="web" canEdit doctorEnabled />);

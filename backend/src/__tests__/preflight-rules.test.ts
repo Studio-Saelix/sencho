@@ -916,6 +916,74 @@ describe('exposure-intent rules', () => {
     const documentedFindings = runRules(ctx({ model: documented })).filter(f => f.ruleId === 'reverse-proxy-undocumented');
     expect(documentedFindings.map(f => f.service)).toEqual(['api']);
   });
+  it('suppresses reverse-proxy-undocumented per service once its labels name a linkable host', () => {
+    const route = {
+      provider: 'traefik' as const, name: 'web', urls: ['https://app.example.com'], wildcards: [] as string[], unreadHosts: false,
+    };
+    const m = model([
+      svc({ name: 'web', labelKeys: ['traefik.http.routers.web.rule'], proxyRoutes: [route] }),
+      svc({ name: 'api', labelKeys: ['traefik.http.routers.api.rule'], proxyRoutes: [{ ...route, name: 'api', urls: [], unreadHosts: true }] }),
+      // A route with no readable host still fires: HostRegexp, and a Pangolin
+      // resource that is not HTTP.
+      svc({
+        name: 'regexp',
+        labelKeys: ['traefik.http.routers.regexp.rule'],
+        proxyRoutes: [{ provider: 'traefik', name: 'regexp', urls: [], wildcards: [], unreadHosts: true }],
+      }),
+      svc({
+        name: 'tcp',
+        labelKeys: ['pangolin.public-resources.tcp.mode'],
+        proxyRoutes: [{ provider: 'pangolin', name: 'tcp', urls: [], wildcards: [], unreadHosts: true }],
+      }),
+    ]);
+    const found = ids(runRules(ctx({ model: m })), 'reverse-proxy-undocumented');
+    expect(found.map(f => f.service).sort()).toEqual(['api', 'regexp', 'tcp']);
+  });
+  it('counts Pangolin, DockFlare and caddy_<n> keys as reverse-proxy labels that name no host', () => {
+    for (const key of ['pangolin.public-resources.app.mode', 'dockflare.hostname', 'caddy_2']) {
+      const m = model([svc({ name: 'web', labelKeys: [key] })]);
+      expect(ids(runRules(ctx({ model: m })), 'reverse-proxy-undocumented'), key).toHaveLength(1);
+    }
+    // virtual.host is still the nginx-proxy hint, whose value Sencho does not read.
+    const virtualHost = model([svc({ name: 'web', labelKeys: ['virtual.host'] })]);
+    expect(ids(runRules(ctx({ model: virtualHost })), 'reverse-proxy-undocumented')).toHaveLength(1);
+  });
+  it('warns when a service with a reverse-proxy route is classified internal or same-node', () => {
+    const route = {
+      provider: 'traefik' as const, name: 'web', urls: ['https://app.example.com'], wildcards: [] as string[], unreadHosts: false,
+    };
+    const m = model([svc({ name: 'web', proxyRoutes: [route] })]);
+    for (const intent of ['internal', 'same-node'] as const) {
+      const found = ids(runRules(ctx({ model: m, stackIntent: intent })), 'exposure-internal-proxied');
+      expect(found, intent).toHaveLength(1);
+      expect(found[0].severity).toBe('warning');
+      expect(found[0].message).toContain('Traefik');
+      expect(found[0].message).toContain('app.example.com');
+    }
+    for (const intent of [null, 'public', 'lan', 'reverse-proxy', 'temporary', 'unknown'] as const) {
+      expect(ids(runRules(ctx({ model: m, stackIntent: intent })), 'exposure-internal-proxied'), String(intent)).toHaveLength(0);
+    }
+  });
+  it('says a routed service has no readable host in the internal-proxied warning', () => {
+    const m = model([svc({
+      name: 'web',
+      proxyRoutes: [{ provider: 'caddy', name: null, urls: [], wildcards: [], unreadHosts: true }],
+    })]);
+    const [found] = ids(runRules(ctx({ model: m, stackIntent: 'internal' })), 'exposure-internal-proxied');
+    expect(found.message).toContain('Caddy');
+    expect(found.message).toContain('Sencho cannot read');
+  });
+  it('counts a proxy-only service in exposure-unclassified', () => {
+    const m = model([svc({
+      name: 'web',
+      proxyRoutes: [{ provider: 'dockflare', name: null, urls: ['https://app.example.com'], wildcards: [], unreadHosts: false }],
+    })]);
+    const [found] = ids(runRules(ctx({ model: m, stackIntent: null })), 'exposure-unclassified');
+    expect(found).toBeDefined();
+    expect(found.message).toContain('reverse-proxy route');
+    // Classifying it settles the warning.
+    expect(ids(runRules(ctx({ model: m, stackIntent: 'internal' })), 'exposure-unclassified')).toHaveLength(0);
+  });
   it('does not quote the credential of a sensitive image in the exposure finding', () => {
     const m = model([svc({ name: 'db', image: 'ghp_SECRETD8@reg.invalid/postgres:16', ports: [{ startPort: 5432, endPort: 5432, hostIp: '0.0.0.0', protocol: 'tcp' }] })]);
     const hits = ids(runRules(ctx({ model: m })), 'sensitive-service-broad-exposure');
@@ -1129,6 +1197,7 @@ describe('rule registry completeness', () => {
     'exposure-internal-published', 'exposure-internal-tunneled', 'sensitive-service-broad-exposure',
     'tunnel-exposure', 'exposure-unclassified',
     'exposure-port-vs-dossier', 'reverse-proxy-undocumented', 'effective-model-expanded', 'self-managed-stack',
+    'exposure-internal-proxied',
   ];
   it('the registry contains exactly the expected rules', () => {
     expect([...RULE_IDS].sort()).toEqual([...EXPECTED_RULE_IDS].sort());

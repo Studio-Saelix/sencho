@@ -34,6 +34,7 @@ import {
 import type { ExposureIntent } from './network/types';
 import type { ExposureReason } from './preflight/exposure';
 import type { ServiceTunnelExposure } from './network/tunnelDetection';
+import type { ProxyProvider } from './network/proxyRoutes';
 import type { DismissPolicy } from './readiness/types';
 import {
   postureDismissPolicy,
@@ -98,6 +99,9 @@ export interface PostureTarget {
   exposureReason?: ExposureReason | null;
   /** The strongest tunnel path reaching the service, when one does. */
   tunnel?: ServiceTunnelExposure;
+  /** The reverse-proxy provider whose labels route here, when that is the
+   *  reason. No hostname: this payload is not stack-scoped. */
+  proxy?: { provider: ProxyProvider };
   /** Effective intent when context is available and set; omit when unset. */
   exposureIntent?: ExposureIntent;
   /**

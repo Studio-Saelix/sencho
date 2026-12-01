@@ -12,7 +12,7 @@ import { parseEffectiveAnatomy } from '../services/effectiveAnatomy';
 
 describe('parseEffectiveAnatomy', () => {
   it('returns an empty model for null / non-object input', () => {
-    const empty = { services: [], ports: {}, volumes: {}, restart: null, networks: [], serviceUrls: {},
+    const empty = { services: [], ports: {}, volumes: {}, restart: null, networks: [], serviceUrls: {}, proxyRoutes: {},
       senchoLabels: { renderable: false } };
     expect(parseEffectiveAnatomy(null)).toEqual(empty);
     expect(parseEffectiveAnatomy('nope')).toEqual(empty);
@@ -126,7 +126,7 @@ describe('parseEffectiveAnatomy', () => {
       services: {
         web: {
           environment: { DB_PASSWORD: 'super-secret', API_KEY: 'leak-me' },
-          labels: { 'traefik.http.routers.web.rule': 'Host(`secret.example.com`)' },
+          labels: { 'com.example.secret': 'host(`secret.example.com`)' },
           command: ['--token', 'do-not-leak'],
           ports: [{ target: 80, published: '80', protocol: 'tcp' }],
         },
@@ -145,7 +145,7 @@ describe('parseEffectiveAnatomy', () => {
         web: {
           labels: {
             'io.sencho.url': 'https://app.example.com',
-            'traefik.http.routers.web.rule': 'Host(`secret.example.com`)',
+            'com.example.secret': 'secret.example.com',
           },
         },
         api: { labels: { 'io.sencho.url': 'https://user:secret@api.example.com' } },
@@ -186,6 +186,53 @@ describe('parseEffectiveAnatomy', () => {
       },
     });
     expect(anatomy.serviceUrls.web).toBe('https://app.example.com/?b=$x');
+  });
+
+  it('carries validated reverse-proxy routes per service', () => {
+    const anatomy = parseEffectiveAnatomy({
+      services: {
+        web: {
+          labels: {
+            'traefik.http.routers.web.rule': 'Host(`app.example.com`) && Headers(`X-Token`, `ANATOMY-HEADER-MUST-NOT-LEAK`)',
+            'traefik.http.routers.web.tls': 'true',
+            'traefik.http.middlewares.auth.basicauth.users': 'admin:BASIC-AUTH-MUST-NOT-LEAK',
+          },
+        },
+        worker: { labels: { 'io.sencho.url': 'https://worker.example.com' } },
+      },
+    });
+    expect(anatomy.proxyRoutes).toEqual({
+      web: [{
+        provider: 'traefik',
+        name: 'web',
+        urls: ['https://app.example.com'],
+        wildcards: [],
+        unreadHosts: false,
+      }],
+    });
+    // A service without routing labels has no entry, and no raw label value
+    // leaks, including an argument of a matcher read from the same rule.
+    expect('worker' in anatomy.proxyRoutes).toBe(false);
+    const serialized = JSON.stringify(anatomy);
+    expect(serialized).not.toContain('BASIC-AUTH-MUST-NOT-LEAK');
+    expect(serialized).not.toContain('ANATOMY-HEADER-MUST-NOT-LEAK');
+  });
+
+  it('does not link a caddy block body in the rendered routes', () => {
+    const anatomy = parseEffectiveAnatomy({
+      services: {
+        web: {
+          labels: { caddy_0: 'app.example.com {\n  reverse_proxy app:8080\n}' },
+        },
+      },
+    });
+    expect(anatomy.proxyRoutes.web).toEqual([{
+      provider: 'caddy',
+      name: '0',
+      urls: ['https://app.example.com'],
+      wildcards: [],
+      unreadHosts: true,
+    }]);
   });
 
   it('keeps legal service names that shadow Object properties out of the prototype chain', () => {

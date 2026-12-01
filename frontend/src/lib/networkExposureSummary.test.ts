@@ -44,6 +44,13 @@ describe('buildNetworkExposureSummary', () => {
     expect(md).toContain('detected: host-published');
   });
 
+  it('carries the reverse-proxy answer text into the dossier section', () => {
+    const s = buildNetworkExposureSummary(facts({
+      services: [{ name: 'web', publishedPorts: [], detected: { answer: 'reverse proxy (unverified)' } }],
+    }), []);
+    expect(networkExposureSection(s)).toContain('detected: reverse proxy (unverified)');
+  });
+
   it('summarizes networks, intents, answers, and ports with their binding scope', () => {
     const s = buildNetworkExposureSummary(facts(), [{ service: '', intent: 'internal' }, { service: 'web', intent: 'public' }]);
     expect(s).toEqual({

@@ -93,11 +93,12 @@ function effectiveIntentFromSave(service: string, intents: readonly IntentEntry[
 }
 
 /** Whether the save's effective intent removes this context from exposed-service
- *  accounting, as the server's tunnel settlement does: an unverified tunnel
- *  reach taken at the operator's word for `internal` or `same-node`. */
-function settledAwayByIntent(context: ImageExposureContext, intent: ExposureIntent | null): boolean {
-  return intent !== null && CONFLICT.has(intent)
-    && context.exposureReason === 'tunnel'
+ *  accounting, as the server's settlement does: an unverified tunnel reach or a
+ *  reverse-proxy route taken at the operator's word for `internal` or `same-node`. */
+export function settledAwayByIntent(context: ImageExposureContext, intent: ExposureIntent | null): boolean {
+  if (intent === null || !CONFLICT.has(intent)) return false;
+  if (context.exposureReason === 'reverse-proxy') return true;
+  return context.exposureReason === 'tunnel'
     && context.tunnel !== undefined
     && isRoutingUnverified(context.tunnel);
 }
@@ -110,6 +111,7 @@ function contextWithSavedIntent(context: ImageExposureContext, intent: ExposureI
     serviceName: context.serviceName,
     exposureReason: context.exposureReason,
     ...(context.tunnel ? { tunnel: context.tunnel } : {}),
+    ...(context.proxy ? { proxy: context.proxy } : {}),
   };
   if (intent === null || intent === 'unknown') {
     return { ...base, intentStatus: 'unset' };
@@ -663,6 +665,7 @@ export function allTargetingExposureContexts(
       serviceName: t.serviceName,
       exposureReason: t.exposureReason ?? null,
       ...(t.tunnel ? { tunnel: t.tunnel } : {}),
+      ...(t.proxy ? { proxy: t.proxy } : {}),
       exposureIntent: t.exposureIntent,
       intentStatus: t.intentStatus ?? 'unavailable',
       intentConflict: t.intentConflict,

@@ -17,9 +17,10 @@
 import type { EffectiveModel, EffPortSpec } from './effectiveModel';
 import { isLoopback, isHostNetwork } from '../network/normalize';
 import { detectTunnels, tunnelExposureByService, type ServiceTunnelExposure } from '../network/tunnelDetection';
+import type { ProxyProvider, ProxyRoute } from '../network/proxyRoutes';
 
 /** Why a service counts as network exposed. */
-export type ExposureReason = 'published-port' | 'host-network' | 'tunnel';
+export type ExposureReason = 'published-port' | 'host-network' | 'tunnel' | 'reverse-proxy';
 
 export interface ServiceExposure {
   service: string;
@@ -27,12 +28,15 @@ export interface ServiceExposure {
   image: string | null;
   publiclyExposed: boolean;
   /** Host network wins, then a non-loopback published port, then a tunnel
-   *  connector that reaches the service. */
+   *  connector that reaches the service, then a reverse-proxy route. */
   reason: ExposureReason | null;
   /** Host-side binding strings, e.g. "0.0.0.0:8080/tcp". */
   bindings: string[];
   /** The strongest tunnel path reaching the service, when one does (whatever the reason). */
   tunnel?: ServiceTunnelExposure;
+  /** The provider whose labels route here, when that is why the service is
+   *  exposed. Deliberately no hostname: Security payloads are not stack-scoped. */
+  proxy?: { provider: ProxyProvider };
 }
 
 export interface StackExposure {
@@ -45,6 +49,13 @@ export interface StackExposure {
 function portLabel(port: EffPortSpec): string {
   if (port.dynamic) return 'auto';
   return port.startPort === port.endPort ? `${port.startPort}` : `${port.startPort}-${port.endPort}`;
+}
+
+/** The provider an exposed service's route comes from. A route that names a
+ *  host is named before one that only says it exists, so the badge points at
+ *  the proxy that publishes something. */
+function proxyProviderOf(routes: readonly ProxyRoute[]): ProxyProvider | undefined {
+  return (routes.find(route => route.urls.length > 0) ?? routes[0])?.provider;
 }
 
 /**
@@ -60,31 +71,37 @@ export function deriveStackExposure(
   const services: ServiceExposure[] = model.services.map((svc) => {
     // Publicly exposed when any published port binds to a non-loopback address,
     // when network_mode is host (every container port is published on the host),
-    // or when a tunnel connector reaches it (even with its routing unverified).
+    // when a tunnel connector reaches it (even with its routing unverified), or
+    // when a reverse-proxy label routes to it (unverified in the same way).
     const nonLoopbackPorts = svc.ports.filter((p) => !isLoopback(p.hostIp));
     const hostNetwork = isHostNetwork(svc.networkMode);
     const tunnel = tunnels.get(svc.name);
+    const proxyProvider = proxyProviderOf(svc.proxyRoutes ?? []);
 
-    const publiclyExposed = nonLoopbackPorts.length > 0 || hostNetwork || tunnel !== undefined;
+    const publiclyExposed = nonLoopbackPorts.length > 0 || hostNetwork || tunnel !== undefined || proxyProvider !== undefined;
 
     // Several auto-assigned ports of one protocol read the same, so list each binding once.
     const bindings = [...new Set(nonLoopbackPorts.map(
       (p) => `${p.hostIp || '0.0.0.0'}:${portLabel(p)}/${p.protocol}`,
     ))];
+    const reason: ExposureReason | null = hostNetwork
+      ? 'host-network'
+      : nonLoopbackPorts.length > 0
+        ? 'published-port'
+        : tunnel
+          ? 'tunnel'
+          : proxyProvider !== undefined
+            ? 'reverse-proxy'
+            : null;
 
     return {
       service: svc.name,
       image: svc.image ?? null,
       publiclyExposed,
-      reason: hostNetwork
-        ? 'host-network'
-        : nonLoopbackPorts.length > 0
-          ? 'published-port'
-          : tunnel
-            ? 'tunnel'
-            : null,
+      reason,
       bindings,
       ...(tunnel ? { tunnel } : {}),
+      ...(reason === 'reverse-proxy' && proxyProvider !== undefined ? { proxy: { provider: proxyProvider } } : {}),
     };
   });
 

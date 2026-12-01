@@ -203,6 +203,7 @@ export type CanonicalRuleId =
   | 'reverse-proxy-undocumented'
   | 'effective-model-expanded'
   | 'self-managed-stack'
+  | 'exposure-internal-proxied'
   // Catalog (no evaluator yet)
   | 'broad-host-bind-mount'
   | 'public-database-port'

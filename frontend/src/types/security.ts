@@ -1,9 +1,10 @@
 import type { DismissPolicy } from '@/types/findingDismissal';
 import type { SecurityTab } from '@/lib/events';
+import type { ProxyProvider } from '@/lib/proxyRoutes';
 import type { ServiceTunnelExposure } from '@/types/networking';
 
 /** Why a service counts as network exposed. Mirrors the backend `ExposureReason`. */
-export type ExposureReason = 'published-port' | 'host-network' | 'tunnel';
+export type ExposureReason = 'published-port' | 'host-network' | 'tunnel' | 'reverse-proxy';
 
 export type VulnSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'UNKNOWN';
 export type VulnScanStatus = 'in_progress' | 'completed' | 'failed';
@@ -195,6 +196,8 @@ export interface ImageExposureContext {
   serviceName: string;
   exposureReason: ExposureReason | null;
   tunnel?: ServiceTunnelExposure;
+  /** The reverse-proxy provider, when that is why the service is exposed. No hostname. */
+  proxy?: { provider: ProxyProvider };
   exposureIntent?: 'internal' | 'same-node' | 'lan' | 'reverse-proxy' | 'public' | 'temporary' | 'unknown';
   intentStatus: 'set' | 'unset' | 'unavailable';
   intentConflict?: boolean;
@@ -339,6 +342,8 @@ export interface PostureTarget {
   serviceName?: string;
   exposureReason?: ExposureReason | null;
   tunnel?: ServiceTunnelExposure;
+  /** The reverse-proxy provider, when that is the reason. No hostname. */
+  proxy?: { provider: ProxyProvider };
   exposureIntent?: 'internal' | 'same-node' | 'lan' | 'reverse-proxy' | 'public' | 'temporary' | 'unknown';
   intentStatus?: 'set' | 'unset' | 'unavailable';
   intentConflict?: boolean;

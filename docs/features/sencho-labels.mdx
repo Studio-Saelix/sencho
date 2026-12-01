@@ -10,7 +10,7 @@ These are four different things that are easy to confuse:
 
 | Kind | Where you set it | What it does |
 |------|------------------|--------------|
-| **Docker and Compose labels** | `labels:` on a service | Metadata for Docker, Compose, Traefik, and other tools. Sencho shows them in the [label audit](/features/docker-label-audit) and does not use them to change how a service is presented. `com.docker.compose.*` belongs to Docker. |
+| **Docker and Compose labels** | `labels:` on a service | Metadata for Docker, Compose, Traefik, and other tools. Sencho shows them in the [label audit](/features/docker-label-audit) and reads the reverse-proxy routing labels described below; it does not use the other labels to change how a service is presented. `com.docker.compose.*` belongs to Docker. |
 | **`io.sencho.*` labels** | `labels:` on a service | Tell Sencho how to present that service, whether an update may touch it, what it reports about the service's updates, and which notification routes its alerts reach. This page. |
 | **[Stack Labels](/features/stack-labels)** | The sidebar | Tags you use to group stacks. They are not Compose labels. |
 | **Node Labels** | Node settings | Tags used for Blueprint placement. They are not Compose labels. |
@@ -61,6 +61,23 @@ A link has one order of precedence: a valid `io.sencho.url` wins over any addres
 A service's links show once, on its card, or on its header when it runs several replicas or has no container yet. A link that carries an interpolated secret is shown to everyone who can read the stack, so keep secrets out of link values (see [Environment guardrails](/features/environment-guardrails)).
 
 A link is an address you chose, so Sencho opens it exactly as written. It never swaps in the host of the node that runs the stack, which is why a remote node's links stay correct.
+
+### Reverse-proxy routing labels
+
+Sencho also reads the routing labels that Traefik, caddy-docker-proxy, Pangolin, and DockFlare use to publish a service. When a service's labels declare a route with a hostname, that hostname appears as a link on the service's card, and the service counts as reverse-proxy exposure in Networking, Compose Doctor, and Security. The labels are read from the rendered Compose model, so an interpolated value or one added by an override file counts. Sencho writes nothing, and it never checks whether the proxy is running, shares the service's network, or routes to it.
+
+| Provider | Labels read |
+|----------|-------------|
+| Traefik v2/v3 | `traefik.enable`, and `traefik.http.routers.<router>.rule`, `.tls`, `.tls.*`, `.entrypoints` |
+| caddy-docker-proxy | `caddy` and `caddy_<n>` site-address keys |
+| Pangolin | `pangolin.public-resources.<name>.*` and `pangolin.proxy-resources.<name>.*`: `full-domain`, `mode` (or the older `protocol`), `ssl`, `enabled` |
+| DockFlare | `dockflare.enable`, `dockflare.hostname`, `dockflare.<n>.hostname` |
+
+A link opens the host root, with the scheme each provider implies: Traefik uses `https` when the router has TLS or a `websecure`/`https` entrypoint, Caddy uses `http` for an `http://` address or port 80 and `https` otherwise, Pangolin uses `https` unless `ssl=false`, and DockFlare uses `https`. A non-default port is kept. Only validated hostnames become links, and each origin appears once: a proxy origin that matches the service's `io.sencho.url` is not repeated, and at most four proxy links show before the rest collapse into a count. A wildcard host is shown but never linked.
+
+A route with no readable host is still counted, so the unknown stays visible: `HostRegexp`, a rule with no positive `Host`, a router with no rule, `traefik.enable=true` with no routers, a Pangolin resource whose mode is not HTTP, or a Traefik route the parser does not accept. `traefik.enable=false`, a disabled Pangolin resource, and DockFlare without `dockflare.enable=true` name no route at all.
+
+Sencho cannot see Traefik's `exposedByDefault=false` static setting, Traefik v1 `frontend.rule`, Swarm `deploy.labels`, or nginx-proxy's `VIRTUAL_HOST` environment value, so a router without `traefik.enable=true` still counts and an nginx-proxy env value names no route. Path components are not linked: a route narrowed by `PathPrefix` or a Pangolin target path still opens the host root. A route is unverified, so classifying the service `internal` or `same-node` raises a Doctor warning and a Networking chip asking you to confirm the proxy does not route here.
 
 ### Order
 

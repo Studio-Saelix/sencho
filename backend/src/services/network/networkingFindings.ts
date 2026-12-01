@@ -6,8 +6,10 @@ import type { DependencySnapshot } from '../DockerController';
 import type { ExposureIntent, NetworkFactPort, NetworkFactService, StackNetworkFacts } from './types';
 import { isHostNetwork } from './normalize';
 import { getExposureContext, type ExposureContext } from './exposureContext';
+import type { DetectedPath } from './exposureClassification';
 import { dismissFields } from './networkingDismissals';
 import { describeServiceTunnel, describeTunnelConnector, isCertainTunnelPath, tunnelExposureByService } from './tunnelDetection';
+import { PROXY_PROVIDER_LABEL } from './proxyRoutes';
 import type { NetworkingFinding, NetworkingFindingKind, NetworkingNetworkBase, NetworkingRecommendedAction } from './networkingTypes';
 
 type FindingExtra = Pick<NetworkingFinding, 'stack' | 'network' | 'service'>;
@@ -242,6 +244,59 @@ function addTunnelExposureFindings(
   }
 }
 
+type DetectedProxyPath = Extract<DetectedPath, { kind: 'proxy-route' }>;
+
+function isProxyPath(path: DetectedPath): path is DetectedProxyPath {
+  return path.kind === 'proxy-route';
+}
+
+function addProxyExposureFindings(
+  out: NetworkingFinding[],
+  facts: StackNetworkFacts,
+  context: ExposureContext,
+): void {
+  if (!context.available) return;
+
+  const flagged = (kind: NetworkingFindingKind, service: string) =>
+    out.some(f => f.kind === kind && f.stack === facts.stack && f.service === service);
+  const byServiceName = new Map(facts.services.map(service => [service.name, service]));
+  for (const service of facts.services) {
+    const detectedPaths: DetectedPath[] = service.detected ? [...service.detected.paths] : [];
+    const paths = detectedPaths.filter(isProxyPath);
+    if (paths.length === 0) continue;
+    const intent = effectiveIntent(service.name, context.stackIntent, context.serviceIntents);
+    const route = paths[0];
+    const where = route.name === null
+      ? `${PROXY_PROVIDER_LABEL[route.provider]} route`
+      : `${PROXY_PROVIDER_LABEL[route.provider]} route "${route.name}"`;
+    const intentAction: NetworkingRecommendedAction = {
+      kind: 'set-exposure-intent', label: 'Set exposure intent', stack: facts.stack, service: service.name,
+    };
+    const targets = paths.map(path => `proxy:${path.provider}:${path.name ?? ''}`);
+    if ((intent === null || intent === 'unknown') && !flagged('exposure-unclassified', service.name)) {
+      out.push(finding(
+        'exposure-unclassified',
+        'info',
+        'Reverse-proxy route without exposure intent',
+        `Service "${service.name}" in stack "${facts.stack}" has a ${where} but no classified exposure intent.${detectedSentence(byServiceName.get(service.name))}`,
+        { stack: facts.stack, service: service.name },
+        [intentAction],
+        { targets },
+      ));
+    } else if ((intent === 'internal' || intent === 'same-node') && !flagged('exposure-intent-mismatch', service.name)) {
+      out.push(finding(
+        'exposure-intent-mismatch',
+        'medium',
+        intent === 'internal' ? 'Internal intent with reverse-proxy route' : 'Same-node intent with reverse-proxy route',
+        `Service "${service.name}" is classified ${intent}, but its ${where} is declared. Sencho cannot verify that the proxy routes here.`,
+        { stack: facts.stack, service: service.name },
+        [intentAction],
+        { targets: [`intent:${intent}`, ...targets] },
+      ));
+    }
+  }
+}
+
 function addCrossStackDnsFindings(out: NetworkingFinding[], stackFacts: StackNetworkFacts[], baseNetworks: NetworkingNetworkBase[]): void {
   const runtimeNetworks = new Map(baseNetworks.map(network => [network.name, network]));
   const entriesByNetwork = new Map<string, Array<{ stack: string; service: string; names: string[] }>>();
@@ -427,6 +482,7 @@ export function buildNodeNetworkingFindings(
     const context = getExposureContext(nodeId, facts.stack);
     addExposureFindings(out, facts, context);
     addTunnelExposureFindings(out, facts, context);
+    addProxyExposureFindings(out, facts, context);
 
     if (!snapshot) continue;
     addComposeDriftFindings(out, facts, baseNetworks);

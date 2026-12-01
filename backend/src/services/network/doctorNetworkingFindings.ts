@@ -40,6 +40,7 @@ const DOCTOR_NETWORKING_RULE_KIND = {
   'network-mode-host': 'network-mode-host',
   'exposure-internal-published': 'exposure-intent-mismatch',
   'exposure-internal-tunneled': 'exposure-intent-mismatch',
+  'exposure-internal-proxied': 'exposure-intent-mismatch',
   'tunnel-exposure': 'tunnel-exposure',
   'sensitive-service-broad-exposure': 'sensitive-service-broad-exposure',
   'exposure-unclassified': 'exposure-unclassified',
@@ -168,6 +169,12 @@ function isStillPlausible(
   }
   if (f.ruleId === 'exposure-internal-tunneled') {
     return facts.services.some((svc) => svc.name === f.service && svc.tunnel !== undefined && f.message.endsWith(describeServiceTunnel(svc.tunnel)));
+  }
+  // A proxied-intent card is retired once the service's labels no longer yield
+  // a route, so removing the labels clears the cached card on the next load.
+  if (f.ruleId === 'exposure-internal-proxied') {
+    return facts.services.some((svc) => svc.name === f.service
+      && (svc.detected?.paths ?? []).some((path) => path.kind === 'proxy-route'));
   }
   switch (kind) {
     case 'network-mode-host':

@@ -29,8 +29,15 @@ const TUNNEL_COMPOSE = `services:
       - "0.0.0.0:8080:80"
     networks:
       - standalone
+  proxied:
+    image: nginx:alpine
+    networks:
+      - proxiedonly
+    labels:
+      - "traefik.http.routers.proxied.rule=Host(\`proxied.example.com\`)"
 networks:
   standalone: {}
+  proxiedonly: {}
 `;
 
 const LOOPBACK_COMPOSE = `services:
@@ -114,6 +121,12 @@ test.describe('detected exposure', () => {
     await expect(broadRow.getByText('detected: host-published')).toBeVisible();
     await expect(broadRow.getByText('→ auto (detected)')).toBeVisible();
 
+    // A label-configured proxy route is one more unverified path, with its own badge.
+    const proxiedRow = page.getByTestId('service-intent-proxied');
+    await expect(proxiedRow.getByText('detected: reverse proxy (unverified)')).toBeVisible();
+    await expect(page.getByTestId('proxy-route-badge').first())
+      .toHaveText('Traefik route proxied → proxied.example.com (unverified)');
+
     await Promise.all([
       page.waitForResponse(
         (r) => r.url().includes(`/api/stacks/${TUNNEL_STACK}/exposure`) && r.request().method() === 'PUT' && r.ok(),
@@ -128,10 +141,27 @@ test.describe('detected exposure', () => {
         (r) => r.url().includes(`/api/stacks/${TUNNEL_STACK}/exposure`) && r.request().method() === 'PUT' && r.ok(),
         { timeout: 10_000 },
       ),
+      proxiedRow.getByRole('button', { name: 'internal', exact: true }).click(),
+    ]);
+    await expect(proxiedRow.getByText('may conflict with internal: reverse proxy route')).toBeVisible();
+
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes(`/api/stacks/${TUNNEL_STACK}/exposure`) && r.request().method() === 'PUT' && r.ok(),
+        { timeout: 10_000 },
+      ),
       broadRow.getByRole('button', { name: 'inherit', exact: true }).click(),
     ]);
     await expect(broadRow.getByText('conflicts with internal: published port')).toHaveCount(0);
     await expect(broadRow.getByText('→ auto (detected)')).toBeVisible();
+
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes(`/api/stacks/${TUNNEL_STACK}/exposure`) && r.request().method() === 'PUT' && r.ok(),
+        { timeout: 10_000 },
+      ),
+      proxiedRow.getByRole('button', { name: 'inherit', exact: true }).click(),
+    ]);
   });
 
   test('reads a loopback-only service as same host only and withholds adoption', async ({ page }) => {

@@ -16,6 +16,7 @@ import { containerPortRange, isDynamicHostPort, isFixedHostPort, normalizePortPr
 import { classifyComposeHealthcheck } from '../../helpers/healthcheckPresence';
 import { serviceUrlFromLabels } from '../../helpers/serviceUrlLabel';
 import { cloudflaredCommandHints, tailscaleForwardFlags, type TailscaleForwardFlag } from '../network/tunnelDetection';
+import { proxyRoutesFromLabels, type ProxyRoute } from '../network/proxyRoutes';
 import { PROXY_API_FLAG_KEYS } from '../../helpers/socketProxyIdentity';
 import { SECRET_VOLUME_LABEL } from '../../helpers/secretVolume';
 
@@ -114,7 +115,9 @@ export interface EffService {
   networks: EffServiceNetwork[];
   /** `extra_hosts` entries as `host:value` strings (host names / static IPs; a value built from a `${VAR}` is resolved upstream by `docker compose config`, so it can carry an interpolated secret). */
   extraHosts: string[];
-  /** Label KEY names only. Values are never extracted (a label value can carry a secret). */
+  /** Label KEY names only. Values are not extracted, except that the reverse-proxy
+   *  routing labels go through `network/proxyRoutes.ts`, which returns only
+   *  validated hosts, origins and route names. */
   labelKeys: string[];
   /** `cap_add` capability names. Absent on older hand-built test fixtures. */
   capAdd?: string[];
@@ -133,6 +136,9 @@ export interface EffService {
   volumesFromContainers?: string[];
   /** Container name or id named by `pid: container:<name>`. Present only when set. */
   pidContainer?: string;
+  /** Reverse-proxy routes declared by this service's labels. Present only when
+   *  non-empty; only validated hosts, origins and names leave the reader. */
+  proxyRoutes?: ProxyRoute[];
 }
 
 /**
@@ -587,6 +593,7 @@ export function parseEffectiveModel(parsed: unknown, fallbackProjectName: string
     const composeHealthcheck = classifyComposeHealthcheck(svc.healthcheck);
     const volumesFromContainers = volumesFromContainersOf(svc.volumes_from);
     const pidContainer = containerRefOf(svc.pid);
+    const proxyRoutes = proxyRoutesFromLabels(svc.labels);
     services.push({
       name,
       image: str(svc.image),
@@ -618,6 +625,7 @@ export function parseEffectiveModel(parsed: unknown, fallbackProjectName: string
       hasServiceUrl: serviceUrlFromLabels(svc.labels) !== null,
       ...(volumesFromContainers.length > 0 ? { volumesFromContainers } : {}),
       ...(pidContainer !== null ? { pidContainer } : {}),
+      ...(proxyRoutes.length > 0 ? { proxyRoutes } : {}),
     });
   }
 

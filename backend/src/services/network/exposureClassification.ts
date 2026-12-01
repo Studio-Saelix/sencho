@@ -12,20 +12,22 @@
  * host-network and namespace facts the port badges already show.
  *
  * Nothing here is inferred beyond what the structural facts support:
- * `temporary`, `lan` and `reverse-proxy` are never inferred, reverse-proxy
- * labels are not read, and an all-interfaces bind is described as broad, never
- * as internet reachable. A connector in another stack that shares an external
- * network is a caveat, not a path.
+ * `temporary`, `lan` and `reverse-proxy` intents are never inferred, and an
+ * all-interfaces bind is described as broad, never as internet reachable. A
+ * reverse-proxy route is read from the labels as an unverified path: the labels
+ * ask a proxy to route, Sencho does not check that it does. A connector in
+ * another stack that shares an external network is a caveat, not a path.
  */
 import type { DependencyContainer } from '../DockerController';
 import type { EffectiveModel, EffPortSpec, EffService } from '../preflight/effectiveModel';
 import { SENCHO_MESH_NETWORK } from '../MeshComposeOverride';
 import { isAllInterfaces, isHostNetwork, isLoopback } from './normalize';
 import { isCertainTunnelPath, type TunnelConnector, type TunnelPath, type TunnelProvider, type TunnelScope } from './tunnelDetection';
+import type { ProxyProvider } from './proxyRoutes';
 import { EXPOSURE_INTENTS, type ExposureIntent, type NetworkDriftFacts } from './types';
 
 /** Who could plausibly reach a service, in Sencho's words for the panel. */
-export type DetectedScope = 'public-edge' | 'private-overlay' | 'host-published' | 'host-loopback';
+export type DetectedScope = 'public-edge' | 'private-overlay' | 'reverse-proxy' | 'host-published' | 'host-loopback';
 
 /** A host-published port, tagged with the namespace root it belongs to when the
  *  service only shares another service's namespace. For a fixed publication,
@@ -55,6 +57,19 @@ export type DetectedPath =
     certain: boolean;
   }
   | { kind: 'connector'; scope: 'private-overlay'; provider: 'tailscale' | 'wireguard' }
+  | {
+    kind: 'proxy-route';
+    scope: 'reverse-proxy';
+    provider: ProxyProvider;
+    /** The Traefik router / Pangolin resource / Caddy or DockFlare index, when it was valid. */
+    name: string | null;
+    /** Hostnames (with a non-default port) from the route's validated origins. */
+    hosts: string[];
+    /** Validated wildcard patterns the route matches; shown, never linked. */
+    wildcards: string[];
+    /** The route matches hosts Sencho cannot name, or a cap truncated it. */
+    unreadHosts: boolean;
+  }
   | ({ kind: 'host-port'; scope: 'host-published'; bind: 'all-interfaces' | 'address' } & DetectedPortFacts)
   | ({ kind: 'host-port'; scope: 'host-loopback'; bind: 'loopback' } & DetectedPortFacts)
   | { kind: 'host-network'; scope: 'host-published'; via?: string };
@@ -76,6 +91,7 @@ export type ConflictReason =
   | 'loopback-port'
   | 'host-network'
   | 'tunnel'
+  | 'reverse-proxy'
   | 'broad-bind'
   | 'shared-namespace';
 
@@ -135,11 +151,12 @@ const CONTAINER_MODE = /^container:(.+)$/;
 const MAX_PORT_RANGE = 1000;
 
 /** The order scopes are named in a synthesized answer. */
-const SCOPE_ORDER: readonly DetectedScope[] = ['public-edge', 'private-overlay', 'host-published', 'host-loopback'];
+const SCOPE_ORDER: readonly DetectedScope[] = ['public-edge', 'private-overlay', 'reverse-proxy', 'host-published', 'host-loopback'];
 
 const SCOPE_WORD: Record<DetectedScope, string> = {
   'public-edge': 'public edge',
   'private-overlay': 'private overlay',
+  'reverse-proxy': 'reverse proxy',
   'host-published': 'host-published',
   'host-loopback': 'same host only',
 };
@@ -151,6 +168,7 @@ function bindClass(hostIp: string): 'all' | 'loopback' | 'address' {
 }
 
 function pathIsUnverified(path: DetectedPath): boolean {
+  if (path.kind === 'proxy-route') return true;
   return path.kind === 'tunnel' && !path.certain;
 }
 
@@ -377,6 +395,12 @@ export function intentConflicts(intent: ExposureIntent, paths: readonly Detected
         else push('possible', 'tunnel', index);
         continue;
       }
+      if (path.kind === 'proxy-route') {
+        // A label asks a proxy to route; Sencho cannot see whether it does, so
+        // this can never be a certain conflict.
+        push('possible', 'reverse-proxy', index);
+        continue;
+      }
       // The service is itself a private-overlay node: its own peers reach it,
       // which no existing engine counts against the intent.
       if (path.kind === 'connector') push('note', 'tunnel', index);
@@ -516,6 +540,23 @@ export function classifyStackExposure(input: ClassifyStackExposureInput): Map<st
     const ownOverlay = overlayConnectors.get(service.name);
     if (ownOverlay) paths.push({ kind: 'connector', scope: 'private-overlay', provider: ownOverlay });
     paths.push(...(tunnelPaths.get(service.name) ?? []));
+    for (const route of service.proxyRoutes ?? []) {
+      paths.push({
+        kind: 'proxy-route',
+        scope: 'reverse-proxy',
+        provider: route.provider,
+        name: route.name,
+        hosts: route.urls.flatMap(url => {
+          try {
+            return [new URL(url).host];
+          } catch {
+            return [];
+          }
+        }),
+        wildcards: route.wildcards,
+        unreadHosts: route.unreadHosts,
+      });
+    }
 
     if (!isForeignNamespace(owner)) {
       if (isHostNetwork(owner?.networkMode)) paths.push(hostNetworkPath(via));
@@ -536,7 +577,10 @@ export function classifyStackExposure(input: ClassifyStackExposureInput): Map<st
       if (differences.missing) reasons.push('runtime-ports-missing');
       if (differences.extra) reasons.push('runtime-ports-extra');
     }
-    if (hiddenConnector && paths.length === 0) reasons.push('hidden-connector');
+    // A proxy route does not tell us what the container can reach: the labels
+    // name a host, not a network path. So a service whose only paths are proxy
+    // routes still gets the hidden-connector caveat.
+    if (hiddenConnector && !paths.some(path => path.kind !== 'proxy-route')) reasons.push('hidden-connector');
 
     const containers = runtime?.containersByService.get(service.name) ?? [];
     const runtimeChecked = runtime !== null && containers.some(container => RUNNING_STATES.has(container.state));

@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState, type ReactNode } from 'react';
 import { MobileStackDetail } from './MobileStackDetail';
+import { parseServiceUrlResponse } from '@/lib/serviceUrlResolve';
 import type { EditorViewProps } from './EditorView';
 import type { ContainerInfo } from './EditorView';
 import type { EffectiveServiceSpec } from '@/types/effectiveServices';
@@ -15,11 +16,19 @@ let lastShowServiceChips: boolean | undefined;
 let lastContainersHealthCanDeploy: boolean | undefined;
 // Capture which containers' stats failures reach the health pane.
 let lastContainersHealthFailures: EditorViewProps['containerStatsFailures'];
+// Capture the anatomy entry the shared health pane receives, so the phone gets
+// the same service links as the desktop card.
+let lastContainersHealthServiceUrlEntry: EditorViewProps['serviceUrlEntry'];
 vi.mock('./editor-view-blocks', () => ({
     StackIdentityHeader: () => <div>identity-header</div>,
-    ContainersHealth: ({ canDeploy, containerStatsFailures }: { canDeploy: boolean; containerStatsFailures?: EditorViewProps['containerStatsFailures'] }) => {
+    ContainersHealth: ({ canDeploy, containerStatsFailures, serviceUrlEntry }: {
+        canDeploy: boolean;
+        containerStatsFailures?: EditorViewProps['containerStatsFailures'];
+        serviceUrlEntry?: EditorViewProps['serviceUrlEntry'];
+    }) => {
         lastContainersHealthCanDeploy = canDeploy;
         lastContainersHealthFailures = containerStatsFailures;
+        lastContainersHealthServiceUrlEntry = serviceUrlEntry;
         return <div>health-pane</div>;
     },
     StackLogsSection: ({ showServiceChips }: { showServiceChips: boolean }) => {
@@ -191,12 +200,29 @@ describe('MobileStackDetail service lifecycle permission', () => {
 
 describe('MobileStackDetail stats failures', () => {
     afterEach(() => { lastContainersHealthFailures = undefined; });
-
     it('hands the failed containers to the health pane', () => {
         const failures = new Map([['c1', 'stream' as const]]);
         render(<MobileStackDetail {...makeProps({ containerStatsFailures: failures })} />);
         fireEvent.click(screen.getByRole('tab', { name: 'Health' }));
         expect(lastContainersHealthFailures).toBe(failures);
+    });
+});
+
+describe('MobileStackDetail reverse-proxy links', () => {
+    afterEach(() => { lastContainersHealthServiceUrlEntry = undefined; });
+    it('hands the rendered proxy routes to the shared health pane', () => {
+        const entry = parseServiceUrlResponse(1, 'web', true, {
+            renderable: true,
+            serviceUrls: {},
+            ports: {},
+            senchoLabels: { renderable: true, services: {}, entries: [] },
+            proxyRoutes: {
+                web: [{ provider: 'traefik', name: 'web', urls: ['https://app.example.com'], wildcards: [], unreadHosts: false }],
+            },
+        });
+        render(<MobileStackDetail {...makeProps({ serviceUrlEntry: entry })} />);
+        fireEvent.click(screen.getByRole('tab', { name: 'Health' }));
+        expect(lastContainersHealthServiceUrlEntry?.proxyRoutes?.web?.[0].urls).toEqual(['https://app.example.com']);
     });
 });
 

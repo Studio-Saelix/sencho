@@ -28,6 +28,85 @@ describe('parseComposeDependencies - services and depends_on', () => {
   });
 });
 
+describe('parseComposeDependencies - reverse-proxy routes', () => {
+  it('marks only the service whose labels declare a route, and keeps no host', () => {
+    const r = parseComposeDependencies(
+      'services:\n  web:\n    labels:\n      - \'traefik.http.routers.web.rule=Host(`app.example.com`)\'\n  plain:\n    image: nginx\n',
+    );
+    expect(r.services.find(service => service.name === 'web')?.proxyRouted).toBe(true);
+    expect(r.services.find(service => service.name === 'plain')?.proxyRouted).toBeUndefined();
+    expect(JSON.stringify(r)).not.toContain('app.example.com');
+  });
+
+  it('does not mark a service whose proxy labels declare no route', () => {
+    const off = parseComposeDependencies('services:\n  web:\n    labels:\n      - "traefik.enable=false"\n');
+    expect(off.services[0].proxyRouted).toBeUndefined();
+    const hostless = parseComposeDependencies('services:\n  web:\n    labels:\n      - "caddy_0=(snippet)"\n');
+    expect(hostless.services[0].proxyRouted).toBeUndefined();
+  });
+
+  it('counts a snippet-plus-site label as a routed service', () => {
+    const r = parseComposeDependencies([
+      'services:',
+      '  web:',
+      '    labels:',
+      '      caddy_1: |-',
+      '        (snippet) {',
+      '          respond "hi"',
+      '        }',
+      '        example.com',
+      '',
+    ].join('\n'));
+    expect(r.services[0].proxyRouted).toBe(true);
+    expect(r.services[0].proxyProviders).toEqual(['caddy']);
+  });
+
+  it('keeps the fact when any merged layer declares the route', () => {
+    const base = parseComposeDependencies('services:\n  web:\n    image: nginx\n', { allowEmptyServices: true });
+    const override = parseComposeDependencies(
+      'services:\n  web:\n    labels:\n      - \'dockflare.enable=true\'\n      - \'dockflare.hostname=app.example.com\'\n',
+    );
+    expect(mergeDeclaredCompose([base, override]).services[0].proxyRouted).toBe(true);
+  });
+
+  it('lets a later layer turn a declared route off', () => {
+    const base = parseComposeDependencies(
+      'services:\n  web:\n    image: nginx\n    labels:\n      - \'traefik.http.routers.web.rule=Host(`app.example.com`)\'\n',
+    );
+    const override = parseComposeDependencies('services:\n  web:\n    labels:\n      - "traefik.enable=false"\n');
+    const merged = mergeDeclaredCompose([base, override]).services[0];
+    expect(merged.proxyRouted).toBeUndefined();
+    // The merged model still keeps no host.
+    expect(JSON.stringify(merged)).not.toContain('app.example.com');
+  });
+
+  it('keeps a route from another provider when a later layer disables one', () => {
+    const base = parseComposeDependencies(
+      'services:\n  web:\n    image: nginx\n    labels:\n      - \'traefik.http.routers.web.rule=Host(`app.example.com`)\'\n',
+    );
+    const override = parseComposeDependencies(
+      'services:\n  web:\n    labels:\n      - "traefik.enable=false"\n      - "dockflare.enable=true"\n      - "dockflare.hostname=app.example.com"\n',
+    );
+    expect(mergeDeclaredCompose([base, override]).services[0].proxyRouted).toBe(true);
+  });
+
+  it('keeps an earlier layer\'s enable=false when a later layer adds routers', () => {
+    const base = parseComposeDependencies('services:\n  web:\n    image: nginx\n    labels:\n      - "traefik.enable=false"\n');
+    const override = parseComposeDependencies(
+      'services:\n  web:\n    labels:\n      - \'traefik.http.routers.web.rule=Host(`app.example.com`)\'\n',
+    );
+    expect(mergeDeclaredCompose([base, override]).services[0].proxyRouted).toBeUndefined();
+  });
+
+  it('lets a later layer re-enable a provider an earlier layer turned off', () => {
+    const base = parseComposeDependencies('services:\n  web:\n    image: nginx\n    labels:\n      - "traefik.enable=false"\n');
+    const override = parseComposeDependencies(
+      'services:\n  web:\n    labels:\n      - "traefik.enable=true"\n      - \'traefik.http.routers.web.rule=Host(`app.example.com`)\'\n',
+    );
+    expect(mergeDeclaredCompose([base, override]).services[0].proxyRouted).toBe(true);
+  });
+});
+
 describe('parseComposeDependencies - volumes', () => {
   it('keeps named volumes and drops binds and anonymous volumes', () => {
     const r = parseComposeDependencies(svc('web', 'volumes:\n  - db_data:/var/lib\n  - ./local:/app\n  - /abs/path:/data\n  - /anon-target'));
