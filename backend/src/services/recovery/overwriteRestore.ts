@@ -1973,9 +1973,10 @@ async function recheckDependents(
       environment: await readFsRootEnvironment(deps.nodeId, deps.docker),
     });
   if (resolution.kind === 'unrenderable') return 'changed';
-  // A container no stack owns that started depending on the directory is a
-  // dependent nobody authorized.
-  if (resolution.unownedContainer) return 'changed';
+  // An unowned container the admission accepted is already a fence member: the
+  // set comparison below is what proves it is still the same one. A container
+  // that started depending on the directory since admission is not recorded,
+  // so the comparison refuses it.
   const current = await listMountingContainers(deps, target);
   const recorded = new Set(state.members.map((member) => member.containerId));
   if (current.length !== state.members.length) return 'changed';
