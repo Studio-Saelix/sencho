@@ -4,6 +4,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.98.4](https://github.com/Studio-Saelix/sencho/compare/v0.98.3...v0.98.4) (2026-12-02)
+
+
+### Highlights
+
+<!-- highlights-hash: 4e0a9ebdf962c991 -->
+
+Recovery points now cover bind-mounted and stack source directories, so rollback capture works for the setups that previously fell outside its reach. Rollback capture also handles ordinary Compose alias reuse and admits an unowned container during a directory overwrite, which removes two common reasons a capture would fail.
+
+Node bootstrap and sealing-key fingerprint confirmation now sit behind the experimental flag, so those paths stay out of the way unless you opt in. The sealing-key controls got a larger phone tap target, released runs now say whether their node is still in Fleet, and finished bootstrap runs disappear once their node is deleted.
+
+Services show reverse proxy hosts from labels as links and exposure, and update checks can be tuned per service with labels for skipping updates and linking changelogs. Routine self-image pin checks no longer start helper containers.
+
+Compose files with heavy alias use now parse correctly in Anatomy and the services view, and files over the size cap get a clear refusal in both the stack and update-preview paths instead of a vague failure.
+
+### Added
+
+* **nodes:** gate node bootstrap behind the experimental flag ([#2334](https://github.com/Studio-Saelix/sencho/issues/2334)) ([696d516](https://github.com/Studio-Saelix/sencho/commit/696d516acbac071b9959e65bebc3ecf47835dbe3))
+* **recovery:** recovery points for bind-mounted and stack source directories ([#2287](https://github.com/Studio-Saelix/sencho/issues/2287)) ([cd2f49f](https://github.com/Studio-Saelix/sencho/commit/cd2f49f6678f2f9a02d3cc1d86b101c3417c48f6))
+* **secrets:** protect sealed secret volumes; node sealing-key fingerprint confirmation requires SENCHO_EXPERIMENTAL ([#2330](https://github.com/Studio-Saelix/sencho/issues/2330)) ([ec76b46](https://github.com/Studio-Saelix/sencho/commit/ec76b46c745700939b97f7e0d502cbe3f4e05494))
+* show reverse proxy hosts from labels as service links and exposure ([#2344](https://github.com/Studio-Saelix/sencho/issues/2344)) ([a56bf8f](https://github.com/Studio-Saelix/sencho/commit/a56bf8fdeb5c81f59788be8b39d96aac6221edda)), thanks @Jamie96ITS
+* **updates:** per-service labels for update checks, skipped updates, and changelog links ([#2340](https://github.com/Studio-Saelix/sencho/issues/2340)) ([913f9d2](https://github.com/Studio-Saelix/sencho/commit/913f9d29fd9c08bb03757c19df0e4dcec7fc062a)), thanks @Jamie96ITS
+
+
+### Fixed
+
+* **nodes:** give sealing-key controls a 44px phone tap target ([#2346](https://github.com/Studio-Saelix/sencho/issues/2346)) ([d6bde5f](https://github.com/Studio-Saelix/sencho/commit/d6bde5f8bf923471344db65fc0436002edfdaa37))
+* **nodes:** say whether a released run's node is still in Fleet ([#2341](https://github.com/Studio-Saelix/sencho/issues/2341)) ([f4e7d06](https://github.com/Studio-Saelix/sencho/commit/f4e7d06c3c788cb72dc21f1e9a04b080e9914eb6))
+* **nodes:** stop listing a finished bootstrap run once its node is deleted ([#2329](https://github.com/Studio-Saelix/sencho/issues/2329)) ([a9839c3](https://github.com/Studio-Saelix/sencho/commit/a9839c35f0916d24d1bf396ae523a602d53e8fa5))
+* **recovery:** accept ordinary Compose alias reuse during rollback capture ([#2337](https://github.com/Studio-Saelix/sencho/issues/2337)) ([d5eb284](https://github.com/Studio-Saelix/sencho/commit/d5eb2849341bb71c199e424a83ae0719053b315a)), thanks @vasyl83
+* **recovery:** allow an admitted unowned container on a directory overwrite ([#2345](https://github.com/Studio-Saelix/sencho/issues/2345)) ([c06029e](https://github.com/Studio-Saelix/sencho/commit/c06029e3f9c02863b49375e791c8cc6b6299b192))
+* **stacks:** answer an over-cap compose file with a refusal ([#2342](https://github.com/Studio-Saelix/sencho/issues/2342)) ([5bb94d2](https://github.com/Studio-Saelix/sencho/commit/5bb94d2008c635d8f0c0b497aa664f2b698d1a38))
+* **stacks:** parse alias-heavy Compose files in Anatomy and services ([#2343](https://github.com/Studio-Saelix/sencho/issues/2343)) ([c002c79](https://github.com/Studio-Saelix/sencho/commit/c002c798af94ad5e5387c8cfd40291ab5a48ba87))
+* **stacks:** refuse an over-cap compose file in update-preview with a 4xx ([#2347](https://github.com/Studio-Saelix/sencho/issues/2347)) ([5f6459d](https://github.com/Studio-Saelix/sencho/commit/5f6459dfbb4b995e5346cd5534f52693f9742af6))
+* **updates:** stop routine self-image pin checks from starting helper containers ([#2324](https://github.com/Studio-Saelix/sencho/issues/2324)) ([6330d1f](https://github.com/Studio-Saelix/sencho/commit/6330d1f7679b63e1059461776eb93504fc697986)), thanks @Crosis47
+
 ## [0.98.3](https://github.com/Studio-Saelix/sencho/compare/v0.98.2...v0.98.3) (2026-11-24)
 
 
