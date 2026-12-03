@@ -507,7 +507,11 @@ export async function renderStackModel(nodeId: number, stackName: string): Promi
 /** Known stack names on a node, for the dependent resolution. */
 export async function knownStacksFor(nodeId: number): Promise<string[]> {
   try {
-    return await FileSystemService.getInstance(nodeId).getStacks();
+    // `getStacks` swallows a listing failure as an empty list, which would make
+    // a node whose compose directory cannot be read look like a node with no
+    // stacks and let the dependent set narrow instead of failing closed. The
+    // strict read propagates that failure to the catch below.
+    return await FileSystemService.getInstance(nodeId).getStacksStrict();
   } catch (err) {
     // A node whose compose directory cannot be listed has an unknown dependent
     // set, which the caller treats as fail closed.

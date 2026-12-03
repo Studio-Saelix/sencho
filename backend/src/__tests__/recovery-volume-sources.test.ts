@@ -13,6 +13,7 @@ import fs from 'fs';
 import path from 'path';
 import type Docker from 'dockerode';
 import { errorMessageForLog } from '../utils/safeLog';
+import { FileSystemService } from '../services/FileSystemService';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 
 const renderResults = new Map<string, { rendered: string | null; stderr: string; timedOut: boolean }>();
@@ -249,6 +250,31 @@ describe('generation token and in-use observation', () => {
     expect(volumeSources.consistencyFromObservations(busy, idle)).toBe('crash_consistent_live');
     expect(volumeSources.consistencyFromObservations(null, idle)).toBe('unknown');
     expect(volumeSources.consistencyFromObservations(idle, null)).toBe('unknown');
+  });
+});
+
+describe('known stacks', () => {
+  it('fails closed when the compose directory cannot be listed', async () => {
+    // `getStacks` swallows this failure as an empty list, which would let the
+    // dependent set narrow. The strict listing must be the one recovery asks.
+    const swallowed = vi.spyOn(FileSystemService.prototype, 'getStacks').mockResolvedValue([]);
+    const strict = vi.spyOn(FileSystemService.prototype, 'getStacksStrict')
+      .mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+    try {
+      await expect(volumeSources.knownStacksFor(1)).rejects.toMatchObject({ errorClass: 'identity_unknown' });
+    } finally {
+      swallowed.mockRestore();
+      strict.mockRestore();
+    }
+  });
+
+  it('returns the stacks the strict listing found', async () => {
+    const strict = vi.spyOn(FileSystemService.prototype, 'getStacksStrict').mockResolvedValue(['stack-dir']);
+    try {
+      expect(await volumeSources.knownStacksFor(1)).toEqual(['stack-dir']);
+    } finally {
+      strict.mockRestore();
+    }
   });
 });
 
