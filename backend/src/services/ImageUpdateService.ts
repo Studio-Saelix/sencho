@@ -1854,7 +1854,11 @@ export class ImageUpdateService {
         // a file change and disagree with the model this check observed.
         const unattendedPolicy: StackUpdateUnattendedPolicy = { decision: 'skip', ineligible: [] };
 
-        if (checkable.length > 0 && failed.length === checkable.length) {
+        // All registry probes failing is a failed check only when the Compose
+        // evidence itself was readable. A detected Compose failure keeps the
+        // issue's partial contract even when every fallback probe also fails,
+        // and carries both reasons below.
+        if (!composeError && checkable.length > 0 && failed.length === checkable.length) {
             const failure = [failed[0].error ?? 'Update check failed', composeError]
                 .filter((reason): reason is string => !!reason)
                 .join(' ');
@@ -1899,9 +1903,9 @@ export class ImageUpdateService {
             }))
             : undefined;
 
-        const committed = await this.withStackWriteLock(nodeId, stackName, generation, async () => {
+        const committed = await this.withStackWriteLock(nodeId, stackName, generation, async (gen) => {
             db.upsertStackUpdateStatus(
-                nodeId, stackName, hasUpdate, checkedAt, checkStatus, lastError, services,
+                nodeId, stackName, hasUpdate, checkedAt, checkStatus, lastError, services, gen,
             );
             db.recordUnattendedPolicy(nodeId, stackName, unattendedPolicy);
         });

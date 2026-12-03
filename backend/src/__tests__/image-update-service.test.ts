@@ -938,6 +938,36 @@ services:
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
 
+  it('keeps a detected Compose failure partial when every registry probe also fails', async () => {
+    // A missing required env file makes the effective render fail while the
+    // root file still names an image. When that image's registry probe fails
+    // too, the check is incomplete for both reasons and must not collapse to
+    // "failed": the issue's contract for a detected Compose failure is partial
+    // with the prior update retained.
+    mockGetStacks.mockResolvedValue(['stackA']);
+    mockBuildEffectiveServiceModel.mockResolvedValue({
+      renderable: false,
+      code: 'effective_model_render_failed',
+      error: 'env file "missing.env" not found, so the effective model cannot be rendered.',
+    });
+    mockGetStackContent.mockResolvedValue(COMPOSE_ONE);
+    mockGetStackUpdateStatus.mockReturnValue({ stackA: true });
+    const service = ImageUpdateService.getInstance();
+    stubCheckImageByRef(service, {
+      'nginx:latest': { hasUpdate: false, error: 'Registry unreachable for registry-1.docker.io/library/nginx:latest' },
+    });
+
+    await (service as any).checkNode(1, fakeDb());
+
+    expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
+    const call = mockUpsertStackUpdateStatus.mock.calls[0];
+    expect(call.slice(0, 6)).toEqual([
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('missing.env'),
+    ]);
+    expect(call[5]).toContain('Registry unreachable');
+    expect(mockDispatchAlert).not.toHaveBeenCalled();
+  });
+
   it('treats a stack whose only image is not-checkable as ok, not failed', async () => {
     mockGetStacks.mockResolvedValue(['stackA']);
     mockGetStackContent.mockResolvedValue(COMPOSE_ONE);
@@ -1008,6 +1038,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
       1, 'stackA', true, expect.any(Number), 'partial',
       expect.stringContaining('could not read the Compose file'),
       undefined,
+      expect.any(Number),
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
     expect(mockDispatchAlert).not.toHaveBeenCalled();
@@ -1026,6 +1057,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
       1, 'stackA', false, expect.any(Number), 'partial',
       expect.stringContaining('could not read the Compose file'),
       undefined,
+      expect.any(Number),
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
@@ -1042,6 +1074,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
       1, 'stackA', false, expect.any(Number), 'partial',
       expect.stringContaining('could not parse the Compose file'),
       undefined,
+      expect.any(Number),
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
@@ -1065,11 +1098,13 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
       1, 'stackA', false, expect.any(Number), 'partial',
       expect.stringContaining('could not render the stack\'s effective Compose model'),
       undefined,
+      expect.any(Number),
     );
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', false, expect.any(Number), 'partial',
       expect.stringContaining('DATABASE_URL'),
       undefined,
+      expect.any(Number),
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
@@ -1094,11 +1129,13 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
       1, 'stackA', true, expect.any(Number), 'partial',
       expect.stringContaining('could not render the stack\'s effective Compose model'),
       undefined,
+      expect.any(Number),
     );
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', true, expect.any(Number), 'partial',
       expect.stringContaining('missing.env'),
       undefined,
+      expect.any(Number),
     );
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
@@ -1124,6 +1161,29 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
         lastError: expect.stringContaining('could not read the Compose file'),
       }),
     ]);
+  });
+
+  it('writes retained per-service evidence under the scan reservation generation', async () => {
+    // Retained evidence is still written by this scan, so it must carry this
+    // scan's generation. Writing it with the default kept generation zero,
+    // which a preview that started after the reservation could mistake for an
+    // older row and clear the newer commit.
+    mockGetStacks.mockResolvedValue(['stackA']);
+    mockGetStackContent.mockRejectedValue(new Error('Failed to read stack: stackA'));
+    mockGetStackUpdateStatus.mockReturnValue({ stackA: true });
+    mockGetStackServicesJson.mockReturnValue([
+      { service: 'app', image: 'nginx:latest', hasUpdate: true, checkStatus: 'ok', lastError: null },
+    ]);
+    const service = ImageUpdateService.getInstance();
+    const reserveSpy = vi.spyOn(service as any, 'reserveStackWriteGeneration')
+      .mockReturnValue(4242);
+    try {
+      await (service as any).checkNode(1, fakeDb());
+
+      expect(mockUpsertStackUpdateStatus.mock.calls[0][7]).toBe(4242);
+    } finally {
+      reserveSpy.mockRestore();
+    }
   });
 
   it('does not clear prior statuses when stack discovery fails', async () => {
