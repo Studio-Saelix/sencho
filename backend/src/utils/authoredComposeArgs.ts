@@ -143,7 +143,15 @@ async function readClaimedAreaEnv(
   if (path.resolve(realRoot, relative) !== realEnvPath) {
     throw new ProjectEnvFileRefusedError(`Stack root .env for stack "${stackName}" resolves outside the stack directory.`);
   }
-  const stat = await fsPromises.stat(realEnvPath);
+  let stat;
+  try {
+    stat = await fsPromises.stat(realEnvPath);
+  } catch (err) {
+    // The optional area .env was removed after realpath, so it is absent, not a
+    // reason to fail the render.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
   if (!stat.isFile()) {
     throw notRegularEnvFileError(`Stack root .env for stack "${stackName}" is not a regular file.`);
   }
@@ -173,6 +181,14 @@ function envResolvesOutsideError(stackName: string, file: string): ProjectEnvFil
   return new ProjectEnvFileRefusedError(
     `Project env file "${file}" for stack "${stackName}" resolves outside the stack directory. ` +
     `Update the project env file selection in the Environment tab.`
+  );
+}
+
+/** Refusal for a configured env file that is no longer present during validation. */
+function missingProjectEnvFileError(stackName: string, file: string): ProjectEnvFileRefusedError {
+  return new ProjectEnvFileRefusedError(
+    `Project env file "${file}" configured for stack "${stackName}" is missing. ` +
+    `Restore the file or update the project env file selection in the Environment tab.`
   );
 }
 
@@ -288,10 +304,7 @@ export async function authoredComposeEnvFileArgs(
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
           if (missingMode === 'skip') continue;
-          throw new ProjectEnvFileRefusedError(
-            `Project env file "${file}" configured for stack "${stackName}" is missing. ` +
-            `Restore the file or update the project env file selection in the Environment tab.`
-          );
+          throw missingProjectEnvFileError(stackName, file);
         }
         throw err;
       }
@@ -311,7 +324,19 @@ export async function authoredComposeEnvFileArgs(
           throw envResolvesOutsideError(stackName, file);
         }
       }
-      const stat = await fsPromises.stat(realEnvPath);
+      let stat;
+      try {
+        stat = await fsPromises.stat(realEnvPath);
+      } catch (err) {
+        // realpath resolved, then the selected file or one of its parents
+        // disappeared before the type check. That is the same stack property as
+        // a file already missing at realpath time, not a server fault.
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (missingMode === 'skip') continue;
+          throw missingProjectEnvFileError(stackName, file);
+        }
+        throw err;
+      }
       if (!stat.isFile()) {
         throw notRegularEnvFileError(
           `Project env file "${file}" configured for stack "${stackName}" is not a regular file. ` +

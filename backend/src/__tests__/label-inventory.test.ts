@@ -806,6 +806,28 @@ describe('GET /api/stacks/:stackName/label-inventory', () => {
     expect(res.body.renderable).toBe(false);
   });
 
+  it('returns the degraded inventory when the selected file disappears between realpath and stat', async () => {
+    writeStack('route5', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
+    selectProjectEnvFile('route5', 'qa.env');
+    const stat = fs.promises.stat.bind(fs.promises);
+    const disappeared = path.join(composeDir(), 'route5', 'qa.env');
+    const spy = vi.spyOn(fs.promises, 'stat').mockImplementation(async (file, options) => {
+      if (String(file) === disappeared) {
+        throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+      }
+      return stat(file, options);
+    });
+    stubDockerList([]);
+
+    try {
+      const res = await request(app).get('/api/stacks/route5/label-inventory').set('Cookie', authCookie);
+      expect(res.status).toBe(200);
+      expect(res.body.renderable).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('still returns 500 when the render fails for a reason other than a refused deploy spec', async () => {
     writeStack('route3', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
     vi.spyOn(ComposeService, 'getInstance').mockReturnValue({
