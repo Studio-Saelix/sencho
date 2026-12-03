@@ -436,6 +436,29 @@ describe('create point', () => {
       requestDigest: runner.sha256Digest(['create_point', 'other_volume']), transport: 'local', authorize: allowAll,
     })).rejects.toMatchObject({ errorClass: 'invalid_request' });
   });
+
+  it('answers a replay after the volume was removed instead of refusing it', async () => {
+    const fake = stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    await seedProtectableVolume();
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    const digest = runner.sha256Digest(['create_point', VOLUME]);
+    const first = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-gone',
+      requestDigest: digest, transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    // The caller removed the volume after the capture the first request admitted.
+    fake.volumes.delete(VOLUME);
+    const replay = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-gone',
+      requestDigest: digest, transport: 'local', authorize: allowAll,
+    });
+    expect(replay.replayed).toBe(true);
+    expect(replay.operation.id).toBe(first.operation.id);
+  });
 });
 
 describe('a capture while an overwrite of the volume is open', () => {
@@ -1178,6 +1201,49 @@ describe('repository provisioning', () => {
 });
 
 describe('verify', () => {
+  it('answers a replay after the point changed state instead of refusing it', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    const store = points.RecoveryPointStore.getInstance();
+    const point = store.begin({
+      kind: 'root',
+      storageId: seeded.storage.id,
+      expectedGenerationToken: 'token-1',
+      repositoryId: seeded.repositoryId,
+      trigger: 'manual',
+      actor: 'alice',
+      sourceOperationId: 'op-verify-replay',
+      sourceNodeKey: ENGINE_KEY,
+      engineId: 'restic',
+    });
+    store.finalize(point.id, {
+      status: 'succeeded',
+      evidence: { snapshotId: 'snap-replay', capture: { fileCount: 1, byteCount: 1, skippedCount: 0 }, exclusions: [], consistency: 'unknown' },
+    });
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    const request = {
+      nodeId,
+      pointId: point.id,
+      actor: 'alice',
+      idempotencyKey: 'verify-replay',
+      requestDigest: runner.sha256Digest(['verify_point', point.id, 'engine_check_metadata']),
+      transport: 'local' as const,
+      method: 'engine_check_metadata' as const,
+      authorize: allowAll,
+    };
+    const first = await service().admitVerify(request);
+    await service().whenIdleForTests();
+
+    // The point is gone before the retry: re-reading it would refuse the request
+    // the first attempt already admitted and ran.
+    recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_points WHERE id = ?').run(point.id);
+    const replay = await service().admitVerify(request);
+    expect(replay.replayed).toBe(true);
+    expect(replay.operation.id).toBe(first.operation.id);
+  });
+
   it('records a repository-wide result on every point of the repository', async () => {
     stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
     const seeded = await seedProtectableVolume();
