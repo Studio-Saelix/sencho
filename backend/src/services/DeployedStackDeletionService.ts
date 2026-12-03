@@ -256,9 +256,11 @@ export class DeployedStackDeletionService {
     if (dirProbe.kind === 'error') {
       return { ok: false, code: 'failed', error: dirProbe.error };
     }
-    // A stack directory that is already gone has nothing to tear down and no
-    // files to remove. It is an idempotent deletion, not a Compose failure.
-    let skipPhysical = dirProbe.kind === 'absent';
+    // A stack directory that is already gone has nothing for Compose to tear
+    // down. Its file removal is a no-op and the record still has to settle, so
+    // the physical phase runs but skips the Compose call.
+    const stackDirAbsent = dirProbe.kind === 'absent';
+    let skipPhysical = false;
     if (requiredBlueprintId != null) {
       if (dirProbe.kind === 'absent') {
         skipPhysical = true;
@@ -312,9 +314,11 @@ export class DeployedStackDeletionService {
 
     if (!skipPhysical) {
       try {
-        await ComposeService.getInstance(nodeId).downStack(stackName, {
-          removeVolumes: intent.prune_volumes_requested === 1,
-        });
+        if (!stackDirAbsent) {
+          await ComposeService.getInstance(nodeId).downStack(stackName, {
+            removeVolumes: intent.prune_volumes_requested === 1,
+          });
+        }
       } catch (downErr) {
         // A refusal is not a failed teardown: the stack still runs, so its
         // files and records must stay.
