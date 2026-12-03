@@ -1166,7 +1166,10 @@ class DockerController {
         const creationSeconds = volumeCreationSecond(vol.CreatedAt);
         if (creationSeconds === null) continue;
         if (!(creationSeconds < Math.floor(Date.now() / 1000))) continue;
-        if (listed.CreatedAt !== undefined && vol.CreatedAt !== listed.CreatedAt) continue;
+        // The first listing must carry the same timestamp. If it did not, the
+        // second one could describe a replacement.
+        if (volumeCreationSecond(listed.CreatedAt) === null) continue;
+        if (vol.CreatedAt !== listed.CreatedAt) continue;
         if (selfIdentity.isOwnVolume(vol.Name)) continue;
         if (isSecretVolumeRef(vol.Name, vol.Labels)) continue;
         if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) continue;

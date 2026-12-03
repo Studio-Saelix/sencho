@@ -216,6 +216,7 @@ export async function readComposeProjectIdentity(
       authoredFiles = splitEnvFileList(configuredComposeFiles).map((file) => path.resolve(projectDir, file));
     }
   }
+  const explicitFiles = authoredFiles.length > 0;
   if (authoredFiles.length === 0) {
     const discovered = await discoverAuthoredFiles(projectDir);
     if (discovered.unknown) return { project: null, unknown: true };
@@ -228,7 +229,12 @@ export async function readComposeProjectIdentity(
   for (const file of authoredFiles) {
     const read = await readComposeFile(file);
     if (read.kind === 'unknown') return { project: null, unknown: true };
-    if (read.kind === 'missing') continue;
+    if (read.kind === 'missing') {
+      // An explicitly named file that is gone is not an absent project: Compose
+      // cannot run it, so its identity is unknown.
+      if (explicitFiles) return { project: null, unknown: true };
+      continue;
+    }
     const document = read.document;
     if (!document || typeof document !== 'object' || Array.isArray(document)) continue;
     if (!('name' in document)) continue;
