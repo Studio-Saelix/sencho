@@ -28,7 +28,7 @@ import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../../helpers/
 import { sanitizeForLog } from '../../utils/safeLog';
 import { safeAxiosTransport } from '../../utils/outboundTarget';
 import { formatScopedStackActionsHeader } from '../../helpers/stackRouteAuth';
-import { relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../../helpers/remoteCapabilities';
+import { probeTargetCapability, relayNeedsTokenNarrowing } from '../../helpers/remoteCapabilities';
 import { API_TOKEN_ACTOR_ROLE_CAPABILITY } from '../CapabilityRegistry';
 import {
   PROXY_DEPLOY_ACTOR_HEADER,
@@ -440,16 +440,18 @@ async function restoreRemote(args: {
       failureClass: 'pre_mutation',
     };
   }
-  if (
-    relayNeedsTokenNarrowing(target.apiToken, args.role)
-    && !(await remoteAdvertisesCapability(args.nodeId, API_TOKEN_ACTOR_ROLE_CAPABILITY))
-  ) {
-    return {
-      ok: false,
-      code: 'RESTORE_NOT_SENT',
-      error: 'The owning node could not confirm it can limit its API token credential to this role. Upgrade it, or add it with a node token.',
-      failureClass: 'pre_mutation',
-    };
+  if (relayNeedsTokenNarrowing(target.apiToken, args.role)) {
+    const narrowing = await probeTargetCapability(target, API_TOKEN_ACTOR_ROLE_CAPABILITY);
+    if (narrowing.kind !== 'supported') {
+      return {
+        ok: false,
+        code: 'RESTORE_NOT_SENT',
+        error: narrowing.kind === 'unsupported'
+          ? 'The owning node cannot limit its API token credential to this role. Upgrade it, or add it with a node token.'
+          : 'Support for limiting the API token credential of the owning node could not be verified. Try again when the node answers.',
+        failureClass: 'pre_mutation',
+      };
+    }
   }
   const baseUrl = target.apiUrl.replace(/\/$/, '');
   const headers: Record<string, string> = {

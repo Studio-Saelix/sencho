@@ -21,7 +21,7 @@ import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
 import { isDebugEnabled } from '../utils/debug';
 import { API_TOKEN_ACTOR_ROLE_CAPABILITY, HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
-import { relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
+import { probeTargetCapability, relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
 
 import {
   consoleSessionPathForPathname,
@@ -408,11 +408,10 @@ export function attachUpgrade(
         if (!relay.ok) {
           return reject(socket, relay.status, relay.status === 401 ? 'Unauthorized' : 'Forbidden');
         }
-        if (
-          relayNeedsTokenNarrowing(target.apiToken, relay.role)
-          && !(await remoteAdvertisesCapability(nodeId, API_TOKEN_ACTOR_ROLE_CAPABILITY))
-        ) {
-          return reject(socket, 403, 'Forbidden');
+        if (relayNeedsTokenNarrowing(target.apiToken, relay.role)) {
+          const narrowing = await probeTargetCapability(target, API_TOKEN_ACTOR_ROLE_CAPABILITY);
+          if (narrowing.kind === 'unsupported') return reject(socket, 403, 'Forbidden');
+          if (narrowing.kind === 'unreachable') return reject(socket, 503, 'Service Unavailable');
         }
         await handleRemoteForwarder(req, socket, head, {
           pathname,

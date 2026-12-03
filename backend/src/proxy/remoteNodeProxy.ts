@@ -39,7 +39,7 @@ import {
 } from '../services/license-headers';
 import { LicenseService } from '../services/LicenseService';
 import { isProxyExemptPath } from '../helpers/proxyExemptPaths';
-import { probeRemoteCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
+import { probeRemoteCapability, probeTargetCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../helpers/remoteCapabilities';
 import { hubImageUpdateJsonParser } from '../middleware/jsonParser';
 import {
@@ -882,7 +882,8 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         // Covers every role this hop could relay for a non-admin, including a
         // node-level elevation granted further down.
         if (relayNeedsTokenNarrowing(target.apiToken, req.user?.role ?? 'viewer')) {
-          const narrowing = await probeRemoteCapability(req.nodeId, API_TOKEN_ACTOR_ROLE_CAPABILITY);
+          // Asked of `target`, the one this request will be sent to.
+          const narrowing = await probeTargetCapability(target, API_TOKEN_ACTOR_ROLE_CAPABILITY);
           if (narrowing.kind === 'unreachable') {
             sendProbeUnavailable(res, node.name, narrowing);
             return;

@@ -1,11 +1,13 @@
-import { NodeRegistry } from '../services/NodeRegistry';
+import { NodeRegistry, type ProxyTarget } from '../services/NodeRegistry';
 import {
   CROSS_NODE_RBAC_CAPABILITY,
+  probeRemoteMeta,
   type RemoteMetaProbe,
   type RemoteMetaTransportFailure,
 } from '../services/CapabilityRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
+import { canonicalNodeCredential } from './nodeCredential';
 import { sanitizeForLog } from '../utils/safeLog';
 
 // In-flight probes deduped per node+capability so concurrent checks for
@@ -57,7 +59,7 @@ export async function remoteAdvertisesCapability(nodeId: number, capability: str
  * relies on nothing.
  */
 export function relayNeedsTokenNarrowing(credential: string, actorRole: string | undefined): boolean {
-  return actorRole !== undefined && actorRole !== 'admin' && looksLikeApiToken(credential);
+  return actorRole !== undefined && actorRole !== 'admin' && looksLikeApiToken(canonicalNodeCredential(credential));
 }
 
 /**
@@ -93,13 +95,14 @@ export type RemoteCapabilityProbe =
  */
 const inFlightProbes = new Map<string, Promise<RemoteCapabilityProbe>>();
 
-async function runProbe(
-  nodeId: number,
+/** Turn one metadata read into the tri-state answer. `subject` identifies what was asked, for the log. */
+async function classifyProbe(
+  subject: string,
   capability: string,
-  abortSignal?: AbortSignal,
+  readMeta: () => Promise<RemoteMetaProbe>,
 ): Promise<RemoteCapabilityProbe> {
   try {
-    const probe = await NodeRegistry.getInstance().probeRemoteMeta(nodeId, abortSignal);
+    const probe = await readMeta();
     if (probe.kind !== 'ok') {
       return probe.kind === 'transport_failure'
         ? { kind: 'unreachable', detail: probe.kind, transport: probe.detail }
@@ -114,10 +117,28 @@ async function runProbe(
     // the delivery refusal matrix treats this as a no-attempt passthrough.
     console.warn(
       '[RemoteCapability] Could not probe capability for node; treating as unreachable:',
-      sanitizeForLog(nodeId),
+      sanitizeForLog(subject),
       sanitizeForLog(getErrorMessage(error, 'unknown')),
     );
     return { kind: 'unreachable', detail: 'transport_failure' };
+  }
+}
+
+function runProbe(nodeId: number, capability: string, abortSignal?: AbortSignal): Promise<RemoteCapabilityProbe> {
+  return classifyProbe(String(nodeId), capability, () => NodeRegistry.getInstance().probeRemoteMeta(nodeId, abortSignal));
+}
+
+/** Join the probe already in flight under `key`, or start one. */
+async function shareProbe(key: string, run: () => Promise<RemoteCapabilityProbe>): Promise<RemoteCapabilityProbe> {
+  const existing = inFlightProbes.get(key);
+  if (existing) return existing;
+
+  const probe = run();
+  inFlightProbes.set(key, probe);
+  try {
+    return await probe;
+  } finally {
+    inFlightProbes.delete(key);
   }
 }
 
@@ -141,16 +162,18 @@ export async function probeRemoteCapability(
   abortSignal?: AbortSignal,
 ): Promise<RemoteCapabilityProbe> {
   if (abortSignal) return runProbe(nodeId, capability, abortSignal);
+  return shareProbe(probeKey(nodeId, capability), () => runProbe(nodeId, capability));
+}
 
-  const key = probeKey(nodeId, capability);
-  const existing = inFlightProbes.get(key);
-  if (existing) return existing;
-
-  const probe = runProbe(nodeId, capability);
-  inFlightProbes.set(key, probe);
-  try {
-    return await probe;
-  } finally {
-    inFlightProbes.delete(key);
-  }
+/**
+ * The same question asked of the exact target a hop is bound to. The node record
+ * is not read again, so an edit made while a request is in flight cannot let an
+ * answer about one URL and credential authorize a hop to another, and concurrent
+ * probes share an answer only when their targets are identical.
+ */
+export function probeTargetCapability(target: ProxyTarget, capability: string): Promise<RemoteCapabilityProbe> {
+  const key = JSON.stringify([capability, target.apiUrl, target.apiToken, target.trustedLoopback]);
+  return shareProbe(key, () => classifyProbe(
+    'hop target', capability, () => probeRemoteMeta(target.apiUrl, target.apiToken, target.trustedLoopback),
+  ));
 }

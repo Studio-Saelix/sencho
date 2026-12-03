@@ -419,3 +419,205 @@ describe('a node with an API token credential that cannot apply the relayed role
     expect(olderRequests).toEqual([`POST /api/stacks/${STACK}/rollback`]);
   });
 });
+
+const OLDER = ['cross-node-rbac', 'scoped-stack-auth-evidence'];
+const CAPABLE = [...OLDER, 'api-token-actor-role'];
+
+interface StandIn {
+  url: string;
+  /** What reached the node besides its metadata. */
+  requests: string[];
+  authorizations: Array<string | undefined>;
+  metaCalls: number;
+}
+
+describe('what the hub verifies is the exact target of the hop', () => {
+  const servers: http.Server[] = [];
+  const stream = (nodeId: number) => `/ws/notifications?nodeId=${nodeId}`;
+
+  afterAll(async () => {
+    for (const each of servers) {
+      each.closeAllConnections();
+      await new Promise<void>((resolve) => each.close(() => resolve()));
+    }
+  });
+
+  /** A node stand-in. `onMeta` runs before each metadata answer and may delay it or turn it into a failure. */
+  async function standIn(
+    capabilities: string[], onMeta: (call: number) => void | Promise<void> | number = () => undefined,
+  ): Promise<StandIn> {
+    const node: StandIn = { url: '', requests: [], authorizations: [], metaCalls: 0 };
+    const answer = http.createServer(async (req, res) => {
+      if (req.url?.startsWith('/api/meta')) {
+        const status = await onMeta(++node.metaCalls);
+        res.writeHead(typeof status === 'number' ? status : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '0.98.4', capabilities }));
+        return;
+      }
+      node.requests.push(`${req.method} ${req.url}`);
+      node.authorizations.push(req.headers.authorization);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+    answer.on('upgrade', (req, socket) => {
+      node.requests.push(`UPGRADE ${req.url}`);
+      socket.end('HTTP/1.1 418 Reached\r\nConnection: close\r\n\r\n');
+    });
+    servers.push(answer);
+    await new Promise<void>((resolve) => answer.listen(0, '127.0.0.1', resolve));
+    node.url = `http://127.0.0.1:${(answer.address() as AddressInfo).port}`;
+    return node;
+  }
+
+  function addNode(url: string, credential: string): number {
+    return DatabaseService.getInstance().addNode({
+      name: `relay-exact-${++seq}`, type: 'remote', mode: 'proxy', compose_dir: '/tmp', is_default: false,
+      api_url: url, api_token: credential,
+    });
+  }
+
+  const point = (nodeId: number, url: string) => DatabaseService.getInstance().updateNode(nodeId, { api_url: url });
+
+  async function restore(nodeId: number, role: string) {
+    const { restoreTargetToGeneration } = await import('../services/gitops/rolloutRecovery');
+    return restoreTargetToGeneration({
+      app: {} as Parameters<typeof restoreTargetToGeneration>[0]['app'],
+      stackName: STACK, nodeId, generationId: 'generation', actor: 'relay-user', role, scopedActions: [],
+    });
+  }
+
+  function gate(): { opened: Promise<void>; open: () => void } {
+    let open: () => void = () => undefined;
+    const opened = new Promise<void>((resolve) => { open = resolve; });
+    return { opened, open };
+  }
+
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 150));
+  const until = async (done: () => boolean) => {
+    for (let tries = 0; !done(); tries += 1) {
+      if (tries > 200) throw new Error('condition never became true');
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  it('asks the target an HTTP request was bound to, even if the node is edited meanwhile', async () => {
+    const capable = await standIn(CAPABLE);
+    let nodeId = 0;
+    const older = await standIn(OLDER, (call) => { if (call === 1) point(nodeId, capable.url); });
+    nodeId = addNode(older.url, token('full-admin'));
+
+    const res = await relayed('get', READ, seedUser('viewer').session, nodeId);
+
+    expect(res.status).toBe(403);
+    expect(older.requests).toEqual([]);
+    expect(capable.requests).toEqual([]);
+  });
+
+  it('does not let an HTTP request share the answer about a previous target', async () => {
+    const held = gate();
+    const capable = await standIn(CAPABLE, (call) => (call === 2 ? held.opened : undefined));
+    const older = await standIn(OLDER);
+    const nodeId = addNode(capable.url, token('full-admin'));
+
+    const first = relayed('get', READ, seedUser('viewer').session, nodeId).then((res) => res.status);
+    await until(() => capable.metaCalls === 2);
+    point(nodeId, older.url);
+    const second = relayed('get', READ, seedUser('viewer').session, nodeId).then((res) => res.status);
+    await settle();
+    held.open();
+
+    expect(await second).toBe(403);
+    expect(await first).toBe(200);
+    expect(older.requests).toEqual([]);
+  });
+
+  it.each(['WebSocket', 'rollout restore'] as const)('does not let a %s share the answer about a previous target', async (kind) => {
+    const held = gate();
+    const capable = await standIn(CAPABLE, (call) => (call === 1 ? held.opened : undefined));
+    const older = await standIn(OLDER);
+    const nodeId = addNode(capable.url, token('full-admin'));
+
+    const first = upgradeStatus(seedUser('viewer').session, stream(nodeId));
+    await until(() => capable.metaCalls === 1);
+    point(nodeId, older.url);
+    const second: Promise<unknown> = kind === 'WebSocket'
+      ? upgradeStatus(seedUser('viewer').session, stream(nodeId))
+      : restore(nodeId, 'viewer').then((outcome) => outcome.ok);
+    await settle();
+    held.open();
+
+    expect(await second).toBe(kind === 'WebSocket' ? 403 : false);
+    expect(await first).toBe(418);
+    expect(older.requests).toEqual([]);
+  });
+
+  describe.each([' ', '\t', ' \t '])('a saved credential followed by %j', (padding) => {
+    /** Written around the storage normalization, as an earlier build could have saved it. */
+    async function olderWithSavedPadding(): Promise<{ node: StandIn; nodeId: number; credential: string }> {
+      const { CryptoService } = await import('../services/CryptoService');
+      const node = await standIn(OLDER);
+      const credential = token('full-admin');
+      const nodeId = addNode(node.url, credential);
+      DatabaseService.getInstance().getDb().prepare('UPDATE nodes SET api_token = ? WHERE id = ?')
+        .run(CryptoService.getInstance().encrypt(`${credential}${padding}`), nodeId);
+      return { node, nodeId, credential };
+    }
+
+    it('is still recognised as an API token on every transport', async () => {
+      const { node, nodeId } = await olderWithSavedPadding();
+      expect((await relayed('get', READ, seedUser('viewer').session, nodeId)).status).toBe(403);
+      expect(await upgradeStatus(seedUser('viewer').session, stream(nodeId))).toBe(403);
+      expect((await restore(nodeId, 'deployer')).ok).toBe(false);
+      expect(node.requests).toEqual([]);
+    });
+
+    it('goes on the wire in the form that was classified', async () => {
+      const { node, nodeId, credential } = await olderWithSavedPadding();
+      expect((await relayed('get', READ, seedUser('admin').session, nodeId)).status).toBe(200);
+      expect(node.authorizations).toEqual([`Bearer ${credential}`]);
+      expect(DatabaseService.getInstance().getNode(nodeId)?.api_token).toBe(credential);
+    });
+  });
+
+  it('classifies a credential in its wire form', async () => {
+    const { relayNeedsTokenNarrowing } = await import('../helpers/remoteCapabilities');
+    expect(relayNeedsTokenNarrowing(`${token('full-admin')} \t`, 'viewer')).toBe(true);
+  });
+
+  it('stores a new or rotated credential without surrounding whitespace', async () => {
+    const { CryptoService } = await import('../services/CryptoService');
+    const db = DatabaseService.getInstance();
+    const stored = (nodeId: number) => CryptoService.getInstance().decrypt(
+      (db.getDb().prepare('SELECT api_token FROM nodes WHERE id = ?').get(nodeId) as { api_token: string }).api_token,
+    );
+    const nodeId = addNode('http://127.0.0.1:1', ' first-credential \t');
+    expect(stored(nodeId)).toBe('first-credential');
+    db.updateNode(nodeId, { api_token: '\tsecond-credential ' });
+    expect(stored(nodeId)).toBe('second-credential');
+  });
+
+  describe('when support cannot be verified', () => {
+    it('answers HTTP as an unanswered node, not as an old one', async () => {
+      const node = await standIn(CAPABLE, (call) => (call > 1 ? 500 : undefined));
+      const res = await relayed('get', READ, seedUser('viewer').session, addNode(node.url, token('full-admin')));
+      expect(res.status).toBe(503);
+      expect(res.body.error).not.toMatch(/Upgrade/);
+      expect(node.requests).toEqual([]);
+    });
+
+    it('answers a WebSocket with service unavailable', async () => {
+      const node = await standIn(CAPABLE, () => 500);
+      expect(await upgradeStatus(seedUser('viewer').session, stream(addNode(node.url, token('full-admin'))))).toBe(503);
+      expect(node.requests).toEqual([]);
+    });
+
+    it('tells a rollout restore it could not verify, without asking for an upgrade', async () => {
+      const node = await standIn(CAPABLE, () => 500);
+      const outcome = await restore(addNode(node.url, token('full-admin')), 'viewer');
+      expect(outcome).toMatchObject({ ok: false, code: 'RESTORE_NOT_SENT', failureClass: 'pre_mutation' });
+      expect(outcome.ok === false && outcome.error).toMatch(/could not be verified/);
+      expect(outcome.ok === false && outcome.error).not.toMatch(/Upgrade/);
+      expect(node.requests).toEqual([]);
+    });
+  });
+});
