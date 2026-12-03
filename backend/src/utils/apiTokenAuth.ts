@@ -3,6 +3,7 @@ import {
   API_TOKEN_SCOPES,
   API_TOKEN_SCOPE_TO_ROLE,
   DatabaseService,
+  isUserRole,
   type ApiToken,
   type UserRole,
 } from '../services/DatabaseService';
@@ -45,7 +46,7 @@ export function validateApiToken(token: string): ApiTokenValidation {
 
 export type ApiTokenPrincipal =
   | { ok: true; subject: PermissionSubject }
-  | { ok: false; reason: 'owner-missing' | 'owner-role' };
+  | { ok: false; reason: 'owner-missing' | 'owner-role' | 'actor-role' };
 
 /**
  * Who a validated API token acts as, and with which role. The role is the
@@ -53,12 +54,21 @@ export type ApiTokenPrincipal =
  * never carries more than either. Refused when the owner no longer exists, or
  * when neither role contains the other. Every transport that accepts a token
  * resolves it here; callers surface the same 401 as for an invalid token.
+ *
+ * `actorRole` is the raw actor role header of the request. A hub whose node
+ * credential is a token names there the user it relays, and that role narrows
+ * the token further under the same rule. It needs no trust of its own because it
+ * can only take authority away; an unrecognised value is refused.
  */
-export function resolveApiTokenPrincipal(token: ApiToken): ApiTokenPrincipal {
+export function resolveApiTokenPrincipal(token: ApiToken, actorRole?: string | string[]): ApiTokenPrincipal {
   const owner = DatabaseService.getInstance().getUserById(token.user_id);
   if (!owner) return { ok: false, reason: 'owner-missing' };
-  const role = narrowerRole(API_TOKEN_SCOPE_TO_ROLE[token.scope], owner.role as UserRole);
+  let role = narrowerRole(API_TOKEN_SCOPE_TO_ROLE[token.scope], owner.role as UserRole);
   if (!role) return { ok: false, reason: 'owner-role' };
+  if (actorRole !== undefined) {
+    role = isUserRole(actorRole) ? narrowerRole(role, actorRole) : null;
+    if (!role) return { ok: false, reason: 'actor-role' };
+  }
   return { ok: true, subject: { username: owner.username, role, userId: owner.id, apiToken: true } };
 }
 
