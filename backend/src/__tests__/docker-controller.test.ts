@@ -890,7 +890,25 @@ describe('DockerController - pruneDanglingImages', () => {
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-dangling');
+    // A candidate that gained a tag after the listing must not lose it.
+    expect(removeFn).toHaveBeenCalledWith({ force: false });
     expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
+  });
+
+  it('reports a failed enumerated prune instead of success', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-rejected', RepoTags: [], Containers: 0 },
+    ]);
+    mockDocker.df
+      .mockResolvedValueOnce({ LayersSize: 5000 })
+      .mockResolvedValueOnce({ LayersSize: 5000 });
+    const removeFn = vi.fn().mockRejectedValue(new Error('removal refused'));
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.pruneDanglingImages();
+
+    expect(result.success).toBe(false);
   });
 });
 
@@ -915,6 +933,7 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
+    expect(removeFn).toHaveBeenCalledWith({ force: false });
     expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
   });
 
@@ -936,6 +955,7 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
+    expect(removeFn).toHaveBeenCalledWith({ force: false });
     expect(result).toEqual({ success: true, reclaimedBytes: 1000 });
   });
 
@@ -956,6 +976,7 @@ describe('DockerController - prune holds (isImageHeld)', () => {
 
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
+    expect(removeFn).toHaveBeenCalledWith({ force: false });
     expect(result.success).toBe(true);
   });
 
