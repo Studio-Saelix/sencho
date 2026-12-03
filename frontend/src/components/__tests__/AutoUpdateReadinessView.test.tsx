@@ -1404,6 +1404,69 @@ describe('AutoUpdateReadinessView check-failed advisory', () => {
     expect(screen.getByText(/could not parse the Compose file/)).toBeInTheDocument();
   });
 
+  it('keeps a confirmed update visible when another image on the stack is partial', async () => {
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') {
+        return Promise.resolve({ ok: true, json: async () => ({ '1': { web: true } }) });
+      }
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '1': {
+              web: {
+                hasUpdate: true,
+                checkStatus: 'partial',
+                lastError: 'Registry unreachable for ghcr.io/acme/api:latest',
+                checkedAt: 1,
+                services: [
+                  { service: 'web', image: 'web:1', hasUpdate: true, checkStatus: 'ok', lastError: null },
+                  { service: 'api', image: 'api:1', hasUpdate: false, checkStatus: 'failed', lastError: 'Registry unreachable' },
+                ],
+              },
+            },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockImplementation((url: string) => {
+      if (String(url).includes('/update-preview')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            stack_name: 'web',
+            images: [{ service: 'web', image: 'web:1', current_tag: '1', next_tag: '2', has_update: true, semver_bump: 'patch', check_error: null }],
+            summary: {
+              has_update: true,
+              primary_image: 'web:1',
+              current_tag: '1',
+              next_tag: '2',
+              semver_bump: 'patch',
+              update_kind: 'tag',
+              blocked: false,
+              blocked_reason: null,
+              verification_failed: false,
+              verification_error: null,
+            },
+            rollback_target: null,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => null });
+    });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/could not be checked/i)).toBeInTheDocument();
+    expect(screen.getByText(/Registry unreachable for ghcr.io\/acme\/api:latest/)).toBeInTheDocument();
+    // The confirmed web update stays in the grid alongside the advisory.
+    expect(await screen.findByText('1 update pending')).toBeInTheDocument();
+    expect(screen.getAllByTestId('readiness-stack').some(el => el.textContent === 'web')).toBe(true);
+    expect(screen.queryByText(/Everything is up to date/)).toBeNull();
+  });
+
   it('keeps sticky has_update+failed stacks in the advisory, not the update card grid', async () => {
     mockedFetch.mockImplementation((url: string) => {
       if (url === '/image-updates/fleet') {

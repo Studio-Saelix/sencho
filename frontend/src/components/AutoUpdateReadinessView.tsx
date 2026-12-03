@@ -1403,11 +1403,13 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
       const fleetStatus = await statusRes.json() as FleetUpdateResponse;
       setReachableNodeCount(Object.keys(fleetStatus).length);
 
-      // Local-node check failures: surfaced separately because the fleet map is
-      // boolean and the card grid only lists stacks with a confirmed update.
-      // Sticky has_update during a failed check is not a verified rebuild, so those
-      // stacks stay in the advisory only.
-      let incompleteLocalStacks = new Set<string>();
+      // Local-node incomplete checks: surfaced separately because the fleet map
+      // is boolean and the card grid only lists stacks with a confirmed update.
+      // A partial check that confirmed an update on one service still belongs
+      // in the grid; only partials with no confirmed service result, and failed
+      // checks, stay in the advisory alone.
+      let hiddenLocalStacks = new Set<string>();
+      const confirmedLocalPartialStacks = new Set<string>();
       // The policy decision is evaluated by the instance that owns the stack
       // and persisted with its row, so the same view can show it for local,
       // proxy and Pilot nodes that advertise the inspect capability.
@@ -1423,7 +1425,15 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
           .filter(([, info]) => info.checkStatus === 'failed' || info.checkStatus === 'partial')
           .map(([stack, info]) => ({ stack, reason: info.lastError }))
           .sort((a, b) => a.stack.localeCompare(b.stack));
-        incompleteLocalStacks = new Set(failures.map(f => f.stack));
+        for (const [stack, info] of Object.entries(localDetail)) {
+          if (info.checkStatus !== 'partial' || !info.hasUpdate) continue;
+          if ((info.services ?? []).some(service => service.checkStatus === 'ok' && service.hasUpdate)) {
+            confirmedLocalPartialStacks.add(stack);
+          }
+        }
+        hiddenLocalStacks = new Set(failures
+          .map(f => f.stack)
+          .filter(stack => !confirmedLocalPartialStacks.has(stack)));
         // A node that does not record a decision (an older remote) shows no
         // note rather than an assumed allow.
         for (const [nodeIdStr, nodeDetail] of Object.entries(fleetDetail)) {
@@ -1476,9 +1486,18 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         const nodeId = Number(nodeIdStr);
         const node = currentNodes.find(n => n.id === nodeId);
         if (!node) continue;
-        const stacks = Object.entries(stackMap)
+        // The fleet map is confirmed-only, but a partial row can carry a
+        // confirmed service update. Include those from the detail response so
+        // the card stays visible beside the incomplete-check advisory.
+        const effectiveStackMap = node.type === 'local'
+          ? {
+            ...stackMap,
+            ...Object.fromEntries([...confirmedLocalPartialStacks].map(stack => [stack, true])),
+          }
+          : stackMap;
+        const stacks = Object.entries(effectiveStackMap)
           .filter(([stack, hasUpdate]) =>
-            hasUpdate && !(node.type === 'local' && incompleteLocalStacks.has(stack)),
+            hasUpdate && !(node.type === 'local' && hiddenLocalStacks.has(stack)),
           )
           .map(([stack]) => stack)
           .sort();

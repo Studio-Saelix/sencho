@@ -7493,22 +7493,26 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Confirmed-update projection for GET /api/image-updates and Fleet local
-     * aggregation. True only when has_update=1 and the latest check completed
-     * successfully (check_status='ok'). Partial/failed retained rows are false.
+     * aggregation. True when has_update=1 and either the latest check completed
+     * successfully (check_status='ok'), or a partial check confirmed an update
+     * on at least one service while another image result stayed incomplete.
+     * Failed checks and partial rows with only retained prior evidence are false.
      */
     public getConfirmedStackUpdateStatus(nodeId?: number): Record<string, boolean> {
         const rows = nodeId !== undefined
             ? this.db.prepare(
-                `SELECT stack_name, has_update, check_status FROM stack_update_status WHERE node_id = ?`
-            ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null }>
+                `SELECT stack_name, has_update, check_status, services_json FROM stack_update_status WHERE node_id = ?`
+            ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null; services_json: string | null }>
             : this.db.prepare(
-                `SELECT stack_name, has_update, check_status FROM stack_update_status`
-            ).all() as Array<{ stack_name: string; has_update: number; check_status: string | null }>;
+                `SELECT stack_name, has_update, check_status, services_json FROM stack_update_status`
+            ).all() as Array<{ stack_name: string; has_update: number; check_status: string | null; services_json: string | null }>;
         const result: Record<string, boolean> = {};
         for (const row of rows) {
-            // Match getNodeUpdateSummary / frontend isConfirmedImageUpdate:
-            // null check_status is treated as ok (legacy rows).
-            result[row.stack_name] = row.has_update === 1 && (row.check_status ?? 'ok') === 'ok';
+            // Null check_status is treated as ok (legacy rows).
+            const status = row.check_status ?? 'ok';
+            const confirmedThisScan = status === 'partial'
+                && parseServicesJson(row.services_json).some(service => service.checkStatus === 'ok' && service.hasUpdate);
+            result[row.stack_name] = row.has_update === 1 && (status === 'ok' || confirmedThisScan);
         }
         return result;
     }
@@ -7613,12 +7617,22 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public getNodeUpdateSummary(): Array<{ node_id: number; stacks_with_updates: number }> {
-        return this.db.prepare(
-            `SELECT node_id, SUM(has_update) as stacks_with_updates
+        const rows = this.db.prepare(
+            `SELECT node_id, check_status, services_json
              FROM stack_update_status
-             WHERE has_update = 1 AND COALESCE(check_status, 'ok') = 'ok'
-             GROUP BY node_id`
-        ).all() as Array<{ node_id: number; stacks_with_updates: number }>;
+             WHERE has_update = 1`
+        ).all() as Array<{ node_id: number; check_status: string | null; services_json: string | null }>;
+        const counts = new Map<number, number>();
+        for (const row of rows) {
+            const status = row.check_status ?? 'ok';
+            const confirmedThisScan = status === 'partial'
+                && parseServicesJson(row.services_json).some(service => service.checkStatus === 'ok' && service.hasUpdate);
+            if (status !== 'ok' && !confirmedThisScan) continue;
+            counts.set(row.node_id, (counts.get(row.node_id) ?? 0) + 1);
+        }
+        return [...counts]
+            .sort(([left], [right]) => left - right)
+            .map(([node_id, stacks_with_updates]) => ({ node_id, stacks_with_updates }));
     }
 
     public getNodeSchedulingSummary(): Array<{

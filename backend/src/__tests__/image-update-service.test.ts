@@ -14,7 +14,7 @@ const {
   mockRecordUnattendedPolicy,
   mockGetSystemState, mockSetSystemState, mockAddNotificationHistory,
   mockDispatchAlert, mockBroadcastEvent,
-  mockGetStacks, mockGetStackContent, mockGetEnvContent, mockEnvExists,
+  mockGetStacks, mockGetStacksStrict, mockGetStackContent, mockGetEnvContent, mockEnvExists,
   mockGetAllContainers, mockGetGlobalSettings, mockInspect,
   mockBuildEffectiveServiceModel,
   mockReadLabels,
@@ -35,6 +35,7 @@ const {
   mockDispatchAlert: vi.fn().mockResolvedValue({ persisted: true }),
   mockBroadcastEvent: vi.fn(),
   mockGetStacks: vi.fn().mockResolvedValue([]),
+  mockGetStacksStrict: vi.fn(),
   mockGetStackContent: vi.fn().mockResolvedValue(''),
   mockGetEnvContent: vi.fn().mockRejectedValue(new Error('no env')),
   mockEnvExists: vi.fn().mockResolvedValue(false),
@@ -57,6 +58,9 @@ const {
   // Git source lookup behind the stored multi-file deploy spec check.
   mockGetGitSource: vi.fn().mockReturnValue(undefined),
 }));
+
+// The scanner now requires a strict listing; existing fixtures set getStacks.
+mockGetStacksStrict.mockImplementation(() => mockGetStacks());
 
 vi.mock('../services/RegistryService', () => ({
   RegistryService: {
@@ -117,6 +121,16 @@ function labelsFor(services: Record<string, Partial<import('../helpers/senchoLab
   return { renderable: true as const, services: out, entries: [] };
 }
 
+/** A renderable effective model with the image each named service declares. */
+function renderableModel(refs: Record<string, string>) {
+  return {
+    renderable: true as const,
+    services: Object.entries(refs).map(([name, declaredImage]) => ({
+      name, declaredImage, hasBuild: false, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false,
+    })),
+  };
+}
+
 vi.mock('../services/NotificationService', () => ({
   NotificationService: {
     getInstance: () => ({
@@ -134,6 +148,7 @@ vi.mock('../services/FileSystemService', () => ({
   FileSystemService: {
     getInstance: () => ({
       getStacks: mockGetStacks,
+      getStacksStrict: mockGetStacksStrict,
       getStackContent: mockGetStackContent,
       getEnvContent: mockGetEnvContent,
       envExists: mockEnvExists,
@@ -456,10 +471,19 @@ services:
     mockGetAllContainers.mockResolvedValue([]);
     mockEnvExists.mockResolvedValue(false);
     mockGetAuthForRegistry.mockResolvedValue(null);
+    mockBuildEffectiveServiceModel.mockResolvedValue(renderableModel({
+      app: 'ghcr.io/linuxserver/radarr:latest',
+    }));
     mockInspect.mockResolvedValue({
       RepoDigests: [`ghcr.io/linuxserver/radarr@${LOCAL_DIGEST}`],
       Os: 'linux',
       Architecture: 'amd64',
+    });
+  });
+
+  afterEach(() => {
+    mockBuildEffectiveServiceModel.mockResolvedValue({
+      renderable: false, code: 'effective_model_render_failed', error: 'no model in test',
     });
   });
 
@@ -470,7 +494,9 @@ services:
 
     await (service as any).checkNode(1, fakeDb());
 
-    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(1, 'stackA', false, expect.any(Number), 'ok', null);
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', false, expect.any(Number), 'ok', null,
+    ]);
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
@@ -482,9 +508,9 @@ services:
 
     await (service as any).checkNode(1, fakeDb());
 
-    expect(mockRecordStackCheckFailure).toHaveBeenCalledWith(
+    expect(mockRecordStackCheckFailure.mock.calls[0].slice(0, 4)).toEqual([
       1, 'stackA', expect.stringContaining('Failed to classify remote manifest'), expect.any(Number),
-    );
+    ]);
     expect(mockUpsertStackUpdateStatus).not.toHaveBeenCalled();
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
@@ -702,6 +728,13 @@ services:
     mockGetStacks.mockResolvedValue(['stackA']);
     mockGetStackContent.mockResolvedValue(COMPOSE);
     mockGetAllContainers.mockResolvedValue([]);
+    mockBuildEffectiveServiceModel.mockResolvedValue(renderableModel({ app: 'nginx:latest' }));
+  });
+
+  afterEach(() => {
+    mockBuildEffectiveServiceModel.mockResolvedValue({
+      renderable: false, code: 'effective_model_render_failed', error: 'no model in test',
+    });
   });
 
   /**
@@ -726,7 +759,9 @@ services:
       'Stack "stackA" has image updates available.',
       { stackName: 'stackA', actor: 'system:image-update' },
     );
-    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(1, 'stackA', true, expect.any(Number), 'ok', null);
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', true, expect.any(Number), 'ok', null,
+    ]);
   });
 
   it('does not re-fire notification for a stack already known to have updates', async () => {
@@ -822,6 +857,14 @@ services:
     mockGetSystemState.mockReturnValue('1');
     mockGetAllContainers.mockResolvedValue([]);
     mockEnvExists.mockResolvedValue(false);
+    mockGetStackServicesJson.mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    mockBuildEffectiveServiceModel.mockResolvedValue({
+      renderable: false, code: 'effective_model_render_failed', error: 'no model in test',
+    });
+    mockGetStackServicesJson.mockReturnValue([]);
   });
 
   it('records a failure (preserving has_update) and does not notify when every image errors', async () => {
@@ -829,13 +872,16 @@ services:
     // fire a notification, and must not write has_update via the normal upsert.
     mockGetStacks.mockResolvedValue(['stackA']);
     mockGetStackContent.mockResolvedValue(COMPOSE_ONE);
+    mockBuildEffectiveServiceModel.mockResolvedValue(renderableModel({ app: 'nginx:latest' }));
     mockGetStackUpdateStatus.mockReturnValue({ stackA: true });
     const service = ImageUpdateService.getInstance();
     stubCheckImageByRef(service, { 'nginx:latest': { hasUpdate: false, error: 'Registry unreachable for registry-1.docker.io/library/nginx:latest' } });
 
     await (service as any).checkNode(1, fakeDb());
 
-    expect(mockRecordStackCheckFailure).toHaveBeenCalledWith(1, 'stackA', expect.stringContaining('Registry unreachable'), expect.any(Number));
+    expect(mockRecordStackCheckFailure.mock.calls[0].slice(0, 4)).toEqual([
+      1, 'stackA', expect.stringContaining('Registry unreachable'), expect.any(Number),
+    ]);
     expect(mockUpsertStackUpdateStatus).not.toHaveBeenCalled();
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
@@ -843,6 +889,9 @@ services:
   it('marks a stack partial (with a reason) when some images error but others resolve', async () => {
     mockGetStacks.mockResolvedValue(['stackA']);
     mockGetStackContent.mockResolvedValue(COMPOSE_TWO);
+    mockBuildEffectiveServiceModel.mockResolvedValue(renderableModel({
+      app: 'nginx:latest', db: 'postgres:15',
+    }));
     mockGetStackUpdateStatus.mockReturnValue({ stackA: false });
     const service = ImageUpdateService.getInstance();
     stubCheckImageByRef(service, {
@@ -852,7 +901,9 @@ services:
 
     await (service as any).checkNode(1, fakeDb());
 
-    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('Registry unreachable'));
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('Registry unreachable'),
+    ]);
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
     // A confirmed update on an ok image still notifies on the false->true transition.
     expect(mockDispatchAlert).toHaveBeenCalledTimes(1);
@@ -864,6 +915,13 @@ services:
     // known update (which would re-fire the notification when the image recovers).
     mockGetStacks.mockResolvedValue(['stackA']);
     mockGetStackContent.mockResolvedValue(COMPOSE_TWO);
+    mockBuildEffectiveServiceModel.mockResolvedValue(renderableModel({
+      app: 'nginx:latest', db: 'postgres:15',
+    }));
+    mockGetStackServicesJson.mockReturnValue([
+      { service: 'app', image: 'nginx:latest', hasUpdate: true, checkStatus: 'ok', lastError: null },
+      { service: 'db', image: 'postgres:15', hasUpdate: false, checkStatus: 'ok', lastError: null },
+    ]);
     mockGetStackUpdateStatus.mockReturnValue({ stackA: true });
     const service = ImageUpdateService.getInstance();
     stubCheckImageByRef(service, {
@@ -873,7 +931,9 @@ services:
 
     await (service as any).checkNode(1, fakeDb());
 
-    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('Registry unreachable'));
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('Registry unreachable'),
+    ]);
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
@@ -881,13 +941,16 @@ services:
   it('treats a stack whose only image is not-checkable as ok, not failed', async () => {
     mockGetStacks.mockResolvedValue(['stackA']);
     mockGetStackContent.mockResolvedValue(COMPOSE_ONE);
+    mockBuildEffectiveServiceModel.mockResolvedValue(renderableModel({ app: 'nginx:latest' }));
     mockGetStackUpdateStatus.mockReturnValue({ stackA: false });
     const service = ImageUpdateService.getInstance();
     stubCheckImageByRef(service, { 'nginx:latest': { hasUpdate: false, notCheckable: true } });
 
     await (service as any).checkNode(1, fakeDb());
 
-    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(1, 'stackA', false, expect.any(Number), 'ok', null);
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', false, expect.any(Number), 'ok', null,
+    ]);
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
 });
@@ -913,6 +976,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     mockGetAllContainers.mockResolvedValue([]);
     mockEnvExists.mockResolvedValue(false);
     mockGetGitSource.mockReturnValue(undefined);
+    mockGetStackServicesJson.mockReturnValue([]);
     mockBuildEffectiveServiceModel.mockResolvedValue({
       renderable: false, code: 'effective_model_render_failed', error: 'no model in test',
     });
@@ -926,6 +990,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     mockEnvExists.mockResolvedValue(false);
     mockGetAllContainers.mockResolvedValue([]);
     mockGetGitSource.mockReturnValue(undefined);
+    mockGetStackServicesJson.mockReturnValue([]);
     mockBuildEffectiveServiceModel.mockResolvedValue({
       renderable: false, code: 'effective_model_render_failed', error: 'no model in test',
     });
@@ -942,7 +1007,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', true, expect.any(Number), 'partial',
       expect.stringContaining('could not read the Compose file'),
-      undefined, expect.any(Number), expect.objectContaining({ decision: 'skip' }),
+      undefined,
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
     expect(mockDispatchAlert).not.toHaveBeenCalled();
@@ -960,7 +1025,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', false, expect.any(Number), 'partial',
       expect.stringContaining('could not read the Compose file'),
-      undefined, expect.any(Number), expect.objectContaining({ decision: 'skip' }),
+      undefined,
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
@@ -976,7 +1041,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', false, expect.any(Number), 'partial',
       expect.stringContaining('could not parse the Compose file'),
-      undefined, expect.any(Number), expect.objectContaining({ decision: 'skip' }),
+      undefined,
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
@@ -998,15 +1063,160 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     expect(mockGetStackContent).not.toHaveBeenCalled();
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', false, expect.any(Number), 'partial',
-      expect.stringContaining('could not render the stack\'s Compose spec'),
-      undefined, expect.any(Number), expect.objectContaining({ decision: 'skip' }),
+      expect.stringContaining('could not render the stack\'s effective Compose model'),
+      undefined,
     );
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', false, expect.any(Number), 'partial',
       expect.stringContaining('DATABASE_URL'),
-      undefined, expect.any(Number), expect.objectContaining({ decision: 'skip' }),
+      undefined,
     );
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
+  });
+
+  it('treats a parseable root as incomplete when the effective render fails', async () => {
+    mockGetStacks.mockResolvedValue(['stackA']);
+    mockBuildEffectiveServiceModel.mockResolvedValue({
+      renderable: false,
+      code: 'effective_model_render_failed',
+      error: 'env file "missing.env" not found, so the effective model cannot be rendered.',
+    });
+    mockGetStackContent.mockResolvedValue('services:\n  app:\n    image: nginx:latest\n');
+    mockGetStackUpdateStatus.mockReturnValue({ stackA: true });
+    const service = ImageUpdateService.getInstance();
+    const checkImage = vi.fn().mockResolvedValue({ hasUpdate: false, checkStatus: 'ok' });
+    (service as any).checkImage = checkImage;
+
+    await (service as any).checkNode(1, fakeDb());
+
+    expect(checkImage).toHaveBeenCalledWith(expect.anything(), 'nginx:latest');
+    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
+      1, 'stackA', true, expect.any(Number), 'partial',
+      expect.stringContaining('could not render the stack\'s effective Compose model'),
+      undefined,
+    );
+    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
+      1, 'stackA', true, expect.any(Number), 'partial',
+      expect.stringContaining('missing.env'),
+      undefined,
+    );
+    expect(mockDispatchAlert).not.toHaveBeenCalled();
+  });
+
+  it('marks retained per-service evidence partial when Compose is unavailable', async () => {
+    mockGetStacks.mockResolvedValue(['stackA']);
+    mockGetStackContent.mockRejectedValue(new Error('Failed to read stack: stackA'));
+    mockGetStackUpdateStatus.mockReturnValue({ stackA: true });
+    mockGetStackServicesJson.mockReturnValue([
+      { service: 'app', image: 'nginx:latest', hasUpdate: true, checkStatus: 'ok', lastError: null },
+    ]);
+    const service = ImageUpdateService.getInstance();
+
+    await (service as any).checkNode(1, fakeDb());
+
+    const services = mockUpsertStackUpdateStatus.mock.calls[0][6] as Array<Record<string, unknown>>;
+    expect(services).toEqual([
+      expect.objectContaining({
+        service: 'app',
+        image: 'nginx:latest',
+        hasUpdate: true,
+        checkStatus: 'partial',
+        lastError: expect.stringContaining('could not read the Compose file'),
+      }),
+    ]);
+  });
+
+  it('does not clear prior statuses when stack discovery fails', async () => {
+    mockGetStackUpdateStatus.mockReturnValue({ stackA: true });
+    mockGetStacksStrict.mockRejectedValueOnce(new Error('EACCES: compose directory unreadable'));
+    const service = ImageUpdateService.getInstance();
+
+    await expect((service as any).checkNode(1, fakeDb())).rejects.toThrow('EACCES');
+
+    expect(mockUpsertStackUpdateStatus).not.toHaveBeenCalled();
+    expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
+    expect(mockClearStackUpdateStatus).not.toHaveBeenCalled();
+  });
+});
+
+// ── Effective image roster ─────────────────────────────────────────────
+
+describe('ImageUpdateService - effective image roster', () => {
+  const fakeDb = () => ({
+    getStackUpdateStatus: mockGetStackUpdateStatus,
+    upsertStackUpdateStatus: mockUpsertStackUpdateStatus,
+    clearStackUpdateStatus: mockClearStackUpdateStatus,
+    recordStackCheckFailure: mockRecordStackCheckFailure,
+    recordUnattendedPolicy: mockRecordUnattendedPolicy,
+    getSystemState: mockGetSystemState,
+    setSystemState: mockSetSystemState,
+    addNotificationHistory: mockAddNotificationHistory,
+  });
+
+  function modelServices(refs: Record<string, string>) {
+    return {
+      renderable: true as const,
+      services: Object.entries(refs).map(([name, declaredImage]) => ({
+        name, declaredImage, hasBuild: false, expectedReplicas: 1, dependsOn: [], hasHealthcheck: false,
+      })),
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    (ImageUpdateService as any).instance = undefined;
+    mockGetSystemState.mockReturnValue('1');
+    mockGetAllContainers.mockResolvedValue([]);
+    mockEnvExists.mockResolvedValue(false);
+    mockGetGitSource.mockReturnValue(undefined);
+    mockGetStackServicesJson.mockReturnValue([]);
+    mockGetStackUpdateStatus.mockReturnValue({});
+  });
+
+  afterEach(() => {
+    mockGetStacks.mockResolvedValue([]);
+    mockGetStackContent.mockResolvedValue('');
+    mockGetStackUpdateStatus.mockReturnValue({});
+    mockGetStackServicesJson.mockReturnValue([]);
+    mockBuildEffectiveServiceModel.mockResolvedValue({
+      renderable: false, code: 'effective_model_render_failed', error: 'no model in test',
+    });
+  });
+
+  it('checks the root and included images when the render succeeds on a mixed root', async () => {
+    mockGetStacks.mockResolvedValue(['stackA']);
+    mockBuildEffectiveServiceModel.mockResolvedValue(modelServices({
+      root: 'root:latest', included: 'included:latest',
+    }));
+    mockGetStackContent.mockResolvedValue(
+      'services:\n  root:\n    image: root:latest\ninclude:\n  - included.yml\n',
+    );
+    const service = ImageUpdateService.getInstance();
+    const checkImage = vi.fn().mockResolvedValue({ hasUpdate: false, checkStatus: 'ok' });
+    (service as any).checkImage = checkImage;
+
+    await (service as any).checkNode(1, fakeDb());
+
+    expect(checkImage.mock.calls.map(call => call[1]).sort()).toEqual(['included:latest', 'root:latest']);
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', false, expect.any(Number), 'ok', null,
+    ]);
+  });
+
+  it('checks included images when the root has no services of its own', async () => {
+    mockGetStacks.mockResolvedValue(['stackA']);
+    mockBuildEffectiveServiceModel.mockResolvedValue(modelServices({ included: 'included:latest' }));
+    mockGetStackContent.mockResolvedValue('include:\n  - included.yml\n');
+    const service = ImageUpdateService.getInstance();
+    const checkImage = vi.fn().mockResolvedValue({ hasUpdate: false, checkStatus: 'ok' });
+    (service as any).checkImage = checkImage;
+
+    await (service as any).checkNode(1, fakeDb());
+
+    expect(checkImage.mock.calls.map(call => call[1])).toEqual(['included:latest']);
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', false, expect.any(Number), 'ok', null,
+    ]);
   });
 });
 
@@ -1942,8 +2152,11 @@ services:
 
     await (service as any).checkNode(1, fakeDb());
 
-    // Legacy path never passes a services/generation payload.
-    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(1, 'stackA', true, expect.any(Number), 'ok', null);
+    // A parsed root does not make a failed effective render clean. The legacy
+    // tally still checks the root images, but the row must stay partial.
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('render failed'),
+    ]);
     // The model could not render, so the policy fails closed instead of keeping
     // an older "allow" the row may carry.
     expect(mockRecordUnattendedPolicy).toHaveBeenCalledWith(1, 'stackA', { decision: 'skip', ineligible: [] });
@@ -2664,7 +2877,9 @@ services:
     await (service as any).checkNode(1, fakeDb());
 
     expect(checkImage.mock.calls.map(call => call[1]).sort()).toEqual(['web:latest', 'worker:latest']);
-    expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(1, 'stackA', true, expect.any(Number), 'ok', null);
+    expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('render failed'),
+    ]);
   });
 
   it('skips a checks-off service image on a stack recheck, rendering once', async () => {

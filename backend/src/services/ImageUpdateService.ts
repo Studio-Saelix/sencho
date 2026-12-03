@@ -359,13 +359,14 @@ function hasAppliedMultiFileSpec(stackName: string): boolean {
 }
 
 /**
- * A stored deploy spec has no valid single-file fallback: the effective model
- * is the only source for its images. When that render fails the check is
- * incomplete, and the reason must say so instead of looking like a clean stack.
+ * The effective render is the authoritative Compose evidence, including
+ * included files, overrides and render-time validation. When it fails the check
+ * is incomplete even if the root file still parses, and the reason must say so
+ * instead of looking like a clean stack.
  */
-function composeSpecRenderFailedError(detail: string | undefined): string {
+function composeRenderFailedError(detail: string | undefined): string {
     const reason = detail?.trim();
-    const base = "Sencho could not render the stack's Compose spec, so the image update check is incomplete.";
+    const base = "Sencho could not render the stack's effective Compose model, so the image update check is incomplete.";
     return reason ? `${base} ${reason}` : `${base} Check the Compose files and env values, then re-run the check.`;
 }
 
@@ -1068,8 +1069,11 @@ export class ImageUpdateService {
         const fs = FileSystemService.getInstance(nodeId);
         const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
 
-        // Phase 1: Filesystem discovery (all stacks with compose files)
-        const stacks = await withTimeout(fs.getStacks(), ImageUpdateService.SOCKET_TIMEOUT_MS, 'getStacks');
+        // Phase 1: Filesystem discovery (all stacks with compose files). Strict
+        // listing matters here: this scan prunes rows for stacks it did not see,
+        // so a collapsed read failure must stop the scan instead of looking like
+        // every stack was deleted.
+        const stacks = await withTimeout(fs.getStacksStrict(), ImageUpdateService.SOCKET_TIMEOUT_MS, 'getStacksStrict');
         const stackImages = new Map<string, Set<string>>();
         for (const name of stacks) stackImages.set(name, new Set());
 
@@ -1087,24 +1091,25 @@ export class ImageUpdateService {
         }
 
         // Phase 2: one effective-model render per stack (services, image refs,
-        // detection labels and update policy all come from it), then the image
-        // refs: the effective model for multi-file / context-dir Git stacks so
-        // override-only images are captured, the root compose file otherwise.
+        // detection labels and update policy all come from it). A successful
+        // render is the authoritative image roster: it includes root services,
+        // includes, overrides and interpolated names. Only a failed render falls
+        // back to the root file, and that fallback cannot make the check clean.
         const stackFacts = new Map<string, EffectiveStackFacts>();
-        /** Compose read/parse failures by stack, carried into the check status as partial. */
+        /** Compose read/parse/render failures by stack, carried into the check status as partial. */
         const stackComposeErrors = new Map<string, string>();
         for (const stackName of stacks) {
             const facts = await readEffectiveStackFacts(nodeId, stackName);
             stackFacts.set(stackName, facts);
-            const multiFileSpec = hasAppliedMultiFileSpec(stackName);
-            if (multiFileSpec) {
-                if (facts.model.renderable) {
-                    this.addDeclaredModelImages(stackName, facts.model.services, stackImages);
-                } else {
-                    // A stored multi-file spec has no safe root-file fallback:
-                    // the render failure is the only evidence this check has.
-                    stackComposeErrors.set(stackName, composeSpecRenderFailedError(facts.model.error));
-                }
+            if (facts.model.renderable) {
+                this.addDeclaredModelImages(stackName, facts.model.services, stackImages);
+                continue;
+            }
+            const renderError = composeRenderFailedError(facts.model.error);
+            if (hasAppliedMultiFileSpec(stackName)) {
+                // A stored multi-file spec has no safe root-file fallback:
+                // the render failure is the only evidence this check has.
+                stackComposeErrors.set(stackName, renderError);
                 continue;
             }
             try {
@@ -1129,28 +1134,20 @@ export class ImageUpdateService {
 
                 const parsed = parseComposeServiceImages(content, merged);
                 if (parsed.error) {
-                    if (facts.model.renderable) {
-                        // The effective render is authoritative and may resolve
-                        // an include the root file does not spell out. Use its
-                        // declared images rather than treating the stack as
-                        // unreadable.
-                        this.addDeclaredModelImages(stackName, facts.model.services, stackImages);
-                    } else {
-                        stackComposeErrors.set(stackName, parsed.error);
-                    }
+                    stackComposeErrors.set(stackName, parsed.error);
                     continue;
                 }
                 for (const entry of parsed.images) {
                     stackImages.get(stackName)?.add(entry.image);
                 }
+                // A parseable root does not prove Compose can render it: a
+                // missing env_file, include or semantic error still makes this
+                // check incomplete. Any images that did resolve are checked, so
+                // a confirmed update is preserved, but the row cannot be ok.
+                stackComposeErrors.set(stackName, renderError);
             } catch (e) {
-                if (facts.model.renderable) {
-                    this.addDeclaredModelImages(stackName, facts.model.services, stackImages);
-                    console.warn(`[ImageUpdateService] Root compose read failed for "${stackName}"; using the rendered model's images:`, e);
-                } else {
-                    stackComposeErrors.set(stackName, COMPOSE_READ_FAILED_ERROR);
-                    console.warn(`[ImageUpdateService] Could not read compose for "${stackName}":`, e);
-                }
+                stackComposeErrors.set(stackName, COMPOSE_READ_FAILED_ERROR);
+                console.warn(`[ImageUpdateService] Could not read compose for "${stackName}":`, e);
             }
         }
 
@@ -1809,29 +1806,6 @@ export class ImageUpdateService {
         generation: number,
     ): Promise<{ hasUpdate: boolean; notifyMessage: string; committed: boolean }> {
         const model = facts?.model;
-        if (composeError) {
-            // The requested Compose evidence never arrived, so no image tally
-            // can prove the stack clean. Keep the previous update state (as
-            // every partial check does) and record the reason operators need.
-            const confirmedHasUpdate = Array.from(images)
-                .map((img) => imageUpdateMap.get(img))
-                .some((r) => !!r && normalizeImageCheckStatus(r) === 'ok' && r.hasUpdate === true);
-            const hasUpdate = previousState[stackName] === true || confirmedHasUpdate;
-            const unattendedPolicy: StackUpdateUnattendedPolicy = facts && model?.renderable
-                ? (this.unattendedPolicyForStatus(nodeId, stackName, facts) ?? { decision: 'skip', ineligible: [] })
-                : { decision: 'skip', ineligible: [] };
-            const committed = await this.withStackWriteLock(nodeId, stackName, generation, async (gen) => {
-                db.upsertStackUpdateStatus(
-                    nodeId, stackName, hasUpdate, checkedAt, 'partial', composeError, undefined, gen,
-                    unattendedPolicy,
-                );
-            });
-            return {
-                hasUpdate,
-                notifyMessage: buildAvailabilityNotifyMessage(stackName, []),
-                committed,
-            };
-        }
         if (facts && model?.renderable) {
             const priorByService = new Map(
                 DatabaseService.getInstance().getStackServicesJson(nodeId, stackName).map((s) => [s.service, s]),
@@ -1881,10 +1855,11 @@ export class ImageUpdateService {
         const unattendedPolicy: StackUpdateUnattendedPolicy = { decision: 'skip', ineligible: [] };
 
         if (checkable.length > 0 && failed.length === checkable.length) {
+            const failure = [failed[0].error ?? 'Update check failed', composeError]
+                .filter((reason): reason is string => !!reason)
+                .join(' ');
             const committed = await this.withStackWriteLock(nodeId, stackName, generation, async () => {
-                db.recordStackCheckFailure(
-                    nodeId, stackName, failed[0].error ?? 'Update check failed', checkedAt,
-                );
+                db.recordStackCheckFailure(nodeId, stackName, failure, checkedAt);
                 db.recordUnattendedPolicy(nodeId, stackName, unattendedPolicy);
             });
             return {
@@ -1894,16 +1869,40 @@ export class ImageUpdateService {
             };
         }
 
-        const checkStatus: StackCheckStatus =
+        let checkStatus: StackCheckStatus =
             failed.length > 0 || partial.length > 0 ? 'partial' : 'ok';
         const uncertain = [...partial, ...failed];
-        const lastError = uncertain.length > 0 ? (uncertain[0].error ?? null) : null;
+        let lastError = uncertain.length > 0 ? (uncertain[0].error ?? null) : null;
+        // A failed effective render is incomplete even when the root file parsed
+        // and every image it named resolved. Keep the image reason when there is
+        // one, and always carry the render reason that made the check partial.
+        if (composeError) {
+            if (checkStatus === 'ok') {
+                checkStatus = 'partial';
+                lastError = composeError;
+            } else if (lastError !== composeError) {
+                lastError = lastError ? `${composeError} ${lastError}` : composeError;
+            }
+        }
         const hasUpdate = checkStatus === 'partial'
             ? (confirmedHasUpdate || previousState[stackName] === true)
             : confirmedHasUpdate;
+        // Prior per-service evidence is retained for display, but a render
+        // failure means this scan did not confirm it; keep it from reading as a
+        // clean service result that readiness or Security could act on.
+        const priorServices = composeError
+            ? DatabaseService.getInstance().getStackServicesJson(nodeId, stackName)
+            : [];
+        const services = composeError && priorServices.length > 0
+            ? priorServices.map(service => ({
+                ...service, checkStatus: 'partial' as const, lastError: composeError,
+            }))
+            : undefined;
 
         const committed = await this.withStackWriteLock(nodeId, stackName, generation, async () => {
-            db.upsertStackUpdateStatus(nodeId, stackName, hasUpdate, checkedAt, checkStatus, lastError);
+            db.upsertStackUpdateStatus(
+                nodeId, stackName, hasUpdate, checkedAt, checkStatus, lastError, services,
+            );
             db.recordUnattendedPolicy(nodeId, stackName, unattendedPolicy);
         });
 
