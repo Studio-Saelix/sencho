@@ -3354,6 +3354,34 @@ describe('ComposeService - a volume removal that would delete the recovery repos
     expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down', '--remove-orphans'], expect.any(Object));
   });
 
+  it('freezes the checked model so a compose save cannot change what down --volumes removes', async () => {
+    setupAutoCloseSpawn();
+    const base = mockSpawn.getMockImplementation();
+    expect(base).toBeDefined();
+    let snapshot = '';
+    let snapshotPath = '';
+    mockSpawn.mockImplementationOnce((command, args, options) => {
+      const argv = args as string[];
+      const index = argv.indexOf('-f');
+      expect(index).toBeGreaterThan(-1);
+      // The file the down command loads is the one written for this request. A
+      // save of the live compose file after the guard cannot reach it.
+      snapshotPath = argv[index + 1];
+      const written = mockPromisesWriteFile.mock.calls.at(-1);
+      expect(written?.[0]).toBe(snapshotPath);
+      snapshot = String(written?.[1] ?? '');
+      expect(snapshotPath).not.toBe(path.join('/test/compose', 'my-stack', 'compose.yaml'));
+      return base!(command, args, options);
+    });
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+
+    await svc.runDown('my-stack', { removeVolumes: true });
+
+    expect(JSON.parse(snapshot).volumes).toMatchObject({ vol0: { name: 'my-stack_data' } });
+    expect(snapshot).not.toContain(RECOVERY_REPOSITORY_VOLUME);
+  });
+
   it('removes the volumes of a stack that declares none of the repository', async () => {
     setupAutoCloseSpawn();
     const svc = ComposeService.getInstance(1);
@@ -3361,7 +3389,11 @@ describe('ComposeService - a volume removal that would delete the recovery repos
 
     await svc.downStack('my-stack', { removeVolumes: true });
 
-    expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down', '--volumes', '--remove-orphans'], expect.any(Object));
+    expect(mockSpawn).toHaveBeenCalledWith(
+      'docker',
+      expect.arrayContaining(['-f', expect.stringContaining('compose.json'), 'down', '--volumes', '--remove-orphans']),
+      expect.any(Object),
+    );
   });
 });
 
@@ -3388,7 +3420,7 @@ describe('ComposeService - runDown', () => {
 
     expect(mockSpawn).toHaveBeenCalledWith(
       'docker',
-      ['compose', 'down', '--volumes'],
+      expect.arrayContaining(['-f', expect.stringContaining('compose.json'), 'down', '--volumes']),
       expect.any(Object)
     );
   });
@@ -3422,7 +3454,7 @@ describe('ComposeService - downStack', () => {
 
     expect(mockSpawn).toHaveBeenCalledWith(
       'docker',
-      ['compose', 'down', '--volumes', '--remove-orphans'],
+      expect.arrayContaining(['-f', expect.stringContaining('compose.json'), 'down', '--volumes', '--remove-orphans']),
       expect.any(Object)
     );
   });

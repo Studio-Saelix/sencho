@@ -259,6 +259,13 @@ type RenderOutcome = {
  */
 export type SharedRender = () => Promise<RenderOutcome>;
 
+/** A private compose file holding the exact model a guarded down checked. */
+interface DownSnapshot {
+  file: string;
+  projectName: string;
+  cleanup: () => Promise<void>;
+}
+
 /** Why a render produced no model, in words safe to show (Compose diagnostics of an overlay are withheld). */
 function renderFailureReason(result: RenderOutcome): string {
   return result.refusal ? result.refusal
@@ -1844,19 +1851,68 @@ export class ComposeService {
     // removed with its volumes. Resolve the policy once, use it for the guard
     // and pass the explicit flag, so the two cannot disagree.
     const removeOrphans = envEnablesRemoveOrphans();
-    if (options?.removeVolumes) {
-      await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: removeOrphans }, render);
+    // A `--volumes` down runs against the model this request checked, not the
+    // files as they are when the child starts: a save between the guard and the
+    // spawn could otherwise add the recovery repository declaration the guard
+    // did not see.
+    let snapshot: DownSnapshot | null = null;
+    try {
+      if (options?.removeVolumes) {
+        await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: removeOrphans }, render);
+        snapshot = await this.writeDownSnapshot(stackName, render);
+      }
+      // Compose sweeps retained hook containers with their volumes whatever
+      // `--volumes` says.
+      await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
+      const stackDir = path.join(this.baseDir, stackName);
+      const args = ['down'];
+      if (options?.removeVolumes) args.push('--volumes');
+      if (removeOrphans) args.push('--remove-orphans');
+      const composeArgs = snapshot
+        ? ['compose', '-p', snapshot.projectName, '-f', snapshot.file, ...args]
+        : await this.authoredComposeArgs(stackName, args);
+      await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
+      await this.execute('docker', composeArgs, stackDir, ws);
+    } finally {
+      if (snapshot) await snapshot.cleanup();
     }
-    // Compose sweeps retained hook containers with their volumes whatever
-    // `--volumes` says.
-    await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
-    const stackDir = path.join(this.baseDir, stackName);
-    const args = ['down'];
-    if (options?.removeVolumes) args.push('--volumes');
-    if (removeOrphans) args.push('--remove-orphans');
-    const composeArgs = await this.authoredComposeArgs(stackName, args);
-    await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
-    await this.execute('docker', composeArgs, stackDir, ws);
+  }
+
+  /**
+   * Freeze the model a `down --volumes` guard just checked into a private
+   * snapshot file, so the command removes exactly what the guard saw even if a
+   * compose save lands first. Returns the project name the snapshot declares.
+   */
+  private async writeDownSnapshot(
+    stackName: string,
+    render: SharedRender,
+  ): Promise<DownSnapshot> {
+    const result = await render();
+    if (result.rendered === null) {
+      throw new RecoveryVolumeProtectedError(recoveryVolumeUnverifiedMessage());
+    }
+    let projectName: string;
+    try {
+      projectName = parseEffectiveModel(JSON.parse(result.rendered), stackName).projectName;
+    } catch (err) {
+      console.warn('[ComposeService] The down snapshot of %s could not be read:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(err, 'unknown')));
+      throw new RecoveryVolumeProtectedError(recoveryVolumeUnverifiedMessage());
+    }
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sencho-compose-down-'));
+    const file = path.join(dir, 'compose.json');
+    try {
+      await fs.promises.writeFile(file, result.rendered, { mode: 0o600 });
+    } catch (err) {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
+    return {
+      file,
+      projectName,
+      cleanup: async () => {
+        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      },
+    };
   }
 
   /**
@@ -4046,13 +4102,18 @@ export class ComposeService {
     // `--volumes` says.
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
     const stackPath = path.join(this.baseDir, stackName);
+    // The same frozen model as runDown: the volumes removed are the ones the
+    // guard checked, even if a compose save lands before the child starts.
+    const snapshot = options?.removeVolumes ? await this.writeDownSnapshot(stackName, render) : null;
     try {
       const args = options?.removeVolumes
         ? ['down', '--volumes', '--remove-orphans']
         : ['down', '--remove-orphans'];
       // Resolve the arguments first, as runDown does: a refused stack costs no
       // live gate, and stack deletion keeps a stack that still runs.
-      const composeArgs = await this.authoredComposeArgs(stackName, args);
+      const composeArgs = snapshot
+        ? ['compose', '-p', snapshot.projectName, '-f', snapshot.file, ...args]
+        : await this.authoredComposeArgs(stackName, args);
       // Teardown removes the containers a gate would be observing (stack deletion,
       // and the rollback down of a failed template deploy), so it ends the gates
       // first, for the same reason runDown does.
@@ -4064,6 +4125,8 @@ export class ComposeService {
       // keeps the files, a template rollback has nothing started to remove).
       if (error instanceof ComposeExpansionRefusal || isDataRestoreFenceError(error)) throw error;
       console.warn(`[Teardown] Docker down failed or nothing to clean up for ${sanitizeForLog(stackName)}`);
+    } finally {
+      if (snapshot) await snapshot.cleanup();
     }
   }
 
