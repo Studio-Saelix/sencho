@@ -1374,6 +1374,51 @@ describe('AutoUpdateReadinessView check-failed advisory', () => {
     expect(screen.queryByText('web')).toBeNull();
   });
 
+  it('reports a node-level discovery failure even when every saved row is ok', async () => {
+    const reason = 'Sencho could not read a stack directory (EACCES: permission denied), so the image update check did not finish. Check the stack directory and Compose file permissions, then re-run the check.';
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '1': { web: { hasUpdate: false, checkStatus: 'ok', lastError: null, checkedAt: 1 } },
+          }),
+        });
+      }
+      if (url === '/image-updates/status') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            checking: false,
+            intervalMinutes: 120,
+            lastCheckedAt: Date.now() - 60 * 60 * 1000,
+            lastCheckError: reason,
+            lastCheckErrorAt: Date.now() - 5 * 60 * 1000,
+            nextCheckAt: Date.now() + 55 * 60 * 1000,
+            manualCooldownMinutes: 2,
+            manualCooldownRemainingMs: 0,
+            mode: 'interval',
+            cronExpression: null,
+            enabled: true,
+            sidebarIndicators: false,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockResolvedValue({ ok: true, json: async () => null });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/last image update scan did not finish/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/permission denied/).length).toBeGreaterThan(0);
+    // The view must not claim a clean, freshly checked board.
+    expect(screen.queryByText(/Last checked 1h ago/)).toBeNull();
+    expect(screen.getByText('No verified updates')).toBeInTheDocument();
+  });
+
   it('lists local stacks whose check is partial, with the reason', async () => {
     mockedFetch.mockImplementation((url: string) => {
       if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
@@ -2123,6 +2168,27 @@ describe('CadenceStrip', () => {
     expect(screen.getByText(/Last checked 10m ago/)).toBeInTheDocument();
     expect(screen.queryByText(/due now/)).not.toBeInTheDocument();
     expect(screen.getByText(/Recheck ready/)).toBeInTheDocument();
+  });
+
+  it('replaces a stale successful timestamp with the failed attempt and its reason', () => {
+    const cadence = {
+      checking: false,
+      intervalMinutes: 120,
+      lastCheckedAt: Date.now() - 60 * 60 * 1000,
+      lastCheckError: 'Sencho could not read a stack directory (EACCES: permission denied), so the image update check did not finish. Check the stack directory and Compose file permissions, then re-run the check.',
+      lastCheckErrorAt: Date.now() - 5 * 60 * 1000,
+      nextCheckAt: Date.now() + 55 * 60 * 1000,
+      manualCooldownMinutes: 2,
+      manualCooldownRemainingMs: 0,
+      mode: 'interval' as const,
+      cronExpression: null,
+    };
+    render(<CadenceStrip cadence={cadence} />);
+    expect(screen.getByText(/Last check failed 5m ago/)).toBeInTheDocument();
+    expect(screen.getByText(/Last check failed 5m ago/)).toHaveAttribute('title', expect.stringContaining('permission denied'));
+    expect(screen.queryByText(/Last checked 1h ago/)).toBeNull();
+    // The next scheduled attempt stays visible so the operator knows it retries.
+    expect(screen.getByText(/Next check/)).toBeInTheDocument();
   });
 
   it('renders null timestamps as never / not scheduled', () => {

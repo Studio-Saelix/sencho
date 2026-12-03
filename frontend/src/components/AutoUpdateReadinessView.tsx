@@ -129,6 +129,10 @@ export function CadenceStrip({ cadence, className }: { cadence: ImageUpdateStatu
 
   const checksOff = cadence.enabled === false;
   const lastChecked = cadence.lastCheckedAt != null ? formatTimeAgo(cadence.lastCheckedAt) : 'never';
+  const lastCheckError = cadence.lastCheckError ?? null;
+  const lastCheckErrorAt = cadence.lastCheckErrorAt != null
+    ? formatTimeAgo(cadence.lastCheckErrorAt)
+    : 'recently';
   const nextCheck = checksOff
     ? 'disabled'
     : cadence.checking
@@ -144,7 +148,11 @@ export function CadenceStrip({ cadence, className }: { cadence: ImageUpdateStatu
 
   return (
     <div className={`flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-stat-subtitle/90 ${className ?? ''}`}>
-      <span>Last checked {lastChecked}</span>
+      {lastCheckError ? (
+        <span className="text-warning" title={lastCheckError}>Last check failed {lastCheckErrorAt}</span>
+      ) : (
+        <span>Last checked {lastChecked}</span>
+      )}
       <span aria-hidden="true">·</span>
       <span>Next check {nextCheck}</span>
       <span aria-hidden="true">·</span>
@@ -1275,21 +1283,34 @@ function MobileNodeSection({
  * determine status. These never appear in the card grid (which lists only
  * confirmed updates), so without this they would be invisible here.
  */
-function CheckFailuresNotice({ failures }: { failures: { stack: string; reason: string | null }[] }) {
-  if (failures.length === 0) return null;
+function CheckFailuresNotice({ failures, scanFailure }: {
+  failures: { stack: string; reason: string | null }[];
+  scanFailure?: { reason: string; at: number | null } | null;
+}) {
+  if (failures.length === 0 && !scanFailure) return null;
   return (
     <div className="rounded-lg border border-card-border p-3">
       <div className="flex items-center gap-2 font-mono text-[11px] text-warning">
         <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
-        {failures.length} stack{failures.length !== 1 ? 's' : ''} could not be checked
+        {failures.length > 0
+          ? `${failures.length} stack${failures.length !== 1 ? 's' : ''} could not be checked`
+          : 'The last image update scan did not finish'}
       </div>
-      <ul className="mt-1.5 space-y-0.5 pl-5">
-        {failures.map(f => (
-          <li key={f.stack} className="font-mono text-[11px] text-stat-subtitle">
-            <span className="text-stat-value">{f.stack}</span>{f.reason ? `: ${f.reason}` : ''}
-          </li>
-        ))}
-      </ul>
+      {scanFailure && (
+        <p className="mt-1.5 font-mono text-[11px] text-stat-subtitle">
+          {scanFailure.reason}
+          {scanFailure.at != null ? ` (${formatTimeAgo(scanFailure.at)})` : ''}
+        </p>
+      )}
+      {failures.length > 0 && (
+        <ul className="mt-1.5 space-y-0.5 pl-5">
+          {failures.map(f => (
+            <li key={f.stack} className="font-mono text-[11px] text-stat-subtitle">
+              <span className="text-stat-value">{f.stack}</span>{f.reason ? `: ${f.reason}` : ''}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -1897,6 +1918,14 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
     return { total: t, ready: r };
   }, [flatCards]);
 
+  // A node-level scan abort leaves the saved rows untouched, so it is not a
+  // stack failure. Surface it beside them so the board cannot read as freshly
+  // and successfully checked.
+  const scanFailure = cadence?.lastCheckError
+    ? { reason: cadence.lastCheckError, at: cadence.lastCheckErrorAt ?? null }
+    : null;
+  const unresolvedChecks = checkFailures.length > 0 || scanFailure !== null;
+
   const showPartialBanner = reachableNodeCount != null
     && onlineNodeCount > 0
     && reachableNodeCount < onlineNodeCount;
@@ -1915,7 +1944,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
               : unanswered === 'unavailable'
                 ? 'Unavailable'
                 : total === 0
-                  ? (checkFailures.length > 0 ? 'No verified updates' : 'Up to date')
+                  ? (unresolvedChecks ? 'No verified updates' : 'Up to date')
                   : `${total} pending`}
           stateTone={cadence?.enabled === false || unanswered === 'checking'
             ? 'brand'
@@ -1929,7 +1958,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
               ? undefined
               : total > 0
                 ? `${ready} ready · ${total - ready} in review`
-                : (checkFailures.length > 0 ? 'some checks unresolved' : 'all stacks current')}
+                : (unresolvedChecks ? 'some checks unresolved' : 'all stacks current')}
           right={headerActions}
         />
         <div className="flex-1 min-h-0 overflow-y-auto p-4 [&>*+*]:mt-4">
@@ -1945,7 +1974,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
               {reachableNodeCount} of {onlineNodeCount} nodes reachable. Unreachable nodes are not shown.
             </div>
           )}
-          <CheckFailuresNotice failures={checkFailures} />
+          <CheckFailuresNotice failures={checkFailures} scanFailure={scanFailure} />
           {firstLoad ? (
             <div className="min-h-[320px]">
               {showSkeleton && <ReadinessLoadingSkeleton layout="phone" />}
@@ -1954,7 +1983,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
             <ReadinessEmptyState
               detectionDisabled={cadence?.enabled === false}
               unavailable={unanswered === 'unavailable'}
-              unresolvedChecks={checkFailures.length > 0}
+              unresolvedChecks={unresolvedChecks}
               centered
             />
           ) : (
@@ -1982,7 +2011,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         refreshing={refreshing}
         onRefresh={handleRefresh}
         canRefresh={canRefreshFleet}
-        unresolvedChecks={checkFailures.length > 0}
+        unresolvedChecks={unresolvedChecks}
         detectionDisabled={cadence?.enabled === false}
         unanswered={unanswered}
       />
@@ -1995,7 +2024,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         </div>
       )}
 
-      <CheckFailuresNotice failures={checkFailures} />
+      <CheckFailuresNotice failures={checkFailures} scanFailure={scanFailure} />
 
       {firstLoad ? (
         <div className="min-h-[320px]">
@@ -2005,7 +2034,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         <ReadinessEmptyState
           detectionDisabled={cadence?.enabled === false}
           unavailable={unanswered === 'unavailable'}
-          unresolvedChecks={checkFailures.length > 0}
+          unresolvedChecks={unresolvedChecks}
         />
       ) : (
         <div className="flex flex-col gap-4">
