@@ -110,6 +110,55 @@ describe('file publication under the stack compose lock', () => {
     expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=9999\n');
   });
 
+  it('waits before a write through an in-stack bind root rewrites an included file', async () => {
+    const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
+    const configDir = path.join(stackDir, 'config');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'include:\n  - config/base.yaml\nservices:\n  web:\n    image: nginx:latest\n');
+    const includePath = path.join(configDir, 'base.yaml');
+    fs.writeFileSync(includePath, 'services:\n  db:\n    image: redis:7\n');
+
+    let release: (() => void) | undefined;
+    const holder = withStackComposeLock(nodeId, 'web', () => new Promise<void>((resolve) => {
+      release = resolve;
+    }));
+
+    const gateway = FileRootGateway.getInstance(nodeId);
+    const bindRoot = {
+      id: 'bind:test-config',
+      kind: 'bind' as const,
+      label: 'config',
+      hostPathOrName: configDir,
+      mounts: [],
+      readonly: false,
+      accessible: true,
+      browsable: true,
+      writable: true,
+      chmodable: true,
+      dangerous: false,
+      managedSourceOverlap: false,
+      warning: null,
+      backend: 'fs' as const,
+    };
+    const write = gateway.writeIfUnchanged(
+      bindRoot,
+      'web',
+      'base.yaml',
+      'services:\n  db:\n    image: redis:8\n',
+      undefined,
+    );
+
+    await delay(100);
+    expect(fs.readFileSync(includePath, 'utf8')).toBe('services:\n  db:\n    image: redis:7\n');
+
+    release?.();
+    await holder;
+    const result = await write;
+
+    expect(result.ok).toBe(true);
+    expect(fs.readFileSync(includePath, 'utf8')).toBe('services:\n  db:\n    image: redis:8\n');
+  });
+
   it('waits before an editor save rewrites a selected env file', async () => {
     const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
     fs.mkdirSync(stackDir, { recursive: true });

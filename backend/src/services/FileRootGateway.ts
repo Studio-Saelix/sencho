@@ -18,7 +18,6 @@ import { createReadStream, promises as fsp } from 'fs';
 import { FileSystemService, type FileEntry, type FileRootScope } from './FileSystemService';
 import { VolumeBrowserService, makeHelperVersion, DOWNLOAD_MAX_BYTES, type VolumeEntry } from './VolumeBrowserService';
 import type { StackFileRoot } from './StackFileRootsService';
-import { withStackComposeLock } from '../helpers/stackComposeLock';
 
 const HELPER_VIEW_MAX_BYTES = 2 * 1024 * 1024; // match the stack-source viewer cap
 
@@ -81,21 +80,6 @@ export class FileRootGateway {
     return VolumeBrowserService.getInstance(this.nodeId);
   }
 
-  /**
-   * Stack-source writes publish effective Compose inputs. Take the same lock a
-   * guarded teardown holds, so a guarded render and the command it authorizes
-   * cannot read two different file generations. Bind and volume roots do not
-   * feed the authored Compose invocation and keep their own serialization.
-   */
-  private async underStackWriteLock<T>(
-    root: StackFileRoot,
-    stackName: string,
-    work: () => Promise<T>,
-  ): Promise<T> {
-    if (root.kind !== 'stack-source') return work();
-    return withStackComposeLock(this.nodeId, stackName, work);
-  }
-
   /** fs scope for a stack-source/bind root; bind roots disable compose/.env protection. */
   private scopeFor(root: StackFileRoot): FileRootScope {
     return root.kind === 'stack-source'
@@ -151,20 +135,6 @@ export class FileRootGateway {
 
   /** Optimistic-concurrency write for the editor save path. */
   async writeIfUnchanged(
-    root: StackFileRoot,
-    stackName: string,
-    relPath: string,
-    content: string,
-    expectedVersion: string | undefined,
-  ): Promise<GatewayWriteResult> {
-    return this.underStackWriteLock(
-      root,
-      stackName,
-      () => this.writeIfUnchangedUnlocked(root, stackName, relPath, content, expectedVersion),
-    );
-  }
-
-  private async writeIfUnchangedUnlocked(
     root: StackFileRoot,
     stackName: string,
     relPath: string,
@@ -249,20 +219,6 @@ export class FileRootGateway {
     tempPath: string,
     exclusive: boolean,
   ): Promise<void> {
-    return this.underStackWriteLock(
-      root,
-      stackName,
-      () => this.writeFromTempUnlocked(root, stackName, relPath, tempPath, exclusive),
-    );
-  }
-
-  private async writeFromTempUnlocked(
-    root: StackFileRoot,
-    stackName: string,
-    relPath: string,
-    tempPath: string,
-    exclusive: boolean,
-  ): Promise<void> {
     if (root.backend === 'helper') {
       if (exclusive && (await this.helper().pathKind(root.hostPathOrName, relPath)) !== null) {
         throw Object.assign(new Error('File already exists'), { code: 'FILE_EXISTS' });
@@ -296,25 +252,19 @@ export class FileRootGateway {
   }
 
   async mkdir(root: StackFileRoot, stackName: string, relPath: string): Promise<void> {
-    return this.underStackWriteLock(root, stackName, async () => {
-      if (root.backend === 'helper') return this.helper().mkdir(root.hostPathOrName, relPath);
-      return this.fs().mkdirStackPath(stackName, relPath, this.scopeFor(root));
-    });
+    if (root.backend === 'helper') return this.helper().mkdir(root.hostPathOrName, relPath);
+    return this.fs().mkdirStackPath(stackName, relPath, this.scopeFor(root));
   }
 
   async rename(root: StackFileRoot, stackName: string, fromRel: string, toRel: string): Promise<void> {
-    return this.underStackWriteLock(root, stackName, async () => {
-      if (root.backend === 'helper') return this.helper().rename(root.hostPathOrName, fromRel, toRel);
-      return this.fs().renameStackPath(stackName, fromRel, toRel, this.scopeFor(root));
-    });
+    if (root.backend === 'helper') return this.helper().rename(root.hostPathOrName, fromRel, toRel);
+    return this.fs().renameStackPath(stackName, fromRel, toRel, this.scopeFor(root));
   }
 
   /** Copy a file or directory within a single root (cross-root copy is rejected at the route). */
   async copy(root: StackFileRoot, stackName: string, fromRel: string, toRel: string): Promise<void> {
-    return this.underStackWriteLock(root, stackName, async () => {
-      if (root.backend === 'helper') return this.helper().copy(root.hostPathOrName, fromRel, toRel);
-      return this.fs().copyScopedPath(stackName, fromRel, toRel, this.scopeFor(root));
-    });
+    if (root.backend === 'helper') return this.helper().copy(root.hostPathOrName, fromRel, toRel);
+    return this.fs().copyScopedPath(stackName, fromRel, toRel, this.scopeFor(root));
   }
 
   async getMode(root: StackFileRoot, stackName: string, relPath: string): Promise<{ mode: number; octal: string }> {
@@ -323,10 +273,8 @@ export class FileRootGateway {
   }
 
   async chmod(root: StackFileRoot, stackName: string, relPath: string, mode: number): Promise<void> {
-    return this.underStackWriteLock(root, stackName, async () => {
-      if (root.backend === 'helper') throw unsupportedOnHelperRoot();
-      return this.fs().chmodStackPath(stackName, relPath, mode, this.scopeFor(root));
-    });
+    if (root.backend === 'helper') throw unsupportedOnHelperRoot();
+    return this.fs().chmodStackPath(stackName, relPath, mode, this.scopeFor(root));
   }
 }
 
