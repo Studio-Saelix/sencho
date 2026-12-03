@@ -31,6 +31,7 @@ vi.mock('../services/NodeRegistry', () => ({
     getInstance: () => ({
       getDocker: () => mockDocker,
       getDefaultNodeId: () => 1,
+      getComposeDir: () => '/test/compose',
     }),
   },
 }));
@@ -48,7 +49,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   // The project-name-map is cached for 60 seconds. Invalidate between tests so
   // that different stack-name inputs do not leak across tests.
-  CacheService.getInstance().invalidate('project-name-map');
+  CacheService.getInstance().invalidateNamespace('project-name-map');
 });
 
 // ── Basic happy path ──────────────────────────────────────────────────

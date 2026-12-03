@@ -11,20 +11,43 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import SelfIdentityService from '../services/SelfIdentityService';
+
+const { renderVolumeNames, renderDisabledVolumeNames, renderProjectNames, renderUnrenderableAt, renderCalls } = vi.hoisted(() => ({
+  renderVolumeNames: new Map<string, string[]>(),
+  renderDisabledVolumeNames: new Map<string, string[]>(),
+  renderProjectNames: new Map<string, string>(),
+  renderUnrenderableAt: new Map<string, number>(),
+  renderCalls: new Map<string, number>(),
+}));
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
-      renderConfig: async (stackName: string) => ({
-        rendered: JSON.stringify({
-          name: stackName,
-          services: { web: { name: 'web', image: 'nginx', storageMounts: [] } },
-          networks: {},
-          volumes: { data: { name: 'app_data', external: false, internal: false } },
-        }),
-        stderr: '',
-        timedOut: false,
-      }),
+      renderConfig: async (stackName: string, opts?: { allProfiles?: boolean }) => {
+        const call = (renderCalls.get(stackName) ?? 0) + 1;
+        renderCalls.set(stackName, call);
+        if (renderUnrenderableAt.get(stackName) === call) {
+          return { rendered: null, stderr: 'temporary compose failure', timedOut: false };
+        }
+        const enabled = renderVolumeNames.get(stackName) ?? ['app_data'];
+        const disabled = opts?.allProfiles ? renderDisabledVolumeNames.get(stackName) ?? [] : [];
+        return {
+          rendered: JSON.stringify({
+            name: renderProjectNames.get(stackName) ?? stackName,
+            services: { web: { name: 'web', image: 'nginx', storageMounts: [] } },
+            networks: {},
+            volumes: Object.fromEntries(
+              [...enabled, ...disabled].map((name, index) => [
+                `volume${index}`,
+                { name, external: false, internal: false },
+              ]),
+            ),
+          }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
     }),
   },
 }));
@@ -38,6 +61,7 @@ let identityStore: typeof import('../services/recovery/storageIdentity');
 let intents: typeof import('../services/recovery/restoreIntents');
 let recoveryDbModule: typeof import('../services/recovery/recoveryDb');
 let DockerController: typeof import('../services/DockerController').default;
+let CacheService: typeof import('../services/CacheService').CacheService;
 let nodeId: number;
 
 const ENGINE_KEY = 'docker-engine:runner-test';
@@ -189,6 +213,7 @@ beforeAll(async () => {
   intents = await import('../services/recovery/restoreIntents');
   recoveryDbModule = await import('../services/recovery/recoveryDb');
   DockerController = (await import('../services/DockerController')).default;
+  CacheService = (await import('../services/CacheService')).CacheService;
   const db = (await import('../services/DatabaseService')).DatabaseService.getInstance();
   nodeId = db.getDefaultNode()?.id ?? 1;
   // A stack directory exists so the dependent resolution has a name to check.
@@ -207,6 +232,12 @@ afterAll(async () => {
 
 beforeEach(async () => {
   helperOverride = null;
+  renderVolumeNames.clear();
+  renderDisabledVolumeNames.clear();
+  renderProjectNames.clear();
+  renderUnrenderableAt.clear();
+  renderCalls.clear();
+  CacheService.getInstance().invalidateNamespace('project-name-map');
   // Let the previous case's background work finish before the tables are cleared:
   // a leaked operation would otherwise write into this case's rows.
   await runner.RecoveryEngineService.getInstance(nodeId).whenIdleForTests();
@@ -434,6 +465,29 @@ describe('create point', () => {
       nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-7',
       requestDigest: runner.sha256Digest(['create_point', 'other_volume']), transport: 'local', authorize: allowAll,
     })).rejects.toMatchObject({ errorClass: 'invalid_request' });
+  });
+
+  it('answers a replay after the volume was removed instead of refusing it', async () => {
+    const fake = stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    await seedProtectableVolume();
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    const digest = runner.sha256Digest(['create_point', VOLUME]);
+    const first = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-gone',
+      requestDigest: digest, transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    // The caller removed the volume after the capture the first request admitted.
+    fake.volumes.delete(VOLUME);
+    const replay = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-gone',
+      requestDigest: digest, transport: 'local', authorize: allowAll,
+    });
+    expect(replay.replayed).toBe(true);
+    expect(replay.operation.id).toBe(first.operation.id);
   });
 });
 
@@ -704,12 +758,16 @@ describe('repository provisioning', () => {
       stubDocker(fake);
       await seedProtectableVolume();
       helperOverride = configRunner({ exitCode: 0 }).helper;
+      const registerHelper = vi.spyOn(SelfIdentityService.getInstance(), 'registerRecoveryImage');
       service().markReadyForTests();
       const admitted = await service().admitRepositoryInit({
         actor: 'alice', idempotencyKey: 'plain-pulls', replace: false, transport: 'local',
       });
       await service().whenIdleForTests();
       expect(pulled).toBe(true);
+      // A digest pull leaves the image untagged and a prune would remove it, so
+      // the confirm path registers what it just pulled.
+      expect(registerHelper).toHaveBeenCalledWith('sha256:helper');
       expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id)?.state).toBe('succeeded');
     });
 
@@ -1173,6 +1231,49 @@ describe('repository provisioning', () => {
 });
 
 describe('verify', () => {
+  it('answers a replay after the point changed state instead of refusing it', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    const store = points.RecoveryPointStore.getInstance();
+    const point = store.begin({
+      kind: 'root',
+      storageId: seeded.storage.id,
+      expectedGenerationToken: 'token-1',
+      repositoryId: seeded.repositoryId,
+      trigger: 'manual',
+      actor: 'alice',
+      sourceOperationId: 'op-verify-replay',
+      sourceNodeKey: ENGINE_KEY,
+      engineId: 'restic',
+    });
+    store.finalize(point.id, {
+      status: 'succeeded',
+      evidence: { snapshotId: 'snap-replay', capture: { fileCount: 1, byteCount: 1, skippedCount: 0 }, exclusions: [], consistency: 'unknown' },
+    });
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    const request = {
+      nodeId,
+      pointId: point.id,
+      actor: 'alice',
+      idempotencyKey: 'verify-replay',
+      requestDigest: runner.sha256Digest(['verify_point', point.id, 'engine_check_metadata']),
+      transport: 'local' as const,
+      method: 'engine_check_metadata' as const,
+      authorize: allowAll,
+    };
+    const first = await service().admitVerify(request);
+    await service().whenIdleForTests();
+
+    // The point is gone before the retry: re-reading it would refuse the request
+    // the first attempt already admitted and ran.
+    recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_points WHERE id = ?').run(point.id);
+    const replay = await service().admitVerify(request);
+    expect(replay.replayed).toBe(true);
+    expect(replay.operation.id).toBe(first.operation.id);
+  });
+
   it('records a repository-wide result on every point of the repository', async () => {
     stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
     const seeded = await seedProtectableVolume();
@@ -1313,6 +1414,173 @@ describe('restore', () => {
       transport: 'local',
       authorize: allowAll,
       authorizeCrossStack: () => false,
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires the target stack\'s access for an uppercase directory\'s normalized project', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    // Compose lowercases a directory-derived project name: MyApp runs as myapp.
+    const fs = await import('fs');
+    const path = await import('path');
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'MyApp'), { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.COMPOSE_DIR as string, 'MyApp', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
+    );
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'myapp_data',
+      actor: 'mallory',
+      idempotencyKey: 'restore-uppercase',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'myapp_data', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: () => false,
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires the target stack\'s access for a volume the stack declares by name', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'declared-stack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.COMPOSE_DIR as string, 'declared-stack', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
+    );
+    // The rendered model resolves the top-level volume name outside the project prefix.
+    renderVolumeNames.set('declared-stack', ['shared-data']);
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'shared-data',
+      actor: 'mallory',
+      idempotencyKey: 'restore-declared',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'shared-data', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: () => false,
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('uses the effective project name resolved by the rendered model', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'effective-stack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.COMPOSE_DIR as string, 'effective-stack', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
+    );
+    // The project name comes from an override or interpolation, not the root file.
+    renderProjectNames.set('effective-stack', 'interpolated-project');
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'interpolated-project_data',
+      actor: 'mallory',
+      idempotencyKey: 'restore-effective-project',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'interpolated-project_data', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: () => false,
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires every owner of a shared declared volume name', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    for (const stackName of ['a-first', 'b-second']) {
+      fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, stackName), { recursive: true });
+      fs.writeFileSync(
+        path.join(process.env.COMPOSE_DIR as string, stackName, 'docker-compose.yml'),
+        'services:\n  web:\n    image: nginx\n',
+      );
+      renderVolumeNames.set(stackName, ['shared-target']);
+    }
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'shared-target',
+      actor: 'mallory',
+      idempotencyKey: 'restore-shared-volume',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'shared-target', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: (stackName) => stackName !== 'a-first',
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires the target stack\'s access for a volume declared only in a disabled profile', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'profile-stack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.COMPOSE_DIR as string, 'profile-stack', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
+    );
+    renderDisabledVolumeNames.set('profile-stack', ['profile-only-target']);
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'profile-only-target',
+      actor: 'mallory',
+      idempotencyKey: 'restore-disabled-profile',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'profile-only-target', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: () => false,
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires node-wide access when a stack model cannot be established for the target', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'fragile-stack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.COMPOSE_DIR as string, 'fragile-stack', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
+    );
+    // The source check renders this stack successfully; the later target check does not.
+    renderUnrenderableAt.set('fragile-stack', 2);
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'fresh_target',
+      actor: 'mallory',
+      idempotencyKey: 'restore-unrenderable-target',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'fresh_target', 'new_volume']),
+      transport: 'local',
+      authorize: (context) => context.storageKey !== null,
+      authorizeCrossStack: allowAll,
     })).rejects.toMatchObject({ errorClass: 'permission_denied' });
   });
 

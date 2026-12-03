@@ -4326,7 +4326,7 @@ export class ComposeService {
    */
   public async renderConfig(
     stackName: string,
-    opts?: { stackDirOverride?: string; composePrefix?: string[] },
+    opts?: { stackDirOverride?: string; composePrefix?: string[]; allProfiles?: boolean },
   ): Promise<{ rendered: string | null; stderr: string; code: number | null; timedOut: boolean; withheld?: boolean; refusal?: string }> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
@@ -4379,6 +4379,12 @@ export class ComposeService {
       // model are the ones the deploy will mount.
       this.pinProjectNameForOverride(stackName, composeArgs, stackDirOverride);
       if (overlayDir) await this.appendPersistentBindRemap(stackName, composeArgs, overlayDir);
+    }
+    if (opts?.allProfiles) {
+      // The default render drops services and volumes that sit behind a
+      // disabled profile. A declaration-complete observation needs them.
+      const composeIndex = composeArgs.indexOf('compose');
+      composeArgs.splice(composeIndex >= 0 ? composeIndex + 1 : 0, 0, '--profile', '*');
     }
     composeArgs.push('config', '--format', 'json');
     const withholdDiagnostics = overlayDir !== null;

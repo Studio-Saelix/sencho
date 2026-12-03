@@ -50,7 +50,10 @@ beforeEach(() => {
     db.prepare(`DELETE FROM ${table}`).run();
   }
   vi.restoreAllMocks();
-  vi.spyOn(DockerController, 'resolveProjectNameMap').mockResolvedValue(new Map());
+  // The default project for a stack with no declared name is its directory.
+  vi.spyOn(DockerController, 'resolveProjectNameMap').mockImplementation(
+    async (names: string[]) => new Map(names.map((name) => [name, name])),
+  );
 });
 
 function bind(senchoPath: string, overrides: Partial<FsRootDeclaration> = {}): FsRootDeclaration {

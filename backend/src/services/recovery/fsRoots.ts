@@ -871,7 +871,11 @@ export async function resolveFsRootDependents(input: {
   const ownMounts = input.environment.ownMounts === 'unreadable' ? null : input.environment.ownMounts;
   const self = SelfIdentityService.getInstance();
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
-  const projectToStack = await DockerController.resolveProjectNameMap([...input.knownStackNames]);
+  const projectToStack = await DockerController.resolveProjectNameMap(
+    [...input.knownStackNames],
+    FileSystemService.getInstance(input.nodeId).getBaseDir(),
+    { nodeId: input.nodeId },
+  );
   let mountedByContainer = false;
   let unownedContainer = false;
   const observers: string[] = [];
@@ -890,9 +894,9 @@ export async function resolveFsRootDependents(input: {
     if (!match.depends && !match.unproven) continue;
     mountedByContainer = true;
     const project = container.Labels?.['com.docker.compose.project'];
-    const stack = project
-      ? projectToStack.get(project) ?? (input.knownStackNames.includes(project) ? project : null)
-      : null;
+    // Only a resolved project is ownership evidence. A raw directory-name
+    // fallback can attribute an explicit-named stack's alias to another project.
+    const stack = project ? projectToStack.get(project) ?? null : null;
     const service = container.Labels?.['com.docker.compose.service'] ?? null;
     if (!stack) unownedContainer = true;
     else if (match.depends) add(stack, service);

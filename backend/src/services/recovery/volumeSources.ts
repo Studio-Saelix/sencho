@@ -1,4 +1,5 @@
 import type Docker from 'dockerode';
+import path from 'path';
 import { FileSystemService } from '../FileSystemService';
 import { ComposeService } from '../ComposeService';
 import DockerController from '../DockerController';
@@ -430,7 +431,11 @@ export async function resolveVolumeDependents(input: {
 
   // Containers that mount it now.
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
-  const projectToStack = await DockerController.resolveProjectNameMap([...input.knownStackNames]);
+  const projectToStack = await DockerController.resolveProjectNameMap(
+    [...input.knownStackNames],
+    FileSystemService.getInstance(input.nodeId).getBaseDir(),
+    { nodeId: input.nodeId },
+  );
   let mountedByContainer = false;
   for (const container of containers) {
     const mounts = container.Mounts ?? [];
@@ -438,15 +443,14 @@ export async function resolveVolumeDependents(input: {
     mountedByContainer = true;
     const project = container.Labels?.['com.docker.compose.project'];
     if (!project) continue;
-    const stack = projectToStack.get(project) ?? (input.knownStackNames.includes(project) ? project : null);
+    const stack = projectToStack.get(project) ?? null;
     if (stack) add(stack, container.Labels?.['com.docker.compose.service'] ?? null);
   }
 
   // The volume's own Compose project label.
   const volumeProject = input.volumeLabels['com.docker.compose.project'];
   if (volumeProject) {
-    const stack = projectToStack.get(volumeProject)
-      ?? (input.knownStackNames.includes(volumeProject) ? volumeProject : null);
+    const stack = projectToStack.get(volumeProject) ?? null;
     if (stack) add(stack, null);
   }
 
@@ -482,13 +486,30 @@ export type RenderResult = ReturnType<typeof parseEffectiveModel> | 'unrenderabl
  * it and `null` when the stack has no readable Compose file at all (which is not
  * a claim about this volume).
  */
-export async function renderStackModel(nodeId: number, stackName: string): Promise<RenderResult> {
+export async function renderStackModel(
+  nodeId: number,
+  stackName: string,
+  opts: { allProfiles?: boolean } = {},
+): Promise<RenderResult> {
   try {
-    const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
+    const result = await ComposeService.getInstance(nodeId).renderConfig(stackName, {
+      allProfiles: opts.allProfiles,
+    });
     if (result.rendered === null) {
       if (result.timedOut) return 'unrenderable';
-      // A stack with no compose file is not a stack that could not be rendered.
-      if (/no such file|not found|no configuration file/i.test(result.stderr ?? '')) return null;
+      // "No such file" is not proof that the stack has no compose file: Compose
+      // says the same thing for a missing env_file, include or extends target,
+      // and dropping the stack there would narrow the dependent set. Confirm the
+      // compose file itself is gone before answering absent.
+      let hasComposeFile = false;
+      try {
+        const fs = FileSystemService.getInstance(nodeId);
+        hasComposeFile = await fs.hasComposeFile(path.join(fs.getBaseDir(), stackName));
+      } catch (err) {
+        console.warn('[Recovery] Could not check the compose file of stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
+        return 'unrenderable';
+      }
+      if (!hasComposeFile) return null;
       console.warn('[Recovery] Could not render stack %s:', sanitizeForLog(stackName));
       return 'unrenderable';
     }
@@ -507,7 +528,11 @@ export async function renderStackModel(nodeId: number, stackName: string): Promi
 /** Known stack names on a node, for the dependent resolution. */
 export async function knownStacksFor(nodeId: number): Promise<string[]> {
   try {
-    return await FileSystemService.getInstance(nodeId).getStacks();
+    // `getStacks` swallows a listing failure as an empty list, which would make
+    // a node whose compose directory cannot be read look like a node with no
+    // stacks and let the dependent set narrow instead of failing closed. The
+    // strict read propagates that failure to the catch below.
+    return await FileSystemService.getInstance(nodeId).getStacksStrict();
   } catch (err) {
     // A node whose compose directory cannot be listed has an unknown dependent
     // set, which the caller treats as fail closed.

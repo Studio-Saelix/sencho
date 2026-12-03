@@ -10,7 +10,7 @@ import {
   PrunePlanStaleError,
 } from '../services/prunePlan';
 
-const { mockDocker } = vi.hoisted(() => {
+const { mockDocker, allStacksRef } = vi.hoisted(() => {
   const mockDocker = {
     df: vi.fn(),
     listImages: vi.fn().mockResolvedValue([]),
@@ -27,8 +27,18 @@ const { mockDocker } = vi.hoisted(() => {
     pruneVolumes: vi.fn(),
     modem: { dial: vi.fn() },
   };
-  return { mockDocker };
+  return { mockDocker, allStacksRef: { current: [] as string[] } };
 });
+
+vi.mock('../services/FileSystemService', () => ({
+  FileSystemService: {
+    getInstance: () => ({
+      getStacks: async () => allStacksRef.current,
+      getStacksStrict: async () => allStacksRef.current,
+      getBaseDir: () => '/test/compose',
+    }),
+  },
+}));
 
 vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
@@ -64,7 +74,8 @@ import { CacheService } from '../services/CacheService';
 
 beforeEach(() => {
   vi.clearAllMocks();
-  CacheService.getInstance().invalidate('project-name-map');
+  allStacksRef.current = ['my-stack'];
+  CacheService.getInstance().invalidateNamespace('project-name-map');
   mockDocker.listImages.mockResolvedValue([]);
   mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
   mockDocker.listNetworks.mockResolvedValue([]);
@@ -129,6 +140,29 @@ describe('fingerprintPrunePlan', () => {
     ]);
     expect(other).not.toBe(base);
   });
+
+  it('changes when a planned volume owner or creation time changes', () => {
+    const base = fingerprintPrunePlan(1, 'managed', ['volumes'], [{
+      target: 'volumes',
+      id: 'v1',
+      stackName: 'alpha',
+      volume: { createdAt: '2026-01-01T00:00:00Z' },
+    }]);
+    const reassigned = fingerprintPrunePlan(1, 'managed', ['volumes'], [{
+      target: 'volumes',
+      id: 'v1',
+      stackName: 'beta',
+      volume: { createdAt: '2026-01-01T00:00:00Z' },
+    }]);
+    const replaced = fingerprintPrunePlan(1, 'managed', ['volumes'], [{
+      target: 'volumes',
+      id: 'v1',
+      stackName: 'alpha',
+      volume: { createdAt: '2026-01-02T00:00:00Z' },
+    }]);
+    expect(reassigned).not.toBe(base);
+    expect(replaced).not.toBe(base);
+  });
 });
 
 describe('normalizePruneTargets', () => {
@@ -141,6 +175,19 @@ describe('normalizePruneTargets', () => {
 });
 
 describe('DockerController.buildPrunePlan', () => {
+  it('never plans a labelled recovery helper image before its id is registered', async () => {
+    mockDocker.listImages.mockResolvedValue([{
+      Id: 'sha256:' + 'f'.repeat(64),
+      RepoTags: [],
+      Labels: { 'dev.sencho.recovery.helper': '1' },
+      Containers: 0,
+    }]);
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(['images'], 'all', [], 1);
+
+    expect(plan.items).toEqual([]);
+  });
+
   it('projects target metadata and only safe ownership labels in all scope', async () => {
     mockDocker.listImages.mockResolvedValue([{
       Id: 'sha256:dangling',
@@ -154,6 +201,7 @@ describe('DockerController.buildPrunePlan', () => {
     mockDocker.listVolumes.mockResolvedValue({ Volumes: [{
       Name: 'my-stack_data',
       Driver: 'local',
+      CreatedAt: '2026-01-01T00:00:00Z',
       Labels: { 'com.docker.compose.project': 'my-stack', secret: 'do-not-return' },
     }] });
     mockDocker.listNetworks.mockResolvedValue([{
@@ -214,15 +262,15 @@ describe('DockerController.buildPrunePlan', () => {
     );
   });
 
-  it('uses Compose path ownership fallbacks for non-container resources', async () => {
+  it('does not treat path-only labels as ownership for resources', async () => {
     const ownershipLabels = {
-      'com.docker.compose.project.working_dir': '/app/compose/my-stack',
-      'com.docker.compose.project.config_files': '/app/compose/my-stack/compose.yml',
+      'com.docker.compose.project.working_dir': '/test/compose/my-stack',
+      'com.docker.compose.project.config_files': '/test/compose/my-stack/compose.yml',
     };
     mockDocker.listImages.mockResolvedValue([{
       Id: 'sha256:path-owned', RepoTags: ['example/path:latest'], Size: 100, Containers: 0, Labels: ownershipLabels,
     }]);
-    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', Labels: ownershipLabels }] });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: ownershipLabels }] });
     mockDocker.listNetworks.mockResolvedValue([{ Id: 'path-network', Name: 'path_default', Labels: ownershipLabels }]);
     mockDocker.getNetwork.mockReturnValue({ inspect: vi.fn().mockResolvedValue({ Containers: {} }) });
     mockDocker.df.mockResolvedValue({
@@ -235,15 +283,18 @@ describe('DockerController.buildPrunePlan', () => {
       ['images', 'volumes', 'networks'], 'managed', ['my-stack'], 1,
     );
 
-    expect(plan.items).toHaveLength(3);
-    expect(plan.items.every((entry) => entry.managed && entry.stackName === 'my-stack')).toBe(true);
+    // Volumes, images and networks carry no working-directory or config-file
+    // label from Compose. Without a project label they prove no owner.
+    expect(plan.items).toEqual([]);
   });
 
   it.each(['__proto__', 'constructor', 'toString', 'prototype'])(
     'does not attribute inherited project key %s to a managed stack',
     async (project) => {
       const labels = { 'com.docker.compose.project': project };
-      mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: `${project}_data`, Labels: labels }] });
+      mockDocker.listVolumes.mockResolvedValue({ Volumes: [{
+        Name: `${project}_data`, CreatedAt: '2026-01-01T00:00:00Z', Labels: labels,
+      }] });
       mockDocker.df.mockResolvedValue({
         Volumes: [{ Name: `${project}_data`, UsageData: { RefCount: 0, Size: 42 } }],
         Images: [],
@@ -278,12 +329,12 @@ describe('DockerController.buildPrunePlan', () => {
     expect(plan.items).toEqual([]);
   });
 
-  it('preserves Compose path ownership fallback during volume and network execution', async () => {
-    const labels = { 'com.docker.compose.project.working_dir': '/app/compose/my-stack' };
+  it('does not execute a path-only volume or network', async () => {
+    const labels = { 'com.docker.compose.project.working_dir': '/test/compose/my-stack' };
     const volumeRemove = vi.fn().mockResolvedValue(undefined);
     const networkRemove = vi.fn().mockResolvedValue(undefined);
     const networkInspect = vi.fn().mockResolvedValue({ Name: 'path_default', Labels: labels, Containers: {} });
-    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', Labels: labels }] });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: labels }] });
     mockDocker.listNetworks.mockResolvedValue([{ Id: 'path-network', Name: 'path_default', Labels: labels }]);
     mockDocker.df.mockResolvedValue({
       Volumes: [{ Name: 'path_data', UsageData: { RefCount: 0, Size: 42 } }], Images: [], LayersSize: 0,
@@ -295,12 +346,10 @@ describe('DockerController.buildPrunePlan', () => {
     const plan = await controller.buildPrunePlan(['volumes', 'networks'], 'managed', ['my-stack'], 1);
     const result = await controller.executePrunePlan(plan, ['my-stack']);
 
-    expect(result.outcomes).toEqual(expect.arrayContaining([
-      expect.objectContaining({ target: 'volumes', status: 'removed' }),
-      expect.objectContaining({ target: 'networks', status: 'removed' }),
-    ]));
-    expect(volumeRemove).toHaveBeenCalledWith({ force: false });
-    expect(networkRemove).toHaveBeenCalled();
+    expect(plan.items).toEqual([]);
+    expect(result.outcomes).toEqual([]);
+    expect(volumeRemove).not.toHaveBeenCalled();
+    expect(networkRemove).not.toHaveBeenCalled();
   });
 
   it('enumerates managed stopped containers and never calls pruneSystem', async () => {
@@ -346,6 +395,7 @@ describe('DockerController.buildPrunePlan', () => {
     mockDocker.listVolumes.mockResolvedValue({
       Volumes: [{
         Name: 'my-stack_data',
+        CreatedAt: '2026-01-01T00:00:00Z',
         Labels: { 'com.docker.compose.project': 'my-stack' },
         UsageData: null,
       }],
@@ -369,6 +419,7 @@ describe('DockerController.buildPrunePlan', () => {
     mockDocker.listVolumes.mockResolvedValue({
       Volumes: [{
         Name: 'my-stack_data',
+        CreatedAt: '2026-01-01T00:00:00Z',
         Labels: { 'com.docker.compose.project': 'my-stack' },
         UsageData: null,
       }],
@@ -409,7 +460,7 @@ describe('DockerController.buildPrunePlan', () => {
     expect(plan.items.map((i) => i.id)).toEqual(['img-labeled']);
   });
 
-  it('includes previous free tags of a repo still used by a managed container', async () => {
+  it('does not delete a previous free tag of a repo used by a managed container', async () => {
     mockDocker.listContainers.mockResolvedValue([
       {
         Id: 'c-run',
@@ -428,18 +479,12 @@ describe('DockerController.buildPrunePlan', () => {
     const dc = DockerController.getInstance(1);
     const plan = await dc.buildPrunePlan(['images'], 'managed', ['my-stack'], 1);
 
-    expect(plan.items).toEqual([
-      expect.objectContaining({
-        id: 'img-old',
-        managed: true,
-        reason: 'Unused image whose repository is used by a Sencho stack',
-      }),
-    ]);
-    // Repository sharing is not ownership: confirm surface must not name a stack.
-    expect(plan.items[0]?.stackName).toBeUndefined();
+    // The old tag has no project label of its own. Repository sharing is not
+    // ownership evidence, so it stays out of a managed plan.
+    expect(plan.items).toEqual([]);
   });
 
-  it('attributes stackName for label-owned free images but not for repo-matched free tags', async () => {
+  it('attributes only the label-owned free image', async () => {
     mockDocker.listContainers.mockResolvedValue([
       {
         Id: 'c-run',
@@ -466,12 +511,7 @@ describe('DockerController.buildPrunePlan', () => {
     const plan = await dc.buildPrunePlan(['images'], 'managed', ['my-stack'], 1);
     const byId = Object.fromEntries(plan.items.map((item) => [item.id, item]));
 
-    expect(byId['img-old']).toEqual(
-      expect.objectContaining({
-        reason: 'Unused image whose repository is used by a Sencho stack',
-      }),
-    );
-    expect(byId['img-old']?.stackName).toBeUndefined();
+    expect(byId['img-old']).toBeUndefined();
     expect(byId['img-labeled']).toEqual(
       expect.objectContaining({
         managed: true,
@@ -616,7 +656,7 @@ describe('DockerController.buildPrunePlan', () => {
     expect(plan.items.some((i) => i.target === 'images' && i.id === 'img-shared')).toBe(false);
   });
 
-  it('attributes via listed image RepoTags when the managed container Image is a bare digest', async () => {
+  it('does not attribute a previous tag from a listed RepoTags repository match', async () => {
     mockDocker.listContainers.mockResolvedValue([
       {
         Id: 'c-run',
@@ -635,7 +675,7 @@ describe('DockerController.buildPrunePlan', () => {
     const dc = DockerController.getInstance(1);
     const plan = await dc.buildPrunePlan(['images'], 'managed', ['my-stack'], 1);
 
-    expect(plan.items.map((i) => i.id)).toEqual(['img-old']);
+    expect(plan.items).toEqual([]);
   });
 
   it('uses SharedSize when estimating reclaimable image bytes', async () => {
@@ -841,11 +881,13 @@ describe('DockerController.executePrunePlan', () => {
       Volumes: [
         {
           Name: 'planned-vol',
+          CreatedAt: '2026-01-01T00:00:00Z',
           Labels: { 'com.docker.compose.project': 'my-stack' },
           UsageData: null,
         },
         {
           Name: 'other-vol',
+          CreatedAt: '2026-01-01T00:00:00Z',
           Labels: { 'com.docker.compose.project': 'my-stack' },
           UsageData: null,
         },
@@ -889,6 +931,7 @@ describe('DockerController.executePrunePlan', () => {
     mockDocker.listVolumes.mockResolvedValue({
       Volumes: [{
         Name: 'v1',
+        CreatedAt: '2026-01-01T00:00:00Z',
         Labels: { 'com.docker.compose.project': 'my-stack' },
         UsageData: null,
       }],
@@ -939,7 +982,12 @@ describe('DockerController.executePrunePlan', () => {
 
   it('refuses to build a volume plan, and logs why, when the volume usage cannot be read', async () => {
     mockDocker.listVolumes.mockResolvedValue({
-      Volumes: [{ Name: 'v1', Labels: { 'com.docker.compose.project': 'my-stack' }, UsageData: null }],
+      Volumes: [{
+        Name: 'v1',
+        CreatedAt: '2026-01-01T00:00:00Z',
+        Labels: { 'com.docker.compose.project': 'my-stack' },
+        UsageData: null,
+      }],
     });
     mockDocker.modem.dial.mockImplementation((_o: unknown, cb: (err: Error | null) => void) => cb(new Error('daemon busy')));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -962,7 +1010,12 @@ describe('DockerController.executePrunePlan', () => {
 
   it('does not remove a volume whose usage cannot be read at execute time', async () => {
     mockDocker.listVolumes.mockResolvedValue({
-      Volumes: [{ Name: 'v1', Labels: { 'com.docker.compose.project': 'my-stack' }, UsageData: null }],
+      Volumes: [{
+        Name: 'v1',
+        CreatedAt: '2026-01-01T00:00:00Z',
+        Labels: { 'com.docker.compose.project': 'my-stack' },
+        UsageData: null,
+      }],
     });
     mockDocker.df.mockResolvedValue({
       Volumes: [{ Name: 'v1', UsageData: { RefCount: 0, Size: 5 } }],
