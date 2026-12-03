@@ -175,6 +175,19 @@ describe('normalizePruneTargets', () => {
 });
 
 describe('DockerController.buildPrunePlan', () => {
+  it('never plans a labelled recovery helper image before its id is registered', async () => {
+    mockDocker.listImages.mockResolvedValue([{
+      Id: 'sha256:' + 'f'.repeat(64),
+      RepoTags: [],
+      Labels: { 'dev.sencho.recovery.helper': '1' },
+      Containers: 0,
+    }]);
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(['images'], 'all', [], 1);
+
+    expect(plan.items).toEqual([]);
+  });
+
   it('projects target metadata and only safe ownership labels in all scope', async () => {
     mockDocker.listImages.mockResolvedValue([{
       Id: 'sha256:dangling',

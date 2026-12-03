@@ -213,6 +213,17 @@ describe('evaluateCoverage', () => {
       .toBe('partially_protected');
   });
 
+  it('is Unknown, not Partially protected, when a covered root sits beside an unknown identity', () => {
+    // A volume whose inspect failed is unknown evidence about a root that
+    // exists. Reporting Partially protected would let the covered root answer
+    // for evidence the listing could not establish.
+    expect(evaluateCoverage({
+      volumeProtection: 'available',
+      roots: [covered('a'), root(storage('b'), [], [], 'unknown')],
+      now: NOW,
+    })).toMatchObject({ state: 'unknown', reason: 'root_evidence_unknown' });
+  });
+
   it('is Unprotected when nothing is covered and the evidence is complete', () => {
     expect(evaluateCoverage({ volumeProtection: 'available', roots: [bare('a'), root(storage('b'), [], [], 'unsupported')], now: NOW }))
       .toMatchObject({ state: 'unprotected', reason: 'no_root_covered' });

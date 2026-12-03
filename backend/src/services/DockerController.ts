@@ -713,6 +713,11 @@ class DockerController {
     };
   }
 
+  /** True when the image summary carries the durable recovery helper label. */
+  private static isRecoveryHelperImage(img: { Labels?: Record<string, string> | null }): boolean {
+    return Boolean(img.Labels?.[RECOVERY_HELPER_IMAGE_LABEL]);
+  }
+
   /** True when an image is unused and has no meaningful tag (dangling / untagged). */
   private static isDanglingImage(img: { RepoTags?: string[] | null; Containers?: number }): boolean {
     if ((img.Containers ?? 0) !== 0) return false;
@@ -731,20 +736,38 @@ class DockerController {
     isImageHeld?: (imageId: string) => boolean,
   ): Promise<{ success: boolean; reclaimedBytes: number }> {
     const beforeDf = await this.safeDfSnapshot();
-    const rawImages = await this.docker.listImages({ all: false });
+    type ImageSummary = {
+      Id: string;
+      RepoTags?: string[] | null;
+      Labels?: Record<string, string> | null;
+      Containers?: number;
+    };
+    const rawImages = await this.docker.listImages({ all: false }) as ImageSummary[];
     // Sencho's own images are never candidates, whoever calls this: the recovery
     // helper is unused by any container and would otherwise read as prunable, and
     // removing it takes away the only program that can read that node's points.
     const selfIdentity = SelfIdentityService.getInstance();
-    const candidates = (rawImages as Array<{ Id: string; RepoTags?: string[] | null; Containers?: number }>)
-      .filter((img) => eligible(img) && !selfIdentity.isOwnImage(img.Id) && !isImageHeld?.(img.Id));
+    const candidates = rawImages
+      .filter((img) => eligible(img)
+        && !DockerController.isRecoveryHelperImage(img)
+        && !selfIdentity.isOwnImage(img.Id)
+        && !isImageHeld?.(img.Id));
 
+    // A registration can lag a pull, and a candidate can be tagged or start
+    // being used between the listing and the removal. Re-read the summaries once
+    // before deleting so the durable label, self identity and the eligibility
+    // predicate are asked again against the state removal will act on.
+    const freshById = new Map<string, ImageSummary>();
+    for (const img of await this.docker.listImages({ all: false }) as ImageSummary[]) freshById.set(img.Id, img);
     for (const img of candidates) {
-      if (isImageHeld?.(img.Id)) continue;
+      const fresh = freshById.get(img.Id);
+      if (!fresh) continue;
+      if (!eligible(fresh) || DockerController.isRecoveryHelperImage(fresh)) continue;
+      if (selfIdentity.isOwnImage(fresh.Id) || isImageHeld?.(fresh.Id)) continue;
       try {
-        await this.docker.getImage(img.Id).remove({ force: true });
+        await this.docker.getImage(fresh.Id).remove({ force: true });
       } catch (e) {
-        console.error(`[pruneImagesEnumerated] Failed to remove image ${sanitizeForLog(img.Id)}:`, e);
+        console.error(`[pruneImagesEnumerated] Failed to remove image ${sanitizeForLog(fresh.Id)}:`, e);
       }
     }
 
@@ -1245,6 +1268,7 @@ class DockerController {
       const { repoKeys } = buildManagedImageRepoSet(managedContainers, rawImages);
       const prunable = rawImages.filter((img) => {
         if (img.Containers !== 0 || selfIdentity.isOwnImage(img.Id)) return false;
+        if (DockerController.isRecoveryHelperImage(img)) return false;
         if (isImageHeld?.(img.Id)) return false;
         return classifyManagedImageCandidate({
           imageId: img.Id,
@@ -1262,7 +1286,25 @@ class DockerController {
       // shared exclusively between prunable images (Docker frees the layer
       // once, but the per-image formula subtracts it from every referrer).
       const beforeDf = await this.safeDfSnapshot();
-      await Promise.all(prunable.map(async (img) => {
+      // A pull that has not been registered yet, or a container that started
+      // using the image, must not lose the durable helper label or the image to
+      // a stale candidate list. Re-read the summaries immediately before the
+      // removals and keep only what still passes the same guards.
+      type ManagedImageSummary = {
+        Id: string;
+        Labels?: Record<string, string> | null;
+        Containers?: number;
+      };
+      const freshById = new Map<string, ManagedImageSummary>();
+      for (const img of await this.docker.listImages({ all: false }) as ManagedImageSummary[]) freshById.set(img.Id, img);
+      const stillPrunable = prunable.filter((img) => {
+        const fresh = freshById.get(img.Id);
+        if (!fresh) return false;
+        if (DockerController.isRecoveryHelperImage(fresh)) return false;
+        if (selfIdentity.isOwnImage(fresh.Id)) return false;
+        return (fresh.Containers ?? 0) === 0;
+      });
+      await Promise.all(stillPrunable.map(async (img) => {
         try {
           await this.docker.getImage(img.Id).remove({ force: true });
         } catch (e) {
@@ -1617,6 +1659,7 @@ class DockerController {
       const freeingImages = ordered.includes('containers');
       for (const img of rawImages) {
         if (selfIdentity.isOwnImage(img.Id)) continue;
+        if (DockerController.isRecoveryHelperImage(img)) continue;
         if (isImageHeld?.(img.Id)) continue;
         if (isFullySyntheticHoldImage(img.RepoTags ?? [])) continue;
         const refs = imageToContainerIds.get(img.Id) ?? [];
@@ -2043,10 +2086,15 @@ class DockerController {
     return { outcome, mutated };
   }
 
-  private async listedImageById(id: string): Promise<{ Id: string; RepoTags?: string[] | null } | undefined> {
+  private async listedImageById(id: string): Promise<{
+    Id: string;
+    RepoTags?: string[] | null;
+    Labels?: Record<string, string> | null;
+  } | undefined> {
     const images = await this.docker.listImages({ all: false }) as Array<{
       Id: string;
       RepoTags?: string[] | null;
+      Labels?: Record<string, string> | null;
     }>;
     return DockerController.listedImageMatch(images, id);
   }
@@ -2070,6 +2118,11 @@ class DockerController {
     if (!img) {
       return DockerController.plannedImageResult({
         id: item.id, target: 'images', status: 'skipped', reason: 'Image no longer exists',
+      });
+    }
+    if (DockerController.isRecoveryHelperImage(img)) {
+      return DockerController.plannedImageResult({
+        id: item.id, target: 'images', status: 'skipped', reason: 'Recovery helper image',
       });
     }
     if (isFullySyntheticHoldImage(img.RepoTags ?? [])) {
