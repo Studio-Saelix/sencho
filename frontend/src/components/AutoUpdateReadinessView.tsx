@@ -834,6 +834,11 @@ const READINESS_COMPARATORS = {
 
 const HEAD_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] [&_button]:uppercase';
 const COLUMN_COUNT = 8;
+// A manual Recheck runs the scan in the background. Read its status until it
+// settles so the board that started it cannot stay on the old verdict.
+const RECHECK_SETTLE_POLL_MS = 2500;
+const RECHECK_SETTLE_POLL_INTERVAL_MS = 2000;
+const RECHECK_SETTLE_LIMIT_MS = 5 * 60 * 1000;
 
 function ReadinessTableRow({
   row,
@@ -1386,6 +1391,9 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
   // whose checks all fail would silently vanish from this view.
   const [checkFailures, setCheckFailures] = useState<{ stack: string; reason: string | null }[]>([]);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Deadline for reading a manual Recheck through settlement. It bounds the
+  // status polling if a scan never reports a settled state.
+  const settleDeadlineRef = useRef(0);
   // Monotonic token guards against stale setGroups from older fetches.
   const loadTokenRef = useRef(0);
   // Separate token for the cadence fetch: a slow initial /status must not
@@ -1439,20 +1447,31 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         const fleetDetail = await detailRes.json() as Record<string, Record<string, StackUpdateInfo>>;
         const currentLocalId = nodesRef.current.find(n => n.type === 'local')?.id ?? null;
         const localDetail = currentLocalId === null ? {} : (fleetDetail[String(currentLocalId)] ?? {});
-        const failures = Object.entries(localDetail)
-          // Partial means the check did not finish (a failed image probe or an
-          // unreadable Compose file), so it belongs beside a failed check in
-          // the advisory. Neither can be treated as "up to date".
+        // Partial means the check did not finish (a failed image probe or an
+        // unreadable Compose file), so it belongs beside a failed check in the
+        // advisory. Neither can be treated as "up to date". Hub-owned remote
+        // rows are included too: a direct refresh can fail on one node while
+        // the control cadence and the local rows look clean.
+        const localFailures = Object.entries(localDetail)
           .filter(([, info]) => info.checkStatus === 'failed' || info.checkStatus === 'partial')
-          .map(([stack, info]) => ({ stack, reason: info.lastError }))
-          .sort((a, b) => a.stack.localeCompare(b.stack));
+          .map(([stack, info]) => ({ stack, reason: info.lastError }));
+        const failures: { stack: string; reason: string | null }[] = [...localFailures];
+        for (const [nodeIdStr, nodeDetail] of Object.entries(fleetDetail)) {
+          if (nodeIdStr === String(currentLocalId) || !nodeDetail || typeof nodeDetail !== 'object') continue;
+          const nodeName = nodesRef.current.find(n => String(n.id) === nodeIdStr)?.name ?? 'remote node';
+          for (const [stack, info] of Object.entries(nodeDetail)) {
+            if (info?.checkStatus !== 'failed' && info?.checkStatus !== 'partial') continue;
+            failures.push({ stack: `${stack} (${nodeName})`, reason: info.lastError ?? null });
+          }
+        }
+        failures.sort((a, b) => a.stack.localeCompare(b.stack));
         for (const [stack, info] of Object.entries(localDetail)) {
           if (info.checkStatus !== 'partial' || !info.hasUpdate) continue;
           if ((info.services ?? []).some(service => service.checkStatus === 'ok' && service.hasUpdate)) {
             confirmedLocalPartialStacks.add(stack);
           }
         }
-        hiddenLocalStacks = new Set(failures
+        hiddenLocalStacks = new Set(localFailures
           .map(f => f.stack)
           .filter(stack => !confirmedLocalPartialStacks.has(stack)));
         // A node that does not record a decision (an older remote) shows no
@@ -1651,19 +1670,40 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
   // Detection-cadence status for the control instance (localOnly): the readiness
   // list is fleet-wide, but the cadence shown by the card is this instance's own
   // scanner, configured in Settings. Each node runs its own scanner.
-  const loadCadence = useCallback(async () => {
+  const loadCadence = useCallback(async (): Promise<ImageUpdateStatus | null> => {
     const token = ++cadenceTokenRef.current;
     try {
       const res = await apiFetch('/image-updates/status', { localOnly: true });
-      if (!res.ok) return;
+      if (!res.ok) return null;
       const data = await res.json() as ImageUpdateStatus;
       // Drop the result if a newer cadence load started, or the view unmounted,
       // while this one was in flight.
       if (token === cadenceTokenRef.current) setCadence(data);
+      return data;
     } catch (e) {
       console.error('[AutoUpdate] failed to load image-update cadence status', e);
+      return null;
     }
   }, []);
+
+  /**
+   * Read the scanner status until the manual Recheck settles, then reload the
+   * rows. Rows alone cannot show an aborted scan: a discovery failure leaves
+   * them unchanged, so a view that reloaded only rows would keep the previous
+   * verdict (and the running indicator) indefinitely.
+   */
+  const pollScanSettlement = useCallback(async () => {
+    refreshTimerRef.current = null;
+    const status = await loadCadence();
+    if (status?.checking && Date.now() < settleDeadlineRef.current) {
+      refreshTimerRef.current = setTimeout(() => {
+        void pollScanSettlement();
+      }, RECHECK_SETTLE_POLL_INTERVAL_MS);
+      return;
+    }
+    settleDeadlineRef.current = 0;
+    await loadReadiness();
+  }, [loadCadence, loadReadiness]);
 
   useEffect(() => {
     if (nodesSignature === '') return;
@@ -1673,6 +1713,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
       // Invalidate any in-flight fetch and cancel pending refresh timers on unmount.
       loadTokenRef.current++;
       cadenceTokenRef.current++;
+      settleDeadlineRef.current = 0;
       if (refreshTimerRef.current) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
@@ -1709,16 +1750,16 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         return;
       }
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      settleDeadlineRef.current = Date.now() + RECHECK_SETTLE_LIMIT_MS;
       refreshTimerRef.current = setTimeout(() => {
-        refreshTimerRef.current = null;
-        loadReadiness();
-      }, 2500);
+        void pollScanSettlement();
+      }, RECHECK_SETTLE_POLL_MS);
     } catch (err) {
       toast.error((err as Error)?.message || 'Failed to trigger refresh');
     } finally {
       setRefreshing(false);
     }
-  }, [loadReadiness, loadCadence]);
+  }, [pollScanSettlement, loadCadence]);
 
   const { mode: viewMode, setMode: setViewMode } = useReadinessViewMode();
   // A fast first answer never flashes the skeleton; the min-h wrapper holds the pane open until the data lands.

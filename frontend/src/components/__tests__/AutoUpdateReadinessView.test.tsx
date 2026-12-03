@@ -1419,6 +1419,37 @@ describe('AutoUpdateReadinessView check-failed advisory', () => {
     expect(screen.getByText('No verified updates')).toBeInTheDocument();
   });
 
+  it('lists a hub-owned remote stack whose direct refresh failed', async () => {
+    mockNodes.splice(0, mockNodes.length,
+      { id: 1, name: 'Local', type: 'local', status: 'online' },
+      { id: 2, name: 'Edge', type: 'remote', status: 'online' },
+    );
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '2': {
+              web: { hasUpdate: false, checkStatus: 'failed', lastError: 'Target update check unavailable', checkedAt: 1 },
+            },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockResolvedValue({ ok: true, json: async () => null });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/could not be checked/i)).toBeInTheDocument();
+    expect(screen.getByText('web (Edge)')).toBeInTheDocument();
+    expect(screen.getByText(/Target update check unavailable/)).toBeInTheDocument();
+    // A remote failed row is not a clean, current fleet verdict.
+    expect(screen.queryByText('All stacks on current builds')).toBeNull();
+  });
+
   it('lists local stacks whose check is partial, with the reason', async () => {
     mockedFetch.mockImplementation((url: string) => {
       if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
