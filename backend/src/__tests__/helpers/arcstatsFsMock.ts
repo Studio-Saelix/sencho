@@ -60,6 +60,7 @@ function enoent(path: string): NodeJS.ErrnoException {
 export function installArcstatsFsMock(): ArcstatsFsMock {
   const realReadFile = fs.readFile.bind(fs);
   const realStat = fs.stat.bind(fs);
+  const realOpen = fs.open.bind(fs);
   const reads = new Map<string, string | NodeJS.ErrnoException>();
   const sequences = new Map<string, string[]>();
   const counts = new Map<string, number>();
@@ -99,6 +100,47 @@ export function installArcstatsFsMock(): ArcstatsFsMock {
     if (isCandidatePath(key)) throw enoent(key);
     return (realStat as (...a: unknown[]) => unknown)(p, ...rest);
   }) as unknown as typeof fs.stat);
+
+  // cgroup reads validate the descriptor they are about to read. Registered
+  // files get a small FileHandle stand-in; unregistered paths open for real so
+  // a test can replace a fixture on disk between the metadata check and read.
+  vi.spyOn(fs, 'open').mockImplementation((async (p: unknown, flags: unknown, mode?: unknown) => {
+    const key = String(p);
+    if (!reads.has(key) && !sequences.has(key)) {
+      return (realOpen as (...a: unknown[]) => unknown)(p, flags, mode);
+    }
+    const nextContent = (): string | NodeJS.ErrnoException | undefined => {
+      if (sequences.has(key)) {
+        const seq = sequences.get(key)!;
+        return seq.length > 1 ? seq.shift()! : seq[0];
+      }
+      return reads.get(key);
+    };
+    const handle = {
+      stat: async () => {
+        const explicit = stats.get(key);
+        if (explicit) {
+          if (explicit instanceof Error) throw explicit;
+          return { isFile: () => explicit.isFile, size: explicit.size };
+        }
+        // Registered reads without metadata behave like cgroup pseudo-files,
+        // which report size 0 even though they return content.
+        return { isFile: () => true, size: 0 };
+      },
+      read: async (buffer: Buffer, offset: number, length: number) => {
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        const value = nextContent();
+        if (value instanceof Error) throw value;
+        if (typeof value !== 'string') return { bytesRead: 0 };
+        const bytes = Buffer.from(value);
+        const bytesRead = Math.min(length, bytes.length);
+        bytes.copy(buffer, offset, 0, bytesRead);
+        return { bytesRead };
+      },
+      close: async () => {},
+    };
+    return handle as unknown as Awaited<ReturnType<typeof fs.open>>;
+  }) as unknown as typeof fs.open);
 
   return {
     setRead: (path, content) => reads.set(path, content),

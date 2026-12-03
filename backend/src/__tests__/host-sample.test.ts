@@ -10,6 +10,9 @@
  * both `/proc/meminfo` and the cgroup fixture tree are deterministic.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
 import {
   installArcstatsFsMock,
   type ArcstatsFsMock,
@@ -375,6 +378,31 @@ describe('nested host: capacity from Docker, usage from the cgroup', () => {
     });
   });
 
+  it('keeps the legacy wire shape in one scope when measured dimensions differ', async () => {
+    // CPU agrees with the kernel (8 cores) and keeps the kernel reading, while
+    // memory disagrees (4 GiB vs 16 GiB) and is measured from the cgroup. A
+    // reader that cannot render unknown must not receive both scopes.
+    mockDockerInfo.mockResolvedValue({ NCPU: 8, MemTotal: 4 * GiB });
+    setCgroup({ cpus: '0-7', memoryCurrent: 2 * GiB });
+    const sample = await readLocalHostSample(NODE_ID);
+    expect(sample.cpu.usage.kind).toBe('measured');
+    expect(sample.memory.usage.kind).toBe('measured');
+    if (sample.cpu.usage.kind !== 'measured' || sample.memory.usage.kind !== 'measured') {
+      throw new Error('expected both dimensions to be measured');
+    }
+    expect(sample.cpu.usage.source).toBe('kernel');
+    expect(sample.memory.usage.source).toBe('cgroup');
+
+    const wire = hostSampleToWire(sample, { allowUnknown: false });
+    expect(wire.cpu).toEqual({ usage: '12.3', cores: 8 });
+    expect(wire.memory).toEqual({
+      total: KERNEL_TOTAL,
+      used: 4 * GiB,
+      free: 12 * GiB,
+      usagePercent: '25.0',
+    });
+  });
+
 
   it('measures CPU from the cgroup counter, taking a second reading on the first call', async () => {
     setCgroup({ cpuUsecSequence: [1_000_000, 1_050_000] });
@@ -504,6 +532,37 @@ describe('nested host: unknown usage is reported, never the outer machine', () =
     arcFs.setStat(`${CGROUP}/memory.current`, { isFile: true, size: 2 * 1024 * 1024 });
     const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
     expect(wire.memory.used).toBeNull();
+  });
+
+  it('caps the read when a pseudo-file reports size zero but its content exceeds the bound', async () => {
+    // cgroup files often report size 0. The bound has to apply to the bytes
+    // actually read, not only to the metadata seen before the read.
+    arcFs.setRead(`${CGROUP}/cgroup.controllers`, 'cpuset cpu memory\n');
+    arcFs.setRead(`${CGROUP}/cpuset.cpus.effective`, '0-1\n');
+    arcFs.setRead(`${CGROUP}/cpu.stat`, `usage_usec 1000000\n${'x'.repeat(2 * 1024 * 1024)}`);
+    arcFs.setStat(`${CGROUP}/cpu.stat`, { isFile: true, size: 0 });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.cpu.usage).toBeNull();
+  });
+
+  it('validates the opened file when the pathname was replaced after the earlier check', async () => {
+    // The earlier pathname check sees a small regular file, then the path is
+    // replaced with an oversized file before the read opens it.
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-cgroup-'));
+    try {
+      await fs.writeFile(path.join(root, 'cgroup.controllers'), 'cpuset cpu memory\n');
+      await fs.writeFile(path.join(root, 'cpuset.cpus.effective'), '0-1\n');
+      await fs.writeFile(
+        path.join(root, 'cpu.stat'),
+        `usage_usec 1000000\n${'x'.repeat(2 * 1024 * 1024)}`,
+      );
+      process.env.SENCHO_HOST_CGROUP_PATH = root;
+      arcFs.setStat(path.join(root, 'cpu.stat'), { isFile: true, size: 10 });
+      const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+      expect(wire.cpu.usage).toBeNull();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it('prefers the SENCHO_HOST_CGROUP_PATH override and ignores the fixed path', async () => {

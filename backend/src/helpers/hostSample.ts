@@ -1,5 +1,5 @@
 import si from 'systeminformation';
-import { promises as fs } from 'fs';
+import { constants as fsConstants, promises as fs } from 'fs';
 import path from 'path';
 import { CacheService } from '../services/CacheService';
 import { NodeRegistry } from '../services/NodeRegistry';
@@ -135,6 +135,27 @@ function isExpectedFsError(err: unknown): boolean {
 }
 
 /**
+ * Validate the opened file and cap the bytes read. The check and the read use
+ * the same descriptor, so a pathname replaced after an earlier inspection
+ * cannot turn into a named pipe or an oversized target. A cgroup pseudo-file
+ * may report size 0, so the bound applies to bytes actually read.
+ */
+async function readBoundedCgroupFile(filePath: string): Promise<string | undefined> {
+  // O_NONBLOCK keeps a FIFO from blocking the open before its type is checked.
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_CGROUP_FILE_BYTES) return undefined;
+    const buffer = Buffer.allocUnsafe(MAX_CGROUP_FILE_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead > MAX_CGROUP_FILE_BYTES) return undefined;
+    return buffer.toString('utf8', 0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
  * Read one cgroup file. Any unreadable file is the normal non-nested case and
  * resolves to undefined so the caller reports usage unknown; an unexpected
  * error is logged once per code and resolves the same way.
@@ -142,14 +163,9 @@ function isExpectedFsError(err: unknown): boolean {
 async function readCgroupFile(root: string, name: string): Promise<string | undefined> {
   const filePath = path.join(root, name);
   try {
-    // An operator-supplied root is checked per file before reading: a regular
-    // file of bounded size. The fixed path is trusted, like the fixed paths in
-    // hostMemory.ts, and a named pipe or an accidentally huge target under the
-    // override would otherwise block or read far more than a counter needs.
-    if (isCgroupOverride(root)) {
-      const info = await fs.stat(filePath);
-      if (!info.isFile() || info.size > MAX_CGROUP_FILE_BYTES) return undefined;
-    }
+    // The fixed path is trusted, like the fixed paths in hostMemory.ts. An
+    // operator-supplied root is checked through the descriptor that is read.
+    if (isCgroupOverride(root)) return await readBoundedCgroupFile(filePath);
     return await fs.readFile(filePath, 'utf8');
   } catch (err) {
     if (isExpectedFsError(err)) return undefined;
@@ -488,19 +504,23 @@ function diskToWire(disk: DiskSample | null): Omit<DiskSample, 'use'> | null {
  *
  * `allowUnknown: false` is for a reader that predates nullable usage (a hub
  * older than this release): it receives the kernel view instead of `NaN%`.
- * If either dimension is unknown, the whole reading falls back to the kernel
- * view, so a kernel CPU is never paired with a cgroup memory total. A sample
- * whose dimensions are both measured still reports the scoped values, and the
- * local UI always allows unknown.
+ * If either dimension is unknown, or the measured dimensions come from
+ * different scopes, the whole reading falls back to the kernel view, so a
+ * kernel CPU is never paired with a cgroup memory total. A sample whose
+ * dimensions are both measured from the same scope reports those values, and
+ * the local UI always allows unknown.
  */
 export function hostSampleToWire(
   sample: HostSample,
   options: { allowUnknown?: boolean } = {},
 ): HostSampleWire {
   const allowUnknown = options.allowUnknown ?? true;
-  const cpuUnknown = sample.cpu.usage.kind === 'unknown';
-  const memoryUnknown = sample.memory.usage.kind === 'unknown';
-  if (!allowUnknown && (cpuUnknown || memoryUnknown)) {
+  const cpuMeasured = sample.cpu.usage.kind === 'measured';
+  const memoryMeasured = sample.memory.usage.kind === 'measured';
+  const mixedSources = sample.cpu.usage.kind === 'measured'
+    && sample.memory.usage.kind === 'measured'
+    && sample.cpu.usage.source !== sample.memory.usage.source;
+  if (!allowUnknown && (!cpuMeasured || !memoryMeasured || mixedSources)) {
     return {
       cpu: {
         usage: sample.kernel.cpu.usage.toFixed(1),
