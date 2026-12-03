@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
-import { PROXY_TIER_HEADER } from '../services/license-headers';
+import { PROXY_ROLE_HEADER, PROXY_TIER_HEADER } from '../services/license-headers';
 import { LicenseService } from '../services/LicenseService';
 import { resolveUpgradeClientIp, resolveUpgradeProtocol } from '../helpers/clientIp';
 import { wsProxyServer } from '../proxy/websocketProxy';
@@ -38,9 +38,11 @@ export async function handleRemoteForwarder(
     target: ProxyTarget;
     /** Hub browser operator; recorded as acting_as on the remote audit trail. */
     actingAs?: string;
+    /** Role of the user being relayed; replaces whatever the caller sent. */
+    actorRole?: string;
   },
 ): Promise<void> {
-  const { pathname, target, actingAs } = opts;
+  const { pathname, target, actingAs, actorRole } = opts;
   if (!target.apiUrl) return reject(socket, 503, 'Service Unavailable');
 
   const wsTarget = target.apiUrl.replace(/\/$/, '').replace(/^https?/, (m) => m === 'https' ? 'wss' : 'ws');
@@ -124,6 +126,10 @@ export async function handleRemoteForwarder(
   req.headers['x-forwarded-proto'] = validatedProtocol;
   const fwdHeaders = LicenseService.getInstance().getProxyHeaders();
   req.headers[PROXY_TIER_HEADER] = fwdHeaders.tier;
+  // Same rule as the HTTP hop: a node whose credential is an API token narrows
+  // it to this role.
+  delete req.headers[PROXY_ROLE_HEADER];
+  if (actorRole) req.headers[PROXY_ROLE_HEADER] = actorRole;
   // Strip nodeId from the forwarded URL so the remote treats the request as
   // local. The remote has no record of the gateway's nodeId; leaving it would
   // trigger nodeContext's 404 branch.

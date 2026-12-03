@@ -17,6 +17,7 @@ import { ROLE_PERMISSIONS } from '../middleware/permissions';
 import { rejectUpgrade as reject } from './reject';
 import { MESH_REJECT_HEADER } from '../mesh/rejectReason';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
+import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
 import { isDebugEnabled } from '../utils/debug';
 import { HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
@@ -190,7 +191,7 @@ export function attachUpgrade(
           if (isDebugEnabled()) console.log('[Auth:diag] WS API token rejected:', validation.reason);
           return rejectWith(401, 'Unauthorized', 'unauthorized');
         }
-        const principal = resolveApiTokenPrincipal(validation.token);
+        const principal = resolveApiTokenPrincipal(validation.token, req.headers[PROXY_ROLE_HEADER]);
         if (!principal.ok) {
           if (isDebugEnabled()) console.log('[Auth:diag] WS API token rejected:', principal.reason);
           return rejectWith(401, 'Unauthorized', 'unauthorized');
@@ -376,10 +377,18 @@ export function attachUpgrade(
           // serve gateway-local data for a request that named a remote node.
           return reject(socket, 503, 'Service Unavailable');
         }
+        // The role the node is told it is serving: the signed-in user's or the
+        // token's resolved role, or the one a machine caller already named.
+        const isMachine = decoded.scope === 'node_proxy' || decoded.scope === 'pilot_tunnel';
+        const incomingRole = req.headers[PROXY_ROLE_HEADER];
+        const actorRole = wsResolvedUser?.role
+          ?? wsApiTokenRole
+          ?? (isMachine && typeof incomingRole === 'string' ? incomingRole : undefined);
         await handleRemoteForwarder(req, socket, head, {
           pathname,
           target,
           actingAs: wsResolvedUser?.username || decoded.username,
+          actorRole,
         });
         return;
       }

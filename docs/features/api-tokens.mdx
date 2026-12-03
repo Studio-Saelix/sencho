@@ -234,6 +234,10 @@ Net behaviour: one API token on the hub is a fleet-wide credential whose authori
 
 Managing tokens is the exception: creating, listing, and revoking tokens always act on the instance that holds them. A request to the token endpoints is never forwarded to a remote node: when `x-node-id` or `?nodeId=` names one, the request is rejected, so tokens are issued and revoked on the hub.
 
+### API tokens as node credentials
+
+A remote node is normally added with a node token. When it is added with an API token instead, each request the hub relays for a user is also limited by that user's role: the token acts with the narrower of its own reach and the user's role, and a combination where neither covers the other returns `401`. Role assignments on individual nodes or stacks do not extend an API token, so use a node token for nodes where users rely on those assignments. Calls the hub makes on its own behalf use the token's own reach.
+
 ## Managing tokens
 
 The Settings → API Tokens tab lists every active token you own as a card.
