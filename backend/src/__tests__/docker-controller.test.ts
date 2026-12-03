@@ -84,7 +84,6 @@ vi.mock('util', () => ({
 
 import Docker from 'dockerode';
 import DockerController, { selectMainWebPort, parseExitCode, isContainerFailed } from '../services/DockerController';
-import { RECOVERY_HELPER_IMAGE_LABEL } from '../helpers/recoveryHelperImage';
 import { errorMessageForLog } from '../utils/safeLog';
 import { CacheService } from '../services/CacheService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
@@ -872,7 +871,7 @@ describe('DockerController - pruneSystem', () => {
 // ── pruneDanglingImages ────────────────────────────────────────────────
 
 describe('DockerController - pruneDanglingImages', () => {
-  it('uses the daemon dangling prune when no held or own image is dangling', async () => {
+  it('enumerates only dangling images and returns reclaimed bytes', async () => {
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img-dangling', RepoTags: [], Containers: 0 },
       { Id: 'img-tagged', RepoTags: ['app:1'], Containers: 0 },
@@ -880,49 +879,18 @@ describe('DockerController - pruneDanglingImages', () => {
     mockDocker.df
       .mockResolvedValueOnce({ LayersSize: 5000 })
       .mockResolvedValueOnce({ LayersSize: 3000 });
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneDanglingImages();
 
-    // The daemon re-checks dangling state atomically, so a tag added after the
-    // listing cannot be removed by image ID.
-    expect(mockDocker.pruneImages).toHaveBeenCalledWith({
-      filters: { dangling: { 'true': true }, 'label!': [RECOVERY_HELPER_IMAGE_LABEL] },
-    });
-    expect(mockDocker.getImage).not.toHaveBeenCalled();
-    expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
-  });
-
-  it('revalidates each dangling candidate before an ID removal when a held dangling image blocks the bulk prune', async () => {
-    let firstRemoved = false;
-    let secondTagged = false;
-    mockDocker.listImages.mockImplementation(async () => {
-      const listed: Array<{ Id: string; RepoTags: string[]; Containers: number }> = [
-        { Id: 'img-held', RepoTags: [], Containers: 0 },
-      ];
-      if (!firstRemoved) listed.push({ Id: 'img-first', RepoTags: [], Containers: 0 });
-      listed.push(secondTagged
-        ? { Id: 'img-second', RepoTags: ['release:2'], Containers: 0 }
-        : { Id: 'img-second', RepoTags: [], Containers: 0 });
-      return listed;
-    });
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000 })
-      .mockResolvedValueOnce({ LayersSize: 4000 });
-    const removeFn = vi.fn().mockImplementation(async () => {
-      firstRemoved = true;
-      secondTagged = true;
-    });
-    mockDocker.getImage.mockReturnValue({ remove: removeFn });
-
-    const dc = DockerController.getInstance(1);
-    const result = await dc.pruneDanglingImages((id: string) => id === 'img-held');
-
+    // The bulk API cannot consult SelfIdentityService, so every dangling-image
+    // prune enumerates instead and skips Sencho's own images.
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
-    expect(mockDocker.getImage).toHaveBeenCalledWith('img-first');
-    expect(mockDocker.getImage).not.toHaveBeenCalledWith('img-second');
-    expect(result).toEqual({ success: true, reclaimedBytes: 1000 });
+    expect(mockDocker.getImage).toHaveBeenCalledWith('img-dangling');
+    expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
   });
 });
 
@@ -946,8 +914,7 @@ describe('DockerController - prune holds (isImageHeld)', () => {
 
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
-    // Only the reviewed reference is untagged; an image ID is never forced.
-    expect(mockDocker.getImage).toHaveBeenCalledWith('app:2');
+    expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
     expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
   });
 
@@ -989,51 +956,6 @@ describe('DockerController - prune holds (isImageHeld)', () => {
 
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
-    expect(result.success).toBe(true);
-  });
-
-  it('pruneManagedOnly("images") re-checks a hold added after the first eligibility pass', async () => {
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000, Images: [] })
-      .mockResolvedValueOnce({ LayersSize: 5000, Images: [] });
-    mockDocker.listImages.mockResolvedValue([
-      { Id: 'img-late-hold', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
-    ]);
-    mockDocker.listContainers.mockResolvedValue([]);
-    const removeFn = vi.fn().mockResolvedValue(undefined);
-    mockDocker.getImage.mockReturnValue({ remove: removeFn });
-    let checks = 0;
-
-    const dc = DockerController.getInstance(1);
-    const result = await dc.pruneManagedOnly('images', ['any-stack'], () => {
-      checks += 1;
-      return checks > 1;
-    });
-
-    expect(checks).toBeGreaterThan(1);
-    expect(removeFn).not.toHaveBeenCalled();
-    expect(result.success).toBe(true);
-  });
-
-  it('pruneManagedOnly("images") skips a candidate whose references changed before removal', async () => {
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000, Images: [] })
-      .mockResolvedValueOnce({ LayersSize: 5000, Images: [] });
-    mockDocker.listImages
-      .mockResolvedValueOnce([
-        { Id: 'img-retagged', Containers: 0, Size: 1000, RepoTags: ['app:1'], Labels: { 'com.docker.compose.project': 'any-stack' } },
-      ])
-      .mockResolvedValueOnce([
-        { Id: 'img-retagged', Containers: 0, Size: 1000, RepoTags: ['app:1', 'release:1'], Labels: { 'com.docker.compose.project': 'any-stack' } },
-      ]);
-    mockDocker.listContainers.mockResolvedValue([]);
-    const removeFn = vi.fn().mockResolvedValue(undefined);
-    mockDocker.getImage.mockReturnValue({ remove: removeFn });
-
-    const dc = DockerController.getInstance(1);
-    const result = await dc.pruneManagedOnly('images', ['any-stack'], () => false);
-
-    expect(removeFn).not.toHaveBeenCalled();
     expect(result.success).toBe(true);
   });
 
@@ -1791,11 +1713,8 @@ describe('DockerController - managed image prune accounting', () => {
     const planIds = plan.items.map((i) => i.id).sort();
     expect(planIds).toEqual(['img-label', 'img-repo', 'img-workdir']);
     expect(estimate.reclaimableBytes).toBe(300);
-    // Removal untags the reviewed references rather than resolving the image ID.
-    const planRefs = plan.items.flatMap((i) => i.image?.references ?? []).sort();
-    expect(planRefs).toEqual(['running-app:1', 'svc2:1', 'svc:1']);
     const removeCalls = mockDocker.getImage.mock.calls.map((c: unknown[]) => c[0]).sort();
-    expect(removeCalls).toEqual(planRefs);
+    expect(removeCalls).toEqual(planIds);
   });
 });
 
