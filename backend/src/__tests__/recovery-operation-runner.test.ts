@@ -396,6 +396,37 @@ describe('create point', () => {
       .toMatchObject({ state: 'failed', errorClass: 'identity_unknown' });
   });
 
+  it('keeps a failed capture completion_unknown when restic unlock fails', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    helperOverride = {
+      run: async (spec: { profile: string; onStdoutLine?: (line: string) => void }) => {
+        if (spec.profile === 'probe' && spec.onStdoutLine) {
+          spec.onStdoutLine(JSON.stringify({ dev: 63, ino: 42, uid: 0, gid: 0, mode: 16877 }));
+          return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+        }
+        return { exitCode: spec.profile === 'unlock' ? 1 : 0, stderrTail: '', aborted: false, killed: false };
+      },
+      removeForeignEpochHelpers: async () => 0,
+      countForeignEpochHelpers: async () => 0,
+    } as unknown as import('../services/recovery/restic/helperRunner').RecoveryHelperRunner;
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({
+      createPoint: async () => ({ ok: false as const, errorClass: 'identity_unknown' }),
+    }) as never);
+    service().markReadyForTests();
+
+    const admitted = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-failed-unlock',
+      requestDigest: runner.sha256Digest(['create_point', VOLUME]), transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', seeded.repositoryId)?.staleSince)
+      .not.toBeNull();
+  });
+
   it('refuses a second request while the storage lock is held, before answering 202', async () => {
     stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
     const seeded = await seedProtectableVolume();

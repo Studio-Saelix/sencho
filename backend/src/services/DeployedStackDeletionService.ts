@@ -258,8 +258,37 @@ export class DeployedStackDeletionService {
     }
     // A stack directory that is already gone has nothing for Compose to tear
     // down. Its file removal is a no-op and the record still has to settle, so
-    // the physical phase runs but skips the Compose call.
+    // the physical phase runs but skips the Compose call. The directory being
+    // gone is not evidence that its runtime is: a container can outlive the
+    // files, and retiring the record under it would report a delete that did
+    // not happen.
     const stackDirAbsent = dirProbe.kind === 'absent';
+    if (stackDirAbsent) {
+      let bound: Array<{ Name: string; State: string }>;
+      try {
+        bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
+      } catch (lookupErr) {
+        console.warn(
+          '[DeployedStackDeletion] Could not list the containers of absent stack %s:',
+          sanitizeForLog(stackName),
+          sanitizeForLog(getErrorMessage(lookupErr, 'unknown')),
+        );
+        return {
+          ok: false,
+          code: 'compose_down_failed',
+          error: `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`,
+        };
+      }
+      if (bound.length > 0) {
+        const names = bound.slice(0, 5).map((c) => c.Name).join(', ');
+        const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
+        return {
+          ok: false,
+          code: 'compose_down_failed',
+          error: `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.`,
+        };
+      }
+    }
     let skipPhysical = false;
     if (requiredBlueprintId != null) {
       if (dirProbe.kind === 'absent') {
@@ -381,7 +410,13 @@ export class DeployedStackDeletionService {
             errorMessageForLog(downErr),
           );
           db.updateCleanupPendingStatus(intentId, 'cancelled');
-          return { ok: false, code: 'compose_down_failed', error: getErrorMessage(downErr, 'Docker Compose down did not finish.') };
+          // The original exception is for the log above, never the response:
+          // Compose stderr can carry environment values and host detail.
+          return {
+            ok: false,
+            code: 'compose_down_failed',
+            error: `Docker Compose down failed for "${stackName}". Some containers or volumes may still be in place.`,
+          };
         }
       }
 

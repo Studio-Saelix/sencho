@@ -1765,13 +1765,19 @@ export class RecoveryEngineService {
     pointId: string,
     errorClass: RecoveryErrorClass,
   ): Promise<void> {
-    await this.clearResticLocks(operationId, repository);
+    // A failed capture may have left restic's lock behind exactly like a
+    // cancellation. An unlock that cannot be proven is completion_unknown, so
+    // the repository lock turns stale for review instead of being released.
+    const cleared = await this.clearResticLocks(operationId, repository);
     try {
       this.points.finalize(pointId, { status: 'failed', errorClass });
     } catch (err) {
       console.warn('[Recovery] Could not finalize point %s:', pointId, errorMessageForLog(err));
     }
-    this.operations.finish(operationId, { state: 'failed', errorClass });
+    this.operations.finish(
+      operationId,
+      cleared ? { state: 'failed', errorClass } : { state: 'completion_unknown' },
+    );
     await this.refreshHealthDeep(operationId);
   }
 
