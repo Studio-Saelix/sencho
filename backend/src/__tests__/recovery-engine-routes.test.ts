@@ -762,6 +762,31 @@ describe('GET /api/recovery/storage', () => {
     expect(res.body.verdict.reason).toBe('no_qualifying_storage');
   });
 
+  it('keeps a volume whose inspect fails as an unknown root and an unknown verdict', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
+      info: async () => ({ ID: 'engine-routes' }),
+      listVolumes: async () => ({
+        Volumes: [{ Name: 'app_data', Driver: 'local', Labels: {}, CreatedAt: new Date().toISOString() }],
+      }),
+      listContainers: async () => [],
+      getVolume: () => ({
+        inspect: async () => { throw Object.assign(new Error('daemon unavailable'), { statusCode: 500 }); },
+      }),
+      getImage: () => ({ inspect: async () => ({ Id: 'sha256:helper' }) }),
+    } as unknown as import('dockerode'));
+
+    const res = await request(app).get('/api/recovery/storage').set('Cookie', adminCookie);
+
+    // A failed inspect is not an absent volume. Dropping it would let the other
+    // roots decide the verdict from partial evidence.
+    expect(res.status).toBe(200);
+    expect(res.body.roots).toContainEqual(expect.objectContaining({ kind: 'named_volume', access: 'unknown' }));
+    expect(res.body.verdict).toMatchObject({ state: 'unknown', reason: 'root_evidence_unknown' });
+  });
+
   it('counts only points from the active repository', async () => {
     service().markReadyForTests();
     await registerEngine();

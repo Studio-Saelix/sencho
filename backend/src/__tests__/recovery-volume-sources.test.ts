@@ -13,6 +13,7 @@ import fs from 'fs';
 import path from 'path';
 import type Docker from 'dockerode';
 import { errorMessageForLog } from '../utils/safeLog';
+import { FileSystemService } from '../services/FileSystemService';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 
 const renderResults = new Map<string, { rendered: string | null; stderr: string; timedOut: boolean }>();
@@ -98,6 +99,13 @@ beforeAll(async () => {
   fs.writeFileSync(
     path.join(process.env.COMPOSE_DIR as string, 'stack-dir', 'docker-compose.yml'),
     'name: myproject\nservices:\n  db:\n    image: postgres\n',
+  );
+  // A known stack whose render fails for a reason other than its compose file
+  // being absent.
+  fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'broken'), { recursive: true });
+  fs.writeFileSync(
+    path.join(process.env.COMPOSE_DIR as string, 'broken', 'docker-compose.yml'),
+    'services:\n  web:\n    image: nginx\n',
   );
 });
 
@@ -249,6 +257,50 @@ describe('generation token and in-use observation', () => {
     expect(volumeSources.consistencyFromObservations(busy, idle)).toBe('crash_consistent_live');
     expect(volumeSources.consistencyFromObservations(null, idle)).toBe('unknown');
     expect(volumeSources.consistencyFromObservations(idle, null)).toBe('unknown');
+  });
+});
+
+describe('known stacks', () => {
+  it('fails closed when the compose directory cannot be listed', async () => {
+    // `getStacks` swallows this failure as an empty list, which would let the
+    // dependent set narrow. The strict listing must be the one recovery asks.
+    const swallowed = vi.spyOn(FileSystemService.prototype, 'getStacks').mockResolvedValue([]);
+    const strict = vi.spyOn(FileSystemService.prototype, 'getStacksStrict')
+      .mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+    try {
+      await expect(volumeSources.knownStacksFor(1)).rejects.toMatchObject({ errorClass: 'identity_unknown' });
+    } finally {
+      swallowed.mockRestore();
+      strict.mockRestore();
+    }
+  });
+
+  it('returns the stacks the strict listing found', async () => {
+    const strict = vi.spyOn(FileSystemService.prototype, 'getStacksStrict').mockResolvedValue(['stack-dir']);
+    try {
+      expect(await volumeSources.knownStacksFor(1)).toEqual(['stack-dir']);
+    } finally {
+      strict.mockRestore();
+    }
+  });
+});
+
+describe('stack render', () => {
+  it('treats a missing env_file as unrenderable, not as a stack with no compose file', async () => {
+    // Compose reports the same "no such file" for an env_file, include or extends
+    // target. A known stack keeps its directory and its compose file, so it must
+    // stay in the dependent set as unrenderable.
+    renderResults.set('stack-dir', {
+      rendered: null,
+      stderr: 'env file /srv/compose/stack-dir/.env not found: stat /srv/compose/stack-dir/.env: no such file or directory',
+      timedOut: false,
+    });
+    expect(await volumeSources.renderStackModel(1, 'stack-dir')).toBe('unrenderable');
+  });
+
+  it('answers absent only when the compose file itself is gone', async () => {
+    renderResults.set('gone-stack', { rendered: null, stderr: 'no configuration file provided', timedOut: false });
+    expect(await volumeSources.renderStackModel(1, 'gone-stack')).toBeNull();
   });
 });
 

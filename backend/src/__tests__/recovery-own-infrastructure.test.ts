@@ -155,6 +155,24 @@ describe('prune paths', () => {
     expect(fake.removedImages).toEqual([]);
   });
 
+  it('never removes the recovery helper image in a dangling prune with no hold predicate', async () => {
+    const helperId = 'sha256:' + 'a'.repeat(64);
+    const otherId = 'sha256:' + 'b'.repeat(64);
+    SelfIdentityService.getInstance().registerRecoveryImage(helperId);
+    const fake = fakeDocker([], [
+      { Id: helperId, RepoTags: [] },
+      { Id: otherId, RepoTags: [] },
+    ]);
+    useDocker(fake.docker);
+
+    const result = await DockerController.getInstance(1).pruneDanglingImages();
+
+    // The helper is dangling and unreferenced, exactly what a prune removes;
+    // the registration is the only thing that keeps it.
+    expect(fake.removedImages).toEqual([otherId]);
+    expect(result.success).toBe(true);
+  });
+
   it('refuses to remove the repository volume through the plain remove path', async () => {
     const self = SelfIdentityService.getInstance();
     self.registerRecoveryVolume('sencho-recovery-abc-def-g1');
