@@ -9,6 +9,7 @@ import {
   imageName,
   primaryPublishedHostPort,
 } from './anatomy';
+import { buildStackAnatomyMarkdown } from './anatomyMarkdown';
 
 const COMPOSE = `services:
   plex:
@@ -44,6 +45,39 @@ describe('parseAnatomy', () => {
     expect(parseAnatomy('')).toBeNull();
     expect(parseAnatomy('   ')).toBeNull();
     expect(parseAnatomy('::: not yaml :::\n  - [')).toBeNull();
+  });
+
+  it('keeps both service names when a YAML 1.1 directive would retype `on`', () => {
+    const a = parseAnatomy([
+      '%YAML 1.1',
+      '---',
+      'x-a: &a',
+      '  restart: unless-stopped',
+      'services:',
+      '  on:',
+      '    <<: *a',
+      '    image: nginx:alpine',
+      '  "true":',
+      '    <<: *a',
+      '    image: alpine',
+      '',
+    ].join('\n'))!;
+
+    expect(a.services).toEqual(['on', 'true']);
+    expect(a.restart).toBe('unless-stopped');
+  });
+
+  it('still lists services when a string-tagged merge key is a literal key', () => {
+    const a = parseAnatomy([
+      'services:',
+      '  web:',
+      '    image: x',
+      '    labels:',
+      '      !!str <<: a literal label key',
+      '',
+    ].join('\n'))!;
+
+    expect(a.services).toEqual(['web']);
   });
 
   it('parses the 3-part bind-IP port form, picking host and container', () => {
@@ -366,6 +400,33 @@ describe('assembleAnatomyInput', () => {
     expect(input.envVarCount).toBe(1);
     expect(input.missingVars).toEqual(['TOKEN']);
     expect(input.gitSource).toBe('github.com/acme/plex#main');
+  });
+
+  it('lists both YAML 1.1 service names in the dossier services section', () => {
+    const input = assembleAnatomyInput({
+      stackName: 'collision',
+      content: [
+        '%YAML 1.1',
+        '---',
+        'x-a: &a',
+        '  restart: unless-stopped',
+        'services:',
+        '  on:',
+        '    <<: *a',
+        '    image: nginx:alpine',
+        '  "true":',
+        '    <<: *a',
+        '    image: alpine',
+        '',
+      ].join('\n'),
+      envContent: '',
+      selectedEnvFile: null,
+      gitSource: null,
+    })!;
+
+    expect(input.services).toEqual(['on', 'true']);
+    const markdown = buildStackAnatomyMarkdown(input);
+    expect(markdown).toContain('## Services\n- `on`\n- `true`');
   });
 
   it('excludes $$ escaped vars from missingVars while real refs still appear', () => {

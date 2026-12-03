@@ -174,9 +174,27 @@ export function parseAnatomy(yamlText: string): Anatomy | null {
   if (!yamlText.trim()) return null;
   let parsed: unknown;
   try {
-    parsed = parseYaml(yamlText, { maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
+    // Read with the YAML 1.2 core schema even under an explicit `%YAML 1.1`
+    // directive, the same way the backend's compose parser does. Letting the
+    // directive select 1.1 typing would turn a plain service key such as `on`
+    // into the boolean `true`, which then collides with a quoted `"true"` key
+    // and drops one of the two services from Anatomy and the dossier export.
+    // Merge keys stay expanded, as the default schema did, so an anchored
+    // service block still contributes its ports, volumes, and restart policy.
+    parsed = parseYaml(yamlText, {
+      schema: 'core',
+      merge: true,
+      maxAliasCount: MAX_COMPOSE_ALIAS_COUNT,
+    });
   } catch {
-    return null;
+    // A literal string-tagged `<<` key is not a merge, but the library treats
+    // any plain `<<` as one once merge expansion is on. Read again without it
+    // so such a file still yields its services instead of disappearing.
+    try {
+      parsed = parseYaml(yamlText, { schema: 'core', maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
+    } catch {
+      return null;
+    }
   }
   if (!parsed || typeof parsed !== 'object') return null;
   const root = parsed as Record<string, unknown>;
