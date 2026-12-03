@@ -340,8 +340,11 @@ function logCapacityFailure(code: string, detail: string): void {
  */
 export async function readDockerCapacity(nodeId: number): Promise<DockerCapacity | null> {
   const known = lastGoodCapacity.get(nodeId);
-  if (known && Date.now() < (capacityRetryAt.get(nodeId) ?? 0)) {
-    return known;
+  // The throttle also covers a process that has never had a good probe: a
+  // failed cold-start fetch still sets a retry time, and without this check
+  // every poll would probe a dead daemon again.
+  if (Date.now() < (capacityRetryAt.get(nodeId) ?? 0)) {
+    return known ?? null;
   }
   try {
     const { value, outcome } = await CacheService.getInstance().getOrFetchWithMeta(

@@ -178,6 +178,8 @@ describe('readLocalHostSample when Docker and the kernel agree', () => {
 describe('readDockerCapacity', () => {
   it('falls back to the kernel view when the first docker info probe rejects, logging once', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const startedAt = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
     try {
       mockDockerInfo.mockRejectedValue(Object.assign(new Error('no socket'), { name: 'Enoent' }));
       const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
@@ -185,13 +187,19 @@ describe('readDockerCapacity', () => {
       expect(wire.cpu.usage).toBe('12.3');
       expect(wire.memory.total).toBe(KERNEL_TOTAL);
 
-      // The failure is not cached: a later poll retries the daemon instead of
-      // replaying a 30s-old failure, while the warning stays one per code.
+      // The failure is not cached, but the retry throttle still stops a poll
+      // from probing again inside the short window; once it passes, the next
+      // poll retries the daemon. The warning stays one per code.
+      await readLocalHostSample(NODE_ID);
+      expect(mockDockerInfo).toHaveBeenCalledTimes(1);
+
+      nowSpy.mockReturnValue(startedAt + 5_001);
       await readLocalHostSample(NODE_ID);
       expect(mockDockerInfo).toHaveBeenCalledTimes(2);
       const failureLogs = warn.mock.calls.filter((call) => String(call[0]).includes('docker info unavailable'));
       expect(failureLogs).toHaveLength(1);
     } finally {
+      nowSpy.mockRestore();
       warn.mockRestore();
     }
   });
@@ -268,6 +276,35 @@ describe('readDockerCapacity', () => {
       expect(mockDockerInfo).toHaveBeenCalledTimes(2);
     } finally {
       nowSpy.mockRestore();
+    }
+  });
+
+  it('throttles a failing cold-start probe even when nothing was ever cached', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const startedAt = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
+    try {
+      mockDockerInfo.mockRejectedValue(Object.assign(new Error('no socket'), { name: 'Enoent' }));
+      const first = hostSampleToWire(await readLocalHostSample(NODE_ID));
+      expect(first.cpu.cores).toBe(8);
+      expect(mockDockerInfo).toHaveBeenCalledTimes(1);
+
+      // No good capacity exists, so only the retry throttle can stop a poll
+      // from probing a dead daemon again. Evict the cache to prove the check
+      // does not depend on a stored failure.
+      CacheService.getInstance().invalidate(`docker-capacity:${NODE_ID}`);
+      await readLocalHostSample(NODE_ID);
+      expect(mockDockerInfo).toHaveBeenCalledTimes(1);
+
+      nowSpy.mockReturnValue(startedAt + 5_001);
+      mockDockerInfo.mockResolvedValue({ NCPU: 2, MemTotal: 4 * GiB });
+      const recovered = hostSampleToWire(await readLocalHostSample(NODE_ID));
+      expect(mockDockerInfo).toHaveBeenCalledTimes(2);
+      expect(recovered.cpu.cores).toBe(2);
+      expect(recovered.memory.total).toBe(4 * GiB);
+    } finally {
+      nowSpy.mockRestore();
+      warn.mockRestore();
     }
   });
 
