@@ -13,8 +13,9 @@ import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import SelfIdentityService from '../services/SelfIdentityService';
 
-const { renderVolumeNames, renderProjectNames, renderUnrenderableAt, renderCalls } = vi.hoisted(() => ({
+const { renderVolumeNames, renderDisabledVolumeNames, renderProjectNames, renderUnrenderableAt, renderCalls } = vi.hoisted(() => ({
   renderVolumeNames: new Map<string, string[]>(),
+  renderDisabledVolumeNames: new Map<string, string[]>(),
   renderProjectNames: new Map<string, string>(),
   renderUnrenderableAt: new Map<string, number>(),
   renderCalls: new Map<string, number>(),
@@ -23,19 +24,21 @@ const { renderVolumeNames, renderProjectNames, renderUnrenderableAt, renderCalls
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
-      renderConfig: async (stackName: string) => {
+      renderConfig: async (stackName: string, opts?: { allProfiles?: boolean }) => {
         const call = (renderCalls.get(stackName) ?? 0) + 1;
         renderCalls.set(stackName, call);
         if (renderUnrenderableAt.get(stackName) === call) {
           return { rendered: null, stderr: 'temporary compose failure', timedOut: false };
         }
+        const enabled = renderVolumeNames.get(stackName) ?? ['app_data'];
+        const disabled = opts?.allProfiles ? renderDisabledVolumeNames.get(stackName) ?? [] : [];
         return {
           rendered: JSON.stringify({
             name: renderProjectNames.get(stackName) ?? stackName,
             services: { web: { name: 'web', image: 'nginx', storageMounts: [] } },
             networks: {},
             volumes: Object.fromEntries(
-              (renderVolumeNames.get(stackName) ?? ['app_data']).map((name, index) => [
+              [...enabled, ...disabled].map((name, index) => [
                 `volume${index}`,
                 { name, external: false, internal: false },
               ]),
@@ -230,6 +233,7 @@ afterAll(async () => {
 beforeEach(async () => {
   helperOverride = null;
   renderVolumeNames.clear();
+  renderDisabledVolumeNames.clear();
   renderProjectNames.clear();
   renderUnrenderableAt.clear();
   renderCalls.clear();
@@ -1522,6 +1526,33 @@ describe('restore', () => {
       transport: 'local',
       authorize: allowAll,
       authorizeCrossStack: (stackName) => stackName !== 'a-first',
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires the target stack\'s access for a volume declared only in a disabled profile', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'profile-stack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.COMPOSE_DIR as string, 'profile-stack', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
+    );
+    renderDisabledVolumeNames.set('profile-stack', ['profile-only-target']);
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'profile-only-target',
+      actor: 'mallory',
+      idempotencyKey: 'restore-disabled-profile',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'profile-only-target', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: () => false,
     })).rejects.toMatchObject({ errorClass: 'permission_denied' });
   });
 

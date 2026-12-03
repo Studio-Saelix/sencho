@@ -14,6 +14,16 @@ import { NodeRegistry } from '../services/NodeRegistry';
 import SelfIdentityService from '../services/SelfIdentityService';
 import { classifyDie } from '../services/ContainerLifecycleClassifier';
 
+vi.mock('../services/FileSystemService', () => ({
+  FileSystemService: {
+    getInstance: () => ({
+      getStacks: async () => [],
+      getStacksStrict: async () => [],
+      getBaseDir: () => '/app/compose',
+    }),
+  },
+}));
+
 /** A daemon with one recovery repository volume, one spare volume and no containers. */
 function fakeDocker(volumes: string[], images: Array<{ Id: string; RepoTags?: string[] }> = []) {
   const removed: string[] = [];

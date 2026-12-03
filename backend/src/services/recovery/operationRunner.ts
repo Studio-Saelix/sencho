@@ -237,7 +237,8 @@ async function collectRestoreTargetOwners(
   const models = await mapLimited(
     [...knownStackNames],
     RENDER_CONCURRENCY,
-    (stackName) => renderStackModel(nodeId, stackName),
+    // A volume used only by a disabled profile is still declared by the stack.
+    (stackName) => renderStackModel(nodeId, stackName, { allProfiles: true }),
   );
   for (let index = 0; index < knownStackNames.length; index += 1) {
     const model = models[index];
