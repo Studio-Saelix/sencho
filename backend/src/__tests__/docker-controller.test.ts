@@ -871,18 +871,26 @@ describe('DockerController - pruneSystem', () => {
 // ── pruneDanglingImages ────────────────────────────────────────────────
 
 describe('DockerController - pruneDanglingImages', () => {
-  it('prunes only dangling images and returns reclaimed bytes', async () => {
-    mockDocker.pruneImages.mockResolvedValue({ SpaceReclaimed: 5000 });
+  it('enumerates only dangling images and returns reclaimed bytes', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-dangling', RepoTags: [], Containers: 0 },
+      { Id: 'img-tagged', RepoTags: ['app:1'], Containers: 0 },
+    ]);
+    mockDocker.df
+      .mockResolvedValueOnce({ LayersSize: 5000 })
+      .mockResolvedValueOnce({ LayersSize: 3000 });
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneDanglingImages();
 
-    // dangling:true keeps the prune to untagged layers, unlike pruneSystem('images')
-    // which uses dangling:false to remove every unused image.
-    expect(mockDocker.pruneImages).toHaveBeenCalledWith({
-      filters: { dangling: { 'true': true } },
-    });
-    expect(result).toEqual({ success: true, reclaimedBytes: 5000 });
+    // The bulk API cannot consult SelfIdentityService, so every dangling-image
+    // prune enumerates instead and skips Sencho's own images.
+    expect(mockDocker.pruneImages).not.toHaveBeenCalled();
+    expect(removeFn).toHaveBeenCalledTimes(1);
+    expect(mockDocker.getImage).toHaveBeenCalledWith('img-dangling');
+    expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
   });
 });
 
