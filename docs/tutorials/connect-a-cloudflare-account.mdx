@@ -1,22 +1,25 @@
 ---
 title: Get Your Cloudflare Account ID and Create an API Token for Sencho
 sidebarTitle: Connect a Cloudflare account
-description: Find your Cloudflare account ID, create a least-privilege API token with Cloudflare Tunnel and DNS access, and verify it before connecting the account to Sencho.
+description: Find your Cloudflare account ID, create a least-privilege API token with Cloudflare Tunnel and DNS access, verify it, and connect the account to Sencho.
 ---
 
-Sencho reaches Cloudflare through an API token that you create. The token lets Sencho create and delete tunnels for your account and CNAME records in the zones you choose, and read those zones so it can list them when you pick a hostname. This tutorial gets the account ID, builds the token with only those permissions, and checks that Cloudflare accepts it.
+Sencho connects to Cloudflare through an API token that you create. The token is scoped for the work Sencho does with Cloudflare: reading the account's tunnels, listing its zones, and writing the DNS records that point a public hostname at a tunnel. Connecting the account checks that the token is active, can reach the account, can read its tunnels, and can list its zones. It does not create a tunnel or publish a hostname on its own; DNS write is checked separately, per zone, with a temporary record.
+
+This tutorial finds the account ID, builds the token with only the permissions Sencho needs, checks that Cloudflare accepts it, and connects it in Sencho.
 
 ## Prerequisites
 
 - A Cloudflare account with at least one active zone (domain).
 - Permission to create API tokens in the Cloudflare account. If **Create Token** is not available, ask an account administrator for access.
+- Admin access to the Sencho control instance. The Cloudflare account belongs to the control instance, not to an individual node.
 - A secure place to keep the token until you connect the account. Treat it as a password.
 
 ## Step 1: Copy the account ID
 
 1. Sign in at [dash.cloudflare.com](https://dash.cloudflare.com).
 2. If the account switcher shows more than one account, select the account that owns the zones Sencho will use.
-3. Look at the address bar. The account ID is the 32-character hexadecimal segment directly after the domain:
+3. Press `Cmd/Ctrl + K`, enter `Copy account ID`, and select the result. The account ID is also the 32-character hexadecimal segment directly after the domain in the address bar:
 
    ```text
    https://dash.cloudflare.com/<account-id>/home
@@ -30,22 +33,22 @@ Copy that segment. The account ID is an identifier, not a secret. The API token 
 
 <Steps>
   <Step title="Open the token creator">
-    Go to [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) and select **Create Token**.
+    Go to [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) and select **Create Token**. This creates a user token. If you prefer a token that is not tied to your user account, an administrator can create an Account API token under **Manage Account** > **Account API tokens** instead; Sencho accepts both.
   </Step>
-  <Step title="Start a custom token with an account policy">
-    Select **Start from scratch**, then **Start with an Account policy**.
+  <Step title="Start a custom token">
+    Select **Start from scratch**. Under **Permissions**, create an **Account** policy. Leave the rule action on **Include** and select the account whose ID you copied. Add **Cloudflare Tunnel** and set its access to **Edit**.
 
-    Under **Account**, leave the rule action on **Include** and select the account whose ID you copied. In the permission list, find **Cloudflare Tunnel** and select **Edit**. Some summaries label this **Cloudflare Tunnel: Edit** or **Cloudflare Tunnel Write**; they are the same permission group.
+    Sencho needs Edit rather than Read so it can create and delete the tunnel that serves a node. The connection check itself only reads the account's tunnel list.
   </Step>
   <Step title="Add the zone policy">
-    Select **Add new policy**, then **Add new Zone policy**.
+    Create another policy and select **Zone**.
 
-    Under **Zone resources**, choose one of these scopes:
+    Under **Zone Resources**, choose one of these scopes:
 
     - **All zones from an account** and select the same account. Sencho can list and edit DNS in every zone in that account, including zones added later. This is the simplest choice when Sencho manages every zone in the account.
     - **Specific zone** and add each zone Sencho may use, one rule per zone. This is the narrowest choice.
 
-    In the permission list, select **DNS: Edit** and **Zone: Read**. Zone Read is what lets Sencho list the zones so you can choose one. DNS Edit is what lets it create and remove the CNAME records that point at a tunnel.
+    Add **DNS: Edit** and **Zone: Read**. DNS Edit lets Sencho create and remove the CNAME records that point at a tunnel, and prove the permission with a temporary TXT record. Zone Read lets Sencho list the zones so you can choose one.
   </Step>
   <Step title="Set an expiration">
     Under **Token expiration**, choose an expiry that matches your rotation policy. **No expiration** works, but you then own rotating the token by hand.
@@ -62,9 +65,15 @@ Copy that segment. The account ID is an identifier, not a secret. The API token 
 
 Store the token in the place you use for secrets. Do not commit it, paste it into a ticket or chat, or leave it in shell history.
 
+<Note>
+  The API token is not a tunnel connector. Public traffic still reaches a connector running next to the services it exposes; the token only lets Sencho manage the account objects that route that traffic.
+</Note>
+
 ## Step 3: Verify the token
 
 Cloudflare's verify endpoint reports whether the token is active. It does not prove the scopes, so also list the zones.
+
+For a user token:
 
 ```bash
 export CLOUDFLARE_API_TOKEN='<token>'
@@ -72,18 +81,40 @@ curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
   https://api.cloudflare.com/client/v4/user/tokens/verify
 ```
 
-Expected: `"success":true` and `"status":"active"`.
+For an Account API token, verify it at the account instead:
+
+```bash
+curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  https://api.cloudflare.com/client/v4/accounts/<account-id>/tokens/verify
+```
+
+Expected: `"success":true` and `"status":"active"`. A disabled, expired, or rejected token does not answer with an active status.
+
+List the zones the token can see:
 
 ```bash
 curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
   'https://api.cloudflare.com/client/v4/zones?per_page=50'
 ```
 
-Expected: `"success":true` and the zones you scoped the token to. An empty list means the zone policy is missing or points at a different account.
+Expected: `"success":true` and the zones you scoped the token to. An empty list means the zone policy is missing or points at a different account. This proves Zone Read; it does not prove DNS Edit or Cloudflare Tunnel access.
 
-## Step 4: Keep both values for the connection
+## Step 4: Connect the account in Sencho
 
-Keep the account ID and the API token together for the Cloudflare connection in Sencho. To rotate the token, create a replacement with the same policies, update the connection, then delete the old token in Cloudflare.
+1. Sign in to the Sencho control instance as an Admin.
+2. Open **Networking** and select the **Cloudflare** tab.
+3. Select **Connect account**.
+4. Paste the account ID and the API token, then select **Connect account** again.
+
+Sencho sends the token only to `api.cloudflare.com` and checks it before saving anything. The token is stored encrypted on the control instance, is never shown again, and is never sent to a remote node. If the check fails, nothing is stored.
+
+After the account is connected, enable the zones Sencho may use in the same tab. For each enabled zone, select **Check DNS write**. Sencho proves DNS Edit by creating one temporary TXT record and deleting it right away; nothing else is written to the zone during the check.
+
+## Step 5: Rotate or remove the token
+
+To rotate the token, create a replacement with the same policies, select **Replace token** in Sencho, then delete the old token in Cloudflare. A token for a different Cloudflare account is refused until you disconnect the current account.
+
+To remove the account from Sencho, select **Disconnect**. Sencho removes the token and the zone choices from the control instance. The token stays valid in Cloudflare until you delete it there.
 
 ## Troubleshooting
 
@@ -96,6 +127,15 @@ Keep the account ID and the API token together for the Cloudflare connection in 
   </Accordion>
   <Accordion title="Sencho reports that DNS access is missing">
     Add **DNS: Edit** to the zone policy for the zone that holds the hostname. DNS Read alone is not enough to create or remove records.
+  </Accordion>
+  <Accordion title="Sencho reports that the account is not reachable">
+    Check that the account ID is the 32-character hexadecimal ID of the account the token was scoped to. A mistyped ID, or a token whose account policy covers a different account, fails this check.
+  </Accordion>
+  <Accordion title="Sencho says Cloudflare refuses the token from its address">
+    The token has **Client IP Address Filtering** enabled. Remove the filter, or add the address the Sencho control instance uses to reach Cloudflare, then select **Recheck**.
+  </Accordion>
+  <Accordion title="Sencho says the token is inactive">
+    The token is disabled or expired in Cloudflare. Create a replacement with the same policies, select **Replace token** in Sencho, then delete the old token.
   </Accordion>
   <Accordion title="I lost the token">
     Cloudflare cannot show it again. Delete the token, create a replacement with the same policies, and update Sencho.
