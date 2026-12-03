@@ -405,18 +405,33 @@ function prepareHopHeaders(req: Request): void {
 }
 
 /**
+ * The address a hop connects to: the configured node URL without its query.
+ * {@link hopPath} merges that query itself, under the same rules as the
+ * caller's; left on the target, the library appends it after the rewrite.
+ */
+function hopTarget(apiUrl: string): string {
+  const url = new URL(apiUrl);
+  url.search = '';
+  return url.toString().replace(/\/$/, '');
+}
+
+/**
  * The path and query this hop requests. `path` is the mount-relative URL, since
  * `app.use('/api/', ...)` strips the prefix the remote needs back.
  */
 function hopPath(path: string, req: Request): string {
-  const [pathname, qs] = `/api${path}`.split('?');
+  const requested = `/api${path}`;
+  const [pathname, ...rest] = requested.split('?');
   // The identity hop already decided this query, including whether the remote is
   // being asked to filter to its own node. Apply it whole so the generic strip
   // below cannot undo that decision.
   if (req.gitopsIdentity !== undefined) {
     return pathname + (req.gitopsIdentity.query ? `?${req.gitopsIdentity.query}` : '');
   }
-  if (qs === undefined || !qs.includes('nodeId=')) return `/api${path}`;
+  // A configured node URL may carry a query of its own, which comes first.
+  const configured = req.proxyTarget ? new URL(req.proxyTarget.apiUrl).search.slice(1) : '';
+  const qs = [configured, rest.join('?')].filter(Boolean).join('&');
+  if (!qs.includes('nodeId=')) return configured ? `${pathname}?${qs}` : requested;
   // The remote has no record of this instance's node ids and must treat the
   // request as local. This affects endpoints like EventSource
   // /api/containers/:id/logs that pass nodeId as a query param.
@@ -578,7 +593,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
     if (!target) {
       throw new Error('remote proxy router ran without a proxy target');
     }
-    return target.apiUrl.replace(/\/$/, '');
+    return hopTarget(target.apiUrl);
   };
 
   const baseOptions = {

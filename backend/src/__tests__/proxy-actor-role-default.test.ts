@@ -304,6 +304,81 @@ describe.each(['proxy', 'pilot'] as const)('a %s hop for a request sent with Exp
   });
 });
 
+describe('a configured node URL that carries a query', () => {
+  /** Query fields a node's configured URL can hold alongside ones the hub decides itself. */
+  const CONFIGURED = '?nodeId=77&gitopsLocalTarget=1&custom=kept';
+  const captureUrl = (query: string) => `http://127.0.0.1:${portOf(capture)}/${query}`;
+
+  type Shape = 'proxy' | 'pilot-shaped';
+
+  /** Run `check` against a node whose hop target is the capture server at a URL with `query`. */
+  async function withTarget(shape: Shape, query: string, check: (nodeId: number) => Promise<void>): Promise<void> {
+    const nodeId = DatabaseService.getInstance().addNode({
+      name: `hop-query-${++seq}`, type: 'remote', mode: 'proxy', compose_dir: '/tmp', is_default: false,
+      api_url: captureUrl(query), api_token: 'node-token',
+    });
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    const spy = shape === 'pilot-shaped'
+      ? vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget')
+        .mockReturnValue({ apiUrl: captureUrl(query), apiToken: '', trustedLoopback: true })
+      : null;
+    try {
+      await check(nodeId);
+    } finally {
+      spy?.mockRestore();
+    }
+  }
+
+  const forwardedQuery = () => {
+    expect(captured).toHaveLength(1);
+    const url = new URL(captured[0].url, 'http://node');
+    return { path: url.pathname, query: [...url.searchParams] };
+  };
+
+  describe.each(['proxy', 'pilot-shaped'] as const)('on a %s target', (shape) => {
+    it.each([
+      ['/api/stacks?x=y', [['custom', 'kept'], ['x', 'y']]],
+      ['/api/stacks', [['custom', 'kept']]],
+      ['/api/stacks?nodeId=3&x=y', [['custom', 'kept'], ['x', 'y']]],
+    ])('removes the node selection from the merged query of %s', async (path, expected) => {
+      await withTarget(shape, CONFIGURED, async (nodeId) => {
+        expect((await throughGateway(nodeId, path, { role: 'admin' })).status).toBe(200);
+        expect(forwardedQuery()).toEqual({ path: '/api/stacks', query: expected });
+      });
+    });
+
+    it('leaves a query with no node selection as it is', async () => {
+      await withTarget(shape, '?custom=kept', async (nodeId) => {
+        await throughGateway(nodeId, '/api/stacks?x=y', { role: 'admin' });
+        expect(captured.map((hop) => hop.url)).toEqual(['/api/stacks?custom=kept&x=y']);
+      });
+    });
+
+    it('sends an identity read only the query this instance decided', async () => {
+      await withTarget(shape, CONFIGURED, async (nodeId) => {
+        expect((await throughGateway(nodeId, '/api/git-sources?x=y', { role: 'admin' })).status).toBe(200);
+        const { path, query } = forwardedQuery();
+        expect(path).toBe('/api/git-sources');
+        for (const name of ['nodeId', 'gitopsLocalTarget', 'custom']) {
+          expect(query.map(([key]) => key), name).not.toContain(name);
+        }
+      });
+    });
+  });
+
+  it('is not part of a hop through a real Pilot tunnel', async () => {
+    const db = DatabaseService.getInstance();
+    db.updateNode(nodes.pilot, { api_url: captureUrl(CONFIGURED) });
+    try {
+      expect((await throughGateway(nodes.pilot, '/api/stacks?x=y', { role: 'admin' })).status).toBe(200);
+      expect(received.map((hop) => hop.url)).toEqual(['/api/stacks?x=y']);
+      expect(captured).toEqual([]);
+    } finally {
+      db.updateNode(nodes.pilot, { api_url: '' });
+    }
+  });
+});
+
 describe('a Pilot-shaped target', () => {
   it('receives no credential of the caller, whatever the agent then adds', async () => {
     const { NodeRegistry } = await import('../services/NodeRegistry');
