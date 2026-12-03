@@ -787,6 +787,62 @@ describe('GET /api/recovery/storage', () => {
     expect(res.body.verdict).toMatchObject({ state: 'unknown', reason: 'root_evidence_unknown' });
   });
 
+  it('returns unknown when a covered volume is mixed with a failed inspect', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    const repositoryId = seedRepository();
+    const storage = identityStore.StorageIdentityStore.getInstance().observe({
+      ownerNodeKey: 'docker-engine:engine-routes',
+      kind: 'named_volume',
+      locator: 'app_data',
+      generationToken: 'tok',
+      dependents: [],
+    });
+    const point = points.RecoveryPointStore.getInstance().begin({
+      kind: 'root',
+      storageId: storage.id,
+      expectedGenerationToken: 'tok',
+      repositoryId,
+      trigger: 'manual',
+      actor: 'admin',
+      sourceOperationId: 'op-covered-mixed',
+      sourceNodeKey: 'docker-engine:routes',
+      engineId: 'restic',
+    });
+    points.RecoveryPointStore.getInstance().finalize(point.id, {
+      status: 'succeeded',
+      evidence: { snapshotId: 'snap-covered', capture: { fileCount: 1, byteCount: 1, skippedCount: 0 }, exclusions: [], consistency: 'unknown' },
+    });
+    points.RecoveryPointStore.getInstance().recordVerificationForRepository(
+      repositoryId, 'engine_check_metadata', 'verified', null,
+    );
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
+      info: async () => ({ ID: 'engine-routes' }),
+      listVolumes: async () => ({
+        Volumes: [
+          { Name: 'app_data', Driver: 'local', Labels: {}, CreatedAt: new Date().toISOString() },
+          { Name: 'broken_data', Driver: 'local', Labels: {}, CreatedAt: new Date().toISOString() },
+        ],
+      }),
+      listContainers: async () => [],
+      getVolume: (name: string) => ({
+        inspect: async () => {
+          if (name === 'broken_data') throw Object.assign(new Error('daemon unavailable'), { statusCode: 500 });
+          return { Name: name, Driver: 'local', Labels: {}, CreatedAt: new Date().toISOString() };
+        },
+      }),
+      getImage: () => ({ inspect: async () => ({ Id: 'sha256:helper' }) }),
+    } as unknown as import('dockerode'));
+
+    const res = await request(app).get('/api/recovery/storage').set('Cookie', adminCookie);
+
+    const roots = res.body.roots as Array<{ volumeName?: string; access?: string; coverage?: string }>;
+    expect(roots.find((root) => root.volumeName === 'app_data')?.coverage).toBe('covered');
+    expect(roots).toContainEqual(expect.objectContaining({ access: 'unknown' }));
+    expect(res.body.verdict).toMatchObject({ state: 'unknown', reason: 'root_evidence_unknown' });
+  });
+
   it('counts only points from the active repository', async () => {
     service().markReadyForTests();
     await registerEngine();
