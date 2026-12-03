@@ -104,6 +104,9 @@ function probeRunner(dev = 63, ino = 42) {
         spec.onStdoutLine(JSON.stringify({ dev, ino, uid: 0, gid: 0, mode: 16877 }));
         return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
       }
+      if (spec.profile === 'unlock') {
+        return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+      }
       return { exitCode: 1, stderrTail: 'unexpected helper run', aborted: false, killed: false };
     },
     removeForeignEpochHelpers: async () => 0,
@@ -338,6 +341,39 @@ describe('create point', () => {
     // The backup profile keeps restic's lock; an interrupted run must clear it
     // while Sencho still holds the repository lock.
     expect(profiles).toContain('unlock');
+  });
+
+  it('keeps a cancelled capture completion_unknown when restic unlock fails', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    helperOverride = {
+      run: async (spec: { profile: string; onStdoutLine?: (line: string) => void }) => {
+        if (spec.profile === 'probe' && spec.onStdoutLine) {
+          spec.onStdoutLine(JSON.stringify({ dev: 63, ino: 42, uid: 0, gid: 0, mode: 16877 }));
+          return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+        }
+        return { exitCode: spec.profile === 'unlock' ? 1 : 0, stderrTail: '', aborted: false, killed: false };
+      },
+      removeForeignEpochHelpers: async () => 0,
+      countForeignEpochHelpers: async () => 0,
+    } as unknown as import('../services/recovery/restic/helperRunner').RecoveryHelperRunner;
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({
+      createPoint: async () => ({ ok: false as const, errorClass: 'interrupted' }),
+    }) as never);
+    service().markReadyForTests();
+
+    const admitted = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-cancel-unlock-fails',
+      requestDigest: runner.sha256Digest(['create_point', VOLUME]), transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    // The repository lock must stay reviewable instead of being released under a
+    // restic lock that may still be held.
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', seeded.repositoryId)?.staleSince)
+      .not.toBeNull();
   });
 
   it('fails the point when the storage generation changed during the capture', async () => {

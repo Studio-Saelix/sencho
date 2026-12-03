@@ -1730,9 +1730,12 @@ export class RecoveryEngineService {
       if (result.errorClass === 'interrupted') {
         // Cancel: the backup kept restic's lock, so clear it while Sencho still
         // holds the repository lock, then settle the point and the operation.
-        await this.clearResticLocks(operationId, repository);
+        // A failed unlock is not a clean cancellation: the restic lock may still
+        // be held, so the operation stays completion_unknown and its repository
+        // lock is marked stale for review instead of being released.
+        const cleared = await this.clearResticLocks(operationId, repository);
         this.points.finalize(pointId, { status: 'failed', errorClass: 'interrupted' });
-        this.operations.finish(operationId, { state: 'cancelled' });
+        this.operations.finish(operationId, cleared ? { state: 'cancelled' } : { state: 'completion_unknown' });
         await this.refreshHealthDeep(operationId);
         return;
       }
@@ -2120,10 +2123,10 @@ export class RecoveryEngineService {
 
   // --- Helpers --------------------------------------------------------------
 
-  private async clearResticLocks(operationId: string, repository: RepositoryDescriptor): Promise<void> {
+  private async clearResticLocks(operationId: string, repository: RepositoryDescriptor): Promise<boolean> {
     try {
       const secret = this.repositories.readSecret(repository.id);
-      await unlockRepository({
+      return await unlockRepository({
         runner: this.helperRunner(),
         repositoryVolume: repository.locator,
         secret,
@@ -2131,6 +2134,7 @@ export class RecoveryEngineService {
       });
     } catch (err) {
       console.warn('[Recovery] Could not clear restic locks after an abnormal exit:', errorMessageForLog(err));
+      return false;
     }
   }
 
