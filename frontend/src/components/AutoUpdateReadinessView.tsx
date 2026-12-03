@@ -1407,7 +1407,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
       // boolean and the card grid only lists stacks with a confirmed update.
       // Sticky has_update during a failed check is not a verified rebuild, so those
       // stacks stay in the advisory only.
-      let failedLocalStacks = new Set<string>();
+      let incompleteLocalStacks = new Set<string>();
       // The policy decision is evaluated by the instance that owns the stack
       // and persisted with its row, so the same view can show it for local,
       // proxy and Pilot nodes that advertise the inspect capability.
@@ -1417,10 +1417,13 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         const currentLocalId = nodesRef.current.find(n => n.type === 'local')?.id ?? null;
         const localDetail = currentLocalId === null ? {} : (fleetDetail[String(currentLocalId)] ?? {});
         const failures = Object.entries(localDetail)
-          .filter(([, info]) => info.checkStatus === 'failed')
+          // Partial means the check did not finish (a failed image probe or an
+          // unreadable Compose file), so it belongs beside a failed check in
+          // the advisory. Neither can be treated as "up to date".
+          .filter(([, info]) => info.checkStatus === 'failed' || info.checkStatus === 'partial')
           .map(([stack, info]) => ({ stack, reason: info.lastError }))
           .sort((a, b) => a.stack.localeCompare(b.stack));
-        failedLocalStacks = new Set(failures.map(f => f.stack));
+        incompleteLocalStacks = new Set(failures.map(f => f.stack));
         // A node that does not record a decision (an older remote) shows no
         // note rather than an assumed allow.
         for (const [nodeIdStr, nodeDetail] of Object.entries(fleetDetail)) {
@@ -1475,7 +1478,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         if (!node) continue;
         const stacks = Object.entries(stackMap)
           .filter(([stack, hasUpdate]) =>
-            hasUpdate && !(node.type === 'local' && failedLocalStacks.has(stack)),
+            hasUpdate && !(node.type === 'local' && incompleteLocalStacks.has(stack)),
           )
           .map(([stack]) => stack)
           .sort();

@@ -1374,6 +1374,36 @@ describe('AutoUpdateReadinessView check-failed advisory', () => {
     expect(screen.queryByText('web')).toBeNull();
   });
 
+  it('lists local stacks whose check is partial, with the reason', async () => {
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '1': {
+              grafana: {
+                hasUpdate: false,
+                checkStatus: 'partial',
+                lastError: 'Sencho could not parse the Compose file, so the image update check is incomplete.',
+                checkedAt: 1,
+              },
+            },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockResolvedValue({ ok: true, json: async () => null });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/could not be checked/i)).toBeInTheDocument();
+    expect(screen.getByText('grafana')).toBeInTheDocument();
+    expect(screen.getByText(/could not parse the Compose file/)).toBeInTheDocument();
+  });
+
   it('keeps sticky has_update+failed stacks in the advisory, not the update card grid', async () => {
     mockedFetch.mockImplementation((url: string) => {
       if (url === '/image-updates/fleet') {
