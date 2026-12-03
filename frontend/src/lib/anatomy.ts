@@ -8,7 +8,7 @@
  * never `.env` values, so no secret can leak downstream.
  */
 
-import { parse as parseYaml } from 'yaml';
+import { isMap, isScalar, isSeq, parseDocument, Scalar } from 'yaml';
 import type { AnatomyMarkdownInput, PortRow, VolumeRow } from './anatomyMarkdown';
 
 export interface GitSourceInfo {
@@ -170,6 +170,41 @@ function extractInterpolations(yamlText: string): string[] {
   return Array.from(referenced).filter(v => !defaulted.has(v));
 }
 
+/**
+ * Keep an explicitly string-tagged `<<` a literal key while ordinary merge keys
+ * still expand. The parser's merge resolver treats any plain `<<` as a merge,
+ * including one written `!!str <<`, so mark those keys as quoted before
+ * materialising. They still serialise as `<<`, and the resolver skips a key
+ * whose scalar type is not plain.
+ */
+function keepStringTaggedMergeKeysLiteral(root: unknown): void {
+  const stack: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    if (isMap(current)) {
+      for (const pair of current.items) {
+        const key = pair.key;
+        if (
+          isScalar(key)
+          && key.value === '<<'
+          && key.tag === 'tag:yaml.org,2002:str'
+          && key.type === Scalar.PLAIN
+        ) {
+          key.type = Scalar.QUOTE_DOUBLE;
+        }
+        stack.push(pair.value);
+      }
+      continue;
+    }
+    if (isSeq(current)) {
+      for (const item of current.items) stack.push(item);
+    }
+  }
+}
+
 export function parseAnatomy(yamlText: string): Anatomy | null {
   if (!yamlText.trim()) return null;
   let parsed: unknown;
@@ -181,20 +216,12 @@ export function parseAnatomy(yamlText: string): Anatomy | null {
     // and drops one of the two services from Anatomy and the dossier export.
     // Merge keys stay expanded, as the default schema did, so an anchored
     // service block still contributes its ports, volumes, and restart policy.
-    parsed = parseYaml(yamlText, {
-      schema: 'core',
-      merge: true,
-      maxAliasCount: MAX_COMPOSE_ALIAS_COUNT,
-    });
+    const document = parseDocument(yamlText, { schema: 'core', merge: true });
+    if (document.errors.length > 0) return null;
+    keepStringTaggedMergeKeysLiteral(document.contents);
+    parsed = document.toJS({ maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
   } catch {
-    // A literal string-tagged `<<` key is not a merge, but the library treats
-    // any plain `<<` as one once merge expansion is on. Read again without it
-    // so such a file still yields its services instead of disappearing.
-    try {
-      parsed = parseYaml(yamlText, { schema: 'core', maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
-    } catch {
-      return null;
-    }
+    return null;
   }
   if (!parsed || typeof parsed !== 'object') return null;
   const root = parsed as Record<string, unknown>;

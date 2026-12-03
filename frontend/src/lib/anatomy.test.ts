@@ -67,17 +67,29 @@ describe('parseAnatomy', () => {
     expect(a.restart).toBe('unless-stopped');
   });
 
-  it('still lists services when a string-tagged merge key is a literal key', () => {
+  it('keeps a literal string-tagged merge key without dropping ordinary merges', () => {
     const a = parseAnatomy([
+      'x-defaults: &defaults',
+      '  restart: unless-stopped',
+      '  ports:',
+      '    - "8080:80"',
+      'x-more: &more',
+      '  worker:',
+      '    image: alpine',
+      '    <<: *defaults',
       'services:',
+      '  <<: *more',
       '  web:',
-      '    image: x',
+      '    image: nginx:alpine',
       '    labels:',
       '      !!str <<: a literal label key',
       '',
     ].join('\n'))!;
 
-    expect(a.services).toEqual(['web']);
+    expect([...a.services].sort()).toEqual(['web', 'worker']);
+    expect(a.services).not.toContain('<<');
+    expect(a.ports.worker).toEqual([{ host: '8080', container: '80', proto: 'tcp', published: true }]);
+    expect(a.restart).toBe('unless-stopped');
   });
 
   it('parses the 3-part bind-IP port form, picking host and container', () => {
@@ -427,6 +439,37 @@ describe('assembleAnatomyInput', () => {
     expect(input.services).toEqual(['on', 'true']);
     const markdown = buildStackAnatomyMarkdown(input);
     expect(markdown).toContain('## Services\n- `on`\n- `true`');
+  });
+
+  it('keeps merged services next to a literal string-tagged merge key', () => {
+    const input = assembleAnatomyInput({
+      stackName: 'mixed',
+      content: [
+        'x-defaults: &defaults',
+        '  restart: unless-stopped',
+        '  ports:',
+        '    - "8080:80"',
+        'x-more: &more',
+        '  worker:',
+        '    image: alpine',
+        '    <<: *defaults',
+        'services:',
+        '  <<: *more',
+        '  web:',
+        '    image: nginx:alpine',
+        '    labels:',
+        '      !!str <<: a literal label key',
+        '',
+      ].join('\n'),
+      envContent: '',
+      selectedEnvFile: null,
+      gitSource: null,
+    })!;
+
+    expect([...input.services].sort()).toEqual(['web', 'worker']);
+    const markdown = buildStackAnatomyMarkdown(input);
+    expect(markdown).toContain('## Services\n- `worker`\n- `web`');
+    expect(markdown).toContain('| worker | 8080 | 80 | tcp |');
   });
 
   it('excludes $$ escaped vars from missingVars while real refs still appear', () => {
