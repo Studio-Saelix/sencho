@@ -18,7 +18,9 @@ it('keeps accepted remote run timestamps and cooldowns independent per node', as
     const started = scanner.getRemoteScanStatus(101);
     try {
         expect(started.checking).toBe(true);
-        expect(started.lastCheckedAt).not.toBeNull();
+        // A run in flight is not a completed check, so the completed timestamp
+        // stays at its prior value until the scan settles.
+        expect(started.lastCheckedAt).toBeNull();
         expect(await scanner.runRemoteScan(101, true, async () => undefined)).toBe(false);
         expect(scanner.getRemoteScanStatus(101)).toEqual(started);
         expect(await scanner.runRemoteScan(102, true, async () => undefined)).toBe(true);
@@ -28,6 +30,34 @@ it('keeps accepted remote run timestamps and cooldowns independent per node', as
         finish();
         await first;
         scanner.clearNodeRuntimeMaps(102);
+        enabled.mockRestore();
+    }
+});
+
+it('keeps a failed remote scan from looking freshly checked and reports why', async () => {
+    const scanner = ImageUpdateService.getInstance();
+    const enabled = vi.spyOn(ImageUpdateService, 'isChecksEnabled').mockReturnValue(true);
+    try {
+        await expect(scanner.runRemoteScan(103, true, async () => {
+            throw Object.assign(new Error('Could not read the compose files of blocked'), {
+                code: 'STACK_UNREADABLE',
+                cause: Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }),
+            });
+        })).rejects.toMatchObject({ code: 'STACK_UNREADABLE' });
+
+        const failed = scanner.getRemoteScanStatus(103);
+        expect(failed.lastCheckedAt).toBeNull();
+        expect(failed.lastCheckError).toContain('permission denied');
+        expect(failed.lastCheckError).toContain('re-run');
+        expect(failed.lastCheckErrorAt).not.toBeNull();
+
+        expect(await scanner.runRemoteScan(103, false, async () => undefined)).toBe(true);
+        const completed = scanner.getRemoteScanStatus(103);
+        expect(completed.lastCheckedAt).not.toBeNull();
+        expect(completed.lastCheckError).toBeNull();
+        expect(completed.lastCheckErrorAt).toBeNull();
+    } finally {
+        scanner.clearNodeRuntimeMaps(103);
         enabled.mockRestore();
     }
 });

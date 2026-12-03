@@ -1539,6 +1539,54 @@ describe('ImageUpdateService - check() concurrency guard', () => {
 
     restoreDb();
   });
+
+  it('does not present an aborted node scan as freshly checked and says why', async () => {
+    const restoreDb = await stubDbWithLocalNode();
+    const service = ImageUpdateService.getInstance();
+    const completedAt = Date.now() - 60 * 60 * 1000;
+    (service as any).lastCheckedAt = completedAt;
+    const unreadable = Object.assign(new Error('Could not read the compose files of blocked'), {
+      code: 'STACK_UNREADABLE',
+      cause: Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }),
+    });
+    const checkNodeMock = vi.fn().mockRejectedValue(unreadable);
+    (service as any).checkNode = checkNodeMock;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await (service as any).check();
+
+      const status = service.getStatus();
+      // The saved rows and the last completed timestamp are kept; the failed
+      // attempt is recorded separately with an actionable reason.
+      expect(status.lastCheckedAt).toBe(completedAt);
+      expect(status.lastCheckError).toContain('permission denied');
+      expect(status.lastCheckError).toContain('re-run');
+      expect(status.lastCheckErrorAt).toBeGreaterThan(completedAt);
+      expect(mockClearStackUpdateStatus).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      restoreDb();
+    }
+  });
+
+  it('advances lastCheckedAt after a completed scan and clears the failure', async () => {
+    const restoreDb = await stubDbWithLocalNode();
+    const service = ImageUpdateService.getInstance();
+    const completedAt = Date.now() - 60 * 60 * 1000;
+    (service as any).lastCheckedAt = completedAt;
+    (service as any).lastCheckError = 'Earlier discovery failure';
+    (service as any).lastCheckErrorAt = completedAt + 1;
+    (service as any).checkNode = vi.fn().mockResolvedValue(undefined);
+
+    await (service as any).check();
+
+    const status = service.getStatus();
+    expect(status.lastCheckedAt).toBeGreaterThan(completedAt);
+    expect(status.lastCheckError).toBeNull();
+    expect(status.lastCheckErrorAt).toBeNull();
+
+    restoreDb();
+  });
 });
 
 // ── stop() cancels startup timeout ──────────────────────────────────────

@@ -141,6 +141,14 @@ export interface ImageUpdateStatus {
     cronExpression: string | null;
     sidebarIndicators: boolean;
     enabled: boolean;
+    /**
+     * Why the most recent scan attempt could not finish, null when it did.
+     * Present so a node-level discovery failure cannot look like a fresh,
+     * successful check. Optional on the wire for older remotes.
+     */
+    lastCheckError?: string | null;
+    /** Epoch-ms of that aborted attempt, null when none. Optional for older remotes. */
+    lastCheckErrorAt?: number | null;
 }
 
 // ─── Compose file helpers ────────────────────────────────────────────────────
@@ -588,7 +596,13 @@ export class ImageUpdateService {
     // lands mid-scan from racing the in-flight tick into a duplicate timer.
     private scheduleGeneration = 0;
     private isRunning = false;
-    private remoteRuns = new Map<number, { checking: boolean; lastManualRefreshAt: number | null; lastCheckedAt: number | null }>();
+    private remoteRuns = new Map<number, {
+        checking: boolean;
+        lastManualRefreshAt: number | null;
+        lastCheckedAt: number | null;
+        lastCheckError: string | null;
+        lastCheckErrorAt: number | null;
+    }>();
     private checkStartedAt = 0;
     private lastManualRefreshAt = 0;
     // Per-stack recheck cooldown (key: `${nodeId}:${stackName}`). Enforces the
@@ -597,7 +611,11 @@ export class ImageUpdateService {
     // second synchronous check-and-mark on the same event-loop tick sees the
     // first entry and is denied.
     private perStackRecheckAt = new Map<string, number>();
-    private lastCheckedAt: number | null = null;   // when the last scan body started
+    private lastCheckedAt: number | null = null;   // when the last scan completed
+    // A scan that aborts on a node-level failure is not a completed check, so
+    // its reason and time are kept apart from lastCheckedAt.
+    private lastCheckError: string | null = null;
+    private lastCheckErrorAt: number | null = null;
     private nextCheckAt: number | null = null;
     // Initialized at declaration so getStatus() never reports NaN before start()
     // or configureFromSettings() has run (e.g. route tests that skip startServer).
@@ -859,18 +877,33 @@ export class ImageUpdateService {
         if (!ImageUpdateService.isChecksEnabled()) return false;
         let state = this.remoteRuns.get(nodeId);
         if (!state) {
-            state = { checking: false, lastManualRefreshAt: null, lastCheckedAt: null };
+            state = {
+                checking: false,
+                lastManualRefreshAt: null,
+                lastCheckedAt: null,
+                lastCheckError: null,
+                lastCheckErrorAt: null,
+            };
             this.remoteRuns.set(nodeId, state);
         }
         const now = Date.now();
         if (state.checking || (manual && state.lastManualRefreshAt !== null
             && now - state.lastManualRefreshAt < ImageUpdateService.MANUAL_COOLDOWN_MS)) return false;
         state.checking = true;
-        state.lastCheckedAt = now;
         if (manual) state.lastManualRefreshAt = now;
         try {
             await scan();
+            // Only a settled scan is a completed check.
+            state.lastCheckedAt = Date.now();
+            state.lastCheckError = null;
+            state.lastCheckErrorAt = null;
             return true;
+        } catch (e) {
+            // Keep the prior completed timestamp and saved rows; surface why
+            // this attempt could not be presented as a successful check.
+            state.lastCheckError = this.scanFailureReason(null, e);
+            state.lastCheckErrorAt = Date.now();
+            throw e;
         } finally {
             state.checking = false;
         }
@@ -883,7 +916,10 @@ export class ImageUpdateService {
             enabled: status.enabled, checking: state?.checking ?? false,
             cooldownEndsAt: state?.lastManualRefreshAt == null ? null
                 : state.lastManualRefreshAt + ImageUpdateService.MANUAL_COOLDOWN_MS,
-            lastCheckedAt: state?.lastCheckedAt ?? null, nextRunAt: status.nextCheckAt,
+            lastCheckedAt: state?.lastCheckedAt ?? null,
+            lastCheckError: state?.lastCheckError ?? null,
+            lastCheckErrorAt: state?.lastCheckErrorAt ?? null,
+            nextRunAt: status.nextCheckAt,
             mode: status.mode, cronExpression: status.cronExpression,
             intervalMinutes: status.intervalMinutes, intervalUnit: 'minutes' as const,
             scannerOwner: 'hub' as const, capability: 'supported' as const,
@@ -955,6 +991,8 @@ export class ImageUpdateService {
             checking: enabled ? this.isRunning : false,
             intervalMinutes: Math.round(this.intervalMs / (60 * 1000)),
             lastCheckedAt: this.lastCheckedAt,
+            lastCheckError: this.lastCheckError,
+            lastCheckErrorAt: this.lastCheckErrorAt,
             nextCheckAt: enabled ? this.nextCheckAt : null,
             manualCooldownMinutes: ImageUpdateService.manualCooldownMinutes,
             manualCooldownRemainingMs: this.getManualCooldownRemainingMs(),
@@ -1032,12 +1070,12 @@ export class ImageUpdateService {
         }
         this.isRunning = true;
         this.checkStartedAt = Date.now();
-        // Stamp last-checked here, in the shared scan path, so a manual Recheck
-        // updates it too. A skipped concurrent trigger returns above this line,
-        // so it never bumps the timestamp.
-        this.lastCheckedAt = this.checkStartedAt;
+        // lastCheckedAt is stamped only after the scan settles, in the shared
+        // path, so a manual Recheck and a scheduled tick agree. A skipped
+        // concurrent trigger returns above this line and never reaches it.
         console.log('[ImageUpdateService] Starting image update check...');
 
+        const failures: string[] = [];
         try {
             const db = DatabaseService.getInstance();
             await Promise.all(db.getNodes().map(async node => {
@@ -1054,14 +1092,45 @@ export class ImageUpdateService {
                     }
                 } catch (e) {
                     console.error(`[ImageUpdateService] Error on node ${node.name}:`, e);
+                    failures.push(this.scanFailureReason(node.name, e));
                 }
             }));
-            console.log('[ImageUpdateService] Image update check complete.');
+            if (failures.length > 0) {
+                // Saved rows and the last completed timestamp stay as they were.
+                // The failed attempt is reported separately so the UI cannot
+                // present it as a fresh, successfully checked node.
+                this.lastCheckError = [...new Set(failures)].join(' ');
+                this.lastCheckErrorAt = Date.now();
+                console.warn('[ImageUpdateService] Image update check did not finish on every node.');
+            } else {
+                this.lastCheckedAt = Date.now();
+                this.lastCheckError = null;
+                this.lastCheckErrorAt = null;
+                console.log('[ImageUpdateService] Image update check complete.');
+            }
         } catch (e) {
             console.error('[ImageUpdateService] Check failed:', e);
+            this.lastCheckError = this.scanFailureReason(null, e);
+            this.lastCheckErrorAt = Date.now();
         } finally {
             this.isRunning = false;
         }
+    }
+
+    /**
+     * Operator-facing reason for a node-level scan abort. The message names the
+     * failing directory or node without exposing host paths, and the action is
+     * the one an operator can take before the next scheduled attempt.
+     */
+    private scanFailureReason(nodeName: string | null, error: unknown): string {
+        const where = nodeName ? ` on ${nodeName}` : '';
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 'STACK_UNREADABLE') {
+            const cause = getErrorMessage((error as { cause?: unknown } | null)?.cause, '').trim();
+            const detail = cause ? ` (${cause})` : '';
+            return `Sencho could not read a stack directory${where}, so the image update check did not finish${detail}. Check the stack directory and Compose file permissions, then re-run the check.`;
+        }
+        return `The image update check${where} did not finish: ${getErrorMessage(error, 'unknown error')}. Check the node and re-run the check.`;
     }
 
     private async checkNode(nodeId: number, db: DatabaseService) {
