@@ -127,9 +127,11 @@ export async function handleRemoteForwarder(
   const fwdHeaders = LicenseService.getInstance().getProxyHeaders();
   req.headers[PROXY_TIER_HEADER] = fwdHeaders.tier;
   // Same rule as the HTTP hop: a node whose credential is an API token narrows
-  // it to this role.
+  // it to this role. Connection options of the caller must not name it as one to
+  // drop on the way.
   delete req.headers[PROXY_ROLE_HEADER];
-  if (actorRole) req.headers[PROXY_ROLE_HEADER] = actorRole;
+  if (actorRole !== undefined) req.headers[PROXY_ROLE_HEADER] = actorRole;
+  req.headers.connection = 'Upgrade';
   // Strip nodeId from the forwarded URL so the remote treats the request as
   // local. The remote has no record of the gateway's nodeId; leaving it would
   // trigger nodeContext's 404 branch.

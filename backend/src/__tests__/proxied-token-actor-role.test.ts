@@ -46,6 +46,13 @@ let nodeTokenNode: { id: number; credential: string };
 /** Headers of each hop the receiving side saw, newest last. */
 let hops: http.IncomingHttpHeaders[] = [];
 
+/** A node running a build that enforces proxied roles for node tokens only. */
+let olderBuild: http.Server;
+let olderTokenNode: number;
+let olderNodeTokenNode: number;
+/** What reached the older build besides its metadata. */
+let olderRequests: string[] = [];
+
 let seq = 0;
 
 function seedUser(role: UserRole): { id: number; session: string } {
@@ -66,6 +73,11 @@ function token(scope: Scope, ownerRole: UserRole = 'admin'): string {
 
 const bearer = (value: string) => ({ Authorization: `Bearer ${value}` });
 
+/** The request passed every permission gate: the answer is the handler's own, for a stack that does not exist. */
+function expectStackHandlerAnswer(res: { status: number; body: unknown }): void {
+  expect({ status: res.status, body: res.body }).toEqual({ status: 404, body: { error: 'Stack not found' } });
+}
+
 /** A request straight to the receiving node, optionally naming an actor role. */
 function direct(method: 'get' | 'post', path: string, credential: string, actorRole?: string) {
   const pending = request(app)[method](path).set(bearer(credential));
@@ -73,7 +85,7 @@ function direct(method: 'get' | 'post', path: string, credential: string, actorR
 }
 
 /** A request a signed-in hub user sends at a remote node. */
-function relayed(method: 'get' | 'post', path: string, session: string, nodeId: number) {
+function relayed(method: 'get' | 'post' | 'patch', path: string, session: string, nodeId: number) {
   return request(app)[method](path).set(bearer(session)).set('x-node-id', String(nodeId));
 }
 
@@ -112,16 +124,40 @@ beforeAll(async () => {
   tokenNode = addNode('relay-token-node', token('full-admin'));
   readOnlyNode = addNode('relay-read-only-node', token('read-only'));
   nodeTokenNode = addNode('relay-node-token-node', jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '10m' }));
+
+  olderBuild = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url?.startsWith('/api/meta')) {
+      res.end(JSON.stringify({ version: '0.98.4', capabilities: ['cross-node-rbac', 'scoped-stack-auth-evidence'] }));
+      return;
+    }
+    olderRequests.push(`${req.method} ${req.url}`);
+    res.end('[]');
+  });
+  olderBuild.on('upgrade', (req, socket) => {
+    olderRequests.push(`UPGRADE ${req.url}`);
+    socket.end('HTTP/1.1 418 Reached\r\nConnection: close\r\n\r\n');
+  });
+  await new Promise<void>((resolve) => olderBuild.listen(0, '127.0.0.1', resolve));
+  const addOlder = (name: string, credential: string) => DatabaseService.getInstance().addNode({
+    name, type: 'remote', mode: 'proxy', compose_dir: '/tmp', is_default: false,
+    api_url: `http://127.0.0.1:${(olderBuild.address() as AddressInfo).port}`, api_token: credential,
+  });
+  olderTokenNode = addOlder('relay-older-token-node', token('full-admin'));
+  olderNodeTokenNode = addOlder('relay-older-node-token-node', jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '10m' }));
 });
 
 afterAll(async () => {
-  server.closeAllConnections();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  for (const each of [server, olderBuild]) {
+    each.closeAllConnections();
+    await new Promise<void>((resolve) => each.close(() => resolve()));
+  }
   cleanupTestDb(tmpDir);
 });
 
 beforeEach(() => {
   hops = [];
+  olderRequests = [];
 });
 
 describe('HTTP relayed to a node with an API token credential', () => {
@@ -145,7 +181,7 @@ describe('HTTP relayed to a node with an API token credential', () => {
 
   it('lets a relayed deployer run stack lifecycle actions and nothing wider', async () => {
     const { session } = seedUser('deployer');
-    expect([401, 403]).not.toContain((await relayed('post', STOP, session, tokenNode.id)).status);
+    expectStackHandlerAnswer(await relayed('post', STOP, session, tokenNode.id));
     expect((await relayed('get', ADMIN_ONLY, session, tokenNode.id)).status).toBe(403);
   });
 
@@ -166,7 +202,7 @@ describe('HTTP relayed to a node with an API token credential', () => {
 
     expect((await relayed('post', STOP, user.session, tokenNode.id)).status).toBe(403);
     expect(hops.at(-1)?.[PROXY_SCOPED_STACK_ACTIONS_HEADER]).toContain('stack:deploy');
-    expect([401, 403]).not.toContain((await relayed('post', STOP, user.session, nodeTokenNode.id)).status);
+    expectStackHandlerAnswer(await relayed('post', STOP, user.session, nodeTokenNode.id));
   });
 });
 
@@ -261,7 +297,125 @@ describe('WebSocket relayed to a node', () => {
   });
 
   it('does not open a stream for a role that does not fit the node token credential', async () => {
-    expect(await upgradeStatus(seedUser('deployer').session, stream(readOnlyNode.id))).not.toBe(101);
+    expect(await upgradeStatus(seedUser('deployer').session, stream(readOnlyNode.id))).toBe(401);
+    // The node saw that role and refused it.
+    expect(hops.at(-1)?.[PROXY_ROLE_HEADER]).toBe('deployer');
     expect(await upgradeStatus(seedUser('viewer').session, stream(readOnlyNode.id))).toBe(101);
+  });
+
+  it.each(['', 'superuser', 'viewer, viewer'])('refuses a machine caller that names %j as its role', async (named) => {
+    const machine = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    for (const node of [tokenNode, nodeTokenNode]) {
+      expect(await upgradeStatus(machine, stream(node.id), { [PROXY_ROLE_HEADER]: named })).toBe(401);
+    }
+    expect(hops).toEqual([]);
+  });
+
+  it('refuses a credential that is neither a user nor a role-free caller', async () => {
+    const other = jwt.sign({ scope: 'unlisted_scope' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    expect(await upgradeStatus(other, stream(tokenNode.id))).toBe(403);
+    expect(hops).toEqual([]);
+  });
+});
+
+describe('a node-level role assignment of the user', () => {
+  /** A viewer who holds node-admin on exactly this node. */
+  function nodeAdminOn(nodeId: number): string {
+    const user = seedUser('viewer');
+    DatabaseService.getInstance().addRoleAssignment({
+      user_id: user.id, role: 'node-admin', resource_type: 'node', resource_id: String(nodeId),
+    });
+    return user.session;
+  }
+  const writeSetting = (session: string, nodeId: number, value: string) =>
+    relayed('patch', '/api/settings', session, nodeId).send({ host_cpu_limit: value });
+  const setting = () => DatabaseService.getInstance().getGlobalSettings().host_cpu_limit;
+
+  it('is relayed as the role for that request and applied by the node', async () => {
+    const res = await writeSetting(nodeAdminOn(tokenNode.id), tokenNode.id, '71');
+    expect(res.status).toBe(200);
+    expect(hops.at(-1)?.[PROXY_ROLE_HEADER]).toBe('node-admin');
+    expect(setting()).toBe('71');
+  });
+
+  it('never takes the token beyond its scope', async () => {
+    const res = await writeSetting(nodeAdminOn(readOnlyNode.id), readOnlyNode.id, '72');
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('SCOPE_DENIED');
+    expect(hops.at(-1)?.[PROXY_ROLE_HEADER]).toBe('node-admin');
+    expect(setting()).not.toBe('72');
+  });
+
+  it('never takes the token beyond its owner role', async () => {
+    const credential = token('full-admin', 'deployer');
+    const nodeId = DatabaseService.getInstance().addNode({
+      name: 'relay-capped-node', type: 'remote', mode: 'proxy', compose_dir: '/tmp', is_default: false,
+      api_url: `http://127.0.0.1:${port}`, api_token: credential,
+    });
+    const res = await writeSetting(nodeAdminOn(nodeId), nodeId, '73');
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('PERMISSION_DENIED');
+    expect(setting()).not.toBe('73');
+  });
+});
+
+describe('a node with an API token credential that cannot apply the relayed role', () => {
+  const stream = (nodeId: number) => `/ws/notifications?nodeId=${nodeId}`;
+  const machineToken = () => jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+
+  it.each(['viewer', 'deployer', 'node-admin', 'auditor'] as const)('receives no HTTP request from a %s', async (role) => {
+    const res = await relayed('get', READ, seedUser(role).session, olderTokenNode);
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/Upgrade it/);
+    expect(res.headers['x-sencho-read-failure']).toBe('upgrade-required');
+    expect(olderRequests).toEqual([]);
+  });
+
+  it('receives no request relying on a node-level assignment', async () => {
+    const user = seedUser('viewer');
+    DatabaseService.getInstance().addRoleAssignment({
+      user_id: user.id, role: 'node-admin', resource_type: 'node', resource_id: String(olderTokenNode),
+    });
+    const res = await relayed('patch', '/api/settings', user.session, olderTokenNode).send({ host_cpu_limit: '74' });
+    expect(res.status).toBe(403);
+    expect(olderRequests).toEqual([]);
+  });
+
+  it('receives no request from a narrower hub API token', async () => {
+    expect((await direct('get', READ, token('read-only')).set('x-node-id', String(olderTokenNode))).status).toBe(403);
+    expect(olderRequests).toEqual([]);
+  });
+
+  it('still serves an admin, and non-admins on a node token node', async () => {
+    expect((await relayed('get', READ, seedUser('admin').session, olderTokenNode)).status).toBe(200);
+    expect((await relayed('get', READ, seedUser('viewer').session, olderNodeTokenNode)).status).toBe(200);
+    expect(olderRequests).toHaveLength(2);
+  });
+
+  it('receives no WebSocket relayed for a narrower role', async () => {
+    expect(await upgradeStatus(seedUser('viewer').session, stream(olderTokenNode))).toBe(403);
+    expect(await upgradeStatus(token('read-only'), stream(olderTokenNode))).toBe(403);
+    expect(await upgradeStatus(machineToken(), stream(olderTokenNode), { [PROXY_ROLE_HEADER]: 'viewer' })).toBe(403);
+    expect(olderRequests).toEqual([]);
+  });
+
+  it('still receives WebSockets relayed for an admin, a role-free machine caller, or on a node token node', async () => {
+    expect(await upgradeStatus(seedUser('admin').session, stream(olderTokenNode))).toBe(418);
+    expect(await upgradeStatus(machineToken(), stream(olderTokenNode))).toBe(418);
+    expect(await upgradeStatus(seedUser('viewer').session, stream(olderNodeTokenNode))).toBe(418);
+    expect(olderRequests).toHaveLength(3);
+  });
+
+  it('receives a rollout restore only when it is asked as admin', async () => {
+    const { restoreTargetToGeneration } = await import('../services/gitops/rolloutRecovery');
+    const restore = (role: string) => restoreTargetToGeneration({
+      app: {} as Parameters<typeof restoreTargetToGeneration>[0]['app'],
+      stackName: STACK, nodeId: olderTokenNode, generationId: 'generation', actor: 'relay-user', role, scopedActions: [],
+    });
+
+    expect(await restore('deployer')).toMatchObject({ ok: false, failureClass: 'pre_mutation' });
+    expect(olderRequests).toEqual([]);
+    await restore('admin');
+    expect(olderRequests).toEqual([`POST /api/stacks/${STACK}/rollback`]);
   });
 });

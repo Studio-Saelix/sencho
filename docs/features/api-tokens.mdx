@@ -227,7 +227,7 @@ When a request reaches the hub with both a Bearer API token and an `x-node-id` (
 
 Two consequences worth remembering:
 
-- The hub applies the **calling** token's scope and its [owner's role](#owner-role) before it forwards the call, and sends the resulting role with the request. A node added with a node token enforces that role. A Read Only token cannot perform a `POST` on a remote node even if that node would happily accept its own admin credential.
+- The hub applies the **calling** token's scope and its [owner's role](#owner-role) before it forwards the call, and sends the resulting role with the request. A node added with a node token enforces that role; one added with an API token applies it as described under [API tokens as node credentials](#api-tokens-as-node-credentials). A Read Only token cannot perform a `POST` on a remote node even if that node would happily accept its own admin credential.
 - The remote node sees a call signed by **its own** credential. The API token never crosses the hub. If the remote was enrolled with a token that has since been revoked, the call returns `401`; the fix is to re-enroll the node, not to issue a new API token.
 
 Net behaviour: one API token on the hub is a fleet-wide credential whose authority is bounded by its scope and by the hub's enrollment to each node.
@@ -236,7 +236,9 @@ Managing tokens is the exception: creating, listing, and revoking tokens always 
 
 ### API tokens as node credentials
 
-A remote node is normally added with a node token. When it is added with an API token instead, each request the hub relays for a user is also limited by that user's role: the token acts with the narrower of its own reach and the user's role, and a combination where neither covers the other returns `401`. Role assignments on individual nodes or stacks do not extend an API token, so use a node token for nodes where users rely on those assignments. Calls the hub makes on its own behalf use the token's own reach.
+A remote node is normally added with a node token. When it is added with an API token instead, each request the hub relays for a user is also limited by the role the hub sends with it: the token acts with the narrower of its own reach and that role, and a combination where neither covers the other returns `401`. For anyone but an admin, the node has to [advertise support](/features/node-compatibility) for this, and the hub refuses to relay to a node that does not.
+
+The role the hub sends is normally the user's role. Where the user's role assignment on that node covers a request, such as changing the node's settings, the hub sends the matching role for that request, and the token still limits it. Role assignments on individual stacks do not reach a node added with an API token, so use a node token for nodes where users rely on them. Calls the hub makes on its own behalf use the token's own reach.
 
 ## Managing tokens
 

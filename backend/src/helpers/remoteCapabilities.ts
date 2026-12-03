@@ -5,6 +5,7 @@ import {
   type RemoteMetaTransportFailure,
 } from '../services/CapabilityRegistry';
 import { getErrorMessage } from '../utils/errors';
+import { looksLikeApiToken } from '../utils/apiTokenFormat';
 import { sanitizeForLog } from '../utils/safeLog';
 
 // In-flight probes deduped per node+capability so concurrent checks for
@@ -46,6 +47,17 @@ export async function remoteAdvertisesCapability(nodeId: number, capability: str
   } finally {
     inFlight.delete(key);
   }
+}
+
+/**
+ * Whether relaying `actorRole` to a node relies on that node narrowing its
+ * credential by it: the credential is an API token and the role is narrower than
+ * admin. Such a hop needs {@link API_TOKEN_ACTOR_ROLE_CAPABILITY}; a node
+ * without it would act on the token's own reach. A hop that names no role
+ * relies on nothing.
+ */
+export function relayNeedsTokenNarrowing(credential: string, actorRole: string | undefined): boolean {
+  return actorRole !== undefined && actorRole !== 'admin' && looksLikeApiToken(credential);
 }
 
 /**

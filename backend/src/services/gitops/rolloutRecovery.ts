@@ -28,6 +28,8 @@ import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../../helpers/
 import { sanitizeForLog } from '../../utils/safeLog';
 import { safeAxiosTransport } from '../../utils/outboundTarget';
 import { formatScopedStackActionsHeader } from '../../helpers/stackRouteAuth';
+import { relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../../helpers/remoteCapabilities';
+import { API_TOKEN_ACTOR_ROLE_CAPABILITY } from '../CapabilityRegistry';
 import {
   PROXY_DEPLOY_ACTOR_HEADER,
   PROXY_DEPLOY_SOURCE_HEADER,
@@ -435,6 +437,17 @@ async function restoreRemote(args: {
       ok: false,
       code: 'RESTORE_NOT_SENT',
       error: 'The owning node is unreachable.',
+      failureClass: 'pre_mutation',
+    };
+  }
+  if (
+    relayNeedsTokenNarrowing(target.apiToken, args.role)
+    && !(await remoteAdvertisesCapability(args.nodeId, API_TOKEN_ACTOR_ROLE_CAPABILITY))
+  ) {
+    return {
+      ok: false,
+      code: 'RESTORE_NOT_SENT',
+      error: 'The owning node could not confirm it can limit its API token credential to this role. Upgrade it, or add it with a node token.',
       failureClass: 'pre_mutation',
     };
   }

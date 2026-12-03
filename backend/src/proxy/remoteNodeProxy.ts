@@ -39,11 +39,12 @@ import {
 } from '../services/license-headers';
 import { LicenseService } from '../services/LicenseService';
 import { isProxyExemptPath } from '../helpers/proxyExemptPaths';
-import { probeRemoteCapability } from '../helpers/remoteCapabilities';
+import { probeRemoteCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../helpers/remoteCapabilities';
 import { hubImageUpdateJsonParser } from '../middleware/jsonParser';
 import {
   CROSS_NODE_RBAC_CAPABILITY,
+  API_TOKEN_ACTOR_ROLE_CAPABILITY,
   STACK_DOWN_REMOVE_VOLUMES_CAPABILITY,
   STACK_DELETE_PRUNE_VOLUMES_CAPABILITY,
   SERVICE_SCOPED_UPDATE_CAPABILITY,
@@ -877,6 +878,22 @@ export function createRemoteProxyMiddleware(): RequestHandler {
             `Remote node "${node.name}" is running a version that does not enforce per-user permissions. Upgrade it before non-admin users can act on it.`,
           );
           return;
+        }
+        // Covers every role this hop could relay for a non-admin, including a
+        // node-level elevation granted further down.
+        if (relayNeedsTokenNarrowing(target.apiToken, req.user?.role ?? 'viewer')) {
+          const narrowing = await probeRemoteCapability(req.nodeId, API_TOKEN_ACTOR_ROLE_CAPABILITY);
+          if (narrowing.kind === 'unreachable') {
+            sendProbeUnavailable(res, node.name, narrowing);
+            return;
+          }
+          if (narrowing.kind === 'unsupported') {
+            refuseUpgradeRequired(
+              res,
+              `Remote node "${node.name}" cannot limit its API token credential to your role. Upgrade it, or add it with a node token, before non-admin users act on it.`,
+            );
+            return;
+          }
         }
       }
 

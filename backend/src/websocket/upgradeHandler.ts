@@ -2,7 +2,7 @@ import type http from 'http';
 import type { IncomingMessage } from 'http';
 import type { WebSocketServer } from 'ws';
 import jwt from 'jsonwebtoken';
-import { DatabaseService, type ApiTokenScope, type UserRole } from '../services/DatabaseService';
+import { DatabaseService, isUserRole, type ApiTokenScope, type UserRole } from '../services/DatabaseService';
 import { LicenseService } from '../services/LicenseService';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { COOKIE_NAME, MFA_PENDING_SCOPE } from '../helpers/constants';
@@ -20,8 +20,8 @@ import { looksLikeApiToken } from '../utils/apiTokenFormat';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
 import { isDebugEnabled } from '../utils/debug';
-import { HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
-import { remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
+import { API_TOKEN_ACTOR_ROLE_CAPABILITY, HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
+import { relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
 
 import {
   consoleSessionPathForPathname,
@@ -108,6 +108,31 @@ export function remoteWsForwardAllowed(
     return ROLE_PERMISSIONS[role]?.includes('system:console') ?? false;
   }
   return role === 'admin';
+}
+
+type RelayedActorRole =
+  | { ok: true; role: string | undefined }
+  | { ok: false; status: 401 | 403 };
+
+/**
+ * What a relayed upgrade tells the node about who it serves. A signed-in user
+ * and an API token carry their own resolved role. Only two callers relay without
+ * one: a machine caller that named none, which the node treats as it treats that
+ * caller directly, and a console session, admin-gated when it was issued. A
+ * machine caller that names something other than a role is refused rather than
+ * relayed as role-free, and so is any other caller with no role.
+ */
+export function relayedActorRole(
+  principalRole: UserRole | undefined,
+  scope: string | undefined,
+  named: string | string[] | undefined,
+): RelayedActorRole {
+  if (principalRole !== undefined) return { ok: true, role: principalRole };
+  if (scope === 'node_proxy' || scope === 'pilot_tunnel') {
+    if (named === undefined) return { ok: true, role: undefined };
+    return isUserRole(named) ? { ok: true, role: named } : { ok: false, status: 401 };
+  }
+  return isConsoleSessionScope(scope) ? { ok: true, role: undefined } : { ok: false, status: 403 };
 }
 
 /**
@@ -377,18 +402,23 @@ export function attachUpgrade(
           // serve gateway-local data for a request that named a remote node.
           return reject(socket, 503, 'Service Unavailable');
         }
-        // The role the node is told it is serving: the signed-in user's or the
-        // token's resolved role, or the one a machine caller already named.
-        const isMachine = decoded.scope === 'node_proxy' || decoded.scope === 'pilot_tunnel';
-        const incomingRole = req.headers[PROXY_ROLE_HEADER];
-        const actorRole = wsResolvedUser?.role
-          ?? wsApiTokenRole
-          ?? (isMachine && typeof incomingRole === 'string' ? incomingRole : undefined);
+        const relay = relayedActorRole(
+          wsResolvedUser?.role ?? wsApiTokenRole ?? undefined, decoded.scope, req.headers[PROXY_ROLE_HEADER],
+        );
+        if (!relay.ok) {
+          return reject(socket, relay.status, relay.status === 401 ? 'Unauthorized' : 'Forbidden');
+        }
+        if (
+          relayNeedsTokenNarrowing(target.apiToken, relay.role)
+          && !(await remoteAdvertisesCapability(nodeId, API_TOKEN_ACTOR_ROLE_CAPABILITY))
+        ) {
+          return reject(socket, 403, 'Forbidden');
+        }
         await handleRemoteForwarder(req, socket, head, {
           pathname,
           target,
           actingAs: wsResolvedUser?.username || decoded.username,
-          actorRole,
+          actorRole: relay.role,
         });
         return;
       }
