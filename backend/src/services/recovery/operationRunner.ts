@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'crypto';
 import type Docker from 'dockerode';
-import DockerController from '../DockerController';
+import DockerController, { normalizeComposeProjectName } from '../DockerController';
+import { FileSystemService } from '../FileSystemService';
 import { DatabaseService } from '../DatabaseService';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
 import type { LocalVolumeProtectionHealth } from './capability';
@@ -43,8 +44,11 @@ import { StackOpLockService } from '../StackOpLockService';
 import {
   describeVolumeLocator,
   knownStacksFor,
+  mapLimited,
   observeVolumeInUse,
   probeGenerationToken,
+  RENDER_CONCURRENCY,
+  renderStackModel,
   resolveVolumeDependents,
   type DependentResolution,
 } from './volumeSources';
@@ -1049,17 +1053,45 @@ export class RecoveryEngineService {
 
     const knownStackNames = await knownStacksFor(this.nodeId);
 
-    // A target named `<project>_...` for a known stack's Compose project would
-    // plant data under a name that stack's own volumes use, so it needs the same
-    // access that changing that stack does. The project name can differ from the
-    // stack directory (a `name:` key, or a case difference), and Compose names its
-    // volumes after the project, so both spellings have to be checked.
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStackNames);
+    // A target named after a known stack's Compose project would plant data
+    // under a name that stack's own volumes use, so it needs the same access
+    // that changing that stack does. Compose normalizes a directory-derived
+    // project name (MyApp runs as myapp), a top-level `name:` can differ from
+    // the directory, and declared volumes can carry a name outside the
+    // `<project>_` prefix. Resolve all three through this node's compose
+    // directory, and only for stacks in the list this request was given.
+    const knownStackSet = new Set(knownStackNames);
+    const projectToStack = await DockerController.resolveProjectNameMap(
+      knownStackNames,
+      FileSystemService.getInstance(this.nodeId).getBaseDir(),
+    );
     const crossStackTargets = new Map<string, string>();
-    for (const stackName of knownStackNames) crossStackTargets.set(stackName, stackName);
-    for (const [projectName, stackName] of projectToStack) crossStackTargets.set(projectName, stackName);
+    for (const stackName of knownStackNames) {
+      crossStackTargets.set(stackName, stackName);
+      const project = normalizeComposeProjectName(stackName);
+      if (project) crossStackTargets.set(project, stackName);
+    }
+    for (const [projectName, stackName] of projectToStack) {
+      if (knownStackSet.has(stackName)) crossStackTargets.set(projectName, stackName);
+    }
+    const declaredVolumeNames = await mapLimited(
+      knownStackNames,
+      RENDER_CONCURRENCY,
+      async (stackName) => {
+        const model = await renderStackModel(this.nodeId, stackName);
+        if (!model || model === 'unrenderable') return [];
+        return Object.values(model.volumes)
+          .map((resource) => resource.name)
+          .filter((name): name is string => typeof name === 'string' && name.length > 0);
+      },
+    );
+    for (let index = 0; index < knownStackNames.length; index += 1) {
+      for (const volumeName of declaredVolumeNames[index] ?? []) {
+        crossStackTargets.set(volumeName, knownStackNames[index]);
+      }
+    }
     for (const [prefix, stackName] of crossStackTargets) {
-      if (!input.targetVolumeName.startsWith(`${prefix}_`)) continue;
+      if (input.targetVolumeName !== prefix && !input.targetVolumeName.startsWith(`${prefix}_`)) continue;
       if (!input.authorizeCrossStack(stackName)) throw new RecoveryError('permission_denied');
     }
     // Sencho's own volumes (the recovery repository, a volume mounted into this

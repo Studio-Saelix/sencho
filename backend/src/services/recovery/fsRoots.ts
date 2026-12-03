@@ -871,7 +871,10 @@ export async function resolveFsRootDependents(input: {
   const ownMounts = input.environment.ownMounts === 'unreadable' ? null : input.environment.ownMounts;
   const self = SelfIdentityService.getInstance();
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
-  const projectToStack = await DockerController.resolveProjectNameMap([...input.knownStackNames]);
+  const projectToStack = await DockerController.resolveProjectNameMap(
+    [...input.knownStackNames],
+    FileSystemService.getInstance(input.nodeId).getBaseDir(),
+  );
   let mountedByContainer = false;
   let unownedContainer = false;
   const observers: string[] = [];
