@@ -341,8 +341,9 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     expect(result).toMatchObject({ ok: false, code: 'compose_down_failed' });
     expect(fs.existsSync(dir)).toBe(true);
     expect(prune).not.toHaveBeenCalled();
-    // The prepared intent remains retryable for a later deletion attempt.
-    expect(db().hasBlockingDeletionIntent(NODE, stackName)).toBe(true);
+    // The failed attempt leaves no blocking tombstone; the files remain, so a
+    // later create still answers that the stack exists.
+    expect(db().hasBlockingDeletionIntent(NODE, stackName)).toBe(false);
     down.mockRestore();
     prune.mockRestore();
   });

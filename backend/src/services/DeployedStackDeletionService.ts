@@ -343,6 +343,11 @@ export class DeployedStackDeletionService {
         // place, so volume pruning and file removal must not continue as if the
         // teardown succeeded. The prepared intent stays retryable.
         if (downErr instanceof ComposeDownFailedError) {
+          // This attempt is over and nothing was removed. A tombstone left
+          // prepared would block every later create; the stack's files also
+          // remain, so create still refuses an existing stack rather than
+          // overwriting it.
+          db.updateCleanupPendingStatus(intentId, 'cancelled');
           return { ok: false, code: 'compose_down_failed', error: downErr.message };
         }
         // Sencho refused to hand the stack's inputs to Compose, so nothing was
@@ -369,6 +374,7 @@ export class DeployedStackDeletionService {
             sanitizeForLog(stackName),
             errorMessageForLog(downErr),
           );
+          db.updateCleanupPendingStatus(intentId, 'cancelled');
           return { ok: false, code: 'compose_down_failed', error: getErrorMessage(downErr, 'Docker Compose down did not finish.') };
         }
       }
