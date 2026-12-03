@@ -634,7 +634,7 @@ securityRouter.post('/scan/stack', authMiddleware, async (req: Request, res: Res
 // when requested, every stack's compose config for misconfigurations. Streams
 // sanitized progress to the deploy-feedback terminal when the client opened one.
 securityRouter.post('/scan-node', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-  if (!requirePermission(req, res, 'node:manage')) return;
+  if (!requirePermission(req, res, 'node:manage', 'node', String(req.nodeId))) return;
   const svc = TrivyService.getInstance();
   if (!svc.isTrivyAvailable()) {
     res.status(503).json({ error: 'Trivy is not available on this host' });

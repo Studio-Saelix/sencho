@@ -76,6 +76,9 @@ export const CAPABILITIES = [
   // A node that narrows an API token used as its credential by the actor role
   // relayed with a request. A node without it acts on the token's own reach.
   'api-token-actor-role',
+  // A node that authorizes from a hub's bound evidence for a role assigned on
+  // it. A hub refuses a request that depends on such a role to a node without it.
+  'node-scope-auth-evidence',
   'remote-registry-credentials',
   'remote-registry-exact-ref-proof-v1',
   'remote-registry-sealed-envelope-v1',
@@ -190,6 +193,12 @@ export const SCOPED_STACK_AUTH_EVIDENCE_CAPABILITY =
  * a node that advertises this.
  */
 export const API_TOKEN_ACTOR_ROLE_CAPABILITY = 'api-token-actor-role' as const satisfies Capability;
+
+/**
+ * Remotes that authorize from hub-bound node evidence
+ * (`x-sencho-scoped-node-actions`) under machine auth.
+ */
+export const NODE_SCOPE_AUTH_EVIDENCE_CAPABILITY = 'node-scope-auth-evidence' as const satisfies Capability;
 
 /** Remotes that accept hub-delivered registry credentials for Compose operations. */
 export const REMOTE_REGISTRY_CREDENTIALS_CAPABILITY =

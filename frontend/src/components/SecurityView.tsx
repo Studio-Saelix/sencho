@@ -20,6 +20,7 @@ import { toast } from '@/components/ui/toast-store';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatTimeAgo } from '@/lib/relativeTime';
 import { useAuth } from '@/context/AuthContext';
+import { canManageNode } from '@/lib/canManageNode';
 import { useNodes } from '@/context/NodeContext';
 import { useImageScan } from '@/hooks/useImageScan';
 import { useIsMobile } from '@/hooks/use-is-mobile';
@@ -339,7 +340,7 @@ export function SecurityView({ activeTab, onTabChange, headerActions }: Security
   // Scanner readiness gates the Images Actions column; an admin on a node whose
   // scanner is available can trigger scans inline.
   const canScanImages = can('stack:deploy') && !!overview?.scanner.available;
-  const canScanNode = can('node:manage') && !!overview?.scanner.available;
+  const canScanNode = canManageNode(can, activeNode?.id) && !!overview?.scanner.available;
   const canReadSecurityExports = can('stack:read');
   const canEditSecurityPolicy = can('stack:edit');
   const { scanningRef, scanImage } = useImageScan({

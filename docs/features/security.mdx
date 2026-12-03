@@ -53,8 +53,8 @@ one of a service's other runtime images does not. A row written before Sencho
 recorded which image the skip cleared stays unknown until the next check rewrites it. Deploy policies remain orthogonal: they may still block admission on package-fix
 Critical/High even when Security posture is Monitoring.
 
-An admin on a node with a ready scanner sees a **Scan this node** button above the review queue. It
-opens a popover to pick any combination of image vulnerabilities, image secrets, and Compose
+When your role can manage the node and its scanner is ready, a **Scan this node** button sits above
+the review queue. It opens a popover to pick any combination of image vulnerabilities, image secrets, and Compose
 misconfigurations, then runs a node-wide scan in the [deploy progress](/features/deploy-progress)
 modal; a partial failure across images or stacks surfaces as a warning toast rather than reading as
 clean.

@@ -23,7 +23,7 @@ import {
 } from './gitopsIdentityProxy';
 import { satisfiesGitOpsRead } from '../services/gitops/readAuth';
 import { handleImageUpdateResponse } from './imageUpdateVerificationProxy';
-import { NodeRegistry } from '../services/NodeRegistry';
+import { NodeRegistry, type ProxyTarget } from '../services/NodeRegistry';
 import { serializeSocketNodeIdentity } from '../services/socket/SocketInventoryService';
 import {
   PROXY_TIER_HEADER,
@@ -33,6 +33,8 @@ import {
   PROXY_DEPLOY_ACTOR_HEADER,
   PROXY_SCOPED_STACK_NAME_HEADER,
   PROXY_SCOPED_STACK_ACTIONS_HEADER,
+  PROXY_SCOPED_NODE_ACTIONS_HEADER,
+  NODE_EVIDENCE_ROLE_MARKER,
   PROXY_HUB_NODE_ID_HEADER,
   PROXY_HUB_NODE_NAME_HEADER,
   hubNodeHeaderValues,
@@ -50,6 +52,7 @@ import {
   SERVICE_SCOPED_UPDATE_CAPABILITY,
   SERVICE_SCOPED_STACK_ALERT_CAPABILITY,
   SCOPED_STACK_AUTH_EVIDENCE_CAPABILITY,
+  NODE_SCOPE_AUTH_EVIDENCE_CAPABILITY,
   AGENT_OBSERVATION_CAPABILITY,
   HOST_USAGE_UNKNOWN_HEADER,
   HOST_USAGE_UNKNOWN_HEADER_VALUE,
@@ -67,8 +70,11 @@ import {
   classifyStackApiPath,
   formatScopedStackActionsHeader,
 } from '../helpers/stackRouteAuth';
+import { matchRemoteResourceRoute, type RemoteResourceRoute } from '../helpers/remoteRouteAuth';
+import { looksLikeApiToken } from '../utils/apiTokenFormat';
 import {
   checkPermission,
+  nodeEvidenceForSubject,
   ROLE_PERMISSIONS,
   scopedActionsForStack,
 } from '../middleware/permissions';
@@ -361,7 +367,16 @@ function prepareHopHeaders(req: Request): void {
   // remote as this instance's own background call, so a proxied request must
   // never arrive without one. authGate resolves req.user before this proxy; if
   // nothing did, the request goes read-only.
-  headers[PROXY_ROLE_HEADER] = req.proxyElevatedRole ?? req.user?.role ?? 'viewer';
+  const role = req.proxyElevatedRole ?? req.user?.role ?? 'viewer';
+  // Node evidence: always strip a caller value, then attach what the gate built.
+  // The role carries the marker only on a hop that set the evidence.
+  delete headers[PROXY_SCOPED_NODE_ACTIONS_HEADER];
+  if (req.proxyScopedNodeEvidence) {
+    headers[PROXY_SCOPED_NODE_ACTIONS_HEADER] = formatScopedStackActionsHeader(req.proxyScopedNodeEvidence);
+    headers[PROXY_ROLE_HEADER] = `${role}${NODE_EVIDENCE_ROLE_MARKER}`;
+  } else {
+    headers[PROXY_ROLE_HEADER] = role;
+  }
   // A remote numbers its own nodes from one, so a socket-inventory answer it
   // produces is about the node the hub selected only if the hub says which one.
   // Always strip a client-supplied value; attach this hub's identity for the
@@ -1251,6 +1266,10 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         }
       }
 
+      // Roles assigned on this node or on a stack, for everything the named-stack
+      // gate and the elevations above do not already carry.
+      if (!await applyScopedResourceGate(req, res, node.name, target)) return;
+
       // Registry credential delivery: when the remote supports the exact-ref
       // contract, run hop-1 discover and either attach the envelope to the
       // forwarded JSON body or refuse per the delivery matrix; a compressed
@@ -1467,6 +1486,127 @@ function probeUnavailableMessage(
     case 'transport_failure':
       return `Remote node "${nodeName}" did not answer, so ${subject} could not be verified. Try again when the node is reachable.`;
   }
+}
+
+/** Whether this hop can carry the caller's role on the target node, and if not, why. */
+type NodeEvidenceState =
+  | { kind: 'ready' }
+  | { kind: 'nothing-to-carry' }
+  | { kind: 'token-credential' }
+  | Exclude<RemoteCapabilityProbe, { kind: 'supported' }>;
+
+/** Stash node evidence for the hop when the node can take it. */
+async function prepareNodeEvidence(req: Request, target: ProxyTarget): Promise<NodeEvidenceState> {
+  const actions = req.user ? nodeEvidenceForSubject(req.user, req.nodeId) : [];
+  if (actions.length === 0) return { kind: 'nothing-to-carry' };
+  // A node reads no evidence from a request authenticated by an API token.
+  if (looksLikeApiToken(target.apiToken)) return { kind: 'token-credential' };
+  // Asked of `target`, the one this request will be sent to.
+  const probe = await probeTargetCapability(target, NODE_SCOPE_AUTH_EVIDENCE_CAPABILITY);
+  if (probe.kind !== 'supported') return probe;
+  req.proxyScopedNodeEvidence = actions;
+  return { kind: 'ready' };
+}
+
+/**
+ * Attach node evidence, and gate the routes whose resource the gateway has to
+ * name when only an assigned role grants them. Returns false after answering.
+ */
+async function applyScopedResourceGate(
+  req: Request,
+  res: Response,
+  nodeName: string,
+  target: ProxyTarget,
+): Promise<boolean> {
+  // An elevated hop already carries node-admin, which covers every action a
+  // role on the node can give.
+  if (req.proxyElevatedRole) return true;
+  const evidence = await prepareNodeEvidence(req, target);
+  const route = matchRemoteResourceRoute(req.method, req.path);
+  if (!route) return true;
+  // The global role crosses the hop by itself.
+  if (req.user && ROLE_PERMISSIONS[req.user.role]?.includes(route.action)) return true;
+  switch (route.resource) {
+    case 'node':
+      if (!checkPermission(req, route.action, 'node', String(req.nodeId))) return denyPermission(res);
+      return requireNodeEvidence(res, nodeName, evidence);
+    case 'stored-stack':
+      // Only a role on the node can be settled here; otherwise the node decides.
+      if (!checkPermission(req, route.action, 'node', String(req.nodeId))) return true;
+      return requireNodeEvidence(res, nodeName, evidence);
+    case 'path-stack':
+    case 'body-stack':
+      return applyNamedStackEvidence(req, res, nodeName, target.apiToken, route);
+  }
+}
+
+function denyPermission(res: Response): false {
+  res.status(403).json({ error: 'Permission denied.', code: 'PERMISSION_DENIED' });
+  return false;
+}
+
+function tokenCredentialRefusal(nodeName: string): string {
+  return `Remote node "${nodeName}" is connected with an API token, which cannot carry roles assigned on a node or stack. Reconnect it with a node token so those roles apply.`;
+}
+
+/** Refuse a request that depends on a role on the node when the hop cannot carry it. */
+function requireNodeEvidence(res: Response, nodeName: string, evidence: NodeEvidenceState): boolean {
+  switch (evidence.kind) {
+    case 'ready':
+      return true;
+    case 'nothing-to-carry':
+      return denyPermission(res);
+    case 'token-credential':
+      refuseUpgradeRequired(res, tokenCredentialRefusal(nodeName));
+      return false;
+    case 'unsupported':
+      refuseUpgradeRequired(
+        res,
+        `Remote node "${nodeName}" does not support node-scoped permissions. Upgrade it before users can act on it through a role assigned on that node.`,
+      );
+      return false;
+    case 'unreachable':
+      sendProbeUnavailable(res, nodeName, evidence, 'its support for node-scoped permissions');
+      return false;
+  }
+}
+
+/** Stack evidence for a route that names its stack in the path or the body. */
+async function applyNamedStackEvidence(
+  req: Request,
+  res: Response,
+  nodeName: string,
+  credential: string,
+  route: Extract<RemoteResourceRoute, { resource: 'path-stack' | 'body-stack' }>,
+): Promise<boolean> {
+  let stackName: string | null;
+  if (route.resource === 'path-stack') {
+    stackName = route.stackName;
+  } else {
+    const rawBody = await bufferProxyJsonBody(req, res, PROXY_JSON_BODY_LIMIT, {
+      logPrefix: '[remoteNodeProxy] scoped stack request',
+      encodingError: 'Compressed request bodies are not supported for this remote request',
+      tooLargeError: 'Request payload too large',
+    });
+    if (!rawBody) return false;
+    req.rawBody = rawBody;
+    const parsed = parseBodyStackName(rawBody, route.field);
+    if (parsed === undefined) {
+      res.status(400).json({ error: 'Request body is not valid JSON' });
+      return false;
+    }
+    stackName = parsed;
+  }
+  // No usable name: the node rejects the request itself.
+  if (!stackName) return true;
+  if (!req.user || !checkPermission(req, route.action, 'stack', stackName)) return denyPermission(res);
+  if (looksLikeApiToken(credential)) {
+    refuseUpgradeRequired(res, tokenCredentialRefusal(nodeName));
+    return false;
+  }
+  if (!await remoteSupportsScopedStackEdit(req, res, { name: nodeName })) return false;
+  req.proxyScopedStackEvidence = { stackName, actions: scopedActionsForStack(req.user, req.nodeId, stackName) };
+  return true;
 }
 
 /** Max request body size for buffered settings writes (same as ALERT_PROXY_BODY_LIMIT). */
@@ -1724,16 +1864,17 @@ function isSocketInventoryRead(req: Request): boolean {
 }
 
 /**
- * Extract the stack_name from a buffered JSON POST body.
+ * Extract the stack name (`stack_name` unless `field` says otherwise) from a
+ * buffered JSON POST body.
  * Returns a valid stack name, `null` when the field is absent or
  * invalid (pass-through, remote enforces), or `undefined` when the
  * body is not valid JSON (fail-closed, callers must 403).
  */
-function parseBodyStackName(rawBody: Buffer): string | null | undefined {
+function parseBodyStackName(rawBody: Buffer, field = 'stack_name'): string | null | undefined {
   if (rawBody.length === 0) return null;
   try {
-    const parsed = JSON.parse(rawBody.toString('utf-8')) as { stack_name?: unknown };
-    const raw = typeof parsed.stack_name === 'string' ? parsed.stack_name.trim() : '';
+    const value = (JSON.parse(rawBody.toString('utf-8')) as Record<string, unknown>)[field];
+    const raw = typeof value === 'string' ? value.trim() : '';
     if (!raw || !isValidStackName(raw)) return null;
     return raw;
   } catch {

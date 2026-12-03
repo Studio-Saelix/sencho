@@ -17,7 +17,7 @@ export type ReadinessVerbId =
 export type VerbRequirement =
   | { kind: 'none' }
   | { kind: 'admin' }
-  | { kind: 'permission'; action: PermissionAction; scope: 'stack' | 'node' | 'global' };
+  | { kind: 'permission'; action: PermissionAction; scope: 'stack' | 'node' };
 
 export interface ReadinessVerb {
   id: ReadinessVerbId;
@@ -31,8 +31,6 @@ const NONE: VerbRequirement = { kind: 'none' };
 const ADMIN: VerbRequirement = { kind: 'admin' };
 const deploy: VerbRequirement = { kind: 'permission', action: 'stack:deploy', scope: 'stack' };
 const manageNode: VerbRequirement = { kind: 'permission', action: 'node:manage', scope: 'node' };
-// `scan-node` checks node:manage as a global role, not a grant scoped to one node.
-const manageNodeGlobally: VerbRequirement = { kind: 'permission', action: 'node:manage', scope: 'global' };
 
 const VERBS: Record<ReadinessVerbId, ReadinessVerb> = {
   'test-connection': { id: 'test-connection', label: 'Test connection', clicks: 1, requires: manageNode },
@@ -41,7 +39,7 @@ const VERBS: Record<ReadinessVerbId, ReadinessVerb> = {
   'review-update': { id: 'review-update', label: 'Review update', clicks: 2, requires: deploy },
   'capture-recovery': { id: 'capture-recovery', label: 'Capture recovery point', clicks: 1, requires: deploy },
   'take-snapshot': { id: 'take-snapshot', label: 'Take fleet snapshot', clicks: 1, requires: ADMIN },
-  'scan-node': { id: 'scan-node', label: 'Scan node', clicks: 1, requires: manageNodeGlobally },
+  'scan-node': { id: 'scan-node', label: 'Scan node', clicks: 1, requires: manageNode },
   'install-scanner': { id: 'install-scanner', label: 'Install scanner', clicks: 2, requires: ADMIN },
   // The route needs node management and an admin; admin implies both.
   reanchor: { id: 'reanchor', label: 'Re-anchor to this hub', clicks: 2, requires: ADMIN },
@@ -123,7 +121,6 @@ export function canRunVerb(can: CanFn, isAdmin: boolean, verb: ReadinessVerb, fi
       if (requires.scope === 'stack') {
         return finding.stack !== null && can(requires.action, 'stack', finding.stack, finding.nodeId);
       }
-      if (requires.scope === 'node') return can(requires.action, 'node', String(finding.nodeId));
-      return can(requires.action);
+      return can(requires.action, 'node', String(finding.nodeId));
   }
 }

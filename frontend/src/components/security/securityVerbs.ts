@@ -18,10 +18,8 @@ export type ReasonVerb =
 
 /** What the account and the node allow; each field mirrors the route guard of the verb it enables. */
 export interface ReasonVerbContext {
-  /** `node:manage` on the active node: update recheck. */
+  /** `node:manage` on the active node: update recheck and node scan. */
   canManageNode: boolean;
-  /** Global `node:manage`: the node scan route takes no resource, so a node-scoped grant does not pass it. */
-  canScanNode: boolean;
   /** `stack:deploy` on the stack: the update route. */
   canDeployStack: (stack: string) => boolean;
   /** `stack:edit` on the stack: the exposure intent route. */
@@ -73,7 +71,7 @@ export function resolveReasonVerb(reason: PostureReason, ctx: ReasonVerbContext,
     case 'update_check_uncertain':
       return ctx.canManageNode && !ctx.updateChecksDisabled ? { kind: 'check-again', label: 'Check again', clicks: 1 } : fallback;
     case 'stale_scan':
-      return ctx.canScanNode && ctx.scannerAvailable ? { kind: 'rescan-node', label: 'Rescan node', clicks: 1 } : fallback;
+      return ctx.canManageNode && ctx.scannerAvailable ? { kind: 'rescan-node', label: 'Rescan node', clicks: 1 } : fallback;
     case 'needs_review':
       return ctx.isReplica ? null : { kind: 'navigate', label: 'Triage', clicks: 1 };
     case 'failed_scan':
