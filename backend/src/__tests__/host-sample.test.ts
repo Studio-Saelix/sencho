@@ -360,6 +360,21 @@ describe('nested host: capacity from Docker, usage from the cgroup', () => {
     expect(wire.memory.usagePercent).toBe('37.5');
   });
 
+  it('keeps the legacy wire shape in one scope when one dimension is unknown', async () => {
+    // CPU has no cgroup counter, so memory is measured and CPU is unknown.
+    // A reader that cannot render unknown must not receive a kernel CPU next
+    // to a scoped memory total.
+    setCgroup({ omit: ['cpu.stat'], memoryCurrent: 2 * GiB });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID), { allowUnknown: false });
+    expect(wire.cpu).toEqual({ usage: '12.3', cores: 8 });
+    expect(wire.memory).toEqual({
+      total: KERNEL_TOTAL,
+      used: 4 * GiB,
+      free: 12 * GiB,
+      usagePercent: '25.0',
+    });
+  });
+
 
   it('measures CPU from the cgroup counter, taking a second reading on the first call', async () => {
     setCgroup({ cpuUsecSequence: [1_000_000, 1_050_000] });
@@ -471,6 +486,22 @@ describe('nested host: unknown usage is reported, never the outer machine', () =
   it('treats an EACCES read as unknown rather than failing the sample', async () => {
     setCgroup();
     arcFs.setReadError(`${CGROUP}/memory.current`, Object.assign(new Error('denied'), { code: 'EACCES' }));
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.memory.used).toBeNull();
+  });
+
+  it('ignores a cgroup override entry that is not a regular file', async () => {
+    setCgroup({ cpuUsecSequence: [1_000_000, 1_050_000] });
+    arcFs.setStat(`${CGROUP}/cpu.stat`, { isFile: false, size: 100 });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.cpu.usage).toBeNull();
+    // The memory counters on the same tree are still readable.
+    expect(wire.memory.usagePercent).toBe('37.5');
+  });
+
+  it('ignores an oversized cgroup override file', async () => {
+    setCgroup({ memoryCurrent: 2 * GiB });
+    arcFs.setStat(`${CGROUP}/memory.current`, { isFile: true, size: 2 * 1024 * 1024 });
     const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
     expect(wire.memory.used).toBeNull();
   });
