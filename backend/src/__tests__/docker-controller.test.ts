@@ -910,6 +910,9 @@ describe('DockerController - pruneDanglingImages', () => {
     const result = await dc.pruneDanglingImages();
 
     expect(result.success).toBe(false);
+=======
+    expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
+>>>>>>> 72b3fb36 (fix(recovery): keep the helper image through every image prune)
   });
 });
 
