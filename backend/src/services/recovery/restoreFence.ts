@@ -822,11 +822,12 @@ export async function waitForFsWorkOn(target: FsTargetPaths, timeoutMs = startDr
 export function fenceIdentityFor(
   container: { Labels?: Record<string, string> },
   projectToStack: ReadonlyMap<string, string>,
-  knownStackNames: readonly string[],
+  _knownStackNames: readonly string[],
 ): { stackName: string | null; projectName: string | null } {
   const projectName = container.Labels?.['com.docker.compose.project'] ?? null;
   if (!projectName) return { stackName: null, projectName: null };
-  const stackName = projectToStack.get(projectName)
-    ?? (knownStackNames.includes(projectName) ? projectName : null);
+  // Only a resolved project is ownership evidence. A raw directory-name
+  // fallback can attribute an explicit-named stack's alias to another project.
+  const stackName = projectToStack.get(projectName) ?? null;
   return { stackName, projectName };
 }

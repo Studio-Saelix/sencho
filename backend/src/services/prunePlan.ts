@@ -28,6 +28,8 @@ export type PrunePlanItem =
     target: 'volumes';
     volume: {
     driver?: string;
+    /** Docker's creation time for the volume, so a replacement is not the reviewed item. */
+    createdAt?: string;
     ownershipLabels?: Record<string, string>;
     };
     image?: never;

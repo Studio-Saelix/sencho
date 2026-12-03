@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
 import type Docker from 'dockerode';
 import DockerController, { normalizeComposeProjectName } from '../DockerController';
-import { FileSystemService } from '../FileSystemService';
 import { DatabaseService } from '../DatabaseService';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
 import type { LocalVolumeProtectionHealth } from './capability';
@@ -204,6 +203,59 @@ export type EngineFactory = (context: {
   operationId: string;
   signal: AbortSignal;
 }) => BackupEngine;
+
+/** Every stack that proves ownership of a restore target name. */
+interface RestoreTargetOwners {
+  /** Effective Compose project name to every stack that claims it. */
+  projects: Map<string, Set<string>>;
+  /** Exact declared volume name to every stack that claims it. */
+  volumes: Map<string, Set<string>>;
+  /** A known stack's model could not be established, so the set is incomplete. */
+  unknown: boolean;
+}
+
+function addOwner(map: Map<string, Set<string>>, key: string, owner: string): void {
+  const owners = map.get(key) ?? new Set<string>();
+  owners.add(owner);
+  map.set(key, owners);
+}
+
+/**
+ * Resolve every owner of a target volume name from each known stack's effective
+ * model. Exact declared names and project prefixes stay separate: a declared
+ * volume named `data` does not make every `data_*` name that stack's, and a
+ * project named `data` does not make the exact name `data` its volume.
+ * A stack whose model cannot be rendered makes the whole answer incomplete.
+ */
+async function collectRestoreTargetOwners(
+  nodeId: number,
+  knownStackNames: readonly string[],
+): Promise<RestoreTargetOwners> {
+  const projects = new Map<string, Set<string>>();
+  const volumes = new Map<string, Set<string>>();
+  let unknown = false;
+  const models = await mapLimited(
+    [...knownStackNames],
+    RENDER_CONCURRENCY,
+    (stackName) => renderStackModel(nodeId, stackName),
+  );
+  for (let index = 0; index < knownStackNames.length; index += 1) {
+    const model = models[index];
+    if (!model || model === 'unrenderable') {
+      unknown = true;
+      continue;
+    }
+    const stackName = knownStackNames[index];
+    const project = normalizeComposeProjectName(model.projectName);
+    if (project) addOwner(projects, project, stackName);
+    for (const resource of Object.values(model.volumes)) {
+      if (typeof resource.name === 'string' && resource.name.length > 0) {
+        addOwner(volumes, resource.name, stackName);
+      }
+    }
+  }
+  return { projects, volumes, unknown };
+}
 
 export class RecoveryEngineService {
   private static instances = new Map<number, RecoveryEngineService>();
@@ -1014,45 +1066,23 @@ export class RecoveryEngineService {
 
     // A target named after a known stack's Compose project would plant data
     // under a name that stack's own volumes use, so it needs the same access
-    // that changing that stack does. Compose normalizes a directory-derived
-    // project name (MyApp runs as myapp), a top-level `name:` can differ from
-    // the directory, and declared volumes can carry a name outside the
-    // `<project>_` prefix. Resolve all three through this node's compose
-    // directory, and only for stacks in the list this request was given.
-    const knownStackSet = new Set(knownStackNames);
-    const projectToStack = await DockerController.resolveProjectNameMap(
-      knownStackNames,
-      FileSystemService.getInstance(this.nodeId).getBaseDir(),
-    );
-    const crossStackTargets = new Map<string, string>();
-    for (const stackName of knownStackNames) {
-      crossStackTargets.set(stackName, stackName);
-      const project = normalizeComposeProjectName(stackName);
-      if (project) crossStackTargets.set(project, stackName);
+    // that changing that stack does. Each stack's effective model proves its
+    // project name and declared volume names; shared names keep every owner,
+    // and exact volume names never widen into project prefixes.
+    const targetOwners = await collectRestoreTargetOwners(this.nodeId, knownStackNames);
+    for (const owner of targetOwners.volumes.get(input.targetVolumeName) ?? []) {
+      if (!input.authorizeCrossStack(owner)) throw new RecoveryError('permission_denied');
     }
-    for (const [projectName, stackName] of projectToStack) {
-      if (knownStackSet.has(stackName)) crossStackTargets.set(projectName, stackName);
-    }
-    const declaredVolumeNames = await mapLimited(
-      knownStackNames,
-      RENDER_CONCURRENCY,
-      async (stackName) => {
-        const model = await renderStackModel(this.nodeId, stackName);
-        if (!model || model === 'unrenderable') return [];
-        return Object.values(model.volumes)
-          .map((resource) => resource.name)
-          .filter((name): name is string => typeof name === 'string' && name.length > 0);
-      },
-    );
-    for (let index = 0; index < knownStackNames.length; index += 1) {
-      for (const volumeName of declaredVolumeNames[index] ?? []) {
-        crossStackTargets.set(volumeName, knownStackNames[index]);
+    for (const [project, owners] of targetOwners.projects) {
+      if (!input.targetVolumeName.startsWith(`${project}_`)) continue;
+      for (const owner of owners) {
+        if (!input.authorizeCrossStack(owner)) throw new RecoveryError('permission_denied');
       }
     }
-    for (const [prefix, stackName] of crossStackTargets) {
-      if (input.targetVolumeName !== prefix && !input.targetVolumeName.startsWith(`${prefix}_`)) continue;
-      if (!input.authorizeCrossStack(stackName)) throw new RecoveryError('permission_denied');
-    }
+    // A stack whose model cannot be rendered might declare this target. The
+    // caller must hold the node-wide rule, exactly as an unrenderable source
+    // dependent is handled, rather than letting the target check fail open.
+    if (targetOwners.unknown) this.requireNodeWideAccess(input.authorize);
     await input.assertTargetAvailable?.();
     // A path restore names a path that must be in the point: the read half
     // answers from the snapshot itself, before any row or volume exists, so a

@@ -441,15 +441,14 @@ export async function resolveVolumeDependents(input: {
     mountedByContainer = true;
     const project = container.Labels?.['com.docker.compose.project'];
     if (!project) continue;
-    const stack = projectToStack.get(project) ?? (input.knownStackNames.includes(project) ? project : null);
+    const stack = projectToStack.get(project) ?? null;
     if (stack) add(stack, container.Labels?.['com.docker.compose.service'] ?? null);
   }
 
   // The volume's own Compose project label.
   const volumeProject = input.volumeLabels['com.docker.compose.project'];
   if (volumeProject) {
-    const stack = projectToStack.get(volumeProject)
-      ?? (input.knownStackNames.includes(volumeProject) ? volumeProject : null);
+    const stack = projectToStack.get(volumeProject) ?? null;
     if (stack) add(stack, null);
   }
 

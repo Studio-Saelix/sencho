@@ -12,28 +12,38 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 
-const { renderVolumeNames } = vi.hoisted(() => ({
+const { renderVolumeNames, renderProjectNames, renderUnrenderableAt, renderCalls } = vi.hoisted(() => ({
   renderVolumeNames: new Map<string, string[]>(),
+  renderProjectNames: new Map<string, string>(),
+  renderUnrenderableAt: new Map<string, number>(),
+  renderCalls: new Map<string, number>(),
 }));
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
-      renderConfig: async (stackName: string) => ({
-        rendered: JSON.stringify({
-          name: stackName,
-          services: { web: { name: 'web', image: 'nginx', storageMounts: [] } },
-          networks: {},
-          volumes: Object.fromEntries(
-            (renderVolumeNames.get(stackName) ?? ['app_data']).map((name, index) => [
-              `volume${index}`,
-              { name, external: false, internal: false },
-            ]),
-          ),
-        }),
-        stderr: '',
-        timedOut: false,
-      }),
+      renderConfig: async (stackName: string) => {
+        const call = (renderCalls.get(stackName) ?? 0) + 1;
+        renderCalls.set(stackName, call);
+        if (renderUnrenderableAt.get(stackName) === call) {
+          return { rendered: null, stderr: 'temporary compose failure', timedOut: false };
+        }
+        return {
+          rendered: JSON.stringify({
+            name: renderProjectNames.get(stackName) ?? stackName,
+            services: { web: { name: 'web', image: 'nginx', storageMounts: [] } },
+            networks: {},
+            volumes: Object.fromEntries(
+              (renderVolumeNames.get(stackName) ?? ['app_data']).map((name, index) => [
+                `volume${index}`,
+                { name, external: false, internal: false },
+              ]),
+            ),
+          }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
     }),
   },
 }));
@@ -219,6 +229,9 @@ afterAll(async () => {
 beforeEach(async () => {
   helperOverride = null;
   renderVolumeNames.clear();
+  renderProjectNames.clear();
+  renderUnrenderableAt.clear();
+  renderCalls.clear();
   CacheService.getInstance().invalidateNamespace('project-name-map');
   // Let the previous case's background work finish before the tables are cleared:
   // a leaked operation would otherwise write into this case's rows.
@@ -1384,37 +1397,89 @@ describe('restore', () => {
     })).rejects.toMatchObject({ errorClass: 'permission_denied' });
   });
 
-  it('resolves that project through the node compose directory, not the process default', async () => {
+  it('uses the effective project name resolved by the rendered model', async () => {
     stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
     const { pointId } = await seedPoint();
     const fs = await import('fs');
     const path = await import('path');
-    const alternate = path.join(tmpDir, 'alternate-compose');
-    fs.mkdirSync(path.join(alternate, 'AltStack'), { recursive: true });
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'effective-stack'), { recursive: true });
     fs.writeFileSync(
-      path.join(alternate, 'AltStack', 'docker-compose.yml'),
-      'name: alt-project\nservices:\n  web:\n    image: nginx\n',
+      path.join(process.env.COMPOSE_DIR as string, 'effective-stack', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
     );
-    const db = (await import('../services/DatabaseService')).DatabaseService.getInstance();
-    db.getDb().prepare('UPDATE nodes SET compose_dir = ? WHERE id = ?').run(alternate, nodeId);
-    try {
-      runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
-      service().markReadyForTests();
+    // The project name comes from an override or interpolation, not the root file.
+    renderProjectNames.set('effective-stack', 'interpolated-project');
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
 
-      await expect(service().admitRestore({
-        nodeId,
-        pointId,
-        targetVolumeName: 'alt-project_data',
-        actor: 'mallory',
-        idempotencyKey: 'restore-node-compose-dir',
-        requestDigest: runner.sha256Digest(['restore', pointId, 'alt-project_data', 'new_volume']),
-        transport: 'local',
-        authorize: allowAll,
-        authorizeCrossStack: () => false,
-      })).rejects.toMatchObject({ errorClass: 'permission_denied' });
-    } finally {
-      db.getDb().prepare('UPDATE nodes SET compose_dir = ? WHERE id = ?').run(process.env.COMPOSE_DIR, nodeId);
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'interpolated-project_data',
+      actor: 'mallory',
+      idempotencyKey: 'restore-effective-project',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'interpolated-project_data', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: () => false,
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires every owner of a shared declared volume name', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    for (const stackName of ['a-first', 'b-second']) {
+      fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, stackName), { recursive: true });
+      fs.writeFileSync(
+        path.join(process.env.COMPOSE_DIR as string, stackName, 'docker-compose.yml'),
+        'services:\n  web:\n    image: nginx\n',
+      );
+      renderVolumeNames.set(stackName, ['shared-target']);
     }
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'shared-target',
+      actor: 'mallory',
+      idempotencyKey: 'restore-shared-volume',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'shared-target', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: (stackName) => stackName !== 'a-first',
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('requires node-wide access when a stack model cannot be established for the target', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    const fs = await import('fs');
+    const path = await import('path');
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR as string, 'fragile-stack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(process.env.COMPOSE_DIR as string, 'fragile-stack', 'docker-compose.yml'),
+      'services:\n  web:\n    image: nginx\n',
+    );
+    // The source check renders this stack successfully; the later target check does not.
+    renderUnrenderableAt.set('fragile-stack', 2);
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'fresh_target',
+      actor: 'mallory',
+      idempotencyKey: 'restore-unrenderable-target',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'fresh_target', 'new_volume']),
+      transport: 'local',
+      authorize: (context) => context.storageKey !== null,
+      authorizeCrossStack: allowAll,
+    })).rejects.toMatchObject({ errorClass: 'permission_denied' });
   });
 
   it('aborts without touching a target it did not create', async () => {
