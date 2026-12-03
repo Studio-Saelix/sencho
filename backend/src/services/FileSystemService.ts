@@ -11,6 +11,7 @@ import { COMPOSE_OVERRIDE_FILENAMES, COMPOSE_ROOT_FILENAMES } from '../utils/com
 import { isBinaryBuffer } from '../utils/binaryDetect';
 import { sanitizeForLog } from '../utils/safeLog';
 import { sha256HexBuffer } from '../utils/hashing';
+import { withStackComposeLock } from '../helpers/stackComposeLock';
 
 export interface FileEntry {
   name: string;
@@ -1119,24 +1120,26 @@ export class FileSystemService {
   }
 
   async saveStackContent(stackName: string, content: string | Buffer): Promise<void> {
-    const stackDir = this.resolveStackDir(stackName);
-    const filePath = path.join(stackDir, 'compose.yaml');
-    await this.composeStepUnderFences(stackName, async () => {
-      await this.assertRealWithinBase(filePath);
-      await this.assertRealWithinStack(stackName, stackDir);
-      await this.assertRealWithinStack(stackName, filePath);
+    return withStackComposeLock(this.nodeId, stackName, async () => {
+      const stackDir = this.resolveStackDir(stackName);
+      const filePath = path.join(stackDir, 'compose.yaml');
+      await this.composeStepUnderFences(stackName, async () => {
+        await this.assertRealWithinBase(filePath);
+        await this.assertRealWithinStack(stackName, stackDir);
+        await this.assertRealWithinStack(stackName, filePath);
+      });
+      try {
+        // Buffer input is published byte-exact (the encoding option is ignored
+        // for Buffers); string input keeps the utf-8 write. Byte-exactness
+        // matters to the Git materializer, whose content hashes are computed
+        // over raw bytes.
+        await this.underDirectoryFences(filePath, () => this.publishManagedFile(filePath, content));
+      } catch (error) {
+        if (isDataRestoreFenceError(error)) throw error;
+        console.error('Error writing file:', error);
+        throw new Error(`Failed to save stack: ${stackName}`);
+      }
     });
-    try {
-      // Buffer input is published byte-exact (the encoding option is ignored
-      // for Buffers); string input keeps the utf-8 write. Byte-exactness
-      // matters to the Git materializer, whose content hashes are computed
-      // over raw bytes.
-      await this.underDirectoryFences(filePath, () => this.publishManagedFile(filePath, content));
-    } catch (error) {
-      if (isDataRestoreFenceError(error)) throw error;
-      console.error('Error writing file:', error);
-      throw new Error(`Failed to save stack: ${stackName}`);
-    }
   }
 
   /**
@@ -1150,6 +1153,22 @@ export class FileSystemService {
    * Returns the new mtimeMs so the route can emit a fresh ETag.
    */
   async saveStackContentIfUnchanged(
+    stackName: string,
+    content: string,
+    expectedMtimeMs: number | null,
+    expectedFilename: string | null = null,
+  ): Promise<
+    | { ok: true; mtimeMs: number; filename: string }
+    | { ok: false; reason: 'mtime' | 'source'; currentMtimeMs: number; currentContent: string; filename: string | null }
+  > {
+    return withStackComposeLock(
+      this.nodeId,
+      stackName,
+      () => this.saveStackContentIfUnchangedUnlocked(stackName, content, expectedMtimeMs, expectedFilename),
+    );
+  }
+
+  private async saveStackContentIfUnchangedUnlocked(
     stackName: string,
     content: string,
     expectedMtimeMs: number | null,
@@ -1370,6 +1389,22 @@ export class FileSystemService {
     | { ok: true; mtimeMs: number }
     | { ok: false; currentMtimeMs: number; currentContent: string }
   > {
+    return withStackComposeLock(
+      this.nodeId,
+      stackName,
+      () => this.writeFileIfUnchangedUnlocked(stackName, untrustedTargetPath, content, expectedMtimeMs),
+    );
+  }
+
+  private async writeFileIfUnchangedUnlocked(
+    stackName: string,
+    untrustedTargetPath: string,
+    content: string,
+    expectedMtimeMs: number | null,
+  ): Promise<
+    | { ok: true; mtimeMs: number }
+    | { ok: false; currentMtimeMs: number; currentContent: string }
+  > {
     // Canonical js/path-injection barrier: path.resolve(SAFE_ROOT, untrusted)
     // followed by a single startsWith check, both inline with the sink.
     const baseResolved = path.resolve(this.baseDir);
@@ -1420,6 +1455,22 @@ export class FileSystemService {
    * like writeFileIfUnchanged.
    */
   async createFileExclusive(
+    untrustedTargetPath: string,
+    content: string,
+  ): Promise<
+    | { ok: true; mtimeMs: number }
+    | { ok: false; currentMtimeMs: number; currentContent: string }
+  > {
+    const target = path.resolve(this.baseDir, untrustedTargetPath);
+    const stackName = path.relative(this.baseDir, target).split(path.sep)[0] || '';
+    return withStackComposeLock(
+      this.nodeId,
+      stackName,
+      () => this.createFileExclusiveUnlocked(untrustedTargetPath, content),
+    );
+  }
+
+  private async createFileExclusiveUnlocked(
     untrustedTargetPath: string,
     content: string,
   ): Promise<
@@ -1639,6 +1690,12 @@ export class FileSystemService {
   }
 
   async writeFile(filePath: string, content: string, encoding: BufferEncoding = 'utf-8'): Promise<void> {
+    const relative = path.relative(this.baseDir, path.resolve(this.baseDir, filePath));
+    const stackName = relative.split(path.sep)[0] || '';
+    return withStackComposeLock(this.nodeId, stackName, () => this.writeFileUnlocked(filePath, content, encoding));
+  }
+
+  private async writeFileUnlocked(filePath: string, content: string, encoding: BufferEncoding = 'utf-8'): Promise<void> {
     this.assertWithinBase(filePath);
     await this.assertRealWithinBase(filePath);
     return this.underDirectoryFences(filePath, async () => {
@@ -1686,6 +1743,10 @@ export class FileSystemService {
   }
 
   async saveEnvContent(stackName: string, content: string): Promise<void> {
+    return withStackComposeLock(this.nodeId, stackName, () => this.saveEnvContentUnlocked(stackName, content));
+  }
+
+  private async saveEnvContentUnlocked(stackName: string, content: string): Promise<void> {
     const stackDir = this.resolveStackDir(stackName);
     const envPath = path.join(stackDir, '.env');
     await this.assertRealWithinBase(envPath);
@@ -1803,6 +1864,10 @@ export class FileSystemService {
   }
 
   public async deleteStack(stackName: string): Promise<void> {
+    return withStackComposeLock(this.nodeId, stackName, () => this.deleteStackUnlocked(stackName));
+  }
+
+  private async deleteStackUnlocked(stackName: string): Promise<void> {
     const stackDir = this.resolveStackDir(stackName);
     await this.assertRealWithinBase(stackDir);
     try {
@@ -3432,6 +3497,14 @@ export class FileSystemService {
   }
 
   async deleteStackPath(stackName: string, relPath: string, recursive: boolean = false, scope?: FileRootScope): Promise<void> {
+    return withStackComposeLock(
+      this.nodeId,
+      stackName,
+      () => this.deleteStackPathUnlocked(stackName, relPath, recursive, scope),
+    );
+  }
+
+  private async deleteStackPathUnlocked(stackName: string, relPath: string, recursive: boolean = false, scope?: FileRootScope): Promise<void> {
     if ((scope?.protectedEnabled ?? true) && isProtectedRelPath(relPath)) throw protectedFileError(relPath);
     const leafPath = await this.resolveScopedLeafPath(stackName, relPath, scope);
 

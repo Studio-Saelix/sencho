@@ -13,7 +13,7 @@ import {
   DatabaseService,
   type StackUpdateCleanupPendingRow,
 } from './DatabaseService';
-import { ComposeService } from './ComposeService';
+import { ComposeDownFailedError, ComposeService } from './ComposeService';
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
 import { GitProjectManifestService } from './GitProjectManifestService';
@@ -70,7 +70,7 @@ export type DeleteDeployedStackResult =
   | { ok: true; status: 'deleted' | 'already_absent' }
   | {
       ok: false;
-      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'data_restore' | 'failed';
+      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'data_restore' | 'failed';
       error: string;
       existingAction?: string;
     };
@@ -339,6 +339,12 @@ export class DeployedStackDeletionService {
           db.updateCleanupPendingStatus(intentId, 'cancelled');
           return { ok: false, code: 'data_restore', error: `${downErr.message} Nothing was stopped and the stack's files are untouched.` };
         }
+        // Compose ran and did not finish. Containers or volumes may still be in
+        // place, so volume pruning and file removal must not continue as if the
+        // teardown succeeded. The prepared intent stays retryable.
+        if (downErr instanceof ComposeDownFailedError) {
+          return { ok: false, code: 'compose_down_failed', error: downErr.message };
+        }
         // Sencho refused to hand the stack's inputs to Compose, so nothing was
         // torn down. With containers still bound to the directory, deleting its
         // files would orphan them with a success response; with none, there is
@@ -355,11 +361,15 @@ export class DeployedStackDeletionService {
             sanitizeForLog(downErr.message),
           );
         } else {
+          // An unexpected teardown error is still an unproven teardown. Refuse
+          // the remaining destructive steps instead of removing files under
+          // containers that may still be running.
           console.warn(
             '[DeployedStackDeletion] Compose down failed or no-op for %s:',
             sanitizeForLog(stackName),
             errorMessageForLog(downErr),
           );
+          return { ok: false, code: 'compose_down_failed', error: getErrorMessage(downErr, 'Docker Compose down did not finish.') };
         }
       }
 
