@@ -4,7 +4,7 @@ sidebarTitle: Connect a Cloudflare account
 description: Find your Cloudflare account ID, create a least-privilege API token with Cloudflare Tunnel and DNS access, verify it, and connect the account to Sencho.
 ---
 
-Sencho connects to Cloudflare through an API token that you create. The token is scoped for the work Sencho does with Cloudflare: reading the account's tunnels, listing its zones, and writing the DNS records that point a public hostname at a tunnel. Connecting the account checks that the token is active, can reach the account, can read its tunnels, and can list its zones. It does not create a tunnel or publish a hostname on its own; DNS write is checked separately, per zone, with a temporary record.
+Sencho connects to Cloudflare through an API token that you create. The token is scoped for the work Sencho needs with Cloudflare: reading the account's tunnels, listing its zones, and writing the DNS records that point a public hostname at a tunnel. Connecting the account checks that the token is active, can reach the account, can read its tunnels, and can list its zones. It does not create a tunnel or publish a hostname on its own; DNS write is checked separately, per zone, with a temporary record.
 
 This tutorial finds the account ID, builds the token with only the permissions Sencho needs, checks that Cloudflare accepts it, and connects it in Sencho.
 
@@ -38,7 +38,7 @@ Copy that segment. The account ID is an identifier, not a secret. The API token 
   <Step title="Start a custom token">
     Select **Start from scratch**. Under **Permissions**, create an **Account** policy. Leave the rule action on **Include** and select the account whose ID you copied. Add **Cloudflare Tunnel** and set its access to **Edit**.
 
-    Sencho needs Edit rather than Read so it can create and delete the tunnel that serves a node. The connection check itself only reads the account's tunnel list.
+    Sencho asks for Edit rather than Read because it needs to create and delete the tunnel that serves a node. The connection check itself only reads the account's tunnel list.
   </Step>
   <Step title="Add the zone policy">
     Create another policy and select **Zone**.
@@ -48,7 +48,7 @@ Copy that segment. The account ID is an identifier, not a secret. The API token 
     - **All zones from an account** and select the same account. Sencho can list and edit DNS in every zone in that account, including zones added later. This is the simplest choice when Sencho manages every zone in the account.
     - **Specific zone** and add each zone Sencho may use, one rule per zone. This is the narrowest choice.
 
-    Add **DNS: Edit** and **Zone: Read**. DNS Edit lets Sencho create and remove the CNAME records that point at a tunnel, and prove the permission with a temporary TXT record. Zone Read lets Sencho list the zones so you can choose one.
+    Add **DNS: Edit** and **Zone: Read**. DNS Edit lets Sencho prove it can write DNS records by creating and deleting a temporary TXT record, and is the permission it needs to publish the CNAME record for a hostname. Zone Read lets Sencho list the zones so you can choose one.
   </Step>
   <Step title="Set an expiration">
     Under **Token expiration**, choose an expiry that matches your rotation policy. **No expiration** works, but you then own rotating the token by hand.
