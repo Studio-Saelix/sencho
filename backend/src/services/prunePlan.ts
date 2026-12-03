@@ -137,6 +137,34 @@ export function normalizePruneTargets(targets: PruneTarget[]): PruneTarget[] {
 }
 
 /**
+ * Docker's volume creation time in whole seconds, or null when it cannot prove
+ * an incarnation. Docker has no volume ID and serializes this timestamp to whole
+ * seconds, so the value is an equality check, not a unique identity. Missing,
+ * zero-date ("0001-01-01T00:00:00Z"), invalid and non-positive values are
+ * unknown.
+ */
+export function volumeCreationSecond(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || /^0001-01-01/.test(trimmed)) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const seconds = Math.floor(ms / 1000);
+  return seconds > 0 ? seconds : null;
+}
+
+/**
+ * Whether a volume provably existed before the review. A volume created in the
+ * plan's own second could be a replacement made after review began, and Docker
+ * cannot tell the two apart, so it is not eligible.
+ */
+export function volumeCreationPrecedesPlan(value: unknown, planCreatedAt: number): boolean {
+  const seconds = volumeCreationSecond(value);
+  if (seconds === null) return false;
+  return seconds < Math.floor(planCreatedAt / 1000);
+}
+
+/**
  * Canonical identity line for one planned resource. Image lines include the
  * full reviewed reference set so a tag add/remove on the same image Id is
  * detectable as plan drift (not merely an Id match).

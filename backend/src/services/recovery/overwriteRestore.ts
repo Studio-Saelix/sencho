@@ -327,6 +327,7 @@ async function projectToStackMap(nodeId: number, knownStackNames: readonly strin
   return DockerController.resolveProjectNameMap(
     [...knownStackNames],
     FileSystemService.getInstance(nodeId).getBaseDir(),
+    { nodeId },
   );
 }
 
