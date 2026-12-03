@@ -361,16 +361,12 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         proxyReq.setHeader(HOST_USAGE_UNKNOWN_HEADER, HOST_USAGE_UNKNOWN_HEADER_VALUE);
       }
       // Forward the signed-in user's role so the remote enforces their RBAC
-      // rather than treating every proxied request as admin. Strip first so a
-      // browser/API client cannot smuggle the header through the gateway, then
-      // re-set from the authenticated session (authGate runs before this proxy,
-      // so req.user is always resolved here).
-      proxyReq.removeHeader(PROXY_ROLE_HEADER);
-      if (req.proxyElevatedRole) {
-        proxyReq.setHeader(PROXY_ROLE_HEADER, req.proxyElevatedRole);
-      } else if (req.user?.role) {
-        proxyReq.setHeader(PROXY_ROLE_HEADER, req.user.role);
-      }
+      // rather than treating every proxied request as admin. Always set, which
+      // also replaces anything the caller sent: a machine call without this
+      // header is read by the remote as this instance's own background call, so
+      // a proxied request must never arrive without one. authGate resolves
+      // req.user before this proxy; if nothing did, the request goes read-only.
+      proxyReq.setHeader(PROXY_ROLE_HEADER, req.proxyElevatedRole ?? req.user?.role ?? 'viewer');
       // A remote numbers its own nodes from one, so a socket-inventory answer it
       // produces is about the node the hub selected only if the hub says which
       // one. Always strip a client-supplied value; attach this hub's identity
