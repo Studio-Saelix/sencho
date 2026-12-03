@@ -10,7 +10,7 @@ description: Find your Cloudflare account ID, create a least-privilege API token
 
 Sencho connects to Cloudflare through an API token that you create. The token is scoped for the work Sencho needs with Cloudflare: reading the account's tunnels, listing its zones, and writing the DNS records that point a public hostname at a tunnel. On the current build, connecting the account reads the tunnel list, lists zones, and proves DNS write with a temporary TXT record. Creating a tunnel or publishing a CNAME for a service belongs to the public exposure flow and is not part of this connection.
 
-Connecting also records what the token can actually read. Cloudflare can accept a token whose account policy is correct while its zone policy is incomplete, so a saved account can still show a missing zone or tunnel permission.
+Connecting also records what the token can actually read. Cloudflare can accept a token that is valid for the account while it still lacks a scope the connection needs, so a saved account can still show a missing zone or tunnel permission.
 
 This tutorial finds the account ID, builds the token with only the permissions Sencho needs, checks that Cloudflare accepts it, and connects it in Sencho.
 
@@ -130,7 +130,7 @@ unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
 3. Select **Connect account**.
 4. Paste the account ID and the API token, then select **Connect account** again.
 
-Sencho sends the token only to `api.cloudflare.com` and stores it encrypted on the control instance only after Cloudflare accepts it and the account is reachable. It never shows the token again and never sends it to a remote node. A token that is rejected, expired, or cannot reach the account is not stored.
+Sencho sends the token only to `api.cloudflare.com` and stores it encrypted on the control instance only after Cloudflare accepts it and the account is reachable. It never shows the token again and never sends it to a remote node. On a first connection, a token that is rejected, expired, or cannot reach the account is not stored.
 
 Partial scope results are stored. A connected account can still show a missing zone or tunnel permission, and the tab names what to fix. Add the missing permission or zone in Cloudflare, then select **Recheck**.
 
@@ -143,7 +143,7 @@ To rotate the token:
 1. Create a replacement token with the same policies.
 2. In Sencho, select **Replace token**, paste the replacement, and select **Replace token** again.
 3. Wait for the replacement to be accepted. A failed replacement leaves the old token in place, so do not delete the old token yet.
-4. Replacement resets each enabled zone's DNS write proof to unconfirmed. Run **Check DNS write** on each enabled zone again and wait for it to finish.
+4. Replacement resets the saved DNS write proof for every zone. Run **Check DNS write** on each enabled zone again and wait for it to finish.
 5. Only after the replacement is accepted and the DNS checks finish, delete the old token in Cloudflare.
 
 Sencho uses the stored token to finish pending cleanup. If a zone shows **Cleanup pending**, keep the token in place until **Recheck** finishes, or a record can be left in Cloudflare.
