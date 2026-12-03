@@ -874,6 +874,7 @@ export async function resolveFsRootDependents(input: {
   const projectToStack = await DockerController.resolveProjectNameMap(
     [...input.knownStackNames],
     FileSystemService.getInstance(input.nodeId).getBaseDir(),
+    { nodeId: input.nodeId },
   );
   let mountedByContainer = false;
   let unownedContainer = false;

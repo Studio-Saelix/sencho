@@ -434,6 +434,7 @@ export async function resolveVolumeDependents(input: {
   const projectToStack = await DockerController.resolveProjectNameMap(
     [...input.knownStackNames],
     FileSystemService.getInstance(input.nodeId).getBaseDir(),
+    { nodeId: input.nodeId },
   );
   let mountedByContainer = false;
   for (const container of containers) {
