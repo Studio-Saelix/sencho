@@ -1,5 +1,6 @@
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import Docker from 'dockerode';
+import { createHash } from 'crypto';
 import { isIP } from 'node:net';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isSecretVolume, isSecretVolumeRef, SecretVolumeProtectedError, secretVolumeAccessMessage } from '../helpers/secretVolume';
@@ -77,7 +78,28 @@ const COMPOSE_FILE_NAMES = ['compose.yaml', 'compose.yml', 'docker-compose.yaml'
 
 /** Cached mapping from compose `name:` field to stack directory name. TTL-based to avoid re-parsing YAML on every poll. */
 const PROJECT_NAME_CACHE_TTL_MS = 60_000;
-const PROJECT_NAME_CACHE_KEY = 'project-name-map';
+/**
+ * Every cached map is keyed by the exact stack list and compose base directory
+ * it was built from, so a map for one list can never answer for another.
+ */
+const PROJECT_NAME_CACHE_NAMESPACE = 'project-name-map';
+
+/**
+ * Compose's project-name normalization: lowercase, keep only `[a-z0-9_-]`,
+ * then strip leading separators. The Docker project label and every
+ * project-prefixed volume use this spelling, so a directory `My.App` runs as
+ * project `myapp`.
+ */
+export function normalizeComposeProjectName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9_-]/g, '').replace(/^[_-]+/, '');
+}
+
+/** A stable cache key for one compose base directory and one set of stacks. */
+function projectNameCacheKey(baseDir: string, stackNames: readonly string[]): string {
+  const canonical = JSON.stringify([path.resolve(baseDir), [...new Set(stackNames)].sort()]);
+  const digest = createHash('sha256').update(canonical).digest('hex');
+  return `${PROJECT_NAME_CACHE_NAMESPACE}:${digest}`;
+}
 
 /** The fields of the typed `docker df` sections that the Resources figures read. */
 interface DfVolumeEntry {
@@ -1128,7 +1150,7 @@ class DockerController {
         );
         if (viaPath) return viaPath;
         // Match resolveProjectLabel: stack directory names in knownSet resolve
-        // even when the project-name map cache was built for a different list.
+        // even when a stack declares a different Compose project name.
         return DockerController.resolveProjectLabel(
           labels?.['com.docker.compose.project'], knownSet, projectToStack,
         );
@@ -1255,7 +1277,7 @@ class DockerController {
         );
         if (viaPath) return viaPath;
         // Match resolveProjectLabel: stack directory names in knownSet resolve
-        // even when the project-name map cache was built for a different list.
+        // even when a stack declares a different Compose project name.
         return DockerController.resolveProjectLabel(
           labels?.['com.docker.compose.project'], knownSet, projectToStack,
         );
@@ -1501,7 +1523,7 @@ class DockerController {
         );
         if (viaPath) return viaPath;
         // Match resolveProjectLabel: stack directory names in knownSet resolve
-        // even when the project-name map cache was built for a different list.
+        // even when a stack declares a different Compose project name.
         return DockerController.resolveProjectLabel(
           labels?.['com.docker.compose.project'], knownSet, projectToStack,
         );
@@ -3030,7 +3052,10 @@ class DockerController {
   ): string | null {
     if (!project) return null;
     if (knownSet.has(project)) return project;
-    return projectToStack.get(project) ?? null;
+    // A map hit is only authoritative for the caller that asked for that list.
+    // Anything else is another stack's identity and must never be acted on.
+    const resolved = projectToStack.get(project);
+    return resolved && knownSet.has(resolved) ? resolved : null;
   }
 
   /** Builds a map from absolute stack directory paths to stack names. */
@@ -3061,7 +3086,9 @@ class DockerController {
     const project = containerLabels['com.docker.compose.project'];
     if (project) {
       const stack = projectToStack.get(project);
-      if (stack) return stack;
+      // A project resolved to a stack outside this caller's list is not this
+      // caller's to act on, even if the map happens to know it.
+      if (stack && knownStackSet.has(stack)) return stack;
     }
 
     // Fallback 1: match by working_dir
@@ -3094,40 +3121,64 @@ class DockerController {
    * Builds (or returns cached) mapping from Docker project name to Sencho stack directory name.
    * Compose files with a top-level `name:` field override the default project name.
    *
+   * The cache is keyed by the requested stack list and `baseDir`, so a hit only
+   * ever describes the list the caller asked about. Each stack contributes its
+   * directory name, the directory name normalized as Compose does, and its
+   * declared or overridden project name.
+   *
    * Public because recovery authorization resolves a volume's Compose project
    * label through it: a project name can differ from the stack directory, and a
    * check against the wrong one would either over- or under-authorize.
    */
-  static async resolveProjectNameMap(stackNames: string[]): Promise<Map<string, string>> {
+  static async resolveProjectNameMap(
+    stackNames: string[],
+    baseDir: string = COMPOSE_DIR,
+  ): Promise<Map<string, string>> {
+    const requested = [...new Set(stackNames)];
     return CacheService.getInstance().getOrFetch(
-      PROJECT_NAME_CACHE_KEY,
+      projectNameCacheKey(baseDir, requested),
       PROJECT_NAME_CACHE_TTL_MS,
       async () => {
         const map = new Map<string, string>();
+        const resolvedBase = path.resolve(baseDir);
 
-        await Promise.all(stackNames.map(async (stackDir) => {
-          map.set(stackDir, stackDir);
+        await Promise.all(requested.map(async (stackDir) => {
+          // Compose derives the default project from the directory basename,
+          // normalized to the label spelling.
+          const directoryProject = normalizeComposeProjectName(stackDir);
+          let declaredProject: string | null = null;
+          let ownershipUnknown = false;
 
           for (const fileName of COMPOSE_FILE_NAMES) {
-            const filePath = path.join(COMPOSE_DIR, stackDir, fileName);
+            const filePath = path.join(resolvedBase, stackDir, fileName);
             try {
               const content = await fs.readFile(filePath, 'utf-8');
               const parsed = parseComposeYaml(content);
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                 const name = (parsed as Record<string, unknown>).name;
                 if (typeof name === 'string') {
-                  map.set(name, stackDir);
+                  const project = normalizeComposeProjectName(name);
+                  if (project) declaredProject = project;
                 }
               }
               break;
             } catch (err: unknown) {
               const code = (err as NodeJS.ErrnoException)?.code;
-              if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-                console.error('[DockerController] Failed to read %s:', sanitizeForLog(filePath), sanitizeForLog((err as Error)?.message ?? String(err)));
-                break;
-              }
+              if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+              // An unreadable compose file leaves ownership unknown: it may
+              // declare a name that makes the directory project belong to
+              // another stack. Leave the stack out rather than guess.
+              console.error('[DockerController] Failed to read %s:', sanitizeForLog(filePath), sanitizeForLog((err as Error)?.message ?? String(err)));
+              ownershipUnknown = true;
+              break;
             }
           }
+
+          if (ownershipUnknown) return;
+
+          map.set(stackDir, stackDir);
+          if (directoryProject) map.set(directoryProject, stackDir);
+          if (declaredProject) map.set(declaredProject, stackDir);
         }));
 
         return map;

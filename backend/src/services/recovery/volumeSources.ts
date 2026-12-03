@@ -430,7 +430,10 @@ export async function resolveVolumeDependents(input: {
 
   // Containers that mount it now.
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
-  const projectToStack = await DockerController.resolveProjectNameMap([...input.knownStackNames]);
+  const projectToStack = await DockerController.resolveProjectNameMap(
+    [...input.knownStackNames],
+    FileSystemService.getInstance(input.nodeId).getBaseDir(),
+  );
   let mountedByContainer = false;
   for (const container of containers) {
     const mounts = container.Mounts ?? [];

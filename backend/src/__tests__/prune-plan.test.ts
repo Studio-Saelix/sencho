@@ -64,7 +64,7 @@ import { CacheService } from '../services/CacheService';
 
 beforeEach(() => {
   vi.clearAllMocks();
-  CacheService.getInstance().invalidate('project-name-map');
+  CacheService.getInstance().invalidateNamespace('project-name-map');
   mockDocker.listImages.mockResolvedValue([]);
   mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
   mockDocker.listNetworks.mockResolvedValue([]);
