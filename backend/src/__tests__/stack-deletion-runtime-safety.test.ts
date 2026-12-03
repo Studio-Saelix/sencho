@@ -3,6 +3,7 @@
  * errors, and the stack compose lock that must also cover env-file selection.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
@@ -16,6 +17,9 @@ let ComposeService: typeof import('../services/ComposeService').ComposeService;
 let FileSystemService: typeof import('../services/FileSystemService').FileSystemService;
 let MeshService: typeof import('../services/MeshService').MeshService;
 let DockerController: typeof import('../services/DockerController').default;
+let DeployedStackDeletionService: typeof import('../services/DeployedStackDeletionService').DeployedStackDeletionService;
+let FileRootGateway: typeof import('../services/FileRootGateway').FileRootGateway;
+let stackSourceFileRoot: typeof import('../services/StackFileRootsService').stackSourceFileRoot;
 let adminCookie: string;
 let nodeId: number;
 
@@ -26,6 +30,9 @@ beforeAll(async () => {
   ({ FileSystemService } = await import('../services/FileSystemService'));
   ({ MeshService } = await import('../services/MeshService'));
   ({ default: DockerController } = await import('../services/DockerController'));
+  ({ DeployedStackDeletionService } = await import('../services/DeployedStackDeletionService'));
+  ({ FileRootGateway } = await import('../services/FileRootGateway'));
+  ({ stackSourceFileRoot } = await import('../services/StackFileRootsService'));
   ({ app } = await import('../index'));
   adminCookie = await loginAsTestAdmin(app);
   nodeId = DatabaseService.getInstance().getNodes()[0].id;
@@ -73,6 +80,69 @@ describe('project env-file selection', () => {
   });
 });
 
+describe('file publication under the stack compose lock', () => {
+  it('waits before an upload replaces a selected env file', async () => {
+    const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
+    fs.mkdirSync(stackDir, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx:latest\n');
+    const envPath = path.join(stackDir, 'custom.env');
+    fs.writeFileSync(envPath, 'PORT=3000\n');
+
+    let release: (() => void) | undefined;
+    const holder = withStackComposeLock(nodeId, 'web', () => new Promise<void>((resolve) => {
+      release = resolve;
+    }));
+
+    const pending = request(app)
+      .post('/api/stacks/web/files/upload?overwrite=1')
+      .set('Cookie', adminCookie)
+      .attach('file', Buffer.from('PORT=9999\n'), 'custom.env')
+      .then((response) => response);
+
+    await delay(150);
+    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=3000\n');
+
+    release?.();
+    await holder;
+    const res = await pending;
+
+    expect(res.status).toBe(204);
+    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=9999\n');
+  });
+
+  it('waits before an editor save rewrites a selected env file', async () => {
+    const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
+    fs.mkdirSync(stackDir, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx:latest\n');
+    const envPath = path.join(stackDir, 'custom.env');
+    fs.writeFileSync(envPath, 'PORT=3000\n');
+
+    let release: (() => void) | undefined;
+    const holder = withStackComposeLock(nodeId, 'web', () => new Promise<void>((resolve) => {
+      release = resolve;
+    }));
+
+    const gateway = FileRootGateway.getInstance(nodeId);
+    const write = gateway.writeIfUnchanged(
+      stackSourceFileRoot(),
+      'web',
+      'custom.env',
+      'PORT=9999\n',
+      undefined,
+    );
+
+    await delay(100);
+    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=3000\n');
+
+    release?.();
+    await holder;
+    const result = await write;
+
+    expect(result.ok).toBe(true);
+    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=9999\n');
+  });
+});
+
 describe('absent stack directory deletion', () => {
   it('refuses to finalize while a container is still bound to the directory', async () => {
     vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([
@@ -107,6 +177,66 @@ describe('absent stack directory deletion', () => {
     expect(res.status).toBe(200);
     expect(downStack).not.toHaveBeenCalled();
     expect(FileSystemService.prototype.deleteStack).toHaveBeenCalled();
+  });
+});
+
+describe('startup replay of a prepared deletion', () => {
+  beforeEach(() => {
+    DatabaseService.getInstance().getDb()
+      .prepare("DELETE FROM stack_update_cleanup_pending WHERE stack_name LIKE 'boot-%'")
+      .run();
+  });
+
+  const seedPreparedIntent = (stackName: string): string => {
+    const id = randomUUID();
+    const now = Date.now();
+    DatabaseService.getInstance().insertCleanupPending({
+      id,
+      node_id: nodeId,
+      stack_name: stackName,
+      status: 'prepared',
+      target_kind: 'local_socket',
+      rollback_tags_json: '[]',
+      override_paths_json: '[]',
+      prune_volumes_requested: 0,
+      required_blueprint_id: null,
+      created_at: now,
+      updated_at: now,
+    });
+    return id;
+  };
+
+  it('keeps a prepared intent when a container is still bound to the missing directory', async () => {
+    const id = seedPreparedIntent('boot-live');
+    vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([
+      { Id: 'abc', Name: 'boot-live-1', State: 'running' },
+    ]);
+
+    await DeployedStackDeletionService.getInstance().reconcileAtStartup();
+
+    expect(DatabaseService.getInstance().getCleanupPending(id)?.status).toBe('prepared');
+    expect(MeshService.getInstance().optOutStack).not.toHaveBeenCalled();
+  });
+
+  it('keeps a prepared intent when Docker evidence cannot be read', async () => {
+    const id = seedPreparedIntent('boot-unknown');
+    vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir')
+      .mockRejectedValue(new Error('docker socket unavailable'));
+
+    await DeployedStackDeletionService.getInstance().reconcileAtStartup();
+
+    expect(DatabaseService.getInstance().getCleanupPending(id)?.status).toBe('prepared');
+    expect(MeshService.getInstance().optOutStack).not.toHaveBeenCalled();
+  });
+
+  it('settles a prepared intent once no container remains', async () => {
+    const id = seedPreparedIntent('boot-clear');
+    vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([]);
+
+    await DeployedStackDeletionService.getInstance().reconcileAtStartup();
+
+    expect(DatabaseService.getInstance().getCleanupPending(id)?.status).not.toBe('prepared');
+    expect(MeshService.getInstance().optOutStack).toHaveBeenCalled();
   });
 });
 

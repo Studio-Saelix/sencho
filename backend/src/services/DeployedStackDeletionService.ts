@@ -264,30 +264,8 @@ export class DeployedStackDeletionService {
     // not happen.
     const stackDirAbsent = dirProbe.kind === 'absent';
     if (stackDirAbsent) {
-      let bound: Array<{ Name: string; State: string }>;
-      try {
-        bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
-      } catch (lookupErr) {
-        console.warn(
-          '[DeployedStackDeletion] Could not list the containers of absent stack %s:',
-          sanitizeForLog(stackName),
-          sanitizeForLog(getErrorMessage(lookupErr, 'unknown')),
-        );
-        return {
-          ok: false,
-          code: 'compose_down_failed',
-          error: `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`,
-        };
-      }
-      if (bound.length > 0) {
-        const names = bound.slice(0, 5).map((c) => c.Name).join(', ');
-        const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
-        return {
-          ok: false,
-          code: 'compose_down_failed',
-          error: `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.`,
-        };
-      }
+      const refusal = await this.absentDirectoryRuntimeRefusal(nodeId, stackName);
+      if (refusal) return { ok: false, code: 'compose_down_failed', error: refusal };
     }
     let skipPhysical = false;
     if (requiredBlueprintId != null) {
@@ -454,6 +432,32 @@ export class DeployedStackDeletionService {
     const finalized = await this.finalizeLogicalDeletion(input, intentId);
     if (!finalized.ok) return finalized;
     return { ok: true, status: skipPhysical ? 'already_absent' : 'deleted' };
+  }
+
+  /**
+   * A missing stack directory is not evidence that its runtime is gone. Refuse
+   * when any container is still bound to the directory, or when Docker cannot
+   * answer, so a foreground delete and a startup replay take the same check.
+   */
+  private async absentDirectoryRuntimeRefusal(
+    nodeId: number,
+    stackName: string,
+  ): Promise<string | null> {
+    let bound: Array<{ Name: string; State: string }>;
+    try {
+      bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
+    } catch (lookupErr) {
+      console.warn(
+        '[DeployedStackDeletion] Could not list the containers of absent stack %s:',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(lookupErr, 'unknown')),
+      );
+      return `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`;
+    }
+    if (bound.length === 0) return null;
+    const names = bound.slice(0, 5).map((c) => c.Name).join(', ');
+    const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
+    return `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.`;
   }
 
   /**
@@ -845,6 +849,19 @@ export class DeployedStackDeletionService {
       }
 
       if (!dirExists) {
+        // A prepared intent is written before Compose down, so a crash can leave
+        // one behind while the runtime is still live. Do not retire it on the
+        // directory's absence alone; use the same runtime check as the
+        // foreground delete and keep the intent prepared when it refuses.
+        const runtimeRefusal = await this.absentDirectoryRuntimeRefusal(nodeId, stackName);
+        if (runtimeRefusal) {
+          console.warn(
+            '[DeployedStackDeletion] Startup kept prepared deletion for %s: %s',
+            sanitizeForLog(stackName),
+            sanitizeForLog(runtimeRefusal),
+          );
+          continue;
+        }
         if (!this.commitDeletionReady(intent.id, nodeId, stackName)) {
           console.warn(
             '[DeployedStackDeletion] Startup ready commit failed for %s/%s',
