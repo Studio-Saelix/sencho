@@ -534,6 +534,24 @@ describe('nested host: unknown usage is reported, never the outer machine', () =
     expect(wire.memory.used).toBeNull();
   });
 
+  it('reads a short cgroup counter to the end before publishing a value', async () => {
+    // FileHandle.read may return fewer bytes than requested before EOF. A
+    // single read of the first byte of memory.current would publish 0%.
+    setCgroup({ memoryCurrent: 2 * GiB });
+    arcFs.setShortRead(`${CGROUP}/memory.current`, 1);
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.memory.used).toBe(1.5 * GiB);
+    expect(wire.memory.usagePercent).toBe('37.5');
+  });
+
+  it('reports unknown when a regular counter file is shorter than its reported size', async () => {
+    setCgroup({ memoryCurrent: 2 * GiB });
+    const bytes = Buffer.byteLength(`${2 * GiB}\n`);
+    arcFs.setStat(`${CGROUP}/memory.current`, { isFile: true, size: bytes + 5 });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.memory.used).toBeNull();
+  });
+
   it('caps the read when a pseudo-file reports size zero but its content exceeds the bound', async () => {
     // cgroup files often report size 0. The bound has to apply to the bytes
     // actually read, not only to the metadata seen before the read.

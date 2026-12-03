@@ -147,9 +147,20 @@ async function readBoundedCgroupFile(filePath: string): Promise<string | undefin
     const info = await handle.stat();
     if (!info.isFile() || info.size > MAX_CGROUP_FILE_BYTES) return undefined;
     const buffer = Buffer.allocUnsafe(MAX_CGROUP_FILE_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead > MAX_CGROUP_FILE_BYTES) return undefined;
-    return buffer.toString('utf8', 0, bytesRead);
+    // A single read may be short. Fill the bounded buffer from the same
+    // descriptor until EOF, so the parser sees the whole counter and the
+    // overflow byte still proves oversized content.
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_CGROUP_FILE_BYTES) return undefined;
+    // A regular file that ended before its reported size was truncated while
+    // being read. Pseudo-files report size 0 and are read to EOF instead.
+    if (info.size > 0 && total < info.size) return undefined;
+    return buffer.toString('utf8', 0, total);
   } finally {
     await handle.close();
   }

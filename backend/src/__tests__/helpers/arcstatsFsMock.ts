@@ -45,6 +45,11 @@ export interface ArcstatsFsMock {
   setReadError(path: string, err: NodeJS.ErrnoException): void;
   /** Control `stat(path)` result (for override-path guard tests). */
   setStat(path: string, descriptor: StatDescriptor | NodeJS.ErrnoException): void;
+  /**
+   * Serve at most `bytes` per `FileHandle.read` call for `path`, so a test can
+   * exercise a short read that continues at the next file offset.
+   */
+  setShortRead(path: string, bytes: number): void;
   /** Forget all registered paths (back to default no-ARC). */
   clear(): void;
 }
@@ -65,6 +70,7 @@ export function installArcstatsFsMock(): ArcstatsFsMock {
   const sequences = new Map<string, string[]>();
   const counts = new Map<string, number>();
   const stats = new Map<string, StatDescriptor | NodeJS.ErrnoException>();
+  const readChunkSizes = new Map<string, number>();
   const isCandidatePath = (p: string): boolean =>
     ARC_CANDIDATE_PATHS.includes(p) || MEMINFO_CANDIDATE_PATHS.includes(p);
 
@@ -116,6 +122,9 @@ export function installArcstatsFsMock(): ArcstatsFsMock {
       }
       return reads.get(key);
     };
+    // A read count is one open, not one chunk, matching the production helper.
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    const content = nextContent();
     const handle = {
       stat: async () => {
         const explicit = stats.get(key);
@@ -127,14 +136,14 @@ export function installArcstatsFsMock(): ArcstatsFsMock {
         // which report size 0 even though they return content.
         return { isFile: () => true, size: 0 };
       },
-      read: async (buffer: Buffer, offset: number, length: number) => {
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-        const value = nextContent();
-        if (value instanceof Error) throw value;
-        if (typeof value !== 'string') return { bytesRead: 0 };
-        const bytes = Buffer.from(value);
-        const bytesRead = Math.min(length, bytes.length);
-        bytes.copy(buffer, offset, 0, bytesRead);
+      read: async (buffer: Buffer, offset: number, length: number, position?: number | null) => {
+        if (content instanceof Error) throw content;
+        if (typeof content !== 'string') return { bytesRead: 0 };
+        const bytes = Buffer.from(content);
+        const start = typeof position === 'number' ? position : 0;
+        const chunk = readChunkSizes.get(key) ?? length;
+        const bytesRead = Math.min(length, chunk, Math.max(bytes.length - start, 0));
+        if (bytesRead > 0) bytes.copy(buffer, offset, start, start + bytesRead);
         return { bytesRead };
       },
       close: async () => {},
@@ -148,7 +157,14 @@ export function installArcstatsFsMock(): ArcstatsFsMock {
     readCount: (path) => counts.get(path) ?? 0,
     setReadError: (path, err) => reads.set(path, err),
     setStat: (path, descriptor) => stats.set(path, descriptor),
-    clear: () => { reads.clear(); sequences.clear(); counts.clear(); stats.clear(); },
+    setShortRead: (path, bytes) => readChunkSizes.set(path, bytes),
+    clear: () => {
+      reads.clear();
+      sequences.clear();
+      counts.clear();
+      stats.clear();
+      readChunkSizes.clear();
+    },
   };
 }
 
