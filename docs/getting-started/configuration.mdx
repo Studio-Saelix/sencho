@@ -126,7 +126,7 @@ Requirements and behavior:
 
 Upgrade the control instance before its nodes. A hub older than this release cannot render unknown host usage: while it is in front of an upgraded node, that node serves the older numeric shape (the kernel view for a nested host) so the old dashboard shows numeric fields instead of `NaN%`. Those numbers are the outer machine's when the node is nested, so an older hub can still show the wrong values; upgrading the hub is what enables `--` and "usage unknown". A caller that advertises `host-usage-unknown-v1` receives `null` and renders `--` with "usage unknown"; the hub advertises it on behalf of the dashboard session, and an API token gets the numeric shape unless its own request sends `x-sencho-host-usage-unknown: 1`.
 
-The same rules apply to a Pilot agent that runs inside an LXC: mount the cgroup tree in the agent's Compose file on that node. They also cover a Docker endpoint that points at another machine, where usage is reported as unknown rather than borrowed from the local kernel.
+The same rules apply to a Pilot agent that runs inside an LXC: mount the cgroup tree in the agent's Compose file on that node. A Docker endpoint that points at another machine is covered when its capacity differs from the local kernel view: usage is then reported as unknown rather than borrowed from the local kernel. When the two capacities match (the same core count and a memory total within 2%), the local kernel view is used, because capacity alone cannot place the endpoint.
 
 ## Listen port
 
