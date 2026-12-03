@@ -6,9 +6,12 @@ export interface FleetTopologyNode {
     name: string;
     type: 'local' | 'remote';
     status: 'online' | 'offline' | 'unknown';
-    cpuPercent: number;
-    memPercent: number;
-    diskPercent: number;
+    /** Null when the node cannot measure host usage without leaking the outer machine. */
+    cpuPercent: number | null;
+    /** Null when the node cannot measure host usage without leaking the outer machine. */
+    memPercent: number | null;
+    /** Null when the node has no disk sample to report. */
+    diskPercent: number | null;
     stackCount: number;
     runningCount: number;
     critical: boolean;
