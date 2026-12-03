@@ -229,8 +229,8 @@ describe('DockerController.buildPrunePlan', () => {
 
   it('uses Compose path ownership fallbacks for non-container resources', async () => {
     const ownershipLabels = {
-      'com.docker.compose.project.working_dir': '/app/compose/my-stack',
-      'com.docker.compose.project.config_files': '/app/compose/my-stack/compose.yml',
+      'com.docker.compose.project.working_dir': '/test/compose/my-stack',
+      'com.docker.compose.project.config_files': '/test/compose/my-stack/compose.yml',
     };
     mockDocker.listImages.mockResolvedValue([{
       Id: 'sha256:path-owned', RepoTags: ['example/path:latest'], Size: 100, Containers: 0, Labels: ownershipLabels,
@@ -292,7 +292,7 @@ describe('DockerController.buildPrunePlan', () => {
   });
 
   it('preserves Compose path ownership fallback during volume and network execution', async () => {
-    const labels = { 'com.docker.compose.project.working_dir': '/app/compose/my-stack' };
+    const labels = { 'com.docker.compose.project.working_dir': '/test/compose/my-stack' };
     const volumeRemove = vi.fn().mockResolvedValue(undefined);
     const networkRemove = vi.fn().mockResolvedValue(undefined);
     const networkInspect = vi.fn().mockResolvedValue({ Name: 'path_default', Labels: labels, Containers: {} });

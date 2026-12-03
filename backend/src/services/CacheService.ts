@@ -208,6 +208,15 @@ export class CacheService {
     this.store.set(key, { value, expiresAt: Date.now() + ttlMs });
   }
 
+  /**
+   * The current write generation for a key. A caller that captures this before
+   * an await can tell whether an invalidation landed in between and refuse to
+   * return the superseded value.
+   */
+  public getGeneration(key: string): number {
+    return this.currentGeneration(key);
+  }
+
   /** Invalidate a single key and supersede any in-flight writer for it. */
   public invalidate(key: string): void {
     this.store.delete(key);

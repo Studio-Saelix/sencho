@@ -261,6 +261,7 @@ function projectRemoteItem(item: PrunePlanItem): PrunePlanItem {
     const ownershipLabels = projectPruneOwnershipLabels(item.volume.ownershipLabels);
     return { ...base, target: 'volumes', volume: {
       ...(typeof item.volume.driver === 'string' ? { driver: item.volume.driver } : {}),
+      ...(typeof item.volume.createdAt === 'string' ? { createdAt: item.volume.createdAt } : {}),
       ...(ownershipLabels ? { ownershipLabels } : {}),
     } };
   }
