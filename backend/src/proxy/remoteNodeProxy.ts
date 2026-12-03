@@ -940,7 +940,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
             res.status(403).json({ error: 'Permission denied.', code: 'PERMISSION_DENIED' });
             return;
           }
-          const actions = scopedActionsForStack(req.user.userId, req.nodeId, classified.stackName);
+          const actions = scopedActionsForStack(req.user, req.nodeId, classified.stackName);
           req.proxyScopedStackEvidence = {
             stackName: classified.stackName,
             actions,
