@@ -38,17 +38,23 @@ it('keeps a failed remote scan from looking freshly checked and reports why', as
     const scanner = ImageUpdateService.getInstance();
     const enabled = vi.spyOn(ImageUpdateService, 'isChecksEnabled').mockReturnValue(true);
     try {
+        const privatePath = '/srv/private/compose/blocked';
         await expect(scanner.runRemoteScan(103, true, async () => {
-            throw Object.assign(new Error('Could not read the compose files of blocked'), {
+            throw Object.assign(new Error(`Could not read the compose files of ${privatePath}`), {
                 code: 'STACK_UNREADABLE',
-                cause: Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }),
+                cause: Object.assign(
+                    new Error(`EACCES: permission denied, access '${privatePath}'`),
+                    { code: 'EACCES' },
+                ),
             });
         })).rejects.toMatchObject({ code: 'STACK_UNREADABLE' });
 
         const failed = scanner.getRemoteScanStatus(103);
         expect(failed.lastCheckedAt).toBeNull();
-        expect(failed.lastCheckError).toContain('permission denied');
+        expect(failed.lastCheckError).toContain('readable');
         expect(failed.lastCheckError).toContain('re-run');
+        expect(failed.lastCheckError).not.toContain(privatePath);
+        expect(failed.lastCheckError).not.toContain('EACCES');
         expect(failed.lastCheckErrorAt).not.toBeNull();
 
         expect(await scanner.runRemoteScan(103, false, async () => undefined)).toBe(true);

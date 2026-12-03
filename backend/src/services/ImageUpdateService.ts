@@ -1118,19 +1118,18 @@ export class ImageUpdateService {
     }
 
     /**
-     * Operator-facing reason for a node-level scan abort. The message names the
-     * failing directory or node without exposing host paths, and the action is
-     * the one an operator can take before the next scheduled attempt.
+     * Operator-facing reason for a node-level scan abort. Selected from the
+     * error code only: the raw message and the filesystem cause can carry host
+     * paths, so they stay in the server log that captured the throw. The text
+     * names only the node and the action available before the next attempt.
      */
     private scanFailureReason(nodeName: string | null, error: unknown): string {
         const where = nodeName ? ` on ${nodeName}` : '';
         const code = (error as { code?: unknown } | null)?.code;
         if (code === 'STACK_UNREADABLE') {
-            const cause = getErrorMessage((error as { cause?: unknown } | null)?.cause, '').trim();
-            const detail = cause ? ` (${cause})` : '';
-            return `Sencho could not read a stack directory${where}, so the image update check did not finish${detail}. Check the stack directory and Compose file permissions, then re-run the check.`;
+            return `Sencho could not read a stack directory${where}, so the image update check did not finish. Check that the stack directory and its Compose files are readable, then re-run the check.`;
         }
-        return `The image update check${where} did not finish: ${getErrorMessage(error, 'unknown error')}. Check the node and re-run the check.`;
+        return `The image update check${where} did not finish. Check that the node is reachable and its stack files are readable, then re-run the check.`;
     }
 
     private async checkNode(nodeId: number, db: DatabaseService) {

@@ -1238,6 +1238,10 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
 
       await expect((service as any).checkNode(1, fakeDb())).rejects.toMatchObject({ code: 'STACK_UNREADABLE' });
 
+      // No status write, including a stored lastError, can carry the failed
+      // discovery into the client-facing row.
+      expect(mockUpsertStackUpdateStatus).not.toHaveBeenCalled();
+      expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
       expect(mockClearStackUpdateStatus).not.toHaveBeenCalled();
     } finally {
       mockGetStacksStrict.mockImplementation(() => mockGetStacks());
@@ -1559,10 +1563,40 @@ describe('ImageUpdateService - check() concurrency guard', () => {
       // The saved rows and the last completed timestamp are kept; the failed
       // attempt is recorded separately with an actionable reason.
       expect(status.lastCheckedAt).toBe(completedAt);
-      expect(status.lastCheckError).toContain('permission denied');
+      expect(status.lastCheckError).toContain('readable');
       expect(status.lastCheckError).toContain('re-run');
       expect(status.lastCheckErrorAt).toBeGreaterThan(completedAt);
       expect(mockClearStackUpdateStatus).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      restoreDb();
+    }
+  });
+
+  it('returns a fixed reason without the raw filesystem cause or host path', async () => {
+    const restoreDb = await stubDbWithLocalNode();
+    const service = ImageUpdateService.getInstance();
+    const privatePath = '/srv/private/compose/blocked';
+    const unreadable = Object.assign(new Error(`Could not read the compose files of ${privatePath}`), {
+      code: 'STACK_UNREADABLE',
+      cause: Object.assign(
+        new Error(`EACCES: permission denied, access '${privatePath}'`),
+        { code: 'EACCES' },
+      ),
+    });
+    (service as any).checkNode = vi.fn().mockRejectedValue(unreadable);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await (service as any).check();
+
+      const status = service.getStatus();
+      expect(status.lastCheckError).toContain('readable');
+      expect(status.lastCheckError).toContain('re-run');
+      expect(status.lastCheckError).not.toContain(privatePath);
+      expect(status.lastCheckError).not.toContain('EACCES');
+      expect(JSON.stringify(status)).not.toContain(privatePath);
+      // The full cause stays available to the server log that captured the throw.
+      expect(errorSpy).toHaveBeenCalled();
     } finally {
       errorSpy.mockRestore();
       restoreDb();
