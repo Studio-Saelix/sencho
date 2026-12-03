@@ -25,6 +25,8 @@ The four scopes form a ladder:
 - **Deploy Only** adds the eight stack-lifecycle POSTs: deploy, down, restart, stop, start, update, plus per-service update and restore.
 - **Full Admin** adds every other read and write on the underlying API.
 
+The scope is one limit; the owner's role is the other. A token never carries more than the role its owner holds at the moment of the request. See [Owner role](#owner-role).
+
 A separate layer sits on top: a set of universal restrictions that **no** API token can reach, regardless of scope or HTTP method. These cover identity, trust roots, billing, and interactive shell access; even a Read Only `GET` against `/api/users` or `/api/sso/config` is rejected. They require a human user session.
 
 Finally, scope-enforced API tokens compose with the fleet. When a request carries an `x-node-id` header (HTTP) or `?nodeId=` query (WebSocket) for a remote node, Sencho's [remote-node proxy](/features/multi-node) substitutes that node's own credential for the API token before forwarding, so a single token on the hub drives every node in the fleet under the same scope.
@@ -190,6 +192,8 @@ Authorises every read and every write the API exposes, **except** the universal 
 | `/ws` (generic exec / stats) | no | no | no | yes |
 | `/api/system/host-console` (host shell) | no | no | no | no |
 
+A Full Admin token reaches `/ws` only while its owner is an admin.
+
 An Observe Only token cannot open any WebSocket: observation is an HTTP-only surface, and no stream carries a projection. A Read Only or Deploy Only token attempting an out-of-scope WebSocket upgrade is rejected with `403 Forbidden` before any frames flow.
 
 ## Universal restrictions
@@ -223,7 +227,7 @@ When a request reaches the hub with both a Bearer API token and an `x-node-id` (
 
 Two consequences worth remembering:
 
-- The scope of the **calling** token governs the cross-node call. A Read Only token cannot perform a `POST` on a remote node even if that node would happily accept its own admin credential.
+- The hub applies the **calling** token's scope and its [owner's role](#owner-role) before it forwards the call, and sends the resulting role with the request. A node added with a node token enforces that role. A Read Only token cannot perform a `POST` on a remote node even if that node would happily accept its own admin credential.
 - The remote node sees a call signed by **its own** credential. The API token never crosses the hub. If the remote was enrolled with a token that has since been revoked, the call returns `401`; the fix is to re-enroll the node, not to issue a new API token.
 
 Net behaviour: one API token on the hub is a fleet-wide credential whose authority is bounded by its scope and by the hub's enrollment to each node.
@@ -253,6 +257,18 @@ The masthead `TOKENS` counter is the number of your active tokens; you can hold 
 <Frame caption="Revoke confirmation. The kicker `API TOKEN · REVOKE · IRREVERSIBLE` and the body call out the named token so you know exactly which credential is about to die.">
   <img src="/images/api-tokens/api-tokens-revoke-modal.png" alt="Revoke API token confirmation modal naming fleet-admin-rotation" />
 </Frame>
+
+### Owner role
+
+Each request compares the token's scope with the role its owner holds now, and the token acts with the narrower of the two:
+
+| Scope | Owner is Admin or Node Admin | Owner is Deployer | Owner is Viewer or Auditor |
+|-------|------------------------------|-------------------|----------------------------|
+| Full Admin | The owner's role | Deployer | The owner's role |
+| Deploy Only | Deploy | Deploy | Rejected |
+| Read Only and Observe Only | Read | Rejected | Read |
+
+A rejected token returns the same `401 Invalid or expired token` body as a revoked one. It happens when neither the scope nor the owner's role covers the other, and the token works again if the owner's role changes back. Role assignments the owner holds on individual nodes or stacks never extend a token.
 
 **Audit attribution.** Every mutating call (`POST`, `PUT`, `DELETE`, `PATCH`) made with an API token writes an [audit-log entry](/features/audit-log) under the **creating user's username**, not under a token label. When the call was proxied to a remote node, the entry also records the target node ID, so a fleet-wide deploy made by `ci-deploy-pipeline` shows up under your username with the node ID it hit.
 
@@ -347,12 +363,13 @@ Read Only is sufficient for the notification stream.
 
 <AccordionGroup>
   <Accordion title="Every call returns 401 with `Invalid or expired token`">
-    The same body covers four causes by design. Walk them in order:
+    The same body covers five causes by design. Walk them in order:
 
     1. **Malformed token.** The value must be exactly 56 characters and start with `sen_sk_`. A copy-paste that dropped or added a character fails the checksum.
     2. **Expired.** Look up the token in Settings → API Tokens. If it has expired, create a replacement.
     3. **Revoked.** If the token is missing from the list, it was revoked. Create a replacement.
     4. **Owner deleted.** If the user who created the token has been removed, the auth path rejects every call. Have an admin issue a new token under a live account.
+    5. **Owner role no longer covers the scope.** See [Owner role](#owner-role). Change the owner's role, or have an admin issue a new token.
   </Accordion>
 
   <Accordion title="`403 SCOPE_DENIED` with a scope-allowance message">
@@ -362,6 +379,10 @@ Read Only is sufficient for the notification stream.
     - Observe Only attempting anything outside the five observation endpoints, including a `GET` that Read Only would allow.
     - Deploy Only attempting a write that is not one of the eight lifecycle actions (`deploy`, `down`, `restart`, `stop`, `start`, `update`, and the per-service `update`/`restore`).
     - Any scope attempting a [universal restriction](#universal-restrictions) (user management, SSO, MFA, license, registries, console, node management, cloud backup, image channel management, API-token self-management).
+  </Accordion>
+
+  <Accordion title="A token returns `403` on calls its scope allows">
+    The token acts with the narrower of its scope and its owner's current role. Check the owner's role against the [Owner role](#owner-role) table, then change the role or issue a token under another account.
   </Accordion>
 
   <Accordion title="`400 Maximum of 25 active API tokens per user`">
@@ -409,7 +430,7 @@ Read Only is sufficient for the notification stream.
   </Accordion>
 
   <Accordion title="What is the difference between an API token and a login cookie?">
-    A login cookie is a short-lived JWT (24 hours), bound to the browser, that is invalidated by password changes, role changes, and MFA enrollment. An API token is opaque, long-lived, and only invalidated by explicit revocation, expiry, or owner deletion. Sencho prefers the Bearer header over the cookie when both are present.
+    A login cookie is a short-lived JWT (24 hours), bound to the browser, that is invalidated by password changes, role changes, and MFA enrollment. An API token is opaque, long-lived, and ends with explicit revocation, expiry, or owner deletion; its reach follows the [owner's role](#owner-role). Sencho prefers the Bearer header over the cookie when both are present.
   </Accordion>
 
   <Accordion title="What is the difference between an API token and a webhook?">

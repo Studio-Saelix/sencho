@@ -1,12 +1,21 @@
 import type { Request, Response } from 'express';
-import { DatabaseService, type UserRole, type ResourceType } from '../services/DatabaseService';
+import { DatabaseService, isUserRole, type UserRole, type ResourceType } from '../services/DatabaseService';
 import { isDebugEnabled } from '../utils/debug';
 import { sanitizeForLog } from '../utils/safeLog';
 
 // --- Scoped RBAC Permission Engine ---
 
 /** Permission subject decoupled from Express Request; used by in-process callers like the scheduler. */
-export interface PermissionSubject { username: string; role: UserRole; userId: number; }
+export interface PermissionSubject {
+  username: string;
+  role: UserRole;
+  userId: number;
+  /**
+   * Set when an API token authenticated the subject. `userId` is then the token
+   * owner, whose resource grants never extend the token.
+   */
+  apiToken?: boolean;
+}
 
 export type PermissionAction =
   | 'stack:read' | 'stack:edit' | 'stack:deploy' | 'stack:create' | 'stack:delete'
@@ -44,6 +53,20 @@ export function isPermissionAction(value: string): value is PermissionAction {
 }
 
 /**
+ * The narrower of two roles: the one whose every permission the other also
+ * holds. Null when neither contains the other, or either role is unknown, so a
+ * caller that must stay within both has nothing it can safely grant.
+ */
+export function narrowerRole(first: UserRole, second: UserRole): UserRole | null {
+  if (!isUserRole(first) || !isUserRole(second)) return null;
+  const isWithin = (inner: UserRole, outer: UserRole): boolean =>
+    ROLE_PERMISSIONS[inner].every((action) => ROLE_PERMISSIONS[outer].includes(action));
+  if (isWithin(first, second)) return first;
+  if (isWithin(second, first)) return second;
+  return null;
+}
+
+/**
  * Collect stack:* actions from role matrices. Used for remote evidence so
  * node:/system: never leave the hub on a machine-auth hop.
  */
@@ -65,10 +88,12 @@ function addStackActionsFromRole(
  * builds bound evidence for a remote hop.
  */
 export function scopedActionsForStack(
-  userId: number,
+  subject: PermissionSubject,
   nodeId: number,
   stackName: string,
 ): PermissionAction[] {
+  if (subject.apiToken) return [];
+  const { userId } = subject;
   const db = DatabaseService.getInstance();
   const actions = new Set<PermissionAction>();
   for (const assignment of db.getRoleAssignments(userId, 'stack', stackName, nodeId)) {
@@ -99,7 +124,7 @@ export function checkPermissionForSubject(
   if (subject.role === 'admin') return true;
   if (ROLE_PERMISSIONS[subject.role]?.includes(action)) return true;
 
-  if (!resourceType || !resourceId) return false;
+  if (subject.apiToken || !resourceType || !resourceId) return false;
 
   const db = DatabaseService.getInstance();
   const nodeId = resourceType === 'stack' ? (resourceNodeId ?? undefined) : null;
@@ -162,6 +187,8 @@ export function checkPermission(
   ) {
     return true;
   }
+
+  if (req.user.apiToken) return false;
 
   const db = DatabaseService.getInstance();
   const nodeId = resourceType === 'stack'

@@ -8025,11 +8025,17 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public deleteUser(id: number): void {
-        // FK enforcement is off (declarative-only), so user-owned rows are
-        // cleaned here. Preference rows are removed entirely at account
-        // deletion; tombstones are a per-domain, browser-facing semantic only.
+        // Every user-owned row is removed here, in the same transaction, so that
+        // cleanup does not depend on the driver enforcing ON DELETE CASCADE.
+        // Preference rows are removed entirely at account deletion; tombstones
+        // are a per-domain, browser-facing semantic only. Scheduled tasks keep
+        // creator_user_id: a task whose creator is gone must fail authorization,
+        // and a null creator would run it unchecked.
         this.transaction(() => {
             this.deleteUserPreferenceDomains(id);
+            this.deleteRoleAssignmentsByUser(id);
+            this.db.prepare('DELETE FROM api_tokens WHERE user_id = ?').run(id);
+            this.deleteUserMfa(id);
             this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
         });
     }
