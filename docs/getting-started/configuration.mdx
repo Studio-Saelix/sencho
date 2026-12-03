@@ -113,11 +113,11 @@ volumes:
   - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
 ```
 
-With that mount, a dimension whose Docker capacity disagrees with the kernel view reads usage from the Docker host's cgroup v2 counters and matches what `free` and `top` show inside the LXC. The mount is also what enables host CPU and memory alerts for a nested container.
+With that mount, a dimension whose Docker capacity disagrees with the kernel view can read usage from the Docker host's cgroup v2 counters, and then matches what `free` and `top` show inside the LXC. A successful mount is not enough by itself: if the selected tree's capacity does not agree for that dimension, the reading is unknown. The mount is also what enables host CPU and memory alerts for a nested container on the dimensions it can measure.
 
 Requirements and behavior:
 
-- **cgroup v2 only.** A host running cgroup v1 (Proxmox VE 6 and older) reports usage as unknown.
+- **cgroup v2 only.** A dimension that needs the cgroup path reports unknown on a cgroup v1 host (Proxmox VE 6 and older). A dimension whose capacity matches the kernel view keeps the kernel reading, so a quota-only CPU limit can still be measured and alerted on without the mount.
 - **Capacity match, checked per dimension.** CPU and memory are decided independently. A dimension whose Docker capacity matches the kernel view keeps the kernel reading. A dimension whose capacity differs reads from a trusted cgroup v2 counter, or reports unknown when none matches. The cgroup check proves the counter's capacity is compatible with Docker's view, not that the counter belongs to the Docker host, so a locally mounted cgroup with the same capacity can satisfy it.
 - **`SENCHO_HOST_CGROUP_PATH`** overrides where the cgroup tree is read from. Set it only when you mount the tree somewhere other than `/host/sys/fs/cgroup`.
 - **Unknown is not zero.** When no trusted reading is available for a dimension, the dashboard shows `--` with "usage unknown" for that dimension, the Fleet view shows the same, and when the health verdict is otherwise healthy its reasons line names the unknown dimension instead of claiming everything is nominal. A dimension whose capacity matches the kernel view keeps the local reading, which against a remote Docker endpoint can belong to the machine running Sencho rather than the remote host.
