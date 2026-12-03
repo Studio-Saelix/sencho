@@ -657,9 +657,13 @@ class DockerController {
   }
 
   /**
-   * Enumerate candidate images and delete individually. Used when a recovery
-   * hold predicate is supplied so held images are never removed by a bulk
-   * Docker prune API. Reclaimed bytes come from a LayersSize before/after delta.
+   * Enumerate candidate images and delete them without handing the whole batch
+   * to a bulk Docker prune. Used when a recovery hold predicate is supplied so
+   * held images are never removed. Each candidate is re-read immediately before
+   * it is acted on: reviewed tags are untagged by reference, so the daemon
+   * refuses to remove a reference that is still in use, and dangling images go
+   * through the daemon's atomic dangling predicate. Reclaimed bytes come from a
+   * LayersSize before/after delta.
    */
   private async pruneImagesEnumerated(
     eligible: (img: { Id: string; RepoTags?: string[] | null; Containers?: number }) => boolean,
@@ -683,21 +687,99 @@ class DockerController {
         && !selfIdentity.isOwnImage(img.Id)
         && !isImageHeld?.(img.Id));
 
-    // A registration can lag a pull, and a candidate can be tagged or start
-    // being used between the listing and the removal. Re-read the summaries once
-    // before deleting so the durable label, self identity and the eligibility
-    // predicate are asked again against the state removal will act on.
-    const freshById = new Map<string, ImageSummary>();
-    for (const img of await this.docker.listImages({ all: false }) as ImageSummary[]) freshById.set(img.Id, img);
-    for (const img of candidates) {
-      const fresh = freshById.get(img.Id);
-      if (!fresh) continue;
-      if (!eligible(fresh) || DockerController.isRecoveryHelperImage(fresh)) continue;
-      if (selfIdentity.isOwnImage(fresh.Id) || isImageHeld?.(fresh.Id)) continue;
+    const listImages = async (): Promise<ImageSummary[]> =>
+      await this.docker.listImages({ all: false }) as ImageSummary[];
+    const stillPrunable = (img: ImageSummary): boolean =>
+      eligible(img)
+      && !DockerController.isRecoveryHelperImage(img)
+      && !selfIdentity.isOwnImage(img.Id)
+      && !isImageHeld?.(img.Id);
+
+    const danglingIds: string[] = [];
+    for (const candidate of candidates) {
+      // Re-read this one candidate now, after every earlier removal in this
+      // batch has completed. A single snapshot for the whole batch would let
+      // an image tagged while an earlier removal was in flight still delete
+      // by its old dangling classification.
+      let freshImages: ImageSummary[];
       try {
-        await this.docker.getImage(fresh.Id).remove({ force: true });
+        freshImages = await listImages();
       } catch (e) {
-        console.error(`[pruneImagesEnumerated] Failed to remove image ${sanitizeForLog(fresh.Id)}:`, e);
+        console.error('[pruneImagesEnumerated] Failed to re-read image summaries:', sanitizeForLog(String(e)));
+        continue;
+      }
+      const fresh = DockerController.listedImageMatch(freshImages, candidate.Id);
+      if (!fresh || !stillPrunable(fresh)) continue;
+      // The authorized candidate is the one whose references were reviewed. A
+      // changed tag set belongs to a later prune, not to this decision.
+      if (!pruneImageReferencesEqual(candidate.RepoTags, fresh.RepoTags)) continue;
+
+      const references = normalizePruneImageReferences(fresh.RepoTags);
+      if (references.length === 0) {
+        danglingIds.push(fresh.Id);
+        continue;
+      }
+      // Untag only the reviewed references. Docker enforces the remaining
+      // references and container users itself, and an image ID is never the
+      // deletion target here.
+      for (const reference of references) {
+        try {
+          await this.docker.getImage(reference).remove({ force: false });
+        } catch (e) {
+          if (!DockerController.dockerIsNotFound(e)) {
+            console.error(
+              `[pruneImagesEnumerated] Failed to untag ${sanitizeForLog(reference)}:`,
+              sanitizeForLog(e instanceof Error ? e.message : String(e)),
+            );
+          }
+        }
+      }
+    }
+
+    if (danglingIds.length > 0) {
+      // The daemon's dangling predicate re-checks references at deletion time,
+      // so a tag added between the listing and the prune cannot be removed. It
+      // cannot exclude arbitrary own or held image IDs, so only use it while
+      // none of those is dangling; otherwise fall back to a non-forced per-ID
+      // removal after another fresh read.
+      let latest: ImageSummary[] | null = null;
+      try {
+        latest = await listImages();
+      } catch {
+        latest = null;
+      }
+      const bulkSafe = latest !== null && latest.every((img) =>
+        !DockerController.isDanglingImage(img)
+        || (!selfIdentity.isOwnImage(img.Id) && !isImageHeld?.(img.Id)));
+      if (bulkSafe) {
+        try {
+          await this.docker.pruneImages({
+            filters: { dangling: { 'true': true }, 'label!': [RECOVERY_HELPER_IMAGE_LABEL] },
+          });
+        } catch (e) {
+          console.error('[pruneImagesEnumerated] Failed to prune dangling images:', sanitizeForLog(String(e)));
+        }
+      } else {
+        for (const id of danglingIds) {
+          let currentImages: ImageSummary[];
+          try {
+            currentImages = await listImages();
+          } catch {
+            continue;
+          }
+          const current = DockerController.listedImageMatch(currentImages, id);
+          if (!current || !DockerController.isDanglingImage(current) || !stillPrunable(current)) continue;
+          try {
+            await this.docker.getImage(current.Id).remove({ force: false });
+          } catch (e) {
+            if (!DockerController.dockerIsNotFound(e)) {
+              console.error(
+                `[pruneImagesEnumerated] Failed to remove dangling image ${sanitizeForLog(current.Id)}:`,
+                sanitizeForLog(e instanceof Error ? e.message : String(e)),
+              );
+            }
+          }
+        }
       }
     }
 
@@ -1212,6 +1294,7 @@ class DockerController {
       // removals and keep only what still passes the same guards.
       type ManagedImageSummary = {
         Id: string;
+        RepoTags?: string[] | null;
         Labels?: Record<string, string> | null;
         Containers?: number;
       };
@@ -1222,13 +1305,36 @@ class DockerController {
         if (!fresh) return false;
         if (DockerController.isRecoveryHelperImage(fresh)) return false;
         if (selfIdentity.isOwnImage(fresh.Id)) return false;
-        return (fresh.Containers ?? 0) === 0;
+        // A hold can be added between the first eligibility pass and this
+        // read, so ask again here rather than trusting the earlier answer.
+        if (isImageHeld?.(fresh.Id)) return false;
+        if ((fresh.Containers ?? 0) !== 0) return false;
+        // Only delete the image whose references were authorized by the
+        // candidate list. A tag gained during the reads is a later decision.
+        return pruneImageReferencesEqual(img.RepoTags, fresh.RepoTags);
       });
       await Promise.all(stillPrunable.map(async (img) => {
-        try {
-          await this.docker.getImage(img.Id).remove({ force: true });
-        } catch (e) {
-          console.error(`[pruneManagedOnly] Failed to remove image ${img.Id}:`, e);
+        const fresh = freshById.get(img.Id);
+        if (!fresh) return;
+        const references = normalizePruneImageReferences(fresh.RepoTags);
+        if (references.length === 0) {
+          try {
+            await this.docker.getImage(fresh.Id).remove({ force: false });
+          } catch (e) {
+            if (!DockerController.dockerIsNotFound(e)) {
+              console.error(`[pruneManagedOnly] Failed to remove image ${sanitizeForLog(fresh.Id)}:`, e);
+            }
+          }
+          return;
+        }
+        for (const reference of references) {
+          try {
+            await this.docker.getImage(reference).remove({ force: false });
+          } catch (e) {
+            if (!DockerController.dockerIsNotFound(e)) {
+              console.error(`[pruneManagedOnly] Failed to untag ${sanitizeForLog(reference)}:`, e);
+            }
+          }
         }
       }));
       const afterDf = await this.safeDfSnapshot();
