@@ -82,12 +82,13 @@ Store the token in the place you use for secrets. Do not commit it, paste it int
 Cloudflare's verify endpoint reports whether the token is active. It does not prove the scopes, so also list the zones. Load the token with a silent prompt so it never becomes a command in your shell history:
 
 ```bash
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
 read -r -s -p "Cloudflare API token: " CLOUDFLARE_API_TOKEN
 printf '\n'
 read -r -p "Cloudflare account ID: " CLOUDFLARE_ACCOUNT_ID
 ```
 
-The token stays a shell variable, not an exported environment variable. If you use a password manager's command-line tool, load the token from it instead. Do not put the token in an `export` line or in a command argument.
+The `unset` clears any earlier value and drops the export attribute, so a variable that was already exported in this shell is not exported after the prompt. The token stays a shell variable, not an exported environment variable. If you use a password manager's command-line tool, assign its output to the variable without `export`. Do not put the token in an `export` line or in a command argument.
 
 For a user token:
 
