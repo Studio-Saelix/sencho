@@ -10,7 +10,7 @@ import {
   PrunePlanStaleError,
 } from '../services/prunePlan';
 
-const { mockDocker } = vi.hoisted(() => {
+const { mockDocker, allStacksRef } = vi.hoisted(() => {
   const mockDocker = {
     df: vi.fn(),
     listImages: vi.fn().mockResolvedValue([]),
@@ -27,8 +27,18 @@ const { mockDocker } = vi.hoisted(() => {
     pruneVolumes: vi.fn(),
     modem: { dial: vi.fn() },
   };
-  return { mockDocker };
+  return { mockDocker, allStacksRef: { current: [] as string[] } };
 });
+
+vi.mock('../services/FileSystemService', () => ({
+  FileSystemService: {
+    getInstance: () => ({
+      getStacks: async () => allStacksRef.current,
+      getStacksStrict: async () => allStacksRef.current,
+      getBaseDir: () => '/test/compose',
+    }),
+  },
+}));
 
 vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
@@ -64,6 +74,7 @@ import { CacheService } from '../services/CacheService';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  allStacksRef.current = ['my-stack'];
   CacheService.getInstance().invalidateNamespace('project-name-map');
   mockDocker.listImages.mockResolvedValue([]);
   mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
@@ -128,6 +139,29 @@ describe('fingerprintPrunePlan', () => {
       { target: 'images', id: 'img1', image: { references: ['app:1'], digest: 'd2' } },
     ]);
     expect(other).not.toBe(base);
+  });
+
+  it('changes when a planned volume owner or creation time changes', () => {
+    const base = fingerprintPrunePlan(1, 'managed', ['volumes'], [{
+      target: 'volumes',
+      id: 'v1',
+      stackName: 'alpha',
+      volume: { createdAt: '2026-01-01T00:00:00Z' },
+    }]);
+    const reassigned = fingerprintPrunePlan(1, 'managed', ['volumes'], [{
+      target: 'volumes',
+      id: 'v1',
+      stackName: 'beta',
+      volume: { createdAt: '2026-01-01T00:00:00Z' },
+    }]);
+    const replaced = fingerprintPrunePlan(1, 'managed', ['volumes'], [{
+      target: 'volumes',
+      id: 'v1',
+      stackName: 'alpha',
+      volume: { createdAt: '2026-01-02T00:00:00Z' },
+    }]);
+    expect(reassigned).not.toBe(base);
+    expect(replaced).not.toBe(base);
   });
 });
 
@@ -235,7 +269,7 @@ describe('DockerController.buildPrunePlan', () => {
     mockDocker.listImages.mockResolvedValue([{
       Id: 'sha256:path-owned', RepoTags: ['example/path:latest'], Size: 100, Containers: 0, Labels: ownershipLabels,
     }]);
-    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', Labels: ownershipLabels }] });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: ownershipLabels }] });
     mockDocker.listNetworks.mockResolvedValue([{ Id: 'path-network', Name: 'path_default', Labels: ownershipLabels }]);
     mockDocker.getNetwork.mockReturnValue({ inspect: vi.fn().mockResolvedValue({ Containers: {} }) });
     mockDocker.df.mockResolvedValue({
@@ -296,7 +330,7 @@ describe('DockerController.buildPrunePlan', () => {
     const volumeRemove = vi.fn().mockResolvedValue(undefined);
     const networkRemove = vi.fn().mockResolvedValue(undefined);
     const networkInspect = vi.fn().mockResolvedValue({ Name: 'path_default', Labels: labels, Containers: {} });
-    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', Labels: labels }] });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'path_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: labels }] });
     mockDocker.listNetworks.mockResolvedValue([{ Id: 'path-network', Name: 'path_default', Labels: labels }]);
     mockDocker.df.mockResolvedValue({
       Volumes: [{ Name: 'path_data', UsageData: { RefCount: 0, Size: 42 } }], Images: [], LayersSize: 0,
@@ -854,11 +888,13 @@ describe('DockerController.executePrunePlan', () => {
       Volumes: [
         {
           Name: 'planned-vol',
+          CreatedAt: '2026-01-01T00:00:00Z',
           Labels: { 'com.docker.compose.project': 'my-stack' },
           UsageData: null,
         },
         {
           Name: 'other-vol',
+          CreatedAt: '2026-01-01T00:00:00Z',
           Labels: { 'com.docker.compose.project': 'my-stack' },
           UsageData: null,
         },
@@ -902,6 +938,7 @@ describe('DockerController.executePrunePlan', () => {
     mockDocker.listVolumes.mockResolvedValue({
       Volumes: [{
         Name: 'v1',
+        CreatedAt: '2026-01-01T00:00:00Z',
         Labels: { 'com.docker.compose.project': 'my-stack' },
         UsageData: null,
       }],

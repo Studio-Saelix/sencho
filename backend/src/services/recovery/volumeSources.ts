@@ -485,9 +485,15 @@ export type RenderResult = ReturnType<typeof parseEffectiveModel> | 'unrenderabl
  * it and `null` when the stack has no readable Compose file at all (which is not
  * a claim about this volume).
  */
-export async function renderStackModel(nodeId: number, stackName: string): Promise<RenderResult> {
+export async function renderStackModel(
+  nodeId: number,
+  stackName: string,
+  opts: { allProfiles?: boolean } = {},
+): Promise<RenderResult> {
   try {
-    const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
+    const result = await ComposeService.getInstance(nodeId).renderConfig(stackName, {
+      allProfiles: opts.allProfiles,
+    });
     if (result.rendered === null) {
       if (result.timedOut) return 'unrenderable';
       // "No such file" is not proof that the stack has no compose file: Compose

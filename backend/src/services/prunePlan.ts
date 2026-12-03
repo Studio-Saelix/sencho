@@ -67,9 +67,14 @@ export interface PrunePlan {
 export type FingerprintPlanItem = {
   target: PruneTarget;
   id: string;
+  /** The stack the review attributed the resource to. */
+  stackName?: string;
   image?: {
     references: string[];
     digest?: string;
+  };
+  volume?: {
+    createdAt?: string;
   };
 };
 
@@ -144,7 +149,12 @@ export function fingerprintPlanItemKey(item: FingerprintPlanItem): string {
     const digest = item.image?.digest ?? '';
     return `images:${item.id}\t${digest}\t${refs.join('\t')}`;
   }
-  return `${item.target}:${item.id}`;
+  if (item.target === 'volumes') {
+    // A volume name is not an incarnation: bind the reviewed owner and Docker's
+    // creation time so a replacement or reassignment cannot reuse the review.
+    return `volumes:${item.id}\t${item.volume?.createdAt ?? ''}\t${item.stackName ?? ''}`;
+  }
+  return `${item.target}:${item.id}\t${item.stackName ?? ''}`;
 }
 
 export function fingerprintPrunePlan(
