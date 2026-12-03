@@ -11,6 +11,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import SelfIdentityService from '../services/SelfIdentityService';
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
@@ -704,12 +705,16 @@ describe('repository provisioning', () => {
       stubDocker(fake);
       await seedProtectableVolume();
       helperOverride = configRunner({ exitCode: 0 }).helper;
+      const registerHelper = vi.spyOn(SelfIdentityService.getInstance(), 'registerRecoveryImage');
       service().markReadyForTests();
       const admitted = await service().admitRepositoryInit({
         actor: 'alice', idempotencyKey: 'plain-pulls', replace: false, transport: 'local',
       });
       await service().whenIdleForTests();
       expect(pulled).toBe(true);
+      // A digest pull leaves the image untagged and a prune would remove it, so
+      // the confirm path registers what it just pulled.
+      expect(registerHelper).toHaveBeenCalledWith('sha256:helper');
       expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id)?.state).toBe('succeeded');
     });
 

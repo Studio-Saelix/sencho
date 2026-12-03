@@ -2044,13 +2044,26 @@ export class RecoveryEngineService {
     try {
       const image = await inspectHelperImage(this.docker(), configured);
       if (image.state !== 'present') {
-        const { pullHelperImage } = await import('./restic/helperImage');
         await pullHelperImage(this.docker(), configured.ref);
+        // A digest pull leaves the image untagged and unused by any container,
+        // so a dangling-image prune would remove it. Every pull, including the
+        // repository-confirm path, registers the id it just made present.
+        await this.registerHelperImage(configured.ref);
       }
       return true;
     } catch (err) {
       console.error('[Recovery] Helper image pull failed:', errorMessageForLog(err));
       return false;
+    }
+  }
+
+  /** Record the helper image id so no prune path can remove it. Best effort. */
+  private async registerHelperImage(ref: string): Promise<void> {
+    try {
+      const inspected = await this.docker().getImage(ref).inspect() as { Id?: string };
+      if (inspected.Id) SelfIdentityService.getInstance().registerRecoveryImage(inspected.Id);
+    } catch (err) {
+      console.warn('[Recovery] Could not register the pulled helper image:', errorMessageForLog(err));
     }
   }
 

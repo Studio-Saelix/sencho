@@ -43,6 +43,7 @@ import { isFullySyntheticHoldImage } from '../utils/senchoRollbackHold';
 import { mapWithConcurrency } from '../utils/mapWithConcurrency';
 import { enabledProxyApiFlags } from '../helpers/socketProxyIdentity';
 import { isValidDockerNetworkName } from './network/dockerNetworkName';
+import { RECOVERY_HELPER_IMAGE_LABEL } from '../helpers/recoveryHelperImage';
 
 export type {
   PruneItemOutcome,
@@ -707,8 +708,13 @@ class DockerController {
       if (isImageHeld) {
         return this.pruneImagesEnumerated((img) => (img.Containers ?? 0) === 0, isImageHeld);
       }
-      // Remove all unused images, not just dangling ones
-      const filters: Record<string, string[] | Record<string, boolean>> = { dangling: { 'false': true } };
+      // Remove all unused images, not just dangling ones. The recovery helper is
+      // pulled by digest, so no container references it and it reads as unused;
+      // the negated label keeps the only program that can read this node's points.
+      const filters: Record<string, string[] | Record<string, boolean>> = {
+        dangling: { 'false': true },
+        'label!': [RECOVERY_HELPER_IMAGE_LABEL],
+      };
       if (labelFilter) filters.label = [labelFilter];
       const r = await this.docker.pruneImages({ filters });
       spaceReclaimed = r.SpaceReclaimed || 0;
@@ -792,12 +798,11 @@ class DockerController {
   // Used by the prune-on-update flow to reclaim the layers a pull/recreate
   // orphans, without touching tagged images for stopped stacks.
   public async pruneDanglingImages(isImageHeld?: (imageId: string) => boolean): Promise<{ success: boolean; reclaimedBytes: number }> {
-    if (isImageHeld) {
-      return this.pruneImagesEnumerated((img) => DockerController.isDanglingImage(img), isImageHeld);
-    }
-    const filters: Record<string, string[] | Record<string, boolean>> = { dangling: { 'true': true } };
-    const r = await this.docker.pruneImages({ filters });
-    return { success: true, reclaimedBytes: r.SpaceReclaimed || 0 };
+    // Always enumerate, even with no hold predicate: the bulk prune API cannot
+    // consult SelfIdentityService, and the recovery helper is untagged and
+    // unreferenced, so Docker would remove the only program that can read this
+    // node's points. `pruneImagesEnumerated` always skips Sencho's own images.
+    return this.pruneImagesEnumerated((img) => DockerController.isDanglingImage(img), isImageHeld);
   }
 
   public async getImages() {
