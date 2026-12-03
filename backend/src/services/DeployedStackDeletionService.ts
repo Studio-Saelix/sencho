@@ -252,12 +252,14 @@ export class DeployedStackDeletionService {
       }
     }
 
-    let skipPhysical = false;
+    const dirProbe = await probeStackDirectory(nodeId, stackName);
+    if (dirProbe.kind === 'error') {
+      return { ok: false, code: 'failed', error: dirProbe.error };
+    }
+    // A stack directory that is already gone has nothing to tear down and no
+    // files to remove. It is an idempotent deletion, not a Compose failure.
+    let skipPhysical = dirProbe.kind === 'absent';
     if (requiredBlueprintId != null) {
-      const dirProbe = await probeStackDirectory(nodeId, stackName);
-      if (dirProbe.kind === 'error') {
-        return { ok: false, code: 'failed', error: dirProbe.error };
-      }
       if (dirProbe.kind === 'absent') {
         skipPhysical = true;
       } else {
