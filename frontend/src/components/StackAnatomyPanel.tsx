@@ -119,6 +119,7 @@ export default function StackAnatomyPanel({
   const envVarCount = envKeys.size;
 
   const { hasCapability, activeNode } = useNodes();
+  const activeNodeId = activeNode?.id;
   const doctorEnabled = hasCapability('compose-doctor');
   const networkingEnabled = hasCapability('compose-networking');
   const storageEnabled = hasCapability('compose-storage');
@@ -272,7 +273,7 @@ export default function StackAnatomyPanel({
     let cancelled = false;
     const run = async () => {
       try {
-        const result = await fetchUpdatePreview(stackName);
+        const result = await fetchUpdatePreview(stackName, { nodeId: activeNodeId });
         if (cancelled) return;
         if (result.ok && result.preview) {
           setUpdatePreview(result.preview as UpdatePreview);
@@ -291,28 +292,30 @@ export default function StackAnatomyPanel({
     };
     void run();
     return () => { cancelled = true; };
-  }, [stackName]);
+  }, [stackName, activeNodeId]);
 
   // When an apply for the current stack finishes (applying true -> false on the same
   // stackName), re-check the preview: a landed update clears has_update so the banner
   // unmounts; if it did not land, or the re-check itself fails, the banner stays.
   // Tracking stackName alongside applying avoids treating a stack switch made while the
   // first stack is still applying as a completion for the newly selected stack.
-  const prevApplyRef = useRef({ applying, stackName });
+  const prevApplyRef = useRef({ applying, stackName, nodeId: activeNodeId });
   useEffect(() => {
     const prev = prevApplyRef.current;
-    const finishedApplying = prev.applying && !applying && prev.stackName === stackName;
-    prevApplyRef.current = { applying, stackName };
+    const finishedApplying = prev.applying && !applying
+      && prev.stackName === stackName && prev.nodeId === activeNodeId;
+    prevApplyRef.current = { applying, stackName, nodeId: activeNodeId };
     if (!finishedApplying) return;
     let cancelled = false;
     const run = async () => {
       try {
-        const result = await fetchUpdatePreview(stackName);
+        const result = await fetchUpdatePreview(stackName, { nodeId: activeNodeId });
         if (cancelled) return;
         if (!result.ok) {
-          // Re-check failed: keep the banner already shown rather than hiding a
-          // possibly-still-pending update. The apply action reports its own outcome.
+          // Keep the last preview as stale evidence and say why it could not be
+          // refreshed. The apply action reports its own outcome separately.
           console.error(`[StackAnatomyPanel] update-preview re-check returned ${result.status}; keeping the existing banner`);
+          setUpdatePreviewError(result.error ?? 'Sencho could not compute the update preview for this stack.');
           return;
         }
         if (!cancelled && result.preview) {
@@ -321,11 +324,14 @@ export default function StackAnatomyPanel({
         }
       } catch (err) {
         console.error('[StackAnatomyPanel] update-preview re-check failed:', err);
+        if (!cancelled) {
+          setUpdatePreviewError('Sencho could not reach the node to check for updates.');
+        }
       }
     };
     void run();
     return () => { cancelled = true; };
-  }, [applying, stackName]);
+  }, [applying, stackName, activeNodeId]);
 
   const networkName = anatomy && anatomy.networks.length > 0
     ? anatomy.networks[0]
@@ -704,7 +710,10 @@ export default function StackAnatomyPanel({
             role="status"
           >
             <div className="font-mono text-xs uppercase tracking-wide">Update check unavailable</div>
-            <div className="mt-1 font-mono text-xs text-foreground/80 leading-relaxed">{updatePreviewError}</div>
+            <div className="mt-1 font-mono text-xs text-foreground/80 leading-relaxed">
+              {updatePreviewError}
+              {updatePreview && ' The last result is still shown and may be stale.'}
+            </div>
           </div>
         )}
         {showCheckStatusBanner && updatePreview && (

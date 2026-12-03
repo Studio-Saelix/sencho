@@ -5,6 +5,8 @@ export interface FetchUpdatePreviewOptions {
   reconcile?: boolean;
   /** Optional node-scoped fetch (Fleet). When omitted, uses hub apiFetch. */
   fetchImpl?: (path: string, init?: RequestInit) => Promise<Response>;
+  /** Capture the node this observation describes, so a node switch cannot relabel it. */
+  nodeId?: number;
 }
 
 export interface FetchUpdatePreviewResult {
@@ -67,7 +69,11 @@ export async function fetchUpdatePreview(
   options: FetchUpdatePreviewOptions = {},
 ): Promise<FetchUpdatePreviewResult> {
   const reconcile = options.reconcile !== false;
-  const fetchImpl = options.fetchImpl ?? ((path: string, init?: RequestInit) => apiFetch(path, init));
+  const fetchImpl = options.fetchImpl
+    ?? ((path: string, init?: RequestInit) => apiFetch(path, {
+      ...init,
+      ...(options.nodeId === undefined ? {} : { nodeId: options.nodeId }),
+    }));
   const path = `/stacks/${encodeURIComponent(stackName)}/update-preview`;
 
   if (!reconcile) {
