@@ -2,6 +2,7 @@
  * Unit tests for ImageUpdateService: image ref parsing, compose extraction,
  * env file loading, checkImage digest comparison, and rate limiting.
  */
+import path from 'path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ── Hoisted mocks ──────────────────────────────────────────────────────
@@ -142,6 +143,19 @@ vi.mock('../services/NotificationService', () => ({
 
 vi.mock('../helpers/fleetUpdateCache', () => ({
   invalidateFleetUpdateCache: vi.fn(),
+}));
+
+// The real FileSystemService probe checks the restore fence before answering
+// "no compose file"; this suite only needs the no-fence case so it can drive
+// the real strict listing without a recovery database.
+vi.mock('../services/recovery/restoreFence', () => ({
+  RestoreFenceStore: {
+    getInstance: () => ({
+      liveFencedFsTargets: () => [],
+      liveFencedVolumeNames: () => [],
+      isStackFenced: () => false,
+    }),
+  },
 }));
 
 vi.mock('../services/FileSystemService', () => ({
@@ -1196,6 +1210,40 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     expect(mockUpsertStackUpdateStatus).not.toHaveBeenCalled();
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
     expect(mockClearStackUpdateStatus).not.toHaveBeenCalled();
+  });
+
+  it('preserves a saved status when one stack directory cannot be probed', async () => {
+    // Drive the real strict listing, not an injected rejection: one readable
+    // stack and one directory whose compose probe fails with EACCES. If strict
+    // discovery swallows that directory, the scan sees a shorter list, prunes
+    // the row it remembers and erases a real stack's saved status.
+    const actualFs = await vi.importActual<typeof import('../services/FileSystemService')>(
+      '../services/FileSystemService',
+    );
+    const realFs = new actualFs.FileSystemService(1);
+    const fsp = (await import('fs')).promises;
+    const readdirSpy = vi.spyOn(fsp, 'readdir').mockResolvedValue([
+      { name: 'readable', isDirectory: () => true },
+      { name: 'blocked', isDirectory: () => true },
+    ] as never);
+    const accessSpy = vi.spyOn(fsp, 'access').mockImplementation(((target: string) => (
+      target.endsWith(path.join('readable', 'compose.yaml'))
+        ? Promise.resolve()
+        : Promise.reject(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }))
+    )) as never);
+    try {
+      mockGetStacksStrict.mockImplementation(() => realFs.getStacksStrict());
+      mockGetStackUpdateStatus.mockReturnValue({ readable: true, blocked: true });
+      const service = ImageUpdateService.getInstance();
+
+      await expect((service as any).checkNode(1, fakeDb())).rejects.toMatchObject({ code: 'STACK_UNREADABLE' });
+
+      expect(mockClearStackUpdateStatus).not.toHaveBeenCalled();
+    } finally {
+      mockGetStacksStrict.mockImplementation(() => mockGetStacks());
+      readdirSpy.mockRestore();
+      accessSpy.mockRestore();
+    }
   });
 });
 
