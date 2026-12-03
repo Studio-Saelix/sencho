@@ -6,6 +6,8 @@ import { GitSourceService } from '../../GitSourceService';
 import { WebhookService } from '../../WebhookService';
 import { NodeRegistry } from '../../NodeRegistry';
 import { safeRemoteFetch } from '../../../utils/outboundTarget';
+import { pickForwardableHeaders } from '../../../helpers/forwardedHeaders';
+import { GITOPS_HOOK_ENDPOINT_ID_RE } from '../../../helpers/routePatterns';
 import {
   parseLegacyRepoUrl,
   parseStorableRepoUrl,
@@ -13,7 +15,7 @@ import {
   serializeRepoIdentityFromStorable,
   type RepoIdentity,
 } from '../repoIdentity';
-import { scopedProviderDeliveryId, deliveryIdFromHeaders, boundDeliveryId } from './deliveryIds';
+import { scopedProviderDeliveryId, deliveryIdFromHeaders, boundDeliveryId, DELIVERY_ID_HEADERS } from './deliveryIds';
 import { GitProviderWebhookStore } from './store';
 import {
   deliveryRepoMatchesConfigured,
@@ -35,6 +37,27 @@ import type {
 
 const ROTATION_OVERLAP_MS = 24 * 60 * 60 * 1000;
 const INTERNAL_FORWARD_TIMEOUT_MS = 30_000;
+/**
+ * The inbound headers the owning node reads to verify and classify a delivery.
+ * A provider adapter that starts reading another header adds it here.
+ */
+const FORWARDED_PROVIDER_HEADERS: readonly string[] = [
+  'user-agent',
+  // Signatures and tokens (verify.ts).
+  'x-hub-signature-256',
+  'x-hub-signature',
+  'x-gitlab-token',
+  'x-gitlab-hook-signature-256',
+  'x-gitea-signature',
+  'x-forgejo-signature',
+  // Event type.
+  'x-github-event',
+  'x-gitlab-event',
+  'x-gitea-event',
+  'x-forgejo-event',
+  'x-event-key',
+  ...DELIVERY_ID_HEADERS,
+];
 const SETTLED_INGEST_STATES = new Set<GitProviderDeliveryState>([
   'queued',
   'duplicate',
@@ -276,22 +299,26 @@ export class ProviderWebhookService {
     rawBody: Buffer;
     headers: Record<string, string | string[] | undefined>;
   }): Promise<ProviderIngestOutcome> {
+    // The id becomes part of the owning node's URL under this hub's credential,
+    // so anything but an endpoint id is refused here like an unknown endpoint.
+    if (!GITOPS_HOOK_ENDPOINT_ID_RE.test(args.endpointId)) {
+      return { httpStatus: 404, state: 'rejected_auth' };
+    }
     const target = NodeRegistry.getInstance().getProxyTarget(args.nodeId);
     if (!target) {
       return { httpStatus: 500, state: 'processing_failed', message: 'Remote node is unreachable.' };
     }
-    const forwardHeaders: Record<string, string> = { 'content-type': 'application/json' };
+    // The body is the parsed, decoded JSON payload, so this hop sets its own
+    // content type and framing.
+    const forwardHeaders: Record<string, string> = {
+      ...pickForwardableHeaders(args.headers, FORWARDED_PROVIDER_HEADERS),
+      'content-type': 'application/json',
+    };
     if (target.apiToken) forwardHeaders.authorization = `Bearer ${target.apiToken}`;
-    for (const [key, value] of Object.entries(args.headers)) {
-      if (!value) continue;
-      const lower = key.toLowerCase();
-      if (lower === 'host' || lower === 'content-length' || lower === 'authorization' || lower === 'content-type') continue;
-      forwardHeaders[lower] = Array.isArray(value) ? value[0] : value;
-    }
     try {
       const baseUrl = target.apiUrl.replace(/\/$/, '');
       const response = await safeRemoteFetch(
-        `${baseUrl}/api/gitops/internal/hooks/${args.endpointId}`,
+        `${baseUrl}/api/gitops/internal/hooks/${encodeURIComponent(args.endpointId)}`,
         {
           method: 'POST',
           headers: forwardHeaders,
