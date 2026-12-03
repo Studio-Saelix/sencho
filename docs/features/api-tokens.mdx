@@ -227,7 +227,7 @@ When a request reaches the hub with both a Bearer API token and an `x-node-id` (
 
 Two consequences worth remembering:
 
-- The scope of the **calling** token and its [owner's role](#owner-role) govern the cross-node call. A Read Only token cannot perform a `POST` on a remote node even if that node would happily accept its own admin credential.
+- The hub applies the **calling** token's scope and its [owner's role](#owner-role) before it forwards the call, and sends the resulting role with the request. A node added with a node token enforces that role. A Read Only token cannot perform a `POST` on a remote node even if that node would happily accept its own admin credential.
 - The remote node sees a call signed by **its own** credential. The API token never crosses the hub. If the remote was enrolled with a token that has since been revoked, the call returns `401`; the fix is to re-enroll the node, not to issue a new API token.
 
 Net behaviour: one API token on the hub is a fleet-wide credential whose authority is bounded by its scope and by the hub's enrollment to each node.

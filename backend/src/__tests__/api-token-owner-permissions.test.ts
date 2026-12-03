@@ -56,6 +56,12 @@ const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
 const get = (path: string, token: string) => request(app).get(path).set(bearer(token));
 const post = (path: string, token: string) => request(app).post(path).set(bearer(token));
 
+/** The deploy passed every permission gate: the answer is the handler's own, for a stack that does not exist. */
+async function expectDeployAllowed(token: string): Promise<void> {
+  const res = await post(DEPLOY, token);
+  expect({ status: res.status, body: res.body }).toEqual({ status: 404, body: { error: 'Stack not found' } });
+}
+
 function upgradeStatus(token: string, path: string): Promise<number> {
   const { port } = server.address() as AddressInfo;
   return new Promise<number>((resolve) => {
@@ -108,7 +114,7 @@ describe('API token authority over local HTTP', () => {
 
   it('lets a deploy-only token of a current admin deploy', async () => {
     const { token } = tokenForOwnerNow('deploy-only', 'admin');
-    expect([401, 403]).not.toContain((await post(DEPLOY, token)).status);
+    await expectDeployAllowed(token);
   });
 
   it('limits a full-admin token to its owner role once the owner is a viewer', async () => {
@@ -127,7 +133,7 @@ describe('API token authority over local HTTP', () => {
 
   it('limits a full-admin token to deployer for a deployer owner', async () => {
     const { token } = tokenForOwnerNow('full-admin', 'deployer');
-    expect([401, 403]).not.toContain((await post(DEPLOY, token)).status);
+    await expectDeployAllowed(token);
     expect((await get(NODE_MANAGE, token)).status).toBe(403);
     expect((await get(ADMIN_ONLY, token)).status).toBe(403);
   });
@@ -142,7 +148,7 @@ describe('API token authority over local HTTP', () => {
   it('keeps a deploy-only token deploying for a node-admin or deployer owner', async () => {
     for (const role of ['node-admin', 'deployer'] as const) {
       const { token } = tokenForOwnerNow('deploy-only', role);
-      expect([401, 403]).not.toContain((await post(DEPLOY, token)).status);
+      await expectDeployAllowed(token);
       expect((await get(NODE_MANAGE, token)).status).toBe(403);
     }
   });
@@ -215,7 +221,7 @@ describe('API tokens and the owner resource grants', () => {
     });
     const token = createTestApiToken({ db: DatabaseService, scope: 'full-admin', userId: owner.id });
 
-    expect([401, 403]).not.toContain((await post(DEPLOY, owner.session)).status);
+    await expectDeployAllowed(owner.session);
     expect((await post(DEPLOY, token)).status).toBe(403);
   });
 
@@ -310,7 +316,7 @@ describe('API token authority on the WebSocket upgrade', () => {
   it('opens the exec socket for a full-admin token of a current admin', async () => {
     const { token } = tokenForOwnerNow('full-admin', 'admin');
     expect(await upgradeStatus(token, '/ws')).toBe(101);
-    expect([401, 403]).not.toContain(await upgradeStatus(token, '/api/mesh/proxy-tunnel'));
+    expect(await upgradeStatus(token, '/api/mesh/proxy-tunnel')).toBe(101);
   });
 
   it.each(['viewer', 'node-admin', 'deployer', 'auditor'] as const)(
