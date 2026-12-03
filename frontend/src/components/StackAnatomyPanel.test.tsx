@@ -653,6 +653,38 @@ describe('StackAnatomyPanel update banner', () => {
     errSpy.mockRestore();
   });
 
+  it('suppresses the previous node positive preview while the new node loads', async () => {
+    nodeState.activeNode = { id: 1 };
+    let resolveNode2!: (response: Response) => void;
+    vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/update-preview')) {
+        const nodeId = (init as { nodeId?: number } | undefined)?.nodeId
+          ?? (nodeState.activeNode as { id: number }).id;
+        if (nodeId === 1) return jsonRes(previewBody(true));
+        return new Promise<Response>(resolve => { resolveNode2 = resolve; });
+      }
+      if (url.includes('/scan-status')) return jsonRes({ status: 'ok' });
+      return jsonRes(null, false);
+    });
+
+    const { rerender } = render(panel(false));
+    await screen.findByTestId('update-available-banner');
+
+    nodeState.activeNode = { id: 2 };
+    rerender(panel(false));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId('update-available-banner')).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByRole('button', { name: /^apply$/i })).toBeNull();
+
+    await act(async () => {
+      resolveNode2(jsonRes(previewBody(false)));
+      await Promise.resolve();
+    });
+  });
+
   it('does not re-check after switching stacks while the first is still applying', async () => {
     const calls: string[] = [];
     vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
@@ -1017,9 +1049,10 @@ describe('StackAnatomyPanel update-check refusal', () => {
     expect(screen.queryByTestId('update-available-banner')).toBeNull();
   });
 
-  it('refetches and clears a saved refusal when the active node changes', async () => {
+  it('suppresses a saved refusal while the new node loads and clears it after', async () => {
     const refusal = 'Invalid compose file path in deploy spec for stack "web"';
     nodeState.activeNode = { id: 1 };
+    let resolveNode2!: (response: Response) => void;
     vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes('/update-preview')) {
@@ -1027,9 +1060,8 @@ describe('StackAnatomyPanel update-check refusal', () => {
         // active node so the test still exercises the saved-error path.
         const nodeId = (init as { nodeId?: number } | undefined)?.nodeId
           ?? (nodeState.activeNode as { id: number }).id;
-        return nodeId === 1
-          ? failedPreview(409, { error: refusal, code: 'compose_inputs_refused' })
-          : jsonRes(previewBody(false));
+        if (nodeId === 1) return failedPreview(409, { error: refusal, code: 'compose_inputs_refused' });
+        return new Promise<Response>(resolve => { resolveNode2 = resolve; });
       }
       if (url.includes('/scan-status')) return jsonRes({ status: 'ok' });
       return jsonRes(null, false);
@@ -1045,6 +1077,12 @@ describe('StackAnatomyPanel update-check refusal', () => {
       expect(screen.queryByTestId('update-preview-error-banner')).not.toBeInTheDocument(),
     );
     expect(screen.queryByText(refusal)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveNode2(jsonRes(previewBody(false)));
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('update-preview-error-banner')).not.toBeInTheDocument();
   });
 });
 

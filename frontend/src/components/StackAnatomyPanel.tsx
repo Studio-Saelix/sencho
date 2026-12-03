@@ -132,10 +132,30 @@ export default function StackAnatomyPanel({
   // and its doc-drift reflect every override file. Null for single-file / non-git
   // stacks and whenever the render is unavailable, where the root-only parse stands.
   const [effectiveAnatomy, setEffectiveAnatomy] = useState<({ stack: string } & EffectiveAnatomyFacts) | null>(null);
-  const [updatePreview, setUpdatePreview] = useState<UpdatePreview | null>(null);
-  // Why the update preview could not be computed. Kept apart from `updatePreview`
-  // so a refused or failed check says so instead of reading as "no updates".
-  const [updatePreviewError, setUpdatePreviewError] = useState<string | null>(null);
+  // The preview and its failure reason are stored with the node and stack they
+  // describe. A node or stack switch hides the prior identity immediately, even
+  // while its replacement is still loading, so another node's update can never
+  // drive this node's Apply action.
+  const [updatePreviewRead, setUpdatePreviewRead] = useState<{
+    nodeId: number | undefined;
+    stackName: string;
+    preview: UpdatePreview | null;
+  } | null>(null);
+  const [updatePreviewErrorRead, setUpdatePreviewErrorRead] = useState<{
+    nodeId: number | undefined;
+    stackName: string;
+    error: string;
+  } | null>(null);
+  const updatePreview = updatePreviewRead !== null
+    && updatePreviewRead.nodeId === activeNodeId
+    && updatePreviewRead.stackName === stackName
+    ? updatePreviewRead.preview
+    : null;
+  const updatePreviewError = updatePreviewErrorRead !== null
+    && updatePreviewErrorRead.nodeId === activeNodeId
+    && updatePreviewErrorRead.stackName === stackName
+    ? updatePreviewErrorRead.error
+    : null;
   // Last preflight severity, used only to dot the Doctor tab. Radix mounts the
   // active tab content lazily, so the badge cannot come from PreflightPanel; the
   // parent reads the stored run once per stack/node change.
@@ -276,17 +296,25 @@ export default function StackAnatomyPanel({
         const result = await fetchUpdatePreview(stackName, { nodeId: activeNodeId });
         if (cancelled) return;
         if (result.ok && result.preview) {
-          setUpdatePreview(result.preview as UpdatePreview);
-          setUpdatePreviewError(null);
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: result.preview as UpdatePreview });
+          setUpdatePreviewErrorRead(null);
         } else {
-          setUpdatePreview(null);
-          setUpdatePreviewError(result.error ?? 'Sencho could not compute the update preview for this stack.');
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: null });
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: result.error ?? 'Sencho could not compute the update preview for this stack.',
+          });
         }
       } catch (err) {
         console.error('[StackAnatomyPanel] update-preview load failed', err);
         if (!cancelled) {
-          setUpdatePreview(null);
-          setUpdatePreviewError('Sencho could not reach the node to check for updates.');
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: null });
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: 'Sencho could not reach the node to check for updates.',
+          });
         }
       }
     };
@@ -315,17 +343,25 @@ export default function StackAnatomyPanel({
           // Keep the last preview as stale evidence and say why it could not be
           // refreshed. The apply action reports its own outcome separately.
           console.error(`[StackAnatomyPanel] update-preview re-check returned ${result.status}; keeping the existing banner`);
-          setUpdatePreviewError(result.error ?? 'Sencho could not compute the update preview for this stack.');
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: result.error ?? 'Sencho could not compute the update preview for this stack.',
+          });
           return;
         }
         if (!cancelled && result.preview) {
-          setUpdatePreview(result.preview as UpdatePreview);
-          setUpdatePreviewError(null);
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: result.preview as UpdatePreview });
+          setUpdatePreviewErrorRead(null);
         }
       } catch (err) {
         console.error('[StackAnatomyPanel] update-preview re-check failed:', err);
         if (!cancelled) {
-          setUpdatePreviewError('Sencho could not reach the node to check for updates.');
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: 'Sencho could not reach the node to check for updates.',
+          });
         }
       }
     };
