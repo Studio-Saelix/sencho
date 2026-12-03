@@ -939,6 +939,47 @@ describe('StackAnatomyPanel capability gating (capability off)', () => {
   });
 });
 
+describe('StackAnatomyPanel update-check refusal', () => {
+  function failedPreview(status: number, body: unknown) {
+    return { ok: false, status, json: async () => body, text: async () => '' } as unknown as Response;
+  }
+
+  it('shows the refusal instead of reading a 409 as no updates', async () => {
+    const refusal = 'Invalid compose file path in deploy spec for stack "web"';
+    vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/update-preview')) {
+        return failedPreview(409, { error: refusal, code: 'compose_inputs_refused' });
+      }
+      if (url.includes('/scan-status')) return jsonRes({ status: 'ok' });
+      return jsonRes(null, false);
+    });
+
+    render(panel(false));
+
+    expect(await screen.findByTestId('update-preview-error-banner')).toBeInTheDocument();
+    expect(screen.getByText(refusal)).toBeInTheDocument();
+    expect(screen.queryByTestId('update-available-banner')).toBeNull();
+  });
+
+  it('shows a failed check instead of reading a server fault as no updates', async () => {
+    vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/update-preview')) {
+        return failedPreview(500, { error: 'Failed to compute update preview' });
+      }
+      if (url.includes('/scan-status')) return jsonRes({ status: 'ok' });
+      return jsonRes(null, false);
+    });
+
+    render(panel(false));
+
+    expect(await screen.findByTestId('update-preview-error-banner')).toBeInTheDocument();
+    expect(screen.getByText('Failed to compute update preview')).toBeInTheDocument();
+    expect(screen.queryByTestId('update-available-banner')).toBeNull();
+  });
+});
+
 describe('StackAnatomyPanel digest verification failure', () => {
   it('shows an update-check-status banner instead of an update claim when digest check errors', async () => {
     vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {

@@ -6,6 +6,7 @@ import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { SENCHO_LABEL_DETECTION_CAPABILITY, SENCHO_LABEL_POLICY_CAPABILITY } from '../helpers/senchoLabels';
 import type { ImageUpdateStackFacts } from '../services/imageUpdateFacts';
 import type { ImageUpdateDetectResult } from '../services/imageUpdateDetect';
+import { DeploySpecRefusedError } from '../utils/authoredComposeArgs';
 
 vi.mock('../services/remoteImageUpdateClient', () => ({
     fetchRemoteImageUpdateFacts: vi.fn(), fetchRemoteImageUpdateRoster: vi.fn(),
@@ -78,6 +79,21 @@ it('builds a read-only remote preview with complete tag and digest evidence', as
         next_tag: '2.0.0', digest_update: true, tag_update: true, check_status: 'ok' });
     expect(preview.summary).toMatchObject({ has_update: true, blocked: true, update_kind: 'tag' });
     expect(owner.commitRemoteObservation).not.toHaveBeenCalled();
+});
+
+it('keeps a target stack-input refusal typed so the route can answer a 4xx', async () => {
+    const target = structuredClone(facts);
+    target.model = {
+        renderable: false,
+        code: 'stack_input_refused',
+        error: 'Invalid compose file path in deploy spec for stack "web"',
+    };
+    target.services = [];
+    target.images = [];
+    vi.mocked(fetchRemoteImageUpdateFacts).mockResolvedValue(target);
+
+    await expect(RemoteImageUpdateService.getInstance().getPreview(2, 'web', new AbortController().signal))
+        .rejects.toBeInstanceOf(DeploySpecRefusedError);
 });
 
 it('preserves target credential authority in remote previews', async () => {
@@ -169,7 +185,9 @@ describe('update detection labels on hub-run checks', () => {
         const preview = await RemoteImageUpdateService.getInstance().getPreview(2, 'web', new AbortController().signal);
         // The preview verifies every image a whole-stack apply would pull; the
         // service labels only hide the result from reporting.
-        expect(fetchRemoteImageUpdateFacts).toHaveBeenCalledWith(2, 'web', expect.any(AbortSignal), { detection: true, probeAll: true });
+        expect(fetchRemoteImageUpdateFacts).toHaveBeenCalledWith(
+            2, 'web', expect.any(AbortSignal), { detection: true, probeAll: true, refusal: true },
+        );
         // The hub probe won the authority merge, and its candidate digest is the one skipped.
         expect(preview.images.find(image => image.service === 'app')).toMatchObject({
             has_update: false, detection: 'ignored', check_status: 'ok',

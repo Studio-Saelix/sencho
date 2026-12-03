@@ -132,6 +132,9 @@ export default function StackAnatomyPanel({
   // stacks and whenever the render is unavailable, where the root-only parse stands.
   const [effectiveAnatomy, setEffectiveAnatomy] = useState<({ stack: string } & EffectiveAnatomyFacts) | null>(null);
   const [updatePreview, setUpdatePreview] = useState<UpdatePreview | null>(null);
+  // Why the update preview could not be computed. Kept apart from `updatePreview`
+  // so a refused or failed check says so instead of reading as "no updates".
+  const [updatePreviewError, setUpdatePreviewError] = useState<string | null>(null);
   // Last preflight severity, used only to dot the Doctor tab. Radix mounts the
   // active tab content lazily, so the badge cannot come from PreflightPanel; the
   // parent reads the stored run once per stack/node change.
@@ -273,12 +276,17 @@ export default function StackAnatomyPanel({
         if (cancelled) return;
         if (result.ok && result.preview) {
           setUpdatePreview(result.preview as UpdatePreview);
+          setUpdatePreviewError(null);
         } else {
           setUpdatePreview(null);
+          setUpdatePreviewError(result.error ?? 'Sencho could not compute the update preview for this stack.');
         }
       } catch (err) {
         console.error('[StackAnatomyPanel] update-preview load failed', err);
-        if (!cancelled) setUpdatePreview(null);
+        if (!cancelled) {
+          setUpdatePreview(null);
+          setUpdatePreviewError('Sencho could not reach the node to check for updates.');
+        }
       }
     };
     void run();
@@ -307,7 +315,10 @@ export default function StackAnatomyPanel({
           console.error(`[StackAnatomyPanel] update-preview re-check returned ${result.status}; keeping the existing banner`);
           return;
         }
-        if (!cancelled && result.preview) setUpdatePreview(result.preview as UpdatePreview);
+        if (!cancelled && result.preview) {
+          setUpdatePreview(result.preview as UpdatePreview);
+          setUpdatePreviewError(null);
+        }
       } catch (err) {
         console.error('[StackAnatomyPanel] update-preview re-check failed:', err);
       }
@@ -685,6 +696,16 @@ export default function StackAnatomyPanel({
               </button>
             </Row>
           </>
+        )}
+        {updatePreviewError && (
+          <div
+            data-testid="update-preview-error-banner"
+            className="mt-3 mb-3 rounded-lg border border-warning/40 bg-warning/[0.06] p-3 text-warning"
+            role="status"
+          >
+            <div className="font-mono text-xs uppercase tracking-wide">Update check unavailable</div>
+            <div className="mt-1 font-mono text-xs text-foreground/80 leading-relaxed">{updatePreviewError}</div>
+          </div>
         )}
         {showCheckStatusBanner && updatePreview && (
           <div

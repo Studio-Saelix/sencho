@@ -1,6 +1,13 @@
 import { createHash } from 'crypto';
 import type { ImageUpdateDetectResult } from './imageUpdateDetect';
 
+/**
+ * A target that can report a refused stored deploy spec as its own model code
+ * instead of the generic render-failure code. Negotiated so a hub never sends
+ * the request key to an older target whose strict parser rejects it.
+ */
+export const REMOTE_STACK_INPUT_REFUSAL_CAPABILITY = 'remote-image-stack-refusal-v1';
+
 export const IMAGE_UPDATE_FACTS_VERSION = 1;
 export const IMAGE_UPDATE_FACTS_IMAGE_LIMIT = 24;
 export const IMAGE_UPDATE_FACTS_STACK_LIMIT = 500;
@@ -21,7 +28,16 @@ export type ImageUpdateDetectWireResult = Omit<ImageUpdateDetectResult, 'candida
     candidateDigest?: string | null;
 };
 export type ImageUpdateFactsModel = { renderable: true }
-    | { renderable: false; code: 'effective_model_render_failed'; error: string };
+    | {
+        renderable: false;
+        /**
+         * `stack_input_refused` means the render never started because the stored
+         * deploy spec is invalid, so the reader answers a stack-property 4xx.
+         * `effective_model_render_failed` covers every other render failure.
+         */
+        code: 'effective_model_render_failed' | 'stack_input_refused';
+        error: string;
+    };
 
 export interface ImageUpdateServiceFacts {
     name: string;
