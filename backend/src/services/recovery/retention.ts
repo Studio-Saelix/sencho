@@ -1,4 +1,5 @@
 import { isCompletePoint, latestVerificationFor } from './coverage';
+import { pointRestoreEligibility } from './pointEligibility';
 import type {
   IntegrityMethod,
   IntegrityResult,
@@ -101,6 +102,8 @@ export interface RetentionStorageEvidence {
   storageKey: string;
   kind: StorageKind;
   locator: string;
+  /** Every identity row id that exists for this storage key, current and older. */
+  storageIds: readonly string[];
   /** The identity row that represents the current generation. */
   currentStorageId: string;
   currentGeneration: number;
@@ -188,29 +191,60 @@ function verificationOf(evidence: RetentionPointEvidence) {
 }
 
 /**
- * A point may take a count rank only when its evidence is trusted: a complete
- * capture with an established completion time that is not clock skew, and, for
- * a root, a verified check. A point kept because its evidence is unknown,
- * partial or corrupt must not consume the count and make a trustworthy point
- * removable.
+ * The shared restore-usability facts, expressed for one storage group. The
+ * reader only builds a group from identity rows it resolved, so every point's
+ * storage id must be one of the group's rows. The active repository is the only
+ * repository a restore can use.
  */
-function isRankEligible(evidence: RetentionPointEvidence, now: number): boolean {
+function retentionRestoreEligibility(
+  evidence: RetentionPointEvidence,
+  storage: RetentionStorageEvidence,
+  activeRepositoryId: string | null,
+) {
   const point = evidence.point;
-  if (point.snapshotId === null || point.completedAt === null) return false;
-  if (point.completedAt > now + CLOCK_SKEW_TOLERANCE_MS) return false;
+  return pointRestoreEligibility({
+    point,
+    storage: storage.storageIds.includes(point.storageId) ? { id: point.storageId } : null,
+    repository: activeRepositoryId === null
+      ? null
+      : { id: activeRepositoryId, active: point.repositoryId === activeRepositoryId },
+  });
+}
+
+/**
+ * A point may take a count rank only when its evidence is trusted: a complete
+ * capture with an established completion time that is not clock skew, a usable
+ * restore source, and, for a root, a verified check. A point kept because its
+ * evidence is unknown, partial, corrupt or not restorable must not consume the
+ * count and make a trustworthy point removable.
+ */
+function isRankEligible(
+  evidence: RetentionPointEvidence,
+  storage: RetentionStorageEvidence,
+  input: RetentionEvaluationInput,
+): boolean {
+  const point = evidence.point;
+  if (point.completedAt === null) return false;
+  if (point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) return false;
   if (!isCompletePoint(point)) return false;
+  if (!retentionRestoreEligibility(evidence, storage, input.activeRepositoryId).usable) return false;
   const latest = verificationOf(evidence);
   if (point.kind === 'root') return latest?.result === 'verified';
   return latest === null || latest.result === 'verified';
 }
 
-function isVerifiedGoodRoot(evidence: RetentionPointEvidence, now: number): boolean {
+function isVerifiedGoodRoot(
+  evidence: RetentionPointEvidence,
+  storage: RetentionStorageEvidence,
+  activeRepositoryId: string | null,
+  now: number,
+): boolean {
   const point = evidence.point;
   return point.kind === 'root'
-    && point.snapshotId !== null
     && point.completedAt !== null
     && point.completedAt <= now + CLOCK_SKEW_TOLERANCE_MS
     && isCompletePoint(point)
+    && retentionRestoreEligibility(evidence, storage, activeRepositoryId).usable
     && verificationOf(evidence)?.result === 'verified';
 }
 
@@ -238,7 +272,7 @@ function lastVerifiedGoodRoot(
     ? storage.points
     : storage.points.filter((evidence) => evidence.point.repositoryId === activeRepositoryId);
   const verified = inScope
-    .filter((evidence) => isVerifiedGoodRoot(evidence, now))
+    .filter((evidence) => isVerifiedGoodRoot(evidence, storage, activeRepositoryId, now))
     .sort((a, b) => newestFirst(a.point, b.point));
   const current = verified.find((evidence) => evidence.point.storageId === storage.currentStorageId);
   return current ?? verified[0] ?? null;
@@ -252,6 +286,7 @@ function lastVerifiedGoodRoot(
  */
 function evidenceReasons(
   evidence: RetentionPointEvidence,
+  storage: RetentionStorageEvidence,
   input: RetentionEvaluationInput,
 ): RetentionKeepReason[] {
   const point = evidence.point;
@@ -261,12 +296,21 @@ function evidenceReasons(
   const reasons: RetentionKeepReason[] = [];
   if (point.status === 'partial' || !isCompletePoint(point)) {
     reasons.push('partial_capture');
-  } else if (!point.snapshotId || point.completedAt === null) {
-    // The record is missing the evidence needed to place the point in time.
-    // There is nothing further to check, so the missing record is the fact.
-    return ['evidence_inconsistent'];
   }
-  if (point.completedAt !== null && point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) {
+  const restore = retentionRestoreEligibility(evidence, storage, input.activeRepositoryId);
+  if (!restore.usable
+    && (restore.reason === 'snapshot_missing' || restore.reason === 'storage_missing' || restore.reason === 'point_missing')) {
+    // The identity or snapshot the restore path needs is missing. That is the
+    // fact that makes the evidence unusable, so no check result is claimed on
+    // top of it.
+    reasons.push('evidence_inconsistent');
+    return reasons;
+  }
+  if (point.completedAt === null) {
+    reasons.push('evidence_inconsistent');
+    return reasons;
+  }
+  if (point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) {
     reasons.push('evidence_inconsistent');
   }
   // A verification that exists and is not "verified" is evidence the point may
@@ -283,6 +327,7 @@ function evidenceReasons(
 
 function persistentReasons(
   evidence: RetentionPointEvidence,
+  storage: RetentionStorageEvidence,
   input: RetentionEvaluationInput,
   lastGood: RetentionPointEvidence | null,
 ): RetentionKeepReason[] {
@@ -293,7 +338,7 @@ function persistentReasons(
   if (lastGood?.point.id === point.id) reasons.push('last_verified_good_root');
   // Protection does not hide a bad check or a completion the evaluator rejected.
   // The reason list is the contract an administrator reviews before an execution.
-  reasons.push(...evidenceReasons(evidence, input));
+  reasons.push(...evidenceReasons(evidence, storage, input));
   if (input.activeRepositoryId === null || point.repositoryId !== input.activeRepositoryId) {
     reasons.push('inactive_repository');
   }
@@ -310,7 +355,7 @@ function evaluateStoragePoint(
 ): RetentionPointPlan {
   const point = evidence.point;
   const latest = verificationOf(evidence);
-  const reasons: RetentionPlanReason[] = persistentReasons(evidence, input, lastGood);
+  const reasons: RetentionPlanReason[] = persistentReasons(evidence, storage, input, lastGood);
   const ageMs = point.completedAt === null ? null : input.now - point.completedAt;
 
   if (reasons.length === 0) {
@@ -363,7 +408,7 @@ export function evaluateRetentionPlan(input: RetentionEvaluationInput): Retentio
     const ranks = new Map<string, number>();
     for (const kind of ['root', 'path'] as const) {
       scoped
-        .filter((evidence) => evidence.point.kind === kind && isRankEligible(evidence, input.now))
+        .filter((evidence) => evidence.point.kind === kind && isRankEligible(evidence, storage, input))
         .sort((a, b) => newestFirst(a.point, b.point))
         .forEach((evidence, index) => ranks.set(evidence.point.id, index + 1));
     }

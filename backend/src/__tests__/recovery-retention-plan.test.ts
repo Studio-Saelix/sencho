@@ -95,12 +95,14 @@ function makeStorage(
   points: RetentionPointEvidence[],
   overrides: Partial<RetentionStorageEvidence> = {},
 ): RetentionStorageEvidence {
+  const currentStorageId = overrides.currentStorageId ?? 'storage-g1';
   return {
     storageKey: 'storage-key',
     kind: 'named_volume',
     locator: 'data',
-    currentStorageId: 'storage-g1',
+    currentStorageId,
     currentGeneration: 1,
+    storageIds: [...new Set([currentStorageId, ...points.map((evidence) => evidence.point.storageId)])],
     points,
     ...overrides,
   };
@@ -384,6 +386,139 @@ describe('trusted evidence and count ranks', () => {
   });
 });
 
+describe('restore usability and count ranks', () => {
+  const freshRoots = (count: number) => Array.from({ length: count }, (_, index) => makePoint({
+    completedAt: NOW - (index + 1) * DAY,
+  }));
+
+  it('does not let a blank snapshot id consume a rank or take the last-good label', () => {
+    const fresh = freshRoots(10);
+    const blankRoot = makePoint({ snapshotId: '', completedAt: NOW - 30 * 60 * 1000 });
+    const rootStorage = pointPlan([makeStorage([
+      ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+      makeEvidence(blankRoot, { verifications: [verified(blankRoot)] }),
+    ])]);
+    expect(byId(rootStorage, blankRoot.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['evidence_inconsistent'],
+      rank: null,
+    });
+    expect(byId(rootStorage, blankRoot.id).reasons).not.toContain('last_verified_good_root');
+    for (const [index, point] of fresh.entries()) {
+      expect(byId(rootStorage, point.id).rank).toBe(index + 1);
+      expect(byId(rootStorage, point.id).decision).toBe('keep');
+    }
+    expect(rootStorage.points.filter((entry) => entry.decision === 'remove')).toHaveLength(0);
+
+    const freshPaths = Array.from({ length: PATH_POINT_MAX_COUNT }, (_, index) => makePoint({
+      kind: 'path',
+      pathScope: `uploads/${index}`,
+      completedAt: NOW - DAY - index * 1000,
+    }));
+    const blankPath = makePoint({
+      kind: 'path',
+      pathScope: 'uploads/blank',
+      snapshotId: '',
+      completedAt: NOW - 30 * 60 * 1000,
+    });
+    const pathStorage = pointPlan([makeStorage([
+      ...freshPaths.map((point) => makeEvidence(point)),
+      makeEvidence(blankPath),
+    ])]);
+    expect(byId(pathStorage, blankPath.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['evidence_inconsistent'],
+      rank: null,
+    });
+    expect(freshPaths.every(
+      (point, index) => byId(pathStorage, point.id).rank === index + 1
+        && byId(pathStorage, point.id).decision === 'keep',
+    )).toBe(true);
+  });
+
+  it('does not let a whitespace snapshot id rank or take the last-good label', () => {
+    const fresh = freshRoots(10);
+    const whitespace = makePoint({ snapshotId: '   ', completedAt: NOW - 30 * 60 * 1000 });
+    const storage = pointPlan([makeStorage([
+      ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+      makeEvidence(whitespace, { verifications: [verified(whitespace)] }),
+    ])]);
+    expect(byId(storage, whitespace.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['evidence_inconsistent'],
+      rank: null,
+    });
+    expect(storage.points.filter((entry) => entry.decision === 'remove')).toHaveLength(0);
+  });
+
+  it('does not let a blank or unknown storage identity consume a count rank', () => {
+    const cases = [
+      { id: '', storageIds: ['storage-g1'] },
+      { id: 'missing-storage', storageIds: ['storage-g1'] },
+    ];
+    for (const testCase of cases) {
+      const fresh = freshRoots(10);
+      const suspect = makePoint({ storageId: testCase.id, completedAt: NOW - 30 * 60 * 1000 });
+      const storage = pointPlan([makeStorage([
+        ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+        makeEvidence(suspect, { verifications: [verified(suspect)] }),
+      ], { storageIds: testCase.storageIds })]);
+      expect(byId(storage, suspect.id)).toMatchObject({
+        decision: 'keep',
+        reasons: ['evidence_inconsistent'],
+        rank: null,
+      });
+      for (const [index, point] of fresh.entries()) {
+        expect(byId(storage, point.id).rank).toBe(index + 1);
+      }
+      expect(storage.points.filter((entry) => entry.decision === 'remove')).toHaveLength(0);
+    }
+  });
+
+  it('does not let a blank point id consume a count rank or be last good', () => {
+    const fresh = freshRoots(10);
+    const blankId = makePoint({ id: '', completedAt: NOW - 30 * 60 * 1000 });
+    const storage = pointPlan([makeStorage([
+      ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+      makeEvidence(blankId, { verifications: [verified(blankId)] }),
+    ])]);
+    expect(byId(storage, '')).toMatchObject({
+      decision: 'keep',
+      reasons: ['evidence_inconsistent'],
+      rank: null,
+    });
+    expect(storage.points.filter((entry) => entry.decision === 'remove')).toHaveLength(0);
+  });
+
+  it('keeps the real verified root and not a blank snapshot root under a zero policy', () => {
+    const real = makePoint({ completedAt: NOW - 40 * DAY });
+    const blank = makePoint({ snapshotId: '', completedAt: NOW - 39 * DAY });
+    const result = evaluateRetentionPlan({
+      now: NOW,
+      activeRepositoryId: ACTIVE_REPO,
+      storages: [makeStorage([
+        makeEvidence(real, { verifications: [verified(real)] }),
+        makeEvidence(blank, { verifications: [verified(blank)] }),
+      ])],
+      policy: {
+        version: 2,
+        pathPoints: { maxAgeMs: 0, maxCount: 0 },
+        rootPoints: { maxAgeMs: 0, maxCount: 0 },
+      },
+    });
+    const points = result.storages[0].points;
+    expect(points.find((entry) => entry.pointId === real.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['last_verified_good_root'],
+    });
+    expect(points.find((entry) => entry.pointId === blank.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['evidence_inconsistent'],
+      rank: null,
+    });
+  });
+});
+
 describe('unknown and partial evidence', () => {
   const anchor = () => makePoint({ completedAt: NOW - DAY });
 
@@ -644,6 +779,17 @@ describe('repository and determinism', () => {
     expect(result.storages[0].points[0]).toMatchObject({ decision: 'keep' });
     expect(result.storages[0].points[0].reasons).toContain('inactive_repository');
     expect(result.warnings).toEqual(['No active repository is recorded, so every point is kept.']);
+  });
+
+  it('does not label a last good root when no active repository is recorded', () => {
+    const point = makePoint({ completedAt: NOW - 40 * DAY });
+    const result = plan(
+      [makeStorage([makeEvidence(point, { verifications: [verified(point)] })])],
+      { activeRepositoryId: null },
+    );
+    expect(result.storages[0].points[0].decision).toBe('keep');
+    expect(result.storages[0].points[0].reasons).not.toContain('last_verified_good_root');
+    expect(result.storages[0].points[0].reasons).toContain('inactive_repository');
   });
 
   it('produces the same plan for the same evidence in any input order', () => {
@@ -967,6 +1113,51 @@ describe('stored evidence', () => {
     } finally {
       mutable.prepare = originalPrepare;
     }
+  });
+
+  it('keeps a stored point with a blank snapshot id out of the ranks and the last-good label', async () => {
+    const repo = await createRepository(`retention_blank_repo_${++fixture}`);
+    repos.RecoveryRepositoryStore.getInstance().setActive(repo.id);
+    const storage = await observeStorage(repo);
+    const real = finishPoint(beginPoint(storage, repo));
+    const blankId = randomUUID();
+    const db = recoveryDbModule.recoveryDb();
+    db.prepare(`
+      INSERT INTO recovery_points
+        (id, schema_version, storage_id, storage_generation, kind, path_scope, repository_id,
+         snapshot_id, status, consistency, capture_json, exclusions_json, trigger_kind, actor,
+         source_operation_id, source_node_key, engine_id, capability_version, started_at,
+         completed_at, failure_class)
+      VALUES (?, 1, ?, ?, 'root', NULL, ?, '', 'succeeded', 'unknown', ?, '[]', 'manual', 'admin',
+              ?, ?, 'retention-engine', 1, ?, ?, NULL)
+    `).run(
+      blankId,
+      storage.id,
+      storage.generation,
+      repo.id,
+      JSON.stringify({ fileCount: 1, byteCount: 1, skippedCount: 0 }),
+      `retention-op-blank-${fixture}`,
+      ENGINE,
+      NOW - 39 * DAY,
+      NOW - 2 * DAY,
+    );
+    // A repository check includes a row whose snapshot id is blank because the
+    // schema only requires a non-null string. The evaluator has to reject it.
+    verifyRepository(repo.id);
+
+    const result = retentionPlan.buildRetentionPlan({ now: NOW });
+    const points = result.storages.find((entry) => entry.storageKey === storage.storageKey)!.points;
+    expect(points.find((entry) => entry.pointId === blankId)).toMatchObject({
+      decision: 'keep',
+      reasons: ['evidence_inconsistent'],
+      rank: null,
+    });
+    expect(points.find((entry) => entry.pointId === blankId)!.reasons)
+      .not.toContain('last_verified_good_root');
+    expect(points.find((entry) => entry.pointId === real.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['last_verified_good_root'],
+    });
   });
 
   it('re-evaluates after a hold arrives, so a stale preview cannot authorize removal', async () => {

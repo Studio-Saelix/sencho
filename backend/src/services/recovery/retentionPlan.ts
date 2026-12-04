@@ -186,6 +186,7 @@ function readEvidence(): EvidenceSnapshot {
         storageKey,
         kind: current.kind,
         locator: current.locator,
+        storageIds: rows.map((row) => row.id),
         currentStorageId: current.id,
         currentGeneration: current.generation,
         points: evidencePoints,

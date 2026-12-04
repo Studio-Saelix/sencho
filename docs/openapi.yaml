@@ -2486,7 +2486,7 @@ components:
             enum: [held, referenced, last_verified_good_root, pending_capture, partial_capture, failed_capture, completion_unknown, integrity_unverified, integrity_mismatch, evidence_inconsistent, inactive_repository, within_retention, over_age_limit, over_count_limit]
         rank:
           type: ["integer", "null"]
-          description: 1-based position among snapshot-bearing points of this kind, newest first. Null without a snapshot.
+          description: 1-based position among trusted points of this kind on that storage, newest first. Null when the point is not rank eligible.
         holds:
           type: array
           items:

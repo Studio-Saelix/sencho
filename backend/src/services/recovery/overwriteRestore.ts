@@ -23,6 +23,7 @@ import {
 import { createLabelledVolume, removeLabelledVolume } from './restoreTargets';
 import { HELPER_LABEL_RESTORE_INTENT } from './restic/helperRunner';
 import { RESTIC_ENGINE_ID } from './restic/ResticEngine';
+import { pointRestoreEligibility } from './pointEligibility';
 import { StorageIdentityStore } from './storageIdentity';
 import {
   describeIneligible,
@@ -271,9 +272,27 @@ function describeNestedWorkDirs(paths: readonly string[]): string {
 function requirePoint(deps: OverwriteDeps, pointId: string): TargetObservation["point"] {
   const point = deps.points.get(pointId);
   if (!point) throw new RecoveryError('invalid_request');
-  if (point.status !== 'succeeded' && point.status !== 'partial') throw new RecoveryError('invalid_request');
-  if (!point.snapshotId) throw new RecoveryError('invalid_request');
-  return point as FulfilledPoint;
+  const storage = StorageIdentityStore.getInstance().getById(point.storageId);
+  const repository = deps.repositories.get(point.repositoryId);
+  const eligibility = pointRestoreEligibility({
+    point,
+    storage,
+    repository: repository
+      ? { id: repository.id, active: deps.repositories.getActive()?.id === repository.id }
+      : null,
+  });
+  if (!eligibility.usable) {
+    if (eligibility.reason === 'storage_missing') throw new RecoveryError('identity_unknown');
+    if (eligibility.reason === 'repository_missing') throw new RecoveryError('repository_unavailable');
+    if (eligibility.reason === 'repository_replaced') {
+      throw new RecoveryError('repository_unavailable', {
+        reason: 'repository_replaced',
+        detail: 'This point is in a recovery repository that has been replaced, and it can no longer be restored here.',
+      });
+    }
+    throw new RecoveryError('invalid_request');
+  }
+  return eligibility.point;
 }
 
 function requireStorage(deps: OverwriteDeps, point: FulfilledPoint): StorageIdentity {
