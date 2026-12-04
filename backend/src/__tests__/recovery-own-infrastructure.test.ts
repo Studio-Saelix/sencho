@@ -15,7 +15,7 @@ import SelfIdentityService from '../services/SelfIdentityService';
 import { classifyDie } from '../services/ContainerLifecycleClassifier';
 
 /** A daemon with one recovery repository volume, one spare volume and no containers. */
-function fakeDocker(volumes: string[], images: Array<{ Id: string; RepoTags?: string[] }> = []) {
+function fakeDocker(volumes: string[], images: Array<{ Id: string; RepoTags?: string[]; Labels?: Record<string, string> }> = []) {
   const removed: string[] = [];
   const removedImages: string[] = [];
   const createdAt = new Date().toISOString();
@@ -152,6 +152,75 @@ describe('prune paths', () => {
     const fake = fakeDocker([], [{ Id: helperId, RepoTags: ['sencho/sencho-recovery-helper@sha256:' + 'a'.repeat(64)] }]);
     useDocker(fake.docker);
     await DockerController.getInstance(1).pruneSystem('images', undefined, () => false);
+    expect(fake.removedImages).toEqual([]);
+  });
+
+  it('never removes the recovery helper image in a dangling prune with no hold predicate', async () => {
+    const helperId = 'sha256:' + 'a'.repeat(64);
+    const otherId = 'sha256:' + 'b'.repeat(64);
+    SelfIdentityService.getInstance().registerRecoveryImage(helperId);
+    const fake = fakeDocker([], [
+      { Id: helperId, RepoTags: [] },
+      { Id: otherId, RepoTags: [] },
+    ]);
+    useDocker(fake.docker);
+
+    const result = await DockerController.getInstance(1).pruneDanglingImages();
+
+    // The helper is dangling and unreferenced, exactly what a prune removes;
+    // the registration is the only thing that keeps it.
+    expect(fake.removedImages).toEqual([otherId]);
+    expect(result.success).toBe(true);
+  });
+
+  it('keeps a labelled helper image before its id was ever registered', async () => {
+    const helperId = 'sha256:' + 'c'.repeat(64);
+    const fake = fakeDocker([], [{
+      Id: helperId,
+      RepoTags: [],
+      Labels: { 'dev.sencho.recovery.helper': '1' },
+    }]);
+    useDocker(fake.docker);
+
+    await DockerController.getInstance(1).pruneDanglingImages();
+
+    // Registration is best effort and can fail after a pull. The durable image
+    // label is the guard that does not depend on it.
+    expect(fake.removedImages).toEqual([]);
+  });
+
+  it('revalidates a dangling candidate that became tagged before removal', async () => {
+    const imageId = 'sha256:' + 'd'.repeat(64);
+    const fake = fakeDocker([], [{ Id: imageId, RepoTags: [] }]);
+    const base = fake.docker as unknown as { listImages: () => Promise<unknown> };
+    let listed = 0;
+    base.listImages = async () => {
+      listed += 1;
+      return [{ Id: imageId, RepoTags: listed === 1 ? [] : ['app:latest'], Containers: 0 }];
+    };
+    useDocker(fake.docker);
+
+    await DockerController.getInstance(1).pruneDanglingImages();
+
+    // The candidate was dangling when listed and tagged by the time removal
+    // started. A forced removal would strip the new tag.
+    expect(fake.removedImages).toEqual([]);
+  });
+
+  it('keeps a labelled helper image in a managed image prune', async () => {
+    const helperId = 'sha256:' + 'e'.repeat(64);
+    const fake = fakeDocker([], [{
+      Id: helperId,
+      RepoTags: ['sencho/sencho-recovery-helper@sha256:' + 'e'.repeat(64)],
+      Labels: {
+        'dev.sencho.recovery.helper': '1',
+        'com.docker.compose.project': 'stack-dir',
+      },
+    }]);
+    useDocker(fake.docker);
+
+    await DockerController.getInstance(1).pruneManagedOnly('images', ['stack-dir'], undefined);
+
     expect(fake.removedImages).toEqual([]);
   });
 

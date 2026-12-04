@@ -63,9 +63,12 @@ describe('buildSelfUpdateComposeCmd', () => {
   it('appends a success-guarded dangling-image prune when pruneOnUpdate is true', () => {
     const cmd = buildSelfUpdateComposeCmd(fFlags, 'sencho', stderrTmp, errorFile, true);
     expect(cmd).toContain('if [ $ec -eq 0 ]; then docker image prune -f');
+    // The digest-pulled recovery helper is untagged, so a bare prune would
+    // remove it. The label filter keeps the only program that can read points.
+    expect(cmd).toContain("--filter 'label!=dev.sencho.recovery.helper'");
     // The prune suppresses its own output and `|| true` so it can never alter
     // the helper exit code; the command still ends on exit $ec.
-    expect(cmd).toContain('docker image prune -f >/dev/null 2>&1 || true');
+    expect(cmd).toContain("docker image prune -f --filter 'label!=dev.sencho.recovery.helper' >/dev/null 2>&1 || true");
     expect(cmd.trim().endsWith('exit $ec')).toBe(true);
     // Order matters: the prune must run after $ec is captured and after the
     // error-file write, or it could shadow the recreate's exit code / clobber
