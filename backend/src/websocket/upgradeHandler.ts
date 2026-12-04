@@ -287,7 +287,7 @@ export function attachUpgrade(
       const pathname = parsedUrl.pathname;
 
       // A user session is not a node credential. A relayed upgrade carries the
-      // forwarding hub's actor role (or another machine header), and honoring
+      // forwarding hub's actor role or scoped permission evidence, and honoring
       // the session's own role there would let it act with more than the role
       // that was forwarded. An upgrade that names a node is still being handled
       // by its own hub, which resolves and overwrites those headers first.

@@ -62,6 +62,8 @@ export interface ImageUpdateFactsOptions {
      * would pull. Meaningful only with `detection`.
      */
     probeAll?: boolean;
+    /** Report a refused stored deploy spec as its own model code. */
+    refusal?: boolean;
 }
 
 const COMPOSE_PROJECT_LABEL = 'com.docker.compose.project';
@@ -115,15 +117,21 @@ export class ImageUpdateFactsService {
     private async readLocalWithLabels(
         nodeId: number,
         stackName: string,
+        options: { refusal?: boolean } = {},
     ): Promise<{ bound: ImageUpdateBoundFacts; labels: SenchoLabelResolution | null; directives: DetectionDirectives }> {
         const node = NodeRegistry.getInstance().getNode(nodeId);
         if (!node || node.type !== 'local') {
             throw new ImageUpdateFactsError('IMAGE_UPDATE_FACTS_NOT_FOUND', 404, 'Local node not found');
         }
-        const { model, labels } = await readEffectiveStackFacts(nodeId, stackName);
+        const { model, labels, stackInputRefusal } = await readEffectiveStackFacts(nodeId, stackName);
         if (!model.renderable) {
+            // A hub that asked for it gets the stack-property refusal as its own
+            // code, so it can answer a 4xx instead of treating it as a render
+            // fault. An older hub never asks, so it keeps the generic code and
+            // the response shape its strict parser already accepts.
+            const code = stackInputRefusal && options.refusal ? 'stack_input_refused' as const : model.code;
             return {
-                bound: { model: { renderable: false, code: model.code, error: model.error }, services: [], images: [] },
+                bound: { model: { renderable: false, code, error: model.error }, services: [], images: [] },
                 labels: null,
                 directives: NO_DETECTION_DIRECTIVES,
             };
@@ -183,7 +191,11 @@ export class ImageUpdateFactsService {
         requestNonce: string,
         options: ImageUpdateFactsOptions = {},
     ): Promise<ImageUpdateStackFacts> {
-        const { bound, labels, directives } = await this.readLocalWithLabels(nodeId, stackName);
+        const { bound, labels, directives } = await this.readLocalWithLabels(
+            nodeId,
+            stackName,
+            { refusal: options.refusal === true },
+        );
         const observationRevision = this.nextRevision();
         const factsHash = hashImageUpdateFacts(bound);
         const unchecked = options.detection && !options.probeAll

@@ -48,7 +48,7 @@ describe('authMiddleware - distributed license headers', () => {
 
   it('ignores tier headers for user session tokens', async () => {
     const token = signToken({ username: TEST_USERNAME, role: 'admin' });
-    // A tier header is not a user action: a user session uses the local license.
+    // Even with a tier header set, a user session should use the local license (community)
     const res = await request(app)
       .get(PAID_ROUTE)
       .set('Authorization', `Bearer ${token}`)

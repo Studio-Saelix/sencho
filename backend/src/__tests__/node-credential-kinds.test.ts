@@ -20,6 +20,7 @@ import {
   PROXY_HUB_NODE_ID_HEADER,
   PROXY_HUB_NODE_NAME_HEADER,
   PROXY_ROLE_HEADER,
+  PROXY_SCOPED_NODE_ACTIONS_HEADER,
   PROXY_SCOPED_STACK_ACTIONS_HEADER,
   PROXY_SCOPED_STACK_NAME_HEADER,
   PROXY_TIER_HEADER,
@@ -240,6 +241,14 @@ describe('a receiving node and a user session credential', () => {
     const res = await direct('get', READ, receiverUserSession, {
       [PROXY_SCOPED_STACK_NAME_HEADER]: 'web',
       [PROXY_SCOPED_STACK_ACTIONS_HEADER]: 'stack:deploy',
+    });
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/node token|API token/i);
+  });
+
+  it('refuses a user session that carries only scoped node actions evidence', async () => {
+    const res = await direct('get', READ, receiverUserSession, {
+      [PROXY_SCOPED_NODE_ACTIONS_HEADER]: 'node:read',
     });
     expect(res.status).toBe(403);
     expect(res.body.error).toMatch(/node token|API token/i);

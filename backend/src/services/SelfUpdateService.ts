@@ -17,6 +17,7 @@ import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './D
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
+import { RECOVERY_HELPER_IMAGE_PRUNE_FILTER } from '../helpers/recoveryHelperImage';
 import {
   ENDPOINT_PROVIDER_HELPER_MAX_LIFETIME_MS,
   ENDPOINT_PROVIDER_LAUNCH_TIMEOUT_MS,
@@ -219,7 +220,7 @@ export function buildSelfUpdateComposeCmd(
     'ec=$?',
     `if [ $ec -ne 0 ]; then { echo "exit=$ec"; cat ${stderrTmp}; } > ${errorFile} 2>/dev/null; fi`,
     ...(pruneOnUpdate
-      ? [`if [ $ec -eq 0 ]; then docker image prune -f >/dev/null 2>&1 || true; fi`]
+      ? [`if [ $ec -eq 0 ]; then docker image prune -f --filter ${shQuote(RECOVERY_HELPER_IMAGE_PRUNE_FILTER)} >/dev/null 2>&1 || true; fi`]
       : []),
     ...(successMarkerFile
       ? [`if [ $ec -eq 0 ]; then printf %s ${shQuote(successMarkerContent)} > ${shQuote(successMarkerFile)}; fi`]

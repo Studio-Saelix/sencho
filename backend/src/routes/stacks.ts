@@ -123,6 +123,7 @@ import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '
 import { isDataRestoreFenceError, DATA_RESTORE_FENCE_CODE } from '../helpers/dataRestoreFenceError';
 import type { FsWorkLease } from '../services/recovery/restoreFence';
 import { RECOVERY_VOLUME_PROTECTED_CODE, sendIfRecoveryVolumeProtected } from '../helpers/recoveryVolumeGuard';
+import { withStackComposeLock } from '../helpers/stackComposeLock';
 import { SECRET_VOLUME_PROTECTED_CODE, isSecretVolumeProtectedError, sendIfSecretVolumeProtected } from '../helpers/secretVolume';
 import { getActiveCapabilities, STACK_DOWN_REMOVE_VOLUMES_CAPABILITY, SERVICE_SCOPED_UPDATE_CAPABILITY } from '../services/CapabilityRegistry';
 import { ServiceUpdateRecoveryService } from '../services/ServiceUpdateRecoveryService';
@@ -1319,7 +1320,12 @@ stacksRouter.put('/:stackName/project-env-files', async (req: Request, res: Resp
       deduped.push(file);
     }
 
-    DatabaseService.getInstance().setStackProjectEnvFiles(req.nodeId, stackName, deduped);
+    // The selection decides which env files a guarded Compose render and the
+    // command that follows it load. Take the same stack lock so a change cannot
+    // land between the two reads of a down that is already running.
+    await withStackComposeLock(req.nodeId, stackName, async () => {
+      DatabaseService.getInstance().setStackProjectEnvFiles(req.nodeId, stackName, deduped);
+    });
     res.json({ envFiles: deduped });
   } catch (error) {
     console.error('[Stacks] Failed to save project env files:', error);

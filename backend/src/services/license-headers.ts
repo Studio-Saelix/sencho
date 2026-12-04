@@ -47,6 +47,29 @@ export const PROXY_SCOPED_STACK_NAME_HEADER = 'x-sencho-scoped-stack-name';
 export const PROXY_SCOPED_STACK_ACTIONS_HEADER = 'x-sencho-scoped-stack-actions';
 
 /**
+ * Node-scoped RBAC evidence for Proxy/Pilot hops: the comma-separated stack and
+ * node actions that the caller's role assignments on the target node confer.
+ * The hub strips any client value and sets its own. A node reads it only under
+ * machine auth, and only when the role header of the same request carries
+ * NODE_EVIDENCE_ROLE_MARKER.
+ */
+export const PROXY_SCOPED_NODE_ACTIONS_HEADER = 'x-sencho-scoped-node-actions';
+
+/**
+ * Appended to the role on PROXY_ROLE_HEADER when the sending instance set the
+ * node actions header. The sender writes the role header itself on every hop, so
+ * the marker ties the evidence to that sender. A node that does not know the
+ * marker reads the value as an unrecognised role, which is read-only.
+ */
+export const NODE_EVIDENCE_ROLE_MARKER = ';node-evidence';
+
+/** The role a forwarding instance named, and whether it marked node evidence. */
+export function splitProxyRoleHeader(value: string | undefined): { role: string | undefined; carriesNodeEvidence: boolean } {
+  if (!value?.endsWith(NODE_EVIDENCE_ROLE_MARKER)) return { role: value, carriesNodeEvidence: false };
+  return { role: value.slice(0, -NODE_EVIDENCE_ROLE_MARKER.length), carriesNodeEvidence: true };
+}
+
+/**
  * The hub's own record of the node a proxied request is for. A remote instance
  * numbers its nodes from one and names itself `Local`, so a response that names
  * "this node" (the overwrite preview) would otherwise tell a hub operator that the
@@ -106,6 +129,7 @@ const RELAYED_ACTOR_HEADERS = [
   PROXY_ROLE_HEADER,
   PROXY_SCOPED_STACK_NAME_HEADER,
   PROXY_SCOPED_STACK_ACTIONS_HEADER,
+  PROXY_SCOPED_NODE_ACTIONS_HEADER,
 ] as const;
 
 /** Whether a request carries authority the hub relayed for a user. */

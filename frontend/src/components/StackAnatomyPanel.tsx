@@ -119,6 +119,7 @@ export default function StackAnatomyPanel({
   const envVarCount = envKeys.size;
 
   const { hasCapability, activeNode } = useNodes();
+  const activeNodeId = activeNode?.id;
   const doctorEnabled = hasCapability('compose-doctor');
   const networkingEnabled = hasCapability('compose-networking');
   const storageEnabled = hasCapability('compose-storage');
@@ -131,7 +132,30 @@ export default function StackAnatomyPanel({
   // and its doc-drift reflect every override file. Null for single-file / non-git
   // stacks and whenever the render is unavailable, where the root-only parse stands.
   const [effectiveAnatomy, setEffectiveAnatomy] = useState<({ stack: string } & EffectiveAnatomyFacts) | null>(null);
-  const [updatePreview, setUpdatePreview] = useState<UpdatePreview | null>(null);
+  // The preview and its failure reason are stored with the node and stack they
+  // describe. A node or stack switch hides the prior identity immediately, even
+  // while its replacement is still loading, so another node's update can never
+  // drive this node's Apply action.
+  const [updatePreviewRead, setUpdatePreviewRead] = useState<{
+    nodeId: number | undefined;
+    stackName: string;
+    preview: UpdatePreview | null;
+  } | null>(null);
+  const [updatePreviewErrorRead, setUpdatePreviewErrorRead] = useState<{
+    nodeId: number | undefined;
+    stackName: string;
+    error: string;
+  } | null>(null);
+  const updatePreview = updatePreviewRead !== null
+    && updatePreviewRead.nodeId === activeNodeId
+    && updatePreviewRead.stackName === stackName
+    ? updatePreviewRead.preview
+    : null;
+  const updatePreviewError = updatePreviewErrorRead !== null
+    && updatePreviewErrorRead.nodeId === activeNodeId
+    && updatePreviewErrorRead.stackName === stackName
+    ? updatePreviewErrorRead.error
+    : null;
   // Last preflight severity, used only to dot the Doctor tab. Radix mounts the
   // active tab content lazily, so the badge cannot come from PreflightPanel; the
   // parent reads the stored run once per stack/node change.
@@ -269,52 +293,81 @@ export default function StackAnatomyPanel({
     let cancelled = false;
     const run = async () => {
       try {
-        const result = await fetchUpdatePreview(stackName);
+        const result = await fetchUpdatePreview(stackName, { nodeId: activeNodeId });
         if (cancelled) return;
         if (result.ok && result.preview) {
-          setUpdatePreview(result.preview as UpdatePreview);
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: result.preview as UpdatePreview });
+          setUpdatePreviewErrorRead(null);
         } else {
-          setUpdatePreview(null);
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: null });
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: result.error ?? 'Sencho could not compute the update preview for this stack.',
+          });
         }
       } catch (err) {
         console.error('[StackAnatomyPanel] update-preview load failed', err);
-        if (!cancelled) setUpdatePreview(null);
+        if (!cancelled) {
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: null });
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: 'Sencho could not reach the node to check for updates.',
+          });
+        }
       }
     };
     void run();
     return () => { cancelled = true; };
-  }, [stackName]);
+  }, [stackName, activeNodeId]);
 
   // When an apply for the current stack finishes (applying true -> false on the same
   // stackName), re-check the preview: a landed update clears has_update so the banner
   // unmounts; if it did not land, or the re-check itself fails, the banner stays.
   // Tracking stackName alongside applying avoids treating a stack switch made while the
   // first stack is still applying as a completion for the newly selected stack.
-  const prevApplyRef = useRef({ applying, stackName });
+  const prevApplyRef = useRef({ applying, stackName, nodeId: activeNodeId });
   useEffect(() => {
     const prev = prevApplyRef.current;
-    const finishedApplying = prev.applying && !applying && prev.stackName === stackName;
-    prevApplyRef.current = { applying, stackName };
+    const finishedApplying = prev.applying && !applying
+      && prev.stackName === stackName && prev.nodeId === activeNodeId;
+    prevApplyRef.current = { applying, stackName, nodeId: activeNodeId };
     if (!finishedApplying) return;
     let cancelled = false;
     const run = async () => {
       try {
-        const result = await fetchUpdatePreview(stackName);
+        const result = await fetchUpdatePreview(stackName, { nodeId: activeNodeId });
         if (cancelled) return;
         if (!result.ok) {
-          // Re-check failed: keep the banner already shown rather than hiding a
-          // possibly-still-pending update. The apply action reports its own outcome.
+          // Keep the last preview as stale evidence and say why it could not be
+          // refreshed. The apply action reports its own outcome separately.
           console.error(`[StackAnatomyPanel] update-preview re-check returned ${result.status}; keeping the existing banner`);
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: result.error ?? 'Sencho could not compute the update preview for this stack.',
+          });
           return;
         }
-        if (!cancelled && result.preview) setUpdatePreview(result.preview as UpdatePreview);
+        if (!cancelled && result.preview) {
+          setUpdatePreviewRead({ nodeId: activeNodeId, stackName, preview: result.preview as UpdatePreview });
+          setUpdatePreviewErrorRead(null);
+        }
       } catch (err) {
         console.error('[StackAnatomyPanel] update-preview re-check failed:', err);
+        if (!cancelled) {
+          setUpdatePreviewErrorRead({
+            nodeId: activeNodeId,
+            stackName,
+            error: 'Sencho could not reach the node to check for updates.',
+          });
+        }
       }
     };
     void run();
     return () => { cancelled = true; };
-  }, [applying, stackName]);
+  }, [applying, stackName, activeNodeId]);
 
   const networkName = anatomy && anatomy.networks.length > 0
     ? anatomy.networks[0]
@@ -685,6 +738,19 @@ export default function StackAnatomyPanel({
               </button>
             </Row>
           </>
+        )}
+        {updatePreviewError && (
+          <div
+            data-testid="update-preview-error-banner"
+            className="mt-3 mb-3 rounded-lg border border-warning/40 bg-warning/[0.06] p-3 text-warning"
+            role="status"
+          >
+            <div className="font-mono text-xs uppercase tracking-wide">Update check unavailable</div>
+            <div className="mt-1 font-mono text-xs text-foreground/80 leading-relaxed">
+              {updatePreviewError}
+              {updatePreview && ' The last result is still shown and may be stale.'}
+            </div>
+          </div>
         )}
         {showCheckStatusBanner && updatePreview && (
           <div

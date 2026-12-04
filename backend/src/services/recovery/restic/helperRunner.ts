@@ -6,6 +6,7 @@ import type { ContentChunkSink, RecoveryErrorClass } from '../types';
 import { RecoveryError } from '../redaction';
 import { RECOVERY_HELPER_PROBE_PATH, RECOVERY_HELPER_RESTIC_PATH } from './helperImage';
 import { ProvenHostRoot, UnprovenHostPath, type HelperMountSource } from '../hostRoots';
+import { RECOVERY_HELPER_IMAGE_LABEL } from '../../../helpers/recoveryHelperImage';
 
 /**
  * How a recovery helper runs, and nothing else.
@@ -27,7 +28,7 @@ import { ProvenHostRoot, UnprovenHostPath, type HelperMountSource } from '../hos
  * let the event pipeline tell a helper exit from a workload crash.
  */
 
-export const HELPER_LABEL_AUTHORITY = 'dev.sencho.recovery.helper';
+export const HELPER_LABEL_AUTHORITY = RECOVERY_HELPER_IMAGE_LABEL;
 export const HELPER_LABEL_EPOCH = 'dev.sencho.recovery.epoch';
 export const HELPER_LABEL_REPOSITORY = 'dev.sencho.recovery.repository';
 export const HELPER_LABEL_RESTORE_INTENT = 'dev.sencho.recovery.restore-intent';

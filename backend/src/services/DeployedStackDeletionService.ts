@@ -13,7 +13,7 @@ import {
   DatabaseService,
   type StackUpdateCleanupPendingRow,
 } from './DatabaseService';
-import { ComposeService } from './ComposeService';
+import { ComposeDownFailedError, ComposeService } from './ComposeService';
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
 import { GitProjectManifestService } from './GitProjectManifestService';
@@ -70,7 +70,7 @@ export type DeleteDeployedStackResult =
   | { ok: true; status: 'deleted' | 'already_absent' }
   | {
       ok: false;
-      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'data_restore' | 'failed';
+      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'data_restore' | 'failed';
       error: string;
       existingAction?: string;
     };
@@ -252,12 +252,23 @@ export class DeployedStackDeletionService {
       }
     }
 
+    const dirProbe = await probeStackDirectory(nodeId, stackName);
+    if (dirProbe.kind === 'error') {
+      return { ok: false, code: 'failed', error: dirProbe.error };
+    }
+    // A stack directory that is already gone has nothing for Compose to tear
+    // down. Its file removal is a no-op and the record still has to settle, so
+    // the physical phase runs but skips the Compose call. The directory being
+    // gone is not evidence that its runtime is: a container can outlive the
+    // files, and retiring the record under it would report a delete that did
+    // not happen.
+    const stackDirAbsent = dirProbe.kind === 'absent';
+    if (stackDirAbsent) {
+      const refusal = await this.absentDirectoryRuntimeRefusal(nodeId, stackName);
+      if (refusal) return { ok: false, code: 'compose_down_failed', error: refusal };
+    }
     let skipPhysical = false;
     if (requiredBlueprintId != null) {
-      const dirProbe = await probeStackDirectory(nodeId, stackName);
-      if (dirProbe.kind === 'error') {
-        return { ok: false, code: 'failed', error: dirProbe.error };
-      }
       if (dirProbe.kind === 'absent') {
         skipPhysical = true;
       } else {
@@ -310,9 +321,11 @@ export class DeployedStackDeletionService {
 
     if (!skipPhysical) {
       try {
-        await ComposeService.getInstance(nodeId).downStack(stackName, {
-          removeVolumes: intent.prune_volumes_requested === 1,
-        });
+        if (!stackDirAbsent) {
+          await ComposeService.getInstance(nodeId).downStack(stackName, {
+            removeVolumes: intent.prune_volumes_requested === 1,
+          });
+        }
       } catch (downErr) {
         // A refusal is not a failed teardown: the stack still runs, so its
         // files and records must stay.
@@ -339,6 +352,17 @@ export class DeployedStackDeletionService {
           db.updateCleanupPendingStatus(intentId, 'cancelled');
           return { ok: false, code: 'data_restore', error: `${downErr.message} Nothing was stopped and the stack's files are untouched.` };
         }
+        // Compose ran and did not finish. Containers or volumes may still be in
+        // place, so volume pruning and file removal must not continue as if the
+        // teardown succeeded. The prepared intent stays retryable.
+        if (downErr instanceof ComposeDownFailedError) {
+          // This attempt is over and nothing was removed. A tombstone left
+          // prepared would block every later create; the stack's files also
+          // remain, so create still refuses an existing stack rather than
+          // overwriting it.
+          db.updateCleanupPendingStatus(intentId, 'cancelled');
+          return { ok: false, code: 'compose_down_failed', error: downErr.message };
+        }
         // Sencho refused to hand the stack's inputs to Compose, so nothing was
         // torn down. With containers still bound to the directory, deleting its
         // files would orphan them with a success response; with none, there is
@@ -355,11 +379,22 @@ export class DeployedStackDeletionService {
             sanitizeForLog(downErr.message),
           );
         } else {
+          // An unexpected teardown error is still an unproven teardown. Refuse
+          // the remaining destructive steps instead of removing files under
+          // containers that may still be running.
           console.warn(
             '[DeployedStackDeletion] Compose down failed or no-op for %s:',
             sanitizeForLog(stackName),
             errorMessageForLog(downErr),
           );
+          db.updateCleanupPendingStatus(intentId, 'cancelled');
+          // The original exception is for the log above, never the response:
+          // Compose stderr can carry environment values and host detail.
+          return {
+            ok: false,
+            code: 'compose_down_failed',
+            error: `Docker Compose down failed for "${stackName}". Some containers or volumes may still be in place.`,
+          };
         }
       }
 
@@ -397,6 +432,32 @@ export class DeployedStackDeletionService {
     const finalized = await this.finalizeLogicalDeletion(input, intentId);
     if (!finalized.ok) return finalized;
     return { ok: true, status: skipPhysical ? 'already_absent' : 'deleted' };
+  }
+
+  /**
+   * A missing stack directory is not evidence that its runtime is gone. Refuse
+   * when any container is still bound to the directory, or when Docker cannot
+   * answer, so a foreground delete and a startup replay take the same check.
+   */
+  private async absentDirectoryRuntimeRefusal(
+    nodeId: number,
+    stackName: string,
+  ): Promise<string | null> {
+    let bound: Array<{ Name: string; State: string }>;
+    try {
+      bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
+    } catch (lookupErr) {
+      console.warn(
+        '[DeployedStackDeletion] Could not list the containers of absent stack %s:',
+        sanitizeForLog(stackName),
+        sanitizeForLog(getErrorMessage(lookupErr, 'unknown')),
+      );
+      return `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`;
+    }
+    if (bound.length === 0) return null;
+    const names = bound.slice(0, 5).map((c) => c.Name).join(', ');
+    const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
+    return `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.`;
   }
 
   /**
@@ -788,6 +849,19 @@ export class DeployedStackDeletionService {
       }
 
       if (!dirExists) {
+        // A prepared intent is written before Compose down, so a crash can leave
+        // one behind while the runtime is still live. Do not retire it on the
+        // directory's absence alone; use the same runtime check as the
+        // foreground delete and keep the intent prepared when it refuses.
+        const runtimeRefusal = await this.absentDirectoryRuntimeRefusal(nodeId, stackName);
+        if (runtimeRefusal) {
+          console.warn(
+            '[DeployedStackDeletion] Startup kept prepared deletion for %s: %s',
+            sanitizeForLog(stackName),
+            sanitizeForLog(runtimeRefusal),
+          );
+          continue;
+        }
         if (!this.commitDeletionReady(intent.id, nodeId, stackName)) {
           console.warn(
             '[DeployedStackDeletion] Startup ready commit failed for %s/%s',
