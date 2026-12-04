@@ -17,7 +17,7 @@ import { ROLE_PERMISSIONS } from '../middleware/permissions';
 import { rejectUpgrade as reject } from './reject';
 import { MESH_REJECT_HEADER } from '../mesh/rejectReason';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
-import { validateApiToken, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
+import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
 import { isDebugEnabled } from '../utils/debug';
 import { HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
 import { remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
@@ -116,7 +116,7 @@ export function remoteWsForwardAllowed(
  * Dispatch order (first match wins):
  *   1. `/api/pilot/tunnel`                  -> handlePilotTunnel (own auth, own wss)
  *   2. shared cookie/Bearer auth + JWT verify (rejects unauthenticated)
- *   3. API token scope gate (read-only / deploy-only restricted to logs + notifications)
+ *   3. API token scope and owner-role gate (everything but logs + notifications needs a full-admin token whose owner is an admin)
  *   4. `/api/mesh/proxy-tunnel`             -> handleMeshProxyTunnel (machine-to-machine: node_proxy or full-admin api_token; bidirectional bridge for both forward and reverse mesh traffic)
  *   5. `/ws/notifications` local           -> handleNotificationsWs
  *   6. remote nodeId path                   -> handleRemoteForwarder
@@ -183,14 +183,21 @@ export function attachUpgrade(
         exp?: number;
       };
       let wsApiTokenScope: string | null = null;
+      let wsApiTokenRole: UserRole | null = null;
       if (looksLikeApiToken(token)) {
         const validation = validateApiToken(token);
         if (!validation.ok) {
           if (isDebugEnabled()) console.log('[Auth:diag] WS API token rejected:', validation.reason);
           return rejectWith(401, 'Unauthorized', 'unauthorized');
         }
+        const principal = resolveApiTokenPrincipal(validation.token);
+        if (!principal.ok) {
+          if (isDebugEnabled()) console.log('[Auth:diag] WS API token rejected:', principal.reason);
+          return rejectWith(401, 'Unauthorized', 'unauthorized');
+        }
         touchApiTokenLastUsed(validation.token);
         wsApiTokenScope = validation.token.scope;
+        wsApiTokenRole = principal.subject.role;
         decoded = { scope: 'api_token' };
       } else {
         const settings = DatabaseService.getInstance().getGlobalSettings();
@@ -289,6 +296,13 @@ export function attachUpgrade(
             return rejectWith(403, 'Forbidden', 'scope');
           }
         }
+      }
+
+      // Logs and notifications are open to any role. Every other socket (exec,
+      // stats, mesh tunnel, and their remote forwards) is admin authority, which
+      // a token holds only while its owner is still an admin.
+      if (wsApiTokenRole && wsApiTokenRole !== 'admin' && !isLogsPath(pathname) && !isNotificationsPath(pathname)) {
+        return rejectWith(403, 'Forbidden', 'scope');
       }
 
       // Mesh proxy-tunnel ingress: a sibling Sencho is dialing this node

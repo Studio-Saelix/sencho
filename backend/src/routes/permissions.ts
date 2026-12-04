@@ -16,9 +16,11 @@ permissionsRouter.get('/me', authMiddleware, (req: Request, res: Response): void
     const globalRole = req.user.role;
     const globalPermissions = ROLE_PERMISSIONS[globalRole] || [];
 
-    // Scoped assignments apply on every tier (mirrors checkPermission).
+    // Scoped assignments apply on every tier, and never to an API token
+    // (mirrors checkPermission).
     const scopedPermissions: Record<string, PermissionAction[]> = {};
-    for (const a of db.getAllRoleAssignments(req.user.userId)) {
+    const assignments = req.user.apiToken ? [] : db.getAllRoleAssignments(req.user.userId);
+    for (const a of assignments) {
       const key = a.resource_type === 'stack'
         ? `stack:${a.node_id}:${a.resource_id}`
         : `node:${a.resource_id}`;

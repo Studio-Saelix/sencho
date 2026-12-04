@@ -1,5 +1,12 @@
 import crypto from 'crypto';
-import { API_TOKEN_SCOPES, DatabaseService, type ApiToken } from '../services/DatabaseService';
+import {
+  API_TOKEN_SCOPES,
+  API_TOKEN_SCOPE_TO_ROLE,
+  DatabaseService,
+  type ApiToken,
+  type UserRole,
+} from '../services/DatabaseService';
+import { narrowerRole, type PermissionSubject } from '../middleware/permissions';
 import { looksLikeApiToken, verifyApiTokenChecksum } from './apiTokenFormat';
 
 /**
@@ -34,6 +41,25 @@ export function validateApiToken(token: string): ApiTokenValidation {
     return { ok: false, reason: 'unknown-scope' };
   }
   return { ok: true, token: apiToken };
+}
+
+export type ApiTokenPrincipal =
+  | { ok: true; subject: PermissionSubject }
+  | { ok: false; reason: 'owner-missing' | 'owner-role' };
+
+/**
+ * Who a validated API token acts as, and with which role. The role is the
+ * narrower of the token scope and the owner's role as it stands now, so a token
+ * never carries more than either. Refused when the owner no longer exists, or
+ * when neither role contains the other. Every transport that accepts a token
+ * resolves it here; callers surface the same 401 as for an invalid token.
+ */
+export function resolveApiTokenPrincipal(token: ApiToken): ApiTokenPrincipal {
+  const owner = DatabaseService.getInstance().getUserById(token.user_id);
+  if (!owner) return { ok: false, reason: 'owner-missing' };
+  const role = narrowerRole(API_TOKEN_SCOPE_TO_ROLE[token.scope], owner.role as UserRole);
+  if (!role) return { ok: false, reason: 'owner-role' };
+  return { ok: true, subject: { username: owner.username, role, userId: owner.id, apiToken: true } };
 }
 
 /** Minimum interval between `last_used_at` writes for a single token. */
