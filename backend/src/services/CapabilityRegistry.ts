@@ -73,6 +73,9 @@ export const CAPABILITIES = [
   'service-scoped-update',
   'service-scoped-stack-alert',
   'scoped-stack-auth-evidence',
+  // A node that narrows an API token used as its credential by the actor role
+  // relayed with a request. A node without it acts on the token's own reach.
+  'api-token-actor-role',
   'remote-registry-credentials',
   'remote-registry-exact-ref-proof-v1',
   'remote-registry-sealed-envelope-v1',
@@ -180,6 +183,13 @@ export const SERVICE_SCOPED_STACK_ALERT_CAPABILITY =
  */
 export const SCOPED_STACK_AUTH_EVIDENCE_CAPABILITY =
   'scoped-stack-auth-evidence' as const satisfies Capability;
+
+/**
+ * Remotes that narrow an API token node credential by the relayed actor role.
+ * A hub whose credential for a node is such a token relays a non-admin only to
+ * a node that advertises this.
+ */
+export const API_TOKEN_ACTOR_ROLE_CAPABILITY = 'api-token-actor-role' as const satisfies Capability;
 
 /** Remotes that accept hub-delivered registry credentials for Compose operations. */
 export const REMOTE_REGISTRY_CREDENTIALS_CAPABILITY =

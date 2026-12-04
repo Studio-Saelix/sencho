@@ -45,6 +45,11 @@ export interface ArcstatsFsMock {
   setReadError(path: string, err: NodeJS.ErrnoException): void;
   /** Control `stat(path)` result (for override-path guard tests). */
   setStat(path: string, descriptor: StatDescriptor | NodeJS.ErrnoException): void;
+  /**
+   * Serve at most `bytes` per `FileHandle.read` call for `path`, so a test can
+   * exercise a short read that continues at the next file offset.
+   */
+  setShortRead(path: string, bytes: number): void;
   /** Forget all registered paths (back to default no-ARC). */
   clear(): void;
 }
@@ -60,10 +65,12 @@ function enoent(path: string): NodeJS.ErrnoException {
 export function installArcstatsFsMock(): ArcstatsFsMock {
   const realReadFile = fs.readFile.bind(fs);
   const realStat = fs.stat.bind(fs);
+  const realOpen = fs.open.bind(fs);
   const reads = new Map<string, string | NodeJS.ErrnoException>();
   const sequences = new Map<string, string[]>();
   const counts = new Map<string, number>();
   const stats = new Map<string, StatDescriptor | NodeJS.ErrnoException>();
+  const readChunkSizes = new Map<string, number>();
   const isCandidatePath = (p: string): boolean =>
     ARC_CANDIDATE_PATHS.includes(p) || MEMINFO_CANDIDATE_PATHS.includes(p);
 
@@ -100,13 +107,64 @@ export function installArcstatsFsMock(): ArcstatsFsMock {
     return (realStat as (...a: unknown[]) => unknown)(p, ...rest);
   }) as unknown as typeof fs.stat);
 
+  // cgroup reads validate the descriptor they are about to read. Registered
+  // files get a small FileHandle stand-in; unregistered paths open for real so
+  // a test can replace a fixture on disk between the metadata check and read.
+  vi.spyOn(fs, 'open').mockImplementation((async (p: unknown, flags: unknown, mode?: unknown) => {
+    const key = String(p);
+    if (!reads.has(key) && !sequences.has(key)) {
+      return (realOpen as (...a: unknown[]) => unknown)(p, flags, mode);
+    }
+    const nextContent = (): string | NodeJS.ErrnoException | undefined => {
+      if (sequences.has(key)) {
+        const seq = sequences.get(key)!;
+        return seq.length > 1 ? seq.shift()! : seq[0];
+      }
+      return reads.get(key);
+    };
+    // A read count is one open, not one chunk, matching the production helper.
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    const content = nextContent();
+    const handle = {
+      stat: async () => {
+        const explicit = stats.get(key);
+        if (explicit) {
+          if (explicit instanceof Error) throw explicit;
+          return { isFile: () => explicit.isFile, size: explicit.size };
+        }
+        // Registered reads without metadata behave like cgroup pseudo-files,
+        // which report size 0 even though they return content.
+        return { isFile: () => true, size: 0 };
+      },
+      read: async (buffer: Buffer, offset: number, length: number, position?: number | null) => {
+        if (content instanceof Error) throw content;
+        if (typeof content !== 'string') return { bytesRead: 0 };
+        const bytes = Buffer.from(content);
+        const start = typeof position === 'number' ? position : 0;
+        const chunk = readChunkSizes.get(key) ?? length;
+        const bytesRead = Math.min(length, chunk, Math.max(bytes.length - start, 0));
+        if (bytesRead > 0) bytes.copy(buffer, offset, start, start + bytesRead);
+        return { bytesRead };
+      },
+      close: async () => {},
+    };
+    return handle as unknown as Awaited<ReturnType<typeof fs.open>>;
+  }) as unknown as typeof fs.open);
+
   return {
     setRead: (path, content) => reads.set(path, content),
     setReadSequence: (path, contents) => sequences.set(path, [...contents]),
     readCount: (path) => counts.get(path) ?? 0,
     setReadError: (path, err) => reads.set(path, err),
     setStat: (path, descriptor) => stats.set(path, descriptor),
-    clear: () => { reads.clear(); sequences.clear(); counts.clear(); stats.clear(); },
+    setShortRead: (path, bytes) => readChunkSizes.set(path, bytes),
+    clear: () => {
+      reads.clear();
+      sequences.clear();
+      counts.clear();
+      stats.clear();
+      readChunkSizes.clear();
+    },
   };
 }
 
