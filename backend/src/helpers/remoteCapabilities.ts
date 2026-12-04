@@ -143,6 +143,49 @@ async function shareProbe(key: string, run: () => Promise<RemoteCapabilityProbe>
 }
 
 /**
+ * Tri-state check for several capabilities of one remote node from a single
+ * live metadata read. Callers that need more than one answer must use this
+ * instead of probing each name separately: a second live probe can time out
+ * after the first succeeded and falsely downgrade a capable node.
+ *
+ * The answers share the one probe's reachability. It fails closed to
+ * unreachable for every capability when the metadata read does not answer.
+ */
+export async function probeRemoteCapabilities<const K extends string>(
+  nodeId: number,
+  capabilities: readonly K[],
+  abortSignal?: AbortSignal,
+): Promise<Record<K, RemoteCapabilityProbe>> {
+  const results = {} as Record<K, RemoteCapabilityProbe>;
+  try {
+    const probe = await NodeRegistry.getInstance().probeRemoteMeta(nodeId, abortSignal);
+    if (probe.kind !== 'ok') {
+      const outcome: RemoteCapabilityProbe = probe.kind === 'transport_failure'
+        ? { kind: 'unreachable', detail: probe.kind, transport: probe.detail }
+        : { kind: 'unreachable', detail: probe.kind };
+      for (const capability of capabilities) results[capability] = outcome;
+      return results;
+    }
+    for (const capability of capabilities) {
+      results[capability] = probe.meta.capabilities.includes(capability)
+        ? { kind: 'supported' }
+        : { kind: 'unsupported' };
+    }
+    return results;
+  } catch (error) {
+    console.warn(
+      '[RemoteCapability] Could not probe capabilities for node; treating as unreachable:',
+      sanitizeForLog(nodeId),
+      sanitizeForLog(getErrorMessage(error, 'unknown')),
+    );
+    for (const capability of capabilities) {
+      results[capability] = { kind: 'unreachable', detail: 'transport_failure' };
+    }
+    return results;
+  }
+}
+
+/**
  * Tri-state capability check for a remote node: whether it advertises a given
  * capability, is reachable but does not advertise it, or is unreachable.
  * Both unsupported and unreachable pass delivery through, but the skip is
