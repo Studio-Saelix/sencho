@@ -43,6 +43,7 @@ import { LicenseService } from '../services/LicenseService';
 import { isProxyExemptPath } from '../helpers/proxyExemptPaths';
 import { probeRemoteCapability, probeTargetCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../helpers/remoteCapabilities';
+import { isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 import { hubImageUpdateJsonParser } from '../middleware/jsonParser';
 import {
   CROSS_NODE_RBAC_CAPABILITY,
@@ -777,6 +778,19 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         if (readBudgetMs === null) return null;
         return Math.max(250, readBudgetMs - (Date.now() - gatesStartedAt));
       };
+
+      // A saved user session token authenticates as its own user on the node and
+      // ignores the relayed role. Refuse a non-admin hop before any probe or
+      // request uses that credential, including toward a node that does not make
+      // this check itself.
+      if (req.user?.role !== 'admin' && isUserSessionNodeCredential(target.apiToken)) {
+        res.setHeader(REMOTE_READ_FAILURE_HEADER, 'node-credential');
+        res.status(403).json({
+          error: userSessionNodeCredentialMessage(node.name),
+          code: 'NODE_CREDENTIAL_NOT_SUPPORTED',
+        });
+        return;
+      }
 
       if (node.mode === 'proxy') {
         try {

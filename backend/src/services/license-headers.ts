@@ -116,6 +116,27 @@ export function parseHubNodeHeaders(idRaw: unknown, nameRaw: unknown): { id: num
   return { id: Number(idRaw), name };
 }
 
+/**
+ * The headers that carry a user's authority through a relayed hop: the actor
+ * role the hub resolved, and the scoped permission evidence it built for that
+ * role. Machine calls from the hub's own background work send the tier and
+ * deploy-provenance headers without either of these, and carry no user action.
+ * A user session that sees one of these headers is being used as a node
+ * credential, which is refused rather than resolved as the user the session
+ * belongs to.
+ */
+const RELAYED_ACTOR_HEADERS = [
+  PROXY_ROLE_HEADER,
+  PROXY_SCOPED_STACK_NAME_HEADER,
+  PROXY_SCOPED_STACK_ACTIONS_HEADER,
+  PROXY_SCOPED_NODE_ACTIONS_HEADER,
+] as const;
+
+/** Whether a request carries authority the hub relayed for a user. */
+export function hasRelayedCallMarker(headers: Record<string, unknown>): boolean {
+  return RELAYED_ACTOR_HEADERS.some((name) => headers[name] !== undefined);
+}
+
 export const DEPLOY_SOURCES = [
   'manual',
   'rollback',

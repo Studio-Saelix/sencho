@@ -108,7 +108,7 @@ const UNAVAILABLE_COPY: Record<Exclude<OverviewLoadError, 'unsupported'>, {
   },
   'node-credential': {
     title: 'This node rejected the hub credential',
-    body: "The stored API token for this node was rejected. Update the node's token in Settings → Nodes.",
+    body: "The stored credential for this node was rejected. Replace it with a node token or an API token in Settings → Nodes.",
   },
   unverified: {
     title: 'Permissions could not be verified',

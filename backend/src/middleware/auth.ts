@@ -18,6 +18,7 @@ import {
   PROXY_HUB_NODE_NAME_HEADER,
   isDeploySourceHeader,
   parseHubNodeHeaders,
+  hasRelayedCallMarker,
   splitProxyRoleHeader,
 } from '../services/license-headers';
 import type { DeployInvocationContext } from '../services/network/missingExternalNetworksError';
@@ -201,6 +202,27 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       }
 
       next();
+      return;
+    }
+
+    // A user session is not a node credential. A relayed request carries the
+    // forwarding hub's actor role or scoped permission evidence, and honoring
+    // the session's own role there would let it act with more than the role that
+    // was forwarded. A request that names a node is still being handled by its
+    // own hub, which resolves and overwrites those headers before forwarding it.
+    const namesNode = req.headers['x-node-id'] !== undefined || req.query?.nodeId !== undefined;
+    if (
+      bearerToken !== null
+      && !namesNode
+      && !decoded.scope
+      && typeof decoded.username === 'string'
+      && hasRelayedCallMarker(req.headers)
+    ) {
+      console.warn('[Auth] Refused a relayed request authenticated by a user session token');
+      res.status(403).json({
+        error: 'A user session token cannot act as a node credential. Add the node with a node token or an API token instead.',
+        code: 'NODE_CREDENTIAL_NOT_SUPPORTED',
+      });
       return;
     }
 

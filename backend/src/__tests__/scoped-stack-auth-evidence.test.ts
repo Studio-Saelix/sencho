@@ -105,7 +105,7 @@ describe('scoped stack evidence under machine auth', () => {
     expect(checkPermission(req, 'stack:edit', 'stack', 'web')).toBe(false);
   });
 
-  it('ignores evidence headers on a user session JWT', async () => {
+  it('refuses a user session that carries scoped stack evidence headers', async () => {
     const { DatabaseService } = await import('../services/DatabaseService');
     const { TEST_USERNAME } = await import('./helpers/setupTestDb');
     const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME);
@@ -115,13 +115,12 @@ describe('scoped stack evidence under machine auth', () => {
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
     );
-    const req = await runAuth({
+    await expect(runAuth({
       headers: {
         authorization: `Bearer ${token}`,
         [PROXY_SCOPED_STACK_NAME_HEADER]: 'web',
         [PROXY_SCOPED_STACK_ACTIONS_HEADER]: 'stack:deploy,stack:edit',
       },
-    });
-    expect(req.scopedStackEvidence).toBeUndefined();
+    })).rejects.toThrow(/user session token cannot act as a node credential/i);
   });
 });

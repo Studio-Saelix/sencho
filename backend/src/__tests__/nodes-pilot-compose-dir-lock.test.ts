@@ -129,7 +129,7 @@ describe('connected Pilot Compose directory lock', () => {
         type: 'remote',
         mode: 'proxy',
         api_url: 'http://192.168.1.60:1852',
-        api_token: 'tok',
+        api_token: jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' }),
         compose_dir: '/app/compose',
       });
     expect(created.status).toBe(200);

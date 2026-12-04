@@ -7,7 +7,8 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import axios from 'axios';
-import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import jwt from 'jsonwebtoken';
+import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import { emptyTargetRow, GitOpsStore } from '../services/gitops/store';
 import { encodeGitOpsRequiredTargetsJson } from '../services/gitops/json';
@@ -424,6 +425,39 @@ describe('restoreTargetToGeneration on a remote node', () => {
 
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) expect(outcome.code).toBe('PERMISSION_DENIED');
+  });
+
+  it('refuses a non-admin restore through a saved user session credential, before the request', async () => {
+    const credential = jwt.sign(
+      { username: 'legacy-node-credential', role: 'admin', tv: 1 },
+      TEST_JWT_SECRET,
+      { expiresIn: '5m' },
+    );
+    const nodeId = DatabaseService.getInstance().addNode({
+      name: 'rollout-recovery-user-session',
+      type: 'remote',
+      mode: 'proxy',
+      compose_dir: '/tmp/compose',
+      is_default: false,
+      api_url: 'https://remote.example.com:1852',
+      api_token: credential,
+    });
+    const app = remoteApp(nodeId);
+    const postSpy = vi.spyOn(axios, 'post');
+
+    const outcome = await restoreTargetToGeneration({
+      app,
+      stackName: 'bp-stack',
+      nodeId,
+      generationId: 'gen-restore',
+      actor: 'operator',
+      role: 'viewer',
+      scopedActions: [],
+    });
+
+    expect(outcome).toMatchObject({ ok: false, code: 'RESTORE_NOT_SENT', failureClass: 'pre_mutation' });
+    if (!outcome.ok) expect(outcome.error).toMatch(/user session/i);
+    expect(postSpy).not.toHaveBeenCalled();
   });
 
   it('fails closed when the node cannot be reached', async () => {
