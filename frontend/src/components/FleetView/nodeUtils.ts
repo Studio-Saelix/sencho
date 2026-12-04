@@ -61,8 +61,16 @@ export function getNodeMem(node: FleetNode): number {
     return getNodeMemUsage(node) ?? 0;
 }
 
+/** Host disk usage percent, or null when the node has no sample. */
+export function getNodeDiskUsage(node: FleetNode): number | null {
+    if (!node.systemStats?.disk) return null;
+    const value = parseFloat(node.systemStats.disk.usagePercent);
+    return Number.isFinite(value) ? value : null;
+}
+
+/** Sort/threshold rank for disk: no sample counts as zero, never as a breach. */
 export function getNodeDisk(node: FleetNode): number {
-    return node.systemStats?.disk ? parseFloat(node.systemStats.disk.usagePercent) : 0;
+    return getNodeDiskUsage(node) ?? 0;
 }
 
 export function isCritical(node: FleetNode): boolean {
