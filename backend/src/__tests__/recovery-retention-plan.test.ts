@@ -251,7 +251,8 @@ describe('trusted evidence and count ranks', () => {
       ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
       makeEvidence(skewed, { verifications: [verified(skewed)] }),
     ])]);
-    for (const point of fresh) {
+    for (const [index, point] of fresh.entries()) {
+      expect(byId(storage, point.id).rank).toBe(index + 1);
       expect(byId(storage, point.id).decision).toBe('keep');
     }
     expect(byId(storage, skewed.id)).toMatchObject({
@@ -279,6 +280,7 @@ describe('trusted evidence and count ranks', () => {
       makeEvidence(skewed),
     ])]);
     expect(storage.points.every((entry) => entry.decision === 'keep')).toBe(true);
+    expect(fresh.every((point, index) => byId(storage, point.id).rank === index + 1)).toBe(true);
     expect(byId(storage, skewed.id)).toMatchObject({
       decision: 'keep',
       reasons: ['partial_capture'],
@@ -350,7 +352,8 @@ describe('trusted evidence and count ranks', () => {
       ])]);
       expect(byId(storage, suspect.id).decision).toBe('keep');
       expect(byId(storage, suspect.id).rank).toBeNull();
-      for (const point of fresh) {
+      for (const [index, point] of fresh.entries()) {
+        expect(byId(storage, point.id).rank).toBe(index + 1);
         expect(byId(storage, point.id).decision).toBe('keep');
       }
       expect(storage.points.filter((entry) => entry.decision === 'remove')).toHaveLength(0);
@@ -375,6 +378,7 @@ describe('trusted evidence and count ranks', () => {
       ])]);
       expect(byId(storage, suspect.id).decision).toBe('keep');
       expect(byId(storage, suspect.id).rank).toBeNull();
+      expect(fresh.every((point, index) => byId(storage, point.id).rank === index + 1)).toBe(true);
       expect(storage.points.every((entry) => entry.decision === 'keep')).toBe(true);
     }
   });
