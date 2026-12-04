@@ -2376,6 +2376,145 @@ components:
               enum: [verified, mismatch, error]
             checkedAt: { type: integer }
 
+    RecoveryRetentionPlan:
+      type: object
+      required: [dryRun, generatedAt, policy, activeRepositoryId, storages, summary, warnings]
+      description: A dry-run decision for every recorded point. Nothing is removed by reading it.
+      properties:
+        dryRun:
+          type: boolean
+          enum: [true]
+          description: Always true. This release has no retention execution path.
+        generatedAt: { type: integer }
+        policy:
+          type: object
+          required: [version, pathPoints, rootPoints]
+          properties:
+            version: { type: integer }
+            pathPoints:
+              $ref: "#/components/schemas/RecoveryRetentionRule"
+            rootPoints:
+              $ref: "#/components/schemas/RecoveryRetentionRule"
+        activeRepositoryId:
+          type: ["string", "null"]
+          description: The repository this node writes to. Points of another repository are kept.
+        storages:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoveryRetentionStoragePlan"
+        summary:
+          type: object
+          required: [storageCount, pointCount, keep, remove, held, lastVerifiedGoodRoot]
+          properties:
+            storageCount: { type: integer }
+            pointCount: { type: integer }
+            keep: { type: integer }
+            remove:
+              type: integer
+              description: Removal candidates. No route in this release removes them.
+            held: { type: integer }
+            lastVerifiedGoodRoot: { type: integer }
+        warnings:
+          type: array
+          items: { type: string }
+
+    RecoveryRetentionRule:
+      type: object
+      required: [maxAgeMs, maxCount]
+      properties:
+        maxAgeMs:
+          type: integer
+          description: A point completed longer ago than this is over the age limit.
+        maxCount:
+          type: integer
+          description: At most this many points of the kind are kept by count, newest first.
+
+    RecoveryRetentionStoragePlan:
+      type: object
+      required: [storageKey, kind, locator, currentStorageId, currentGeneration, points]
+      properties:
+        storageKey: { type: string }
+        kind:
+          type: string
+          enum: [named_volume, bind_root]
+        locator: { type: string }
+        currentStorageId: { type: string }
+        currentGeneration: { type: integer }
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoveryRetentionPointPlan"
+
+    RecoveryRetentionPointPlan:
+      type: object
+      required: [pointId, kind, pathScope, status, storage, repositoryId, completedAt, ageMs, decision, reasons, rank, holds, references, latestVerification]
+      properties:
+        pointId: { type: string }
+        kind:
+          type: string
+          enum: [root, path]
+        pathScope:
+          type: ["string", "null"]
+          description: The path a `path` point covers, relative to its root. Null for a root point.
+        status:
+          type: string
+          enum: [pending, succeeded, partial, failed, completion_unknown]
+        storage:
+          type: object
+          required: [id, storageKey, generation, state]
+          properties:
+            id: { type: string }
+            storageKey: { type: string }
+            generation: { type: integer }
+            state:
+              type: string
+              enum: [current, superseded]
+        repositoryId: { type: string }
+        completedAt: { type: ["integer", "null"] }
+        ageMs:
+          type: ["integer", "null"]
+          description: Age at `generatedAt`. Negative for a completion in the future. Null when the point has no completion time.
+        decision:
+          type: string
+          enum: [keep, remove]
+          description: Whether retention keeps the point or marks it for removal. A `remove` value is a removal candidate; this route does not execute it.
+        reasons:
+          type: array
+          description: Every fact that decided this point. A point can carry more than one.
+          items:
+            type: string
+            enum: [held, referenced, last_verified_good_root, pending_capture, partial_capture, failed_capture, completion_unknown, integrity_unverified, integrity_mismatch, evidence_inconsistent, inactive_repository, within_retention, over_age_limit, over_count_limit]
+        rank:
+          type: ["integer", "null"]
+          description: 1-based position among trusted points of this kind on that storage, newest first. Null when the point is not rank eligible.
+        holds:
+          type: array
+          items:
+            type: object
+            required: [kind, ref]
+            properties:
+              kind:
+                type: string
+                enum: [deploy_checkpoint, recovery_policy, mobility, drain, last_known_good, operator, restore_intent]
+              ref: { type: string }
+        references:
+          type: array
+          description: Restore intents that still name the point.
+          items: { type: string }
+        latestVerification:
+          oneOf:
+            - type: object
+              required: [method, result, verifiedAt]
+              properties:
+                method:
+                  type: string
+                  enum: [engine_check_metadata, engine_check_read_data]
+                result:
+                  type: string
+                  enum: [verified, mismatch, error]
+                verifiedAt: { type: integer }
+            - type: "null"
+
     RecoveryAcceptedOperation:
       type: object
       required: [operation, failureDomain, warning]
@@ -6715,6 +6854,46 @@ paths:
           $ref: "#/components/responses/RecoveryForbidden"
         "409":
           $ref: "#/components/responses/RecoveryConflict"
+        "503":
+          $ref: "#/components/responses/RecoveryUnavailable"
+        "500":
+          $ref: "#/components/responses/RecoveryInternalError"
+
+  /api/recovery/retention/plan:
+    get:
+      operationId: getRecoveryRetentionPlan
+      tags: [Recovery]
+      summary: Preview the retention decision for every recovery point
+      description: |
+        Answers whether retention would keep or remove each point and why. This is
+        always a dry run: it removes no point, deletes no snapshot, starts no helper
+        and runs no restic command. The same evaluator answers an administrative
+        preview and a future scheduled run, so a preview shows exactly the decision
+        the schedule would make for the same evidence.
+
+        A removal candidate is only a complete, finalized capture that is past its
+        age or count limit. The last verified good root of a storage identity, and
+        every held or referenced point, are kept beyond either limit. Pending,
+        partial, failed, completion-unknown or unverifiable points, points with a
+        mismatched or errored check, points with inconsistent evidence, and points
+        of a repository this node no longer writes to are kept.
+
+        Requires permission to change system settings, because the answer names
+        every storage location on the node and previews a repository-wide
+        operation.
+      parameters:
+        - $ref: "#/components/parameters/nodeId"
+      responses:
+        "200":
+          description: The retention policy and the decision for every recorded point.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryRetentionPlan"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/RecoveryForbidden"
         "503":
           $ref: "#/components/responses/RecoveryUnavailable"
         "500":

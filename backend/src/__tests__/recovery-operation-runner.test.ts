@@ -9,6 +9,7 @@
  * this intent created.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import { randomUUID } from 'crypto';
 import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import SelfIdentityService from '../services/SelfIdentityService';
@@ -1477,6 +1478,50 @@ describe('restore', () => {
     });
     return { pointId: point.id, repositoryId: seeded.repositoryId };
   }
+
+  it('refuses a point whose snapshot id is only whitespace', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    const pointId = randomUUID();
+    const db = recoveryDbModule.recoveryDb();
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO recovery_points
+        (id, schema_version, storage_id, storage_generation, kind, path_scope, repository_id,
+         snapshot_id, status, consistency, capture_json, exclusions_json, trigger_kind, actor,
+         source_operation_id, source_node_key, engine_id, capability_version, started_at,
+         completed_at, failure_class)
+      VALUES (?, 1, ?, ?, 'root', NULL, ?, '   ', 'succeeded', 'unknown', ?, '[]', 'manual', 'alice',
+              ?, ?, 'restic', 1, ?, ?, NULL)
+    `).run(
+      pointId,
+      seeded.storage.id,
+      seeded.storage.generation,
+      seeded.repositoryId,
+      JSON.stringify({ fileCount: 1, byteCount: 1, skippedCount: 0 }),
+      'op-blank-snapshot',
+      ENGINE_KEY,
+      now - 60_000,
+      now,
+    );
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'blank_target',
+      actor: 'alice',
+      idempotencyKey: 'restore-blank-snapshot',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'blank_target', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: allowAll,
+    })).rejects.toMatchObject({ errorClass: 'invalid_request' });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM recovery_operations WHERE idempotency_key = ?')
+      .get('restore-blank-snapshot')).toEqual({ n: 0 });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM recovery_restore_intents').get()).toEqual({ n: 0 });
+  });
 
   it('writes only into the volume this intent created, and commits it', async () => {
     const fake = stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));

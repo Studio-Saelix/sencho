@@ -129,6 +129,10 @@ export function CadenceStrip({ cadence, className }: { cadence: ImageUpdateStatu
 
   const checksOff = cadence.enabled === false;
   const lastChecked = cadence.lastCheckedAt != null ? formatTimeAgo(cadence.lastCheckedAt) : 'never';
+  const lastCheckError = cadence.lastCheckError ?? null;
+  const lastCheckErrorAt = cadence.lastCheckErrorAt != null
+    ? formatTimeAgo(cadence.lastCheckErrorAt)
+    : 'recently';
   const nextCheck = checksOff
     ? 'disabled'
     : cadence.checking
@@ -144,7 +148,11 @@ export function CadenceStrip({ cadence, className }: { cadence: ImageUpdateStatu
 
   return (
     <div className={`flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-stat-subtitle/90 ${className ?? ''}`}>
-      <span>Last checked {lastChecked}</span>
+      {lastCheckError ? (
+        <span className="text-warning" title={lastCheckError}>Last check failed {lastCheckErrorAt}</span>
+      ) : (
+        <span>Last checked {lastChecked}</span>
+      )}
       <span aria-hidden="true">·</span>
       <span>Next check {nextCheck}</span>
       <span aria-hidden="true">·</span>
@@ -826,6 +834,11 @@ const READINESS_COMPARATORS = {
 
 const HEAD_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] [&_button]:uppercase';
 const COLUMN_COUNT = 8;
+// A manual Recheck runs the scan in the background. Read its status until it
+// settles so the board that started it cannot stay on the old verdict.
+const RECHECK_SETTLE_POLL_MS = 2500;
+const RECHECK_SETTLE_POLL_INTERVAL_MS = 2000;
+const RECHECK_SETTLE_LIMIT_MS = 5 * 60 * 1000;
 
 function ReadinessTableRow({
   row,
@@ -1275,21 +1288,34 @@ function MobileNodeSection({
  * determine status. These never appear in the card grid (which lists only
  * confirmed updates), so without this they would be invisible here.
  */
-function CheckFailuresNotice({ failures }: { failures: { stack: string; reason: string | null }[] }) {
-  if (failures.length === 0) return null;
+function CheckFailuresNotice({ failures, scanFailure }: {
+  failures: { stack: string; reason: string | null }[];
+  scanFailure?: { reason: string; at: number | null } | null;
+}) {
+  if (failures.length === 0 && !scanFailure) return null;
   return (
     <div className="rounded-lg border border-card-border p-3">
       <div className="flex items-center gap-2 font-mono text-[11px] text-warning">
         <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
-        {failures.length} stack{failures.length !== 1 ? 's' : ''} could not be checked
+        {failures.length > 0
+          ? `${failures.length} stack${failures.length !== 1 ? 's' : ''} could not be checked`
+          : 'The last image update scan did not finish'}
       </div>
-      <ul className="mt-1.5 space-y-0.5 pl-5">
-        {failures.map(f => (
-          <li key={f.stack} className="font-mono text-[11px] text-stat-subtitle">
-            <span className="text-stat-value">{f.stack}</span>{f.reason ? `: ${f.reason}` : ''}
-          </li>
-        ))}
-      </ul>
+      {scanFailure && (
+        <p className="mt-1.5 font-mono text-[11px] text-stat-subtitle">
+          {scanFailure.reason}
+          {scanFailure.at != null ? ` (${formatTimeAgo(scanFailure.at)})` : ''}
+        </p>
+      )}
+      {failures.length > 0 && (
+        <ul className="mt-1.5 space-y-0.5 pl-5">
+          {failures.map(f => (
+            <li key={f.stack} className="font-mono text-[11px] text-stat-subtitle">
+              <span className="text-stat-value">{f.stack}</span>{f.reason ? `: ${f.reason}` : ''}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -1365,6 +1391,9 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
   // whose checks all fail would silently vanish from this view.
   const [checkFailures, setCheckFailures] = useState<{ stack: string; reason: string | null }[]>([]);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Deadline for reading a manual Recheck through settlement. It bounds the
+  // status polling if a scan never reports a settled state.
+  const settleDeadlineRef = useRef(0);
   // Monotonic token guards against stale setGroups from older fetches.
   const loadTokenRef = useRef(0);
   // Separate token for the cadence fetch: a slow initial /status must not
@@ -1403,11 +1432,13 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
       const fleetStatus = await statusRes.json() as FleetUpdateResponse;
       setReachableNodeCount(Object.keys(fleetStatus).length);
 
-      // Local-node check failures: surfaced separately because the fleet map is
-      // boolean and the card grid only lists stacks with a confirmed update.
-      // Sticky has_update during a failed check is not a verified rebuild, so those
-      // stacks stay in the advisory only.
-      let failedLocalStacks = new Set<string>();
+      // Local-node incomplete checks: surfaced separately because the fleet map
+      // is boolean and the card grid only lists stacks with a confirmed update.
+      // A partial check that confirmed an update on one service still belongs
+      // in the grid; only partials with no confirmed service result, and failed
+      // checks, stay in the advisory alone.
+      let hiddenLocalStacks = new Set<string>();
+      const confirmedLocalPartialStacks = new Set<string>();
       // The policy decision is evaluated by the instance that owns the stack
       // and persisted with its row, so the same view can show it for local,
       // proxy and Pilot nodes that advertise the inspect capability.
@@ -1416,11 +1447,33 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         const fleetDetail = await detailRes.json() as Record<string, Record<string, StackUpdateInfo>>;
         const currentLocalId = nodesRef.current.find(n => n.type === 'local')?.id ?? null;
         const localDetail = currentLocalId === null ? {} : (fleetDetail[String(currentLocalId)] ?? {});
-        const failures = Object.entries(localDetail)
-          .filter(([, info]) => info.checkStatus === 'failed')
-          .map(([stack, info]) => ({ stack, reason: info.lastError }))
-          .sort((a, b) => a.stack.localeCompare(b.stack));
-        failedLocalStacks = new Set(failures.map(f => f.stack));
+        // Partial means the check did not finish (a failed image probe or an
+        // unreadable Compose file), so it belongs beside a failed check in the
+        // advisory. Neither can be treated as "up to date". Hub-owned remote
+        // rows are included too: a direct refresh can fail on one node while
+        // the control cadence and the local rows look clean.
+        const localFailures = Object.entries(localDetail)
+          .filter(([, info]) => info.checkStatus === 'failed' || info.checkStatus === 'partial')
+          .map(([stack, info]) => ({ stack, reason: info.lastError }));
+        const failures: { stack: string; reason: string | null }[] = [...localFailures];
+        for (const [nodeIdStr, nodeDetail] of Object.entries(fleetDetail)) {
+          if (nodeIdStr === String(currentLocalId) || !nodeDetail || typeof nodeDetail !== 'object') continue;
+          const nodeName = nodesRef.current.find(n => String(n.id) === nodeIdStr)?.name ?? 'remote node';
+          for (const [stack, info] of Object.entries(nodeDetail)) {
+            if (info?.checkStatus !== 'failed' && info?.checkStatus !== 'partial') continue;
+            failures.push({ stack: `${stack} (${nodeName})`, reason: info.lastError ?? null });
+          }
+        }
+        failures.sort((a, b) => a.stack.localeCompare(b.stack));
+        for (const [stack, info] of Object.entries(localDetail)) {
+          if (info.checkStatus !== 'partial' || !info.hasUpdate) continue;
+          if ((info.services ?? []).some(service => service.checkStatus === 'ok' && service.hasUpdate)) {
+            confirmedLocalPartialStacks.add(stack);
+          }
+        }
+        hiddenLocalStacks = new Set(localFailures
+          .map(f => f.stack)
+          .filter(stack => !confirmedLocalPartialStacks.has(stack)));
         // A node that does not record a decision (an older remote) shows no
         // note rather than an assumed allow.
         for (const [nodeIdStr, nodeDetail] of Object.entries(fleetDetail)) {
@@ -1473,9 +1526,18 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         const nodeId = Number(nodeIdStr);
         const node = currentNodes.find(n => n.id === nodeId);
         if (!node) continue;
-        const stacks = Object.entries(stackMap)
+        // The fleet map is confirmed-only, but a partial row can carry a
+        // confirmed service update. Include those from the detail response so
+        // the card stays visible beside the incomplete-check advisory.
+        const effectiveStackMap = node.type === 'local'
+          ? {
+            ...stackMap,
+            ...Object.fromEntries([...confirmedLocalPartialStacks].map(stack => [stack, true])),
+          }
+          : stackMap;
+        const stacks = Object.entries(effectiveStackMap)
           .filter(([stack, hasUpdate]) =>
-            hasUpdate && !(node.type === 'local' && failedLocalStacks.has(stack)),
+            hasUpdate && !(node.type === 'local' && hiddenLocalStacks.has(stack)),
           )
           .map(([stack]) => stack)
           .sort();
@@ -1608,19 +1670,40 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
   // Detection-cadence status for the control instance (localOnly): the readiness
   // list is fleet-wide, but the cadence shown by the card is this instance's own
   // scanner, configured in Settings. Each node runs its own scanner.
-  const loadCadence = useCallback(async () => {
+  const loadCadence = useCallback(async (): Promise<ImageUpdateStatus | null> => {
     const token = ++cadenceTokenRef.current;
     try {
       const res = await apiFetch('/image-updates/status', { localOnly: true });
-      if (!res.ok) return;
+      if (!res.ok) return null;
       const data = await res.json() as ImageUpdateStatus;
       // Drop the result if a newer cadence load started, or the view unmounted,
       // while this one was in flight.
       if (token === cadenceTokenRef.current) setCadence(data);
+      return data;
     } catch (e) {
       console.error('[AutoUpdate] failed to load image-update cadence status', e);
+      return null;
     }
   }, []);
+
+  /**
+   * Read the scanner status until the manual Recheck settles, then reload the
+   * rows. Rows alone cannot show an aborted scan: a discovery failure leaves
+   * them unchanged, so a view that reloaded only rows would keep the previous
+   * verdict (and the running indicator) indefinitely.
+   */
+  const pollScanSettlement = useCallback(async () => {
+    refreshTimerRef.current = null;
+    const status = await loadCadence();
+    if (status?.checking && Date.now() < settleDeadlineRef.current) {
+      refreshTimerRef.current = setTimeout(() => {
+        void pollScanSettlement();
+      }, RECHECK_SETTLE_POLL_INTERVAL_MS);
+      return;
+    }
+    settleDeadlineRef.current = 0;
+    await loadReadiness();
+  }, [loadCadence, loadReadiness]);
 
   useEffect(() => {
     if (nodesSignature === '') return;
@@ -1630,6 +1713,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
       // Invalidate any in-flight fetch and cancel pending refresh timers on unmount.
       loadTokenRef.current++;
       cadenceTokenRef.current++;
+      settleDeadlineRef.current = 0;
       if (refreshTimerRef.current) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
@@ -1666,16 +1750,16 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         return;
       }
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      settleDeadlineRef.current = Date.now() + RECHECK_SETTLE_LIMIT_MS;
       refreshTimerRef.current = setTimeout(() => {
-        refreshTimerRef.current = null;
-        loadReadiness();
-      }, 2500);
+        void pollScanSettlement();
+      }, RECHECK_SETTLE_POLL_MS);
     } catch (err) {
       toast.error((err as Error)?.message || 'Failed to trigger refresh');
     } finally {
       setRefreshing(false);
     }
-  }, [loadReadiness, loadCadence]);
+  }, [pollScanSettlement, loadCadence]);
 
   const { mode: viewMode, setMode: setViewMode } = useReadinessViewMode();
   // A fast first answer never flashes the skeleton; the min-h wrapper holds the pane open until the data lands.
@@ -1875,6 +1959,14 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
     return { total: t, ready: r };
   }, [flatCards]);
 
+  // A node-level scan abort leaves the saved rows untouched, so it is not a
+  // stack failure. Surface it beside them so the board cannot read as freshly
+  // and successfully checked.
+  const scanFailure = cadence?.lastCheckError
+    ? { reason: cadence.lastCheckError, at: cadence.lastCheckErrorAt ?? null }
+    : null;
+  const unresolvedChecks = checkFailures.length > 0 || scanFailure !== null;
+
   const showPartialBanner = reachableNodeCount != null
     && onlineNodeCount > 0
     && reachableNodeCount < onlineNodeCount;
@@ -1893,7 +1985,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
               : unanswered === 'unavailable'
                 ? 'Unavailable'
                 : total === 0
-                  ? (checkFailures.length > 0 ? 'No verified updates' : 'Up to date')
+                  ? (unresolvedChecks ? 'No verified updates' : 'Up to date')
                   : `${total} pending`}
           stateTone={cadence?.enabled === false || unanswered === 'checking'
             ? 'brand'
@@ -1907,7 +1999,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
               ? undefined
               : total > 0
                 ? `${ready} ready · ${total - ready} in review`
-                : (checkFailures.length > 0 ? 'some checks unresolved' : 'all stacks current')}
+                : (unresolvedChecks ? 'some checks unresolved' : 'all stacks current')}
           right={headerActions}
         />
         <div className="flex-1 min-h-0 overflow-y-auto p-4 [&>*+*]:mt-4">
@@ -1923,7 +2015,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
               {reachableNodeCount} of {onlineNodeCount} nodes reachable. Unreachable nodes are not shown.
             </div>
           )}
-          <CheckFailuresNotice failures={checkFailures} />
+          <CheckFailuresNotice failures={checkFailures} scanFailure={scanFailure} />
           {firstLoad ? (
             <div className="min-h-[320px]">
               {showSkeleton && <ReadinessLoadingSkeleton layout="phone" />}
@@ -1932,7 +2024,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
             <ReadinessEmptyState
               detectionDisabled={cadence?.enabled === false}
               unavailable={unanswered === 'unavailable'}
-              unresolvedChecks={checkFailures.length > 0}
+              unresolvedChecks={unresolvedChecks}
               centered
             />
           ) : (
@@ -1960,7 +2052,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         refreshing={refreshing}
         onRefresh={handleRefresh}
         canRefresh={canRefreshFleet}
-        unresolvedChecks={checkFailures.length > 0}
+        unresolvedChecks={unresolvedChecks}
         detectionDisabled={cadence?.enabled === false}
         unanswered={unanswered}
       />
@@ -1973,7 +2065,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         </div>
       )}
 
-      <CheckFailuresNotice failures={checkFailures} />
+      <CheckFailuresNotice failures={checkFailures} scanFailure={scanFailure} />
 
       {firstLoad ? (
         <div className="min-h-[320px]">
@@ -1983,7 +2075,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         <ReadinessEmptyState
           detectionDisabled={cadence?.enabled === false}
           unavailable={unanswered === 'unavailable'}
-          unresolvedChecks={checkFailures.length > 0}
+          unresolvedChecks={unresolvedChecks}
         />
       ) : (
         <div className="flex flex-col gap-4">

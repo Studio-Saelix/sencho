@@ -1124,10 +1124,13 @@ describe('a Compose file that cannot be read at all', () => {
 
     let release: () => void = () => undefined;
     const gate = new Promise<void>(resolve => { release = resolve; });
+    let helperEntered: () => void = () => undefined;
+    const entered = new Promise<void>(resolve => { helperEntered = resolve; });
     let calls = 0;
     mockExecFileAsync.mockImplementation(async () => {
       calls += 1;
       if (calls > 1) throw new Error('No such file');
+      helperEntered();
       await gate;
       return { stdout: compose('saelix/sencho:0.99.0'), stderr: '' };
     });
@@ -1135,6 +1138,10 @@ describe('a Compose file that cannot be read at all', () => {
     // The background read starts first and is held; a fresh read starts later, misses the file and finishes first.
     await expect(service.getPinInfo()).resolves.toMatchObject({ composeImageRef: 'saelix/sencho:0.99.0' });
     const background = internals.pinInflight as Promise<unknown>;
+    // The overlapping read must be ordered after the background read has reached
+    // its helper. Otherwise whichever read gets there first takes the gate and
+    // the other, which the test awaits before releasing it, waits forever.
+    await entered;
     clock += 1000;
     // Fresh callers queue behind a running read, so start the overlapping read directly.
     await internals.readComposeImage(true);

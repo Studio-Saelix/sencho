@@ -39,7 +39,7 @@ import type {
  * one of its points is still pending.
  */
 
-interface PointRow {
+export interface RecoveryPointRow {
   id: string;
   schema_version: number;
   storage_id: string;
@@ -69,7 +69,7 @@ interface PointRow {
  * class for `failed`, a completion time for every final status), so the
  * fallbacks below only satisfy the compiler.
  */
-function outcomeOf(row: PointRow): RecoveryPointOutcome {
+function outcomeOf(row: RecoveryPointRow): RecoveryPointOutcome {
   switch (row.status) {
     case 'pending':
       return { status: 'pending', snapshotId: null, consistency: 'unknown', capture: null, exclusions: [], completedAt: null, failureClass: null };
@@ -97,7 +97,8 @@ function outcomeOf(row: PointRow): RecoveryPointOutcome {
   }
 }
 
-function toPoint(row: PointRow): RecoveryPoint {
+/** Map a `recovery_points` row to the public record. */
+export function pointFromRow(row: RecoveryPointRow): RecoveryPoint {
   const scope: RecoveryPointScope = row.kind === 'path'
     ? { kind: 'path', pathScope: row.path_scope ?? '' }
     : { kind: 'root', pathScope: null };
@@ -319,20 +320,20 @@ export class RecoveryPointStore {
   findBySourceOperation(operationId: string): RecoveryPoint | null {
     const row = recoveryDb().prepare(
       'SELECT * FROM recovery_points WHERE source_operation_id = ? ORDER BY started_at DESC LIMIT 1',
-    ).get(operationId) as PointRow | undefined;
-    return row ? toPoint(row) : null;
+    ).get(operationId) as RecoveryPointRow | undefined;
+    return row ? pointFromRow(row) : null;
   }
 
   get(id: string): RecoveryPoint | null {
-    const row = recoveryDb().prepare('SELECT * FROM recovery_points WHERE id = ?').get(id) as PointRow | undefined;
-    return row ? toPoint(row) : null;
+    const row = recoveryDb().prepare('SELECT * FROM recovery_points WHERE id = ?').get(id) as RecoveryPointRow | undefined;
+    return row ? pointFromRow(row) : null;
   }
 
   listForStorage(storageId: string): RecoveryPoint[] {
     const rows = recoveryDb().prepare(
       'SELECT * FROM recovery_points WHERE storage_id = ? ORDER BY started_at DESC, id',
-    ).all(storageId) as PointRow[];
-    return rows.map(toPoint);
+    ).all(storageId) as RecoveryPointRow[];
+    return rows.map(pointFromRow);
   }
 
   /** Every point of a storage key, all generations and both kinds, newest first. */
@@ -342,16 +343,16 @@ export class RecoveryPointStore {
       JOIN recovery_storage_identities s ON s.id = p.storage_id
       WHERE s.storage_key = ?
       ORDER BY p.started_at DESC, p.id
-    `).all(storageKey) as PointRow[];
-    return rows.map(toPoint);
+    `).all(storageKey) as RecoveryPointRow[];
+    return rows.map(pointFromRow);
   }
 
   /** Every point recorded against one repository, newest first. */
   listForRepository(repositoryId: string): RecoveryPoint[] {
     const rows = recoveryDb().prepare(
       'SELECT * FROM recovery_points WHERE repository_id = ? ORDER BY started_at DESC, id',
-    ).all(repositoryId) as PointRow[];
-    return rows.map(toPoint);
+    ).all(repositoryId) as RecoveryPointRow[];
+    return rows.map(pointFromRow);
   }
 
   /** Append a verification. Only a finished point with a snapshot can be verified. */

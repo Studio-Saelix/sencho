@@ -21,6 +21,7 @@ import {
 import { RESTIC_ENGINE_ID, ResticEngine } from './restic/ResticEngine';
 import { RecoveryOperationStore } from './operations';
 import { RecoveryPointStore } from './recoveryPoints';
+import { pointRestoreEligibility } from './pointEligibility';
 import { RecoveryRepositoryStore } from './repositories';
 import { classifyRecoveryError, RecoveryError } from './redaction';
 import { getRecoveryAuthorityId } from './recoveryDb';
@@ -1023,12 +1024,28 @@ export class RecoveryEngineService {
     const storage = point ? StorageIdentityStore.getInstance().getById(point.storageId) : null;
     await this.requireStorageAccess(storage, input.authorize);
     if (!point) throw new RecoveryError('invalid_request');
-    if (point.status !== 'succeeded' && point.status !== 'partial') throw new RecoveryError('invalid_request');
-    if (!point.snapshotId) throw new RecoveryError('invalid_request');
-    if (!storage) throw new RecoveryError('identity_unknown');
     const repository = this.repositories.get(point.repositoryId);
-    if (!repository) throw new RecoveryError('repository_unavailable');
-    this.requireRepositoryNotReplaced(repository.id);
+    const eligibility = pointRestoreEligibility({
+      point,
+      storage,
+      repository: repository
+        ? { ...repository, active: this.repositories.getActive()?.id === repository.id }
+        : null,
+    });
+    if (!eligibility.usable) {
+      if (eligibility.reason === 'storage_missing') throw new RecoveryError('identity_unknown');
+      if (eligibility.reason === 'repository_missing') throw new RecoveryError('repository_unavailable');
+      if (eligibility.reason === 'repository_replaced') {
+        throw new RecoveryError('repository_unavailable', {
+          reason: 'repository_replaced',
+          detail: 'This point is in a recovery repository that has been replaced, and it can no longer be restored here.',
+        });
+      }
+      throw new RecoveryError('invalid_request');
+    }
+    const source = eligibility.point;
+    const targetStorage = eligibility.storage;
+    const targetRepository = eligibility.repository;
 
     const knownStackNames = await knownStacksFor(this.nodeId);
 
@@ -1056,10 +1073,10 @@ export class RecoveryEngineService {
     // A path restore names a path that must be in the point: the read half
     // answers from the snapshot itself, before any row or volume exists, so a
     // missing path is refused instead of restoring an empty volume.
-    const pathScope = input.path === undefined ? undefined : await this.requirePathInPoint(point, repository, input.path);
+    const pathScope = input.path === undefined ? undefined : await this.requirePathInPoint(source, targetRepository, input.path);
 
     // The check at the top ran before the awaits; a replace may have finished since.
-    this.requireRepositoryNotReplaced(repository.id);
+    this.requireRepositoryNotReplaced(targetRepository.id);
 
     // The operation, the repository lock and the intent exist together or not at
     // all: a refused restore (a held lock, a second restore into the same target)
@@ -1068,16 +1085,16 @@ export class RecoveryEngineService {
       {
         idempotencyKey: input.idempotencyKey,
         kind: 'restore',
-        storageId: storage.id,
-        pointId: point.id,
+        storageId: targetStorage.id,
+        pointId: source.id,
         actor: input.actor,
         transport: input.transport,
         requestDigest: input.requestDigest,
       },
-      [{ scope: 'repository', resourceKey: repository.id }],
+      [{ scope: 'repository', resourceKey: targetRepository.id }],
       (operation) => this.intents.record({
         operationId: operation.id,
-        pointId: point.id,
+        pointId: source.id,
         targetVolume: input.targetVolumeName,
         actor: input.actor,
         processEpoch: this.processEpoch,
@@ -1088,7 +1105,7 @@ export class RecoveryEngineService {
 
     const operationId = started.operation.id;
     const intent = started.setup;
-    this.schedule(operationId, () => this.runRestore(operationId, intent.id, point.id, repository));
+    this.schedule(operationId, () => this.runRestore(operationId, intent.id, source.id, targetRepository));
     return { operation: this.operations.get(operationId) ?? started.operation, replayed: false };
   }
 
