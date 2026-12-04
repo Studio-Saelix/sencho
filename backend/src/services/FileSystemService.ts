@@ -3349,8 +3349,7 @@ export class FileSystemService {
     opts?: { exclusive?: boolean; scope?: FileRootScope },
   ): Promise<void> {
     const safePath = await this.resolveScopedPath(stackName, relPath, opts?.scope);
-    await this.withPhysicalStackLocks(stackName, [safePath], () =>
-      this.writeStackFileAtomic(safePath, createReadStream(tempPath), { exclusive: opts?.exclusive }));
+    await this.writeStackFileAtomic(safePath, createReadStream(tempPath), { exclusive: opts?.exclusive });
   }
 
   /**
@@ -3430,39 +3429,37 @@ export class FileSystemService {
     | { ok: false; currentMtimeMs: number; currentContent: string }
   > {
     const safePath = await this.resolveScopedPath(stackName, relPath, scope);
-    return this.withPhysicalStackLocks(stackName, [safePath], async () => {
-      await fsPromises.mkdir(path.dirname(safePath), { recursive: true });
+    await fsPromises.mkdir(path.dirname(safePath), { recursive: true });
 
-      if (expectedMtimeMs !== null) {
-        let fh: import('fs/promises').FileHandle | null = null;
-        try {
-          fh = await fsPromises.open(safePath, 'r');
-          const stat = await fh.stat();
-          if (Math.floor(stat.mtimeMs) !== Math.floor(expectedMtimeMs)) {
-            const currentContent = await fh.readFile('utf-8');
-            return { ok: false, currentMtimeMs: stat.mtimeMs, currentContent };
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-          // The caller expected an existing file but it has been deleted under
-          // the editor. That is itself a conflict (the file is gone, the user
-          // is editing into a void) so surface it the same way as a stale-mtime
-          // mismatch. An empty current snapshot tells the client "the live
-          // version is gone, you are starting from scratch".
-          return { ok: false, currentMtimeMs: 0, currentContent: '' };
-        } finally {
-          if (fh) await fh.close();
+    if (expectedMtimeMs !== null) {
+      let fh: import('fs/promises').FileHandle | null = null;
+      try {
+        fh = await fsPromises.open(safePath, 'r');
+        const stat = await fh.stat();
+        if (Math.floor(stat.mtimeMs) !== Math.floor(expectedMtimeMs)) {
+          const currentContent = await fh.readFile('utf-8');
+          return { ok: false, currentMtimeMs: stat.mtimeMs, currentContent };
         }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        // The caller expected an existing file but it has been deleted under
+        // the editor. That is itself a conflict (the file is gone, the user
+        // is editing into a void) so surface it the same way as a stale-mtime
+        // mismatch. An empty current snapshot tells the client "the live
+        // version is gone, you are starting from scratch".
+        return { ok: false, currentMtimeMs: 0, currentContent: '' };
+      } finally {
+        if (fh) await fh.close();
       }
+    }
 
-      // Promote through the atomic stage-and-rename helper so a crash or write
-      // failure leaves the previous target intact rather than a truncated file.
-      // rename also replaces a (rejected upstream) symlink leaf in place instead
-      // of following it, so the write can never land outside the root.
-      await this.writeStackFileAtomic(safePath, content);
-      const newStat = await fsPromises.stat(safePath);
-      return { ok: true, mtimeMs: newStat.mtimeMs };
-    });
+    // Promote through the atomic stage-and-rename helper so a crash or write
+    // failure leaves the previous target intact rather than a truncated file.
+    // rename also replaces a (rejected upstream) symlink leaf in place instead
+    // of following it, so the write can never land outside the root.
+    await this.writeStackFileAtomic(safePath, content);
+    const newStat = await fsPromises.stat(safePath);
+    return { ok: true, mtimeMs: newStat.mtimeMs };
   }
 
   /**
@@ -3499,103 +3496,10 @@ export class FileSystemService {
     return this.resolveSafeLeafPathWithin(stackDir, relPath, await this.realStackRoot(stackName));
   }
 
-  /**
-   * Resolve a target to the path the filesystem will actually act on, following
-   * every existing symlink. A leaf that does not exist yet resolves through its
-   * nearest existing ancestor so a create still names a physical location.
-   */
-  private async physicalPathForLock(target: string): Promise<string> {
-    let current = path.resolve(target);
-    const missing: string[] = [];
-    for (;;) {
-      try {
-        const real = await fsPromises.realpath(current);
-        return path.join(real, ...missing.reverse());
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
-        const parent = path.dirname(current);
-        if (parent === current) throw err;
-        missing.push(path.basename(current));
-        current = parent;
-      }
-    }
-  }
-
-  /**
-   * Take the compose lock of every stack whose effective inputs a filesystem
-   * write can change. The decision follows the resolved physical target, not
-   * the File Manager root that reached it, so an in-stack bind, an overlapping
-   * bind or a symlink into another stack takes that stack's lock too. A target
-   * outside every stack directory can still be an `include` or `extends` input,
-   * and a failed roster or unresolved real path is not evidence that it cannot,
-   * so both take every stack's lock and an unreadable roster refuses the write.
-   */
-  private async withPhysicalStackLocks<T>(
-    requestStack: string,
-    targets: string[],
-    work: () => Promise<T>,
-  ): Promise<T> {
-    let physicalTargets: string[];
-    try {
-      physicalTargets = await Promise.all(targets.map((target) => this.physicalPathForLock(target)));
-    } catch (err) {
-      throw Object.assign(
-        new Error('Cannot resolve the physical target of this write, so it cannot be proven clear of a stack input'),
-        { code: 'STACK_INPUTS_UNRESOLVED', cause: err },
-      );
-    }
-
-    let stackNames: string[];
-    try {
-      stackNames = await this.getStacksStrict();
-    } catch (err) {
-      throw Object.assign(
-        new Error('Cannot list stacks while resolving the inputs this write can change'),
-        { code: 'STACK_INPUTS_UNRESOLVED', cause: err },
-      );
-    }
-
-    let stackPaths: Array<{ name: string; real: string }>;
-    try {
-      stackPaths = await Promise.all(stackNames.map(async (name) => ({
-        name,
-        real: await this.physicalPathForLock(path.join(this.baseDir, name)),
-      })));
-    } catch (err) {
-      throw Object.assign(
-        new Error('Cannot resolve a stack directory while resolving the inputs this write can change'),
-        { code: 'STACK_INPUTS_UNRESOLVED', cause: err },
-      );
-    }
-
-    const affected = new Set<string>([requestStack]);
-    for (const target of physicalTargets) {
-      let overlapsStack = false;
-      for (const stack of stackPaths) {
-        if (isPathWithinBase(target, stack.real)) {
-          affected.add(stack.name);
-          overlapsStack = true;
-        }
-      }
-      // Shared includes and env files can sit outside every stack directory.
-      // Without parsing every authored file, the safe answer is every stack.
-      if (!overlapsStack) for (const name of stackNames) affected.add(name);
-    }
-
-    const ordered = [...affected].sort();
-    const run = async (index: number): Promise<T> => {
-      if (index >= ordered.length) return work();
-      return withStackComposeLock(this.nodeId, ordered[index], () => run(index + 1));
-    };
-    return run(0);
-  }
-
   async deleteStackPath(stackName: string, relPath: string, recursive: boolean = false, scope?: FileRootScope): Promise<void> {
-    const leafPath = await this.resolveScopedLeafPath(stackName, relPath, scope);
-    return this.withPhysicalStackLocks(
+    return withStackComposeLock(
+      this.nodeId,
       stackName,
-      [leafPath],
       () => this.deleteStackPathUnlocked(stackName, relPath, recursive, scope),
     );
   }
@@ -3635,8 +3539,7 @@ export class FileSystemService {
 
   async mkdirStackPath(stackName: string, relPath: string, scope?: FileRootScope): Promise<void> {
     const safePath = await this.resolveScopedPath(stackName, relPath, scope);
-    await this.withPhysicalStackLocks(stackName, [safePath], () =>
-      fsPromises.mkdir(safePath, { recursive: true }));
+    await fsPromises.mkdir(safePath, { recursive: true });
   }
 
   /**
@@ -3654,28 +3557,26 @@ export class FileSystemService {
     }
     const fromPath = await this.resolveScopedLeafPath(stackName, fromRel, scope);
     const toPath = await this.resolveScopedLeafPath(stackName, toRel, scope);
-    await this.withPhysicalStackLocks(stackName, [fromPath, toPath], async () => {
-      const toName = path.basename(toPath);
-      if (!toName || toName === '.' || toName === '..') {
-        throw Object.assign(new Error('Invalid destination name'), { code: 'INVALID_PATH' });
-      }
-      // Block moving a directory into itself or one of its own descendants; fs.rename
-      // would otherwise fail with an opaque EINVAL/EPERM.
-      const fromStat = await fsPromises.lstat(fromPath);
-      if (fromStat.isDirectory() && isSameOrDescendantFsPath(fromPath, toPath)) {
-        throw Object.assign(new Error('Cannot move a folder into itself'), { code: 'INVALID_PATH' });
-      }
-      // Prevent overwriting an existing path. lstat (not access) so a dangling
-      // symlink already at the destination still counts as occupied.
-      try {
-        await fsPromises.lstat(toPath);
-        throw Object.assign(new Error('A file or folder with that name already exists'), { code: 'EEXIST' });
-      } catch (e: unknown) {
-        const fe = e as NodeJS.ErrnoException;
-        if (fe.code !== 'ENOENT') throw e;
-      }
-      await fsPromises.rename(fromPath, toPath);
-    });
+    const toName = path.basename(toPath);
+    if (!toName || toName === '.' || toName === '..') {
+      throw Object.assign(new Error('Invalid destination name'), { code: 'INVALID_PATH' });
+    }
+    // Block moving a directory into itself or one of its own descendants; fs.rename
+    // would otherwise fail with an opaque EINVAL/EPERM.
+    const fromStat = await fsPromises.lstat(fromPath);
+    if (fromStat.isDirectory() && isSameOrDescendantFsPath(fromPath, toPath)) {
+      throw Object.assign(new Error('Cannot move a folder into itself'), { code: 'INVALID_PATH' });
+    }
+    // Prevent overwriting an existing path. lstat (not access) so a dangling
+    // symlink already at the destination still counts as occupied.
+    try {
+      await fsPromises.lstat(toPath);
+      throw Object.assign(new Error('A file or folder with that name already exists'), { code: 'EEXIST' });
+    } catch (e: unknown) {
+      const fe = e as NodeJS.ErrnoException;
+      if (fe.code !== 'ENOENT') throw e;
+    }
+    await fsPromises.rename(fromPath, toPath);
   }
 
   /**
@@ -3691,33 +3592,31 @@ export class FileSystemService {
     if ((scope?.protectedEnabled ?? true) && isProtectedRelPath(toRel)) throw protectedFileError(toRel);
     const fromPath = await this.resolveScopedLeafPath(stackName, fromRel, scope);
     const toPath = await this.resolveScopedLeafPath(stackName, toRel, scope);
-    await this.withPhysicalStackLocks(stackName, [fromPath, toPath], async () => {
-      const toName = path.basename(toPath);
-      if (!toName || toName === '.' || toName === '..') {
-        throw Object.assign(new Error('Invalid destination name'), { code: 'INVALID_PATH' });
+    const toName = path.basename(toPath);
+    if (!toName || toName === '.' || toName === '..') {
+      throw Object.assign(new Error('Invalid destination name'), { code: 'INVALID_PATH' });
+    }
+    // Block copying a directory into itself or one of its own descendants;
+    // fs.cp would otherwise recurse into the copy it is creating.
+    const fromStat = await fsPromises.lstat(fromPath);
+    if (fromStat.isDirectory() && isSameOrDescendantFsPath(fromPath, toPath)) {
+      throw Object.assign(new Error('Cannot copy a folder into itself'), { code: 'INVALID_PATH' });
+    }
+    try {
+      await fsPromises.cp(fromPath, toPath, {
+        recursive: fromStat.isDirectory(),
+        dereference: false,
+        errorOnExist: true,
+        force: false,
+      });
+    } catch (err: unknown) {
+      // fs.cp raises ERR_FS_CP_EEXIST when the destination already exists; remap
+      // to EEXIST so the route returns 409, matching rename's conflict handling.
+      if ((err as NodeJS.ErrnoException).code === 'ERR_FS_CP_EEXIST') {
+        throw Object.assign(new Error('A file or folder with that name already exists'), { code: 'EEXIST' });
       }
-      // Block copying a directory into itself or one of its own descendants;
-      // fs.cp would otherwise recurse into the copy it is creating.
-      const fromStat = await fsPromises.lstat(fromPath);
-      if (fromStat.isDirectory() && isSameOrDescendantFsPath(fromPath, toPath)) {
-        throw Object.assign(new Error('Cannot copy a folder into itself'), { code: 'INVALID_PATH' });
-      }
-      try {
-        await fsPromises.cp(fromPath, toPath, {
-          recursive: fromStat.isDirectory(),
-          dereference: false,
-          errorOnExist: true,
-          force: false,
-        });
-      } catch (err: unknown) {
-        // fs.cp raises ERR_FS_CP_EEXIST when the destination already exists; remap
-        // to EEXIST so the route returns 409, matching rename's conflict handling.
-        if ((err as NodeJS.ErrnoException).code === 'ERR_FS_CP_EEXIST') {
-          throw Object.assign(new Error('A file or folder with that name already exists'), { code: 'EEXIST' });
-        }
-        throw err;
-      }
-    });
+      throw err;
+    }
   }
 
   async getStackEntryMode(stackName: string, relPath: string, scope?: FileRootScope): Promise<{ mode: number; octal: string }> {
@@ -3732,21 +3631,20 @@ export class FileSystemService {
       throw Object.assign(new Error('Invalid permission bits'), { code: 'INVALID_PATH' });
     }
     const leafPath = await this.resolveScopedLeafPath(stackName, relPath, scope);
-    await this.withPhysicalStackLocks(stackName, [leafPath], async () => {
-      // chmod on a symlink is rejected. Following the link would silently
-      // mutate permissions on a file with a different name than the entry the
-      // user clicked on. Node's fsPromises.lchmod is macOS-only, so for the
-      // common Linux/Windows case there is no safe in-place alternative; we
-      // surface a clear error so the user edits the target file directly.
-      const leafStat = await fsPromises.lstat(leafPath);
-      if (leafStat.isSymbolicLink()) {
-        throw Object.assign(
-          new Error('Cannot change permissions of a symlink. Edit the target file directly.'),
-          { code: 'LINK_CHMOD_UNSUPPORTED' as const },
-        );
-      }
-      await fsPromises.chmod(leafPath, mode);
-    });
+
+    // chmod on a symlink is rejected. Following the link would silently
+    // mutate permissions on a file with a different name than the entry the
+    // user clicked on. Node's fsPromises.lchmod is macOS-only, so for the
+    // common Linux/Windows case there is no safe in-place alternative; we
+    // surface a clear error so the user edits the target file directly.
+    const leafStat = await fsPromises.lstat(leafPath);
+    if (leafStat.isSymbolicLink()) {
+      throw Object.assign(
+        new Error('Cannot change permissions of a symlink. Edit the target file directly.'),
+        { code: 'LINK_CHMOD_UNSUPPORTED' as const },
+      );
+    }
+    await fsPromises.chmod(leafPath, mode);
   }
 
   async statStackEntry(stackName: string, relPath: string, scope?: FileRootScope): Promise<FileEntry> {

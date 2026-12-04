@@ -18,8 +18,6 @@ let FileSystemService: typeof import('../services/FileSystemService').FileSystem
 let MeshService: typeof import('../services/MeshService').MeshService;
 let DockerController: typeof import('../services/DockerController').default;
 let DeployedStackDeletionService: typeof import('../services/DeployedStackDeletionService').DeployedStackDeletionService;
-let FileRootGateway: typeof import('../services/FileRootGateway').FileRootGateway;
-let stackSourceFileRoot: typeof import('../services/StackFileRootsService').stackSourceFileRoot;
 let adminCookie: string;
 let nodeId: number;
 
@@ -31,8 +29,6 @@ beforeAll(async () => {
   ({ MeshService } = await import('../services/MeshService'));
   ({ default: DockerController } = await import('../services/DockerController'));
   ({ DeployedStackDeletionService } = await import('../services/DeployedStackDeletionService'));
-  ({ FileRootGateway } = await import('../services/FileRootGateway'));
-  ({ stackSourceFileRoot } = await import('../services/StackFileRootsService'));
   ({ app } = await import('../index'));
   adminCookie = await loginAsTestAdmin(app);
   nodeId = DatabaseService.getInstance().getNodes()[0].id;
@@ -77,118 +73,6 @@ describe('project env-file selection', () => {
 
     expect(res.status).toBe(200);
     expect(DatabaseService.getInstance().getStackProjectEnvFiles(nodeId, 'web')).toEqual(['custom.env']);
-  });
-});
-
-describe('file publication under the stack compose lock', () => {
-  it('waits before an upload replaces a selected env file', async () => {
-    const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
-    fs.mkdirSync(stackDir, { recursive: true });
-    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx:latest\n');
-    const envPath = path.join(stackDir, 'custom.env');
-    fs.writeFileSync(envPath, 'PORT=3000\n');
-
-    let release: (() => void) | undefined;
-    const holder = withStackComposeLock(nodeId, 'web', () => new Promise<void>((resolve) => {
-      release = resolve;
-    }));
-
-    const pending = request(app)
-      .post('/api/stacks/web/files/upload?overwrite=1')
-      .set('Cookie', adminCookie)
-      .attach('file', Buffer.from('PORT=9999\n'), 'custom.env')
-      .then((response) => response);
-
-    await delay(150);
-    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=3000\n');
-
-    release?.();
-    await holder;
-    const res = await pending;
-
-    expect(res.status).toBe(204);
-    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=9999\n');
-  });
-
-  it('waits before a write through an in-stack bind root rewrites an included file', async () => {
-    const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
-    const configDir = path.join(stackDir, 'config');
-    fs.mkdirSync(configDir, { recursive: true });
-    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'include:\n  - config/base.yaml\nservices:\n  web:\n    image: nginx:latest\n');
-    const includePath = path.join(configDir, 'base.yaml');
-    fs.writeFileSync(includePath, 'services:\n  db:\n    image: redis:7\n');
-
-    let release: (() => void) | undefined;
-    const holder = withStackComposeLock(nodeId, 'web', () => new Promise<void>((resolve) => {
-      release = resolve;
-    }));
-
-    const gateway = FileRootGateway.getInstance(nodeId);
-    const bindRoot = {
-      id: 'bind:test-config',
-      kind: 'bind' as const,
-      label: 'config',
-      hostPathOrName: configDir,
-      mounts: [],
-      readonly: false,
-      accessible: true,
-      browsable: true,
-      writable: true,
-      chmodable: true,
-      dangerous: false,
-      managedSourceOverlap: false,
-      warning: null,
-      backend: 'fs' as const,
-    };
-    const write = gateway.writeIfUnchanged(
-      bindRoot,
-      'web',
-      'base.yaml',
-      'services:\n  db:\n    image: redis:8\n',
-      undefined,
-    );
-
-    await delay(100);
-    expect(fs.readFileSync(includePath, 'utf8')).toBe('services:\n  db:\n    image: redis:7\n');
-
-    release?.();
-    await holder;
-    const result = await write;
-
-    expect(result.ok).toBe(true);
-    expect(fs.readFileSync(includePath, 'utf8')).toBe('services:\n  db:\n    image: redis:8\n');
-  });
-
-  it('waits before an editor save rewrites a selected env file', async () => {
-    const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
-    fs.mkdirSync(stackDir, { recursive: true });
-    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx:latest\n');
-    const envPath = path.join(stackDir, 'custom.env');
-    fs.writeFileSync(envPath, 'PORT=3000\n');
-
-    let release: (() => void) | undefined;
-    const holder = withStackComposeLock(nodeId, 'web', () => new Promise<void>((resolve) => {
-      release = resolve;
-    }));
-
-    const gateway = FileRootGateway.getInstance(nodeId);
-    const write = gateway.writeIfUnchanged(
-      stackSourceFileRoot(),
-      'web',
-      'custom.env',
-      'PORT=9999\n',
-      undefined,
-    );
-
-    await delay(100);
-    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=3000\n');
-
-    release?.();
-    await holder;
-    const result = await write;
-
-    expect(result.ok).toBe(true);
-    expect(fs.readFileSync(envPath, 'utf8')).toBe('PORT=9999\n');
   });
 });
 
