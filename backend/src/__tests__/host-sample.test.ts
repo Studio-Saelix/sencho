@@ -10,6 +10,9 @@
  * both `/proc/meminfo` and the cgroup fixture tree are deterministic.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
 import {
   installArcstatsFsMock,
   type ArcstatsFsMock,
@@ -178,6 +181,8 @@ describe('readLocalHostSample when Docker and the kernel agree', () => {
 describe('readDockerCapacity', () => {
   it('falls back to the kernel view when the first docker info probe rejects, logging once', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const startedAt = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
     try {
       mockDockerInfo.mockRejectedValue(Object.assign(new Error('no socket'), { name: 'Enoent' }));
       const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
@@ -185,13 +190,19 @@ describe('readDockerCapacity', () => {
       expect(wire.cpu.usage).toBe('12.3');
       expect(wire.memory.total).toBe(KERNEL_TOTAL);
 
-      // The failure is not cached: a later poll retries the daemon instead of
-      // replaying a 30s-old failure, while the warning stays one per code.
+      // The failure is not cached, but the retry throttle still stops a poll
+      // from probing again inside the short window; once it passes, the next
+      // poll retries the daemon. The warning stays one per code.
+      await readLocalHostSample(NODE_ID);
+      expect(mockDockerInfo).toHaveBeenCalledTimes(1);
+
+      nowSpy.mockReturnValue(startedAt + 5_001);
       await readLocalHostSample(NODE_ID);
       expect(mockDockerInfo).toHaveBeenCalledTimes(2);
       const failureLogs = warn.mock.calls.filter((call) => String(call[0]).includes('docker info unavailable'));
       expect(failureLogs).toHaveLength(1);
     } finally {
+      nowSpy.mockRestore();
       warn.mockRestore();
     }
   });
@@ -271,6 +282,35 @@ describe('readDockerCapacity', () => {
     }
   });
 
+  it('throttles a failing cold-start probe even when nothing was ever cached', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const startedAt = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
+    try {
+      mockDockerInfo.mockRejectedValue(Object.assign(new Error('no socket'), { name: 'Enoent' }));
+      const first = hostSampleToWire(await readLocalHostSample(NODE_ID));
+      expect(first.cpu.cores).toBe(8);
+      expect(mockDockerInfo).toHaveBeenCalledTimes(1);
+
+      // No good capacity exists, so only the retry throttle can stop a poll
+      // from probing a dead daemon again. Evict the cache to prove the check
+      // does not depend on a stored failure.
+      CacheService.getInstance().invalidate(`docker-capacity:${NODE_ID}`);
+      await readLocalHostSample(NODE_ID);
+      expect(mockDockerInfo).toHaveBeenCalledTimes(1);
+
+      nowSpy.mockReturnValue(startedAt + 5_001);
+      mockDockerInfo.mockResolvedValue({ NCPU: 2, MemTotal: 4 * GiB });
+      const recovered = hostSampleToWire(await readLocalHostSample(NODE_ID));
+      expect(mockDockerInfo).toHaveBeenCalledTimes(2);
+      expect(recovered.cpu.cores).toBe(2);
+      expect(recovered.memory.total).toBe(4 * GiB);
+    } finally {
+      nowSpy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it('caches capacity for 30s per node', async () => {
     await readDockerCapacity(NODE_ID);
     await readDockerCapacity(NODE_ID);
@@ -321,6 +361,46 @@ describe('nested host: capacity from Docker, usage from the cgroup', () => {
     expect(wire.cpu.cores).toBe(2);
     expect(wire.memory.total).toBe(4 * GiB);
     expect(wire.memory.usagePercent).toBe('37.5');
+  });
+
+  it('keeps the legacy wire shape in one scope when one dimension is unknown', async () => {
+    // CPU has no cgroup counter, so memory is measured and CPU is unknown.
+    // A reader that cannot render unknown must not receive a kernel CPU next
+    // to a scoped memory total.
+    setCgroup({ omit: ['cpu.stat'], memoryCurrent: 2 * GiB });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID), { allowUnknown: false });
+    expect(wire.cpu).toEqual({ usage: '12.3', cores: 8 });
+    expect(wire.memory).toEqual({
+      total: KERNEL_TOTAL,
+      used: 4 * GiB,
+      free: 12 * GiB,
+      usagePercent: '25.0',
+    });
+  });
+
+  it('keeps the legacy wire shape in one scope when measured dimensions differ', async () => {
+    // CPU agrees with the kernel (8 cores) and keeps the kernel reading, while
+    // memory disagrees (4 GiB vs 16 GiB) and is measured from the cgroup. A
+    // reader that cannot render unknown must not receive both scopes.
+    mockDockerInfo.mockResolvedValue({ NCPU: 8, MemTotal: 4 * GiB });
+    setCgroup({ cpus: '0-7', memoryCurrent: 2 * GiB });
+    const sample = await readLocalHostSample(NODE_ID);
+    expect(sample.cpu.usage.kind).toBe('measured');
+    expect(sample.memory.usage.kind).toBe('measured');
+    if (sample.cpu.usage.kind !== 'measured' || sample.memory.usage.kind !== 'measured') {
+      throw new Error('expected both dimensions to be measured');
+    }
+    expect(sample.cpu.usage.source).toBe('kernel');
+    expect(sample.memory.usage.source).toBe('cgroup');
+
+    const wire = hostSampleToWire(sample, { allowUnknown: false });
+    expect(wire.cpu).toEqual({ usage: '12.3', cores: 8 });
+    expect(wire.memory).toEqual({
+      total: KERNEL_TOTAL,
+      used: 4 * GiB,
+      free: 12 * GiB,
+      usagePercent: '25.0',
+    });
   });
 
 
@@ -436,6 +516,71 @@ describe('nested host: unknown usage is reported, never the outer machine', () =
     arcFs.setReadError(`${CGROUP}/memory.current`, Object.assign(new Error('denied'), { code: 'EACCES' }));
     const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
     expect(wire.memory.used).toBeNull();
+  });
+
+  it('ignores a cgroup override entry that is not a regular file', async () => {
+    setCgroup({ cpuUsecSequence: [1_000_000, 1_050_000] });
+    arcFs.setStat(`${CGROUP}/cpu.stat`, { isFile: false, size: 100 });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.cpu.usage).toBeNull();
+    // The memory counters on the same tree are still readable.
+    expect(wire.memory.usagePercent).toBe('37.5');
+  });
+
+  it('ignores an oversized cgroup override file', async () => {
+    setCgroup({ memoryCurrent: 2 * GiB });
+    arcFs.setStat(`${CGROUP}/memory.current`, { isFile: true, size: 2 * 1024 * 1024 });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.memory.used).toBeNull();
+  });
+
+  it('reads a short cgroup counter to the end before publishing a value', async () => {
+    // FileHandle.read may return fewer bytes than requested before EOF. A
+    // single read of the first byte of memory.current would publish 0%.
+    setCgroup({ memoryCurrent: 2 * GiB });
+    arcFs.setShortRead(`${CGROUP}/memory.current`, 1);
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.memory.used).toBe(1.5 * GiB);
+    expect(wire.memory.usagePercent).toBe('37.5');
+  });
+
+  it('reports unknown when a regular counter file is shorter than its reported size', async () => {
+    setCgroup({ memoryCurrent: 2 * GiB });
+    const bytes = Buffer.byteLength(`${2 * GiB}\n`);
+    arcFs.setStat(`${CGROUP}/memory.current`, { isFile: true, size: bytes + 5 });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.memory.used).toBeNull();
+  });
+
+  it('caps the read when a pseudo-file reports size zero but its content exceeds the bound', async () => {
+    // cgroup files often report size 0. The bound has to apply to the bytes
+    // actually read, not only to the metadata seen before the read.
+    arcFs.setRead(`${CGROUP}/cgroup.controllers`, 'cpuset cpu memory\n');
+    arcFs.setRead(`${CGROUP}/cpuset.cpus.effective`, '0-1\n');
+    arcFs.setRead(`${CGROUP}/cpu.stat`, `usage_usec 1000000\n${'x'.repeat(2 * 1024 * 1024)}`);
+    arcFs.setStat(`${CGROUP}/cpu.stat`, { isFile: true, size: 0 });
+    const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+    expect(wire.cpu.usage).toBeNull();
+  });
+
+  it('validates the opened file when the pathname was replaced after the earlier check', async () => {
+    // The earlier pathname check sees a small regular file, then the path is
+    // replaced with an oversized file before the read opens it.
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-cgroup-'));
+    try {
+      await fs.writeFile(path.join(root, 'cgroup.controllers'), 'cpuset cpu memory\n');
+      await fs.writeFile(path.join(root, 'cpuset.cpus.effective'), '0-1\n');
+      await fs.writeFile(
+        path.join(root, 'cpu.stat'),
+        `usage_usec 1000000\n${'x'.repeat(2 * 1024 * 1024)}`,
+      );
+      process.env.SENCHO_HOST_CGROUP_PATH = root;
+      arcFs.setStat(path.join(root, 'cpu.stat'), { isFile: true, size: 10 });
+      const wire = hostSampleToWire(await readLocalHostSample(NODE_ID));
+      expect(wire.cpu.usage).toBeNull();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it('prefers the SENCHO_HOST_CGROUP_PATH override and ignores the fixed path', async () => {

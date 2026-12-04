@@ -611,6 +611,8 @@ describe('Direct Git producers drive the revision state', () => {
 
   it('retires the application when the stack itself is deleted', async () => {
     const { DeployedStackDeletionService } = await import('../services/DeployedStackDeletionService');
+    const { ComposeService } = await import('../services/ComposeService');
+    const down = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
     const svc = GitSourceService.getInstance();
     const store = GitOpsStore.getInstance();
     const stackName = 'producers-delete';
@@ -643,6 +645,7 @@ describe('Direct Git producers drive the revision state', () => {
     expect(store.getLiveDirectApplication(stackName)).toBeUndefined();
     expect(store.getApplication(app.id)?.lifecycle_status).toBe('deleted');
     expect(store.getTarget(app.id, 1)?.target_status).toBe('tombstoned');
+    down.mockRestore();
   });
 
   it('closes the operation when a terminal transition is rejected', async () => {

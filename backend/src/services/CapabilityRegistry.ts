@@ -83,6 +83,7 @@ export const CAPABILITIES = [
   'remote-registry-exact-ref-proof-v1',
   'remote-registry-sealed-envelope-v1',
   'remote-image-inspect-v1',
+  'remote-image-stack-refusal-v1',
   'remote-auto-update-checked-v1',
   'gitops-source-controller',
   'fleet-readiness-v1',

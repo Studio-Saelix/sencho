@@ -13,6 +13,8 @@ export interface RemoteImageUpdateFactsOptions {
     detection?: boolean;
     /** With `detection`: probe every image, for the pre-flight of an unattended update. */
     probeAll?: boolean;
+    /** Ask a capable target to report a refused stored deploy spec as its own code. */
+    refusal?: boolean;
 }
 import { parseRemoteImageUpdateFacts, parseRemoteImageUpdateRoster } from './remoteImageUpdateFacts';
 
@@ -55,6 +57,7 @@ async function requestFacts(
             ...(options?.includePolicy ? { policy: true } : {}),
             ...(options?.detection ? { detection: true } : {}),
             ...(options?.detection && options.probeAll ? { probeAll: true } : {}),
+            ...(options?.refusal ? { refusal: true } : {}),
         }), signal,
     }, target.trustedLoopback);
     if (!response.ok) {

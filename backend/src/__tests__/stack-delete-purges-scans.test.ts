@@ -5,6 +5,8 @@
  * janitor reconciler (images are shared and may still exist on the host).
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi, type Mock } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import request from 'supertest';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 
@@ -38,6 +40,7 @@ beforeEach(() => {
   vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
   vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
   vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
+  vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([]);
   const raw = DatabaseService.getInstance().getDb();
   raw.prepare('DELETE FROM vulnerability_scans').run();
 });
@@ -104,7 +107,11 @@ describe('DELETE /api/stacks/:stackName wires pruneVolumes to downStack', () => 
     vi.restoreAllMocks();
     vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
     vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
+    vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([]);
+    vi.spyOn(DockerController.prototype, 'pruneManagedOnly').mockResolvedValue({ success: true, reclaimedBytes: 0 });
     downStackSpy = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    // The wiring test needs a stack that exists, or the deletion skips Compose.
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR!, 'web'), { recursive: true });
   });
 
   it('passes removeVolumes: true when pruneVolumes=true', async () => {
@@ -132,6 +139,7 @@ describe('DeployedStackDeletionService continuation', () => {
     const downStackSpy = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
     vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
     vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
+    vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([]);
     vi.spyOn(DockerController.prototype, 'pruneManagedOnly').mockResolvedValue({ success: true, reclaimedBytes: 0 });
 
     const db = DatabaseService.getInstance();

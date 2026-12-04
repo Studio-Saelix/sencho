@@ -29,6 +29,7 @@ import {
 } from '../helpers/recoveryVolumeGuard';
 import { deriveStackExposure } from './preflight/exposure';
 import { assertPolicyAllows, type UpdatePolicyResult } from './updatePolicy';
+import { withStackComposeLock } from '../helpers/stackComposeLock';
 
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
@@ -152,6 +153,14 @@ function recordNetworkAutoCreatedActivity(
       sanitizeForLog(stackName),
       sanitizeForLog(getErrorMessage(error, 'unknown')),
     );
+  }
+}
+
+/** A teardown Compose actually ran and that did not finish cleanly. */
+export class ComposeDownFailedError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = 'ComposeDownFailedError';
   }
 }
 
@@ -1837,26 +1846,31 @@ export class ComposeService {
 
   /** Interactive compose down (Take down UI / POST /down). Plain `down` by default. */
   async runDown(stackName: string, options?: { removeVolumes?: boolean }, ws?: WebSocket): Promise<void> {
-    const render = this.sharedRender(stackName);
-    await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
-    // Compose's down command takes `--remove-orphans` from COMPOSE_REMOVE_ORPHANS
-    // when the flag is absent, and a one-off of a declared service is then
-    // removed with its volumes. Resolve the policy once, use it for the guard
-    // and pass the explicit flag, so the two cannot disagree.
-    const removeOrphans = envEnablesRemoveOrphans();
-    if (options?.removeVolumes) {
-      await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: removeOrphans }, render);
-    }
-    // Compose sweeps retained hook containers with their volumes whatever
-    // `--volumes` says.
-    await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
-    const stackDir = path.join(this.baseDir, stackName);
-    const args = ['down'];
-    if (options?.removeVolumes) args.push('--volumes');
-    if (removeOrphans) args.push('--remove-orphans');
-    const composeArgs = await this.authoredComposeArgs(stackName, args);
-    await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
-    await this.execute('docker', composeArgs, stackDir, ws);
+    // Hold the compose-file lock from before the guard render until the child
+    // exits: a Sencho compose save cannot then change the authored model the
+    // guard checked and the command loads.
+    await withStackComposeLock(this.nodeId, stackName, async () => {
+      const render = this.sharedRender(stackName);
+      await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
+      // Compose's down command takes `--remove-orphans` from COMPOSE_REMOVE_ORPHANS
+      // when the flag is absent, and a one-off of a declared service is then
+      // removed with its volumes. Resolve the policy once, use it for the guard
+      // and pass the explicit flag, so the two cannot disagree.
+      const removeOrphans = envEnablesRemoveOrphans();
+      if (options?.removeVolumes) {
+        await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: removeOrphans }, render);
+      }
+      // Compose sweeps retained hook containers with their volumes whatever
+      // `--volumes` says.
+      await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
+      const stackDir = path.join(this.baseDir, stackName);
+      const args = ['down'];
+      if (options?.removeVolumes) args.push('--volumes');
+      if (removeOrphans) args.push('--remove-orphans');
+      const composeArgs = await this.authoredComposeArgs(stackName, args);
+      await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
+      await this.execute('docker', composeArgs, stackDir, ws);
+    });
   }
 
   /**
@@ -4036,35 +4050,40 @@ export class ComposeService {
   }
 
   public async downStack(stackName: string, options?: { removeVolumes?: boolean }): Promise<void> {
-    // Outside the try: the catch below swallows teardown failures, and a refusal must not be one.
-    const render = this.sharedRender(stackName);
-    await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
-    // `--remove-orphans` lists one-off `run` containers too: a one-off of a declared
-    // service is removed with its volumes, an orphan without them.
-    if (options?.removeVolumes) await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: true }, render);
-    // Compose sweeps retained hook containers with their volumes whatever
-    // `--volumes` says.
-    await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
-    const stackPath = path.join(this.baseDir, stackName);
-    try {
-      const args = options?.removeVolumes
-        ? ['down', '--volumes', '--remove-orphans']
-        : ['down', '--remove-orphans'];
-      // Resolve the arguments first, as runDown does: a refused stack costs no
-      // live gate, and stack deletion keeps a stack that still runs.
-      const composeArgs = await this.authoredComposeArgs(stackName, args);
-      // Teardown removes the containers a gate would be observing (stack deletion,
-      // and the rollback down of a failed template deploy), so it ends the gates
-      // first, for the same reason runDown does.
-      await this.supersedeGatesForContainerOp(stackName, 'the stack was torn down during the observation');
-      await this.execute('docker', composeArgs, stackPath, undefined, false);
-    } catch (error) {
-      // Sencho's refusal to run Compose is not "nothing to clean up": the stack
-      // may be running, and the caller decides what is left (stack deletion
-      // keeps the files, a template rollback has nothing started to remove).
-      if (error instanceof ComposeExpansionRefusal || isDataRestoreFenceError(error)) throw error;
-      console.warn(`[Teardown] Docker down failed or nothing to clean up for ${sanitizeForLog(stackName)}`);
-    }
+    await withStackComposeLock(this.nodeId, stackName, async () => {
+      // Outside the try: the catch below turns only an executed failure into
+      // ComposeDownFailedError, and a refusal must not be one.
+      const render = this.sharedRender(stackName);
+      await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
+      // `--remove-orphans` lists one-off `run` containers too: a one-off of a declared
+      // service is removed with its volumes, an orphan without them.
+      if (options?.removeVolumes) await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: true }, render);
+      // Compose sweeps retained hook containers with their volumes whatever
+      // `--volumes` says.
+      await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
+      const stackPath = path.join(this.baseDir, stackName);
+      try {
+        const args = options?.removeVolumes
+          ? ['down', '--volumes', '--remove-orphans']
+          : ['down', '--remove-orphans'];
+        // Resolve the arguments first, as runDown does: a refused stack costs no
+        // live gate, and stack deletion keeps a stack that still runs.
+        const composeArgs = await this.authoredComposeArgs(stackName, args);
+        // Teardown removes the containers a gate would be observing (stack deletion,
+        // and the rollback down of a failed template deploy), so it ends the gates
+        // first, for the same reason runDown does.
+        await this.supersedeGatesForContainerOp(stackName, 'the stack was torn down during the observation');
+        await this.execute('docker', composeArgs, stackPath, undefined, true);
+      } catch (error) {
+        // Sencho's refusal to run Compose is not "nothing to clean up": the stack
+        // may be running, and the caller decides what is left (stack deletion
+        // keeps the files, a template rollback has nothing started to remove).
+        if (error instanceof ComposeExpansionRefusal || isDataRestoreFenceError(error)) throw error;
+        const message = `Docker Compose down failed for "${stackName}". Some containers or volumes may still be in place.`;
+        console.warn('[Teardown] %s', sanitizeForLog(message));
+        throw new ComposeDownFailedError(message, error);
+      }
+    });
   }
 
   /**

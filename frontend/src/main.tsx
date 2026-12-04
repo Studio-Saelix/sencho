@@ -9,6 +9,7 @@ import App from './App.tsx'
 import ErrorBoundary from './components/ErrorBoundary.tsx'
 import { initializeDensity } from './hooks/use-density'
 import { initializeTheme } from './hooks/use-theme'
+import { registerServiceWorker } from './lib/pwa'
 
 initializeDensity()
 initializeTheme()
@@ -20,3 +21,5 @@ createRoot(document.getElementById('root')!).render(
     </ErrorBoundary>
   </StrictMode>,
 )
+
+registerServiceWorker()

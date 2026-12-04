@@ -7,7 +7,11 @@ import { probeRemoteImageUpdate } from './remoteImageUpdateProbe';
 import { mergeImageUpdateAuthority } from './imageUpdateAuthority';
 import { ImageUpdateService, UPDATE_VERIFICATION_INCOMPLETE_WARNING, type ImageCheckResult } from './ImageUpdateService';
 import type { RemoteAutoUpdateScanner } from './AutoUpdateRemoteCoordinator';
-import type { ImageUpdateImageFacts, ImageUpdateStackFacts } from './imageUpdateFacts';
+import {
+    REMOTE_STACK_INPUT_REFUSAL_CAPABILITY,
+    type ImageUpdateImageFacts,
+    type ImageUpdateStackFacts,
+} from './imageUpdateFacts';
 import { DatabaseService } from './DatabaseService';
 import { buildSummary, servicePreviewImage, type UpdatePreviewImage } from './UpdatePreviewService';
 import type { ImageUpdateDetectResult } from './imageUpdateDetect';
@@ -18,8 +22,9 @@ import {
     uncheckedRefs,
 } from './updateDetectionDirectives';
 import { parseImageRef } from './registry-api';
-import { probeRemoteCapability } from '../helpers/remoteCapabilities';
+import { probeRemoteCapabilities, probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { SENCHO_LABEL_DETECTION_CAPABILITY, SENCHO_LABEL_POLICY_CAPABILITY } from '../helpers/senchoLabels';
+import { DeploySpecRefusedError } from '../utils/authoredComposeArgs';
 
 const NOT_CHECKED: ImageCheckResult = { hasUpdate: false, checkStatus: 'not_checkable', notCheckable: true };
 
@@ -73,17 +78,32 @@ export class RemoteImageUpdateService implements RemoteAutoUpdateScanner {
     public async getPreview(nodeId: number, stack: string, signal: AbortSignal) {
         // A failed metadata probe is not an older target. Treating it as one
         // would drop the labels and overwrite a capable target's suppression.
-        const detection = await this.detectionCapability(nodeId);
+        // Both answers come from one live metadata read. Two probes could split
+        // across a timeout and downgrade a capable node on the second answer.
+        const capabilities = await probeRemoteCapabilities(nodeId, [
+            SENCHO_LABEL_DETECTION_CAPABILITY,
+            REMOTE_STACK_INPUT_REFUSAL_CAPABILITY,
+        ] as const);
+        const detection = capabilities[SENCHO_LABEL_DETECTION_CAPABILITY];
+        const stackRefusal = capabilities[REMOTE_STACK_INPUT_REFUSAL_CAPABILITY];
         if (detection.kind === 'unreachable') {
             throw new Error('Target metadata is unavailable; update status was not refreshed');
         }
         // The preview verifies every image a whole-stack apply would pull,
         // including one only checks-off services use.
-        const options = detection.kind === 'supported'
+        const options: RemoteImageUpdateFactsOptions = detection.kind === 'supported'
             ? { detection: true, probeAll: true }
             : { detection: false };
+        if (stackRefusal.kind === 'supported') options.refusal = true;
         const facts = await fetchRemoteImageUpdateFacts(nodeId, stack, signal, options);
-        if (!facts.model.renderable) throw new Error(facts.model.error);
+        if (!facts.model.renderable) {
+            // A target whose stored deploy spec is refused reports that as a
+            // stack property, so the hub answers the same 4xx a local read does.
+            if (facts.model.code === 'stack_input_refused') {
+                throw new DeploySpecRefusedError(facts.model.error);
+            }
+            throw new Error(facts.model.error);
+        }
         const directives = directivesFromFacts(facts);
         const unchecked = hubUncheckedRefs(facts, options);
         const previewServices = facts.services.filter(service => !service.hasBuild);
@@ -207,28 +227,22 @@ export class RemoteImageUpdateService implements RemoteAutoUpdateScanner {
      * records a failed check instead of overwriting filtered evidence.
      */
     private async scanOptions(nodeId: number): Promise<RemoteImageUpdateFactsOptions> {
-        const [includePolicy, detection] = await Promise.all([
-            this.targetEvaluatesPolicy(nodeId),
-            this.detectionCapability(nodeId),
-        ]);
+        const capabilities = await probeRemoteCapabilities(nodeId, [
+            SENCHO_LABEL_POLICY_CAPABILITY,
+            SENCHO_LABEL_DETECTION_CAPABILITY,
+        ] as const);
+        const detection = capabilities[SENCHO_LABEL_DETECTION_CAPABILITY];
         if (detection.kind === 'unreachable') {
             throw new Error('Target metadata is unavailable; update status was not refreshed');
         }
-        return { includePolicy, detection: detection.kind === 'supported' };
+        return {
+            includePolicy: capabilities[SENCHO_LABEL_POLICY_CAPABILITY].kind === 'supported',
+            detection: detection.kind === 'supported',
+        };
     }
 
     /** Whether the target evaluates the update detection labels, is older, or did not answer. */
     public async detectionCapability(nodeId: number) {
         return probeRemoteCapability(nodeId, SENCHO_LABEL_DETECTION_CAPABILITY);
-    }
-
-    /**
-     * Whether the target can evaluate `io.sencho.update`. An older target cannot,
-     * so the facts request omits the policy and its rows keep the last decision
-     * instead of the hub guessing one from its own filesystem.
-     */
-    private async targetEvaluatesPolicy(nodeId: number): Promise<boolean> {
-        const capability = await probeRemoteCapability(nodeId, SENCHO_LABEL_POLICY_CAPABILITY);
-        return capability.kind === 'supported';
     }
 }

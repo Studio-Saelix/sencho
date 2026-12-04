@@ -11,6 +11,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import SelfIdentityService from '../services/SelfIdentityService';
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
@@ -101,6 +102,9 @@ function probeRunner(dev = 63, ino = 42) {
     run: async (spec: { profile: string; onStdoutLine?: (line: string) => void }) => {
       if (spec.profile === 'probe' && spec.onStdoutLine) {
         spec.onStdoutLine(JSON.stringify({ dev, ino, uid: 0, gid: 0, mode: 16877 }));
+        return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+      }
+      if (spec.profile === 'unlock') {
         return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
       }
       return { exitCode: 1, stderrTail: 'unexpected helper run', aborted: false, killed: false };
@@ -307,6 +311,71 @@ describe('create point', () => {
     expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryStore.RecoveryRepositoryStore.getInstance().getActive()?.id ?? '')).toBeNull();
   });
 
+  it('clears restic locks when a capture is cancelled', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    await seedProtectableVolume();
+    const profiles: string[] = [];
+    helperOverride = {
+      run: async (spec: { profile: string; onStdoutLine?: (line: string) => void }) => {
+        profiles.push(spec.profile);
+        if (spec.profile === 'probe' && spec.onStdoutLine) {
+          spec.onStdoutLine(JSON.stringify({ dev: 63, ino: 42, uid: 0, gid: 0, mode: 16877 }));
+          return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+        }
+        return { exitCode: spec.profile === 'unlock' ? 0 : 1, stderrTail: '', aborted: false, killed: false };
+      },
+      removeForeignEpochHelpers: async () => 0,
+      countForeignEpochHelpers: async () => 0,
+    } as unknown as import('../services/recovery/restic/helperRunner').RecoveryHelperRunner;
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({
+      createPoint: async () => ({ ok: false as const, errorClass: 'interrupted' }),
+    }) as never);
+    service().markReadyForTests();
+
+    await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-cancel-unlock',
+      requestDigest: runner.sha256Digest(['create_point', VOLUME]), transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    // The backup profile keeps restic's lock; an interrupted run must clear it
+    // while Sencho still holds the repository lock.
+    expect(profiles).toContain('unlock');
+  });
+
+  it('keeps a cancelled capture completion_unknown when restic unlock fails', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    helperOverride = {
+      run: async (spec: { profile: string; onStdoutLine?: (line: string) => void }) => {
+        if (spec.profile === 'probe' && spec.onStdoutLine) {
+          spec.onStdoutLine(JSON.stringify({ dev: 63, ino: 42, uid: 0, gid: 0, mode: 16877 }));
+          return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+        }
+        return { exitCode: spec.profile === 'unlock' ? 1 : 0, stderrTail: '', aborted: false, killed: false };
+      },
+      removeForeignEpochHelpers: async () => 0,
+      countForeignEpochHelpers: async () => 0,
+    } as unknown as import('../services/recovery/restic/helperRunner').RecoveryHelperRunner;
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({
+      createPoint: async () => ({ ok: false as const, errorClass: 'interrupted' }),
+    }) as never);
+    service().markReadyForTests();
+
+    const admitted = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-cancel-unlock-fails',
+      requestDigest: runner.sha256Digest(['create_point', VOLUME]), transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    // The repository lock must stay reviewable instead of being released under a
+    // restic lock that may still be held.
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', seeded.repositoryId)?.staleSince)
+      .not.toBeNull();
+  });
+
   it('fails the point when the storage generation changed during the capture', async () => {
     stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
     await seedProtectableVolume();
@@ -325,6 +394,37 @@ describe('create point', () => {
       .toMatchObject({ status: 'failed', failureClass: 'identity_unknown' });
     expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id))
       .toMatchObject({ state: 'failed', errorClass: 'identity_unknown' });
+  });
+
+  it('keeps a failed capture completion_unknown when restic unlock fails', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    helperOverride = {
+      run: async (spec: { profile: string; onStdoutLine?: (line: string) => void }) => {
+        if (spec.profile === 'probe' && spec.onStdoutLine) {
+          spec.onStdoutLine(JSON.stringify({ dev: 63, ino: 42, uid: 0, gid: 0, mode: 16877 }));
+          return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+        }
+        return { exitCode: spec.profile === 'unlock' ? 1 : 0, stderrTail: '', aborted: false, killed: false };
+      },
+      removeForeignEpochHelpers: async () => 0,
+      countForeignEpochHelpers: async () => 0,
+    } as unknown as import('../services/recovery/restic/helperRunner').RecoveryHelperRunner;
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({
+      createPoint: async () => ({ ok: false as const, errorClass: 'identity_unknown' }),
+    }) as never);
+    service().markReadyForTests();
+
+    const admitted = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-failed-unlock',
+      requestDigest: runner.sha256Digest(['create_point', VOLUME]), transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', seeded.repositoryId)?.staleSince)
+      .not.toBeNull();
   });
 
   it('refuses a second request while the storage lock is held, before answering 202', async () => {
@@ -434,6 +534,29 @@ describe('create point', () => {
       nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-7',
       requestDigest: runner.sha256Digest(['create_point', 'other_volume']), transport: 'local', authorize: allowAll,
     })).rejects.toMatchObject({ errorClass: 'invalid_request' });
+  });
+
+  it('answers a replay after the volume was removed instead of refusing it', async () => {
+    const fake = stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    await seedProtectableVolume();
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    const digest = runner.sha256Digest(['create_point', VOLUME]);
+    const first = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-gone',
+      requestDigest: digest, transport: 'local', authorize: allowAll,
+    });
+    await service().whenIdleForTests();
+
+    // The caller removed the volume after the capture the first request admitted.
+    fake.volumes.delete(VOLUME);
+    const replay = await service().admitCreatePoint({
+      nodeId, volumeName: VOLUME, actor: 'alice', idempotencyKey: 'key-gone',
+      requestDigest: digest, transport: 'local', authorize: allowAll,
+    });
+    expect(replay.replayed).toBe(true);
+    expect(replay.operation.id).toBe(first.operation.id);
   });
 });
 
@@ -601,6 +724,66 @@ describe('repository provisioning', () => {
     expect(rows).toHaveLength(1);
   });
 
+  it('a failed replace retry continues the half-built generation', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: 'sencho-recovery-test-g1', labels: {} }] }));
+    await seedProtectableVolume();
+    helperOverride = configRunner({ exitCode: 0 }).helper;
+    service().markReadyForTests();
+    // The failed attempt registered g2 before it could make it active.
+    const halfBuilt = repositoryStore.RecoveryRepositoryStore.getInstance().register({
+      ownerNodeKey: ENGINE_KEY,
+      kind: 'local_volume',
+      locator: 'sencho-recovery-test-g2',
+      failureDomain: 'same_failure_domain',
+    });
+    const localRepository = await import('../services/recovery/localRepository');
+    const provision = vi.spyOn(localRepository.RepositoryProvisioner.prototype, 'provision')
+      .mockImplementation(async () => ({ repository: halfBuilt, created: false }));
+    try {
+      await service().admitRepositoryInit({
+        actor: 'alice', idempotencyKey: 'replace-half-built', replace: true, transport: 'local',
+      });
+      await service().whenIdleForTests();
+      expect(provision.mock.calls[0][1]).toMatchObject({ generation: 2 });
+    } finally {
+      provision.mockRestore();
+    }
+  });
+
+  it('records a successful provision as succeeded when the health refresh fails', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: 'sencho-recovery-test-g1', labels: {} }] }));
+    await seedProtectableVolume();
+    helperOverride = configRunner({ exitCode: 0 }).helper;
+    service().markReadyForTests();
+    const localRepository = await import('../services/recovery/localRepository');
+    const provision = vi.spyOn(localRepository.RepositoryProvisioner.prototype, 'provision')
+      .mockImplementation(async () => {
+        const replacement = repositoryStore.RecoveryRepositoryStore.getInstance().register({
+          ownerNodeKey: ENGINE_KEY,
+          kind: 'local_volume',
+          locator: 'sencho-recovery-test-g2',
+          failureDomain: 'same_failure_domain',
+        });
+        repositoryStore.RecoveryRepositoryStore.getInstance().setFingerprint(replacement.id, 'd'.repeat(32));
+        repositoryStore.RecoveryRepositoryStore.getInstance().setActive(replacement.id);
+        return { repository: replacement, created: true };
+      });
+    const health = vi.spyOn(
+      service() as unknown as { refreshHealthDeep: (operationId: string) => Promise<void> },
+      'refreshHealthDeep',
+    ).mockRejectedValue(new Error('health read failed'));
+    try {
+      const admitted = await service().admitRepositoryInit({
+        actor: 'alice', idempotencyKey: 'replace-health-fails', replace: true, transport: 'local',
+      });
+      await service().whenIdleForTests();
+      expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id)?.state).toBe('succeeded');
+    } finally {
+      provision.mockRestore();
+      health.mockRestore();
+    }
+  });
+
   describe('a plain provision succeeds only for a repository that opens', () => {
     const LOCATOR = 'sencho-recovery-test-g1';
 
@@ -704,12 +887,16 @@ describe('repository provisioning', () => {
       stubDocker(fake);
       await seedProtectableVolume();
       helperOverride = configRunner({ exitCode: 0 }).helper;
+      const registerHelper = vi.spyOn(SelfIdentityService.getInstance(), 'registerRecoveryImage');
       service().markReadyForTests();
       const admitted = await service().admitRepositoryInit({
         actor: 'alice', idempotencyKey: 'plain-pulls', replace: false, transport: 'local',
       });
       await service().whenIdleForTests();
       expect(pulled).toBe(true);
+      // A digest pull leaves the image untagged and a prune would remove it, so
+      // the confirm path registers what it just pulled.
+      expect(registerHelper).toHaveBeenCalledWith('sha256:helper');
       expect(operations.RecoveryOperationStore.getInstance().get(admitted.operation.id)?.state).toBe('succeeded');
     });
 
@@ -1173,6 +1360,49 @@ describe('repository provisioning', () => {
 });
 
 describe('verify', () => {
+  it('answers a replay after the point changed state instead of refusing it', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const seeded = await seedProtectableVolume();
+    const store = points.RecoveryPointStore.getInstance();
+    const point = store.begin({
+      kind: 'root',
+      storageId: seeded.storage.id,
+      expectedGenerationToken: 'token-1',
+      repositoryId: seeded.repositoryId,
+      trigger: 'manual',
+      actor: 'alice',
+      sourceOperationId: 'op-verify-replay',
+      sourceNodeKey: ENGINE_KEY,
+      engineId: 'restic',
+    });
+    store.finalize(point.id, {
+      status: 'succeeded',
+      evidence: { snapshotId: 'snap-replay', capture: { fileCount: 1, byteCount: 1, skippedCount: 0 }, exclusions: [], consistency: 'unknown' },
+    });
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    const request = {
+      nodeId,
+      pointId: point.id,
+      actor: 'alice',
+      idempotencyKey: 'verify-replay',
+      requestDigest: runner.sha256Digest(['verify_point', point.id, 'engine_check_metadata']),
+      transport: 'local' as const,
+      method: 'engine_check_metadata' as const,
+      authorize: allowAll,
+    };
+    const first = await service().admitVerify(request);
+    await service().whenIdleForTests();
+
+    // The point is gone before the retry: re-reading it would refuse the request
+    // the first attempt already admitted and ran.
+    recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_points WHERE id = ?').run(point.id);
+    const replay = await service().admitVerify(request);
+    expect(replay.replayed).toBe(true);
+    expect(replay.operation.id).toBe(first.operation.id);
+  });
+
   it('records a repository-wide result on every point of the repository', async () => {
     stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
     const seeded = await seedProtectableVolume();
@@ -1314,6 +1544,26 @@ describe('restore', () => {
       authorize: allowAll,
       authorizeCrossStack: () => false,
     })).rejects.toMatchObject({ errorClass: 'permission_denied' });
+  });
+
+  it('refuses one of Sencho\'s own volumes as a restore target', async () => {
+    stubDocker(fakeDocker({ volumes: [{ name: VOLUME, labels: {} }] }));
+    const { pointId } = await seedPoint();
+    SelfIdentityService.getInstance().registerRecoveryVolume('sencho_data');
+    runner.RecoveryEngineService.setEngineFactoryForTests(() => engineReturning({}) as never);
+    service().markReadyForTests();
+
+    await expect(service().admitRestore({
+      nodeId,
+      pointId,
+      targetVolumeName: 'sencho_data',
+      actor: 'alice',
+      idempotencyKey: 'restore-own',
+      requestDigest: runner.sha256Digest(['restore', pointId, 'sencho_data', 'new_volume']),
+      transport: 'local',
+      authorize: allowAll,
+      authorizeCrossStack: allowAll,
+    })).rejects.toMatchObject({ errorClass: 'invalid_request' });
   });
 
   it('aborts without touching a target it did not create', async () => {
