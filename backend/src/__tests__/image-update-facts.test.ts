@@ -122,6 +122,20 @@ describe('image update facts roster', () => {
     expect(collect).not.toHaveBeenCalled();
   });
 
+  it('asks for the stack-input refusal only when the request opts in', async () => {
+    const { collect } = await mockFacts();
+    const response = await factsRequest({ ...envelope, stack: 'web', refusal: true });
+    expect(response.status).toBe(200);
+    expect(collect).toHaveBeenCalledExactlyOnceWith(
+      nodeId, 'web', requestNonce, { includePolicy: false, detection: false, probeAll: false, refusal: true },
+    );
+
+    collect.mockClear();
+    const badType = await factsRequest({ ...envelope, stack: 'web', refusal: 'yes' });
+    expect(badType.status).toBe(400);
+    expect(collect).not.toHaveBeenCalled();
+  });
+
   it('returns all stack facts without changing their observation metadata', async () => {
     const { collect } = await mockFacts();
     collect.mockImplementation(async (_node, stack) => ({ ...stackFacts, name: stack }));

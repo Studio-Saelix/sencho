@@ -109,7 +109,8 @@
                   "features/app-store",
                   "features/global-search",
                   "features/deep-links",
-                  "features/appearance"
+                  "features/appearance",
+                  "features/install-on-phone"
                 ]
               },
               {

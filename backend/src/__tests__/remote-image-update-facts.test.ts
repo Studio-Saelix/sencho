@@ -75,6 +75,18 @@ describe('remote image facts boundary', () => {
         expect(parseRemoteImageUpdateFacts(body, nonce, 'web')).toEqual(body);
     });
 
+    it('accepts a stack-input refusal as its own model code', () => {
+        const body = response();
+        body.stacks[0].model = {
+            renderable: false,
+            code: 'stack_input_refused',
+            error: 'Invalid compose file path in deploy spec for stack "web"',
+        };
+        body.stacks[0].images = [];
+        body.stacks[0].services = [];
+        expect(parseRemoteImageUpdateFacts(body, nonce, 'web')).toEqual(body);
+    });
+
     it('bounds image and stack counts and requires unique roster names', () => {
         const body = response();
         body.stacks[0].images = Array.from({ length: 25 }, (_, i) => ({ ...body.stacks[0].images[0], ref: `nginx:${i}` }));

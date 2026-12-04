@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildEffectiveServiceModel } from '../services/effectiveServiceModel';
+import { buildEffectiveServiceModel, readEffectiveStackFacts } from '../services/effectiveServiceModel';
 import { collectTargetImageAuthority } from '../services/imageUpdateTargetAuthority';
 
 const docker = vi.hoisted(() => ({
@@ -97,6 +97,49 @@ it('returns render failure without Docker inspection or registry authority', asy
     expect(docker.getAllContainers).not.toHaveBeenCalled();
     expect(docker.getDocker).not.toHaveBeenCalled();
     expect(collectTargetImageAuthority).not.toHaveBeenCalled();
+});
+
+it('marks a stack-input render refusal as its own model code', async () => {
+    vi.mocked(readEffectiveStackFacts).mockResolvedValueOnce({
+        model: {
+            renderable: false,
+            code: 'effective_model_render_failed',
+            error: 'Invalid compose file path in deploy spec for stack "site"',
+        },
+        labels: null,
+        stackInputRefusal: true,
+    });
+
+    const facts = await ImageUpdateFactsService.getInstance().collect(
+        1, 'site', 'a'.repeat(32), { refusal: true },
+    );
+    expect(facts.model).toEqual({
+        renderable: false,
+        code: 'stack_input_refused',
+        error: 'Invalid compose file path in deploy spec for stack "site"',
+    });
+    expect(facts.services).toEqual([]);
+    expect(facts.images).toEqual([]);
+    expect(docker.getAllContainers).not.toHaveBeenCalled();
+});
+
+it('keeps the generic render code when the hub did not ask for the stack-input refusal', async () => {
+    vi.mocked(readEffectiveStackFacts).mockResolvedValueOnce({
+        model: {
+            renderable: false,
+            code: 'effective_model_render_failed',
+            error: 'Invalid compose file path in deploy spec for stack "site"',
+        },
+        labels: null,
+        stackInputRefusal: true,
+    });
+
+    const facts = await ImageUpdateFactsService.getInstance().collect(1, 'site', 'a'.repeat(32));
+    expect(facts.model).toEqual({
+        renderable: false,
+        code: 'effective_model_render_failed',
+        error: 'Invalid compose file path in deploy spec for stack "site"',
+    });
 });
 
 it('keeps digest-pinned references immutable without inspecting a substituted tag', async () => {
