@@ -129,7 +129,7 @@ describe('deploy provenance trust boundary', () => {
     });
   });
 
-  it('does not trust deploy provenance headers on user session JWTs', async () => {
+  it('refuses deploy provenance headers on a user session JWT', async () => {
     const { DatabaseService } = await import('../services/DatabaseService');
     const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME);
     expect(user).toBeTruthy();
@@ -138,12 +138,12 @@ describe('deploy provenance trust boundary', () => {
       role: 'admin',
       tv: user!.token_version,
     });
-    const result = await runAuth({
-      authorization: `Bearer ${token}`,
-      [PROXY_DEPLOY_SOURCE_HEADER]: 'scheduler',
-      [PROXY_DEPLOY_ACTOR_HEADER]: 'system:scheduler',
-    });
-    expect(result.nextCalled).toBe(true);
-    expect(result.deployContext).toBeUndefined();
+    const res = await request(app)
+      .get('/api/stacks')
+      .set('Authorization', `Bearer ${token}`)
+      .set(PROXY_DEPLOY_SOURCE_HEADER, 'scheduler')
+      .set(PROXY_DEPLOY_ACTOR_HEADER, 'system:scheduler');
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('NODE_CREDENTIAL_NOT_SUPPORTED');
   });
 });

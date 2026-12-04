@@ -17,11 +17,12 @@ import { ROLE_PERMISSIONS } from '../middleware/permissions';
 import { rejectUpgrade as reject } from './reject';
 import { MESH_REJECT_HEADER } from '../mesh/rejectReason';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
-import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { PROXY_ROLE_HEADER, hasRelayedCallMarker } from '../services/license-headers';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
 import { isDebugEnabled } from '../utils/debug';
 import { API_TOKEN_ACTOR_ROLE_CAPABILITY, HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
 import { probeTargetCapability, relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
+import { isUserSessionNodeCredential } from '../helpers/nodeCredential';
 
 import {
   consoleSessionPathForPathname,
@@ -285,6 +286,20 @@ export function attachUpgrade(
       const parsedUrl = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
       const pathname = parsedUrl.pathname;
 
+      // A user session is not a node credential. A relayed upgrade carries the
+      // forwarding hub's actor role (or another machine header), and honoring
+      // the session's own role there would let it act with more than the role
+      // that was forwarded. An upgrade that names a node is still being handled
+      // by its own hub, which resolves and overwrites those headers first.
+      if (
+        wsResolvedUser
+        && bearerToken !== null
+        && !parsedUrl.searchParams.has('nodeId')
+        && hasRelayedCallMarker(req.headers)
+      ) {
+        return rejectWith(403, 'Forbidden', 'forbidden');
+      }
+
       // Path-scoped, one-time console_session tokens for interactive surfaces.
       // Consume runs at upgrade acceptance (before PTY spawn); missing exp/jti fail closed.
       if (isConsoleSessionScope(decoded.scope)) {
@@ -407,6 +422,13 @@ export function attachUpgrade(
         );
         if (!relay.ok) {
           return reject(socket, relay.status, relay.status === 401 ? 'Unauthorized' : 'Forbidden');
+        }
+        // A saved user session token authenticates as its own user on the node
+        // and ignores the relayed role. An admin relay is no escalation, but a
+        // non-admin one is, so refuse it here for every receiver, including one
+        // that does not make this check itself.
+        if (relay.role !== 'admin' && isUserSessionNodeCredential(target.apiToken)) {
+          return reject(socket, 403, 'Forbidden');
         }
         if (relayNeedsTokenNarrowing(target.apiToken, relay.role)) {
           const narrowing = await probeTargetCapability(target, API_TOKEN_ACTOR_ROLE_CAPABILITY);

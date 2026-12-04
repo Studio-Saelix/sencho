@@ -16,8 +16,9 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 import { parse as parseYaml } from 'yaml';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { resetTrustedProxyBlockListCache } from '../helpers/trustedProxyCidrs';
 
 interface ComposeService {
@@ -316,7 +317,7 @@ describe('POST /api/nodes/:id/pilot/enroll', () => {
         name: 'proxy-not-pilot',
         type: 'remote',
         api_url: 'http://192.168.1.50:1852',
-        api_token: 'tok',
+        api_token: jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' }),
       });
 
     const regen = await request(app)
@@ -418,7 +419,7 @@ describe('Enrollment rate limiter wiring', () => {
         name: 'proxy-global-limit',
         type: 'remote',
         api_url: 'http://192.168.1.51:1852',
-        api_token: 'tok',
+        api_token: jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' }),
       });
 
     const limit = parseInt(res.headers['ratelimit-limit'], 10);

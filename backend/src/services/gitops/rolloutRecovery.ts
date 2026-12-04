@@ -29,6 +29,7 @@ import { sanitizeForLog } from '../../utils/safeLog';
 import { safeAxiosTransport } from '../../utils/outboundTarget';
 import { formatScopedStackActionsHeader } from '../../helpers/stackRouteAuth';
 import { probeTargetCapability, relayNeedsTokenNarrowing } from '../../helpers/remoteCapabilities';
+import { isUserSessionNodeCredential } from '../../helpers/nodeCredential';
 import { API_TOKEN_ACTOR_ROLE_CAPABILITY } from '../CapabilityRegistry';
 import {
   PROXY_DEPLOY_ACTOR_HEADER,
@@ -437,6 +438,14 @@ async function restoreRemote(args: {
       ok: false,
       code: 'RESTORE_NOT_SENT',
       error: 'The owning node is unreachable.',
+      failureClass: 'pre_mutation',
+    };
+  }
+  if (args.role !== 'admin' && isUserSessionNodeCredential(target.apiToken)) {
+    return {
+      ok: false,
+      code: 'RESTORE_NOT_SENT',
+      error: 'The owning node uses a user session token as its node credential. Replace it with a node token or an API token before restoring for a non-admin user.',
       failureClass: 'pre_mutation',
     };
   }

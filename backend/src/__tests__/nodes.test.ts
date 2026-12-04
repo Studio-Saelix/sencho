@@ -31,7 +31,7 @@ async function createRemoteNode(token: string): Promise<number> {
       type: 'remote',
       mode: 'proxy',
       api_url: 'http://192.168.1.77:1852',
-      api_token: 'tok-original',
+      api_token: NODE_CREDENTIAL,
       compose_dir: '/app/compose',
     });
   expect(res.status).toBe(200);
@@ -41,6 +41,9 @@ async function createRemoteNode(token: string): Promise<number> {
 let tmpDir: string;
 let app: import('express').Express;
 let authHeader: string;
+/** A credential the node form accepts: a node_proxy JWT from the remote. */
+const NODE_CREDENTIAL = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+const ROTATED_NODE_CREDENTIAL = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 
 beforeAll(async () => {
   tmpDir = await setupTestDb();
@@ -96,7 +99,7 @@ describe('POST /api/nodes - api_url SSRF validation (C2 fix)', () => {
         name: 'lan-node',
         type: 'remote',
         api_url: 'http://192.168.1.50:1852',
-        api_token: 'sometoken',
+        api_token: NODE_CREDENTIAL,
       });
     // Should succeed (201 or 200) - not a validation error
     expect(res.status).not.toBe(400);
@@ -119,7 +122,7 @@ describe('POST /api/nodes - api_url SSRF validation (C2 fix)', () => {
         type: 'remote',
         mode: 'proxy',
         api_url: 'http://192.168.1.77:1852',
-        api_token: 'tok',
+        api_token: NODE_CREDENTIAL,
         compose_dir: '/app/compose',
       });
     expect(res.status).toBe(400);
@@ -205,7 +208,7 @@ describe('Node read endpoints never leak the api_token (C-1)', () => {
     expect(Object.prototype.hasOwnProperty.call(res.body, 'api_token')).toBe(false);
     expect(res.body.has_token).toBe(true);
     // The decrypted secret still lives server-side for the proxy / test paths.
-    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe('tok-original');
+    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe(NODE_CREDENTIAL);
   });
 });
 
@@ -217,7 +220,7 @@ describe('PUT /api/nodes/:id preserves the token unless a new one is supplied (H
       .set('Authorization', authHeader)
       .send({ name: 'renamed-keep', api_url: 'http://192.168.1.77:1852', compose_dir: '/app/compose' });
     expect(res.status).toBe(200);
-    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe('tok-original');
+    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe(NODE_CREDENTIAL);
   });
 
   it('keeps the stored token when api_token is an empty string', async () => {
@@ -227,7 +230,7 @@ describe('PUT /api/nodes/:id preserves the token unless a new one is supplied (H
       .set('Authorization', authHeader)
       .send({ name: 'renamed-blank', api_token: '', api_url: 'http://192.168.1.77:1852', compose_dir: '/app/compose' });
     expect(res.status).toBe(200);
-    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe('tok-original');
+    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe(NODE_CREDENTIAL);
   });
 
   it('rotates the token when a non-empty api_token is supplied', async () => {
@@ -235,9 +238,9 @@ describe('PUT /api/nodes/:id preserves the token unless a new one is supplied (H
     const res = await request(app)
       .put(`/api/nodes/${id}`)
       .set('Authorization', authHeader)
-      .send({ name: 'renamed-rotate', api_token: 'tok-new', api_url: 'http://192.168.1.77:1852', compose_dir: '/app/compose' });
+      .send({ name: 'renamed-rotate', api_token: ROTATED_NODE_CREDENTIAL, api_url: 'http://192.168.1.77:1852', compose_dir: '/app/compose' });
     expect(res.status).toBe(200);
-    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe('tok-new');
+    expect(DatabaseService.getInstance().getNode(id)?.api_token).toBe(ROTATED_NODE_CREDENTIAL);
   });
 });
 
@@ -251,7 +254,7 @@ describe('PUT /api/nodes/:id name collision', () => {
         type: 'remote',
         mode: 'proxy',
         api_url: 'http://192.168.1.77:1852',
-        api_token: 'tok-name-collision',
+        api_token: NODE_CREDENTIAL,
         compose_dir: '/app/compose',
       });
     expect(res.status).toBe(200);
@@ -382,7 +385,7 @@ describe('node name archive storage', () => {
         type: 'remote',
         mode: 'proxy',
         api_url: 'http://192.168.1.77:1852',
-        api_token: 'tok-archive-name',
+        api_token: NODE_CREDENTIAL,
         compose_dir: '/app/compose',
       });
   }
@@ -765,7 +768,7 @@ describe('DatabaseService direct local-node enforcement', () => {
       compose_dir: '/app/compose',
       is_default: true,
       api_url: 'http://192.168.1.77:1852',
-      api_token: 'tok',
+      api_token: NODE_CREDENTIAL,
     });
     try {
       expect(() => db.deleteNode(localId)).toThrow(/only local node/i);

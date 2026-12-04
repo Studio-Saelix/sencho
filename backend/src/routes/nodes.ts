@@ -33,6 +33,7 @@ import { isArchiveStorableName } from '../services/cloudBackupArchive';
 import { getExistingSealingKey } from '../helpers/registryEnvelopeSeal';
 import { SealedSecretDeliveryService, type SealingKeyReport } from '../services/sealedSecrets/SealedSecretDeliveryService';
 import { isSealedSecretError } from '../services/sealedSecrets/errors';
+import { nodeCredentialProblem } from '../helpers/nodeCredential';
 
 const NODE_SCOPE_MESSAGE = 'API tokens cannot manage nodes.';
 /**
@@ -215,6 +216,10 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
         }
         throw error;
       }
+      const credentialProblem = nodeCredentialProblem(api_token);
+      if (credentialProblem) {
+        return res.status(400).json({ error: credentialProblem });
+      }
     }
 
     const id = DatabaseService.getInstance().addNode({
@@ -306,6 +311,11 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
     // string rotates it.
     if (typeof updates.api_token !== 'string' || updates.api_token.trim() === '') {
       delete updates.api_token;
+    } else {
+      const credentialProblem = nodeCredentialProblem(updates.api_token);
+      if (credentialProblem) {
+        return res.status(400).json({ error: credentialProblem });
+      }
     }
 
     const existingNode = DatabaseService.getInstance().getNode(id);

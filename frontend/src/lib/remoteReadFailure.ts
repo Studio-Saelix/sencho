@@ -220,7 +220,7 @@ export function remoteReadFailureMessage(
     case 'unauthorized':
       return `You do not have access to this data on ${target}.`;
     case 'node-credential':
-      return `The stored credential for ${target} was rejected. Update the node's API token in Settings → Nodes.`;
+      return `The stored credential for ${target} was rejected. Replace it with a node token or an API token in Settings → Nodes.`;
     case 'unverified':
       return capabilityMessage
         ?? `${subject}'s permission model could not be verified. Try again shortly.`;

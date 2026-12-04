@@ -46,17 +46,17 @@ describe('authMiddleware - distributed license headers', () => {
     expect(res.status).not.toBe(403);
   });
 
-  it('ignores tier headers for user session tokens', async () => {
+  it('refuses tier headers on a user session token', async () => {
     const token = signToken({ username: TEST_USERNAME, role: 'admin' });
-    // Even with a tier header set, a user session should use the local license (community)
+    // A tier header is a relayed-call marker, so a user session carrying one is
+    // refused as a node credential instead of being resolved as the user.
     const res = await request(app)
       .get(PAID_ROUTE)
       .set('Authorization', `Bearer ${token}`)
       .set('x-sencho-tier', 'paid');
 
-    // Local license is community in test env → should get 403
     expect(res.status).toBe(403);
-    expect(res.body.code).toBe('PAID_REQUIRED');
+    expect(res.body.code).toBe('NODE_CREDENTIAL_NOT_SUPPORTED');
   });
 
   it('ignores tier headers for malformed values on node_proxy tokens', async () => {
