@@ -2,16 +2,93 @@ import { defineConfig, type PluginOption } from 'vite'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { visualizer } from 'rollup-plugin-visualizer'
+import { createHash } from 'crypto'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'fs'
 import path from 'path'
-import { readFileSync } from 'fs'
 
 const rootPkg = JSON.parse(readFileSync(path.resolve(__dirname, '../package.json'), 'utf-8'));
+
+/**
+ * Injects the built shell into the service worker after Vite writes dist.
+ * The worker still lives in public/sw.js so the dev server can register it
+ * unchanged; a production build replaces its placeholder list with the shell
+ * that index.html loads (entry and preloaded chunks, CSS, fonts, icons and
+ * theme-init), plus a version derived from those files. Lazy route chunks are
+ * deliberately left to the network so an install does not pull the whole
+ * build. A new deploy installs a fresh cache before activation.
+ */
+function pwaShellServiceWorker(): PluginOption {
+  return {
+    name: 'sencho-pwa-shell',
+    apply: 'build',
+    closeBundle() {
+      const outDir = path.resolve(__dirname, 'dist')
+      const swPath = path.join(outDir, 'sw.js')
+      const indexPath = path.join(outDir, 'index.html')
+      if (!existsSync(swPath) || !existsSync(indexPath)) {
+        throw new Error('PWA shell: dist/sw.js or dist/index.html is missing')
+      }
+
+      const urls = new Set(['/', '/index.html'])
+      const addFile = (url: string) => {
+        if (!url.startsWith('/') || url.startsWith('//') || url.includes('?')) return
+        if (url === '/sw.js') return
+        if (existsSync(path.join(outDir, url))) urls.add(url)
+      }
+
+      const indexHtml = readFileSync(indexPath, 'utf8')
+      for (const match of indexHtml.matchAll(/\b(?:src|href)="([^"]+)"/g)) {
+        addFile(match[1])
+      }
+
+      const manifestPath = path.join(outDir, 'manifest.webmanifest')
+      if (existsSync(manifestPath)) {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { icons?: Array<{ src?: string }> }
+        for (const icon of manifest.icons ?? []) {
+          if (icon.src) addFile(icon.src)
+        }
+      }
+
+      const assetsDir = path.join(outDir, 'assets')
+      if (existsSync(assetsDir)) {
+        for (const entry of readdirSync(assetsDir)) {
+          if (!entry.endsWith('.css')) continue
+          const css = readFileSync(path.join(assetsDir, entry), 'utf8')
+          for (const match of css.matchAll(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/g)) {
+            const url = match[2]
+            if (url.startsWith('./')) addFile(`/assets/${url.slice(2)}`)
+            else addFile(url)
+          }
+        }
+      }
+
+      const precache = [...urls].sort()
+      const versionHash = createHash('sha256').update(JSON.stringify(precache))
+      for (const url of precache) {
+        if (url === '/') continue
+        const filePath = path.join(outDir, url)
+        if (existsSync(filePath)) versionHash.update(url).update(readFileSync(filePath))
+      }
+      const version = versionHash.digest('hex').slice(0, 12)
+      const source = readFileSync(swPath, 'utf8')
+      const marker = "const PRECACHE_URLS = ['/'];"
+      if (!source.includes(marker) || !source.includes('__SENCHO_BUILD__')) {
+        throw new Error('PWA shell: service worker placeholders are missing')
+      }
+      const generated = source
+        .replace(marker, `const PRECACHE_URLS = ${JSON.stringify(precache)};`)
+        .replace('__SENCHO_BUILD__', version)
+      writeFileSync(swPath, generated)
+    },
+  }
+}
 
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    pwaShellServiceWorker(),
     // ANALYZE=true npm run build emits dist/stats.html for ad-hoc bundle
     // inspection. Off by default so CI / production builds skip the work.
     process.env.ANALYZE === 'true' && (visualizer({ filename: 'dist/stats.html', gzipSize: true, brotliSize: true }) as PluginOption),

@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import path from 'path';
 import './types/express';
 import { authGate, auditLog } from './middleware/authGate';
 import { enforceApiTokenScope } from './middleware/apiTokenScope';
@@ -217,9 +218,29 @@ attachUpgrade(server, { wss, pilotTunnelWss });
 // Static / SPA fallback. Production serves the built frontend; dev returns a
 // JSON 404 for unmatched /api paths to prevent fetch hangs.
 if (process.env.NODE_ENV === 'production') {
-  app.use(express.static('public'));
+  app.use(express.static('public', {
+    setHeaders: (res, filePath) => {
+      const name = path.basename(filePath);
+      // A stale worker keeps an old shell alive across deploys.
+      if (name === 'sw.js') {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      // express.static already maps .webmanifest to application/manifest+json
+      // through mime-types; keep the header explicit so a future MIME change
+      // cannot turn the manifest into a download or a parse error.
+      if (name === 'manifest.webmanifest') {
+        res.setHeader('Content-Type', 'application/manifest+json');
+      }
+    },
+  }));
   app.use((req: Request, res: Response) => {
-    if (!req.path.startsWith('/api')) {
+    // These two files must fail as themselves. Serving index.html with a 200
+    // would make the browser parse HTML as JSON or JavaScript. Normalize case
+    // and a trailing slash so no spelling of a missing file falls through.
+    const missingPwaAsset = req.path.replace(/\/+$/, '').toLowerCase();
+    if (missingPwaAsset === '/sw.js' || missingPwaAsset === '/manifest.webmanifest') {
+      res.status(404).type('text/plain').send('Not found');
+    } else if (!req.path.startsWith('/api')) {
       res.sendFile('index.html', { root: 'public' });
     } else {
       res.status(404).json({ error: 'API endpoint not found' });

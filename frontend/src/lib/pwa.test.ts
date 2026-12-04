@@ -1,0 +1,100 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { toast } from '@/components/ui/toast-store'
+import { registerServiceWorker } from './pwa'
+
+vi.mock('@/components/ui/toast-store', () => ({
+  toast: { info: vi.fn(), dismiss: vi.fn() },
+}))
+
+const serviceWorkerDescriptor = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker')
+const secureContextDescriptor = Object.getOwnPropertyDescriptor(window, 'isSecureContext')
+const readyStateDescriptor = Object.getOwnPropertyDescriptor(document, 'readyState')
+
+function setServiceWorker(value: unknown) {
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value })
+}
+
+function setSecureContext(value: boolean) {
+  Object.defineProperty(window, 'isSecureContext', { configurable: true, value })
+}
+
+function setReadyState(value: DocumentReadyState) {
+  Object.defineProperty(document, 'readyState', { configurable: true, value })
+}
+
+afterEach(() => {
+  if (serviceWorkerDescriptor) {
+    Object.defineProperty(navigator, 'serviceWorker', serviceWorkerDescriptor)
+  } else {
+    Reflect.deleteProperty(navigator, 'serviceWorker')
+  }
+  if (secureContextDescriptor) {
+    Object.defineProperty(window, 'isSecureContext', secureContextDescriptor)
+  } else {
+    Reflect.deleteProperty(window, 'isSecureContext')
+  }
+  if (readyStateDescriptor) {
+    Object.defineProperty(document, 'readyState', readyStateDescriptor)
+  } else {
+    Reflect.deleteProperty(document, 'readyState')
+  }
+  vi.restoreAllMocks()
+})
+
+describe('registerServiceWorker', () => {
+  it('does nothing when the browser has no service worker support', () => {
+    setServiceWorker(undefined)
+    const addEventListener = vi.spyOn(window, 'addEventListener')
+
+    expect(() => registerServiceWorker()).not.toThrow()
+    expect(addEventListener).not.toHaveBeenCalled()
+  })
+
+  it('does nothing in an insecure context', () => {
+    const register = vi.fn()
+    setServiceWorker({ register, controller: {} })
+    setSecureContext(false)
+    setReadyState('complete')
+
+    registerServiceWorker()
+
+    expect(register).not.toHaveBeenCalled()
+  })
+
+  it('registers the shell worker from a secure context', async () => {
+    const registration = {
+      waiting: null,
+      installing: null,
+      addEventListener: vi.fn(),
+    }
+    const register = vi.fn().mockResolvedValue(registration)
+    setServiceWorker({ register, controller: {} })
+    setSecureContext(true)
+    setReadyState('complete')
+
+    registerServiceWorker()
+
+    expect(register).toHaveBeenCalledWith('/sw.js', { scope: '/' })
+  })
+
+  it('prompts for a waiting update and activates it on Reload', async () => {
+    const waiting = { postMessage: vi.fn() }
+    const registration = {
+      waiting,
+      installing: null,
+      addEventListener: vi.fn(),
+    }
+    const register = vi.fn().mockResolvedValue(registration)
+    setServiceWorker({ register, controller: {}, addEventListener: vi.fn() })
+    setSecureContext(true)
+    setReadyState('complete')
+
+    registerServiceWorker()
+
+    await vi.waitFor(() => expect(toast.info).toHaveBeenCalledTimes(1))
+    const options = vi.mocked(toast.info).mock.calls[0][1]
+    expect(options?.action?.label).toBe('Reload')
+    options?.action?.onClick()
+    expect(waiting.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' })
+  })
+})
