@@ -11,6 +11,7 @@ import fsSync from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { withStackComposeLock } from '../helpers/stackComposeLock';
 
 let tmpDir: string;
 let FileSystemService: typeof import('../services/FileSystemService').FileSystemService;
@@ -549,5 +550,23 @@ describe('declaration set publication', () => {
 
         await fsSvc.deleteStack(name);
         expect(fresh(name)).not.toBeNull();
+    });
+
+    it('waits for a guarded down to release the stack before publishing a save', async () => {
+        const fsSvc = FileSystemService.getInstance();
+        const nodeId = (fsSvc as unknown as { nodeId: number }).nodeId;
+        let release: () => void = () => undefined;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const guard = withStackComposeLock(nodeId, STACK, async () => { await held; });
+        let saved = false;
+        const save = fsSvc.saveStackContentIfUnchanged(STACK, composeContent(['web', 'db']), null)
+            .then((result) => { saved = result.ok; });
+
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(saved).toBe(false);
+
+        release();
+        await Promise.all([guard, save]);
+        expect(saved).toBe(true);
     });
 });

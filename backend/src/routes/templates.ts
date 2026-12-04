@@ -1,5 +1,4 @@
 import { Router, type Request, type Response } from 'express';
-import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { ComposeExpansionRefusal } from '../helpers/composeExpansionGuard';
 import { isRecoveryVolumeProtectedError } from '../helpers/recoveryVolumeGuard';
 import { isSecretVolumeProtectedError, SECRET_VOLUME_PROTECTED_CODE } from '../helpers/secretVolume';
@@ -291,7 +290,6 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
       if (shouldRollback) {
         let dockerDownCompleted = true;
         let fileDeleteCompleted = true;
-        let dockerDownRefused = false;
         const compose = ComposeService.getInstance(req.nodeId);
         try {
           try {
@@ -315,14 +313,14 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
             dockerDownCompleted = false;
             // The endpoint guard, or a data restore's fence on a file the down
             // names: nothing was taken down, so the files stay.
-            dockerDownRefused = isDockerEndpointProtectedError(downErr) || isDataRestoreFenceError(downErr);
             if (isDataRestoreFenceError(downErr)) downFenceRefusal = downErr.message;
             console.error("[Templates] Rollback Stage 1 (Docker down) failed:", downErr);
           }
         }
 
-        // A refused down leaves containers running; their files must stay.
-        if (!dockerDownRefused) {
+        // A refused or failed down leaves containers possibly running; their
+        // files must stay. Only a completed teardown may remove them.
+        if (dockerDownCompleted) {
           try {
             await fsService.deleteStack(stackName);
           } catch (fsErr) {

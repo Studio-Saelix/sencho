@@ -319,25 +319,33 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     down.mockRestore();
   });
 
-  it('still carries on to delete the files when the teardown merely failed', async () => {
-    const { ComposeService } = await import('../services/ComposeService');
+  it('refuses volume pruning and file removal when the teardown failed', async () => {
+    const { ComposeService, ComposeDownFailedError } = await import('../services/ComposeService');
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const stackName = 'plain-stack';
     const dir = path.join(process.env.COMPOSE_DIR!, stackName);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
-    const down = vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(new Error('compose down failed'));
+    const down = vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(
+      new ComposeDownFailedError('Docker Compose down failed for "plain-stack".'),
+    );
+    const prune = vi.spyOn((await import('../services/DockerController')).default.prototype, 'pruneManagedOnly');
 
     const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
       nodeId: NODE,
       stackName,
-      pruneVolumes: false,
+      pruneVolumes: true,
       actor: 'tester',
     });
 
-    expect(result.ok).toBe(true);
-    expect(fs.existsSync(dir)).toBe(false);
+    expect(result).toMatchObject({ ok: false, code: 'compose_down_failed' });
+    expect(fs.existsSync(dir)).toBe(true);
+    expect(prune).not.toHaveBeenCalled();
+    // The failed attempt leaves no blocking tombstone; the files remain, so a
+    // later create still answers that the stack exists.
+    expect(db().hasBlockingDeletionIntent(NODE, stackName)).toBe(false);
     down.mockRestore();
+    prune.mockRestore();
   });
 
   it('warns about a failed teardown with line breaks and credentials removed', async () => {
@@ -361,7 +369,8 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
         actor: 'tester',
       });
 
-      expect(result.ok).toBe(true);
+      expect(result).toMatchObject({ ok: false, code: 'compose_down_failed' });
+      expect(fs.existsSync(dir)).toBe(true);
       const call = warn.mock.calls.find(
         (args) => args[0] === '[DeployedStackDeletion] Compose down failed or no-op for %s:',
       );
