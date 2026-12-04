@@ -3,10 +3,24 @@ import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { visualizer } from 'rollup-plugin-visualizer'
 import { createHash } from 'crypto'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'fs'
+import { readFileSync, readdirSync, writeFileSync } from 'fs'
 import path from 'path'
 
 const rootPkg = JSON.parse(readFileSync(path.resolve(__dirname, '../package.json'), 'utf-8'));
+
+function isEnoent(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
+/** Read a file, or return undefined when it does not exist. */
+function readFileIfPresent(filePath: string): Buffer | undefined {
+  try {
+    return readFileSync(filePath)
+  } catch (error) {
+    if (isEnoent(error)) return undefined
+    throw error
+  }
+}
 
 /**
  * Injects the built shell into the service worker after Vite writes dist.
@@ -26,18 +40,20 @@ function pwaShellServiceWorker(): PluginOption {
       const outDir = path.resolve(__dirname, 'dist')
       const swPath = path.join(outDir, 'sw.js')
       const indexPath = path.join(outDir, 'index.html')
-      if (!existsSync(swPath) || !existsSync(indexPath)) {
+      const swSource = readFileIfPresent(swPath)
+      const indexSource = readFileIfPresent(indexPath)
+      if (!swSource || !indexSource) {
         throw new Error('PWA shell: dist/sw.js or dist/index.html is missing')
       }
 
       const urls = new Set(['/', '/index.html'])
       const addFile = (url: string) => {
         if (!url.startsWith('/') || url.startsWith('//') || url.includes('?')) return
-        if (url === '/sw.js') return
-        if (existsSync(path.join(outDir, url))) urls.add(url)
+        if (url === '/' || url.endsWith('/') || url === '/sw.js') return
+        if (readFileIfPresent(path.join(outDir, url))) urls.add(url)
       }
 
-      const indexHtml = readFileSync(indexPath, 'utf8')
+      const indexHtml = indexSource.toString('utf8')
       const entryMatch = /<script[^>]*type="module"[^>]*src="([^"]+)"/.exec(indexHtml)
       if (!entryMatch) {
         throw new Error('PWA shell: dist/index.html has no module entry script')
@@ -51,24 +67,28 @@ function pwaShellServiceWorker(): PluginOption {
         addFile(match[1])
       }
 
-      const manifestPath = path.join(outDir, 'manifest.webmanifest')
-      if (existsSync(manifestPath)) {
-        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { icons?: Array<{ src?: string }> }
+      const manifestSource = readFileIfPresent(path.join(outDir, 'manifest.webmanifest'))
+      if (manifestSource) {
+        const manifest = JSON.parse(manifestSource.toString('utf8')) as { icons?: Array<{ src?: string }> }
         for (const icon of manifest.icons ?? []) {
           if (icon.src) addFile(icon.src)
         }
       }
 
       const assetsDir = path.join(outDir, 'assets')
-      if (existsSync(assetsDir)) {
-        for (const entry of readdirSync(assetsDir)) {
-          if (!entry.endsWith('.css')) continue
-          const css = readFileSync(path.join(assetsDir, entry), 'utf8')
-          for (const match of css.matchAll(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/g)) {
-            const url = match[2]
-            if (url.startsWith('./')) addFile(`/assets/${url.slice(2)}`)
-            else addFile(url)
-          }
+      let assetEntries: string[] = []
+      try {
+        assetEntries = readdirSync(assetsDir)
+      } catch (error) {
+        if (!isEnoent(error)) throw error
+      }
+      for (const entry of assetEntries) {
+        if (!entry.endsWith('.css')) continue
+        const css = readFileSync(path.join(assetsDir, entry), 'utf8')
+        for (const match of css.matchAll(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/g)) {
+          const url = match[2]
+          if (url.startsWith('./')) addFile(`/assets/${url.slice(2)}`)
+          else addFile(url)
         }
       }
 
@@ -76,11 +96,11 @@ function pwaShellServiceWorker(): PluginOption {
       const versionHash = createHash('sha256').update(JSON.stringify(precache))
       for (const url of precache) {
         if (url === '/') continue
-        const filePath = path.join(outDir, url)
-        if (existsSync(filePath)) versionHash.update(url).update(readFileSync(filePath))
+        const file = readFileIfPresent(path.join(outDir, url))
+        if (file) versionHash.update(url).update(file)
       }
       const version = versionHash.digest('hex').slice(0, 12)
-      const source = readFileSync(swPath, 'utf8')
+      const source = swSource.toString('utf8')
       const marker = "const PRECACHE_URLS = ['/'];"
       if (!source.includes(marker) || !source.includes('__SENCHO_BUILD__')) {
         throw new Error('PWA shell: service worker placeholders are missing')
