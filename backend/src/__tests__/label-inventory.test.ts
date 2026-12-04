@@ -44,6 +44,19 @@ function stubRender(serviceLabels: Record<string, Record<string, string> | strin
   } as unknown as ComposeService);
 }
 
+/**
+ * Save a project env-file selection the way the Environment tab does: the file
+ * exists at save time, and only a later change (delete, rename, an apply) can
+ * make the stored name stop matching the files on disk.
+ */
+function selectProjectEnvFile(stackName: string, file: string, mode: 'file' | 'directory' = 'file'): void {
+  const stackDir = path.join(composeDir(), stackName);
+  const target = path.join(stackDir, file);
+  if (mode === 'directory') fs.mkdirSync(target, { recursive: true });
+  else fs.writeFileSync(target, 'FROM_SELECTED_FILE=1\n');
+  DatabaseService.getInstance().setStackProjectEnvFiles(nodeId, stackName, [file]);
+}
+
 /** Seed a git-source row whose applied deploy spec names a file outside the stack. */
 function seedEscapingDeploySpec(stackName: string): void {
   const db = DatabaseService.getInstance();
@@ -444,6 +457,50 @@ describe('buildStackLabelInventory', () => {
     expect(rep?.changed).toEqual([]);
   });
 
+  it('degrades instead of throwing when a configured project env file was deleted after it was saved', async () => {
+    writeStack('envmiss', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
+    selectProjectEnvFile('envmiss', 'qa.env');
+    fs.unlinkSync(path.join(composeDir(), 'envmiss', 'qa.env'));
+    stubDockerList([
+      {
+        id: 'c1', name: 'envmiss-web-1', state: 'running', stack: 'envmiss', service: 'web', imageId: 'img1',
+        labels: { 'traefik.enable': 'true', 'com.docker.compose.service': 'web' },
+      },
+    ]);
+
+    const inv = await buildStackLabelInventory(nodeId, 'envmiss');
+
+    // A stored selection whose file disappeared is a stack property, like a refused
+    // deploy spec, so the inventory degrades instead of surfacing a server fault.
+    expect(inv.renderable).toBe(false);
+    expect(inv.partial).toBe(false);
+    const rep = inv.services.find(s => s.service === 'web')?.replicas[0];
+    expect(rep?.runtimeLabels.find(l => l.key === 'traefik.enable')?.source).toBe('unknown');
+  });
+
+  it('degrades when a configured project env file path escapes the stack', async () => {
+    writeStack('envesc', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
+    fs.writeFileSync(path.join(composeDir(), 'outside.env'), 'A=1\n');
+    DatabaseService.getInstance().setStackProjectEnvFiles(nodeId, 'envesc', ['../outside.env']);
+    stubDockerList([]);
+
+    const inv = await buildStackLabelInventory(nodeId, 'envesc');
+
+    expect(inv.renderable).toBe(false);
+    expect(inv.partial).toBe(false);
+  });
+
+  it('degrades when a configured project env file is not a regular file', async () => {
+    writeStack('envdir', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
+    selectProjectEnvFile('envdir', 'qa.env', 'directory');
+    stubDockerList([]);
+
+    const inv = await buildStackLabelInventory(nodeId, 'envdir');
+
+    expect(inv.renderable).toBe(false);
+    expect(inv.partial).toBe(false);
+  });
+
   it('resolves non-system labels to unknown and skips reconciliation when render fails', async () => {
     writeStack('rf1', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
     stubRender(null);
@@ -735,6 +792,40 @@ describe('GET /api/stacks/:stackName/label-inventory', () => {
     const res = await request(app).get('/api/stacks/route2/label-inventory').set('Cookie', authCookie);
     expect(res.status).toBe(200);
     expect(res.body.renderable).toBe(false);
+  });
+
+  it('returns the degraded inventory instead of a 500 when a configured project env file is missing', async () => {
+    writeStack('route4', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
+    selectProjectEnvFile('route4', 'qa.env');
+    fs.unlinkSync(path.join(composeDir(), 'route4', 'qa.env'));
+    stubDockerList([]);
+
+    const res = await request(app).get('/api/stacks/route4/label-inventory').set('Cookie', authCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.body.renderable).toBe(false);
+  });
+
+  it('returns the degraded inventory when the selected file disappears between realpath and stat', async () => {
+    writeStack('route5', { 'compose.yaml': 'services:\n  web:\n    image: nginx\n' });
+    selectProjectEnvFile('route5', 'qa.env');
+    const stat = fs.promises.stat.bind(fs.promises);
+    const disappeared = path.join(composeDir(), 'route5', 'qa.env');
+    const spy = vi.spyOn(fs.promises, 'stat').mockImplementation(async (file, options) => {
+      if (String(file) === disappeared) {
+        throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+      }
+      return stat(file, options);
+    });
+    stubDockerList([]);
+
+    try {
+      const res = await request(app).get('/api/stacks/route5/label-inventory').set('Cookie', authCookie);
+      expect(res.status).toBe(200);
+      expect(res.body.renderable).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('still returns 500 when the render fails for a reason other than a refused deploy spec', async () => {
