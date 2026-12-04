@@ -2477,7 +2477,7 @@ components:
         decision:
           type: string
           enum: [keep, remove]
-          description: A removal candidate. The dry-run plan never executes it.
+          description: Whether retention keeps the point or marks it for removal. A `remove` value is a removal candidate; this route does not execute it.
         reasons:
           type: array
           description: Every fact that decided this point. A point can carry more than one.
