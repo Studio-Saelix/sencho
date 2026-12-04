@@ -64,16 +64,23 @@ imageUpdatesRouter.post('/inspect-facts', authMiddleware, async (req: Request, r
   const detection = input.detection === true;
   const detectionKeysValid = (input.detection === undefined || typeof input.detection === 'boolean')
     && (input.probeAll === undefined || (typeof input.probeAll === 'boolean' && (input.probeAll === false || detection)));
-  const factsOptions = { includePolicy, detection, probeAll: detection && input.probeAll === true };
+  const refusalKeysValid = input.refusal === undefined || typeof input.refusal === 'boolean';
+  const factsOptions = {
+    includePolicy,
+    detection,
+    probeAll: detection && input.probeAll === true,
+    ...(input.refusal === true ? { refusal: true } : {}),
+  };
   const mode = input.roster === true ? 'roster'
     : input.allStacks === true ? 'allStacks'
       : stackName !== null ? 'stack' : null;
   const allowedKeys = (keys: string[]): boolean =>
     Object.keys(input).every(key => ['contractVersion', 'requestNonce'].includes(key) || keys.includes(key));
   if (input.contractVersion !== 1 || !requestNonce || !mode || !policyKeyValid || !detectionKeysValid
+    || !refusalKeysValid
     || (mode === 'roster' && !allowedKeys(['roster']))
-    || (mode === 'allStacks' && !allowedKeys(['allStacks', 'policy', 'detection', 'probeAll']))
-    || (mode === 'stack' && !(allowedKeys(['stack', 'policy', 'detection', 'probeAll']) && stackName !== null && isValidStackName(stackName)))) {
+    || (mode === 'allStacks' && !allowedKeys(['allStacks', 'policy', 'detection', 'probeAll', 'refusal']))
+    || (mode === 'stack' && !(allowedKeys(['stack', 'policy', 'detection', 'probeAll', 'refusal']) && stackName !== null && isValidStackName(stackName)))) {
     res.status(400).json({ ...envelope, error: 'Invalid image update facts request' });
     return;
   }
@@ -143,6 +150,8 @@ interface OverlayStatus {
   checking: boolean;
   cooldownEndsAt: number | null;
   lastCheckedAt: number | null;
+  lastCheckError: string | null;
+  lastCheckErrorAt: number | null;
   nextRunAt: number | null;
   mode: string | null;
   cronExpression: string | null;
@@ -163,6 +172,8 @@ function normalizeTargetStatus(body: unknown): OverlayStatus {
     cooldownEndsAt: typeof raw.manualCooldownRemainingMs === 'number' && raw.manualCooldownRemainingMs > 0
       ? Date.now() + raw.manualCooldownRemainingMs : null,
     lastCheckedAt: typeof raw.lastCheckedAt === 'number' ? raw.lastCheckedAt : null,
+    lastCheckError: typeof raw.lastCheckError === 'string' ? raw.lastCheckError : null,
+    lastCheckErrorAt: typeof raw.lastCheckErrorAt === 'number' ? raw.lastCheckErrorAt : null,
     nextRunAt: typeof raw.nextCheckAt === 'number' ? raw.nextCheckAt : null,
     mode: typeof raw.mode === 'string' ? raw.mode : null,
     cronExpression: typeof raw.cronExpression === 'string' ? raw.cronExpression : null,

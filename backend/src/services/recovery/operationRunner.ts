@@ -617,6 +617,18 @@ export class RecoveryEngineService {
     authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
   }): Promise<AdmissionResult> {
     this.requireReady();
+    // A retry after a lost answer returns the work already admitted, before the
+    // live volume is described again: the first attempt may have captured it and
+    // the caller may have removed or recreated it since. Re-describing would
+    // answer invalid_request for a request that already succeeded.
+    const replay = this.operations.findReplay({
+      idempotencyKey: input.idempotencyKey,
+      kind: 'create_point',
+      actor: input.actor,
+      transport: input.transport,
+      requestDigest: input.requestDigest,
+    });
+    if (replay) return { operation: replay, replayed: true };
     const repository = this.requireActiveRepository();
     const docker = this.docker();
     const ownerNodeKey = await ownerNodeKeyFor(this.nodeId, docker);
@@ -939,6 +951,18 @@ export class RecoveryEngineService {
     authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
   }): Promise<AdmissionResult> {
     this.requireReady();
+    // A retry returns the already admitted check before the point is read again:
+    // the first attempt may have settled the point or the caller may have changed
+    // its state, and re-validating would refuse a request that already ran.
+    const replay = this.operations.findReplay({
+      idempotencyKey: input.idempotencyKey,
+      kind: 'verify_point',
+      actor: input.actor,
+      transport: input.transport,
+      requestDigest: input.requestDigest,
+      pointId: input.pointId,
+    });
+    if (replay) return { operation: replay, replayed: true };
     const point = this.points.get(input.pointId);
     const storage = point ? StorageIdentityStore.getInstance().getById(point.storageId) : null;
     // Access first: an unknown point, one in a state this cannot act on, and one
@@ -1020,6 +1044,13 @@ export class RecoveryEngineService {
     for (const [prefix, stackName] of crossStackTargets) {
       if (!input.targetVolumeName.startsWith(`${prefix}_`)) continue;
       if (!input.authorizeCrossStack(stackName)) throw new RecoveryError('permission_denied');
+    }
+    // Sencho's own volumes (the recovery repository, a volume mounted into this
+    // container) are not restore targets even when the volume is currently gone
+    // and the existence check below would see nothing to refuse.
+    const self = SelfIdentityService.getInstance();
+    if (self.isOwnVolume(input.targetVolumeName) || self.isRecoveryVolume(input.targetVolumeName)) {
+      throw new RecoveryError('invalid_request');
     }
     await input.assertTargetAvailable?.();
     // A path restore names a path that must be in the point: the read half
@@ -1582,7 +1613,14 @@ export class RecoveryEngineService {
       (highest, repository) => Math.max(highest, generationOfLocator(repository.locator) ?? 1),
       0,
     );
-    const generation = input.replace ? highestGeneration + 1 : Math.max(1, highestGeneration);
+    const activeGeneration = active ? generationOfLocator(active.locator) ?? 1 : 0;
+    // A generation newer than the active one never took over: a replace failed
+    // after registering it. A retry continues that half-built generation rather
+    // than allocating another one and stranding work the first attempt started.
+    const halfBuiltGeneration = highestGeneration > activeGeneration ? highestGeneration : null;
+    const generation = input.replace
+      ? halfBuiltGeneration ?? highestGeneration + 1
+      : Math.max(1, highestGeneration);
     // Already provisioned and working: a repeated request confirms it and
     // changes nothing, including the password that opens the existing points.
     const confirmsOnly = !input.replace && active !== null && active.repositoryFingerprint !== null;
@@ -1714,9 +1752,14 @@ export class RecoveryEngineService {
 
     if (!result.ok) {
       if (result.errorClass === 'interrupted') {
-        // Cancel: the point is settled failed first, then the operation.
+        // Cancel: the backup kept restic's lock, so clear it while Sencho still
+        // holds the repository lock, then settle the point and the operation.
+        // A failed unlock is not a clean cancellation: the restic lock may still
+        // be held, so the operation stays completion_unknown and its repository
+        // lock is marked stale for review instead of being released.
+        const cleared = await this.clearResticLocks(operationId, repository);
         this.points.finalize(pointId, { status: 'failed', errorClass: 'interrupted' });
-        this.operations.finish(operationId, { state: 'cancelled' });
+        this.operations.finish(operationId, cleared ? { state: 'cancelled' } : { state: 'completion_unknown' });
         await this.refreshHealthDeep(operationId);
         return;
       }
@@ -1746,13 +1789,19 @@ export class RecoveryEngineService {
     pointId: string,
     errorClass: RecoveryErrorClass,
   ): Promise<void> {
-    await this.clearResticLocks(operationId, repository);
+    // A failed capture may have left restic's lock behind exactly like a
+    // cancellation. An unlock that cannot be proven is completion_unknown, so
+    // the repository lock turns stale for review instead of being released.
+    const cleared = await this.clearResticLocks(operationId, repository);
     try {
       this.points.finalize(pointId, { status: 'failed', errorClass });
     } catch (err) {
       console.warn('[Recovery] Could not finalize point %s:', pointId, errorMessageForLog(err));
     }
-    this.operations.finish(operationId, { state: 'failed', errorClass });
+    this.operations.finish(
+      operationId,
+      cleared ? { state: 'failed', errorClass } : { state: 'completion_unknown' },
+    );
     await this.refreshHealthDeep(operationId);
   }
 
@@ -2044,13 +2093,26 @@ export class RecoveryEngineService {
     try {
       const image = await inspectHelperImage(this.docker(), configured);
       if (image.state !== 'present') {
-        const { pullHelperImage } = await import('./restic/helperImage');
         await pullHelperImage(this.docker(), configured.ref);
+        // A digest pull leaves the image untagged and unused by any container,
+        // so a dangling-image prune would remove it. Every pull, including the
+        // repository-confirm path, registers the id it just made present.
+        await this.registerHelperImage(configured.ref);
       }
       return true;
     } catch (err) {
       console.error('[Recovery] Helper image pull failed:', errorMessageForLog(err));
       return false;
+    }
+  }
+
+  /** Record the helper image id so no prune path can remove it. Best effort. */
+  private async registerHelperImage(ref: string): Promise<void> {
+    try {
+      const inspected = await this.docker().getImage(ref).inspect() as { Id?: string };
+      if (inspected.Id) SelfIdentityService.getInstance().registerRecoveryImage(inspected.Id);
+    } catch (err) {
+      console.warn('[Recovery] Could not register the pulled helper image:', errorMessageForLog(err));
     }
   }
 
@@ -2085,7 +2147,14 @@ export class RecoveryEngineService {
         { replace, generation },
       );
       await this.registerOwnInfrastructure();
-      await this.refreshHealthDeep(operationId);
+      // The repository is provisioned. A health read that fails afterwards is
+      // not a provisioning failure, and recording it as one would tell the
+      // operator to repair a repository that already works.
+      try {
+        await this.refreshHealthDeep(operationId);
+      } catch (err) {
+        console.warn('[Recovery] Post-provision health refresh failed:', errorMessageForLog(err));
+      }
       this.operations.finish(operationId, { state: 'succeeded' });
     } catch (err) {
       const errorClass = classifyRecoveryError(err);
@@ -2097,10 +2166,10 @@ export class RecoveryEngineService {
 
   // --- Helpers --------------------------------------------------------------
 
-  private async clearResticLocks(operationId: string, repository: RepositoryDescriptor): Promise<void> {
+  private async clearResticLocks(operationId: string, repository: RepositoryDescriptor): Promise<boolean> {
     try {
       const secret = this.repositories.readSecret(repository.id);
-      await unlockRepository({
+      return await unlockRepository({
         runner: this.helperRunner(),
         repositoryVolume: repository.locator,
         secret,
@@ -2108,6 +2177,7 @@ export class RecoveryEngineService {
       });
     } catch (err) {
       console.warn('[Recovery] Could not clear restic locks after an abnormal exit:', errorMessageForLog(err));
+      return false;
     }
   }
 

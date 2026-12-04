@@ -202,7 +202,7 @@ describe('deleting a node tears down its tunnel or mesh bridge', () => {
       await scanner.runRemoteScan(otherId, true, async () => undefined);
       const otherStatus = scanner.getRemoteScanStatus(otherId);
       expect(scanner.getRemoteScanStatus(id)).toMatchObject({ checking: true,
-        lastCheckedAt: expect.any(Number), cooldownEndsAt: expect.any(Number) });
+        lastCheckedAt: null, cooldownEndsAt: expect.any(Number) });
       const res = await request(app).delete(`/api/nodes/${id}`)
         .set('Authorization', `Bearer ${tokenForRole('admin')}`);
       expect(res.status).toBe(200);

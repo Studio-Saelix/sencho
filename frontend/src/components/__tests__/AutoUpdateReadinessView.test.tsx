@@ -1374,6 +1374,175 @@ describe('AutoUpdateReadinessView check-failed advisory', () => {
     expect(screen.queryByText('web')).toBeNull();
   });
 
+  it('reports a node-level discovery failure even when every saved row is ok', async () => {
+    const reason = 'Sencho could not read a stack directory (EACCES: permission denied), so the image update check did not finish. Check the stack directory and Compose file permissions, then re-run the check.';
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '1': { web: { hasUpdate: false, checkStatus: 'ok', lastError: null, checkedAt: 1 } },
+          }),
+        });
+      }
+      if (url === '/image-updates/status') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            checking: false,
+            intervalMinutes: 120,
+            lastCheckedAt: Date.now() - 60 * 60 * 1000,
+            lastCheckError: reason,
+            lastCheckErrorAt: Date.now() - 5 * 60 * 1000,
+            nextCheckAt: Date.now() + 55 * 60 * 1000,
+            manualCooldownMinutes: 2,
+            manualCooldownRemainingMs: 0,
+            mode: 'interval',
+            cronExpression: null,
+            enabled: true,
+            sidebarIndicators: false,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockResolvedValue({ ok: true, json: async () => null });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/last image update scan did not finish/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/permission denied/).length).toBeGreaterThan(0);
+    // The view must not claim a clean, freshly checked board.
+    expect(screen.queryByText(/Last checked 1h ago/)).toBeNull();
+    expect(screen.getByText('No verified updates')).toBeInTheDocument();
+  });
+
+  it('lists a hub-owned remote stack whose direct refresh failed', async () => {
+    mockNodes.splice(0, mockNodes.length,
+      { id: 1, name: 'Local', type: 'local', status: 'online' },
+      { id: 2, name: 'Edge', type: 'remote', status: 'online' },
+    );
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '2': {
+              web: { hasUpdate: false, checkStatus: 'failed', lastError: 'Target update check unavailable', checkedAt: 1 },
+            },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockResolvedValue({ ok: true, json: async () => null });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/could not be checked/i)).toBeInTheDocument();
+    expect(screen.getByText('web (Edge)')).toBeInTheDocument();
+    expect(screen.getByText(/Target update check unavailable/)).toBeInTheDocument();
+    // A remote failed row is not a clean, current fleet verdict.
+    expect(screen.queryByText('All stacks on current builds')).toBeNull();
+  });
+
+  it('lists local stacks whose check is partial, with the reason', async () => {
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve({ ok: true, json: async () => ({}) });
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '1': {
+              grafana: {
+                hasUpdate: false,
+                checkStatus: 'partial',
+                lastError: 'Sencho could not parse the Compose file, so the image update check is incomplete.',
+                checkedAt: 1,
+              },
+            },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockResolvedValue({ ok: true, json: async () => null });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/could not be checked/i)).toBeInTheDocument();
+    expect(screen.getByText('grafana')).toBeInTheDocument();
+    expect(screen.getByText(/could not parse the Compose file/)).toBeInTheDocument();
+  });
+
+  it('keeps a confirmed update visible when another image on the stack is partial', async () => {
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') {
+        return Promise.resolve({ ok: true, json: async () => ({ '1': { web: true } }) });
+      }
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve({ ok: true, json: async () => [] });
+      if (url === '/image-updates/fleet/detail') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            '1': {
+              web: {
+                hasUpdate: true,
+                checkStatus: 'partial',
+                lastError: 'Registry unreachable for ghcr.io/acme/api:latest',
+                checkedAt: 1,
+                services: [
+                  { service: 'web', image: 'web:1', hasUpdate: true, checkStatus: 'ok', lastError: null },
+                  { service: 'api', image: 'api:1', hasUpdate: false, checkStatus: 'failed', lastError: 'Registry unreachable' },
+                ],
+              },
+            },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    mockedFetchForNode.mockImplementation((url: string) => {
+      if (String(url).includes('/update-preview')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            stack_name: 'web',
+            images: [{ service: 'web', image: 'web:1', current_tag: '1', next_tag: '2', has_update: true, semver_bump: 'patch', check_error: null }],
+            summary: {
+              has_update: true,
+              primary_image: 'web:1',
+              current_tag: '1',
+              next_tag: '2',
+              semver_bump: 'patch',
+              update_kind: 'tag',
+              blocked: false,
+              blocked_reason: null,
+              verification_failed: false,
+              verification_error: null,
+            },
+            rollback_target: null,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => null });
+    });
+
+    render(<AutoUpdateReadinessView />);
+
+    expect(await screen.findByText(/could not be checked/i)).toBeInTheDocument();
+    expect(screen.getByText(/Registry unreachable for ghcr.io\/acme\/api:latest/)).toBeInTheDocument();
+    // The confirmed web update stays in the grid alongside the advisory.
+    expect(await screen.findByText('1 update pending')).toBeInTheDocument();
+    expect(screen.getAllByTestId('readiness-stack').some(el => el.textContent === 'web')).toBe(true);
+    expect(screen.queryByText(/Everything is up to date/)).toBeNull();
+  });
+
   it('keeps sticky has_update+failed stacks in the advisory, not the update card grid', async () => {
     mockedFetch.mockImplementation((url: string) => {
       if (url === '/image-updates/fleet') {
@@ -2030,6 +2199,27 @@ describe('CadenceStrip', () => {
     expect(screen.getByText(/Last checked 10m ago/)).toBeInTheDocument();
     expect(screen.queryByText(/due now/)).not.toBeInTheDocument();
     expect(screen.getByText(/Recheck ready/)).toBeInTheDocument();
+  });
+
+  it('replaces a stale successful timestamp with the failed attempt and its reason', () => {
+    const cadence = {
+      checking: false,
+      intervalMinutes: 120,
+      lastCheckedAt: Date.now() - 60 * 60 * 1000,
+      lastCheckError: 'Sencho could not read a stack directory (EACCES: permission denied), so the image update check did not finish. Check the stack directory and Compose file permissions, then re-run the check.',
+      lastCheckErrorAt: Date.now() - 5 * 60 * 1000,
+      nextCheckAt: Date.now() + 55 * 60 * 1000,
+      manualCooldownMinutes: 2,
+      manualCooldownRemainingMs: 0,
+      mode: 'interval' as const,
+      cronExpression: null,
+    };
+    render(<CadenceStrip cadence={cadence} />);
+    expect(screen.getByText(/Last check failed 5m ago/)).toBeInTheDocument();
+    expect(screen.getByText(/Last check failed 5m ago/)).toHaveAttribute('title', expect.stringContaining('permission denied'));
+    expect(screen.queryByText(/Last checked 1h ago/)).toBeNull();
+    // The next scheduled attempt stays visible so the operator knows it retries.
+    expect(screen.getByText(/Next check/)).toBeInTheDocument();
   });
 
   it('renders null timestamps as never / not scheduled', () => {

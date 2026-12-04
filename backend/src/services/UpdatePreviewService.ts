@@ -28,6 +28,7 @@ import {
 } from './imageUpdateDetect';
 import { readEffectiveStackFacts } from './effectiveServiceModel';
 import { ComposeExpansionRefusal } from '../helpers/composeExpansionGuard';
+import { DeploySpecRefusedError } from '../utils/authoredComposeArgs';
 import {
     applyIgnore,
     directiveFor,
@@ -494,8 +495,10 @@ export class UpdatePreviewService {
             // an update or a deploy does, rather than as a model that did not
             // render.
             await FileSystemService.getInstance(nodeId).refuseIfComposeFenced(stackName);
-            // Sencho's own refusal keeps its type so the route answers a clear
-            // 4xx instead of a generic render failure.
+            // Sencho's own refusals keep their type so the route answers a clear
+            // 4xx instead of a generic render failure. An invalid stored deploy
+            // spec is a stack property, not a server fault.
+            if (facts.stackInputRefusal) throw new DeploySpecRefusedError(facts.model.error);
             throw facts.refusal
                 ? new ComposeExpansionRefusal(facts.model.error)
                 : new Error(facts.model.error);

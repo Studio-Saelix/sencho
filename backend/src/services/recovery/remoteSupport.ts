@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { readNodeProxyJson } from '../../helpers/nodeProxyJson';
 import { sanitizeForLog } from '../../utils/safeLog';
 import { resolveRemoteRecoveryRead } from './capability';
-import { RECOVERY_OPERATION_HEADER } from './dispatcher';
+import { RECOVERY_OPERATION_HEADER } from './operationHeader';
 import {
   VOLUME_PROTECTION_CAPABILITY,
   VOLUME_PROTECTION_CAPABILITY_VERSION,

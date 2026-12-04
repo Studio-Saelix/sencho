@@ -236,6 +236,32 @@ export function parseUnattendedPolicyJson(raw: string | null | undefined): Stack
     }
 }
 
+/**
+ * A stored reason written by an earlier build can still quote a resolved host
+ * path from a Compose input refusal. Readers of the detail projection must not
+ * serve that text to a viewer, so an unsafe or overlong value is replaced with
+ * a fixed reason. New writes already select a fixed reason from a failure code.
+ */
+const MAX_CLIENT_LAST_ERROR_LENGTH = 400;
+const CLIENT_SAFE_LAST_ERROR =
+    'The image update check did not finish. Check the Compose files and node logs, then re-run the check.';
+/** An absolute POSIX path token, but not the slashes in a URL or protocol. */
+const ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])\/(?!\/)[^\s"'()<>]+/;
+/** A Windows drive path token. */
+const WINDOWS_ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])[A-Za-z]:\\/;
+
+function clientSafeLastError(value: string | null | undefined): string | null {
+    if (value == null) return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (trimmed.length > MAX_CLIENT_LAST_ERROR_LENGTH
+        || ABSOLUTE_PATH_TOKEN.test(trimmed)
+        || WINDOWS_ABSOLUTE_PATH_TOKEN.test(trimmed)) {
+        return CLIENT_SAFE_LAST_ERROR;
+    }
+    return trimmed;
+}
+
 /** Parses stack_update_status.services_json safely; a missing, corrupt, or version-mismatched value yields an empty list rather than throwing. */
 function parseServicesJson(raw: string | null | undefined): StackServiceStatus[] {
     if (!raw) return [];
@@ -7497,22 +7523,26 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Confirmed-update projection for GET /api/image-updates and Fleet local
-     * aggregation. True only when has_update=1 and the latest check completed
-     * successfully (check_status='ok'). Partial/failed retained rows are false.
+     * aggregation. True when has_update=1 and either the latest check completed
+     * successfully (check_status='ok'), or a partial check confirmed an update
+     * on at least one service while another image result stayed incomplete.
+     * Failed checks and partial rows with only retained prior evidence are false.
      */
     public getConfirmedStackUpdateStatus(nodeId?: number): Record<string, boolean> {
         const rows = nodeId !== undefined
             ? this.db.prepare(
-                `SELECT stack_name, has_update, check_status FROM stack_update_status WHERE node_id = ?`
-            ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null }>
+                `SELECT stack_name, has_update, check_status, services_json FROM stack_update_status WHERE node_id = ?`
+            ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null; services_json: string | null }>
             : this.db.prepare(
-                `SELECT stack_name, has_update, check_status FROM stack_update_status`
-            ).all() as Array<{ stack_name: string; has_update: number; check_status: string | null }>;
+                `SELECT stack_name, has_update, check_status, services_json FROM stack_update_status`
+            ).all() as Array<{ stack_name: string; has_update: number; check_status: string | null; services_json: string | null }>;
         const result: Record<string, boolean> = {};
         for (const row of rows) {
-            // Match getNodeUpdateSummary / frontend isConfirmedImageUpdate:
-            // null check_status is treated as ok (legacy rows).
-            result[row.stack_name] = row.has_update === 1 && (row.check_status ?? 'ok') === 'ok';
+            // Null check_status is treated as ok (legacy rows).
+            const status = row.check_status ?? 'ok';
+            const confirmedThisScan = status === 'partial'
+                && parseServicesJson(row.services_json).some(service => service.checkStatus === 'ok' && service.hasUpdate);
+            result[row.stack_name] = row.has_update === 1 && (status === 'ok' || confirmedThisScan);
         }
         return result;
     }
@@ -7528,12 +7558,13 @@ stmt.run('gitops_schema_version', '1');
         ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null; last_error: string | null; checked_at: number; services_json: string | null; unattended_policy_json: string | null }>;
         const result: Record<string, StackUpdateDetail> = {};
         for (const row of rows) {
-            const services = parseServicesJson(row.services_json);
+            const services = parseServicesJson(row.services_json)
+                .map(service => ({ ...service, lastError: clientSafeLastError(service.lastError) }));
             const unattendedPolicy = parseUnattendedPolicyJson(row.unattended_policy_json);
             result[row.stack_name] = {
                 hasUpdate: row.has_update === 1,
                 checkStatus: (row.check_status === 'failed' || row.check_status === 'partial') ? row.check_status : 'ok',
-                lastError: row.last_error,
+                lastError: clientSafeLastError(row.last_error),
                 checkedAt: row.checked_at,
                 ...(services.length > 0 ? { services } : {}),
                 ...(unattendedPolicy ? { unattendedPolicy } : {}),
@@ -7617,12 +7648,22 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public getNodeUpdateSummary(): Array<{ node_id: number; stacks_with_updates: number }> {
-        return this.db.prepare(
-            `SELECT node_id, SUM(has_update) as stacks_with_updates
+        const rows = this.db.prepare(
+            `SELECT node_id, check_status, services_json
              FROM stack_update_status
-             WHERE has_update = 1 AND COALESCE(check_status, 'ok') = 'ok'
-             GROUP BY node_id`
-        ).all() as Array<{ node_id: number; stacks_with_updates: number }>;
+             WHERE has_update = 1`
+        ).all() as Array<{ node_id: number; check_status: string | null; services_json: string | null }>;
+        const counts = new Map<number, number>();
+        for (const row of rows) {
+            const status = row.check_status ?? 'ok';
+            const confirmedThisScan = status === 'partial'
+                && parseServicesJson(row.services_json).some(service => service.checkStatus === 'ok' && service.hasUpdate);
+            if (status !== 'ok' && !confirmedThisScan) continue;
+            counts.set(row.node_id, (counts.get(row.node_id) ?? 0) + 1);
+        }
+        return [...counts]
+            .sort(([left], [right]) => left - right)
+            .map(([node_id, stacks_with_updates]) => ({ node_id, stacks_with_updates }));
     }
 
     public getNodeSchedulingSummary(): Array<{

@@ -89,14 +89,14 @@ describe('canRunVerb', () => {
     expect(can).toHaveBeenCalledWith('stack:deploy', 'stack', 'web', 2);
   });
 
-  it('checks node management on the finding\'s node, and globally for a node scan', () => {
+  it('checks node management on the finding\'s node, a node scan included', () => {
     const can = vi.fn().mockReturnValue(true);
     const test = verbOf('node_unreachable', { stack: null });
     canRunVerb(can, false, test.verb, test.subject);
     expect(can).toHaveBeenLastCalledWith('node:manage', 'node', '2');
     const scan = verbOf('scans_stale', { stack: null });
     canRunVerb(can, false, scan.verb, scan.subject);
-    expect(can).toHaveBeenLastCalledWith('node:manage');
+    expect(can).toHaveBeenLastCalledWith('node:manage', 'node', '2');
   });
 
   it('requires an admin for snapshots, the scanner and re-anchoring', () => {

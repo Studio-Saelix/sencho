@@ -8,7 +8,7 @@
  * never `.env` values, so no secret can leak downstream.
  */
 
-import { parse as parseYaml } from 'yaml';
+import { isMap, isScalar, isSeq, parseDocument, Scalar } from 'yaml';
 import type { AnatomyMarkdownInput, PortRow, VolumeRow } from './anatomyMarkdown';
 
 export interface GitSourceInfo {
@@ -170,11 +170,56 @@ function extractInterpolations(yamlText: string): string[] {
   return Array.from(referenced).filter(v => !defaulted.has(v));
 }
 
+/**
+ * Keep an explicitly string-tagged `<<` a literal key while ordinary merge keys
+ * still expand. The parser's merge resolver treats any plain `<<` as a merge,
+ * including one written `!!str <<`, so mark those keys as quoted before
+ * materialising. They still serialise as `<<`, and the resolver skips a key
+ * whose scalar type is not plain.
+ */
+function keepStringTaggedMergeKeysLiteral(root: unknown): void {
+  const stack: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    if (isMap(current)) {
+      for (const pair of current.items) {
+        const key = pair.key;
+        if (
+          isScalar(key)
+          && key.value === '<<'
+          && key.tag === 'tag:yaml.org,2002:str'
+          && key.type === Scalar.PLAIN
+        ) {
+          key.type = Scalar.QUOTE_DOUBLE;
+        }
+        stack.push(pair.value);
+      }
+      continue;
+    }
+    if (isSeq(current)) {
+      for (const item of current.items) stack.push(item);
+    }
+  }
+}
+
 export function parseAnatomy(yamlText: string): Anatomy | null {
   if (!yamlText.trim()) return null;
   let parsed: unknown;
   try {
-    parsed = parseYaml(yamlText, { maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
+    // Read with the YAML 1.2 core schema even under an explicit `%YAML 1.1`
+    // directive, the same way the backend's compose parser does. Letting the
+    // directive select 1.1 typing would turn a plain service key such as `on`
+    // into the boolean `true`, which then collides with a quoted `"true"` key
+    // and drops one of the two services from Anatomy and the dossier export.
+    // Merge keys stay expanded, as the default schema did, so an anchored
+    // service block still contributes its ports, volumes, and restart policy.
+    const document = parseDocument(yamlText, { schema: 'core', merge: true });
+    if (document.errors.length > 0) return null;
+    keepStringTaggedMergeKeysLiteral(document.contents);
+    parsed = document.toJS({ maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
   } catch {
     return null;
   }

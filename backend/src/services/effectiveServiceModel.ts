@@ -19,6 +19,7 @@
  * which stays the only reader of `labels`.
  */
 import { ComposeService } from './ComposeService';
+import { DeploySpecRefusedError } from '../utils/authoredComposeArgs';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import { isComposeHealthcheckActive } from '../helpers/healthcheckPresence';
 import { getErrorMessage } from '../utils/errors';
@@ -154,6 +155,12 @@ export interface EffectiveStackFacts {
   labels: SenchoLabelResolution | null;
   /** Sencho refused to hand the inputs to Compose; the refusal keeps its type. */
   refusal?: true;
+  /**
+   * The render never started because the stored deploy spec is invalid or names a
+   * file or context directory outside the stack. Kept apart from `model.error`
+   * so callers can answer a stack-property 4xx instead of a render 500.
+   */
+  stackInputRefusal?: true;
 }
 
 function unreadableLabels(result: Awaited<ReturnType<ComposeService['renderConfig']>>): boolean {
@@ -217,6 +224,15 @@ export async function readEffectiveStackFacts(nodeId: number, stackName: string)
     // redact the surfaced message defensively.
     console.warn('[EffectiveServiceModel] Render failed for %s:',
       sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(err, 'unknown')));
+    if (err instanceof DeploySpecRefusedError) {
+      // The refusal happens before `docker compose` runs and carries only the
+      // stack name and the offending path, so its own text is safe to surface.
+      return {
+        model: { renderable: false, code: 'effective_model_render_failed', error: err.message },
+        labels: null,
+        stackInputRefusal: true,
+      };
+    }
     const error = redactSensitiveText(getErrorMessage(err, 'docker compose could not be started.')).slice(0, MAX_RENDER_ERROR).trim()
       || 'Sencho could not run docker compose on this node.';
     return { model: { renderable: false, code: 'effective_model_render_failed', error }, labels: null };

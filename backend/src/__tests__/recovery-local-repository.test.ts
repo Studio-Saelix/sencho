@@ -7,7 +7,7 @@
  * it continued rather than starting over. The password is asserted stable across
  * attempts, because overwriting it is what makes existing points unreadable.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import type Docker from 'dockerode';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { HelperRunSpec, HelperRunResult } from '../services/recovery/restic/helperRunner';
@@ -23,6 +23,7 @@ const CONFIG_ID = 'f'.repeat(32);
 interface ScriptedResult {
   exitCode: number | null;
   stdout?: string;
+  stderrTail?: string;
   aborted?: boolean;
   killed?: boolean;
 }
@@ -44,7 +45,7 @@ function scriptedRunner(script: ScriptedResult[]) {
         }
         const result: HelperRunResult = {
           exitCode: next.exitCode,
-          stderrTail: '',
+          stderrTail: next.stderrTail ?? '',
           aborted: next.aborted ?? false,
           killed: next.killed ?? false,
           guardRefused: false,
@@ -148,6 +149,28 @@ describe('recovery repository provisioning', () => {
     // init ran exactly once, after the repository was found absent.
     expect(scripted.calls.map((c) => c.cmd.find((arg) => arg === 'cat' || arg === 'init')))
       .toEqual(['cat', 'init', 'cat']);
+  });
+
+  it('redacts the repository password from restic stderr in node logs', async () => {
+    const secret = 'zebra-quartz-7731';
+    const scripted = scriptedRunner([
+      { exitCode: 1, stderrTail: `Fatal: unable to open config file: wrong password ${secret}` },
+    ]);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const result = await localRepository.readRepositoryConfig({
+        runner: scripted.runner as unknown as import('../services/recovery/restic/helperRunner').RecoveryHelperRunner,
+        repositoryVolume: 'repo-data',
+        secret,
+        operationId: 'op-redact',
+      });
+      expect(result.kind).toBe('failed');
+      const logged = error.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+      expect(logged).not.toContain(secret);
+      expect(logged).toContain('[redacted]');
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it('adopts a repository that already opens, and never re-initializes it', async () => {
