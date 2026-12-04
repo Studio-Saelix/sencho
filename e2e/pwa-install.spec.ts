@@ -44,8 +44,9 @@ test.describe('installable app shell', () => {
 
   test('registers the service worker and controls the page after a reload', async ({ page }) => {
     await page.goto('/');
-    // The dev server does not install the worker for normal development. The
-    // spec registers it directly so the worker itself is exercised in CI.
+    // The Playwright suite runs on the Vite dev server, where PROD is false by
+    // design, so the app deliberately does not register there. The spec drives
+    // the worker directly to exercise sw.js itself.
     await page.evaluate(async () => {
       await navigator.serviceWorker.register('/sw.js', { scope: '/' });
       await navigator.serviceWorker.ready;

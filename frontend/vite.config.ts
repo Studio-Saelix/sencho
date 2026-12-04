@@ -37,6 +37,15 @@ function pwaShellServiceWorker(): PluginOption {
       }
 
       const indexHtml = readFileSync(indexPath, 'utf8')
+      const entryMatch = /<script[^>]*type="module"[^>]*src="([^"]+)"/.exec(indexHtml)
+      if (!entryMatch) {
+        throw new Error('PWA shell: dist/index.html has no module entry script')
+      }
+      const entryCode = readFileSync(path.join(outDir, entryMatch[1]), 'utf8')
+      if (!entryCode.includes('serviceWorker') || !entryCode.includes('/sw.js')) {
+        throw new Error('PWA shell: the entry bundle does not register the service worker')
+      }
+
       for (const match of indexHtml.matchAll(/\b(?:src|href)="([^"]+)"/g)) {
         addFile(match[1])
       }
