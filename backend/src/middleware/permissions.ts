@@ -105,12 +105,50 @@ export function scopedActionsForStack(
   return [...actions];
 }
 
+/** Node-scoped evidence carries stack and node actions only, never system ones. */
+export function isNodeEvidenceAction(action: PermissionAction): boolean {
+  return action.startsWith('stack:') || action.startsWith('node:');
+}
+
+/**
+ * The evidence a hop to `nodeId` carries for this subject: every stack and node
+ * action its node assignments there confer. Empty when they add nothing to the
+ * global role, and always for an API token.
+ */
+export function nodeEvidenceForSubject(subject: PermissionSubject, nodeId: number): PermissionAction[] {
+  if (subject.apiToken) return [];
+  const actions = new Set<PermissionAction>();
+  for (const assignment of DatabaseService.getInstance().getRoleAssignments(subject.userId, 'node', String(nodeId))) {
+    for (const action of ROLE_PERMISSIONS[assignment.role] ?? []) {
+      if (isNodeEvidenceAction(action)) actions.add(action);
+    }
+  }
+  const held = ROLE_PERMISSIONS[subject.role] ?? [];
+  return [...actions].some((action) => !held.includes(action)) ? [...actions] : [];
+}
+
+/**
+ * Whether the hub's node evidence answers this check. It speaks only for the
+ * node the request is for: that node itself, and the stacks on it.
+ */
+function nodeEvidenceAllows(
+  req: Request,
+  action: PermissionAction,
+  resourceType: ResourceType,
+  resourceId: string,
+  resourceNodeId: number | null | undefined,
+): boolean {
+  if (!req.scopedNodeEvidence?.has(action)) return false;
+  if (resourceType === 'node') return resourceId === String(req.nodeId);
+  return action.startsWith('stack:') && (resourceNodeId === undefined || resourceNodeId === req.nodeId);
+}
+
 /**
  * Core permission resolver without a Request dependency. Admin bypasses
  * all checks; scoped assignments are evaluated on every tier. Used by
  * in-process callers (e.g. the scheduler) that have a subject but no HTTP
- * context. Does NOT handle scopedStackEvidence (machine-auth hop elevation);
- * that path requires a Request.
+ * context. Does NOT handle scopedStackEvidence or scopedNodeEvidence
+ * (machine-auth hop elevation); those paths require a Request.
  */
 export function checkPermissionForSubject(
   subject: PermissionSubject,
@@ -187,6 +225,7 @@ export function checkPermission(
   ) {
     return true;
   }
+  if (nodeEvidenceAllows(req, action, resourceType, resourceId, resourceNodeId)) return true;
 
   if (req.user.apiToken) return false;
 

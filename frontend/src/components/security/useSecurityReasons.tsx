@@ -60,7 +60,6 @@ export function useSecurityReasons({ overview, isReplica, onNavigate, reload }: 
   const canManageNode = nodeId !== undefined && can('node:manage', 'node', String(nodeId));
   const verbContext: ReasonVerbContext = useMemo(() => ({
     canManageNode,
-    canScanNode: can('node:manage'),
     canDeployStack: stack => nodeId !== undefined && can('stack:deploy', 'stack', stack, nodeId),
     canEditStack: stack => nodeId !== undefined && can('stack:edit', 'stack', stack, nodeId),
     scannerAvailable: overview?.scanner.available === true,

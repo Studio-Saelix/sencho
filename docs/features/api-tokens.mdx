@@ -238,7 +238,7 @@ Managing tokens is the exception: creating, listing, and revoking tokens always 
 
 A remote node is normally added with a node token. When it is added with an API token instead, each request the hub relays for a user is also limited by the role the hub sends with it: the token acts with the narrower of its own reach and that role, and a combination where neither covers the other returns `401`. For anyone but an admin, the node has to [advertise support](/features/node-compatibility) for this, and the hub refuses to relay to a node that does not.
 
-The role the hub sends is normally the user's role. Where the user's role assignment on that node covers a request, such as changing the node's settings, the hub sends the matching role for that request, and the token still limits it. Role assignments on individual stacks do not reach a node added with an API token, so use a node token for nodes where users rely on them. Calls the hub makes on its own behalf use the token's own reach.
+The role the hub sends is normally the user's role. Where the user's role assignment on that node covers a request, such as changing the node's settings, the hub sends the matching role for that request, and the token still limits it. Role assignments on individual stacks do not reach a node added with an API token, and other actions that depend on a role assigned on the node, such as a node-wide security scan, are refused with a message asking for a node token. Use a node token for nodes where users rely on assigned roles. Calls the hub makes on its own behalf use the token's own reach.
 
 ## Managing tokens
 

@@ -1,6 +1,12 @@
 import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
-import { PROXY_ROLE_HEADER, PROXY_TIER_HEADER } from '../services/license-headers';
+import {
+  PROXY_ROLE_HEADER,
+  PROXY_SCOPED_NODE_ACTIONS_HEADER,
+  PROXY_SCOPED_STACK_ACTIONS_HEADER,
+  PROXY_SCOPED_STACK_NAME_HEADER,
+  PROXY_TIER_HEADER,
+} from '../services/license-headers';
 import { LicenseService } from '../services/LicenseService';
 import { resolveUpgradeClientIp, resolveUpgradeProtocol } from '../helpers/clientIp';
 import { wsProxyServer } from '../proxy/websocketProxy';
@@ -131,6 +137,10 @@ export async function handleRemoteForwarder(
   // drop on the way.
   delete req.headers[PROXY_ROLE_HEADER];
   if (actorRole !== undefined) req.headers[PROXY_ROLE_HEADER] = actorRole;
+  // A socket carries no scoped evidence, so a caller's copy never crosses.
+  delete req.headers[PROXY_SCOPED_NODE_ACTIONS_HEADER];
+  delete req.headers[PROXY_SCOPED_STACK_NAME_HEADER];
+  delete req.headers[PROXY_SCOPED_STACK_ACTIONS_HEADER];
   req.headers.connection = 'Upgrade';
   // Strip nodeId from the forwarded URL so the remote treats the request as
   // local. The remote has no record of the gateway's nodeId; leaving it would

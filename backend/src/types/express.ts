@@ -49,10 +49,17 @@ declare global {
        */
       scopedStackEvidence?: { stackName: string; actions: ReadonlySet<PermissionAction> };
       /**
+       * Hub-bound stack and node actions held through a role assigned on this
+       * node, trusted only under machine auth. Never set from browser sessions.
+       */
+      scopedNodeEvidence?: ReadonlySet<PermissionAction>;
+      /**
        * Hub-side pending evidence to attach on the outbound proxy hop when
        * the caller's global role alone would not grant the primary action.
        */
       proxyScopedStackEvidence?: { stackName: string; actions: readonly PermissionAction[] };
+      /** Hub-side pending node evidence to attach on the outbound proxy hop. */
+      proxyScopedNodeEvidence?: readonly PermissionAction[];
       /**
        * Named-stack classification from the hub gate. Stashed because
        * http-proxy pathRewrite mutates req.url before proxyRes, so
