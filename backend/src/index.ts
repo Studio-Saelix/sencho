@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { applyPwaStaticHeaders, normalizeStaticRequestPath } from './helpers/pwaStatic';
 import './types/express';
 import { authGate, auditLog } from './middleware/authGate';
 import { enforceApiTokenScope } from './middleware/apiTokenScope';
@@ -217,9 +218,18 @@ attachUpgrade(server, { wss, pilotTunnelWss });
 // Static / SPA fallback. Production serves the built frontend; dev returns a
 // JSON 404 for unmatched /api paths to prevent fetch hangs.
 if (process.env.NODE_ENV === 'production') {
-  app.use(express.static('public'));
+  app.use(express.static('public', { setHeaders: applyPwaStaticHeaders }));
   app.use((req: Request, res: Response) => {
-    if (!req.path.startsWith('/api')) {
+    // These two files must fail as themselves. Serving index.html with a 200
+    // would make the browser parse HTML as JSON or JavaScript. Normalize the
+    // path first so encoding, repeated slashes and dot segments cannot hide a
+    // missing worker or manifest from this guard.
+    const missingPwaAsset = normalizeStaticRequestPath(req.path);
+    if (missingPwaAsset === null) {
+      res.status(400).type('text/plain').send('Bad request');
+    } else if (missingPwaAsset === '/sw.js' || missingPwaAsset === '/manifest.webmanifest') {
+      res.status(404).type('text/plain').send('Not found');
+    } else if (!req.path.startsWith('/api')) {
       res.sendFile('index.html', { root: 'public' });
     } else {
       res.status(404).json({ error: 'API endpoint not found' });
