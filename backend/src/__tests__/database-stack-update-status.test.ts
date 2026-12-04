@@ -66,6 +66,20 @@ describe('stack_update_status tri-state accessors', () => {
     });
   });
 
+  it('keeps a confirmed service update visible through a partial check', () => {
+    db().upsertStackUpdateStatus(NODE, 'web', true, 1000, 'partial', 'one image failed', [
+      { service: 'web', image: 'web:1', hasUpdate: true, checkStatus: 'ok', lastError: null },
+      { service: 'api', image: 'api:1', hasUpdate: false, checkStatus: 'failed', lastError: 'registry unreachable' },
+    ]);
+    db().upsertStackUpdateStatus(NODE, 'sticky', true, 1000, 'partial', 'compose unreadable', [
+      { service: 'sticky', image: 'sticky:1', hasUpdate: true, checkStatus: 'partial', lastError: 'compose unreadable' },
+    ]);
+    expect(db().getConfirmedStackUpdateStatus(NODE)).toEqual({
+      web: true,
+      sticky: false,
+    });
+  });
+
   it('clearStackUpdateStatus returns deleted row count and removes services_json', () => {
     db().upsertStackUpdateStatus(NODE, 'web', true, 1000, 'partial', 'half', [
       { service: 'web', image: 'web:1', hasUpdate: true, checkStatus: 'ok', lastError: null },
@@ -88,8 +102,12 @@ describe('stack_update_status tri-state accessors', () => {
   it('getNodeUpdateSummary counts only confirmed updates', () => {
     db().upsertStackUpdateStatus(NODE, 'web', true, 1000, 'ok', null);
     db().upsertStackUpdateStatus(NODE, 'sticky', true, 1000, 'partial', 'half');
+    db().upsertStackUpdateStatus(NODE, 'confirmed-partial', true, 1000, 'partial', 'one image failed', [
+      { service: 'web', image: 'web:1', hasUpdate: true, checkStatus: 'ok', lastError: null },
+      { service: 'api', image: 'api:1', hasUpdate: false, checkStatus: 'failed', lastError: 'registry unreachable' },
+    ]);
     const summary = db().getNodeUpdateSummary().find((r) => r.node_id === NODE);
-    expect(summary?.stacks_with_updates).toBe(1);
+    expect(summary?.stacks_with_updates).toBe(2);
   });
 
   it('recordStackCheckFailure preserves a prior has_update while marking failed', () => {

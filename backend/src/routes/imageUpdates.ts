@@ -150,6 +150,8 @@ interface OverlayStatus {
   checking: boolean;
   cooldownEndsAt: number | null;
   lastCheckedAt: number | null;
+  lastCheckError: string | null;
+  lastCheckErrorAt: number | null;
   nextRunAt: number | null;
   mode: string | null;
   cronExpression: string | null;
@@ -170,6 +172,8 @@ function normalizeTargetStatus(body: unknown): OverlayStatus {
     cooldownEndsAt: typeof raw.manualCooldownRemainingMs === 'number' && raw.manualCooldownRemainingMs > 0
       ? Date.now() + raw.manualCooldownRemainingMs : null,
     lastCheckedAt: typeof raw.lastCheckedAt === 'number' ? raw.lastCheckedAt : null,
+    lastCheckError: typeof raw.lastCheckError === 'string' ? raw.lastCheckError : null,
+    lastCheckErrorAt: typeof raw.lastCheckErrorAt === 'number' ? raw.lastCheckErrorAt : null,
     nextRunAt: typeof raw.nextCheckAt === 'number' ? raw.nextCheckAt : null,
     mode: typeof raw.mode === 'string' ? raw.mode : null,
     cronExpression: typeof raw.cronExpression === 'string' ? raw.cronExpression : null,

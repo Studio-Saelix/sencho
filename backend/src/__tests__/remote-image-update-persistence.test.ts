@@ -18,7 +18,9 @@ it('keeps accepted remote run timestamps and cooldowns independent per node', as
     const started = scanner.getRemoteScanStatus(101);
     try {
         expect(started.checking).toBe(true);
-        expect(started.lastCheckedAt).not.toBeNull();
+        // A run in flight is not a completed check, so the completed timestamp
+        // stays at its prior value until the scan settles.
+        expect(started.lastCheckedAt).toBeNull();
         expect(await scanner.runRemoteScan(101, true, async () => undefined)).toBe(false);
         expect(scanner.getRemoteScanStatus(101)).toEqual(started);
         expect(await scanner.runRemoteScan(102, true, async () => undefined)).toBe(true);
@@ -28,6 +30,40 @@ it('keeps accepted remote run timestamps and cooldowns independent per node', as
         finish();
         await first;
         scanner.clearNodeRuntimeMaps(102);
+        enabled.mockRestore();
+    }
+});
+
+it('keeps a failed remote scan from looking freshly checked and reports why', async () => {
+    const scanner = ImageUpdateService.getInstance();
+    const enabled = vi.spyOn(ImageUpdateService, 'isChecksEnabled').mockReturnValue(true);
+    try {
+        const privatePath = '/srv/private/compose/blocked';
+        await expect(scanner.runRemoteScan(103, true, async () => {
+            throw Object.assign(new Error(`Could not read the compose files of ${privatePath}`), {
+                code: 'STACK_UNREADABLE',
+                cause: Object.assign(
+                    new Error(`EACCES: permission denied, access '${privatePath}'`),
+                    { code: 'EACCES' },
+                ),
+            });
+        })).rejects.toMatchObject({ code: 'STACK_UNREADABLE' });
+
+        const failed = scanner.getRemoteScanStatus(103);
+        expect(failed.lastCheckedAt).toBeNull();
+        expect(failed.lastCheckError).toContain('readable');
+        expect(failed.lastCheckError).toContain('re-run');
+        expect(failed.lastCheckError).not.toContain(privatePath);
+        expect(failed.lastCheckError).not.toContain('EACCES');
+        expect(failed.lastCheckErrorAt).not.toBeNull();
+
+        expect(await scanner.runRemoteScan(103, false, async () => undefined)).toBe(true);
+        const completed = scanner.getRemoteScanStatus(103);
+        expect(completed.lastCheckedAt).not.toBeNull();
+        expect(completed.lastCheckError).toBeNull();
+        expect(completed.lastCheckErrorAt).toBeNull();
+    } finally {
+        scanner.clearNodeRuntimeMaps(103);
         enabled.mockRestore();
     }
 });
@@ -57,6 +93,35 @@ it('drops an old remote observation after a newer recheck reservation', async ()
     }
 });
 
+it('stores a fixed reason for an unrenderable remote model with an absolute path', async () => {
+    const scanner = ImageUpdateService.getInstance();
+    const db = DatabaseService.getInstance();
+    const privatePath = '/srv/private/compose/remote/.env';
+    const failure = vi.spyOn(db, 'recordStackCheckFailure');
+    const facts: ImageUpdateStackFacts = {
+        name: 'remote-path', observationRevision: 1, observationToken: 'fixture',
+        model: {
+            renderable: false,
+            code: 'effective_model_render_failed',
+            error: `Sencho could not read the env file "${privatePath}" the way Docker Compose does, so the effective model cannot be rendered.`,
+        },
+        services: [], images: [],
+    };
+    const generation = scanner.reserveStackWriteGeneration(0, 'remote-path');
+    try {
+        const result = await scanner.commitRemoteObservation(0, facts, new Map(), generation);
+        expect(result.outcome).toBe('verification_failed');
+        expect(failure.mock.calls[0][2]).toContain('could not render');
+        expect(failure.mock.calls[0][2]).not.toContain(privatePath);
+        expect(JSON.stringify(failure.mock.calls[0][4])).not.toContain(privatePath);
+        const row = db.getStackUpdateDetail(0)['remote-path'];
+        expect(JSON.stringify(row)).not.toContain(privatePath);
+        expect(row?.lastError).toContain('could not render');
+    } finally {
+        failure.mockRestore();
+    }
+});
+
 it('persists failure evidence when remote facts are unrenderable', async () => {
     const scanner = ImageUpdateService.getInstance();
     const db = DatabaseService.getInstance();
@@ -73,10 +138,10 @@ it('persists failure evidence when remote facts are unrenderable', async () => {
     const result = await scanner.commitRemoteObservation(0, facts, new Map(), generation);
     expect(result.outcome).toBe('verification_failed');
     expect(failure).toHaveBeenCalledTimes(1);
-    expect(failure.mock.calls[0][2]).toContain('compose render failed');
+    expect(failure.mock.calls[0][2]).toContain('could not render');
     const row = db.getStackUpdateDetail(0)['broken'];
     expect(row?.checkStatus).toBe('failed');
-    expect(row?.lastError).toContain('compose render failed');
+    expect(row?.lastError).toContain('could not render');
     // The stale prior update must not survive as confirmed.
     expect(db.getConfirmedStackUpdateStatus(0)['broken']).toBe(false);
     expect(db.getStackUpdateWriteGeneration(0, 'broken')).toBe(generation);
