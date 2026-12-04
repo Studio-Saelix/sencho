@@ -339,7 +339,7 @@ vi.mock('../services/network/resolveMissingExternalNetworks', () => ({
   resolveMissingExternalNetworks: (...args: unknown[]) => mockResolveMissingExternalNetworks(...args),
 }));
 
-import { ComposeService, getComposeRollbackInfo, type GitOpsDeployHandle } from '../services/ComposeService';
+import { ComposeDownFailedError, ComposeService, getComposeRollbackInfo, type GitOpsDeployHandle } from '../services/ComposeService';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { DriftLedgerService } from '../services/DriftLedgerService';
 
@@ -3354,6 +3354,22 @@ describe('ComposeService - a volume removal that would delete the recovery repos
     expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down', '--remove-orphans'], expect.any(Object));
   });
 
+  it('runs the authored down invocation instead of a normalised snapshot', async () => {
+    setupAutoCloseSpawn();
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+
+    await svc.runDown('my-stack', { removeVolumes: true });
+
+    // A rendered JSON model drops profile-disabled services and the authored
+    // env-file selection. The command Compose runs must be the authored one.
+    expect(mockSpawn).toHaveBeenCalledWith(
+      'docker',
+      ['compose', 'down', '--volumes'],
+      expect.any(Object),
+    );
+  });
+
   it('removes the volumes of a stack that declares none of the repository', async () => {
     setupAutoCloseSpawn();
     const svc = ComposeService.getInstance(1);
@@ -3361,7 +3377,11 @@ describe('ComposeService - a volume removal that would delete the recovery repos
 
     await svc.downStack('my-stack', { removeVolumes: true });
 
-    expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down', '--volumes', '--remove-orphans'], expect.any(Object));
+    expect(mockSpawn).toHaveBeenCalledWith(
+      'docker',
+      ['compose', 'down', '--volumes', '--remove-orphans'],
+      expect.any(Object),
+    );
   });
 });
 
@@ -3453,7 +3473,7 @@ describe('ComposeService - downStack', () => {
     );
   });
 
-  it('resolves even when command fails (throwOnError=false)', async () => {
+  it('reports a failed teardown instead of swallowing it', async () => {
     mockSpawn.mockImplementation(() => {
       const proc = createMockProcess();
       Promise.resolve().then(() => proc.emit('close', 1));
@@ -3461,7 +3481,7 @@ describe('ComposeService - downStack', () => {
     });
 
     const svc = ComposeService.getInstance(1);
-    await expect(svc.downStack('my-stack')).resolves.toBeUndefined();
+    await expect(svc.downStack('my-stack')).rejects.toBeInstanceOf(ComposeDownFailedError);
   });
 });
 
@@ -4166,12 +4186,12 @@ describe('ComposeService - a refused stack is never reported as torn down or sto
     }
   });
 
-  it('downStack still swallows an ordinary teardown failure', async () => {
+  it('downStack reports an ordinary teardown failure instead of swallowing it', async () => {
     mockSpawn.mockImplementationOnce(() => { throw new Error('spawn docker ENOENT'); });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    await expect(ComposeService.getInstance(1).downStack('my-stack')).resolves.toBeUndefined();
-    expect(warn.mock.calls.some((call) => String(call[0]).includes('nothing to clean up'))).toBe(true);
+    await expect(ComposeService.getInstance(1).downStack('my-stack')).rejects.toBeInstanceOf(ComposeDownFailedError);
+    expect(warn.mock.calls.some((call) => call.map(String).join(' ').includes('Some containers or volumes may still be in place'))).toBe(true);
     warn.mockRestore();
   });
 

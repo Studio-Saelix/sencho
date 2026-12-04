@@ -9,12 +9,18 @@
  * cooldown window), while `manualCooldownRemainingMs` is the live remaining
  * time (0 when a manual refresh is allowed). `lastCheckedAt` / `nextCheckAt`
  * are epoch-ms or null ("never checked" / "not scheduled"); `nextCheckAt` is
- * ignored while `checking` is true.
+ * ignored while `checking` is true. `lastCheckedAt` is the last completed scan;
+ * `lastCheckError` and `lastCheckErrorAt` describe an aborted attempt whose
+ * saved evidence was deliberately left as it was.
  */
 export interface ImageUpdateStatus {
     checking: boolean;
     intervalMinutes: number;
     lastCheckedAt: number | null;
+    /** Why the last scan attempt could not finish; absent/null when it did. */
+    lastCheckError?: string | null;
+    /** Epoch-ms of that aborted attempt, null when none. */
+    lastCheckErrorAt?: number | null;
     nextCheckAt: number | null;
     manualCooldownMinutes: number;
     manualCooldownRemainingMs: number;
@@ -37,6 +43,10 @@ export interface ImageUpdateOverlayStatus {
     checking: boolean;
     cooldownEndsAt: number | null;
     lastCheckedAt: number | null;
+    /** Why the last hub-run scan attempt could not finish; null when none. */
+    lastCheckError?: string | null;
+    /** Epoch-ms of that aborted attempt, null when none. */
+    lastCheckErrorAt?: number | null;
     nextRunAt: number | null;
     mode: string | null;
     cronExpression: string | null;

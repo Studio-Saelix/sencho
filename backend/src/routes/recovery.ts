@@ -462,7 +462,18 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
   const now = Date.now();
 
   for (const name of names) {
-    const source = await inspectVolumeSource(docker, name).catch(() => null);
+    let source: Awaited<ReturnType<typeof inspectVolumeSource>>;
+    try {
+      source = await inspectVolumeSource(docker, name);
+    } catch (err) {
+      // `inspectVolumeSource` answers null only for a 404. Anything else is an
+      // inspect that failed, not a volume without evidence: the root stays in the
+      // answer as unknown, so the verdict cannot read Protected from the others.
+      console.warn('[Recovery] Could not inspect volume %s:', sanitizeForLog(name), errorMessageForLog(err));
+      roots.push({ kind: 'named_volume', access: 'unknown' });
+      coverageInputs.push({ storage: null, access: 'unknown', points: [], verifications: new Map() });
+      continue;
+    }
     // A declared volume that does not exist yet is not storage.
     if (!source) continue;
     const resolution = await resolveVolumeDependents({

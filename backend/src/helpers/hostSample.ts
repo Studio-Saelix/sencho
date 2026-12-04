@@ -1,5 +1,5 @@
 import si from 'systeminformation';
-import { promises as fs } from 'fs';
+import { constants as fsConstants, promises as fs } from 'fs';
 import path from 'path';
 import { CacheService } from '../services/CacheService';
 import { NodeRegistry } from '../services/NodeRegistry';
@@ -79,6 +79,8 @@ const CAPACITY_RETRY_MS = 5_000;
 const CAPACITY_TIMEOUT_MS = 3_000;
 /** Two cgroup CPU counters closer than this are too noisy to divide. */
 const MIN_CPU_WINDOW_MS = 250;
+/** Bound a counter read from an operator-supplied cgroup root; these files are tiny. */
+const MAX_CGROUP_FILE_BYTES = 1024 * 1024;
 /** Reclaimable memory tolerance between `docker info` MemTotal and the LXC limit. */
 const MEMORY_TOLERANCE = 0.02;
 
@@ -110,9 +112,14 @@ const capacityRetryAt = new Map<number, number>();
 // the log instead of silently resuming fresh capacity.
 const staleCapacityNodes = new Set<number>();
 
-function cgroupRoot(): string {
+export function hostCgroupRoot(): string {
   const raw = process.env.SENCHO_HOST_CGROUP_PATH?.trim();
   return raw ? raw : HOST_CGROUP_FIXED_PATH;
+}
+
+function isCgroupOverride(root: string): boolean {
+  const raw = process.env.SENCHO_HOST_CGROUP_PATH?.trim();
+  return Boolean(raw) && raw === root;
 }
 
 function isExpectedFsError(err: unknown): boolean {
@@ -128,12 +135,48 @@ function isExpectedFsError(err: unknown): boolean {
 }
 
 /**
+ * Validate the opened file and cap the bytes read. The check and the read use
+ * the same descriptor, so a pathname replaced after an earlier inspection
+ * cannot turn into a named pipe or an oversized target. A cgroup pseudo-file
+ * may report size 0, so the bound applies to bytes actually read.
+ */
+async function readBoundedCgroupFile(filePath: string): Promise<string | undefined> {
+  // O_NONBLOCK keeps a FIFO from blocking the open before its type is checked.
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_CGROUP_FILE_BYTES) return undefined;
+    const buffer = Buffer.allocUnsafe(MAX_CGROUP_FILE_BYTES + 1);
+    // A single read may be short. Fill the bounded buffer from the same
+    // descriptor until EOF, so the parser sees the whole counter and the
+    // overflow byte still proves oversized content.
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_CGROUP_FILE_BYTES) return undefined;
+    // A regular file that ended before its reported size was truncated while
+    // being read. Pseudo-files report size 0 and are read to EOF instead.
+    if (info.size > 0 && total < info.size) return undefined;
+    return buffer.toString('utf8', 0, total);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
  * Read one cgroup file. Any unreadable file is the normal non-nested case and
  * resolves to undefined so the caller reports usage unknown; an unexpected
  * error is logged once per code and resolves the same way.
  */
-async function readCgroupFile(filePath: string): Promise<string | undefined> {
+async function readCgroupFile(root: string, name: string): Promise<string | undefined> {
+  const filePath = path.join(root, name);
   try {
+    // The fixed path is trusted, like the fixed paths in hostMemory.ts. An
+    // operator-supplied root is checked through the descriptor that is read.
+    if (isCgroupOverride(root)) return await readBoundedCgroupFile(filePath);
     return await fs.readFile(filePath, 'utf8');
   } catch (err) {
     if (isExpectedFsError(err)) return undefined;
@@ -205,7 +248,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function readCpuUsageUsec(root: string): Promise<number | undefined> {
-  const raw = await readCgroupFile(path.join(root, 'cpu.stat'));
+  const raw = await readCgroupFile(root, 'cpu.stat');
   if (raw === undefined) return undefined;
   return parseKeyedNumber(raw, 'usage_usec');
 }
@@ -219,10 +262,10 @@ async function readCpuUsageUsec(root: string): Promise<number | undefined> {
  */
 async function readCgroupCpuUsage(root: string, cores: number): Promise<number | null> {
   // `cgroup.controllers` only exists on a cgroup v2 hierarchy.
-  const controllers = await readCgroupFile(path.join(root, 'cgroup.controllers'));
+  const controllers = await readCgroupFile(root, 'cgroup.controllers');
   if (controllers === undefined) return null;
 
-  const cpusetRaw = await readCgroupFile(path.join(root, 'cpuset.cpus.effective'));
+  const cpusetRaw = await readCgroupFile(root, 'cpuset.cpus.effective');
   const cpusetCount = cpusetRaw === undefined ? undefined : countCpusetCpus(cpusetRaw);
   if (cpusetCount !== cores) return null;
 
@@ -256,22 +299,22 @@ async function readCgroupCpuUsage(root: string, cores: number): Promise<number |
 async function readCgroupMemory(root: string, memTotal: number): Promise<HostMemory | null> {
   // cgroup v2 only, same marker as the CPU path. On cgroup v1 (Proxmox 6 and
   // older) these files do not exist and usage stays unknown.
-  const controllers = await readCgroupFile(path.join(root, 'cgroup.controllers'));
+  const controllers = await readCgroupFile(root, 'cgroup.controllers');
   if (controllers === undefined) return null;
 
-  const maxRaw = await readCgroupFile(path.join(root, 'memory.max'));
+  const maxRaw = await readCgroupFile(root, 'memory.max');
   if (maxRaw === undefined) return null;
   const limit = Number(maxRaw.trim());
   if (maxRaw.trim() === 'max' || !Number.isFinite(limit) || limit <= 0) return null;
   if (!withinTolerance(limit, memTotal)) return null;
 
-  const currentRaw = await readCgroupFile(path.join(root, 'memory.current'));
+  const currentRaw = await readCgroupFile(root, 'memory.current');
   // Number('') is 0: a blank file must read as unknown, not as a measured 0%.
   const currentTrimmed = currentRaw === undefined ? '' : currentRaw.trim();
   const current = currentTrimmed === '' ? NaN : Number(currentTrimmed);
   if (!Number.isFinite(current) || current < 0) return null;
 
-  const statRaw = await readCgroupFile(path.join(root, 'memory.stat'));
+  const statRaw = await readCgroupFile(root, 'memory.stat');
   if (statRaw === undefined) return null;
   const inactiveFile = parseKeyedNumber(statRaw, 'inactive_file');
   if (inactiveFile === undefined) return null;
@@ -340,8 +383,11 @@ function logCapacityFailure(code: string, detail: string): void {
  */
 export async function readDockerCapacity(nodeId: number): Promise<DockerCapacity | null> {
   const known = lastGoodCapacity.get(nodeId);
-  if (known && Date.now() < (capacityRetryAt.get(nodeId) ?? 0)) {
-    return known;
+  // The throttle also covers a process that has never had a good probe: a
+  // failed cold-start fetch still sets a retry time, and without this check
+  // every poll would probe a dead daemon again.
+  if (Date.now() < (capacityRetryAt.get(nodeId) ?? 0)) {
+    return known ?? null;
   }
   try {
     const { value, outcome } = await CacheService.getInstance().getOrFetchWithMeta(
@@ -407,7 +453,7 @@ export async function readLocalHostSample(nodeId: number): Promise<HostSample> {
 
   let cpu: HostSample['cpu'];
   if (capacity !== null && cpuNested) {
-    const cgroupUsage = await readCgroupCpuUsage(cgroupRoot(), capacity.cores);
+    const cgroupUsage = await readCgroupCpuUsage(hostCgroupRoot(), capacity.cores);
     cpu = {
       cores: capacity.cores,
       usage: cgroupUsage === null
@@ -423,7 +469,7 @@ export async function readLocalHostSample(nodeId: number): Promise<HostSample> {
 
   let memory: HostSample['memory'];
   if (capacity !== null && capacity.memTotal > 0 && !withinTolerance(capacity.memTotal, kernelMem.total)) {
-    const cgroupMem = await readCgroupMemory(cgroupRoot(), capacity.memTotal);
+    const cgroupMem = await readCgroupMemory(hostCgroupRoot(), capacity.memTotal);
     memory = {
       total: capacity.memTotal,
       usage: cgroupMem === null
@@ -468,26 +514,39 @@ function diskToWire(disk: DiskSample | null): Omit<DiskSample, 'use'> | null {
  * Map a sample to the wire shape. `null` usage is the only unknown signal.
  *
  * `allowUnknown: false` is for a reader that predates nullable usage (a hub
- * older than this release): it receives the kernel view for a dimension that
- * cannot be measured, so an old dashboard shows numbers instead of `NaN%`.
- * Dimensions that are measured still report the scoped value, and the local
- * UI always allows unknown.
+ * older than this release): it receives the kernel view instead of `NaN%`.
+ * If either dimension is unknown, or the measured dimensions come from
+ * different scopes, the whole reading falls back to the kernel view, so a
+ * kernel CPU is never paired with a cgroup memory total. A sample whose
+ * dimensions are both measured from the same scope reports those values, and
+ * the local UI always allows unknown.
  */
 export function hostSampleToWire(
   sample: HostSample,
   options: { allowUnknown?: boolean } = {},
 ): HostSampleWire {
   const allowUnknown = options.allowUnknown ?? true;
+  const cpuMeasured = sample.cpu.usage.kind === 'measured';
+  const memoryMeasured = sample.memory.usage.kind === 'measured';
+  const mixedSources = sample.cpu.usage.kind === 'measured'
+    && sample.memory.usage.kind === 'measured'
+    && sample.cpu.usage.source !== sample.memory.usage.source;
+  if (!allowUnknown && (!cpuMeasured || !memoryMeasured || mixedSources)) {
+    return {
+      cpu: {
+        usage: sample.kernel.cpu.usage.toFixed(1),
+        cores: sample.kernel.cpu.cores,
+      },
+      memory: memoryToWire(sample.kernel.memory),
+      disk: diskToWire(sample.disk),
+    };
+  }
   const cpu = sample.cpu.usage.kind === 'measured'
     ? { usage: sample.cpu.usage.value.toFixed(1), cores: sample.cpu.cores }
-    : allowUnknown
-      ? { usage: null, cores: sample.cpu.cores }
-      : { usage: sample.kernel.cpu.usage.toFixed(1), cores: sample.kernel.cpu.cores };
+    : { usage: null, cores: sample.cpu.cores };
   const memory = sample.memory.usage.kind === 'measured'
     ? memoryToWire(sample.memory.usage.value)
-    : allowUnknown
-      ? memoryUnknownWire(sample.memory.total)
-      : memoryToWire(sample.kernel.memory);
+    : memoryUnknownWire(sample.memory.total);
   return {
     cpu,
     memory,

@@ -30,6 +30,19 @@ import type { ImageUpdateStackFacts } from './imageUpdateFacts';
 
 const BACKFILL_KEY = 'image_update_notifications_backfilled';
 
+/** Operator-facing reason when a stack's Compose file could not be read during an image check. */
+const COMPOSE_READ_FAILED_ERROR =
+    'Sencho could not read the Compose file, so the image update check is incomplete. Check that the file exists and is readable, then re-run the check.';
+/** Operator-facing reason when a stack's Compose file could not be parsed during an image check. */
+const COMPOSE_PARSE_FAILED_ERROR =
+    'Sencho could not parse the Compose file, so the image update check is incomplete. Fix the Compose file and re-run the check.';
+/** Client-safe reason for a failed effective render; the detail stays in the log. */
+const COMPOSE_RENDER_FAILED_ERROR =
+    "Sencho could not render the stack's effective Compose model, so the image update check is incomplete. Check the Compose files and env values, then re-run the check.";
+const EFFECTIVE_RENDER_FAILURE_REASONS: Record<string, string> = {
+    effective_model_render_failed: COMPOSE_RENDER_FAILED_ERROR,
+};
+
 /** Post-update scanner reconciliation outcome for a single stack. */
 export type StackRecheckOutcome =
     | 'cleared'
@@ -134,6 +147,14 @@ export interface ImageUpdateStatus {
     cronExpression: string | null;
     sidebarIndicators: boolean;
     enabled: boolean;
+    /**
+     * Why the most recent scan attempt could not finish, null when it did.
+     * Present so a node-level discovery failure cannot look like a fresh,
+     * successful check. Optional on the wire for older remotes.
+     */
+    lastCheckError?: string | null;
+    /** Epoch-ms of that aborted attempt, null when none. Optional for older remotes. */
+    lastCheckErrorAt?: number | null;
 }
 
 // ─── Compose file helpers ────────────────────────────────────────────────────
@@ -161,20 +182,42 @@ export interface ComposeServiceImage {
     image: string;
 }
 
-export function extractServiceImagesFromCompose(
+export interface ComposeImageParseResult {
+    images: ComposeServiceImage[];
+    /**
+     * Why the document could not be read as a Compose file, or null. Callers
+     * that report check status distinguish an unreadable file from one that
+     * legitimately declares no pullable image.
+     */
+    error: string | null;
+}
+
+/**
+ * Parse a Compose file into its service/image pairs, keeping the failure rather
+ * than swallowing it. `extractServiceImagesFromCompose` keeps the historical
+ * empty-list behavior for callers that only need best-effort references; image
+ * update checks use this result so an unparseable file cannot look empty-clean.
+ */
+export function parseComposeServiceImages(
     yamlContent: string,
     envVars: Record<string, string>,
-): ComposeServiceImage[] {
-    let parsed: Record<string, unknown>;
+): ComposeImageParseResult {
+    let parsed: unknown;
     try {
-        parsed = YAML.parse(yamlContent) as Record<string, unknown>;
+        parsed = YAML.parse(yamlContent);
     } catch {
-        return [];
+        return { images: [], error: COMPOSE_PARSE_FAILED_ERROR };
     }
-    if (!parsed?.services || typeof parsed.services !== 'object') return [];
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { images: [], error: COMPOSE_PARSE_FAILED_ERROR };
+    }
+    const services = (parsed as Record<string, unknown>).services;
+    if (!services || typeof services !== 'object' || Array.isArray(services)) {
+        return { images: [], error: COMPOSE_PARSE_FAILED_ERROR };
+    }
 
     const out: ComposeServiceImage[] = [];
-    for (const [service, svc] of Object.entries(parsed.services as Record<string, unknown>)) {
+    for (const [service, svc] of Object.entries(services as Record<string, unknown>)) {
         if (!svc || typeof svc !== 'object') continue;
         const raw = (svc as Record<string, unknown>).image;
         if (!raw || typeof raw !== 'string') continue;
@@ -194,7 +237,14 @@ export function extractServiceImagesFromCompose(
         if (!ref || ref.includes('${') || ref.startsWith('sha256:')) continue;
         out.push({ service, image: ref });
     }
-    return out;
+    return { images: out, error: null };
+}
+
+export function extractServiceImagesFromCompose(
+    yamlContent: string,
+    envVars: Record<string, string>,
+): ComposeServiceImage[] {
+    return parseComposeServiceImages(yamlContent, envVars).images;
 }
 
 export function extractImagesFromCompose(
@@ -320,6 +370,26 @@ export async function loadStackBuildServices(nodeId: number, stackName: string):
 function hasAppliedMultiFileSpec(stackName: string): boolean {
     const spec = DatabaseService.getInstance().getGitSource(stackName)?.applied_deploy_spec;
     return !!spec && spec.files.length > 0;
+}
+
+/**
+ * The effective render is the authoritative Compose evidence, including
+ * included files, overrides and render-time validation. When it fails the check
+ * is incomplete even if the root file still parses, and the reason must say so
+ * instead of looking like a clean stack.
+ *
+ * The reason is selected from the model's failure code. The detail can quote a
+ * resolved host path or a Compose input label, so it is kept in the server log
+ * and never appended to a row or response a viewer can read.
+ */
+function composeRenderFailedError(where: string, code: string, detail: string | undefined): string {
+    if (detail) {
+        console.warn(
+            '[ImageUpdateService] Effective render failed for %s (%s): %s',
+            sanitizeForLog(where), sanitizeForLog(code), sanitizeForLog(detail),
+        );
+    }
+    return EFFECTIVE_RENDER_FAILURE_REASONS[code] ?? COMPOSE_RENDER_FAILED_ERROR;
 }
 
 // ─── Per-service reduction (model-based status) ─────────────────────────────
@@ -540,7 +610,13 @@ export class ImageUpdateService {
     // lands mid-scan from racing the in-flight tick into a duplicate timer.
     private scheduleGeneration = 0;
     private isRunning = false;
-    private remoteRuns = new Map<number, { checking: boolean; lastManualRefreshAt: number | null; lastCheckedAt: number | null }>();
+    private remoteRuns = new Map<number, {
+        checking: boolean;
+        lastManualRefreshAt: number | null;
+        lastCheckedAt: number | null;
+        lastCheckError: string | null;
+        lastCheckErrorAt: number | null;
+    }>();
     private checkStartedAt = 0;
     private lastManualRefreshAt = 0;
     // Per-stack recheck cooldown (key: `${nodeId}:${stackName}`). Enforces the
@@ -549,7 +625,11 @@ export class ImageUpdateService {
     // second synchronous check-and-mark on the same event-loop tick sees the
     // first entry and is denied.
     private perStackRecheckAt = new Map<string, number>();
-    private lastCheckedAt: number | null = null;   // when the last scan body started
+    private lastCheckedAt: number | null = null;   // when the last scan completed
+    // A scan that aborts on a node-level failure is not a completed check, so
+    // its reason and time are kept apart from lastCheckedAt.
+    private lastCheckError: string | null = null;
+    private lastCheckErrorAt: number | null = null;
     private nextCheckAt: number | null = null;
     // Initialized at declaration so getStatus() never reports NaN before start()
     // or configureFromSettings() has run (e.g. route tests that skip startServer).
@@ -811,18 +891,33 @@ export class ImageUpdateService {
         if (!ImageUpdateService.isChecksEnabled()) return false;
         let state = this.remoteRuns.get(nodeId);
         if (!state) {
-            state = { checking: false, lastManualRefreshAt: null, lastCheckedAt: null };
+            state = {
+                checking: false,
+                lastManualRefreshAt: null,
+                lastCheckedAt: null,
+                lastCheckError: null,
+                lastCheckErrorAt: null,
+            };
             this.remoteRuns.set(nodeId, state);
         }
         const now = Date.now();
         if (state.checking || (manual && state.lastManualRefreshAt !== null
             && now - state.lastManualRefreshAt < ImageUpdateService.MANUAL_COOLDOWN_MS)) return false;
         state.checking = true;
-        state.lastCheckedAt = now;
         if (manual) state.lastManualRefreshAt = now;
         try {
             await scan();
+            // Only a settled scan is a completed check.
+            state.lastCheckedAt = Date.now();
+            state.lastCheckError = null;
+            state.lastCheckErrorAt = null;
             return true;
+        } catch (e) {
+            // Keep the prior completed timestamp and saved rows; surface why
+            // this attempt could not be presented as a successful check.
+            state.lastCheckError = this.scanFailureReason(null, e);
+            state.lastCheckErrorAt = Date.now();
+            throw e;
         } finally {
             state.checking = false;
         }
@@ -835,7 +930,10 @@ export class ImageUpdateService {
             enabled: status.enabled, checking: state?.checking ?? false,
             cooldownEndsAt: state?.lastManualRefreshAt == null ? null
                 : state.lastManualRefreshAt + ImageUpdateService.MANUAL_COOLDOWN_MS,
-            lastCheckedAt: state?.lastCheckedAt ?? null, nextRunAt: status.nextCheckAt,
+            lastCheckedAt: state?.lastCheckedAt ?? null,
+            lastCheckError: state?.lastCheckError ?? null,
+            lastCheckErrorAt: state?.lastCheckErrorAt ?? null,
+            nextRunAt: status.nextCheckAt,
             mode: status.mode, cronExpression: status.cronExpression,
             intervalMinutes: status.intervalMinutes, intervalUnit: 'minutes' as const,
             scannerOwner: 'hub' as const, capability: 'supported' as const,
@@ -907,6 +1005,8 @@ export class ImageUpdateService {
             checking: enabled ? this.isRunning : false,
             intervalMinutes: Math.round(this.intervalMs / (60 * 1000)),
             lastCheckedAt: this.lastCheckedAt,
+            lastCheckError: this.lastCheckError,
+            lastCheckErrorAt: this.lastCheckErrorAt,
             nextCheckAt: enabled ? this.nextCheckAt : null,
             manualCooldownMinutes: ImageUpdateService.manualCooldownMinutes,
             manualCooldownRemainingMs: this.getManualCooldownRemainingMs(),
@@ -984,12 +1084,12 @@ export class ImageUpdateService {
         }
         this.isRunning = true;
         this.checkStartedAt = Date.now();
-        // Stamp last-checked here, in the shared scan path, so a manual Recheck
-        // updates it too. A skipped concurrent trigger returns above this line,
-        // so it never bumps the timestamp.
-        this.lastCheckedAt = this.checkStartedAt;
+        // lastCheckedAt is stamped only after the scan settles, in the shared
+        // path, so a manual Recheck and a scheduled tick agree. A skipped
+        // concurrent trigger returns above this line and never reaches it.
         console.log('[ImageUpdateService] Starting image update check...');
 
+        const failures: string[] = [];
         try {
             const db = DatabaseService.getInstance();
             await Promise.all(db.getNodes().map(async node => {
@@ -1006,14 +1106,44 @@ export class ImageUpdateService {
                     }
                 } catch (e) {
                     console.error(`[ImageUpdateService] Error on node ${node.name}:`, e);
+                    failures.push(this.scanFailureReason(node.name, e));
                 }
             }));
-            console.log('[ImageUpdateService] Image update check complete.');
+            if (failures.length > 0) {
+                // Saved rows and the last completed timestamp stay as they were.
+                // The failed attempt is reported separately so the UI cannot
+                // present it as a fresh, successfully checked node.
+                this.lastCheckError = [...new Set(failures)].join(' ');
+                this.lastCheckErrorAt = Date.now();
+                console.warn('[ImageUpdateService] Image update check did not finish on every node.');
+            } else {
+                this.lastCheckedAt = Date.now();
+                this.lastCheckError = null;
+                this.lastCheckErrorAt = null;
+                console.log('[ImageUpdateService] Image update check complete.');
+            }
         } catch (e) {
             console.error('[ImageUpdateService] Check failed:', e);
+            this.lastCheckError = this.scanFailureReason(null, e);
+            this.lastCheckErrorAt = Date.now();
         } finally {
             this.isRunning = false;
         }
+    }
+
+    /**
+     * Operator-facing reason for a node-level scan abort. Selected from the
+     * error code only: the raw message and the filesystem cause can carry host
+     * paths, so they stay in the server log that captured the throw. The text
+     * names only the node and the action available before the next attempt.
+     */
+    private scanFailureReason(nodeName: string | null, error: unknown): string {
+        const where = nodeName ? ` on ${nodeName}` : '';
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 'STACK_UNREADABLE') {
+            return `Sencho could not read a stack directory${where}, so the image update check did not finish. Check that the stack directory and its Compose files are readable, then re-run the check.`;
+        }
+        return `The image update check${where} did not finish. Check that the node is reachable and its stack files are readable, then re-run the check.`;
     }
 
     private async checkNode(nodeId: number, db: DatabaseService) {
@@ -1021,8 +1151,11 @@ export class ImageUpdateService {
         const fs = FileSystemService.getInstance(nodeId);
         const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
 
-        // Phase 1: Filesystem discovery (all stacks with compose files)
-        const stacks = await withTimeout(fs.getStacks(), ImageUpdateService.SOCKET_TIMEOUT_MS, 'getStacks');
+        // Phase 1: Filesystem discovery (all stacks with compose files). Strict
+        // listing matters here: this scan prunes rows for stacks it did not see,
+        // so a collapsed read failure must stop the scan instead of looking like
+        // every stack was deleted.
+        const stacks = await withTimeout(fs.getStacksStrict(), ImageUpdateService.SOCKET_TIMEOUT_MS, 'getStacksStrict');
         const stackImages = new Map<string, Set<string>>();
         for (const name of stacks) stackImages.set(name, new Set());
 
@@ -1040,22 +1173,28 @@ export class ImageUpdateService {
         }
 
         // Phase 2: one effective-model render per stack (services, image refs,
-        // detection labels and update policy all come from it), then the image
-        // refs: the effective model for multi-file / context-dir Git stacks so
-        // override-only images are captured, the root compose file otherwise.
+        // detection labels and update policy all come from it). A successful
+        // render is the authoritative image roster: it includes root services,
+        // includes, overrides and interpolated names. Only a failed render falls
+        // back to the root file, and that fallback cannot make the check clean.
         const stackFacts = new Map<string, EffectiveStackFacts>();
+        /** Compose read/parse/render failures by stack, carried into the check status as partial. */
+        const stackComposeErrors = new Map<string, string>();
         for (const stackName of stacks) {
             const facts = await readEffectiveStackFacts(nodeId, stackName);
             stackFacts.set(stackName, facts);
+            if (facts.model.renderable) {
+                this.addDeclaredModelImages(stackName, facts.model.services, stackImages);
+                continue;
+            }
+            const renderError = composeRenderFailedError(stackName, facts.model.code, facts.model.error);
+            if (hasAppliedMultiFileSpec(stackName)) {
+                // A stored multi-file spec has no safe root-file fallback:
+                // the render failure is the only evidence this check has.
+                stackComposeErrors.set(stackName, renderError);
+                continue;
+            }
             try {
-                if (facts.model.renderable && hasAppliedMultiFileSpec(stackName)) {
-                    for (const spec of facts.model.services) {
-                        const ref = spec.declaredImage?.trim();
-                        if (ref && !ref.startsWith('sha256:')) stackImages.get(stackName)?.add(ref);
-                    }
-                    continue;
-                }
-
                 const content = await withTimeout(fs.getStackContent(stackName), ImageUpdateService.SOCKET_TIMEOUT_MS, 'getStackContent');
 
                 // Load .env for variable resolution (best-effort)
@@ -1075,11 +1214,22 @@ export class ImageUpdateService {
                     if (v !== undefined) merged[k] = v;
                 }
 
-                for (const img of extractImagesFromCompose(content, merged)) {
-                    stackImages.get(stackName)?.add(img);
+                const parsed = parseComposeServiceImages(content, merged);
+                if (parsed.error) {
+                    stackComposeErrors.set(stackName, parsed.error);
+                    continue;
                 }
+                for (const entry of parsed.images) {
+                    stackImages.get(stackName)?.add(entry.image);
+                }
+                // A parseable root does not prove Compose can render it: a
+                // missing env_file, include or semantic error still makes this
+                // check incomplete. Any images that did resolve are checked, so
+                // a confirmed update is preserved, but the row cannot be ok.
+                stackComposeErrors.set(stackName, renderError);
             } catch (e) {
-                console.warn(`[ImageUpdateService] Could not parse compose for "${stackName}":`, e);
+                stackComposeErrors.set(stackName, COMPOSE_READ_FAILED_ERROR);
+                console.warn(`[ImageUpdateService] Could not read compose for "${stackName}":`, e);
             }
         }
 
@@ -1183,6 +1333,7 @@ export class ImageUpdateService {
                 nodeId,
                 stackName,
                 stackFacts.get(stackName) ?? null,
+                stackComposeErrors.get(stackName) ?? null,
                 stackDirectives.get(stackName) ?? directivesFromResolution(null),
                 stackImages.get(stackName) ?? new Set(),
                 imageUpdateMap,
@@ -1281,7 +1432,7 @@ export class ImageUpdateService {
             });
             return {
                 outcome: 'verification_failed',
-                warning: model.error || UPDATE_VERIFICATION_INCOMPLETE_WARNING,
+                warning: composeRenderFailedError(stackName, model.code, model.error),
             };
         }
 
@@ -1499,12 +1650,17 @@ export class ImageUpdateService {
             // could not produce an effective model, so any prior update row is
             // untrustworthy. Record the failure through the same generation
             // chain a normal commit uses, then report verification failure.
+            // The target's refusal detail can name a host path on that node, so
+            // only a fixed reason selected from the failure code is stored.
+            const reason = composeRenderFailedError(
+                `remote node ${nodeId} stack ${facts.name}`, model.code, model.error,
+            );
             const committed = await this.withStackWriteLock(nodeId, facts.name, generation, gen => {
                 db.recordStackCheckFailure(
                     nodeId, facts.name,
-                    `Update check failed: ${model.error}`,
+                    `Update check failed: ${reason}`,
                     Date.now(), db.getStackServicesJson(nodeId, facts.name).map(service => ({
-                        ...service, checkStatus: 'failed' as const, lastError: model.error,
+                        ...service, checkStatus: 'failed' as const, lastError: reason,
                     })), gen,
                     facts.unattendedPolicy,
                 );
@@ -1710,10 +1866,23 @@ export class ImageUpdateService {
         return out;
     }
 
+    /** Add the image refs a rendered model declares, when the root-file parse cannot. */
+    private addDeclaredModelImages(
+        stackName: string,
+        services: readonly { declaredImage: string | null }[],
+        stackImages: Map<string, Set<string>>,
+    ): void {
+        for (const spec of services) {
+            const ref = spec.declaredImage?.trim();
+            if (ref && !ref.startsWith('sha256:')) stackImages.get(stackName)?.add(ref);
+        }
+    }
+
     private async writeStackUpdateStatus(
         nodeId: number,
         stackName: string,
         facts: EffectiveStackFacts | null,
+        composeError: string | null,
         directives: DetectionDirectives,
         images: Set<string>,
         imageUpdateMap: Map<string, ImageCheckResult>,
@@ -1772,11 +1941,16 @@ export class ImageUpdateService {
         // a file change and disagree with the model this check observed.
         const unattendedPolicy: StackUpdateUnattendedPolicy = { decision: 'skip', ineligible: [] };
 
-        if (checkable.length > 0 && failed.length === checkable.length) {
+        // All registry probes failing is a failed check only when the Compose
+        // evidence itself was readable. A detected Compose failure keeps the
+        // issue's partial contract even when every fallback probe also fails,
+        // and carries both reasons below.
+        if (!composeError && checkable.length > 0 && failed.length === checkable.length) {
+            const failure = [failed[0].error ?? 'Update check failed', composeError]
+                .filter((reason): reason is string => !!reason)
+                .join(' ');
             const committed = await this.withStackWriteLock(nodeId, stackName, generation, async () => {
-                db.recordStackCheckFailure(
-                    nodeId, stackName, failed[0].error ?? 'Update check failed', checkedAt,
-                );
+                db.recordStackCheckFailure(nodeId, stackName, failure, checkedAt);
                 db.recordUnattendedPolicy(nodeId, stackName, unattendedPolicy);
             });
             return {
@@ -1786,16 +1960,40 @@ export class ImageUpdateService {
             };
         }
 
-        const checkStatus: StackCheckStatus =
+        let checkStatus: StackCheckStatus =
             failed.length > 0 || partial.length > 0 ? 'partial' : 'ok';
         const uncertain = [...partial, ...failed];
-        const lastError = uncertain.length > 0 ? (uncertain[0].error ?? null) : null;
+        let lastError = uncertain.length > 0 ? (uncertain[0].error ?? null) : null;
+        // A failed effective render is incomplete even when the root file parsed
+        // and every image it named resolved. Keep the image reason when there is
+        // one, and always carry the render reason that made the check partial.
+        if (composeError) {
+            if (checkStatus === 'ok') {
+                checkStatus = 'partial';
+                lastError = composeError;
+            } else if (lastError !== composeError) {
+                lastError = lastError ? `${composeError} ${lastError}` : composeError;
+            }
+        }
         const hasUpdate = checkStatus === 'partial'
             ? (confirmedHasUpdate || previousState[stackName] === true)
             : confirmedHasUpdate;
+        // Prior per-service evidence is retained for display, but a render
+        // failure means this scan did not confirm it; keep it from reading as a
+        // clean service result that readiness or Security could act on.
+        const priorServices = composeError
+            ? DatabaseService.getInstance().getStackServicesJson(nodeId, stackName)
+            : [];
+        const services = composeError && priorServices.length > 0
+            ? priorServices.map(service => ({
+                ...service, checkStatus: 'partial' as const, lastError: composeError,
+            }))
+            : undefined;
 
-        const committed = await this.withStackWriteLock(nodeId, stackName, generation, async () => {
-            db.upsertStackUpdateStatus(nodeId, stackName, hasUpdate, checkedAt, checkStatus, lastError);
+        const committed = await this.withStackWriteLock(nodeId, stackName, generation, async (gen) => {
+            db.upsertStackUpdateStatus(
+                nodeId, stackName, hasUpdate, checkedAt, checkStatus, lastError, services, gen,
+            );
             db.recordUnattendedPolicy(nodeId, stackName, unattendedPolicy);
         });
 

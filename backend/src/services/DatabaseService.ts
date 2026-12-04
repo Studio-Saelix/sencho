@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { CryptoService } from './CryptoService';
+import { canonicalNodeCredential } from '../helpers/nodeCredential';
 import { isSeverityAtLeast } from '../utils/severity';
 import { evaluatePolicyRisk, policyInputs, type PolicyBlockReason } from '../utils/policy-risk';
 import { applySuppressions } from '../utils/suppression-filter';
@@ -233,6 +234,32 @@ export function parseUnattendedPolicyJson(raw: string | null | undefined): Stack
     } catch {
         return null;
     }
+}
+
+/**
+ * A stored reason written by an earlier build can still quote a resolved host
+ * path from a Compose input refusal. Readers of the detail projection must not
+ * serve that text to a viewer, so an unsafe or overlong value is replaced with
+ * a fixed reason. New writes already select a fixed reason from a failure code.
+ */
+const MAX_CLIENT_LAST_ERROR_LENGTH = 400;
+const CLIENT_SAFE_LAST_ERROR =
+    'The image update check did not finish. Check the Compose files and node logs, then re-run the check.';
+/** An absolute POSIX path token, but not the slashes in a URL or protocol. */
+const ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])\/(?!\/)[^\s"'()<>]+/;
+/** A Windows drive path token. */
+const WINDOWS_ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])[A-Za-z]:\\/;
+
+function clientSafeLastError(value: string | null | undefined): string | null {
+    if (value == null) return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (trimmed.length > MAX_CLIENT_LAST_ERROR_LENGTH
+        || ABSOLUTE_PATH_TOKEN.test(trimmed)
+        || WINDOWS_ABSOLUTE_PATH_TOKEN.test(trimmed)) {
+        return CLIENT_SAFE_LAST_ERROR;
+    }
+    return trimmed;
 }
 
 /** Parses stack_update_status.services_json safely; a missing, corrupt, or version-mismatched value yields an empty list rather than throwing. */
@@ -6753,7 +6780,8 @@ stmt.run('gitops_schema_version', '1');
             ...row,
             is_default: row.is_default === 1,
             mode: (row.mode === 'pilot_agent' ? 'pilot_agent' : 'proxy') as NodeMode,
-            api_token: row.api_token ? crypto.decrypt(row.api_token) : '',
+            // Canonical on read as well, for a credential saved with surrounding whitespace.
+            api_token: row.api_token ? canonicalNodeCredential(crypto.decrypt(row.api_token)) : '',
             pilot_last_seen: row.pilot_last_seen ?? null,
             pilot_agent_version: row.pilot_agent_version ?? null,
             last_successful_contact: row.last_successful_contact ?? null,
@@ -6816,6 +6844,7 @@ stmt.run('gitops_schema_version', '1');
         // make it the default so documentation remains accurate.
         const shouldBeDefault = node.is_default || isLocal;
 
+        const apiToken = canonicalNodeCredential(node.api_token || '');
         const runInsert = () => {
             if (shouldBeDefault) {
                 this.db.prepare('UPDATE nodes SET is_default = 0').run();
@@ -6832,7 +6861,7 @@ stmt.run('gitops_schema_version', '1');
                 'unknown',
                 Date.now(),
                 node.api_url || '',
-                node.api_token ? crypto.encrypt(node.api_token) : '',
+                apiToken ? crypto.encrypt(apiToken) : '',
                 node.mode || 'proxy'
             );
         };
@@ -6863,7 +6892,8 @@ stmt.run('gitops_schema_version', '1');
         if (updates.api_url !== undefined) { fields.push('api_url = ?'); values.push(updates.api_url); }
         if (updates.api_token !== undefined) {
             fields.push('api_token = ?');
-            values.push(updates.api_token ? CryptoService.getInstance().encrypt(updates.api_token) : '');
+            const apiToken = canonicalNodeCredential(updates.api_token || '');
+            values.push(apiToken ? CryptoService.getInstance().encrypt(apiToken) : '');
         }
         if (updates.mode !== undefined) { fields.push('mode = ?'); values.push(updates.mode); }
         if (updates.pilot_last_seen !== undefined) { fields.push('pilot_last_seen = ?'); values.push(updates.pilot_last_seen); }
@@ -7493,22 +7523,26 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Confirmed-update projection for GET /api/image-updates and Fleet local
-     * aggregation. True only when has_update=1 and the latest check completed
-     * successfully (check_status='ok'). Partial/failed retained rows are false.
+     * aggregation. True when has_update=1 and either the latest check completed
+     * successfully (check_status='ok'), or a partial check confirmed an update
+     * on at least one service while another image result stayed incomplete.
+     * Failed checks and partial rows with only retained prior evidence are false.
      */
     public getConfirmedStackUpdateStatus(nodeId?: number): Record<string, boolean> {
         const rows = nodeId !== undefined
             ? this.db.prepare(
-                `SELECT stack_name, has_update, check_status FROM stack_update_status WHERE node_id = ?`
-            ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null }>
+                `SELECT stack_name, has_update, check_status, services_json FROM stack_update_status WHERE node_id = ?`
+            ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null; services_json: string | null }>
             : this.db.prepare(
-                `SELECT stack_name, has_update, check_status FROM stack_update_status`
-            ).all() as Array<{ stack_name: string; has_update: number; check_status: string | null }>;
+                `SELECT stack_name, has_update, check_status, services_json FROM stack_update_status`
+            ).all() as Array<{ stack_name: string; has_update: number; check_status: string | null; services_json: string | null }>;
         const result: Record<string, boolean> = {};
         for (const row of rows) {
-            // Match getNodeUpdateSummary / frontend isConfirmedImageUpdate:
-            // null check_status is treated as ok (legacy rows).
-            result[row.stack_name] = row.has_update === 1 && (row.check_status ?? 'ok') === 'ok';
+            // Null check_status is treated as ok (legacy rows).
+            const status = row.check_status ?? 'ok';
+            const confirmedThisScan = status === 'partial'
+                && parseServicesJson(row.services_json).some(service => service.checkStatus === 'ok' && service.hasUpdate);
+            result[row.stack_name] = row.has_update === 1 && (status === 'ok' || confirmedThisScan);
         }
         return result;
     }
@@ -7524,12 +7558,13 @@ stmt.run('gitops_schema_version', '1');
         ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null; last_error: string | null; checked_at: number; services_json: string | null; unattended_policy_json: string | null }>;
         const result: Record<string, StackUpdateDetail> = {};
         for (const row of rows) {
-            const services = parseServicesJson(row.services_json);
+            const services = parseServicesJson(row.services_json)
+                .map(service => ({ ...service, lastError: clientSafeLastError(service.lastError) }));
             const unattendedPolicy = parseUnattendedPolicyJson(row.unattended_policy_json);
             result[row.stack_name] = {
                 hasUpdate: row.has_update === 1,
                 checkStatus: (row.check_status === 'failed' || row.check_status === 'partial') ? row.check_status : 'ok',
-                lastError: row.last_error,
+                lastError: clientSafeLastError(row.last_error),
                 checkedAt: row.checked_at,
                 ...(services.length > 0 ? { services } : {}),
                 ...(unattendedPolicy ? { unattendedPolicy } : {}),
@@ -7613,12 +7648,22 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public getNodeUpdateSummary(): Array<{ node_id: number; stacks_with_updates: number }> {
-        return this.db.prepare(
-            `SELECT node_id, SUM(has_update) as stacks_with_updates
+        const rows = this.db.prepare(
+            `SELECT node_id, check_status, services_json
              FROM stack_update_status
-             WHERE has_update = 1 AND COALESCE(check_status, 'ok') = 'ok'
-             GROUP BY node_id`
-        ).all() as Array<{ node_id: number; stacks_with_updates: number }>;
+             WHERE has_update = 1`
+        ).all() as Array<{ node_id: number; check_status: string | null; services_json: string | null }>;
+        const counts = new Map<number, number>();
+        for (const row of rows) {
+            const status = row.check_status ?? 'ok';
+            const confirmedThisScan = status === 'partial'
+                && parseServicesJson(row.services_json).some(service => service.checkStatus === 'ok' && service.hasUpdate);
+            if (status !== 'ok' && !confirmedThisScan) continue;
+            counts.set(row.node_id, (counts.get(row.node_id) ?? 0) + 1);
+        }
+        return [...counts]
+            .sort(([left], [right]) => left - right)
+            .map(([node_id, stacks_with_updates]) => ({ node_id, stacks_with_updates }));
     }
 
     public getNodeSchedulingSummary(): Array<{
@@ -8025,11 +8070,17 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public deleteUser(id: number): void {
-        // FK enforcement is off (declarative-only), so user-owned rows are
-        // cleaned here. Preference rows are removed entirely at account
-        // deletion; tombstones are a per-domain, browser-facing semantic only.
+        // Every user-owned row is removed here, in the same transaction, so that
+        // cleanup does not depend on the driver enforcing ON DELETE CASCADE.
+        // Preference rows are removed entirely at account deletion; tombstones
+        // are a per-domain, browser-facing semantic only. Scheduled tasks keep
+        // creator_user_id: a task whose creator is gone must fail authorization,
+        // and a null creator would run it unchecked.
         this.transaction(() => {
             this.deleteUserPreferenceDomains(id);
+            this.deleteRoleAssignmentsByUser(id);
+            this.db.prepare('DELETE FROM api_tokens WHERE user_id = ?').run(id);
+            this.deleteUserMfa(id);
             this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
         });
     }

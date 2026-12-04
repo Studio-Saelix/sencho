@@ -18,7 +18,7 @@
 import { Router, type Request, type Response } from 'express';
 import { DatabaseService, type Blueprint } from '../services/DatabaseService';
 import { NodeRegistry } from '../services/NodeRegistry';
-import { checkPermission, requirePermission, scopedActionsForStack } from '../middleware/permissions';
+import { checkPermission, requirePermission, scopedActionsForStack, type PermissionSubject } from '../middleware/permissions';
 import { BlueprintReconciler } from '../services/BlueprintReconciler';
 import { projectApplication } from '../services/gitops/derive';
 import { latestTransitionByApplication } from '../services/gitops/history';
@@ -1834,7 +1834,7 @@ async function runRollbackTarget(
     envelope: AuthorityEnvelope;
     actor: string | null;
     role: string;
-    userId: number;
+    subject: PermissionSubject | undefined;
   },
   nodeId: number,
 ): Promise<RollbackTargetAttempt> {
@@ -1869,7 +1869,7 @@ async function runRollbackTarget(
       generationId: ctx.generationId,
       actor: ctx.actor,
       role: ctx.role,
-      scopedActions: scopedActionsForStack(ctx.userId, nodeId, ctx.stackName),
+      scopedActions: ctx.subject ? scopedActionsForStack(ctx.subject, nodeId, ctx.stackName) : [],
     });
   } catch (error) {
     console.error(
@@ -2071,7 +2071,7 @@ gitopsApplicationsRouter.post('/:id/rollout/rollback', async (req: Request, res:
     envelope,
     actor: actorFromRequest(req),
     role: req.user?.role ?? 'viewer',
-    userId: req.user?.userId ?? 0,
+    subject: req.user,
   };
   const results: RollbackTargetAttempt[] = [];
   for (const nodeId of resolved.nodeIds) {

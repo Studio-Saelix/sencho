@@ -2,10 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ProviderReplacePlan } from '../helpers/endpointProviderReplace';
 import type { HandoffFileSystem } from '../helpers/handoffFile';
 
-const { dockerOptions } = vi.hoisted(() => ({ dockerOptions: vi.fn() }));
+const { dockerOptions, pruneImages } = vi.hoisted(() => ({ dockerOptions: vi.fn(), pruneImages: vi.fn() }));
 
 vi.mock('dockerode', () => ({
   default: class {
+    pruneImages = pruneImages;
     constructor(options: unknown) {
       dockerOptions(options);
     }
@@ -45,6 +46,14 @@ describe('helper Docker client', () => {
     expect(dockerOptions).toHaveBeenCalledWith({
       socketPath: '/var/run/docker.sock',
       timeout: HELPER_DOCKER_TIMEOUT_MS,
+    });
+  });
+
+  it('keeps the digest-pulled recovery helper through a provider-replacement prune', async () => {
+    const deps = buildDeps(plan, null, handoffFs, 1000);
+    await deps.docker.pruneDanglingImages();
+    expect(pruneImages).toHaveBeenCalledWith({
+      filters: { dangling: ['true'], 'label!': ['dev.sencho.recovery.helper'] },
     });
   });
 });

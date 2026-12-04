@@ -1,4 +1,4 @@
-import type { UserRole, ApiTokenScope, ApiToken } from '../services/DatabaseService';
+import type { ApiTokenScope, ApiToken } from '../services/DatabaseService';
 import type { LicenseTier } from '../services/license-types';
 import type { PermissionAction } from '../middleware/permissions';
 
@@ -8,7 +8,7 @@ declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace -- Express type augmentation requires namespace syntax
   namespace Express {
     interface Request {
-      user?: { username: string; role: UserRole; userId: number };
+      user?: import('../middleware/permissions').PermissionSubject;
       nodeId: number;
       apiTokenScope?: ApiTokenScope;
       /** Active API token resolved by the rate limiter's key generator (which runs before auth), memoized so `authMiddleware` reuses it without a second DB lookup. Set only for a request bearing a real, non-revoked, non-expired API token. */
@@ -49,10 +49,17 @@ declare global {
        */
       scopedStackEvidence?: { stackName: string; actions: ReadonlySet<PermissionAction> };
       /**
+       * Hub-bound stack and node actions held through a role assigned on this
+       * node, trusted only under machine auth. Never set from browser sessions.
+       */
+      scopedNodeEvidence?: ReadonlySet<PermissionAction>;
+      /**
        * Hub-side pending evidence to attach on the outbound proxy hop when
        * the caller's global role alone would not grant the primary action.
        */
       proxyScopedStackEvidence?: { stackName: string; actions: readonly PermissionAction[] };
+      /** Hub-side pending node evidence to attach on the outbound proxy hop. */
+      proxyScopedNodeEvidence?: readonly PermissionAction[];
       /**
        * Named-stack classification from the hub gate. Stashed because
        * http-proxy pathRewrite mutates req.url before proxyRes, so

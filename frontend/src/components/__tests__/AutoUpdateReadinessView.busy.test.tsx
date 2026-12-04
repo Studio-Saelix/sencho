@@ -232,6 +232,53 @@ describe('AutoUpdateReadinessView loading and recheck feedback', () => {
     expect(recheck).toHaveClass('col-start-1', 'row-start-1', 'justify-self-end');
   });
 
+  it('picks up a manual scan failure after it settles instead of staying on Checking now', async () => {
+    const baseStatus = {
+      checking: false,
+      intervalMinutes: 120,
+      lastCheckedAt: Date.now() - 60 * 60 * 1000,
+      nextCheckAt: Date.now() + 55 * 60 * 1000,
+      manualCooldownMinutes: 2,
+      manualCooldownRemainingMs: 0,
+      mode: 'interval',
+      cronExpression: null,
+      enabled: true,
+      sidebarIndicators: false,
+    };
+    const reason = 'Sencho could not read a stack directory, so the image update check did not finish. Check that the stack directory and its Compose files are readable, then re-run the check.';
+    const statuses = [
+      baseStatus,
+      { ...baseStatus, checking: true },
+      { ...baseStatus, lastCheckError: reason, lastCheckErrorAt: Date.now() },
+    ];
+    let statusCalls = 0;
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve(json({}));
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve(json([]));
+      if (url === '/image-updates/status') {
+        return Promise.resolve(json(statuses[Math.min(statusCalls++, statuses.length - 1)]));
+      }
+      if (url === '/image-updates/fleet/refresh') {
+        return Promise.resolve(json({ triggered: [1], rateLimited: [], failed: [] }));
+      }
+      return Promise.resolve(json({}));
+    });
+
+    render(<AutoUpdateReadinessView />);
+    await settle();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Recheck registries' })); });
+    // The immediate status read still sees the background scan running.
+    await settle();
+    expect(screen.getByText(/checking now/i)).toBeInTheDocument();
+
+    // The scan aborts after that read. The delayed follow-up must read the
+    // settled status, not only the unchanged rows, or this view stays busy.
+    await settle(RELOAD_AFTER_RECHECK_MS);
+    expect(screen.queryByText(/checking now/i)).toBeNull();
+    expect(screen.getByText(/Last check failed/)).toBeInTheDocument();
+    expect(screen.getByText(/image update scan did not finish/i)).toBeInTheDocument();
+  });
+
   it('shows no skeleton on a slow reload after the first load settled empty', async () => {
     const reload = deferred();
     const refresh = deferred();

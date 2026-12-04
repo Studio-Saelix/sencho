@@ -118,6 +118,8 @@ function ScannerControls({ nodeId, overlayTargetNodeId, reportMasthead = true, o
             ...data,
             checking: previous.checking,
             lastCheckedAt: previous.lastCheckedAt,
+            lastCheckError: previous.lastCheckError,
+            lastCheckErrorAt: previous.lastCheckErrorAt,
             manualCooldownMinutes: previous.manualCooldownMinutes,
             manualCooldownRemainingMs: previous.manualCooldownRemainingMs,
         } : data);
@@ -340,6 +342,9 @@ function ScannerControls({ nodeId, overlayTargetNodeId, reportMasthead = true, o
         : INTERVAL_PRESETS;
 
     const lastChecked = status?.lastCheckedAt != null ? formatTimeAgo(status.lastCheckedAt) : 'never';
+    const lastCheckFailed = status?.lastCheckError
+        ? `Last check failed ${status.lastCheckErrorAt != null ? formatTimeAgo(status.lastCheckErrorAt) : 'recently'}: ${status.lastCheckError}`
+        : null;
     const nextCheck = status?.enabled === false
         ? 'disabled'
         : status?.checking
@@ -440,6 +445,9 @@ function ScannerControls({ nodeId, overlayTargetNodeId, reportMasthead = true, o
                         <p className="font-mono text-[11px] text-stat-subtitle/90">
                             Last checked {lastChecked} · Next check {nextCheck}
                         </p>
+                        {lastCheckFailed && (
+                            <p className="font-mono text-[11px] text-warning">{lastCheckFailed}</p>
+                        )}
                     </div>
                 </SettingsField>
             </SettingsSection>

@@ -99,4 +99,16 @@ describe('FleetTopology node header', () => {
     expect(within(quiet).getByLabelText('Pilot heartbeat stale')).toBeInTheDocument();
     expect(screen.queryByLabelText('Critical')).not.toBeInTheDocument();
   });
+
+  it('shows -- instead of 0% for a host usage the node cannot measure', async () => {
+    renderTopology([
+      topologyNode({ id: 2, name: 'Nested', type: 'remote', cpuPercent: null, diskPercent: null }),
+    ]);
+
+    const nested = await screen.findByTestId('node-2');
+    // CPU and disk are unknown; memory is measured. Unknown is never 0%.
+    expect(within(nested).getAllByText('--')).toHaveLength(2);
+    expect(within(nested).queryByText('0%')).not.toBeInTheDocument();
+    expect(within(nested).getByText('20%')).toBeInTheDocument();
+  });
 });

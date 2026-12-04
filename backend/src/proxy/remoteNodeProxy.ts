@@ -23,7 +23,7 @@ import {
 } from './gitopsIdentityProxy';
 import { satisfiesGitOpsRead } from '../services/gitops/readAuth';
 import { handleImageUpdateResponse } from './imageUpdateVerificationProxy';
-import { NodeRegistry } from '../services/NodeRegistry';
+import { NodeRegistry, type ProxyTarget } from '../services/NodeRegistry';
 import { serializeSocketNodeIdentity } from '../services/socket/SocketInventoryService';
 import {
   PROXY_TIER_HEADER,
@@ -33,22 +33,26 @@ import {
   PROXY_DEPLOY_ACTOR_HEADER,
   PROXY_SCOPED_STACK_NAME_HEADER,
   PROXY_SCOPED_STACK_ACTIONS_HEADER,
+  PROXY_SCOPED_NODE_ACTIONS_HEADER,
+  NODE_EVIDENCE_ROLE_MARKER,
   PROXY_HUB_NODE_ID_HEADER,
   PROXY_HUB_NODE_NAME_HEADER,
   hubNodeHeaderValues,
 } from '../services/license-headers';
 import { LicenseService } from '../services/LicenseService';
 import { isProxyExemptPath } from '../helpers/proxyExemptPaths';
-import { probeRemoteCapability } from '../helpers/remoteCapabilities';
+import { probeRemoteCapability, probeTargetCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../helpers/remoteCapabilities';
 import { hubImageUpdateJsonParser } from '../middleware/jsonParser';
 import {
   CROSS_NODE_RBAC_CAPABILITY,
+  API_TOKEN_ACTOR_ROLE_CAPABILITY,
   STACK_DOWN_REMOVE_VOLUMES_CAPABILITY,
   STACK_DELETE_PRUNE_VOLUMES_CAPABILITY,
   SERVICE_SCOPED_UPDATE_CAPABILITY,
   SERVICE_SCOPED_STACK_ALERT_CAPABILITY,
   SCOPED_STACK_AUTH_EVIDENCE_CAPABILITY,
+  NODE_SCOPE_AUTH_EVIDENCE_CAPABILITY,
   AGENT_OBSERVATION_CAPABILITY,
   HOST_USAGE_UNKNOWN_HEADER,
   HOST_USAGE_UNKNOWN_HEADER_VALUE,
@@ -66,8 +70,11 @@ import {
   classifyStackApiPath,
   formatScopedStackActionsHeader,
 } from '../helpers/stackRouteAuth';
+import { matchRemoteResourceRoute, type RemoteResourceRoute } from '../helpers/remoteRouteAuth';
+import { looksLikeApiToken } from '../utils/apiTokenFormat';
 import {
   checkPermission,
+  nodeEvidenceForSubject,
   ROLE_PERMISSIONS,
   scopedActionsForStack,
 } from '../middleware/permissions';
@@ -284,6 +291,175 @@ function releaseInteractiveReadDeadline(req: Request): void {
 }
 
 /**
+ * Replace the caller's headers with the ones this hop sends.
+ *
+ * Runs on `req.headers` before the hop is dispatched. The proxy library copies
+ * those into the outgoing request and emits `proxyReq` only for some requests,
+ * so nothing a remote relies on may wait for that event.
+ */
+function prepareHopHeaders(req: Request): void {
+  const headers = req.headers;
+  // Read the caller's negotiation and what this instance validated before the
+  // headers they come from are replaced.
+  const acceptsUnknownHostUsage = requestAcceptsUnknownHostUsage(req);
+  const validatedClientIp = req.ip;
+  const validatedProtocol = req.protocol;
+  // This instance has already answered an expectation. Forwarded, it makes the
+  // library send the request without emitting `proxyReq`, where a body this
+  // gateway had to read is written back.
+  delete headers.expect;
+  // Connection options must not name headers for something between here and the
+  // node to drop. Only whether the caller's connection closes is kept, because
+  // the library also copies this header onto the response.
+  if (headers.connection !== undefined) {
+    headers.connection = headers.connection.split(',').some((option) => option.trim().toLowerCase() === 'close')
+      ? 'close'
+      : 'keep-alive';
+  }
+  delete headers['keep-alive'];
+  // - x-node-id: remote Sencho treats all requests as local
+  // - cookie: the browser's sencho_token is signed with THIS instance's JWT
+  //   secret; the remote would try to verify it with its own secret and return
+  //   401. Authentication is handled exclusively via the Bearer token below.
+  delete headers['x-node-id'];
+  delete headers.cookie;
+  // Forwarding headers must describe what THIS instance validated, not what the
+  // caller sent. A remote that trusts this instance resolves the client from
+  // these headers, so relaying a caller-supplied X-Forwarded-For would let the
+  // caller choose the address the remote records. Replace them with the values
+  // Express resolved under this instance's own trusted-proxy policy. Strip every
+  // x-forwarded-* name first so the invariant does not depend on which names
+  // this function happens to know about, then set the two this instance vouches
+  // for.
+  for (const name of Object.keys(headers)) {
+    if (name.startsWith('x-forwarded-')) delete headers[name];
+  }
+  delete headers['x-real-ip'];
+  delete headers.forwarded;
+  if (validatedClientIp) headers['x-forwarded-for'] = validatedClientIp;
+  headers['x-forwarded-proto'] = validatedProtocol;
+  // The caller's credential never crosses the hop. Pilot-agent targets carry an
+  // empty token (see NodeRegistry.getProxyTarget): the agent adds its own.
+  delete headers.authorization;
+  delete headers['proxy-authorization'];
+  if (req.proxyTarget?.apiToken) headers.authorization = `Bearer ${req.proxyTarget.apiToken}`;
+  // Distributed License Enforcement: assert the main instance's license tier to
+  // the remote node so tier-gated routes honor the main's license instead of the
+  // node's local (likely Community) tier. The remote's authMiddleware only trusts
+  // these headers when the request carries a valid node_proxy JWT. The cached
+  // snapshot here invalidates on activate / deactivate / validate so the headers
+  // track license state changes within one proxy call.
+  headers[PROXY_TIER_HEADER] = LicenseService.getInstance().getProxyHeaders().tier;
+  // Advertise nullable host usage only when this hop's caller can render it. A
+  // browser session always can (it runs this same build); a machine client (an
+  // API token, or a hub older than the capability) must send the header itself,
+  // or it keeps the numeric shape its dashboard and monitoring scripts expect.
+  // The remote decides from this header alone, so forwarding the caller's own
+  // negotiation is the whole contract: overriding it would turn a token caller's
+  // numeric shape into a `null` it never asked for. Strip first so a browser
+  // cannot choose the remote's shape and a caller's value is never trusted
+  // verbatim.
+  delete headers[HOST_USAGE_UNKNOWN_HEADER];
+  if (acceptsUnknownHostUsage) headers[HOST_USAGE_UNKNOWN_HEADER] = HOST_USAGE_UNKNOWN_HEADER_VALUE;
+  // Forward the signed-in user's role so the remote enforces their RBAC rather
+  // than treating every proxied request as admin. Always set, which also replaces
+  // anything the caller sent: a machine call without this header is read by the
+  // remote as this instance's own background call, so a proxied request must
+  // never arrive without one. authGate resolves req.user before this proxy; if
+  // nothing did, the request goes read-only.
+  const role = req.proxyElevatedRole ?? req.user?.role ?? 'viewer';
+  // Node evidence: always strip a caller value, then attach what the gate built.
+  // The role carries the marker only on a hop that set the evidence.
+  delete headers[PROXY_SCOPED_NODE_ACTIONS_HEADER];
+  if (req.proxyScopedNodeEvidence) {
+    headers[PROXY_SCOPED_NODE_ACTIONS_HEADER] = formatScopedStackActionsHeader(req.proxyScopedNodeEvidence);
+    headers[PROXY_ROLE_HEADER] = `${role}${NODE_EVIDENCE_ROLE_MARKER}`;
+  } else {
+    headers[PROXY_ROLE_HEADER] = role;
+  }
+  // A remote numbers its own nodes from one, so a socket-inventory answer it
+  // produces is about the node the hub selected only if the hub says which one.
+  // Always strip a client-supplied value; attach this hub's identity for the
+  // exact target when the dispatcher stashed it for this hop.
+  delete headers[PROXY_NODE_IDENTITY_HEADER];
+  if (req.proxyNodeIdentity) {
+    headers[PROXY_NODE_IDENTITY_HEADER] = serializeSocketNodeIdentity(req.proxyNodeIdentity);
+  }
+  // Deploy provenance: always strip client-supplied values, then set interactive
+  // manual + authenticated username for proxied browser/API deploys. Background
+  // machine callers do not go through this gateway with browser credentials; they
+  // set headers on direct machine HTTP.
+  delete headers[PROXY_DEPLOY_ACTOR_HEADER];
+  headers[PROXY_DEPLOY_SOURCE_HEADER] = 'manual';
+  if (req.user?.username) headers[PROXY_DEPLOY_ACTOR_HEADER] = req.user.username;
+  // The node as this hub knows it: always strip client-supplied values, then set
+  // from the registry, so a remote that names its node in a response (the
+  // overwrite preview) names the hub's record rather than its own `Local`.
+  delete headers[PROXY_HUB_NODE_ID_HEADER];
+  delete headers[PROXY_HUB_NODE_NAME_HEADER];
+  const hubRecord = typeof req.nodeId === 'number' ? NodeRegistry.getInstance().getNode(req.nodeId) : undefined;
+  const hubValues = hubRecord ? hubNodeHeaderValues(hubRecord) : null;
+  if (hubValues) {
+    headers[PROXY_HUB_NODE_ID_HEADER] = hubValues.id;
+    headers[PROXY_HUB_NODE_NAME_HEADER] = hubValues.name;
+  }
+  // Scoped stack evidence: always strip client-supplied values, then attach
+  // hub-built evidence when the gate stashed elevation for this hop.
+  delete headers[PROXY_SCOPED_STACK_NAME_HEADER];
+  delete headers[PROXY_SCOPED_STACK_ACTIONS_HEADER];
+  if (req.proxyScopedStackEvidence) {
+    headers[PROXY_SCOPED_STACK_NAME_HEADER] = req.proxyScopedStackEvidence.stackName;
+    headers[PROXY_SCOPED_STACK_ACTIONS_HEADER] = formatScopedStackActionsHeader(req.proxyScopedStackEvidence.actions);
+  }
+  // A remote answering a conditional request with 304 would bypass the identity
+  // hop's rewrite and per-row filtering entirely, so the client is never allowed
+  // to ask the remote to revalidate. Identity-hop only: the streaming forwards
+  // keep client conditionals, which optimistic-concurrency file writes depend on.
+  if (req.gitopsIdentity !== undefined) {
+    stripConditionalRequestHeaders({ removeHeader: (name) => { delete headers[name]; } });
+  }
+}
+
+/**
+ * The address a hop connects to: the configured node URL without its query.
+ * {@link hopPath} merges that query itself, under the same rules as the
+ * caller's; left on the target, the library appends it after the rewrite.
+ */
+function hopTarget(apiUrl: string): string {
+  const url = new URL(apiUrl);
+  url.search = '';
+  return url.toString().replace(/\/$/, '');
+}
+
+/**
+ * The path and query this hop requests. `path` is the mount-relative URL, since
+ * `app.use('/api/', ...)` strips the prefix the remote needs back.
+ */
+function hopPath(path: string, req: Request): string {
+  const requested = `/api${path}`;
+  const [pathname, ...rest] = requested.split('?');
+  // The identity hop already decided this query, including whether the remote is
+  // being asked to filter to its own node. Apply it whole so the generic strip
+  // below cannot undo that decision.
+  if (req.gitopsIdentity !== undefined) {
+    return pathname + (req.gitopsIdentity.query ? `?${req.gitopsIdentity.query}` : '');
+  }
+  // A configured node URL may carry a query of its own, which comes first.
+  const configured = req.proxyTarget ? new URL(req.proxyTarget.apiUrl).search.slice(1) : '';
+  const qs = [configured, rest.join('?')].filter(Boolean).join('&');
+  if (!qs.includes('nodeId=')) return configured ? `${pathname}?${qs}` : requested;
+  // The remote has no record of this instance's node ids and must treat the
+  // request as local. This affects endpoints like EventSource
+  // /api/containers/:id/logs that pass nodeId as a query param.
+  const params = new URLSearchParams(qs);
+  params.delete('nodeId');
+  // Hub-synthesized only; a caller must never smuggle one to a remote.
+  params.delete('gitopsLocalTarget');
+  const newQs = params.toString();
+  return pathname + (newQs ? `?${newQs}` : '');
+}
+
+/**
  * Build the remote-node HTTP proxy middleware. Mount once at `/api/` after
  * authGate / auditLog / apiTokenScope; the middleware decides per-request
  * whether to proxy or call next().
@@ -307,135 +483,6 @@ export function createRemoteProxyMiddleware(): RequestHandler {
       if (interactiveReadDeadlines.get(req)?.fired) {
         proxyReq.destroy();
         return;
-      }
-      // Strip headers that must not reach the remote instance:
-      // - x-node-id: remote Sencho treats all requests as local
-      // - cookie: the browser's sencho_token is signed with THIS instance's JWT secret;
-      //   the remote would try to verify it with its own secret and return 401.
-      //   Authentication is handled exclusively via the Bearer token below.
-      proxyReq.removeHeader('x-node-id');
-      proxyReq.removeHeader('cookie');
-      // Forwarding headers must describe what THIS instance validated, not
-      // what the caller sent. A remote that trusts this instance resolves the
-      // client from these headers, so relaying a caller-supplied
-      // X-Forwarded-For would let the caller choose the address the remote
-      // records. Replace them with the values Express resolved under this
-      // instance's own trusted-proxy policy. Strip every x-forwarded-* name
-      // first so the invariant does not depend on which names this handler
-      // happens to know about, then set the two this instance vouches for.
-      const validatedClientIp = req.ip;
-      const validatedProtocol = req.protocol;
-      for (const name of Object.keys(proxyReq.getHeaders())) {
-        if (name.startsWith('x-forwarded-')) proxyReq.removeHeader(name);
-      }
-      proxyReq.removeHeader('x-real-ip');
-      proxyReq.removeHeader('forwarded');
-      if (validatedClientIp) {
-        proxyReq.setHeader('x-forwarded-for', validatedClientIp);
-      }
-      proxyReq.setHeader('x-forwarded-proto', validatedProtocol);
-      // Pilot-agent targets carry an empty token; see NodeRegistry.getProxyTarget.
-      if (req.proxyTarget?.apiToken) {
-        proxyReq.setHeader('Authorization', `Bearer ${req.proxyTarget.apiToken}`);
-      }
-      // Distributed License Enforcement: assert the main instance's license
-      // tier to the remote node so tier-gated routes honor the main's
-      // license instead of the node's local (likely Community) tier. The
-      // remote's authMiddleware only trusts these headers when the request
-      // carries a valid node_proxy JWT. The cached snapshot here invalidates
-      // on activate / deactivate / validate so the headers track license
-      // state changes within one proxy call.
-      const headers = LicenseService.getInstance().getProxyHeaders();
-      proxyReq.setHeader(PROXY_TIER_HEADER, headers.tier);
-      // Advertise nullable host usage only when this hop's caller can render
-      // it. A browser session always can (it runs this same build); a machine
-      // client (an API token, or a hub older than the capability) must send the
-      // header itself, or it keeps the numeric shape its dashboard and
-      // monitoring scripts expect. The remote decides from this header alone,
-      // so forwarding the caller's own negotiation is the whole contract:
-      // overriding it would turn a token caller's numeric shape into a `null`
-      // it never asked for. Strip first so a browser cannot choose the remote's
-      // shape and a caller's value is never trusted verbatim.
-      proxyReq.removeHeader(HOST_USAGE_UNKNOWN_HEADER);
-      if (requestAcceptsUnknownHostUsage(req)) {
-        proxyReq.setHeader(HOST_USAGE_UNKNOWN_HEADER, HOST_USAGE_UNKNOWN_HEADER_VALUE);
-      }
-      // Forward the signed-in user's role so the remote enforces their RBAC
-      // rather than treating every proxied request as admin. Strip first so a
-      // browser/API client cannot smuggle the header through the gateway, then
-      // re-set from the authenticated session (authGate runs before this proxy,
-      // so req.user is always resolved here).
-      proxyReq.removeHeader(PROXY_ROLE_HEADER);
-      if (req.proxyElevatedRole) {
-        proxyReq.setHeader(PROXY_ROLE_HEADER, req.proxyElevatedRole);
-      } else if (req.user?.role) {
-        proxyReq.setHeader(PROXY_ROLE_HEADER, req.user.role);
-      }
-      // A remote numbers its own nodes from one, so a socket-inventory answer it
-      // produces is about the node the hub selected only if the hub says which
-      // one. Always strip a client-supplied value; attach this hub's identity
-      // for the exact target when the dispatcher stashed it for this hop.
-      proxyReq.removeHeader(PROXY_NODE_IDENTITY_HEADER);
-      if (req.proxyNodeIdentity) {
-        proxyReq.setHeader(PROXY_NODE_IDENTITY_HEADER, serializeSocketNodeIdentity(req.proxyNodeIdentity));
-      }
-      // Deploy provenance: always strip client-supplied values, then set
-      // interactive manual + authenticated username for proxied browser/API
-      // deploys. Background machine callers do not go through this gateway
-      // with browser credentials; they set headers on direct machine HTTP.
-      proxyReq.removeHeader(PROXY_DEPLOY_SOURCE_HEADER);
-      proxyReq.removeHeader(PROXY_DEPLOY_ACTOR_HEADER);
-      proxyReq.setHeader(PROXY_DEPLOY_SOURCE_HEADER, 'manual');
-      if (req.user?.username) {
-        proxyReq.setHeader(PROXY_DEPLOY_ACTOR_HEADER, req.user.username);
-      }
-      // The node as this hub knows it: always strip client-supplied values, then
-      // set from the registry, so a remote that names its node in a response (the
-      // overwrite preview) names the hub's record rather than its own `Local`.
-      proxyReq.removeHeader(PROXY_HUB_NODE_ID_HEADER);
-      proxyReq.removeHeader(PROXY_HUB_NODE_NAME_HEADER);
-      const hubRecord = typeof req.nodeId === 'number' ? NodeRegistry.getInstance().getNode(req.nodeId) : undefined;
-      const hubValues = hubRecord ? hubNodeHeaderValues(hubRecord) : null;
-      if (hubValues) {
-        proxyReq.setHeader(PROXY_HUB_NODE_ID_HEADER, hubValues.id);
-        proxyReq.setHeader(PROXY_HUB_NODE_NAME_HEADER, hubValues.name);
-      }
-      // Scoped stack evidence: always strip client-supplied values, then
-      // attach hub-built evidence when the gate stashed elevation for this hop.
-      proxyReq.removeHeader(PROXY_SCOPED_STACK_NAME_HEADER);
-      proxyReq.removeHeader(PROXY_SCOPED_STACK_ACTIONS_HEADER);
-      if (req.proxyScopedStackEvidence) {
-        proxyReq.setHeader(PROXY_SCOPED_STACK_NAME_HEADER, req.proxyScopedStackEvidence.stackName);
-        proxyReq.setHeader(
-          PROXY_SCOPED_STACK_ACTIONS_HEADER,
-          formatScopedStackActionsHeader(req.proxyScopedStackEvidence.actions),
-        );
-      }
-      // Strip the ?nodeId= query param so the remote's nodeContextMiddleware
-      // doesn't reject the request with 404 ("Node X not found") - the remote
-      // has no record of the gateway's node IDs and should treat the request
-      // as local. This affects endpoints like EventSource /api/containers/:id/logs
-      // that pass nodeId as a query param rather than the x-node-id header.
-      if (req.gitopsIdentity !== undefined) {
-        // The identity hop already decided this query, including whether the
-        // remote is being asked to filter to its own node. Apply it whole so
-        // the generic strip below cannot undo that decision.
-        const [pathname] = proxyReq.path.split('?');
-        proxyReq.path = pathname + (req.gitopsIdentity.query ? `?${req.gitopsIdentity.query}` : '');
-        // A remote answering a conditional request with 304 would bypass the
-        // hub's rewrite and per-row filtering entirely, so the client is never
-        // allowed to ask the remote to revalidate. Identity-hop only: the
-        // streaming forwards keep client conditionals, which optimistic-
-        // concurrency file writes depend on.
-        stripConditionalRequestHeaders(proxyReq);
-      } else if (proxyReq.path.includes('nodeId=')) {
-        const [pathname, qs] = proxyReq.path.split('?');
-        const params = new URLSearchParams(qs || '');
-        params.delete('nodeId');
-        // Hub-synthesized only; a caller must never smuggle one to a remote.
-        params.delete('gitopsLocalTarget');
-        const newQs = params.toString();
-        proxyReq.path = pathname + (newQs ? `?${newQs}` : '');
       }
       // Body forwarding: conditionalJsonParser skips parsing for remote
       // requests (see middleware/jsonParser.ts), so req's raw stream is
@@ -562,27 +609,35 @@ export function createRemoteProxyMiddleware(): RequestHandler {
     if (!target) {
       throw new Error('remote proxy router ran without a proxy target');
     }
-    return target.apiUrl.replace(/\/$/, '');
+    return hopTarget(target.apiUrl);
   };
 
   const baseOptions = {
     target: 'http://localhost:0', // placeholder - overridden per-request by router
     changeOrigin: true,
     router: routerTarget,
-    // When mounted at app.use('/api/', ...), Express strips the '/api/' prefix from
-    // req.url before the middleware sees it. Re-add it so the remote Sencho instance
-    // receives the full path (e.g. '/stats' becomes '/api/stats').
-    pathRewrite: (path: string) => '/api' + path,
+    // Restores the '/api' mount prefix and drops this instance's own query
+    // parameters. Applied here because it runs for every request the hop sends.
+    pathRewrite: hopPath,
+  };
+
+  // Every hop is built here, so none can be dispatched with the caller's headers.
+  const createHop = (options: Parameters<typeof createProxyMiddleware<Request, Response>>[0]): RequestHandler => {
+    const hop = createProxyMiddleware<Request, Response>(options);
+    return (req, res, next) => {
+      prepareHopHeaders(req);
+      void hop(req, res, next);
+    };
   };
 
   const createStreamingProxy = (agent?: typeof safeHttpAgent | typeof safeHttpsAgent) =>
-    createProxyMiddleware<Request, Response>({ ...baseOptions, ...(agent ? { agent } : {}), on: sharedOn });
+    createHop({ ...baseOptions, ...(agent ? { agent } : {}), on: sharedOn });
   const proxy = createStreamingProxy();
   const safeHttpProxy = createStreamingProxy(safeHttpAgent);
   const safeHttpsProxy = createStreamingProxy(safeHttpsAgent);
 
   const createUpdateProxy = (agent?: typeof safeHttpAgent | typeof safeHttpsAgent) =>
-    createProxyMiddleware<Request, Response>({
+    createHop({
       ...baseOptions, ...(agent ? { agent } : {}), selfHandleResponse: true,
       on: {
         ...sharedOn,
@@ -605,7 +660,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
    * streams, and downloads keep flowing through that one untouched.
    */
   const createIdentityProxy = (agent?: typeof safeHttpAgent | typeof safeHttpsAgent) =>
-    createProxyMiddleware<Request, Response>({
+    createHop({
     ...baseOptions,
     ...(agent ? { agent } : {}),
     selfHandleResponse: true,
@@ -878,6 +933,23 @@ export function createRemoteProxyMiddleware(): RequestHandler {
           );
           return;
         }
+        // Covers every role this hop could relay for a non-admin, including a
+        // node-level elevation granted further down.
+        if (relayNeedsTokenNarrowing(target.apiToken, req.user?.role ?? 'viewer')) {
+          // Asked of `target`, the one this request will be sent to.
+          const narrowing = await probeTargetCapability(target, API_TOKEN_ACTOR_ROLE_CAPABILITY);
+          if (narrowing.kind === 'unreachable') {
+            sendProbeUnavailable(res, node.name, narrowing);
+            return;
+          }
+          if (narrowing.kind === 'unsupported') {
+            refuseUpgradeRequired(
+              res,
+              `Remote node "${node.name}" cannot limit its API token credential to your role. Upgrade it, or add it with a node token, before non-admin users act on it.`,
+            );
+            return;
+          }
+        }
       }
 
       // Socket inventory: the remote sees this hop as its machine user (user id
@@ -940,7 +1012,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
             res.status(403).json({ error: 'Permission denied.', code: 'PERMISSION_DENIED' });
             return;
           }
-          const actions = scopedActionsForStack(req.user.userId, req.nodeId, classified.stackName);
+          const actions = scopedActionsForStack(req.user, req.nodeId, classified.stackName);
           req.proxyScopedStackEvidence = {
             stackName: classified.stackName,
             actions,
@@ -1194,6 +1266,10 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         }
       }
 
+      // Roles assigned on this node or on a stack, for everything the named-stack
+      // gate and the elevations above do not already carry.
+      if (!await applyScopedResourceGate(req, res, node.name, target)) return;
+
       // Registry credential delivery: when the remote supports the exact-ref
       // contract, run hop-1 discover and either attach the envelope to the
       // forwarded JSON body or refuse per the delivery matrix; a compressed
@@ -1410,6 +1486,127 @@ function probeUnavailableMessage(
     case 'transport_failure':
       return `Remote node "${nodeName}" did not answer, so ${subject} could not be verified. Try again when the node is reachable.`;
   }
+}
+
+/** Whether this hop can carry the caller's role on the target node, and if not, why. */
+type NodeEvidenceState =
+  | { kind: 'ready' }
+  | { kind: 'nothing-to-carry' }
+  | { kind: 'token-credential' }
+  | Exclude<RemoteCapabilityProbe, { kind: 'supported' }>;
+
+/** Stash node evidence for the hop when the node can take it. */
+async function prepareNodeEvidence(req: Request, target: ProxyTarget): Promise<NodeEvidenceState> {
+  const actions = req.user ? nodeEvidenceForSubject(req.user, req.nodeId) : [];
+  if (actions.length === 0) return { kind: 'nothing-to-carry' };
+  // A node reads no evidence from a request authenticated by an API token.
+  if (looksLikeApiToken(target.apiToken)) return { kind: 'token-credential' };
+  // Asked of `target`, the one this request will be sent to.
+  const probe = await probeTargetCapability(target, NODE_SCOPE_AUTH_EVIDENCE_CAPABILITY);
+  if (probe.kind !== 'supported') return probe;
+  req.proxyScopedNodeEvidence = actions;
+  return { kind: 'ready' };
+}
+
+/**
+ * Attach node evidence, and gate the routes whose resource the gateway has to
+ * name when only an assigned role grants them. Returns false after answering.
+ */
+async function applyScopedResourceGate(
+  req: Request,
+  res: Response,
+  nodeName: string,
+  target: ProxyTarget,
+): Promise<boolean> {
+  // An elevated hop already carries node-admin, which covers every action a
+  // role on the node can give.
+  if (req.proxyElevatedRole) return true;
+  const evidence = await prepareNodeEvidence(req, target);
+  const route = matchRemoteResourceRoute(req.method, req.path);
+  if (!route) return true;
+  // The global role crosses the hop by itself.
+  if (req.user && ROLE_PERMISSIONS[req.user.role]?.includes(route.action)) return true;
+  switch (route.resource) {
+    case 'node':
+      if (!checkPermission(req, route.action, 'node', String(req.nodeId))) return denyPermission(res);
+      return requireNodeEvidence(res, nodeName, evidence);
+    case 'stored-stack':
+      // Only a role on the node can be settled here; otherwise the node decides.
+      if (!checkPermission(req, route.action, 'node', String(req.nodeId))) return true;
+      return requireNodeEvidence(res, nodeName, evidence);
+    case 'path-stack':
+    case 'body-stack':
+      return applyNamedStackEvidence(req, res, nodeName, target.apiToken, route);
+  }
+}
+
+function denyPermission(res: Response): false {
+  res.status(403).json({ error: 'Permission denied.', code: 'PERMISSION_DENIED' });
+  return false;
+}
+
+function tokenCredentialRefusal(nodeName: string): string {
+  return `Remote node "${nodeName}" is connected with an API token, which cannot carry roles assigned on a node or stack. Reconnect it with a node token so those roles apply.`;
+}
+
+/** Refuse a request that depends on a role on the node when the hop cannot carry it. */
+function requireNodeEvidence(res: Response, nodeName: string, evidence: NodeEvidenceState): boolean {
+  switch (evidence.kind) {
+    case 'ready':
+      return true;
+    case 'nothing-to-carry':
+      return denyPermission(res);
+    case 'token-credential':
+      refuseUpgradeRequired(res, tokenCredentialRefusal(nodeName));
+      return false;
+    case 'unsupported':
+      refuseUpgradeRequired(
+        res,
+        `Remote node "${nodeName}" does not support node-scoped permissions. Upgrade it before users can act on it through a role assigned on that node.`,
+      );
+      return false;
+    case 'unreachable':
+      sendProbeUnavailable(res, nodeName, evidence, 'its support for node-scoped permissions');
+      return false;
+  }
+}
+
+/** Stack evidence for a route that names its stack in the path or the body. */
+async function applyNamedStackEvidence(
+  req: Request,
+  res: Response,
+  nodeName: string,
+  credential: string,
+  route: Extract<RemoteResourceRoute, { resource: 'path-stack' | 'body-stack' }>,
+): Promise<boolean> {
+  let stackName: string | null;
+  if (route.resource === 'path-stack') {
+    stackName = route.stackName;
+  } else {
+    const rawBody = await bufferProxyJsonBody(req, res, PROXY_JSON_BODY_LIMIT, {
+      logPrefix: '[remoteNodeProxy] scoped stack request',
+      encodingError: 'Compressed request bodies are not supported for this remote request',
+      tooLargeError: 'Request payload too large',
+    });
+    if (!rawBody) return false;
+    req.rawBody = rawBody;
+    const parsed = parseBodyStackName(rawBody, route.field);
+    if (parsed === undefined) {
+      res.status(400).json({ error: 'Request body is not valid JSON' });
+      return false;
+    }
+    stackName = parsed;
+  }
+  // No usable name: the node rejects the request itself.
+  if (!stackName) return true;
+  if (!req.user || !checkPermission(req, route.action, 'stack', stackName)) return denyPermission(res);
+  if (looksLikeApiToken(credential)) {
+    refuseUpgradeRequired(res, tokenCredentialRefusal(nodeName));
+    return false;
+  }
+  if (!await remoteSupportsScopedStackEdit(req, res, { name: nodeName })) return false;
+  req.proxyScopedStackEvidence = { stackName, actions: scopedActionsForStack(req.user, req.nodeId, stackName) };
+  return true;
 }
 
 /** Max request body size for buffered settings writes (same as ALERT_PROXY_BODY_LIMIT). */
@@ -1667,16 +1864,17 @@ function isSocketInventoryRead(req: Request): boolean {
 }
 
 /**
- * Extract the stack_name from a buffered JSON POST body.
+ * Extract the stack name (`stack_name` unless `field` says otherwise) from a
+ * buffered JSON POST body.
  * Returns a valid stack name, `null` when the field is absent or
  * invalid (pass-through, remote enforces), or `undefined` when the
  * body is not valid JSON (fail-closed, callers must 403).
  */
-function parseBodyStackName(rawBody: Buffer): string | null | undefined {
+function parseBodyStackName(rawBody: Buffer, field = 'stack_name'): string | null | undefined {
   if (rawBody.length === 0) return null;
   try {
-    const parsed = JSON.parse(rawBody.toString('utf-8')) as { stack_name?: unknown };
-    const raw = typeof parsed.stack_name === 'string' ? parsed.stack_name.trim() : '';
+    const value = (JSON.parse(rawBody.toString('utf-8')) as Record<string, unknown>)[field];
+    const raw = typeof value === 'string' ? value.trim() : '';
     if (!raw || !isValidStackName(raw)) return null;
     return raw;
   } catch {

@@ -3,6 +3,8 @@
  * safety and route side effects (broadcast / fleet cache invalidate).
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import request from 'supertest';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 
@@ -69,6 +71,40 @@ function negativeOkPreview(stackName = 'web') {
     rollback_target: null,
     changelog: null,
   };
+}
+
+/** A stack on disk plus an applied deploy spec whose file escapes the stack. */
+function seedEscapingDeploySpec(stackName: string): void {
+  const stackDir = path.join(process.env.COMPOSE_DIR as string, stackName);
+  fs.mkdirSync(stackDir, { recursive: true });
+  fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx:alpine\n');
+  const db = DatabaseService.getInstance();
+  db.upsertGitSource({
+    stack_name: stackName,
+    repo_url: 'https://github.com/example/repo.git',
+    branch: 'main',
+    compose_path: 'compose.yaml',
+    compose_paths: ['compose.yaml'],
+    context_dir: null,
+    sync_env: false,
+    env_path: null,
+    auth_type: 'none',
+    encrypted_token: null,
+    encrypted_deploy_key: null,
+    ssh_known_hosts_entry: null,
+    ssh_host_key_fingerprint: null,
+    encrypted_ca_bundle: null,
+    auto_apply_on_webhook: false,
+    auto_deploy_on_apply: false,
+    last_applied_commit_sha: null,
+    last_applied_content_hash: null,
+    pending_commit_sha: null,
+    pending_compose_content: null,
+    pending_env_content: null,
+    pending_fetched_at: null,
+    last_debounce_at: null,
+  });
+  db.setGitSourceAppliedSpec(stackName, { files: ['../qasrc/compose.yaml'], contextDir: null });
 }
 
 describe('ImageUpdateService.commitPreviewClear', () => {
@@ -305,6 +341,61 @@ describe('GET/POST /api/stacks/:stackName/update-preview reconcile', () => {
     expect(res.body.code).toBe('compose_inputs_refused');
     expect(res.body.error).toBe(refusal);
   });
+
+  it.each(['get', 'post'] as const)(
+    '%s answers a refused stored deploy spec as a clear 4xx instead of a generic 500',
+    async (method) => {
+      const stackName = `refused-${method}`;
+      seedEscapingDeploySpec(stackName);
+
+      const res = await (method === 'get'
+        ? request(app).get(`/api/stacks/${stackName}/update-preview`)
+        : request(app).post(`/api/stacks/${stackName}/update-preview`)
+      ).set('Cookie', adminCookie);
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('compose_inputs_refused');
+      expect(res.body.error).toContain('Invalid compose file path in deploy spec');
+    },
+  );
+
+  it.each(['get', 'post'] as const)(
+    '%s carries a target stack-input refusal through the HTTP proxy as the same 4xx',
+    async (method) => {
+      const http = await import('http');
+      const refusal = 'Invalid compose file path in deploy spec for stack "web"';
+      const upstream = http.createServer((_req, upstreamRes) => {
+        upstreamRes.setHeader('content-type', 'application/json');
+        upstreamRes.statusCode = 409;
+        upstreamRes.end(JSON.stringify({ error: refusal, code: 'compose_inputs_refused' }));
+      });
+      await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+      const port = (upstream.address() as import('net').AddressInfo).port;
+      const db = DatabaseService.getInstance();
+      const nodeId = db.addNode({
+        name: `refused-remote-${method}`,
+        type: 'remote',
+        mode: 'proxy',
+        compose_dir: '/unused',
+        is_default: false,
+        api_url: `http://127.0.0.1:${port}`,
+        api_token: 'fixture-token',
+      });
+      db.updateNodeStatus(nodeId, 'online');
+      try {
+        const res = await (method === 'get'
+          ? request(app).get('/api/stacks/web/update-preview')
+          : request(app).post('/api/stacks/web/update-preview')
+        ).set('Cookie', adminCookie).set('x-node-id', String(nodeId));
+
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe('compose_inputs_refused');
+        expect(res.body.error).toBe(refusal);
+      } finally {
+        await new Promise<void>(resolve => upstream.close(() => resolve()));
+      }
+    },
+  );
 
   it.each(['get', 'post'] as const)('%s keeps an ordinary render failure on the generic 500 path', async (method) => {
     const { ComposeService } = await import('../services/ComposeService');

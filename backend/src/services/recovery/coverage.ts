@@ -189,6 +189,13 @@ export function evaluateCoverage(input: CoverageInput): CoverageVerdict {
   if (input.volumeProtection !== 'available') return { state: 'unknown', reason: 'capability_unavailable', roots };
   if (roots.length === 0) return { state: 'unknown', reason: 'no_qualifying_storage', roots };
 
+  // A root whose identity could not be established is unknown evidence about a
+  // root that exists, so it cannot be outvoted by a covered root beside it. A
+  // failed inspect must never let a stack read as covered or partially covered.
+  if (roots.some((r) => r.reason === 'identity_unknown')) {
+    return { state: 'unknown', reason: 'root_evidence_unknown', roots };
+  }
+
   const covered = roots.filter((r) => r.reason === 'covered').length;
   if (covered === roots.length) return { state: 'protected', reason: 'all_roots_covered', roots };
   if (covered > 0) return { state: 'partially_protected', reason: 'some_roots_covered', roots };
