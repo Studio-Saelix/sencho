@@ -1,4 +1,4 @@
-import type { UserRole, ApiTokenScope, ApiToken } from '../services/DatabaseService';
+import type { ApiTokenScope, ApiToken } from '../services/DatabaseService';
 import type { LicenseTier } from '../services/license-types';
 import type { PermissionAction } from '../middleware/permissions';
 
@@ -8,7 +8,7 @@ declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace -- Express type augmentation requires namespace syntax
   namespace Express {
     interface Request {
-      user?: { username: string; role: UserRole; userId: number };
+      user?: import('../middleware/permissions').PermissionSubject;
       nodeId: number;
       apiTokenScope?: ApiTokenScope;
       /** Active API token resolved by the rate limiter's key generator (which runs before auth), memoized so `authMiddleware` reuses it without a second DB lookup. Set only for a request bearing a real, non-revoked, non-expired API token. */

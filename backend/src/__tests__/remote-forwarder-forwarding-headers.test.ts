@@ -87,4 +87,26 @@ describe('remote WebSocket forwarding headers', () => {
     expect(req.headers['x-forwarded-for']).toBe('203.0.113.7');
     expect(req.headers['x-forwarded-proto']).toBe('https');
   });
+
+  it('keeps no connection option of the caller that could name a header to drop', async () => {
+    const proxySpy = vi.spyOn(wsProxyServer, 'ws').mockImplementation(() => {});
+    const req = makeUpgradeRequest('198.51.100.7');
+    req.headers.connection = 'Upgrade, x-sencho-actor-role';
+
+    await runForwarder(req);
+
+    expect(proxySpy).toHaveBeenCalled();
+    expect(req.headers.connection).toBe('Upgrade');
+  });
+
+  it('drops a caller-supplied actor role when the hub relays no user', async () => {
+    const proxySpy = vi.spyOn(wsProxyServer, 'ws').mockImplementation(() => {});
+    const req = makeUpgradeRequest('198.51.100.7');
+    req.headers['x-sencho-actor-role'] = 'admin';
+
+    await runForwarder(req);
+
+    expect(proxySpy).toHaveBeenCalled();
+    expect(req.headers['x-sencho-actor-role']).toBeUndefined();
+  });
 });

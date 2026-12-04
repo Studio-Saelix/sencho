@@ -8,7 +8,7 @@ import { NotificationService } from './NotificationService';
 import { FleetUpdateTrackerService } from './FleetUpdateTrackerService';
 import { isValidVersion, getSenchoVersion } from './CapabilityRegistry';
 import { getLatestVersionInfo } from '../utils/version-check';
-import { readLocalHostSample } from '../helpers/hostSample';
+import { readLocalHostSample, hostCgroupRoot } from '../helpers/hostSample';
 import { isDebugEnabled } from '../utils/debug';
 import { sanitizeForLog } from '../utils/safeLog';
 import { withTimeout, TimeoutError } from '../utils/withTimeout';
@@ -132,7 +132,7 @@ function warnHostUsageUnknown(dimension: 'cpu' | 'ram'): void {
     const label = dimension === 'cpu' ? 'CPU' : 'memory';
     console.warn(
         `[Monitor] Host ${label} usage is not visible from this container; host ${label} alerts are paused. ` +
-        `Mount the Docker host's /sys/fs/cgroup at /host/sys/fs/cgroup to enable them.`,
+        `Mount the Docker host's /sys/fs/cgroup at ${hostCgroupRoot()} to enable them.`,
     );
 }
 
