@@ -599,7 +599,7 @@ Reading points requires read access to the stacks that use the volume or directo
 
 ## The HTTP surface
 
-Every request below takes a Bearer token and, for a remote node, the usual node routing. The `GET` calls accept a Read Only, Deploy Only, or Full Admin token; the `POST` calls (repository, capture, verify, restore, overwrite, cancel, resolve, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, and repository calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
+Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview needs a Full Admin token because it reads system settings. The `POST` calls (repository, capture, verify, restore, overwrite, cancel, resolve, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, and repository calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
 
 ### Read this node's recovery status
 
@@ -734,6 +734,19 @@ curl https://your-sencho-instance:1852/api/recovery/storage/d0b4e4c2-6a2e-4d31-9
 ```
 
 `storage.generation` changes when the volume is recreated. Points keep the generation they captured, which is how an older point stops counting against newer bytes.
+
+### Preview the retention plan
+
+```bash
+curl https://your-sencho-instance:1852/api/recovery/retention/plan \
+  -H "Authorization: Bearer $SENCHO_TOKEN"
+```
+
+The plan answers whether retention would keep or remove each recorded point and why. It is a dry run: it removes no point, deletes no snapshot, starts no helper and runs no restic command. The same evaluator answers an administrator's preview and a future scheduled run, so the preview shows the decision the schedule would make for the same evidence.
+
+The route needs a Full Admin token because it requires system settings and the answer names every storage on the node. A `remove` value is a removal candidate, not an action this call takes. Nothing is forgotten or pruned in this release.
+
+The response has the policy, the active repository, one group per storage, a decision and at least one reason for every point, a summary and warnings. A point's `decision` is `keep` or `remove`. Reasons include `within_retention`, `held`, `referenced`, `last_verified_good_root`, and unknown evidence reasons such as `pending_capture`, `partial_capture`, `integrity_unverified`, `integrity_mismatch` and `evidence_inconsistent`. The last verified good root of a storage is always kept.
 
 ### Browse a point's contents
 

@@ -1,4 +1,5 @@
 import { isCompletePoint, latestVerificationFor } from './coverage';
+import { pointRestoreEligibility } from './pointEligibility';
 import { RecoveryError } from './redaction';
 import type {
   ExclusionReason,
@@ -91,13 +92,18 @@ export function pointReadEligibility(
   if (point.kind !== 'root' || (storage.kind !== 'named_volume' && storage.kind !== 'bind_root')) {
     return { readable: false, reason: 'unsupported_entry_type' };
   }
-  if ((point.status !== 'succeeded' && point.status !== 'partial') || !point.snapshotId) {
+  const eligibility = pointRestoreEligibility({
+    point,
+    storage: { id: point.storageId },
+    repository,
+  });
+  if (!eligibility.usable) {
+    if (eligibility.reason === 'repository_missing' || eligibility.reason === 'repository_replaced') {
+      return { readable: false, reason: 'repository_replaced' };
+    }
     return { readable: false, reason: 'point_not_readable' };
   }
-  if (!repository.active || repository.id !== point.repositoryId) {
-    return { readable: false, reason: 'repository_replaced' };
-  }
-  return { readable: true, point };
+  return { readable: true, point: eligibility.point };
 }
 
 // --- Read slots -------------------------------------------------------------

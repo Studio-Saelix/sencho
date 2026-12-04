@@ -163,6 +163,35 @@ describe('preview', () => {
     expect(intents.RestoreIntentStore.getInstance().listUnsettled()).toHaveLength(0);
   });
 
+  it('refuses a point whose snapshot id is only whitespace', async () => {
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [mountingContainer()] });
+    const createdAt = fake.volumes.get(VOLUME)?.createdAt ?? '';
+    const seeded = seed({ createdAt });
+    const db = recoveryDbModule.recoveryDb();
+    const blankId = randomUUID();
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO recovery_points
+        (id, schema_version, storage_id, storage_generation, kind, path_scope, repository_id,
+         snapshot_id, status, consistency, capture_json, exclusions_json, trigger_kind, actor,
+         source_operation_id, source_node_key, engine_id, capability_version, started_at,
+         completed_at, failure_class)
+      VALUES (?, 1, ?, 1, 'root', NULL, ?, '   ', 'succeeded', 'unknown', ?, '[]', 'manual', 'admin',
+              ?, ?, 'restic', 1, ?, ?, NULL)
+    `).run(
+      blankId,
+      seeded.storageId,
+      seeded.repositoryId,
+      JSON.stringify({ fileCount: 1, byteCount: 1, skippedCount: 0 }),
+      'op-blank-overwrite',
+      ENGINE,
+      now - 60_000,
+      now,
+    );
+    await expect(overwrite.previewOverwrite(deps(fake.docker, scriptedHelper()), blankId))
+      .rejects.toMatchObject({ errorClass: 'invalid_request' });
+  });
+
   it('refuses a caller who may not edit every dependent stack', async () => {
     const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [mountingContainer()] });
     const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '' });

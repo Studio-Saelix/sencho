@@ -133,6 +133,13 @@ describe('pointReadEligibility', () => {
     }
   });
 
+  it('answers point_not_readable for a finished point with a blank or whitespace snapshot id', () => {
+    for (const snapshotId of ['', '   ']) {
+      expect(pointReadEligibility({ ...finished('succeeded'), snapshotId }, STORAGE, ACTIVE))
+        .toEqual({ readable: false, reason: 'point_not_readable' });
+    }
+  });
+
   it('answers repository_replaced for a point outside the active repository', () => {
     expect(pointReadEligibility(finished('succeeded'), STORAGE, { id: 'r1', active: false }))
       .toEqual({ readable: false, reason: 'repository_replaced' });

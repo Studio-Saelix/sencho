@@ -27,6 +27,7 @@ import { RECOVERY_RESERVED_TARGET_PREFIX } from '../services/recovery/restoreInt
 import { RecoveryOperationStore } from '../services/recovery/operations';
 import { RecoveryPointStore } from '../services/recovery/recoveryPoints';
 import { RecoveryRepositoryStore } from '../services/recovery/repositories';
+import { buildRetentionPlan } from '../services/recovery/retentionPlan';
 import { RestoreIntentStore } from '../services/recovery/restoreIntents';
 import { RestoreFenceStore } from '../services/recovery/restoreFence';
 import { overwriteIntentScope } from '../services/recovery/overwriteRestore';
@@ -397,6 +398,24 @@ recoveryRouter.post('/repository', handle(async (req, res) => {
     failureDomain: RECOVERY_FAILURE_DOMAIN,
     warning: SAME_FAILURE_DOMAIN_WARNING,
   });
+}));
+
+// --- Retention --------------------------------------------------------------
+
+/**
+ * The retention plan. A dry run: it reads stored point evidence, holds and
+ * verifications, and answers whether retention would keep or remove every point
+ * and why. It removes nothing, starts no helper and runs no restic command.
+ *
+ * `system:settings` because the answer names every storage location on the node
+ * and is the preview of a repository-wide operation. The same evaluator is the
+ * one a scheduled run will use, so an administrator previews exactly the
+ * decision the schedule would make.
+ */
+recoveryRouter.get('/retention/plan', handle((req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(buildRetentionPlan());
 }));
 
 // --- Storage ----------------------------------------------------------------
