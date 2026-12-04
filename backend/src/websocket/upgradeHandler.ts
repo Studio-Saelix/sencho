@@ -22,7 +22,7 @@ import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } fro
 import { isDebugEnabled } from '../utils/debug';
 import { API_TOKEN_ACTOR_ROLE_CAPABILITY, HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
 import { probeTargetCapability, relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
-import { isUserSessionNodeCredential } from '../helpers/nodeCredential';
+import { isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 
 import {
   consoleSessionPathForPathname,
@@ -297,7 +297,11 @@ export function attachUpgrade(
         && !parsedUrl.searchParams.has('nodeId')
         && hasRelayedCallMarker(req.headers)
       ) {
-        return rejectWith(403, 'Forbidden', 'forbidden');
+        return rejectWith(
+          403,
+          'A user session token cannot act as a node credential. Add the node with a node token or an API token instead.',
+          'forbidden',
+        );
       }
 
       // Path-scoped, one-time console_session tokens for interactive surfaces.
@@ -428,7 +432,7 @@ export function attachUpgrade(
         // non-admin one is, so refuse it here for every receiver, including one
         // that does not make this check itself.
         if (relay.role !== 'admin' && isUserSessionNodeCredential(target.apiToken)) {
-          return reject(socket, 403, 'Forbidden');
+          return reject(socket, 403, userSessionNodeCredentialMessage(node.name));
         }
         if (relayNeedsTokenNarrowing(target.apiToken, relay.role)) {
           const narrowing = await probeTargetCapability(target, API_TOKEN_ACTOR_ROLE_CAPABILITY);

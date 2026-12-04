@@ -41,6 +41,11 @@ export function isUserSessionNodeCredential(value: string): boolean {
   return classifyNodeCredential(value) === 'user-session';
 }
 
+/** The hub-side sentence for a saved user session used as a node credential. */
+export function userSessionNodeCredentialMessage(nodeName: string): string {
+  return `Remote node "${nodeName}" uses a user session token as its node credential. Replace it with a node token or an API token in Settings, Nodes, before non-admin users act on it.`;
+}
+
 /**
  * Why a pasted credential cannot be used as a node credential, or null when it
  * can (including an empty or absent value, which means no credential is

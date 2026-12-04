@@ -33,7 +33,7 @@ import { isArchiveStorableName } from '../services/cloudBackupArchive';
 import { getExistingSealingKey } from '../helpers/registryEnvelopeSeal';
 import { SealedSecretDeliveryService, type SealingKeyReport } from '../services/sealedSecrets/SealedSecretDeliveryService';
 import { isSealedSecretError } from '../services/sealedSecrets/errors';
-import { nodeCredentialProblem } from '../helpers/nodeCredential';
+import { nodeCredentialProblem, isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 
 const NODE_SCOPE_MESSAGE = 'API tokens cannot manage nodes.';
 /**
@@ -771,6 +771,23 @@ nodesRouter.post('/:id/test', async (req: Request, res: Response) => {
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   try {
     const id = parseInt(nodeIdParam);
+    // The connection test uses the stored credential directly, without the
+    // proxy's relay headers, so apply the same saved-session rule here. An
+    // admin may still test the node; a node-admin may not use that credential.
+    const testedNode = DatabaseService.getInstance().getNode(id);
+    if (
+      testedNode
+      && testedNode.type === 'remote'
+      && req.user?.role !== 'admin'
+      && isUserSessionNodeCredential(testedNode.api_token ?? '')
+    ) {
+      console.warn(`[Nodes] Refused connection test for node ${id}: saved credential is a user session`);
+      res.status(403).json({
+        error: userSessionNodeCredentialMessage(testedNode.name),
+        code: 'NODE_CREDENTIAL_NOT_SUPPORTED',
+      });
+      return;
+    }
     const startedAt = Date.now();
     const result = await NodeRegistry.getInstance().testConnection(id);
     // An explicit test is the operator asking for fresh truth: drop the cached

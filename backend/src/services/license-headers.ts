@@ -94,26 +94,23 @@ export function parseHubNodeHeaders(idRaw: unknown, nameRaw: unknown): { id: num
 }
 
 /**
- * The headers a hub adds to a request it relays for a user or a machine caller.
- * They are meaningful only under node_proxy / pilot_tunnel / API token machine
- * auth; a user session that sees one is being used as a node credential, which
- * is refused rather than resolved as the user the session belongs to.
+ * The headers that carry a user's authority through a relayed hop: the actor
+ * role the hub resolved, and the scoped permission evidence it built for that
+ * role. Machine calls from the hub's own background work send the tier and
+ * deploy-provenance headers without either of these, and carry no user action.
+ * A user session that sees one of these headers is being used as a node
+ * credential, which is refused rather than resolved as the user the session
+ * belongs to.
  */
-const RELAYED_CALL_HEADERS = [
+const RELAYED_ACTOR_HEADERS = [
   PROXY_ROLE_HEADER,
-  PROXY_TIER_HEADER,
-  PROXY_HUB_NODE_ID_HEADER,
-  PROXY_HUB_NODE_NAME_HEADER,
-  PROXY_NODE_IDENTITY_HEADER,
-  PROXY_DEPLOY_SOURCE_HEADER,
-  PROXY_DEPLOY_ACTOR_HEADER,
   PROXY_SCOPED_STACK_NAME_HEADER,
   PROXY_SCOPED_STACK_ACTIONS_HEADER,
 ] as const;
 
-/** Whether a request carries a header only a relayed hop sets. */
+/** Whether a request carries authority the hub relayed for a user. */
 export function hasRelayedCallMarker(headers: Record<string, unknown>): boolean {
-  return RELAYED_CALL_HEADERS.some((name) => headers[name] !== undefined);
+  return RELAYED_ACTOR_HEADERS.some((name) => headers[name] !== undefined);
 }
 
 export const DEPLOY_SOURCES = [

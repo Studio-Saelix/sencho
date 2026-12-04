@@ -83,6 +83,13 @@ export async function handleRemoteForwarder(
       });
       if (!tokenRes.ok) {
         console.error(`[WS Proxy] Remote console-token request failed: ${tokenRes.status}`);
+        const body = await tokenRes.json().catch(() => null) as { code?: unknown; error?: unknown } | null;
+        if (body?.code === 'NODE_CREDENTIAL_NOT_SUPPORTED') {
+          const message = typeof body.error === 'string' && body.error.trim()
+            ? body.error.trim()
+            : 'This node uses a user session token as its node credential. Replace it with a node token or an API token in Settings, Nodes.';
+          return reject(socket, 403, message);
+        }
         return reject(socket, 502, 'Bad Gateway');
       }
       const data = await tokenRes.json() as { token?: string };

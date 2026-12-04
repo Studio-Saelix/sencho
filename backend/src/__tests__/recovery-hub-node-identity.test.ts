@@ -201,21 +201,10 @@ describe('what the remote does with it', () => {
     expect(input.transport).toBe(machine);
   });
 
-  it('refuses hub headers on a user session instead of naming the hub', async () => {
-    const { RecoveryEngineService } = await import('../services/recovery/operationRunner');
-    const spy = vi.spyOn(RecoveryEngineService.prototype, 'previewOverwrite').mockResolvedValue({} as never);
-    try {
-      const res = await request(app)
-        .post('/api/recovery/points/p1/overwrite/preview')
-        .set('Authorization', adminBearer)
-        .set(PROXY_HUB_NODE_ID_HEADER, '12')
-        .set(PROXY_HUB_NODE_NAME_HEADER, encodeURIComponent('sencho-test-02'))
-        .send({});
-      expect(res.status).toBe(403);
-      expect(spy).not.toHaveBeenCalled();
-    } finally {
-      spy.mockRestore();
-    }
+  it('names nothing from a caller that is not a machine hop', async () => {
+    const input = await previewInput(pair, { bearer: adminBearer });
+    expect(input.hubNode).toBeUndefined();
+    expect(input.transport).toBe('local');
   });
 
   it('falls back to the instance\'s own node when a hub sent nothing usable', async () => {

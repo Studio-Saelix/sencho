@@ -41,7 +41,7 @@ import { LicenseService } from '../services/LicenseService';
 import { isProxyExemptPath } from '../helpers/proxyExemptPaths';
 import { probeRemoteCapability, probeTargetCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../helpers/remoteCapabilities';
-import { isUserSessionNodeCredential } from '../helpers/nodeCredential';
+import { isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 import { hubImageUpdateJsonParser } from '../middleware/jsonParser';
 import {
   CROSS_NODE_RBAC_CAPABILITY,
@@ -771,7 +771,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
       if (req.user?.role !== 'admin' && isUserSessionNodeCredential(target.apiToken)) {
         res.setHeader(REMOTE_READ_FAILURE_HEADER, 'node-credential');
         res.status(403).json({
-          error: `Remote node "${node.name}" uses a user session token as its node credential. Replace it with a node token or an API token in Settings, Nodes, before non-admin users act on it.`,
+          error: userSessionNodeCredentialMessage(node.name),
           code: 'NODE_CREDENTIAL_NOT_SUPPORTED',
         });
         return;

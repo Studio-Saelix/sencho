@@ -8,15 +8,22 @@ import './helpers/allowLoopbackTargets';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import http from 'http';
 import type { AddressInfo } from 'net';
+import type { Duplex } from 'stream';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import WebSocket from 'ws';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import {
+  PROXY_DEPLOY_ACTOR_HEADER,
+  PROXY_DEPLOY_SOURCE_HEADER,
   PROXY_HUB_NODE_ID_HEADER,
   PROXY_HUB_NODE_NAME_HEADER,
   PROXY_ROLE_HEADER,
+  PROXY_SCOPED_STACK_ACTIONS_HEADER,
+  PROXY_SCOPED_STACK_NAME_HEADER,
+  PROXY_TIER_HEADER,
+  deployProvenanceHeaders,
 } from '../services/license-headers';
 import type { UserRole } from '../services/DatabaseService';
 
@@ -35,6 +42,7 @@ let oldReceiverRequests: string[] = [];
 let oldReceiverNode: number;
 
 let adminSession: string;
+let nodeAdminSession: string;
 let viewerSession: string;
 let receiverUserSession: string;
 let apiCredential: string;
@@ -73,6 +81,23 @@ function upgradeStatus(credential: string, path: string, headers: Record<string,
   });
 }
 
+/** The HTTP status and reason phrase a refused upgrade wrote, so a test can read its sentence. */
+function upgradeRejection(
+  credential: string,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; message: string }> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers: { ...bearer(credential), ...headers } });
+    ws.on('unexpected-response', (_req, res) => {
+      ws.terminate();
+      resolve({ status: res.statusCode ?? 0, message: res.statusMessage ?? '' });
+    });
+    ws.on('open', () => { ws.terminate(); resolve({ status: 101, message: '' }); });
+    ws.on('error', () => resolve({ status: 0, message: '' }));
+  });
+}
+
 async function addNode(name: string, apiUrl: string, credential: string): Promise<number> {
   return DatabaseService.getInstance().addNode({
     name, type: 'remote', mode: 'proxy', compose_dir: '/tmp', is_default: false,
@@ -88,6 +113,7 @@ beforeAll(async () => {
   port = (server.address() as AddressInfo).port;
 
   adminSession = seedSession('admin').session;
+  nodeAdminSession = seedSession('node-admin').session;
   viewerSession = seedSession('viewer').session;
   receiverUserSession = seedSession('admin').session;
 
@@ -210,13 +236,44 @@ describe('a receiving node and a user session credential', () => {
     expect(res.body.error).toMatch(/node token|API token/i);
   });
 
-  it('refuses a user session on a request that carries relayed machine headers without a role', async () => {
+  it('refuses a user session on a request that carries scoped permission evidence without a role', async () => {
     const res = await direct('get', READ, receiverUserSession, {
-      [PROXY_HUB_NODE_ID_HEADER]: '1',
-      [PROXY_HUB_NODE_NAME_HEADER]: 'hub',
+      [PROXY_SCOPED_STACK_NAME_HEADER]: 'web',
+      [PROXY_SCOPED_STACK_ACTIONS_HEADER]: 'stack:deploy',
     });
     expect(res.status).toBe(403);
     expect(res.body.error).toMatch(/node token|API token/i);
+  });
+
+  it.each([
+    ['a scheduled container action', { [PROXY_TIER_HEADER]: 'community' }],
+    ['a scheduled stack deploy', { [PROXY_TIER_HEADER]: 'community', ...deployProvenanceHeaders('scheduler', 'system:scheduler') }],
+    ['a webhook update', { [PROXY_TIER_HEADER]: 'community', ...deployProvenanceHeaders('webhook', 'system:webhook') }],
+    ['a blueprint deploy', { [PROXY_TIER_HEADER]: 'community', ...deployProvenanceHeaders('blueprint', 'system:blueprint') }],
+    ['a mesh redeploy', { [PROXY_TIER_HEADER]: 'community', ...deployProvenanceHeaders('mesh_redeploy', 'system:mesh') }],
+    ['a fleet snapshot redeploy', { [PROXY_TIER_HEADER]: 'community', ...deployProvenanceHeaders('fleet_snapshot', 'system:fleet-snapshot') }],
+    ['an auto-heal lease refresh', { [PROXY_TIER_HEADER]: 'community' }],
+    ['an auto-update coordinator call', { [PROXY_TIER_HEADER]: 'community' }],
+    ['a node proxy JSON read', { [PROXY_TIER_HEADER]: 'community' }],
+    ['a stack existence read', { [PROXY_TIER_HEADER]: 'community' }],
+    ['a notification suppression sync', { [PROXY_TIER_HEADER]: 'community' }],
+    ['a console-token exchange', { [PROXY_TIER_HEADER]: 'community' }],
+    ['a hub identity header pair', {
+      [PROXY_TIER_HEADER]: 'community',
+      [PROXY_HUB_NODE_ID_HEADER]: '1',
+      [PROXY_HUB_NODE_NAME_HEADER]: 'hub',
+    }],
+  ])('keeps %s working on a saved user session', async (_label, headers) => {
+    const res = await direct('get', READ, receiverUserSession, headers);
+    expect(res.status).toBe(200);
+  });
+
+  it('keeps an unprefixed deploy actor header without a forwarded role working', async () => {
+    const res = await direct('get', READ, receiverUserSession, {
+      [PROXY_DEPLOY_SOURCE_HEADER]: 'scheduler',
+      [PROXY_DEPLOY_ACTOR_HEADER]: 'system:scheduler',
+    });
+    expect(res.status).toBe(200);
   });
 
   it('keeps an ordinary user session working', async () => {
@@ -229,8 +286,10 @@ describe('a receiving node and a user session credential', () => {
     expect((await direct('get', READ, nodeTokenCredential, { [PROXY_ROLE_HEADER]: 'viewer' })).status).toBe(200);
   });
 
-  it('refuses a user session on a WebSocket upgrade that names a role', async () => {
-    expect(await upgradeStatus(adminSession, '/ws/notifications', { [PROXY_ROLE_HEADER]: 'viewer' })).toBe(403);
+  it('refuses a user session on a WebSocket upgrade that names a role, with an actionable reason', async () => {
+    const refused = await upgradeRejection(adminSession, '/ws/notifications', { [PROXY_ROLE_HEADER]: 'viewer' });
+    expect(refused.status).toBe(403);
+    expect(refused.message).toMatch(/node token|API token/i);
     expect(await upgradeStatus(adminSession, '/ws/notifications')).toBe(101);
   });
 });
@@ -250,9 +309,106 @@ describe('a hub relaying a non-admin with a saved user session credential', () =
     expect(oldReceiverRequests).toEqual([`GET ${READ}`]);
   });
 
-  it('refuses a WebSocket upgrade for a non-admin before reaching the node', async () => {
-    const status = await upgradeStatus(viewerSession, `/ws/notifications?nodeId=${oldReceiverNode}`);
-    expect(status).toBe(403);
+  it('refuses a WebSocket upgrade for a non-admin before reaching the node, with an actionable reason', async () => {
+    const refused = await upgradeRejection(viewerSession, `/ws/notifications?nodeId=${oldReceiverNode}`);
+    expect(refused.status).toBe(403);
+    expect(refused.message).toMatch(/node token|API token/i);
     expect(oldReceiverRequests).toEqual([]);
+  });
+});
+
+describe('the node connection test with a saved user session credential', () => {
+  it('refuses a node-admin connection test before it calls the node', async () => {
+    const res = await request(app)
+      .post(`/api/nodes/${oldReceiverNode}/test`)
+      .set(bearer(nodeAdminSession));
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/user session/i);
+    expect(res.body.error).toMatch(/node token|API token/i);
+    expect(oldReceiverRequests).toEqual([]);
+  });
+
+  it('still runs the connection test for an admin', async () => {
+    const res = await request(app)
+      .post(`/api/nodes/${oldReceiverNode}/test`)
+      .set(bearer(adminSession));
+    expect(res.status).toBe(200);
+    expect(oldReceiverRequests).toContain('GET /api/auth/check');
+  });
+});
+
+describe('an unattended caller against a saved user session credential', () => {
+  it('sends a scheduled remote deploy', async () => {
+    const { SchedulerService } = await import('../services/SchedulerService');
+    const scheduler = SchedulerService.getInstance() as unknown as {
+      postToRemoteStack: (
+        nodeId: number,
+        routeSuffix: string,
+        extraHeaders?: Record<string, string>,
+      ) => Promise<void>;
+    };
+    await scheduler
+      .postToRemoteStack(
+        oldReceiverNode,
+        'scheduled-stack/deploy',
+        deployProvenanceHeaders('scheduler', 'system:scheduler'),
+      )
+      .catch(() => undefined);
+    expect(oldReceiverRequests).toContain('POST /api/stacks/scheduled-stack/deploy');
+  });
+
+  it('sends a stack existence read for a role assignment', async () => {
+    const { assertStackExistsOnNode } = await import('../helpers/assertStackExistsOnNode');
+    await assertStackExistsOnNode(oldReceiverNode, 'assigned-stack');
+    expect(oldReceiverRequests).toContain('GET /api/stacks');
+  });
+});
+
+describe('a console-token exchange that is refused for its credential', () => {
+  it('reports the credential sentence instead of a bad gateway', async () => {
+    const receiver = http.createServer((req, res) => {
+      if (req.url === '/api/system/console-token') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: 'A user session token cannot act as a node credential. Add the node with a node token or an API token instead.',
+          code: 'NODE_CREDENTIAL_NOT_SUPPORTED',
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+    const chunks: string[] = [];
+    const socket = {
+      write: (data: string | Buffer) => { chunks.push(String(data)); return true; },
+      destroy: () => undefined,
+    } as unknown as Duplex;
+    try {
+      const { handleRemoteForwarder } = await import('../websocket/remoteForwarder');
+      await handleRemoteForwarder(
+        {
+          headers: { host: '127.0.0.1' },
+          url: '/api/system/host-console',
+          socket: { remoteAddress: '127.0.0.1' },
+        } as unknown as import('http').IncomingMessage,
+        socket,
+        Buffer.alloc(0),
+        {
+          pathname: '/api/system/host-console',
+          target: {
+            apiUrl: `http://127.0.0.1:${(receiver.address() as AddressInfo).port}`,
+            apiToken: receiverUserSession,
+            trustedLoopback: false,
+          },
+        },
+      );
+    } finally {
+      receiver.closeAllConnections();
+      await new Promise<void>((resolve) => receiver.close(() => resolve()));
+    }
+    const response = chunks.join('');
+    expect(response).toContain('403');
+    expect(response).toMatch(/node token|API token/i);
   });
 });
