@@ -689,14 +689,18 @@ class DockerController {
     // predicate are asked again against the state removal will act on.
     const freshById = new Map<string, ImageSummary>();
     for (const img of await this.docker.listImages({ all: false }) as ImageSummary[]) freshById.set(img.Id, img);
+    let rejected = false;
     for (const img of candidates) {
       const fresh = freshById.get(img.Id);
       if (!fresh) continue;
       if (!eligible(fresh) || DockerController.isRecoveryHelperImage(fresh)) continue;
       if (selfIdentity.isOwnImage(fresh.Id) || isImageHeld?.(fresh.Id)) continue;
       try {
-        await this.docker.getImage(fresh.Id).remove({ force: true });
+        // Not forced: a tag or container added after the listing must make the
+        // daemon refuse the removal instead of losing the new reference.
+        await this.docker.getImage(fresh.Id).remove({ force: false });
       } catch (e) {
+        if (!DockerController.dockerIsNotFound(e)) rejected = true;
         console.error(`[pruneImagesEnumerated] Failed to remove image ${sanitizeForLog(fresh.Id)}:`, e);
       }
     }
@@ -706,7 +710,7 @@ class DockerController {
     if (typeof beforeDf?.LayersSize === 'number' && typeof afterDf?.LayersSize === 'number') {
       reclaimedBytes = Math.max(0, beforeDf.LayersSize - afterDf.LayersSize);
     }
-    return { success: true, reclaimedBytes };
+    return { success: !rejected, reclaimedBytes };
   }
 
   // Sencho's own image, networks, and named volumes are always in use by the
@@ -1226,7 +1230,9 @@ class DockerController {
       });
       await Promise.all(stillPrunable.map(async (img) => {
         try {
-          await this.docker.getImage(img.Id).remove({ force: true });
+          // Not forced: the daemon refuses a removal whose image gained a
+          // reference or user after the listing.
+          await this.docker.getImage(img.Id).remove({ force: false });
         } catch (e) {
           console.error(`[pruneManagedOnly] Failed to remove image ${img.Id}:`, e);
         }
