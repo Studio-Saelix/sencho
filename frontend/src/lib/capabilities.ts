@@ -48,6 +48,7 @@ export const CAPABILITIES = [
   'service-scoped-update',
   'service-scoped-stack-alert',
   'scoped-stack-auth-evidence',
+  'api-token-actor-role',
   'remote-registry-credentials',
   'remote-registry-exact-ref-proof-v1',
   'remote-registry-sealed-envelope-v1',
