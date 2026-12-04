@@ -1399,7 +1399,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         selectedReasonProxy(req, res, next);
         return;
       }
-      if (/^\/stacks(?:\/|$)/i.test(req.path)) {
+      if (req.method !== 'HEAD' && req.method !== 'OPTIONS' && /^\/stacks(?:\/|$)/i.test(req.path)) {
         const selectedStackErrorProxy = node.mode === 'pilot_agent'
           ? stackErrorProxy
           : target.apiUrl.startsWith('https:') ? safeHttpsStackErrorProxy : safeHttpStackErrorProxy;
