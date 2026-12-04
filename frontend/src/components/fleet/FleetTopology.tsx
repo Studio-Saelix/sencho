@@ -60,21 +60,23 @@ function barColor(value: number): string {
     return 'bg-brand';
 }
 
-function MetricBar({ label, value, muted }: { label: string; value: number; muted: boolean }) {
-    const clamped = Math.max(0, Math.min(100, value));
+function MetricBar({ label, value, muted }: { label: string; value: number | null; muted: boolean }) {
+    const clamped = value === null ? null : Math.max(0, Math.min(100, value));
     return (
         <div className="flex items-center gap-2">
             <span className="w-9 font-mono text-[9px] uppercase tracking-[0.2em] text-muted-foreground">
                 {label}
             </span>
             <div className="flex-1 h-1 rounded-full bg-muted/60 overflow-hidden">
-                <div
-                    className={cn('h-full rounded-full transition-[width] duration-300', muted ? 'bg-muted-foreground/40' : barColor(value))}
-                    style={{ width: `${clamped}%` }}
-                />
+                {clamped !== null && (
+                    <div
+                        className={cn('h-full rounded-full transition-[width] duration-300', muted ? 'bg-muted-foreground/40' : barColor(clamped))}
+                        style={{ width: `${clamped}%` }}
+                    />
+                )}
             </div>
             <span className="w-8 text-right font-mono text-[10px] tabular-nums text-stat-value">
-                {Math.round(clamped)}%
+                {clamped === null ? '--' : `${Math.round(clamped)}%`}
             </span>
         </div>
     );

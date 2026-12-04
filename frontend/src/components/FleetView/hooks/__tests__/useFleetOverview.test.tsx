@@ -227,6 +227,25 @@ describe('useFleetOverview', () => {
     expect(signals.every(sig => sig.aborted)).toBe(true);
   });
 
+  it('keeps unknown host usage null in topology nodes', async () => {
+    const unknown: FleetNode = {
+      ...NODES[0],
+      systemStats: {
+        cpu: { usage: null, cores: 2 },
+        memory: { total: 100, used: null, free: null, usagePercent: null },
+        disk: null,
+      },
+    };
+    apiFetchMock.mockImplementation((path: string) => Promise.resolve(okJson(path === '/fleet/overview' ? [unknown] : {})));
+    const { result } = setup();
+    await act(async () => { await result.current.fetchOverview(); });
+    expect(result.current.topologyNodes[0]).toMatchObject({
+      cpuPercent: null,
+      memPercent: null,
+      diskPercent: null,
+    });
+  });
+
   it('clearFilters resets prefs and label filters', async () => {
     const { result, updatePrefs } = setup({ filterStatus: 'online' });
     await act(async () => { await result.current.fetchOverview(); });
