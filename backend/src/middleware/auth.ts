@@ -77,7 +77,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
         return;
       }
       const apiToken = validation.token;
-      const principal = resolveApiTokenPrincipal(apiToken);
+      const principal = resolveApiTokenPrincipal(apiToken, req.headers[PROXY_ROLE_HEADER]);
       if (!principal.ok) {
         if (isDebugEnabled()) console.log('[Auth:diag] API token rejected:', principal.reason);
         res.status(401).json({ error: 'Invalid or expired token' });

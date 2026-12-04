@@ -2,7 +2,7 @@ import type http from 'http';
 import type { IncomingMessage } from 'http';
 import type { WebSocketServer } from 'ws';
 import jwt from 'jsonwebtoken';
-import { DatabaseService, type ApiTokenScope, type UserRole } from '../services/DatabaseService';
+import { DatabaseService, isUserRole, type ApiTokenScope, type UserRole } from '../services/DatabaseService';
 import { LicenseService } from '../services/LicenseService';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { COOKIE_NAME, MFA_PENDING_SCOPE } from '../helpers/constants';
@@ -17,10 +17,11 @@ import { ROLE_PERMISSIONS } from '../middleware/permissions';
 import { rejectUpgrade as reject } from './reject';
 import { MESH_REJECT_HEADER } from '../mesh/rejectReason';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
+import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
 import { isDebugEnabled } from '../utils/debug';
-import { HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
-import { remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
+import { API_TOKEN_ACTOR_ROLE_CAPABILITY, HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
+import { probeTargetCapability, relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
 
 import {
   consoleSessionPathForPathname,
@@ -109,6 +110,31 @@ export function remoteWsForwardAllowed(
   return role === 'admin';
 }
 
+type RelayedActorRole =
+  | { ok: true; role: string | undefined }
+  | { ok: false; status: 401 | 403 };
+
+/**
+ * What a relayed upgrade tells the node about who it serves. A signed-in user
+ * and an API token carry their own resolved role. Only two callers relay without
+ * one: a machine caller that named none, which the node treats as it treats that
+ * caller directly, and a console session, admin-gated when it was issued. A
+ * machine caller that names something other than a role is refused rather than
+ * relayed as role-free, and so is any other caller with no role.
+ */
+export function relayedActorRole(
+  principalRole: UserRole | undefined,
+  scope: string | undefined,
+  named: string | string[] | undefined,
+): RelayedActorRole {
+  if (principalRole !== undefined) return { ok: true, role: principalRole };
+  if (scope === 'node_proxy' || scope === 'pilot_tunnel') {
+    if (named === undefined) return { ok: true, role: undefined };
+    return isUserRole(named) ? { ok: true, role: named } : { ok: false, status: 401 };
+  }
+  return isConsoleSessionScope(scope) ? { ok: true, role: undefined } : { ok: false, status: 403 };
+}
+
 /**
  * Attach the upgrade dispatcher to the HTTP server and wire the generic
  * `connection` handler on the main wss.
@@ -190,7 +216,7 @@ export function attachUpgrade(
           if (isDebugEnabled()) console.log('[Auth:diag] WS API token rejected:', validation.reason);
           return rejectWith(401, 'Unauthorized', 'unauthorized');
         }
-        const principal = resolveApiTokenPrincipal(validation.token);
+        const principal = resolveApiTokenPrincipal(validation.token, req.headers[PROXY_ROLE_HEADER]);
         if (!principal.ok) {
           if (isDebugEnabled()) console.log('[Auth:diag] WS API token rejected:', principal.reason);
           return rejectWith(401, 'Unauthorized', 'unauthorized');
@@ -376,10 +402,22 @@ export function attachUpgrade(
           // serve gateway-local data for a request that named a remote node.
           return reject(socket, 503, 'Service Unavailable');
         }
+        const relay = relayedActorRole(
+          wsResolvedUser?.role ?? wsApiTokenRole ?? undefined, decoded.scope, req.headers[PROXY_ROLE_HEADER],
+        );
+        if (!relay.ok) {
+          return reject(socket, relay.status, relay.status === 401 ? 'Unauthorized' : 'Forbidden');
+        }
+        if (relayNeedsTokenNarrowing(target.apiToken, relay.role)) {
+          const narrowing = await probeTargetCapability(target, API_TOKEN_ACTOR_ROLE_CAPABILITY);
+          if (narrowing.kind === 'unsupported') return reject(socket, 403, 'Forbidden');
+          if (narrowing.kind === 'unreachable') return reject(socket, 503, 'Service Unavailable');
+        }
         await handleRemoteForwarder(req, socket, head, {
           pathname,
           target,
           actingAs: wsResolvedUser?.username || decoded.username,
+          actorRole: relay.role,
         });
         return;
       }
