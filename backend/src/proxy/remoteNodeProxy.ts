@@ -23,6 +23,7 @@ import {
 } from './gitopsIdentityProxy';
 import { satisfiesGitOpsRead } from '../services/gitops/readAuth';
 import { handleImageUpdateResponse } from './imageUpdateVerificationProxy';
+import { handleImageUpdateReasonResponse } from './imageUpdateReasonProxy';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { serializeSocketNodeIdentity } from '../services/socket/SocketInventoryService';
 import {
@@ -595,6 +596,26 @@ export function createRemoteProxyMiddleware(): RequestHandler {
   const updateProxy = createUpdateProxy();
   const safeHttpUpdateProxy = createUpdateProxy(safeHttpAgent);
   const safeHttpsUpdateProxy = createUpdateProxy(safeHttpsAgent);
+
+  // A target-owned node answers detail and single-stack rechecks itself. An
+  // older target can still return a raw reason or warning with a host path, so
+  // these two exact routes are buffered and sanitized at the hub instead of
+  // being streamed unchanged. Every other proxied route keeps streaming.
+  const createReasonProxy = (agent?: typeof safeHttpAgent | typeof safeHttpsAgent) =>
+    createProxyMiddleware<Request, Response>({
+      ...baseOptions, ...(agent ? { agent } : {}), selfHandleResponse: true,
+      on: {
+        ...sharedOn,
+        proxyRes: (upstream, req, res) => {
+          sharedOn.proxyRes?.(upstream, req, res);
+          const kind = req.method === 'POST' ? 'refresh' : 'detail';
+          void handleImageUpdateReasonResponse(upstream, req, res, kind);
+        },
+      },
+    });
+  const reasonProxy = createReasonProxy();
+  const safeHttpReasonProxy = createReasonProxy(safeHttpAgent);
+  const safeHttpsReasonProxy = createReasonProxy(safeHttpsAgent);
 
   /**
    * The identity hop: buffers the response so node ids inside it can be
@@ -1332,6 +1353,15 @@ export function createRemoteProxyMiddleware(): RequestHandler {
           ? updateProxy
           : target.apiUrl.startsWith('https:') ? safeHttpsUpdateProxy : safeHttpUpdateProxy;
         selectedUpdateProxy(req, res, next);
+        return;
+      }
+      const reasonDetailRead = req.method === 'GET' && /^\/image-updates\/detail\/?$/i.test(req.path);
+      const reasonStackRefresh = req.method === 'POST' && /^\/image-updates\/refresh\/[^/]+\/?$/i.test(req.path);
+      if (reasonDetailRead || reasonStackRefresh) {
+        const selectedReasonProxy = node.mode === 'pilot_agent'
+          ? reasonProxy
+          : target.apiUrl.startsWith('https:') ? safeHttpsReasonProxy : safeHttpReasonProxy;
+        selectedReasonProxy(req, res, next);
         return;
       }
       const selectedProxy = node.mode === 'pilot_agent'
