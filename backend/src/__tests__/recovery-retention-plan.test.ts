@@ -492,6 +492,7 @@ describe('unknown and partial evidence', () => {
     }];
     const mismatched = makePoint({ completedAt: NOW - 40 * DAY });
     const future = makePoint({ completedAt: NOW + 60 * 60 * 1000 });
+    const futureMismatch = makePoint({ completedAt: NOW + 60 * 60 * 1000 });
     const partial = makePoint({
       kind: 'path',
       pathScope: 'uploads/held',
@@ -508,6 +509,10 @@ describe('unknown and partial evidence', () => {
         holds: hold(future.id),
         verifications: [verified(future)],
       }),
+      makeEvidence(futureMismatch, {
+        holds: hold(futureMismatch.id),
+        verifications: [verified(futureMismatch, 'mismatch')],
+      }),
       makeEvidence(partial, { holds: hold(partial.id) }),
     ])]);
     expect(byId(storage, mismatched.id)).toMatchObject({
@@ -517,6 +522,10 @@ describe('unknown and partial evidence', () => {
     expect(byId(storage, future.id)).toMatchObject({
       decision: 'keep',
       reasons: ['held', 'evidence_inconsistent'],
+    });
+    expect(byId(storage, futureMismatch.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['held', 'evidence_inconsistent', 'integrity_mismatch'],
     });
     expect(byId(storage, partial.id)).toMatchObject({
       decision: 'keep',

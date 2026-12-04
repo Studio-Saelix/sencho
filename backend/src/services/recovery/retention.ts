@@ -260,17 +260,20 @@ function evidenceReasons(
   if (point.status === 'completion_unknown') return ['completion_unknown'];
   if (point.status === 'partial' || !isCompletePoint(point)) return ['partial_capture'];
   if (!point.snapshotId || point.completedAt === null) return ['evidence_inconsistent'];
-  if (point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) return ['evidence_inconsistent'];
+  const reasons: RetentionKeepReason[] = [];
+  if (point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) {
+    reasons.push('evidence_inconsistent');
+  }
   // A verification that exists and is not "verified" is evidence the point may
   // be corrupt or unreadable. That is unknown evidence, so it is kept for both
   // kinds. A root also needs a verification: an unverified root is not known to
   // be good. A path point with no verification is still a usable undo point, and
   // its age and count rules are what retire it.
   const latest = verificationOf(evidence);
-  if (latest?.result === 'mismatch') return ['integrity_mismatch'];
-  if (latest?.result === 'error') return ['integrity_unverified'];
-  if (point.kind === 'root' && !latest) return ['integrity_unverified'];
-  return [];
+  if (latest?.result === 'mismatch') reasons.push('integrity_mismatch');
+  else if (latest?.result === 'error') reasons.push('integrity_unverified');
+  else if (point.kind === 'root' && !latest) reasons.push('integrity_unverified');
+  return reasons;
 }
 
 function persistentReasons(
