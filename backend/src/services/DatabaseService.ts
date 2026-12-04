@@ -235,6 +235,32 @@ export function parseUnattendedPolicyJson(raw: string | null | undefined): Stack
     }
 }
 
+/**
+ * A stored reason written by an earlier build can still quote a resolved host
+ * path from a Compose input refusal. Readers of the detail projection must not
+ * serve that text to a viewer, so an unsafe or overlong value is replaced with
+ * a fixed reason. New writes already select a fixed reason from a failure code.
+ */
+const MAX_CLIENT_LAST_ERROR_LENGTH = 400;
+const CLIENT_SAFE_LAST_ERROR =
+    'The image update check did not finish. Check the Compose files and node logs, then re-run the check.';
+/** An absolute POSIX path token, but not the slashes in a URL or protocol. */
+const ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])\/(?!\/)[^\s"'()<>]+/;
+/** A Windows drive path token. */
+const WINDOWS_ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])[A-Za-z]:\\/;
+
+function clientSafeLastError(value: string | null | undefined): string | null {
+    if (value == null) return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (trimmed.length > MAX_CLIENT_LAST_ERROR_LENGTH
+        || ABSOLUTE_PATH_TOKEN.test(trimmed)
+        || WINDOWS_ABSOLUTE_PATH_TOKEN.test(trimmed)) {
+        return CLIENT_SAFE_LAST_ERROR;
+    }
+    return trimmed;
+}
+
 /** Parses stack_update_status.services_json safely; a missing, corrupt, or version-mismatched value yields an empty list rather than throwing. */
 function parseServicesJson(raw: string | null | undefined): StackServiceStatus[] {
     if (!raw) return [];
@@ -7528,12 +7554,13 @@ stmt.run('gitops_schema_version', '1');
         ).all(nodeId) as Array<{ stack_name: string; has_update: number; check_status: string | null; last_error: string | null; checked_at: number; services_json: string | null; unattended_policy_json: string | null }>;
         const result: Record<string, StackUpdateDetail> = {};
         for (const row of rows) {
-            const services = parseServicesJson(row.services_json);
+            const services = parseServicesJson(row.services_json)
+                .map(service => ({ ...service, lastError: clientSafeLastError(service.lastError) }));
             const unattendedPolicy = parseUnattendedPolicyJson(row.unattended_policy_json);
             result[row.stack_name] = {
                 hasUpdate: row.has_update === 1,
                 checkStatus: (row.check_status === 'failed' || row.check_status === 'partial') ? row.check_status : 'ok',
-                lastError: row.last_error,
+                lastError: clientSafeLastError(row.last_error),
                 checkedAt: row.checked_at,
                 ...(services.length > 0 ? { services } : {}),
                 ...(unattendedPolicy ? { unattendedPolicy } : {}),

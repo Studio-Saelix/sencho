@@ -976,8 +976,9 @@ services:
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
     const call = mockUpsertStackUpdateStatus.mock.calls[0];
     expect(call.slice(0, 6)).toEqual([
-      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('missing.env'),
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('could not render'),
     ]);
+    expect(call[5]).not.toContain('missing.env');
     expect(call[5]).toContain('Registry unreachable');
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
@@ -1038,6 +1039,35 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     mockBuildEffectiveServiceModel.mockResolvedValue({
       renderable: false, code: 'effective_model_render_failed', error: 'no model in test',
     });
+  });
+
+  it('stores a fixed reason when a render refusal names an absolute env path', async () => {
+    const privatePath = '/srv/private/compose/stack/.env';
+    mockGetStacks.mockResolvedValue(['stackA']);
+    mockBuildEffectiveServiceModel.mockResolvedValue({
+      renderable: false,
+      code: 'effective_model_render_failed',
+      error: `Sencho could not read the env file "${privatePath}" the way Docker Compose does, so the effective model cannot be rendered.`,
+    });
+    mockGetStackContent.mockResolvedValue('services:\n  app:\n    image: nginx:latest\n');
+    mockGetStackUpdateStatus.mockReturnValue({ stackA: false });
+    mockGetStackServicesJson.mockReturnValue([
+      { service: 'app', image: 'nginx:latest', hasUpdate: false, checkStatus: 'ok', lastError: null },
+    ]);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const service = ImageUpdateService.getInstance();
+    try {
+      await (service as any).checkNode(1, fakeDb());
+
+      const call = mockUpsertStackUpdateStatus.mock.calls[0];
+      expect(call[5]).toContain('could not render the stack\'s effective Compose model');
+      expect(call[5]).not.toContain(privatePath);
+      expect(JSON.stringify(call[6])).not.toContain(privatePath);
+      // The refusal text remains available in the server log.
+      expect(warnSpy.mock.calls.some(args => String(args.join(' ')).includes(privatePath))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('marks a stack partial and preserves its update state when the Compose file cannot be read', async () => {
@@ -1116,10 +1146,11 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     );
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', false, expect.any(Number), 'partial',
-      expect.stringContaining('DATABASE_URL'),
+      expect.stringContaining('could not render the stack\'s effective Compose model'),
       undefined,
       expect.any(Number),
     );
+    expect(JSON.stringify(mockUpsertStackUpdateStatus.mock.calls[0])).not.toContain('DATABASE_URL');
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
 
@@ -1147,10 +1178,11 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
     );
     expect(mockUpsertStackUpdateStatus).toHaveBeenCalledWith(
       1, 'stackA', true, expect.any(Number), 'partial',
-      expect.stringContaining('missing.env'),
+      expect.stringContaining('could not render the stack\'s effective Compose model'),
       undefined,
       expect.any(Number),
     );
+    expect(JSON.stringify(mockUpsertStackUpdateStatus.mock.calls[0])).not.toContain('missing.env');
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
 
@@ -2345,7 +2377,7 @@ services:
     // A parsed root does not make a failed effective render clean. The legacy
     // tally still checks the root images, but the row must stay partial.
     expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
-      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('render failed'),
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('could not render'),
     ]);
     // The model could not render, so the policy fails closed instead of keeping
     // an older "allow" the row may carry.
@@ -2846,12 +2878,19 @@ services:
     });
 
     it('returns verification_failed and records only the fail-closed policy when the model cannot render', async () => {
-      mockBuildEffectiveServiceModel.mockResolvedValueOnce({ renderable: false, code: 'effective_model_render_failed', error: 'no model in test' });
+      const privatePath = '/srv/private/compose/recheck/.env';
+      mockBuildEffectiveServiceModel.mockResolvedValueOnce({
+        renderable: false,
+        code: 'effective_model_render_failed',
+        error: `Sencho could not read the env file "${privatePath}" the way Docker Compose does.`,
+      });
       const service = ImageUpdateService.getInstance();
 
       const result = await service.recheckStack(1, 'stackA');
 
-      expect(result).toEqual({ outcome: 'verification_failed', warning: 'no model in test' });
+      expect(result.outcome).toBe('verification_failed');
+      expect(result.warning).toContain('could not render');
+      expect(result.warning).not.toContain(privatePath);
       expect(mockUpsertStackUpdateStatus).not.toHaveBeenCalled();
       expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
       // The update result is unknown, but the unattended decision is not: the
@@ -3068,7 +3107,7 @@ services:
 
     expect(checkImage.mock.calls.map(call => call[1]).sort()).toEqual(['web:latest', 'worker:latest']);
     expect(mockUpsertStackUpdateStatus.mock.calls[0].slice(0, 6)).toEqual([
-      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('render failed'),
+      1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('could not render'),
     ]);
   });
 

@@ -123,6 +123,36 @@ describe('GET /api/image-updates/detail', () => {
   });
 });
 
+describe('stored update reasons served to a viewer', () => {
+  it('does not serve an absolute host path on /detail or /fleet/detail', async () => {
+    const nodeId = DatabaseService.getInstance().getDefaultNode()!.id!;
+    const privatePath = '/srv/private/compose/legacy/.env';
+    const raw = `Sencho could not render the stack's effective Compose model, so the image update check is incomplete. Sencho could not read the env file "${privatePath}" the way Docker Compose does.`;
+    const services = [{
+      service: 'app',
+      image: 'nginx:latest',
+      hasUpdate: false,
+      checkStatus: 'failed' as const,
+      lastError: raw,
+    }];
+    DatabaseService.getInstance().upsertStackUpdateStatus(nodeId, 'legacy-path', false, 2000, 'partial', raw, services);
+
+    const stored = DatabaseService.getInstance().getStackUpdateDetail(nodeId)['legacy-path'];
+    expect(stored.lastError).toContain('did not finish');
+    expect(JSON.stringify(stored)).not.toContain(privatePath);
+
+    const detail = await request(app).get('/api/image-updates/detail').set('Cookie', viewerCookie);
+    expect(detail.status).toBe(200);
+    expect(detail.body['legacy-path'].lastError).toContain('did not finish');
+    expect(JSON.stringify(detail.body)).not.toContain(privatePath);
+
+    const fleet = await request(app).get('/api/image-updates/fleet/detail').set('Cookie', viewerCookie);
+    expect(fleet.status).toBe(200);
+    expect(fleet.body[String(nodeId)]['legacy-path'].lastError).toContain('did not finish');
+    expect(JSON.stringify(fleet.body)).not.toContain(privatePath);
+  });
+});
+
 describe('POST /api/image-updates/refresh', () => {
   it('rejects unauthenticated requests with 401', async () => {
     const res = await request(app).post('/api/image-updates/refresh');

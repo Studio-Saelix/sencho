@@ -36,6 +36,12 @@ const COMPOSE_READ_FAILED_ERROR =
 /** Operator-facing reason when a stack's Compose file could not be parsed during an image check. */
 const COMPOSE_PARSE_FAILED_ERROR =
     'Sencho could not parse the Compose file, so the image update check is incomplete. Fix the Compose file and re-run the check.';
+/** Client-safe reason for a failed effective render; the detail stays in the log. */
+const COMPOSE_RENDER_FAILED_ERROR =
+    "Sencho could not render the stack's effective Compose model, so the image update check is incomplete. Check the Compose files and env values, then re-run the check.";
+const EFFECTIVE_RENDER_FAILURE_REASONS: Record<string, string> = {
+    effective_model_render_failed: COMPOSE_RENDER_FAILED_ERROR,
+};
 
 /** Post-update scanner reconciliation outcome for a single stack. */
 export type StackRecheckOutcome =
@@ -371,11 +377,19 @@ function hasAppliedMultiFileSpec(stackName: string): boolean {
  * included files, overrides and render-time validation. When it fails the check
  * is incomplete even if the root file still parses, and the reason must say so
  * instead of looking like a clean stack.
+ *
+ * The reason is selected from the model's failure code. The detail can quote a
+ * resolved host path or a Compose input label, so it is kept in the server log
+ * and never appended to a row or response a viewer can read.
  */
-function composeRenderFailedError(detail: string | undefined): string {
-    const reason = detail?.trim();
-    const base = "Sencho could not render the stack's effective Compose model, so the image update check is incomplete.";
-    return reason ? `${base} ${reason}` : `${base} Check the Compose files and env values, then re-run the check.`;
+function composeRenderFailedError(where: string, code: string, detail: string | undefined): string {
+    if (detail) {
+        console.warn(
+            '[ImageUpdateService] Effective render failed for %s (%s): %s',
+            sanitizeForLog(where), sanitizeForLog(code), sanitizeForLog(detail),
+        );
+    }
+    return EFFECTIVE_RENDER_FAILURE_REASONS[code] ?? COMPOSE_RENDER_FAILED_ERROR;
 }
 
 // ─── Per-service reduction (model-based status) ─────────────────────────────
@@ -1173,7 +1187,7 @@ export class ImageUpdateService {
                 this.addDeclaredModelImages(stackName, facts.model.services, stackImages);
                 continue;
             }
-            const renderError = composeRenderFailedError(facts.model.error);
+            const renderError = composeRenderFailedError(stackName, facts.model.code, facts.model.error);
             if (hasAppliedMultiFileSpec(stackName)) {
                 // A stored multi-file spec has no safe root-file fallback:
                 // the render failure is the only evidence this check has.
@@ -1418,7 +1432,7 @@ export class ImageUpdateService {
             });
             return {
                 outcome: 'verification_failed',
-                warning: model.error || UPDATE_VERIFICATION_INCOMPLETE_WARNING,
+                warning: composeRenderFailedError(stackName, model.code, model.error),
             };
         }
 
@@ -1636,12 +1650,17 @@ export class ImageUpdateService {
             // could not produce an effective model, so any prior update row is
             // untrustworthy. Record the failure through the same generation
             // chain a normal commit uses, then report verification failure.
+            // The target's refusal detail can name a host path on that node, so
+            // only a fixed reason selected from the failure code is stored.
+            const reason = composeRenderFailedError(
+                `remote node ${nodeId} stack ${facts.name}`, model.code, model.error,
+            );
             const committed = await this.withStackWriteLock(nodeId, facts.name, generation, gen => {
                 db.recordStackCheckFailure(
                     nodeId, facts.name,
-                    `Update check failed: ${model.error}`,
+                    `Update check failed: ${reason}`,
                     Date.now(), db.getStackServicesJson(nodeId, facts.name).map(service => ({
-                        ...service, checkStatus: 'failed' as const, lastError: model.error,
+                        ...service, checkStatus: 'failed' as const, lastError: reason,
                     })), gen,
                     facts.unattendedPolicy,
                 );

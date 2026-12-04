@@ -93,6 +93,35 @@ it('drops an old remote observation after a newer recheck reservation', async ()
     }
 });
 
+it('stores a fixed reason for an unrenderable remote model with an absolute path', async () => {
+    const scanner = ImageUpdateService.getInstance();
+    const db = DatabaseService.getInstance();
+    const privatePath = '/srv/private/compose/remote/.env';
+    const failure = vi.spyOn(db, 'recordStackCheckFailure');
+    const facts: ImageUpdateStackFacts = {
+        name: 'remote-path', observationRevision: 1, observationToken: 'fixture',
+        model: {
+            renderable: false,
+            code: 'effective_model_render_failed',
+            error: `Sencho could not read the env file "${privatePath}" the way Docker Compose does, so the effective model cannot be rendered.`,
+        },
+        services: [], images: [],
+    };
+    const generation = scanner.reserveStackWriteGeneration(0, 'remote-path');
+    try {
+        const result = await scanner.commitRemoteObservation(0, facts, new Map(), generation);
+        expect(result.outcome).toBe('verification_failed');
+        expect(failure.mock.calls[0][2]).toContain('could not render');
+        expect(failure.mock.calls[0][2]).not.toContain(privatePath);
+        expect(JSON.stringify(failure.mock.calls[0][4])).not.toContain(privatePath);
+        const row = db.getStackUpdateDetail(0)['remote-path'];
+        expect(JSON.stringify(row)).not.toContain(privatePath);
+        expect(row?.lastError).toContain('could not render');
+    } finally {
+        failure.mockRestore();
+    }
+});
+
 it('persists failure evidence when remote facts are unrenderable', async () => {
     const scanner = ImageUpdateService.getInstance();
     const db = DatabaseService.getInstance();
@@ -109,10 +138,10 @@ it('persists failure evidence when remote facts are unrenderable', async () => {
     const result = await scanner.commitRemoteObservation(0, facts, new Map(), generation);
     expect(result.outcome).toBe('verification_failed');
     expect(failure).toHaveBeenCalledTimes(1);
-    expect(failure.mock.calls[0][2]).toContain('compose render failed');
+    expect(failure.mock.calls[0][2]).toContain('could not render');
     const row = db.getStackUpdateDetail(0)['broken'];
     expect(row?.checkStatus).toBe('failed');
-    expect(row?.lastError).toContain('compose render failed');
+    expect(row?.lastError).toContain('could not render');
     // The stale prior update must not survive as confirmed.
     expect(db.getConfirmedStackUpdateStatus(0)['broken']).toBe(false);
     expect(db.getStackUpdateWriteGeneration(0, 'broken')).toBe(generation);
