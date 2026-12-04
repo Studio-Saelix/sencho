@@ -10,8 +10,9 @@ const rootPkg = JSON.parse(readFileSync(path.resolve(__dirname, '../package.json
 
 /**
  * Injects the built shell into the service worker after Vite writes dist.
- * The worker still lives in public/sw.js so the dev server can register it
- * unchanged; a production build replaces its placeholder list with the shell
+ * The worker still lives in public/sw.js, and the dev server serves it
+ * unchanged even though registration is disabled in development; a production
+ * build replaces its placeholder list with the shell
  * that index.html loads (entry and preloaded chunks, CSS, fonts, icons and
  * theme-init), plus a version derived from those files. Lazy route chunks are
  * deliberately left to the network so an install does not pull the whole

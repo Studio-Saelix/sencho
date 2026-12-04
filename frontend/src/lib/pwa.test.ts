@@ -97,7 +97,7 @@ describe('registerServiceWorker', () => {
     expect(register).toHaveBeenCalledWith('/sw.js', { scope: '/' })
   })
 
-  it('prompts for a waiting update and activates it on Reload', async () => {
+  it('prompts for a waiting update, activates it and reloads once', async () => {
     enableProduction()
     const waiting = { postMessage: vi.fn() }
     const registration = {
@@ -105,17 +105,29 @@ describe('registerServiceWorker', () => {
       installing: null,
       addEventListener: vi.fn(),
     }
-    const register = vi.fn().mockResolvedValue(registration)
-    setServiceWorker({ register, controller: {}, addEventListener: vi.fn() })
+    const controllerListeners: Array<() => void> = []
+    const serviceWorker = {
+      register: vi.fn().mockResolvedValue(registration),
+      controller: {},
+      addEventListener: vi.fn((type: string, listener: () => void) => {
+        if (type === 'controllerchange') controllerListeners.push(listener)
+      }),
+    }
+    const reload = vi.fn()
+    setServiceWorker(serviceWorker)
     setSecureContext(true)
     setReadyState('complete')
 
-    registerServiceWorker()
+    registerServiceWorker({ reloadPage: reload })
 
     await vi.waitFor(() => expect(toast.info).toHaveBeenCalledTimes(1))
     const options = vi.mocked(toast.info).mock.calls[0][1]
     expect(options?.action?.label).toBe('Reload')
     options?.action?.onClick()
     expect(waiting.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' })
+    expect(reload).not.toHaveBeenCalled()
+
+    for (const listener of controllerListeners) listener()
+    expect(reload).toHaveBeenCalledTimes(1)
   })
 })

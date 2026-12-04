@@ -3,18 +3,25 @@ import { toast } from '@/components/ui/toast-store'
 let promptedWorker: ServiceWorker | null = null
 let updateToastId: string | null = null
 
+export interface RegisterServiceWorkerOptions {
+  /** Overrides the page reload so tests can observe it. */
+  reloadPage?: () => void
+}
+
 /**
  * Registers the app-shell service worker when the browser and context support
  * it. Registration is optional: plain-HTTP deployments and browsers without
  * service workers keep loading the app normally, without console noise.
  */
-export function registerServiceWorker(): void {
+export function registerServiceWorker(options: RegisterServiceWorkerOptions = {}): void {
   // The dev server serves the unbuilt worker with a fixed cache name. Installing
   // it in a developer browser hides edits, so only production builds register.
   if (!import.meta.env.PROD) return
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return
   if (!('serviceWorker' in navigator) || !navigator.serviceWorker) return
   if (!window.isSecureContext) return
+
+  const reloadPage = options.reloadPage ?? (() => window.location.reload())
 
   const start = () => {
     void navigator.serviceWorker
@@ -35,14 +42,12 @@ export function registerServiceWorker(): void {
                 // update may have replaced the one that opened this toast.
                 const activeWaiting = registration.waiting
                 if (!activeWaiting) {
-                  window.location.reload()
+                  reloadPage()
                   return
                 }
-                navigator.serviceWorker.addEventListener(
-                  'controllerchange',
-                  () => window.location.reload(),
-                  { once: true },
-                )
+                navigator.serviceWorker.addEventListener('controllerchange', reloadPage, {
+                  once: true,
+                })
                 activeWaiting.postMessage({ type: 'SKIP_WAITING' })
               },
             },

@@ -64,6 +64,19 @@ async function navigationResponse(request) {
   }
 }
 
+async function networkFirst(request) {
+  try {
+    return await fetch(request);
+  } catch {
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    return new Response('Sencho is offline and this file is not cached.', {
+      status: 503,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  }
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -77,11 +90,19 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  event.respondWith(
-    (async () => {
-      const cached = await caches.match(request);
-      if (cached) return cached;
-      return fetch(request);
-    })(),
-  );
+  // Hashed assets are immutable for the life of this worker, so the precache
+  // is authoritative. Unhashed files (theme-init.js, icons, manifest) must be
+  // revalidated online and only fall back to the cache when offline.
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      (async () => {
+        const cached = await caches.match(request);
+        if (cached) return cached;
+        return fetch(request);
+      })(),
+    );
+    return;
+  }
+
+  event.respondWith(networkFirst(request));
 });

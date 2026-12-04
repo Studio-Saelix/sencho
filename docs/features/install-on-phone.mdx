@@ -6,7 +6,7 @@ description: Add Sencho to a phone home screen so it opens full screen without b
 Installing Sencho on a phone puts its icon on the home screen and opens it in standalone mode. The address bar and browser tabs disappear, and the bottom tab bar stays above the home indicator.
 
 <Note>
-  Installation needs a secure context. Open Sencho over HTTPS, or on `localhost` from the phone itself. A plain-HTTP LAN address such as `http://192.168.1.50:1852` still loads the app, but browsers do not install it and the home-screen shortcut keeps the browser chrome. Put Sencho behind an HTTPS reverse proxy if you need the installed experience on a phone.
+  HTTPS gives the full installed experience. Over a plain-HTTP LAN address such as `http://192.168.1.50:1852`, Chrome cannot install the app or run the service worker, so an Android home-screen shortcut keeps the browser chrome and has no offline shell or update prompt. Safari on iOS can still add Sencho to the home screen over plain HTTP and opens it without Safari chrome, but it also has no offline shell or update prompt. Use HTTPS, or open Sencho on `localhost` from the phone itself, if you want the full experience.
 </Note>
 
 ## Android
