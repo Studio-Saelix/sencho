@@ -55,7 +55,7 @@ import { enforcePolicyPreDeploy, type EvaluatedCandidate, type PolicyEnforcement
 import { summarizeBlockReasons } from '../utils/policy-risk';
 import { describePolicyBlock } from '../helpers/policyGate';
 import { resolveTaskPermissionScope, type BackendScheduledAction, type TargetType } from './scheduledActionRegistry';
-import { checkPermissionForSubject, type PermissionSubject } from '../middleware/permissions';
+import { checkPermissionForSubject, narrowerRole, type PermissionSubject } from '../middleware/permissions';
 import { AutoUpdateRemoteCoordinator, type RemoteAutoUpdateInput } from './AutoUpdateRemoteCoordinator';
 import { RemoteImageUpdateService } from './RemoteImageUpdateService';
 import { awaitHubPostUpdateVerification } from './hubPostUpdateVerification';
@@ -917,7 +917,12 @@ export class SchedulerService {
             if (triggeredBy === 'scheduler' && userId == null) return;
             const user = userId == null ? undefined : DatabaseService.getInstance().getUserById(userId);
             if (!user) throw new TaskAuthorizationError('Scheduled update caller no longer exists.');
-            const subject = { username: user.username, role: user.role, userId: user.id };
+            // A manual run requested with an API token stays within that token:
+            // never above the role it resolved to, and without the owner's grants.
+            const tokenActor = triggeredBy === 'manual' && actor?.apiToken ? actor : undefined;
+            const role = tokenActor ? narrowerRole(tokenActor.role, user.role) : user.role;
+            if (!role) throw new TaskAuthorizationError('Scheduled update caller no longer has permission for every target.');
+            const subject = { username: user.username, role, userId: user.id, apiToken: tokenActor !== undefined };
             const scope = resolveTaskPermissionScope(task.action as BackendScheduledAction,
                 task.target_type as TargetType, task.target_id, task.node_id, task.selector_type);
             if (!checkPermissionForSubject(subject, scope.action, scope.resourceType, scope.resourceId, scope.resourceNodeId)

@@ -70,6 +70,8 @@ afterAll(() => {
   cleanupTestDb(tmpDir);
 });
 
+const viewerSubject = () => ({ username: 'perm-viewer', role: 'viewer' as const, userId: viewerId });
+
 describe('scopedActionsForStack', () => {
   it('includes edit and deploy for a node-admin stack assignment', () => {
     const db = DatabaseService.getInstance();
@@ -81,7 +83,7 @@ describe('scopedActionsForStack', () => {
       node_id: defaultNodeId,
     });
 
-    const actions = scopedActionsForStack(viewerId, defaultNodeId, 'actions-stack');
+    const actions = scopedActionsForStack(viewerSubject(), defaultNodeId, 'actions-stack');
     expect(actions).toContain('stack:edit');
     expect(actions).toContain('stack:deploy');
     expect(actions).toContain('stack:read');
@@ -91,7 +93,7 @@ describe('scopedActionsForStack', () => {
     expect(actions).not.toContain('system:users');
     expect(actions.every((a) => a.startsWith('stack:'))).toBe(true);
 
-    expect(scopedActionsForStack(viewerId, otherNodeId, 'actions-stack')).toEqual([]);
+    expect(scopedActionsForStack(viewerSubject(), otherNodeId, 'actions-stack')).toEqual([]);
 
     db.deleteRoleAssignmentsByStack(defaultNodeId, 'actions-stack');
   });
@@ -195,11 +197,11 @@ describe('scopedActionsForStack with node-scoped grants', () => {
       resource_id: String(defaultNodeId),
     });
 
-    const actions = scopedActionsForStack(viewerId, defaultNodeId, 'fleet-wide');
+    const actions = scopedActionsForStack(viewerSubject(), defaultNodeId, 'fleet-wide');
     expect(actions).toContain('stack:edit');
     expect(actions).toContain('stack:deploy');
     expect(actions).not.toContain('node:manage');
-    expect(scopedActionsForStack(viewerId, otherNodeId, 'fleet-wide')).toEqual([]);
+    expect(scopedActionsForStack(viewerSubject(), otherNodeId, 'fleet-wide')).toEqual([]);
 
     const assignments = db.getAllRoleAssignments(viewerId).filter(
       (a) => a.resource_type === 'node' && a.resource_id === String(defaultNodeId),

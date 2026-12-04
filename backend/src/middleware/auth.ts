@@ -2,10 +2,8 @@ import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import jwt from 'jsonwebtoken';
 import {
   DatabaseService,
-  API_TOKEN_SCOPE_TO_ROLE,
   isUserRole,
   type UserRole,
-  type ApiTokenScope,
 } from '../services/DatabaseService';
 import { getErrorMessage } from '../utils/errors';
 import {
@@ -36,7 +34,7 @@ import {
 } from '../helpers/constants';
 import { getCookieOptions } from '../helpers/cookies';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
-import { validateApiToken, touchApiTokenLastUsed, type ApiTokenValidation } from '../utils/apiTokenAuth';
+import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed, type ApiTokenValidation } from '../utils/apiTokenAuth';
 
 /**
  * Authenticate a request via cookie session or Bearer token.
@@ -79,15 +77,16 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
         return;
       }
       const apiToken = validation.token;
+      const principal = resolveApiTokenPrincipal(apiToken, req.headers[PROXY_ROLE_HEADER]);
+      if (!principal.ok) {
+        if (isDebugEnabled()) console.log('[Auth:diag] API token rejected:', principal.reason);
+        res.status(401).json({ error: 'Invalid or expired token' });
+        return;
+      }
       touchApiTokenLastUsed(apiToken);
-      const creator = DatabaseService.getInstance().getUserById(apiToken.user_id);
-      req.user = {
-        username: creator?.username || `api-token:${apiToken.name}`,
-        role: API_TOKEN_SCOPE_TO_ROLE[apiToken.scope] ?? 'viewer',
-        userId: apiToken.user_id,
-      };
-      req.apiTokenScope = apiToken.scope as ApiTokenScope;
-      if (isDebugEnabled()) console.log('[Auth:diag] API token authenticated:', { scope: apiToken.scope, user: creator?.username, tokenName: apiToken.name });
+      req.user = principal.subject;
+      req.apiTokenScope = apiToken.scope;
+      if (isDebugEnabled()) console.log('[Auth:diag] API token authenticated:', { role: principal.subject.role, userId: principal.subject.userId });
       next();
       return;
     }
