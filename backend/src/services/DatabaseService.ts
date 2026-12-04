@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { CryptoService } from './CryptoService';
+import { canonicalNodeCredential } from '../helpers/nodeCredential';
 import { isSeverityAtLeast } from '../utils/severity';
 import { evaluatePolicyRisk, policyInputs, type PolicyBlockReason } from '../utils/policy-risk';
 import { applySuppressions } from '../utils/suppression-filter';
@@ -6779,7 +6780,8 @@ stmt.run('gitops_schema_version', '1');
             ...row,
             is_default: row.is_default === 1,
             mode: (row.mode === 'pilot_agent' ? 'pilot_agent' : 'proxy') as NodeMode,
-            api_token: row.api_token ? crypto.decrypt(row.api_token) : '',
+            // Canonical on read as well, for a credential saved with surrounding whitespace.
+            api_token: row.api_token ? canonicalNodeCredential(crypto.decrypt(row.api_token)) : '',
             pilot_last_seen: row.pilot_last_seen ?? null,
             pilot_agent_version: row.pilot_agent_version ?? null,
             last_successful_contact: row.last_successful_contact ?? null,
@@ -6842,6 +6844,7 @@ stmt.run('gitops_schema_version', '1');
         // make it the default so documentation remains accurate.
         const shouldBeDefault = node.is_default || isLocal;
 
+        const apiToken = canonicalNodeCredential(node.api_token || '');
         const runInsert = () => {
             if (shouldBeDefault) {
                 this.db.prepare('UPDATE nodes SET is_default = 0').run();
@@ -6858,7 +6861,7 @@ stmt.run('gitops_schema_version', '1');
                 'unknown',
                 Date.now(),
                 node.api_url || '',
-                node.api_token ? crypto.encrypt(node.api_token) : '',
+                apiToken ? crypto.encrypt(apiToken) : '',
                 node.mode || 'proxy'
             );
         };
@@ -6889,7 +6892,8 @@ stmt.run('gitops_schema_version', '1');
         if (updates.api_url !== undefined) { fields.push('api_url = ?'); values.push(updates.api_url); }
         if (updates.api_token !== undefined) {
             fields.push('api_token = ?');
-            values.push(updates.api_token ? CryptoService.getInstance().encrypt(updates.api_token) : '');
+            const apiToken = canonicalNodeCredential(updates.api_token || '');
+            values.push(apiToken ? CryptoService.getInstance().encrypt(apiToken) : '');
         }
         if (updates.mode !== undefined) { fields.push('mode = ?'); values.push(updates.mode); }
         if (updates.pilot_last_seen !== undefined) { fields.push('pilot_last_seen = ?'); values.push(updates.pilot_last_seen); }
@@ -8066,11 +8070,17 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public deleteUser(id: number): void {
-        // FK enforcement is off (declarative-only), so user-owned rows are
-        // cleaned here. Preference rows are removed entirely at account
-        // deletion; tombstones are a per-domain, browser-facing semantic only.
+        // Every user-owned row is removed here, in the same transaction, so that
+        // cleanup does not depend on the driver enforcing ON DELETE CASCADE.
+        // Preference rows are removed entirely at account deletion; tombstones
+        // are a per-domain, browser-facing semantic only. Scheduled tasks keep
+        // creator_user_id: a task whose creator is gone must fail authorization,
+        // and a null creator would run it unchecked.
         this.transaction(() => {
             this.deleteUserPreferenceDomains(id);
+            this.deleteRoleAssignmentsByUser(id);
+            this.db.prepare('DELETE FROM api_tokens WHERE user_id = ?').run(id);
+            this.deleteUserMfa(id);
             this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
         });
     }

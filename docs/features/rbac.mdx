@@ -136,6 +136,14 @@ Scoped assignments are **additive only**. A Viewer with a scoped Deployer on `fr
 - A **Deployer** with a scoped **Node Admin** assignment on node `staging-server` can manage every stack and node operation on that server, while keeping plain Deployer rights on the rest of the fleet.
 - A **Node Admin** without any scoped assignments has full stack and node management across every node, including node-scoped operational Settings, but still cannot reach users, licensing, credentials, or system-only Settings.
 
+### Scoped permissions on remote nodes
+
+Assignments are stored on the control instance and apply when you act on a remote node, over either connection mode. A role assigned on a node grants that role's stack and node operations there, as it does on the local node. It never grants system permissions.
+
+- **Upgrade the control instance and the node.** The node has to [advertise support](/features/node-compatibility) for roles assigned on it. Until it does, actions such as running a node-wide security scan, managing notification channels, or removing an alert rule are refused with a message naming the node. Operations the node already accepted through your assignment, such as deploying a stack or changing node settings, keep working.
+- **Connect the node with a node token.** A node added with an [API token](/features/api-tokens#api-tokens-as-node-credentials) cannot apply these assignments in full.
+- **Some actions need more than a stack assignment on a remote node.** Removing an alert rule, changing or removing an auto-heal policy, running a bulk action on a label, and recovery on storage shared with other stacks need a role assigned on the node, or a global role that covers the action.
+
 ## Two-factor reset
 
 Admins can reset a user's two-factor authentication enrollment. Use this only when the user has lost access to their authenticator app or backup codes.
@@ -202,7 +210,7 @@ To configure a provider, see [SSO Authentication](/features/sso). The tier split
 
 ## API tokens for automation
 
-Users are for humans; **API tokens** are for machines. Sencho issues opaque tokens with the `sen_sk_` prefix and four scopes (Observe Only, Read Only, Deploy Only, Full Admin) that can authenticate CI pipelines, monitoring loops, or deployment scripts without going through the user table at all. Tokens cannot reach the user-management endpoints regardless of scope.
+Users are for humans; **API tokens** are for machines. Sencho issues opaque tokens with the `sen_sk_` prefix and four scopes (Observe Only, Read Only, Deploy Only, Full Admin) that can authenticate CI pipelines, monitoring loops, or deployment scripts without going through the user table at all. Tokens cannot reach the user-management endpoints regardless of scope, and a token never carries more than the role its owner currently holds.
 
 See [API Tokens](/features/api-tokens) for the full reference.
 

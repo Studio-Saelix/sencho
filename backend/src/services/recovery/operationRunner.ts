@@ -1045,6 +1045,13 @@ export class RecoveryEngineService {
       if (!input.targetVolumeName.startsWith(`${prefix}_`)) continue;
       if (!input.authorizeCrossStack(stackName)) throw new RecoveryError('permission_denied');
     }
+    // Sencho's own volumes (the recovery repository, a volume mounted into this
+    // container) are not restore targets even when the volume is currently gone
+    // and the existence check below would see nothing to refuse.
+    const self = SelfIdentityService.getInstance();
+    if (self.isOwnVolume(input.targetVolumeName) || self.isRecoveryVolume(input.targetVolumeName)) {
+      throw new RecoveryError('invalid_request');
+    }
     await input.assertTargetAvailable?.();
     // A path restore names a path that must be in the point: the read half
     // answers from the snapshot itself, before any row or volume exists, so a
@@ -1606,7 +1613,14 @@ export class RecoveryEngineService {
       (highest, repository) => Math.max(highest, generationOfLocator(repository.locator) ?? 1),
       0,
     );
-    const generation = input.replace ? highestGeneration + 1 : Math.max(1, highestGeneration);
+    const activeGeneration = active ? generationOfLocator(active.locator) ?? 1 : 0;
+    // A generation newer than the active one never took over: a replace failed
+    // after registering it. A retry continues that half-built generation rather
+    // than allocating another one and stranding work the first attempt started.
+    const halfBuiltGeneration = highestGeneration > activeGeneration ? highestGeneration : null;
+    const generation = input.replace
+      ? halfBuiltGeneration ?? highestGeneration + 1
+      : Math.max(1, highestGeneration);
     // Already provisioned and working: a repeated request confirms it and
     // changes nothing, including the password that opens the existing points.
     const confirmsOnly = !input.replace && active !== null && active.repositoryFingerprint !== null;
@@ -1738,9 +1752,14 @@ export class RecoveryEngineService {
 
     if (!result.ok) {
       if (result.errorClass === 'interrupted') {
-        // Cancel: the point is settled failed first, then the operation.
+        // Cancel: the backup kept restic's lock, so clear it while Sencho still
+        // holds the repository lock, then settle the point and the operation.
+        // A failed unlock is not a clean cancellation: the restic lock may still
+        // be held, so the operation stays completion_unknown and its repository
+        // lock is marked stale for review instead of being released.
+        const cleared = await this.clearResticLocks(operationId, repository);
         this.points.finalize(pointId, { status: 'failed', errorClass: 'interrupted' });
-        this.operations.finish(operationId, { state: 'cancelled' });
+        this.operations.finish(operationId, cleared ? { state: 'cancelled' } : { state: 'completion_unknown' });
         await this.refreshHealthDeep(operationId);
         return;
       }
@@ -1770,13 +1789,19 @@ export class RecoveryEngineService {
     pointId: string,
     errorClass: RecoveryErrorClass,
   ): Promise<void> {
-    await this.clearResticLocks(operationId, repository);
+    // A failed capture may have left restic's lock behind exactly like a
+    // cancellation. An unlock that cannot be proven is completion_unknown, so
+    // the repository lock turns stale for review instead of being released.
+    const cleared = await this.clearResticLocks(operationId, repository);
     try {
       this.points.finalize(pointId, { status: 'failed', errorClass });
     } catch (err) {
       console.warn('[Recovery] Could not finalize point %s:', pointId, errorMessageForLog(err));
     }
-    this.operations.finish(operationId, { state: 'failed', errorClass });
+    this.operations.finish(
+      operationId,
+      cleared ? { state: 'failed', errorClass } : { state: 'completion_unknown' },
+    );
     await this.refreshHealthDeep(operationId);
   }
 
@@ -2122,7 +2147,14 @@ export class RecoveryEngineService {
         { replace, generation },
       );
       await this.registerOwnInfrastructure();
-      await this.refreshHealthDeep(operationId);
+      // The repository is provisioned. A health read that fails afterwards is
+      // not a provisioning failure, and recording it as one would tell the
+      // operator to repair a repository that already works.
+      try {
+        await this.refreshHealthDeep(operationId);
+      } catch (err) {
+        console.warn('[Recovery] Post-provision health refresh failed:', errorMessageForLog(err));
+      }
       this.operations.finish(operationId, { state: 'succeeded' });
     } catch (err) {
       const errorClass = classifyRecoveryError(err);
@@ -2134,10 +2166,10 @@ export class RecoveryEngineService {
 
   // --- Helpers --------------------------------------------------------------
 
-  private async clearResticLocks(operationId: string, repository: RepositoryDescriptor): Promise<void> {
+  private async clearResticLocks(operationId: string, repository: RepositoryDescriptor): Promise<boolean> {
     try {
       const secret = this.repositories.readSecret(repository.id);
-      await unlockRepository({
+      return await unlockRepository({
         runner: this.helperRunner(),
         repositoryVolume: repository.locator,
         secret,
@@ -2145,6 +2177,7 @@ export class RecoveryEngineService {
       });
     } catch (err) {
       console.warn('[Recovery] Could not clear restic locks after an abnormal exit:', errorMessageForLog(err));
+      return false;
     }
   }
 

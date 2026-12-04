@@ -8,8 +8,9 @@ import {
     getNodeCpu,
     getNodeMem,
     getNodeCpuUsage,
+    getNodeMemUsage,
     getNodeMemUsed,
-    getNodeDisk,
+    getNodeDiskUsage,
 } from '../nodeUtils';
 import type { FleetNode, ViewMode, FleetPreferences, NodeUpdateStatus } from '../types';
 
@@ -274,9 +275,9 @@ export function useFleetOverview({ prefs, updatePrefs, updateStatuses }: UseFlee
             name: n.name,
             type: n.type,
             status: n.status,
-            cpuPercent: getNodeCpu(n),
-            memPercent: getNodeMem(n),
-            diskPercent: getNodeDisk(n),
+            cpuPercent: getNodeCpuUsage(n),
+            memPercent: getNodeMemUsage(n),
+            diskPercent: getNodeDiskUsage(n),
             stackCount: n.stacks?.length ?? 0,
             runningCount: n.stats?.active ?? 0,
             critical: n.status === 'online' && isCritical(n),

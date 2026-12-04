@@ -12,6 +12,7 @@ import type { RemoteMeta, RemoteMetaProbe } from '../services/CapabilityRegistry
 let remoteSupportsCrossNodeRbac: typeof import('../helpers/remoteCapabilities').remoteSupportsCrossNodeRbac;
 let remoteAdvertisesCapability: typeof import('../helpers/remoteCapabilities').remoteAdvertisesCapability;
 let probeRemoteCapability: typeof import('../helpers/remoteCapabilities').probeRemoteCapability;
+let probeRemoteCapabilities: typeof import('../helpers/remoteCapabilities').probeRemoteCapabilities;
 let NodeRegistry: typeof import('../services/NodeRegistry').NodeRegistry;
 let tmpDir: string;
 
@@ -19,7 +20,7 @@ const NODE_ID = 4242;
 
 beforeAll(async () => {
   tmpDir = await setupTestDb();
-  ({ remoteSupportsCrossNodeRbac, remoteAdvertisesCapability, probeRemoteCapability } = await import('../helpers/remoteCapabilities'));
+  ({ remoteSupportsCrossNodeRbac, remoteAdvertisesCapability, probeRemoteCapability, probeRemoteCapabilities } = await import('../helpers/remoteCapabilities'));
   ({ NodeRegistry } = await import('../services/NodeRegistry'));
 });
 
@@ -288,5 +289,50 @@ describe('probeRemoteMeta raw-kind classification', () => {
     vi.spyOn(axios, 'get').mockRejectedValue({ code: 'ECONNREFUSED' });
     const refused = await probeRemoteCapability(NODE_ID, CAP);
     expect(refused).toEqual({ kind: 'unreachable', detail: 'transport_failure', transport: 'refused' });
+  });
+});
+
+describe('probeRemoteCapabilities', () => {
+  it('answers every requested capability from one metadata read', async () => {
+    const spy = vi.spyOn(NodeRegistry.getInstance(), 'probeRemoteMeta').mockResolvedValue({
+      kind: 'ok',
+      meta: { version: '0.98.4', capabilities: ['fleet', 'sencho-label-detection-v1'], ...ONLINE },
+    });
+
+    const result = await probeRemoteCapabilities(NODE_ID, [
+      'sencho-label-detection-v1',
+      'remote-image-stack-refusal-v1',
+    ] as const);
+
+    expect(result).toEqual({
+      'sencho-label-detection-v1': { kind: 'supported' },
+      'remote-image-stack-refusal-v1': { kind: 'unsupported' },
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails every capability closed when the one metadata read does not answer', async () => {
+    vi.spyOn(NodeRegistry.getInstance(), 'probeRemoteMeta').mockResolvedValue({
+      kind: 'transport_failure',
+      detail: 'timeout',
+    });
+
+    const result = await probeRemoteCapabilities(NODE_ID, ['a', 'b'] as const);
+
+    expect(result).toEqual({
+      a: { kind: 'unreachable', detail: 'transport_failure', transport: 'timeout' },
+      b: { kind: 'unreachable', detail: 'transport_failure', transport: 'timeout' },
+    });
+  });
+
+  it('fails every capability closed when the metadata read throws', async () => {
+    vi.spyOn(NodeRegistry.getInstance(), 'probeRemoteMeta').mockRejectedValue(new Error('unreachable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await probeRemoteCapabilities(NODE_ID, ['a'] as const);
+
+    expect(result).toEqual({
+      a: { kind: 'unreachable', detail: 'transport_failure' },
+    });
   });
 });

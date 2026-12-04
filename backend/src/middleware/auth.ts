@@ -2,10 +2,8 @@ import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import jwt from 'jsonwebtoken';
 import {
   DatabaseService,
-  API_TOKEN_SCOPE_TO_ROLE,
   isUserRole,
   type UserRole,
-  type ApiTokenScope,
 } from '../services/DatabaseService';
 import { getErrorMessage } from '../utils/errors';
 import {
@@ -15,15 +13,18 @@ import {
   PROXY_DEPLOY_ACTOR_HEADER,
   PROXY_SCOPED_STACK_NAME_HEADER,
   PROXY_SCOPED_STACK_ACTIONS_HEADER,
+  PROXY_SCOPED_NODE_ACTIONS_HEADER,
   PROXY_HUB_NODE_ID_HEADER,
   PROXY_HUB_NODE_NAME_HEADER,
   isDeploySourceHeader,
   parseHubNodeHeaders,
+  splitProxyRoleHeader,
 } from '../services/license-headers';
 import type { DeployInvocationContext } from '../services/network/missingExternalNetworksError';
 import { isLicenseTier, normalizeTier } from '../services/license-normalize';
 import { isDebugEnabled } from '../utils/debug';
 import { parseScopedStackActionsHeader } from '../helpers/stackRouteAuth';
+import { parseScopedNodeActionsHeader } from '../helpers/remoteRouteAuth';
 import { isValidStackName } from '../utils/validation';
 import {
   COOKIE_NAME,
@@ -36,7 +37,12 @@ import {
 } from '../helpers/constants';
 import { getCookieOptions } from '../helpers/cookies';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
-import { validateApiToken, touchApiTokenLastUsed, type ApiTokenValidation } from '../utils/apiTokenAuth';
+import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed, type ApiTokenValidation } from '../utils/apiTokenAuth';
+
+/** Whether this instance answers for the node itself rather than forwarding to it. */
+function isServedLocally(nodeId: number): boolean {
+  return DatabaseService.getInstance().getNode(nodeId)?.type === 'local';
+}
 
 /**
  * Authenticate a request via cookie session or Bearer token.
@@ -79,15 +85,16 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
         return;
       }
       const apiToken = validation.token;
+      const principal = resolveApiTokenPrincipal(apiToken, req.headers[PROXY_ROLE_HEADER]);
+      if (!principal.ok) {
+        if (isDebugEnabled()) console.log('[Auth:diag] API token rejected:', principal.reason);
+        res.status(401).json({ error: 'Invalid or expired token' });
+        return;
+      }
       touchApiTokenLastUsed(apiToken);
-      const creator = DatabaseService.getInstance().getUserById(apiToken.user_id);
-      req.user = {
-        username: creator?.username || `api-token:${apiToken.name}`,
-        role: API_TOKEN_SCOPE_TO_ROLE[apiToken.scope] ?? 'viewer',
-        userId: apiToken.user_id,
-      };
-      req.apiTokenScope = apiToken.scope as ApiTokenScope;
-      if (isDebugEnabled()) console.log('[Auth:diag] API token authenticated:', { scope: apiToken.scope, user: creator?.username, tokenName: apiToken.name });
+      req.user = principal.subject;
+      req.apiTokenScope = apiToken.scope;
+      if (isDebugEnabled()) console.log('[Auth:diag] API token authenticated:', { role: principal.subject.role, userId: principal.subject.userId });
       next();
       return;
     }
@@ -132,7 +139,8 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       // background service call (fleet orchestration, sync, monitor) that
       // legitimately runs as admin; a present-but-unrecognized role fails closed
       // to read-only rather than admin.
-      const forwardedRole = req.headers[PROXY_ROLE_HEADER] as string | undefined;
+      const { role: forwardedRole, carriesNodeEvidence } =
+        splitProxyRoleHeader(req.headers[PROXY_ROLE_HEADER] as string | undefined);
       let role: UserRole = 'admin';
       if (forwardedRole !== undefined) {
         role = isUserRole(forwardedRole) ? forwardedRole : 'viewer';
@@ -181,6 +189,15 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
         if (actions && actions.length > 0) {
           req.scopedStackEvidence = { stackName: scopedName, actions: new Set(actions) };
         }
+      }
+
+      // Node evidence: the sender must have marked a recognised role, and this
+      // instance must serve the request itself, so evidence is never carried
+      // onward.
+      if (carriesNodeEvidence && isUserRole(forwardedRole) && isServedLocally(req.nodeId)) {
+        const raw = req.headers[PROXY_SCOPED_NODE_ACTIONS_HEADER];
+        const actions = typeof raw === 'string' ? parseScopedNodeActionsHeader(raw) : null;
+        if (actions) req.scopedNodeEvidence = new Set(actions);
       }
 
       next();

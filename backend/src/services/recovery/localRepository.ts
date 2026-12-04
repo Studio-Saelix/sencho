@@ -1,7 +1,7 @@
 import crypto, { createHash } from 'crypto';
 import type Docker from 'dockerode';
-import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
-import { RecoveryError } from './redaction';
+import { errorMessageForLog } from '../../utils/safeLog';
+import { RecoveryError, redactRecoveryLogText } from './redaction';
 import { getRecoveryAuthorityId } from './recoveryDb';
 import { RecoveryPointStore } from './recoveryPoints';
 import {
@@ -103,8 +103,11 @@ export interface RepositoryRunContext {
   operationId: string;
 }
 
-function stderrNote(result: HelperRunResult): string {
-  return sanitizeForLog(result.stderrTail.split('\n').filter((l) => l.trim() !== '').slice(-2).join(' ')).slice(0, 300);
+function stderrNote(result: HelperRunResult, secret = ''): string {
+  const tail = result.stderrTail.split('\n').filter((l) => l.trim() !== '').slice(-2).join(' ');
+  // Restic output is one place the repository password can appear, so this uses
+  // the recovery redactor with the known secret, not only the generic one.
+  return redactRecoveryLogText(tail, secret ? [secret] : []).slice(0, 300);
 }
 
 export type RepositoryOpenResult =
@@ -140,7 +143,7 @@ export async function readRepositoryConfig(ctx: RepositoryRunContext): Promise<R
     case 0: {
       const config = parseRepositoryConfig(extractJsonObject(lines.join('\n')));
       if (!config) {
-        console.error('[Recovery] Repository config could not be parsed:', stderrNote(result));
+        console.error('[Recovery] Repository config could not be parsed:', stderrNote(result, ctx.secret));
         return { kind: 'failed', errorClass: 'repository_unavailable' };
       }
       return { kind: 'open', fingerprint: config.id };
@@ -152,7 +155,7 @@ export async function readRepositoryConfig(ctx: RepositoryRunContext): Promise<R
     case 11:
       return { kind: 'failed', errorClass: 'lock_held' };
     default:
-      console.error('[Recovery] Repository open failed with exit %s: %s', String(result.exitCode), stderrNote(result));
+      console.error('[Recovery] Repository open failed with exit %s: %s', String(result.exitCode), stderrNote(result, ctx.secret));
       return { kind: 'failed', errorClass: 'repository_unavailable' };
   }
 }
@@ -170,7 +173,7 @@ export async function initRepository(ctx: RepositoryRunContext): Promise<Reposit
   if (result.aborted) return { kind: 'failed', errorClass: 'interrupted' };
   if (result.killed) return { kind: 'failed', errorClass: 'node_error' };
   if (result.exitCode !== 0) {
-    console.error('[Recovery] Repository init failed with exit %s: %s', String(result.exitCode), stderrNote(result));
+    console.error('[Recovery] Repository init failed with exit %s: %s', String(result.exitCode), stderrNote(result, ctx.secret));
     return {
       kind: 'failed',
       errorClass: result.exitCode === 12 ? 'repository_key_unavailable' : 'repository_unavailable',
@@ -199,7 +202,7 @@ export async function unlockRepository(ctx: RepositoryRunContext): Promise<boole
     if (result.exitCode !== 0) {
       console.warn(
         '[Recovery] Repository unlock exited %s for operation %s: %s',
-        String(result.exitCode), ctx.operationId, stderrNote(result),
+        String(result.exitCode), ctx.operationId, stderrNote(result, ctx.secret),
       );
     }
     return result.exitCode === 0;
@@ -237,7 +240,7 @@ export async function checkRepository(
       '[Recovery] Repository check for operation %s: %s%s',
       ctx.operationId,
       outcome.result,
-      result.stderrTail ? ` (${stderrNote(result)})` : '',
+      result.stderrTail ? ` (${stderrNote(result, ctx.secret)})` : '',
     );
   }
   return outcome;

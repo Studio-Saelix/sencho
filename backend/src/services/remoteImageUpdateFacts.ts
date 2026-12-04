@@ -34,7 +34,11 @@ function authoritySchema(withDetection: boolean) {
 }
 const model = z.discriminatedUnion('renderable', [
     z.object({ renderable: z.literal(true) }).strict(),
-    z.object({ renderable: z.literal(false), code: z.literal('effective_model_render_failed'), error: z.string().max(8192) }).strict(),
+    z.object({
+        renderable: z.literal(false),
+        code: z.union([z.literal('effective_model_render_failed'), z.literal('stack_input_refused')]),
+        error: z.string().max(8192),
+    }).strict(),
 ]);
 const service = z.object({
     name: text, declaredImage: text.nullable(), runtimeImages: z.array(text).max(IMAGE_UPDATE_FACTS_IMAGE_LIMIT),

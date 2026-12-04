@@ -38,6 +38,9 @@ services:
       # - /proc/spl/kstat/zfs/arcstats:/host/proc/spl/kstat/zfs/arcstats:ro
       # VM ballooning: mount /proc/meminfo if your runtime does not expose it.
       # - /proc/meminfo:/host/proc/meminfo:ro
+      # (Optional) Docker host cgroup v2 root, so a Sencho container nested in
+      # an LXC can read the host's CPU and memory usage. Mount it read-only.
+      # - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
       # Optional: native TLS when there is no reverse proxy. See
       # docs/getting-started/configuration.mdx (Native TLS on the control instance).
       # - ./certs/fullchain.pem:/app/certs/fullchain.pem:ro
@@ -60,6 +63,10 @@ services:
       # Optional: mount /proc/meminfo for VM memory ballooning awareness
       # - /proc/meminfo:/host/proc/meminfo:ro
       - SENCHO_PROC_MEMINFO_PATH=${SENCHO_PROC_MEMINFO_PATH:-}
+      # (Optional) Container-side path to the Docker host's cgroup v2 root.
+      # Set it only when that tree is mounted somewhere other than
+      # /host/sys/fs/cgroup. See docs/getting-started/configuration.mdx.
+      - SENCHO_HOST_CGROUP_PATH=${SENCHO_HOST_CGROUP_PATH:-}
       # Optional: native TLS. Uncomment with the cert volume mounts above.
       # - SENCHO_PUBLIC_URL=https://192.168.1.50:1852
       # - SENCHO_TLS_CERT_FILE=/app/certs/fullchain.pem
