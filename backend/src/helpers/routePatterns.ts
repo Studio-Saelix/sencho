@@ -5,6 +5,9 @@
  *  via HMAC, not session cookie. */
 export const WEBHOOK_TRIGGER_RE = /^\/webhooks\/\d+\/trigger$/;
 
+/** A provider hook endpoint id, on its own. */
+export const GITOPS_HOOK_ENDPOINT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Native Git provider hook ingest: /gitops/hooks/:nodeId/:endpointId */
 export const GITOPS_HOOK_INGEST_RE = /^\/gitops\/hooks\/\d+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
