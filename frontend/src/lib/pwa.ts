@@ -9,6 +9,9 @@ let updateToastId: string | null = null
  * service workers keep loading the app normally, without console noise.
  */
 export function registerServiceWorker(): void {
+  // The dev server serves the unbuilt worker with a fixed cache name. Installing
+  // it in a developer browser hides edits, so only production builds register.
+  if (!import.meta.env.PROD) return
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return
   if (!('serviceWorker' in navigator) || !navigator.serviceWorker) return
   if (!window.isSecureContext) return

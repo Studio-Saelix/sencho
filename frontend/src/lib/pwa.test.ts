@@ -22,6 +22,10 @@ function setReadyState(value: DocumentReadyState) {
   Object.defineProperty(document, 'readyState', { configurable: true, value })
 }
 
+function enableProduction() {
+  vi.stubEnv('PROD', true)
+}
+
 afterEach(() => {
   if (serviceWorkerDescriptor) {
     Object.defineProperty(navigator, 'serviceWorker', serviceWorkerDescriptor)
@@ -38,11 +42,25 @@ afterEach(() => {
   } else {
     Reflect.deleteProperty(document, 'readyState')
   }
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
 
 describe('registerServiceWorker', () => {
+  it('does nothing outside a production build', () => {
+    vi.stubEnv('PROD', false)
+    const register = vi.fn()
+    setServiceWorker({ register, controller: {} })
+    setSecureContext(true)
+    setReadyState('complete')
+
+    registerServiceWorker()
+
+    expect(register).not.toHaveBeenCalled()
+  })
+
   it('does nothing when the browser has no service worker support', () => {
+    enableProduction()
     setServiceWorker(undefined)
     const addEventListener = vi.spyOn(window, 'addEventListener')
 
@@ -51,6 +69,7 @@ describe('registerServiceWorker', () => {
   })
 
   it('does nothing in an insecure context', () => {
+    enableProduction()
     const register = vi.fn()
     setServiceWorker({ register, controller: {} })
     setSecureContext(false)
@@ -62,6 +81,7 @@ describe('registerServiceWorker', () => {
   })
 
   it('registers the shell worker from a secure context', async () => {
+    enableProduction()
     const registration = {
       waiting: null,
       installing: null,
@@ -78,6 +98,7 @@ describe('registerServiceWorker', () => {
   })
 
   it('prompts for a waiting update and activates it on Reload', async () => {
+    enableProduction()
     const waiting = { postMessage: vi.fn() }
     const registration = {
       waiting,
