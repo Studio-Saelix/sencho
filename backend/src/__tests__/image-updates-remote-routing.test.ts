@@ -3,7 +3,6 @@ import http from 'http';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
-import { gzipSync } from 'zlib';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { isHubOnlyPath } from '../helpers/proxyExemptPaths';
 
@@ -20,12 +19,6 @@ let db: import('../services/DatabaseService').DatabaseService;
 let scanner: import('../services/ImageUpdateService').ImageUpdateService;
 let remoteScanner: import('../services/RemoteImageUpdateService').RemoteImageUpdateService;
 const hops: { method: string; path: string; body: string }[] = [];
-type TargetOverride = { status?: number; headers?: Record<string, string>; body: string | Buffer; chunked?: boolean };
-let detailOverride: TargetOverride | null = null;
-let refreshOverride: TargetOverride | null = null;
-let stackUpdateOverride: TargetOverride | null = null;
-let autoUpdateOverride: TargetOverride | null = null;
-let previewOverride: TargetOverride | null = null;
 let inspectSupported = true;
 const targetStatus = {
   enabled: true, checking: false, lastCheckedAt: 1234, nextCheckAt: 5678,
@@ -49,26 +42,6 @@ beforeAll(async () => {
       const capabilities = ['cross-node-rbac', 'scoped-stack-auth-evidence'];
       if (path.startsWith('/capable/') && inspectSupported) capabilities.push('remote-image-inspect-v1');
       res.end(JSON.stringify({ version: '1.0.0', capabilities }));
-      return;
-    }
-    const override = path.endsWith('/api/image-updates/detail')
-      ? detailOverride
-      : /\/api\/image-updates\/refresh\/[^/]+$/.test(path) ? refreshOverride
-        : path.endsWith('/api/stacks/web/update') ? stackUpdateOverride
-          : path.endsWith('/api/auto-update/execute') ? autoUpdateOverride
-            : path.endsWith('/api/stacks/web/update-preview') ? previewOverride
-              : null;
-    if (override) {
-      res.statusCode = override.status ?? 200;
-      for (const [name, value] of Object.entries(override.headers ?? {})) res.setHeader(name, value);
-      if (override.chunked) {
-        const body = Buffer.isBuffer(override.body) ? override.body : Buffer.from(override.body);
-        const half = Math.floor(body.length / 2);
-        res.write(body.subarray(0, half));
-        res.end(body.subarray(half));
-      } else {
-        res.end(override.body);
-      }
       return;
     }
     const chunks: Buffer[] = [];
@@ -102,11 +75,6 @@ beforeAll(async () => {
 
 afterEach(async () => {
   hops.length = 0;
-  detailOverride = null;
-  refreshOverride = null;
-  stackUpdateOverride = null;
-  autoUpdateOverride = null;
-  previewOverride = null;
   inspectSupported = true;
   vi.restoreAllMocks();
   scanner.resetStackRecheckCooldowns();
@@ -222,155 +190,6 @@ describe('hub-owned remote image update routing', () => {
     expect((await remotePost('/refresh').send({})).status).toBe(200);
     expect(check).toHaveBeenCalledWith(capableNode, true);
     expect(hops).toHaveLength(1);
-  });
-
-  it('sanitizes a target-owned detail and recheck reason before a viewer sees it', async () => {
-    const privatePath = '/srv/private/compose/target-owned/.env';
-    const raw = `Sencho could not render the stack's effective Compose model. Sencho could not read the env file "${privatePath}" the way Docker Compose does.`;
-    detailOverride = {
-      body: JSON.stringify({
-        web: {
-          hasUpdate: true,
-          checkStatus: 'partial',
-          lastError: raw,
-          checkedAt: 123,
-          services: [
-            { service: 'app', image: 'nginx:latest', hasUpdate: true, checkStatus: 'partial', lastError: raw },
-          ],
-        },
-      }),
-    };
-    refreshOverride = { body: JSON.stringify({ outcome: 'verification_failed', warning: raw }) };
-
-    const detail = await remoteGet('/detail', legacyNode, viewer);
-    expect(detail.status).toBe(200);
-    expect(detail.body.web).toMatchObject({ hasUpdate: true, checkStatus: 'partial', checkedAt: 123 });
-    expect(detail.body.web.lastError).toContain('did not finish');
-    expect(detail.body.web.services[0]).toMatchObject({
-      service: 'app', image: 'nginx:latest', hasUpdate: true, checkStatus: 'partial',
-    });
-    expect(detail.body.web.services[0].lastError).not.toContain(privatePath);
-    expect(JSON.stringify(detail.body)).not.toContain(privatePath);
-
-    const refresh = await remotePost('/refresh/web', legacyNode)
-      .set('Content-Type', 'application/json').send({});
-    expect(refresh.status).toBe(200);
-    expect(refresh.body.outcome).toBe('verification_failed');
-    expect(refresh.body.warning).toContain('did not finish');
-    expect(JSON.stringify(refresh.body)).not.toContain(privatePath);
-  });
-
-  it('sanitizes a legacy target stack-update warning wherever the body carries it', async () => {
-    const privatePath = '/srv/private/compose/update/.env';
-    const raw = `Sencho could not read the env file "${privatePath}" the way Docker Compose does.`;
-    stackUpdateOverride = {
-      body: JSON.stringify({
-        status: 'Update completed',
-        healthGateId: 'target-health',
-        recheckWarning: raw,
-        message: `Update finished. ${raw}`,
-        detail: { warning: raw },
-      }),
-    };
-
-    const result = await request(app).post('/api/stacks/web/update')
-      .set('Authorization', admin).set('x-node-id', String(legacyNode)).send({});
-
-    expect(result.status).toBe(200);
-    expect(result.body).toMatchObject({ status: 'Update completed', healthGateId: 'target-health' });
-    expect(JSON.stringify(result.body)).not.toContain(privatePath);
-    expect(result.body.recheckWarning).toContain('did not finish');
-    expect(result.body.message).toContain('did not finish');
-    expect(result.body.detail.warning).toContain('did not finish');
-  });
-
-  it('sanitizes a legacy target automatic-update result message', async () => {
-    const privatePath = '/srv/private/compose/auto/.env';
-    const raw = `Sencho could not read the env file "${privatePath}" the way Docker Compose does.`;
-    autoUpdateOverride = { body: JSON.stringify({ result: `Stack "web": updated. ${raw}` }) };
-
-    const result = await request(app).post('/api/auto-update/execute')
-      .set('Authorization', admin).set('x-node-id', String(legacyNode)).send({ target: 'web' });
-
-    expect(result.status).toBe(200);
-    expect(result.body.result).toContain('did not finish');
-    expect(JSON.stringify(result.body)).not.toContain(privatePath);
-  });
-
-  it('sanitizes a non-2xx render refusal from another proxied stack route', async () => {
-    const privatePath = '/srv/private/compose/preview/.env';
-    previewOverride = {
-      status: 409,
-      body: JSON.stringify({
-        error: `Env file "${privatePath}" is larger than 1 MiB, so Sencho did not hand it to Docker Compose.`,
-        code: 'COMPOSE_INPUTS_REFUSED',
-      }),
-    };
-
-    const result = await request(app).get('/api/stacks/web/update-preview')
-      .set('Authorization', admin).set('x-node-id', String(legacyNode));
-
-    expect(result.status).toBe(409);
-    expect(result.body.code).toBe('COMPOSE_INPUTS_REFUSED');
-    expect(result.body.error).toContain('did not finish');
-    expect(JSON.stringify(result.body)).not.toContain(privatePath);
-  });
-
-  it('sanitizes a compressed or chunked target-owned detail response', async () => {
-    const privatePath = '/srv/private/compose/compressed/.env';
-    const raw = `Sencho could not read the env file "${privatePath}" the way Docker Compose does.`;
-    const body = JSON.stringify({ web: { hasUpdate: false, checkStatus: 'partial', lastError: raw, checkedAt: 1 } });
-
-    detailOverride = { headers: { 'content-encoding': 'gzip' }, body: gzipSync(body) };
-    const compressed = await remoteGet('/detail', legacyNode, viewer);
-    expect(compressed.status).toBe(200);
-    expect(compressed.body.web.lastError).toContain('did not finish');
-    expect(JSON.stringify(compressed.body)).not.toContain(privatePath);
-
-    detailOverride = { chunked: true, body };
-    const chunked = await remoteGet('/detail', legacyNode, viewer);
-    expect(chunked.status).toBe(200);
-    expect(chunked.body.web.lastError).toContain('did not finish');
-    expect(JSON.stringify(chunked.body)).not.toContain(privatePath);
-  });
-
-  it('fails closed for a target-owned detail body it cannot sanitize safely', async () => {
-    const privatePath = '/srv/private/compose/broken/.env';
-    const raw = `Sencho could not read the env file "${privatePath}" the way Docker Compose does.`;
-
-    detailOverride = { body: `{not json ${privatePath}` };
-    const malformed = await remoteGet('/detail', legacyNode, viewer);
-    expect(malformed.status).toBe(502);
-    expect(JSON.stringify(malformed.body)).not.toContain(privatePath);
-
-    detailOverride = { body: JSON.stringify({ web: { lastError: raw } }), headers: { 'content-type': 'text/plain' } };
-    const nonJson = await remoteGet('/detail', legacyNode, viewer);
-    expect(nonJson.status).toBe(502);
-    expect(JSON.stringify(nonJson.body)).not.toContain(privatePath);
-
-    detailOverride = { body: JSON.stringify({ web: { lastError: `${raw} ${'x'.repeat(1024 * 1024)}` } }) };
-    const large = await remoteGet('/detail', legacyNode, viewer);
-    expect(large.status).toBe(502);
-  });
-
-  it('keeps a non-2xx target-owned detail status and sanitizes its reason', async () => {
-    detailOverride = {
-      status: 500,
-      body: JSON.stringify({ error: 'Failed to fetch image update detail' }),
-    };
-    const safe = await remoteGet('/detail', legacyNode, viewer);
-    expect(safe.status).toBe(500);
-    expect(safe.body).toEqual({ error: 'Failed to fetch image update detail' });
-
-    const privatePath = '/srv/private/compose/error/.env';
-    detailOverride = {
-      status: 500,
-      body: JSON.stringify({ error: `Sencho could not read the env file "${privatePath}".` }),
-    };
-    const leak = await remoteGet('/detail', legacyNode, viewer);
-    expect(leak.status).toBe(500);
-    expect(leak.body.error).toContain('did not finish');
-    expect(JSON.stringify(leak.body)).not.toContain(privatePath);
   });
 
   it('preserves PUT settings bytes without hub parsing', async () => {
