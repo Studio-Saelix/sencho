@@ -22,6 +22,23 @@ export class DeploySpecRefusedError extends Error {
 }
 
 /**
+ * A project env-file selection the spawn sink refuses before any `docker compose`
+ * run: the stored name is not stack-local, escapes the stack or its authorized
+ * area, no longer exists, or is not a regular file. The selection was valid when
+ * it was saved and the file later changed, so this is a property of the stack,
+ * not a server fault. Read-only callers degrade; deploy paths keep refusing.
+ */
+export class ProjectEnvFileRefusedError extends Error {
+  readonly code?: 'NOT_A_FILE';
+
+  constructor(message: string, code?: 'NOT_A_FILE') {
+    super(message);
+    this.name = 'ProjectEnvFileRefusedError';
+    this.code = code;
+  }
+}
+
+/**
  * Build the `docker compose` global-flag prefix (`-f` per file, `-p <project>`,
  * `--project-directory`) for a stack's authored multi-file deploy spec.
  *
@@ -102,11 +119,11 @@ async function readClaimedAreaEnv(
 ): Promise<string[]> {
   const root = path.resolve(areaRoot);
   if (!envPath.startsWith(root + path.sep)) {
-    throw new Error(`Project env file path escapes stack directory for stack "${stackName}": ".env"`);
+    throw new ProjectEnvFileRefusedError(`Project env file path escapes stack directory for stack "${stackName}": ".env"`);
   }
   const relative = path.relative(root, envPath);
   if (relative === '' || path.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${path.sep}`)) {
-    throw new Error(`Project env file path escapes stack directory for stack "${stackName}": ".env"`);
+    throw new ProjectEnvFileRefusedError(`Project env file path escapes stack directory for stack "${stackName}": ".env"`);
   }
   try {
     await fsPromises.access(envPath);
@@ -124,9 +141,17 @@ async function readClaimedAreaEnv(
     throw err;
   }
   if (path.resolve(realRoot, relative) !== realEnvPath) {
-    throw new Error(`Stack root .env for stack "${stackName}" resolves outside the stack directory.`);
+    throw new ProjectEnvFileRefusedError(`Stack root .env for stack "${stackName}" resolves outside the stack directory.`);
   }
-  const stat = await fsPromises.stat(realEnvPath);
+  let stat;
+  try {
+    stat = await fsPromises.stat(realEnvPath);
+  } catch (err) {
+    // The optional area .env was removed after realpath, so it is absent, not a
+    // reason to fail the render.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
   if (!stat.isFile()) {
     throw notRegularEnvFileError(`Stack root .env for stack "${stackName}" is not a regular file.`);
   }
@@ -135,11 +160,11 @@ async function readClaimedAreaEnv(
 
 function rejectBadProjectEnvName(stackName: string, file: string): void {
   if (!file || !isValidRelativeStackPath(file)) {
-    throw new Error(`Invalid project env file path for stack "${stackName}": "${file}"`);
+    throw new ProjectEnvFileRefusedError(`Invalid project env file path for stack "${stackName}": "${file}"`);
   }
   // Project env files live at the stack root, matching Compose auto-discovery.
   if (file.includes('/') || file.includes('\\')) {
-    throw new Error(
+    throw new ProjectEnvFileRefusedError(
       `Project env file "${file}" for stack "${stackName}" must be at the stack root. ` +
       `Update the project env file selection in the Environment tab.`
     );
@@ -147,15 +172,23 @@ function rejectBadProjectEnvName(stackName: string, file: string): void {
 }
 
 /** Refusal for a configured env file that exists but is not a regular file. */
-function notRegularEnvFileError(message: string): Error & { code: 'NOT_A_FILE' } {
-  return Object.assign(new Error(message), { code: 'NOT_A_FILE' as const });
+function notRegularEnvFileError(message: string): ProjectEnvFileRefusedError {
+  return new ProjectEnvFileRefusedError(message, 'NOT_A_FILE');
 }
 
 /** Refusal for a configured env file that resolves outside its authorized tree. */
-function envResolvesOutsideError(stackName: string, file: string): Error {
-  return new Error(
+function envResolvesOutsideError(stackName: string, file: string): ProjectEnvFileRefusedError {
+  return new ProjectEnvFileRefusedError(
     `Project env file "${file}" for stack "${stackName}" resolves outside the stack directory. ` +
     `Update the project env file selection in the Environment tab.`
+  );
+}
+
+/** Refusal for a configured env file that is no longer present during validation. */
+function missingProjectEnvFileError(stackName: string, file: string): ProjectEnvFileRefusedError {
+  return new ProjectEnvFileRefusedError(
+    `Project env file "${file}" configured for stack "${stackName}" is missing. ` +
+    `Restore the file or update the project env file selection in the Environment tab.`
   );
 }
 
@@ -233,7 +266,7 @@ export async function authoredComposeEnvFileArgs(
       else if (override.startsWith(managedRoot + path.sep)) overrideRoot = managedRoot;
       else if (override !== liveDir && !override.startsWith(liveDir + path.sep)) {
         const file = configuredFiles[0] ?? '';
-        throw new Error(`Project env file path escapes stack directory for stack "${stackName}": "${file}"`);
+        throw new ProjectEnvFileRefusedError(`Project env file path escapes stack directory for stack "${stackName}": "${file}"`);
       }
     }
 
@@ -263,7 +296,7 @@ export async function authoredComposeEnvFileArgs(
       // git-managed is checked against that area root. CodeQL still treats a
       // check against only a directory that embeds stackName as tainted.
       if (!envPath.startsWith(allowedRoot + path.sep)) {
-        throw new Error(`Project env file path escapes stack directory for stack "${stackName}": "${file}"`);
+        throw new ProjectEnvFileRefusedError(`Project env file path escapes stack directory for stack "${stackName}": "${file}"`);
       }
       let realEnvPath: string;
       try {
@@ -271,10 +304,7 @@ export async function authoredComposeEnvFileArgs(
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
           if (missingMode === 'skip') continue;
-          throw new Error(
-            `Project env file "${file}" configured for stack "${stackName}" is missing. ` +
-            `Restore the file or update the project env file selection in the Environment tab.`
-          );
+          throw missingProjectEnvFileError(stackName, file);
         }
         throw err;
       }
@@ -294,7 +324,19 @@ export async function authoredComposeEnvFileArgs(
           throw envResolvesOutsideError(stackName, file);
         }
       }
-      const stat = await fsPromises.stat(realEnvPath);
+      let stat;
+      try {
+        stat = await fsPromises.stat(realEnvPath);
+      } catch (err) {
+        // realpath resolved, then the selected file or one of its parents
+        // disappeared before the type check. That is the same stack property as
+        // a file already missing at realpath time, not a server fault.
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (missingMode === 'skip') continue;
+          throw missingProjectEnvFileError(stackName, file);
+        }
+        throw err;
+      }
       if (!stat.isFile()) {
         throw notRegularEnvFileError(
           `Project env file "${file}" configured for stack "${stackName}" is not a regular file. ` +
@@ -335,7 +377,7 @@ export async function authoredComposeEnvFileArgs(
     const liveDir = path.resolve(baseResolved, stackName);
     const onLiveStack = stackDir === liveDir || stackDir.startsWith(liveDir + path.sep);
     if (!onLiveStack || !stackDir.startsWith(baseResolved + path.sep)) {
-      throw new Error(`Project env file path escapes stack directory for stack "${stackName}": ".env"`);
+      throw new ProjectEnvFileRefusedError(`Project env file path escapes stack directory for stack "${stackName}": ".env"`);
     }
   } else if (!stackDir.startsWith(baseResolved + path.sep)) {
     return [];
@@ -805,10 +847,10 @@ export async function candidateValidationEnvFileArgs(opts: {
         await fsPromises.access(candidateEnv);
         const stat = await fsPromises.lstat(candidateEnv);
         if (stat.isSymbolicLink()) {
-          throw new Error(`Stack root .env for stack "${opts.stackName}" resolves outside the stack directory.`);
+          throw new ProjectEnvFileRefusedError(`Stack root .env for stack "${opts.stackName}" resolves outside the stack directory.`);
         }
         if (!stat.isFile()) {
-          throw new Error(`Stack root .env for stack "${opts.stackName}" is not a regular file.`);
+          throw new ProjectEnvFileRefusedError(`Stack root .env for stack "${opts.stackName}" is not a regular file.`, 'NOT_A_FILE');
         }
         return ['--env-file', candidateEnv];
       }

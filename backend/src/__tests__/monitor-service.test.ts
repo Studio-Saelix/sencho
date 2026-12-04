@@ -656,7 +656,9 @@ describe('MonitorService - nested host (Docker and kernel disagree)', () => {
       const messages = warn.mock.calls.map((call) => String(call[0]));
       expect(messages.filter((m) => m.includes('Host CPU usage is not visible'))).toHaveLength(1);
       expect(messages.filter((m) => m.includes('Host memory usage is not visible'))).toHaveLength(1);
-      expect(messages.some((m) => m.includes('/sys/fs/cgroup at /host/sys/fs/cgroup'))).toBe(true);
+      // The warning names the configured root, not the default mount.
+      expect(messages.some((m) => m.includes('at /nonexistent/monitor-cgroup'))).toBe(true);
+      expect(messages.some((m) => m.includes('at /host/sys/fs/cgroup'))).toBe(false);
     } finally {
       warn.mockRestore();
     }

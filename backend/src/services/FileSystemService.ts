@@ -554,16 +554,26 @@ export class FileSystemService {
     if (!resolvedDir.startsWith(baseResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes compose directory'), { code: 'INVALID_PATH' });
     }
+    let unreadable: unknown = null;
     for (const file of COMPOSE_ROOT_FILENAMES) {
       try {
         await fsPromises.access(path.join(resolvedDir, file));
         return true;
-      } catch {
-        // continue
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        // Only a missing name proves the file is absent. A permission, I/O or
+        // loop error proves nothing, so it is not allowed to read as absence.
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') unreadable ??= err;
       }
     }
     const refusal = await this.composeFenceRefusal(resolvedDir);
     if (refusal) throw refusal;
+    if (unreadable) {
+      throw Object.assign(
+        new Error(`Could not read the compose files of ${path.basename(resolvedDir)}`),
+        { code: 'STACK_UNREADABLE', cause: unreadable },
+      );
+    }
     return false;
   }
 
@@ -799,7 +809,7 @@ export class FileSystemService {
     return null;
   }
 
-  private async listStacksRaw(): Promise<string[]> {
+  private async listStacksRaw(strict = false): Promise<string[]> {
     const items = await fsPromises.readdir(this.baseDir, { withFileTypes: true });
     const stackNames: string[] = [];
 
@@ -811,7 +821,16 @@ export class FileSystemService {
       try {
         if (await this.hasComposeFile(stackDir)) stackNames.push(item.name);
       } catch (err) {
-        if (!isDataRestoreFenceError(err)) throw err;
+        if (!isDataRestoreFenceError(err)) {
+          // The non-strict listing keeps serving the stacks it could read. The
+          // strict listing must not turn one unreadable directory into a shorter
+          // list: recovery treats that list as the complete dependent set.
+          if (!strict && (err as NodeJS.ErrnoException).code === 'STACK_UNREADABLE') {
+            console.warn('Could not read a stack directory while listing stacks:', sanitizeForLog((err as Error).message));
+            continue;
+          }
+          throw err;
+        }
         // A stack whose compose file is mid-swap under a data restore is still
         // a stack: dropping it would read as deleted to every consumer (the
         // sidebar, the scan reconcile that purges a missing stack's rows). A
@@ -867,7 +886,7 @@ export class FileSystemService {
    * failure must never look like every stack disappeared.
    */
   async getStacksStrict(): Promise<string[]> {
-    return this.listStacksRaw();
+    return this.listStacksRaw(true);
   }
 
   /**

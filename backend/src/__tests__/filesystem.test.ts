@@ -140,6 +140,26 @@ describe('FileSystemService.getStacks', () => {
     expect(warning).toContain('EACCES: permission denied');
     expect(warning).not.toContain('host free memory');
   });
+
+  it('does not read an unreadable directory probe as an absent compose file', async () => {
+    mockAccess.mockRejectedValue(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }));
+
+    await expect(service.hasComposeFile('/test/compose/blocked')).rejects.toMatchObject({ code: 'STACK_UNREADABLE' });
+  });
+
+  it('strict listing fails when one stack directory cannot be probed', async () => {
+    mockReaddir.mockResolvedValue([
+      { name: 'readable', isDirectory: () => true },
+      { name: 'blocked', isDirectory: () => true },
+    ]);
+    mockAccess.mockImplementation((target: string) => (
+      target.endsWith(path.join('readable', 'compose.yaml'))
+        ? Promise.resolve()
+        : Promise.reject(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }))
+    ));
+
+    await expect(service.getStacksStrict()).rejects.toMatchObject({ code: 'STACK_UNREADABLE' });
+  });
 });
 
 describe('FileSystemService.getOverrideFilename', () => {

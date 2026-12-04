@@ -617,6 +617,18 @@ export class RecoveryEngineService {
     authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
   }): Promise<AdmissionResult> {
     this.requireReady();
+    // A retry after a lost answer returns the work already admitted, before the
+    // live volume is described again: the first attempt may have captured it and
+    // the caller may have removed or recreated it since. Re-describing would
+    // answer invalid_request for a request that already succeeded.
+    const replay = this.operations.findReplay({
+      idempotencyKey: input.idempotencyKey,
+      kind: 'create_point',
+      actor: input.actor,
+      transport: input.transport,
+      requestDigest: input.requestDigest,
+    });
+    if (replay) return { operation: replay, replayed: true };
     const repository = this.requireActiveRepository();
     const docker = this.docker();
     const ownerNodeKey = await ownerNodeKeyFor(this.nodeId, docker);
@@ -939,6 +951,18 @@ export class RecoveryEngineService {
     authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
   }): Promise<AdmissionResult> {
     this.requireReady();
+    // A retry returns the already admitted check before the point is read again:
+    // the first attempt may have settled the point or the caller may have changed
+    // its state, and re-validating would refuse a request that already ran.
+    const replay = this.operations.findReplay({
+      idempotencyKey: input.idempotencyKey,
+      kind: 'verify_point',
+      actor: input.actor,
+      transport: input.transport,
+      requestDigest: input.requestDigest,
+      pointId: input.pointId,
+    });
+    if (replay) return { operation: replay, replayed: true };
     const point = this.points.get(input.pointId);
     const storage = point ? StorageIdentityStore.getInstance().getById(point.storageId) : null;
     // Access first: an unknown point, one in a state this cannot act on, and one
@@ -2069,13 +2093,26 @@ export class RecoveryEngineService {
     try {
       const image = await inspectHelperImage(this.docker(), configured);
       if (image.state !== 'present') {
-        const { pullHelperImage } = await import('./restic/helperImage');
         await pullHelperImage(this.docker(), configured.ref);
+        // A digest pull leaves the image untagged and unused by any container,
+        // so a dangling-image prune would remove it. Every pull, including the
+        // repository-confirm path, registers the id it just made present.
+        await this.registerHelperImage(configured.ref);
       }
       return true;
     } catch (err) {
       console.error('[Recovery] Helper image pull failed:', errorMessageForLog(err));
       return false;
+    }
+  }
+
+  /** Record the helper image id so no prune path can remove it. Best effort. */
+  private async registerHelperImage(ref: string): Promise<void> {
+    try {
+      const inspected = await this.docker().getImage(ref).inspect() as { Id?: string };
+      if (inspected.Id) SelfIdentityService.getInstance().registerRecoveryImage(inspected.Id);
+    } catch (err) {
+      console.warn('[Recovery] Could not register the pulled helper image:', errorMessageForLog(err));
     }
   }
 
