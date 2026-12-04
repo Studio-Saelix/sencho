@@ -283,7 +283,7 @@ describe('trusted evidence and count ranks', () => {
     expect(fresh.every((point, index) => byId(storage, point.id).rank === index + 1)).toBe(true);
     expect(byId(storage, skewed.id)).toMatchObject({
       decision: 'keep',
-      reasons: ['partial_capture'],
+      reasons: ['partial_capture', 'evidence_inconsistent'],
       rank: null,
     });
   });
@@ -500,6 +500,13 @@ describe('unknown and partial evidence', () => {
       completedAt: NOW - 20 * DAY,
       capture: { fileCount: 1, byteCount: 1, skippedCount: 2 },
     });
+    const partialMismatch = makePoint({
+      kind: 'path',
+      pathScope: 'uploads/held-check',
+      status: 'partial',
+      completedAt: NOW - 20 * DAY,
+      capture: { fileCount: 1, byteCount: 1, skippedCount: 2 },
+    });
     const storage = pointPlan([makeStorage([
       makeEvidence(mismatched, {
         holds: hold(mismatched.id),
@@ -514,6 +521,10 @@ describe('unknown and partial evidence', () => {
         verifications: [verified(futureMismatch, 'mismatch')],
       }),
       makeEvidence(partial, { holds: hold(partial.id) }),
+      makeEvidence(partialMismatch, {
+        holds: hold(partialMismatch.id),
+        verifications: [verified(partialMismatch, 'mismatch')],
+      }),
     ])]);
     expect(byId(storage, mismatched.id)).toMatchObject({
       decision: 'keep',
@@ -530,6 +541,10 @@ describe('unknown and partial evidence', () => {
     expect(byId(storage, partial.id)).toMatchObject({
       decision: 'keep',
       reasons: ['held', 'partial_capture'],
+    });
+    expect(byId(storage, partialMismatch.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['held', 'partial_capture', 'integrity_mismatch'],
     });
   });
 

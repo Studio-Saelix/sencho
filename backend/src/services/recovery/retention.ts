@@ -258,10 +258,15 @@ function evidenceReasons(
   if (point.status === 'pending') return ['pending_capture'];
   if (point.status === 'failed') return ['failed_capture'];
   if (point.status === 'completion_unknown') return ['completion_unknown'];
-  if (point.status === 'partial' || !isCompletePoint(point)) return ['partial_capture'];
-  if (!point.snapshotId || point.completedAt === null) return ['evidence_inconsistent'];
   const reasons: RetentionKeepReason[] = [];
-  if (point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) {
+  if (point.status === 'partial' || !isCompletePoint(point)) {
+    reasons.push('partial_capture');
+  } else if (!point.snapshotId || point.completedAt === null) {
+    // The record is missing the evidence needed to place the point in time.
+    // There is nothing further to check, so the missing record is the fact.
+    return ['evidence_inconsistent'];
+  }
+  if (point.completedAt !== null && point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) {
     reasons.push('evidence_inconsistent');
   }
   // A verification that exists and is not "verified" is evidence the point may
