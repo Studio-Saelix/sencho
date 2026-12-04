@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'http';
 import type { Readable } from 'stream';
 import type { Request, Response } from 'express';
 import { createBrotliDecompress, createGunzip, createInflate } from 'zlib';
-import { clientSafeLastError } from '../helpers/clientSafeReason';
+import { clientSafeLastError, clientSafeText } from '../helpers/clientSafeReason';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
 
@@ -97,6 +97,27 @@ function sanitizeRecheckResult(payload: unknown): void {
 }
 
 /**
+ * Sanitize every string in a body whose contract is variable: a stack update
+ * can embed the recheck warning in `message`, `detail` or another field, and an
+ * error body can carry a render refusal in `error`.
+ */
+function sanitizeAllStrings(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const entry = value[i];
+      if (typeof entry === 'string') value[i] = clientSafeText(entry);
+      else sanitizeAllStrings(entry);
+    }
+    return;
+  }
+  if (!isRecord(value)) return;
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string') value[key] = clientSafeText(entry);
+    else sanitizeAllStrings(entry);
+  }
+}
+
+/**
  * Buffer a target-owned detail or recheck response, sanitize every reason field
  * a viewer can read, and forward the same status and fields. Any body this hop
  * cannot parse safely is answered with a fixed 502 rather than passed through.
@@ -105,16 +126,19 @@ export async function handleImageUpdateReasonResponse(
   upstream: IncomingMessage,
   req: Request,
   res: Response,
-  kind: 'detail' | 'refresh',
+  kind: 'detail' | 'refresh' | 'stack-update' | 'stack-error',
 ): Promise<void> {
   const abort = () => { upstream.destroy(); };
   res.once('close', abort);
   try {
     const status = upstream.statusCode ?? 502;
     const body = await readJsonResponse(upstream);
-    if (status >= 200 && status < 300) {
-      if (kind === 'detail') sanitizeDetailMap(body);
-      else sanitizeRecheckResult(body);
+    if (kind === 'stack-update' || kind === 'stack-error' || status < 200 || status >= 300) {
+      sanitizeAllStrings(body);
+    } else if (kind === 'detail') {
+      sanitizeDetailMap(body);
+    } else {
+      sanitizeRecheckResult(body);
     }
     if (res.destroyed) return;
     for (const [name, value] of Object.entries(upstream.headers)) {

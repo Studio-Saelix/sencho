@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CLIENT_SAFE_LAST_ERROR, clientSafeLastError } from '../helpers/clientSafeReason';
+import { CLIENT_SAFE_LAST_ERROR, clientSafeLastError, clientSafeText } from '../helpers/clientSafeReason';
 
 describe('clientSafeLastError', () => {
   it.each([
@@ -17,6 +17,13 @@ describe('clientSafeLastError', () => {
   it('leaves ordinary slash-leading request text alone', () => {
     const value = 'Registry GET /v2/library/nginx/manifests/latest failed: 401';
     expect(clientSafeLastError(value)).toBe(value);
+  });
+
+  it('applies the same rule to an arbitrary message string', () => {
+    expect(clientSafeText('Update completed')).toBe('Update completed');
+    expect(clientSafeText('   ')).toBe('   ');
+    expect(clientSafeText('Update finished. /srv/private/compose/update/.env'))
+      .toBe(CLIENT_SAFE_LAST_ERROR);
   });
 
   it('leaves a bounded safe reason unchanged and trims it', () => {

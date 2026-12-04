@@ -608,7 +608,11 @@ export function createRemoteProxyMiddleware(): RequestHandler {
         ...sharedOn,
         proxyRes: (upstream, req, res) => {
           sharedOn.proxyRes?.(upstream, req, res);
-          const kind = req.method === 'POST' ? 'refresh' : 'detail';
+          const kind = req.method === 'GET'
+            ? 'detail'
+            : req.method === 'POST' && /^\/image-updates\/refresh\/[^/]+\/?$/i.test(req.path)
+              ? 'refresh'
+              : 'stack-update';
           void handleImageUpdateReasonResponse(upstream, req, res, kind);
         },
       },
@@ -616,6 +620,35 @@ export function createRemoteProxyMiddleware(): RequestHandler {
   const reasonProxy = createReasonProxy();
   const safeHttpReasonProxy = createReasonProxy(safeHttpAgent);
   const safeHttpsReasonProxy = createReasonProxy(safeHttpsAgent);
+
+  // Every other proxied stack response keeps streaming on success. Only an
+  // error body is buffered, because a target's render refusal can quote a host
+  // path in its error text.
+  const createStackErrorProxy = (agent?: typeof safeHttpAgent | typeof safeHttpsAgent) =>
+    createProxyMiddleware<Request, Response>({
+      ...baseOptions, ...(agent ? { agent } : {}), selfHandleResponse: true,
+      on: {
+        ...sharedOn,
+        proxyRes: (upstream, req, res) => {
+          sharedOn.proxyRes?.(upstream, req, res);
+          const status = upstream.statusCode ?? 502;
+          if (status < 400) {
+            for (const [name, value] of Object.entries(upstream.headers)) {
+              if (value !== undefined) res.setHeader(name, value);
+            }
+            res.statusCode = status;
+            upstream.on('error', () => { if (!res.destroyed) res.destroy(); });
+            res.once('close', () => upstream.destroy());
+            upstream.pipe(res);
+            return;
+          }
+          void handleImageUpdateReasonResponse(upstream, req, res, 'stack-error');
+        },
+      },
+    });
+  const stackErrorProxy = createStackErrorProxy();
+  const safeHttpStackErrorProxy = createStackErrorProxy(safeHttpAgent);
+  const safeHttpsStackErrorProxy = createStackErrorProxy(safeHttpsAgent);
 
   /**
    * The identity hop: buffers the response so node ids inside it can be
@@ -1357,11 +1390,20 @@ export function createRemoteProxyMiddleware(): RequestHandler {
       }
       const reasonDetailRead = req.method === 'GET' && /^\/image-updates\/detail\/?$/i.test(req.path);
       const reasonStackRefresh = req.method === 'POST' && /^\/image-updates\/refresh\/[^/]+\/?$/i.test(req.path);
-      if (reasonDetailRead || reasonStackRefresh) {
+      const reasonStackUpdate = req.method === 'POST' && /^\/stacks\/[^/]+\/update\/?$/i.test(req.path);
+      const reasonAutoUpdate = req.method === 'POST' && /^\/auto-update\/execute\/?$/i.test(req.path);
+      if (reasonDetailRead || reasonStackRefresh || reasonStackUpdate || reasonAutoUpdate) {
         const selectedReasonProxy = node.mode === 'pilot_agent'
           ? reasonProxy
           : target.apiUrl.startsWith('https:') ? safeHttpsReasonProxy : safeHttpReasonProxy;
         selectedReasonProxy(req, res, next);
+        return;
+      }
+      if (/^\/stacks(?:\/|$)/i.test(req.path)) {
+        const selectedStackErrorProxy = node.mode === 'pilot_agent'
+          ? stackErrorProxy
+          : target.apiUrl.startsWith('https:') ? safeHttpsStackErrorProxy : safeHttpStackErrorProxy;
+        selectedStackErrorProxy(req, res, next);
         return;
       }
       const selectedProxy = node.mode === 'pilot_agent'

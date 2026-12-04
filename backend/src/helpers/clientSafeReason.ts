@@ -40,3 +40,13 @@ export function clientSafeLastError(value: string | null | undefined): string | 
     }
     return trimmed;
 }
+
+/**
+ * The same rule for an arbitrary client-visible string, such as a warning
+ * embedded in a message field. Safe text is returned trimmed; empty text is
+ * kept as it was.
+ */
+export function clientSafeText(value: string): string {
+    if (value.trim() === '') return value;
+    return clientSafeLastError(value) ?? value;
+}
