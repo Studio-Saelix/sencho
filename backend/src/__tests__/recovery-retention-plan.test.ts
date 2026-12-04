@@ -231,6 +231,10 @@ describe('age and count boundaries', () => {
       decision: 'remove',
       reasons: ['over_age_limit', 'over_count_limit'],
     });
+    // A held point still takes a rank, so a hold cannot let the retained set
+    // grow by leaving its slot out of the count.
+    expect(byId(storage, held.id).rank!).toBeGreaterThan(PATH_POINT_MAX_COUNT);
+    expect(byId(storage, referenced.id).rank!).toBeGreaterThan(PATH_POINT_MAX_COUNT);
     expect(storage.points.filter((entry) => entry.decision === 'keep')).toHaveLength(PATH_POINT_MAX_COUNT + 2);
   });
 });
@@ -422,11 +426,16 @@ describe('repository and determinism', () => {
       makeEvidence(second),
       makeEvidence(third),
     ], { storageKey: 'a' });
+    const oneReversed = makeStorage([
+      makeEvidence(third),
+      makeEvidence(second),
+      makeEvidence(first),
+    ], { storageKey: 'a' });
     const two = makeStorage([
       makeEvidence(makePoint({ completedAt: NOW - 5 * DAY })),
     ], { storageKey: 'b' });
     const forward = plan([one, two]);
-    const backward = plan([two, one]);
+    const backward = plan([two, oneReversed]);
     expect(forward).toEqual(backward);
     expect(forward.storages.map((storage) => storage.storageKey)).toEqual(['a', 'b']);
   });
@@ -436,14 +445,53 @@ describe('repository and determinism', () => {
       id: `tie-${String(index).padStart(2, '0')}`,
       completedAt: NOW - 40 * DAY,
     }));
+    // Reverse the input: with equal completion times a stable sort would keep
+    // the arrival order and pick tie-10 as newest, so this proves the explicit
+    // id tie-break instead of relying on how the rows happened to arrive.
     const storage = pointPlan([makeStorage(
-      points.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+      [...points].reverse().map((point) => makeEvidence(point, { verifications: [verified(point)] })),
     )]);
     const last = byId(storage, 'tie-10');
     expect(last.decision).toBe('remove');
     expect(last.reasons).toContain('over_count_limit');
     // The newest by tie-break is the last-good root, and it is held.
     expect(byId(storage, 'tie-00').reasons).toEqual(['last_verified_good_root']);
+  });
+
+  it('gives every point a decision and a reason, and never mixes a protective fact into a removal', () => {
+    const freshRoot = makePoint({ completedAt: NOW - DAY });
+    const oldRoot = makePoint({ completedAt: NOW - 40 * DAY });
+    const oldPath = makePoint({ kind: 'path', pathScope: 'uploads/old', completedAt: NOW - 20 * DAY });
+    const held = makePoint({ kind: 'path', pathScope: 'uploads/held', completedAt: NOW - 20 * DAY });
+    const result = plan([makeStorage([
+      makeEvidence(freshRoot, { verifications: [verified(freshRoot)] }),
+      makeEvidence(oldRoot, { verifications: [verified(oldRoot)] }),
+      makeEvidence(oldPath),
+      makeEvidence(held, {
+        holds: [{ pointId: held.id, holderKind: 'operator', holderRef: 'keep', createdAt: NOW }],
+      }),
+    ])]);
+    const evaluated = result.storages.flatMap((storage) => storage.points);
+    for (const entry of evaluated) {
+      expect(entry.reasons.length).toBeGreaterThan(0);
+      const removalFacts = entry.reasons.filter(
+        (reason) => reason === 'over_age_limit' || reason === 'over_count_limit',
+      );
+      expect(entry.decision).toBe(removalFacts.length > 0 ? 'remove' : 'keep');
+      if (entry.decision === 'remove') {
+        expect(entry.reasons.every(
+          (reason) => reason === 'over_age_limit' || reason === 'over_count_limit',
+        )).toBe(true);
+      }
+    }
+    expect(result.summary).toEqual({
+      storageCount: 1,
+      pointCount: 4,
+      keep: 2,
+      remove: 2,
+      held: 1,
+      lastVerifiedGoodRoot: 1,
+    });
   });
 });
 
@@ -453,6 +501,8 @@ let tmpDir: string;
 let app: import('express').Express;
 let adminCookie: string;
 let viewerCookie: string;
+let nodeAdminCookie: string;
+let deployerCookie: string;
 let points: typeof import('../services/recovery/recoveryPoints');
 let repos: typeof import('../services/recovery/repositories');
 let identities: typeof import('../services/recovery/storageIdentity');
@@ -461,6 +511,10 @@ let recoveryDbModule: typeof import('../services/recovery/recoveryDb');
 
 const VIEWER = 'viewer-retention';
 const VIEWER_PASS = 'viewer-retention-pass';
+const NODE_ADMIN = 'node-admin-retention';
+const NODE_ADMIN_PASS = 'node-admin-retention-pass';
+const DEPLOYER = 'deployer-retention';
+const DEPLOYER_PASS = 'deployer-retention-pass';
 const ENGINE = 'docker-engine:retention-test';
 
 let fixture = 0;
@@ -544,20 +598,94 @@ beforeAll(async () => {
 
   const bcrypt = (await import('bcrypt')).default;
   const { DatabaseService } = await import('../services/DatabaseService');
-  DatabaseService.getInstance().addUser({
+  const database = DatabaseService.getInstance();
+  database.addUser({
     username: VIEWER,
     password_hash: await bcrypt.hash(VIEWER_PASS, 1),
     role: 'viewer',
   });
-  const login = await request(app).post('/api/auth/login').send({ username: VIEWER, password: VIEWER_PASS });
-  const cookies = login.headers['set-cookie'] as unknown as string[] | undefined;
-  viewerCookie = Array.isArray(cookies) ? cookies[0] : String(login.headers['set-cookie']);
-  expect(viewerCookie).toBeTruthy();
+  database.addUser({
+    username: NODE_ADMIN,
+    password_hash: await bcrypt.hash(NODE_ADMIN_PASS, 1),
+    role: 'node-admin',
+  });
+  database.addUser({
+    username: DEPLOYER,
+    password_hash: await bcrypt.hash(DEPLOYER_PASS, 1),
+    role: 'deployer',
+  });
+  const login = async (username: string, password: string) => {
+    const response = await request(app).post('/api/auth/login').send({ username, password });
+    const cookies = response.headers['set-cookie'] as unknown as string[] | undefined;
+    const cookie = Array.isArray(cookies) ? cookies[0] : String(response.headers['set-cookie']);
+    expect(cookie).toBeTruthy();
+    return cookie;
+  };
+  viewerCookie = await login(VIEWER, VIEWER_PASS);
+  nodeAdminCookie = await login(NODE_ADMIN, NODE_ADMIN_PASS);
+  deployerCookie = await login(DEPLOYER, DEPLOYER_PASS);
 });
 
 afterAll(() => cleanupTestDb(tmpDir));
 
 describe('stored evidence', () => {
+  it('reads one snapshot, so a hold committed between the point and hold reads is a later fact', async () => {
+    const repo = await createRepository(`retention_snapshot_repo_${++fixture}`);
+    repos.RecoveryRepositoryStore.getInstance().setActive(repo.id);
+    const storage = await observeStorage(repo);
+    const point = finishPoint(beginPoint(storage, repo, 'path', 'uploads/snapshot'));
+
+    const db = recoveryDbModule.recoveryDb();
+    const Database = (await import('better-sqlite3')).default;
+    const writer = new Database(db.name);
+    const originalJournal = db.pragma('journal_mode', { simple: true }) as string;
+    expect(db.pragma('journal_mode = WAL', { simple: true })).toBe('wal');
+
+    const originalPrepare = db.prepare.bind(db);
+    const mutable = db as unknown as { prepare: typeof db.prepare };
+    let injected = false;
+    mutable.prepare = ((sql: string) => {
+      const statement = originalPrepare(sql);
+      if (injected || !sql.includes('FROM recovery_points ORDER BY started_at, id')) return statement;
+      const all = (statement.all as unknown as (...args: unknown[]) => unknown[]).bind(statement);
+      return {
+        all: (...args: unknown[]) => {
+          const rows = all(...args);
+          if (!injected) {
+            injected = true;
+            // A second connection commits a hold while the plan is between its
+            // point read and its hold read. The plan's read transaction has
+            // already fixed its snapshot, so the hold is a later fact.
+            writer.prepare(`
+              INSERT INTO recovery_point_holds (point_id, holder_kind, holder_ref, created_at)
+              VALUES (?, 'operator', 'mid-read', ?)
+            `).run(point.id, NOW);
+          }
+          return rows;
+        },
+      } as unknown as typeof statement;
+    }) as typeof db.prepare;
+
+    try {
+      const duringRead = retentionPlan.buildRetentionPlan({ now: NOW });
+      const planned = duringRead.storages
+        .find((entry) => entry.storageKey === storage.storageKey)!
+        .points.find((entry) => entry.pointId === point.id)!;
+      expect(injected).toBe(true);
+      expect(planned).toMatchObject({ decision: 'remove', reasons: ['over_age_limit'] });
+
+      const after = retentionPlan.buildRetentionPlan({ now: NOW });
+      const replanned = after.storages
+        .find((entry) => entry.storageKey === storage.storageKey)!
+        .points.find((entry) => entry.pointId === point.id)!;
+      expect(replanned).toMatchObject({ decision: 'keep', reasons: ['held'] });
+    } finally {
+      mutable.prepare = originalPrepare;
+      writer.close();
+      db.pragma(`journal_mode = ${originalJournal}`);
+    }
+  });
+
   it('re-evaluates after a hold arrives, so a stale preview cannot authorize removal', async () => {
     const repo = await createRepository(`retention_race_repo_${++fixture}`);
     repos.RecoveryRepositoryStore.getInstance().setActive(repo.id);
@@ -736,11 +864,13 @@ describe('GET /api/recovery/retention/plan', () => {
     expect(operationsAfter).toBe(operationsBefore);
   });
 
-  it('refuses a viewer with the recovery permission error', async () => {
-    const response = await request(app)
-      .get('/api/recovery/retention/plan')
-      .set('Cookie', viewerCookie)
-      .expect(403);
-    expect(response.body.errorClass).toBe('permission_denied');
+  it('refuses every role without system settings, including a node administrator', async () => {
+    for (const cookie of [viewerCookie, nodeAdminCookie, deployerCookie]) {
+      const response = await request(app)
+        .get('/api/recovery/retention/plan')
+        .set('Cookie', cookie)
+        .expect(403);
+      expect(response.body.errorClass).toBe('permission_denied');
+    }
   });
 });
