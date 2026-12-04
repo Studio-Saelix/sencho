@@ -183,13 +183,25 @@ function newestFirst(a: RecoveryPoint, b: RecoveryPoint): number {
   return ((b.completedAt ?? 0) - (a.completedAt ?? 0)) || a.id.localeCompare(b.id);
 }
 
-/** A point is a removal candidate only when it recorded a capture to reclaim. */
-function carriesSnapshot(point: RecoveryPoint): boolean {
-  return (point.status === 'succeeded' || point.status === 'partial') && Boolean(point.snapshotId);
-}
-
 function verificationOf(evidence: RetentionPointEvidence) {
   return latestVerificationFor(evidence.point.id, evidence.verifications);
+}
+
+/**
+ * A point may take a count rank only when its evidence is trusted: a complete
+ * capture with an established completion time that is not clock skew, and, for
+ * a root, a verified check. A point kept because its evidence is unknown,
+ * partial or corrupt must not consume the count and make a trustworthy point
+ * removable.
+ */
+function isRankEligible(evidence: RetentionPointEvidence, now: number): boolean {
+  const point = evidence.point;
+  if (point.snapshotId === null || point.completedAt === null) return false;
+  if (point.completedAt > now + CLOCK_SKEW_TOLERANCE_MS) return false;
+  if (!isCompletePoint(point)) return false;
+  const latest = verificationOf(evidence);
+  if (point.kind === 'root') return latest?.result === 'verified';
+  return latest === null || latest.result === 'verified';
 }
 
 function isVerifiedGoodRoot(evidence: RetentionPointEvidence, now: number): boolean {
@@ -232,6 +244,35 @@ function lastVerifiedGoodRoot(
   return current ?? verified[0] ?? null;
 }
 
+/**
+ * The facts that make a point's own evidence unusable for removal. This is
+ * evaluated separately from protection so a held, referenced or last-good point
+ * still records a mismatch, an unverifiable root or a rejected completion time
+ * beside the reason it is kept. It never adds an age or count removal reason.
+ */
+function evidenceReasons(
+  evidence: RetentionPointEvidence,
+  input: RetentionEvaluationInput,
+): RetentionKeepReason[] {
+  const point = evidence.point;
+  if (point.status === 'pending') return ['pending_capture'];
+  if (point.status === 'failed') return ['failed_capture'];
+  if (point.status === 'completion_unknown') return ['completion_unknown'];
+  if (point.status === 'partial' || !isCompletePoint(point)) return ['partial_capture'];
+  if (!point.snapshotId || point.completedAt === null) return ['evidence_inconsistent'];
+  if (point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) return ['evidence_inconsistent'];
+  // A verification that exists and is not "verified" is evidence the point may
+  // be corrupt or unreadable. That is unknown evidence, so it is kept for both
+  // kinds. A root also needs a verification: an unverified root is not known to
+  // be good. A path point with no verification is still a usable undo point, and
+  // its age and count rules are what retire it.
+  const latest = verificationOf(evidence);
+  if (latest?.result === 'mismatch') return ['integrity_mismatch'];
+  if (latest?.result === 'error') return ['integrity_unverified'];
+  if (point.kind === 'root' && !latest) return ['integrity_unverified'];
+  return [];
+}
+
 function persistentReasons(
   evidence: RetentionPointEvidence,
   input: RetentionEvaluationInput,
@@ -242,33 +283,9 @@ function persistentReasons(
   if (evidence.holds.length > 0) reasons.push('held');
   if (evidence.references.length > 0) reasons.push('referenced');
   if (lastGood?.point.id === point.id) reasons.push('last_verified_good_root');
-
-  if (reasons.length === 0) {
-    if (point.status === 'pending') {
-      reasons.push('pending_capture');
-    } else if (point.status === 'failed') {
-      reasons.push('failed_capture');
-    } else if (point.status === 'completion_unknown') {
-      reasons.push('completion_unknown');
-    } else if (point.status === 'partial' || !isCompletePoint(point)) {
-      reasons.push('partial_capture');
-    } else if (!point.snapshotId || point.completedAt === null) {
-      reasons.push('evidence_inconsistent');
-    } else if (point.completedAt > input.now + CLOCK_SKEW_TOLERANCE_MS) {
-      reasons.push('evidence_inconsistent');
-    } else {
-      // A verification that exists and is not "verified" is evidence the point
-      // may be corrupt or unreadable. That is unknown evidence, so it is kept
-      // for both kinds. A root also needs a verification: an unverified root is
-      // not known to be good. A path point with no verification is still a
-      // usable undo point, and its age and count rules are what retire it.
-      const latest = verificationOf(evidence);
-      if (latest?.result === 'mismatch') reasons.push('integrity_mismatch');
-      else if (latest?.result === 'error') reasons.push('integrity_unverified');
-      else if (point.kind === 'root' && !latest) reasons.push('integrity_unverified');
-    }
-  }
-
+  // Protection does not hide a bad check or a completion the evaluator rejected.
+  // The reason list is the contract an administrator reviews before an execution.
+  reasons.push(...evidenceReasons(evidence, input));
   if (input.activeRepositoryId === null || point.repositoryId !== input.activeRepositoryId) {
     reasons.push('inactive_repository');
   }
@@ -338,7 +355,7 @@ export function evaluateRetentionPlan(input: RetentionEvaluationInput): Retentio
     const ranks = new Map<string, number>();
     for (const kind of ['root', 'path'] as const) {
       scoped
-        .filter((evidence) => evidence.point.kind === kind && carriesSnapshot(evidence.point))
+        .filter((evidence) => evidence.point.kind === kind && isRankEligible(evidence, input.now))
         .sort((a, b) => newestFirst(a.point, b.point))
         .forEach((evidence, index) => ranks.set(evidence.point.id, index + 1));
     }

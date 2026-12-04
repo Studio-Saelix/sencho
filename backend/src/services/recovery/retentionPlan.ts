@@ -95,10 +95,25 @@ function readEvidence(): EvidenceSnapshot {
       FROM recovery_point_holds
       ORDER BY point_id, holder_kind, holder_ref
     `).all() as HoldRow[];
+    // A repository check appends one verification row per point, so the table
+    // grows with every check while the decision only needs the latest row for a
+    // point. The ordering matches latestVerificationFor: newest first, a
+    // non-verified result wins a timestamp tie, then the lower id for a stable
+    // order between two results of the same kind.
     const verificationRows = db.prepare(`
       SELECT id, point_id, method, result, verified_at, operation_id
-      FROM recovery_point_verifications
-      ORDER BY verified_at, id
+      FROM (
+        SELECT id, point_id, method, result, verified_at, operation_id,
+          ROW_NUMBER() OVER (
+            PARTITION BY point_id
+            ORDER BY verified_at DESC,
+              CASE WHEN result = 'verified' THEN 1 ELSE 0 END,
+              id
+          ) AS row_number
+        FROM recovery_point_verifications
+      )
+      WHERE row_number = 1
+      ORDER BY point_id
     `).all() as VerificationRow[];
     // A restore intent references the point it restores and the point it takes
     // first, before the work starts. The hold rows are the canonical reference,

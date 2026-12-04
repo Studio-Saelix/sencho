@@ -239,6 +239,147 @@ describe('age and count boundaries', () => {
   });
 });
 
+describe('trusted evidence and count ranks', () => {
+  const freshRoots = (count: number) => Array.from({ length: count }, (_, index) => makePoint({
+    completedAt: NOW - (index + 1) * DAY,
+  }));
+
+  it('does not let a future-dated root consume a count rank and remove an in-policy root', () => {
+    const fresh = freshRoots(10);
+    const skewed = makePoint({ completedAt: NOW + 5 * 60 * 1000 + 1 });
+    const storage = pointPlan([makeStorage([
+      ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+      makeEvidence(skewed, { verifications: [verified(skewed)] }),
+    ])]);
+    for (const point of fresh) {
+      expect(byId(storage, point.id).decision).toBe('keep');
+    }
+    expect(byId(storage, skewed.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['evidence_inconsistent'],
+      rank: null,
+    });
+    expect(storage.points.filter((entry) => entry.decision === 'remove')).toHaveLength(0);
+  });
+
+  it('does not let a future-dated partial path point consume a count rank', () => {
+    const fresh = Array.from({ length: PATH_POINT_MAX_COUNT }, (_, index) => makePoint({
+      kind: 'path',
+      pathScope: `uploads/${index}`,
+      completedAt: NOW - DAY - index * 1000,
+    }));
+    const skewed = makePoint({
+      kind: 'path',
+      pathScope: 'uploads/skewed',
+      status: 'partial',
+      completedAt: NOW + 5 * 60 * 1000 + 1,
+    });
+    const storage = pointPlan([makeStorage([
+      ...fresh.map((point) => makeEvidence(point)),
+      makeEvidence(skewed),
+    ])]);
+    expect(storage.points.every((entry) => entry.decision === 'keep')).toBe(true);
+    expect(byId(storage, skewed.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['partial_capture'],
+      rank: null,
+    });
+  });
+
+  it('still ranks a completion exactly at the skew allowance', () => {
+    const fresh = freshRoots(9);
+    const boundary = makePoint({ completedAt: NOW + 5 * 60 * 1000 });
+    const storage = pointPlan([makeStorage([
+      ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+      makeEvidence(boundary, { verifications: [verified(boundary)] }),
+    ])]);
+    expect(byId(storage, boundary.id).reasons).not.toContain('evidence_inconsistent');
+    expect(byId(storage, boundary.id).rank).toBe(1);
+    expect(storage.points.every((entry) => entry.decision === 'keep')).toBe(true);
+  });
+
+  it('does not let partial or failed-check roots consume a count rank', () => {
+    const cases: Array<{
+      name: string;
+      point: () => RecoveryPoint;
+      verifications?: (point: RecoveryPoint) => IntegrityVerification[];
+    }> = [
+      {
+        name: 'a partial root',
+        point: () => makePoint({
+          status: 'partial',
+          completedAt: NOW - 30 * 60 * 1000,
+          capture: { fileCount: 1, byteCount: 1, skippedCount: 2 },
+        }),
+        // A partial point can still carry a verified repository check. The
+        // completeness rule must exclude it from the rank on its own.
+        verifications: (point) => [verified(point)],
+      },
+      {
+        name: 'a succeeded root with skipped entries',
+        point: () => makePoint({
+          completedAt: NOW - 30 * 60 * 1000,
+          capture: { fileCount: 1, byteCount: 1, skippedCount: 1 },
+        }),
+        verifications: (point) => [verified(point)],
+      },
+      {
+        name: 'an unverified root',
+        point: () => makePoint({ completedAt: NOW - 30 * 60 * 1000 }),
+      },
+      {
+        name: 'a root whose latest check errored',
+        point: () => makePoint({ completedAt: NOW - 30 * 60 * 1000 }),
+        verifications: (point) => [verified(point, 'error')],
+      },
+      {
+        name: 'a root whose latest check found a mismatch',
+        point: () => makePoint({ completedAt: NOW - 30 * 60 * 1000 }),
+        verifications: (point) => [verified(point, 'mismatch')],
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fresh = freshRoots(10);
+      const suspect = testCase.point();
+      const storage = pointPlan([makeStorage([
+        ...fresh.map((point) => makeEvidence(point, { verifications: [verified(point)] })),
+        makeEvidence(suspect, {
+          verifications: testCase.verifications ? testCase.verifications(suspect) : [],
+        }),
+      ])]);
+      expect(byId(storage, suspect.id).decision).toBe('keep');
+      expect(byId(storage, suspect.id).rank).toBeNull();
+      for (const point of fresh) {
+        expect(byId(storage, point.id).decision).toBe('keep');
+      }
+      expect(storage.points.filter((entry) => entry.decision === 'remove')).toHaveLength(0);
+    }
+  });
+
+  it('does not let a failed-check path point consume a count rank', () => {
+    for (const result of ['error', 'mismatch'] as const) {
+      const fresh = Array.from({ length: PATH_POINT_MAX_COUNT }, (_, index) => makePoint({
+        kind: 'path',
+        pathScope: `uploads/${index}`,
+        completedAt: NOW - DAY - index * 1000,
+      }));
+      const suspect = makePoint({
+        kind: 'path',
+        pathScope: 'uploads/check',
+        completedAt: NOW - 30 * 60 * 1000,
+      });
+      const storage = pointPlan([makeStorage([
+        ...fresh.map((point) => makeEvidence(point)),
+        makeEvidence(suspect, { verifications: [verified(suspect, result)] }),
+      ])]);
+      expect(byId(storage, suspect.id).decision).toBe('keep');
+      expect(byId(storage, suspect.id).rank).toBeNull();
+      expect(storage.points.every((entry) => entry.decision === 'keep')).toBe(true);
+    }
+  });
+});
+
 describe('unknown and partial evidence', () => {
   const anchor = () => makePoint({ completedAt: NOW - DAY });
 
@@ -338,6 +479,47 @@ describe('unknown and partial evidence', () => {
     expect(byId(storage, noSnapshot.id)).toMatchObject({ decision: 'keep', reasons: ['evidence_inconsistent'] });
   });
 
+  it('records integrity, partial and future facts beside a hold', () => {
+    const hold = (id: string) => [{
+      pointId: id,
+      holderKind: 'operator' as const,
+      holderRef: 'keep',
+      createdAt: NOW,
+    }];
+    const mismatched = makePoint({ completedAt: NOW - 40 * DAY });
+    const future = makePoint({ completedAt: NOW + 60 * 60 * 1000 });
+    const partial = makePoint({
+      kind: 'path',
+      pathScope: 'uploads/held',
+      status: 'partial',
+      completedAt: NOW - 20 * DAY,
+      capture: { fileCount: 1, byteCount: 1, skippedCount: 2 },
+    });
+    const storage = pointPlan([makeStorage([
+      makeEvidence(mismatched, {
+        holds: hold(mismatched.id),
+        verifications: [verified(mismatched, 'mismatch')],
+      }),
+      makeEvidence(future, {
+        holds: hold(future.id),
+        verifications: [verified(future)],
+      }),
+      makeEvidence(partial, { holds: hold(partial.id) }),
+    ])]);
+    expect(byId(storage, mismatched.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['held', 'integrity_mismatch'],
+    });
+    expect(byId(storage, future.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['held', 'evidence_inconsistent'],
+    });
+    expect(byId(storage, partial.id)).toMatchObject({
+      decision: 'keep',
+      reasons: ['held', 'partial_capture'],
+    });
+  });
+
   it('does not let a future dated or unverified root take the last-good label', () => {
     const fresh = anchor();
     const future = makePoint({ completedAt: NOW + 60 * 60 * 1000 });
@@ -394,6 +576,25 @@ describe('last verified good root', () => {
     ])]);
     expect(byId(storage, good.id).reasons).toContain('last_verified_good_root');
     expect(byId(storage, mismatched.id).reasons).toContain('integrity_mismatch');
+  });
+  it('never removes the last verified good root, even under a zero policy', () => {
+    const only = makePoint({ completedAt: NOW - 40 * DAY });
+    const result = evaluateRetentionPlan({
+      now: NOW,
+      activeRepositoryId: ACTIVE_REPO,
+      storages: [makeStorage([
+        makeEvidence(only, { verifications: [verified(only)] }),
+      ])],
+      policy: {
+        version: 2,
+        pathPoints: { maxAgeMs: 0, maxCount: 0 },
+        rootPoints: { maxAgeMs: 0, maxCount: 0 },
+      },
+    });
+    expect(result.storages[0].points[0]).toMatchObject({
+      decision: 'keep',
+      reasons: ['last_verified_good_root'],
+    });
   });
 });
 
@@ -683,6 +884,60 @@ describe('stored evidence', () => {
       mutable.prepare = originalPrepare;
       writer.close();
       db.pragma(`journal_mode = ${originalJournal}`);
+    }
+  });
+
+  it('reads one latest verification per point, with a failed check winning a tie', async () => {
+    const repo = await createRepository(`retention_latest_repo_${++fixture}`);
+    repos.RecoveryRepositoryStore.getInstance().setActive(repo.id);
+    const storage = await observeStorage(repo);
+    const laterWins = finishPoint(beginPoint(storage, repo));
+    const tie = finishPoint(beginPoint(storage, repo));
+    const db = recoveryDbModule.recoveryDb();
+    const insert = db.prepare(`
+      INSERT INTO recovery_point_verifications
+        (id, point_id, method, result, verified_at, operation_id)
+      VALUES (?, ?, 'engine_check_metadata', ?, ?, NULL)
+    `);
+    insert.run(randomUUID(), laterWins.id, 'verified', NOW - 2 * DAY);
+    insert.run(randomUUID(), laterWins.id, 'mismatch', NOW - DAY);
+    insert.run(randomUUID(), tie.id, 'verified', NOW - DAY);
+    insert.run(randomUUID(), tie.id, 'error', NOW - DAY);
+
+    const originalPrepare = db.prepare.bind(db);
+    const mutable = db as unknown as { prepare: typeof db.prepare };
+    let rowsRead: number | null = null;
+    mutable.prepare = ((sql: string) => {
+      const statement = originalPrepare(sql);
+      if (!sql.includes('FROM recovery_point_verifications')) return statement;
+      const all = (statement.all as unknown as (...args: unknown[]) => unknown[]).bind(statement);
+      return {
+        all: (...args: unknown[]) => {
+          const rows = all(...args);
+          rowsRead = rows.length;
+          return rows;
+        },
+      } as unknown as typeof statement;
+    }) as typeof db.prepare;
+
+    try {
+      const result = retentionPlan.buildRetentionPlan({ now: NOW });
+      const planned = result.storages
+        .find((entry) => entry.storageKey === storage.storageKey)!
+        .points;
+      // Two points, four stored verification rows. The read returns one row per
+      // point, so the plan does not grow with every repository check.
+      expect(rowsRead).toBe(2);
+      expect(planned.find((entry) => entry.pointId === laterWins.id)!.latestVerification)
+        .toMatchObject({ result: 'mismatch', verifiedAt: NOW - DAY });
+      expect(planned.find((entry) => entry.pointId === laterWins.id)!.reasons)
+        .toContain('integrity_mismatch');
+      expect(planned.find((entry) => entry.pointId === tie.id)!.latestVerification)
+        .toMatchObject({ result: 'error', verifiedAt: NOW - DAY });
+      expect(planned.find((entry) => entry.pointId === tie.id)!.reasons)
+        .toContain('integrity_unverified');
+    } finally {
+      mutable.prepare = originalPrepare;
     }
   });
 
