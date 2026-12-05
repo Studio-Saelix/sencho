@@ -89,6 +89,46 @@ describe('FileSystemService backup location', () => {
     expect(typeof after.timestamp).toBe('number');
   });
 
+  it('reports no backup without logging when the timestamp marker is missing', async () => {
+    const stackName = 'fresh';
+    // A new deploy can create the stack's backup parent directory for recovery
+    // generations before a backup slot exists, so the directory check alone is
+    // not enough to tell a backed-up stack from a fresh one.
+    await fsPromises.mkdir(
+      path.join(dataDir, 'backups', '1', stackName, 'generations', 'gen-1'),
+      { recursive: true },
+    );
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const info = await FileSystemService.getInstance().getBackupInfo(stackName);
+      expect(info).toEqual({ exists: false, timestamp: null });
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('logs once when the timestamp marker exists but cannot be read', async () => {
+    const stackName = 'unreadable';
+    const backupDir = path.join(dataDir, 'backups', '1', stackName);
+    await fsPromises.mkdir(path.join(backupDir, '.timestamp'), { recursive: true });
+    await fsPromises.writeFile(path.join(backupDir, 'compose.yaml'), 'services: {}\n', 'utf-8');
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const info = await FileSystemService.getInstance().getBackupInfo(stackName);
+      expect(info).toEqual({ exists: true, timestamp: null });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[FileSystemService] Backup timestamp file unreadable:',
+        expect.stringContaining('EISDIR'),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('aborts backup creation when a destination write fails', async () => {
     const stackName = 'writefail';
     const stackDir = path.join(composeDir, stackName);
