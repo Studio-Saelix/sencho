@@ -188,7 +188,7 @@ function splitImageReference(image: string): { userinfo: string; rest: string } 
  * spelling matches that echo, and keep the valid escapes even beside a broken
  * one.
  */
-function decodeDockerImagePath(image: string): string {
+export function decodeDockerImagePath(image: string): string {
   if (!image.includes('%')) return image;
   try {
     return decodeURIComponent(image);
