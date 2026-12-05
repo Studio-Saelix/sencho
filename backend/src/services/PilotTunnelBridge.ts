@@ -58,15 +58,60 @@ function tunnelFrameHeaders(req: IncomingMessage): Record<string, string> {
 }
 
 /**
- * The agent reports the upstream close code verbatim. Codes 1005 (no status
- * received) and 1006 (abnormal closure) are informational values that the
- * WebSocket protocol forbids on the wire, so passing them to `close()` throws
- * and the browser never learns the stream ended. Map them to 1011 (internal
- * error) so the browser sees a failure close, matching the signal a local
- * node gives when its upstream connection drops.
+ * Longest close reason the WebSocket framing allows: a control frame body is
+ * two status bytes plus at most 123 bytes of UTF-8 reason text.
+ */
+const MAX_CLOSE_REASON_BYTES = 123;
+
+/**
+ * The agent reports the upstream close code verbatim, but the WebSocket
+ * protocol only allows 1000-1014 (except the internal 1004-1006) and
+ * 3000-4999 on the wire. `ws` enforces exactly that set and throws for every
+ * other value, including 1004, 1015, codes a peer picked outside the
+ * registered ranges, and values outside 1000-4999. Close codes are integers,
+ * so a fractional value is refused too. Ask whether a code is sendable rather
+ * than enumerating the individual rejected values, so a new upstream code
+ * cannot silently take the swallowed path.
+ */
+function isSendableCloseCode(code: number): boolean {
+    if (!Number.isInteger(code)) return false;
+    return (
+        (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) ||
+        (code >= 3000 && code <= 4999)
+    );
+}
+
+/**
+ * Map an upstream close code onto one the browser can receive. Codes 1005 (no
+ * status received) and 1006 (abnormal closure) are informational values that
+ * the protocol forbids on the wire; 1004, 1015, and any code outside the
+ * sendable ranges are refused by `ws` as well. Passing one to `close()`
+ * throws, and the browser never learns the stream ended, so they all become
+ * 1011 (internal error). The browser then sees a failure close, matching the
+ * signal a local node gives when its upstream connection drops.
  */
 function browserCloseCode(code: number): number {
-    return code === 1005 || code === 1006 ? 1011 : code;
+    return isSendableCloseCode(code) ? code : 1011;
+}
+
+/**
+ * Truncate a close reason to the control frame limit without splitting a
+ * UTF-8 sequence. `close()` throws when the reason exceeds 123 bytes, which
+ * would leave the browser socket open. Reasons already within the limit pass
+ * through unchanged.
+ */
+function browserCloseReason(reason: string | undefined): string | undefined {
+    if (reason === undefined || reason === '') return reason;
+    if (Buffer.byteLength(reason, 'utf8') <= MAX_CLOSE_REASON_BYTES) return reason;
+    let truncated = '';
+    let bytes = 0;
+    for (const char of reason) {
+        const charBytes = Buffer.byteLength(char, 'utf8');
+        if (bytes + charBytes > MAX_CLOSE_REASON_BYTES) break;
+        truncated += char;
+        bytes += charBytes;
+    }
+    return truncated;
 }
 
 interface StreamMeta {
@@ -587,7 +632,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
                 const s = this.streams.get(frame.s);
                 if (!s || s.kind !== 'ws') return;
                 if (s.clientWs) {
-                    try { s.clientWs.close(browserCloseCode(frame.code), frame.reason); } catch { /* ignore */ }
+                    try { s.clientWs.close(browserCloseCode(frame.code), browserCloseReason(frame.reason)); } catch { /* ignore */ }
                 } else if (s.rawSocket) {
                     try { s.rawSocket.destroy(); } catch { /* ignore */ }
                 }
