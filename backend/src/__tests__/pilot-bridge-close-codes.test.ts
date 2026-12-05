@@ -1,0 +1,116 @@
+/**
+ * Regression for browser-facing WebSocket closes over a pilot tunnel.
+ *
+ * The agent forwards the upstream close code verbatim. Codes 1005 and 1006
+ * describe an abnormal closure but are reserved and cannot be sent on the
+ * wire, so calling `close()` with them throws. Previously the failure was
+ * swallowed and the browser socket stayed open, so the page could not show
+ * that the stream had failed. These tests drive the bridge with a mock
+ * tunnel and assert the browser sees a legal failure close.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { EventEmitter } from 'events';
+import { WebSocket } from 'ws';
+import { decodeJsonFrame, encodeJsonFrame } from '../pilot/protocol';
+import { PilotTunnelBridge } from '../services/PilotTunnelBridge';
+
+function makeMockTunnelWs(): EventEmitter & {
+    sent: unknown[];
+    readyState: number;
+    bufferedAmount: number;
+    send: (data: unknown) => void;
+    ping: () => void;
+    close: () => void;
+} {
+    const ws = new EventEmitter() as EventEmitter & {
+        sent: unknown[];
+        readyState: number;
+        bufferedAmount: number;
+        send: (data: unknown) => void;
+        ping: () => void;
+        close: () => void;
+    };
+    ws.sent = [];
+    ws.readyState = WebSocket.OPEN;
+    ws.bufferedAmount = 0;
+    ws.send = (data: unknown) => { ws.sent.push(data); };
+    ws.ping = () => { /* no-op */ };
+    ws.close = () => { ws.readyState = WebSocket.CLOSED; ws.emit('close'); };
+    return ws;
+}
+
+describe('PilotTunnelBridge browser close codes', () => {
+    let bridge: PilotTunnelBridge;
+    let mockWs: ReturnType<typeof makeMockTunnelWs>;
+    let loopbackUrl: string;
+
+    beforeAll(async () => {
+        mockWs = makeMockTunnelWs();
+        bridge = new PilotTunnelBridge(1, mockWs as unknown as WebSocket);
+        await bridge.start();
+        loopbackUrl = bridge.getLoopbackUrl();
+    });
+
+    afterAll(() => {
+        bridge.close();
+    });
+
+    function jsonFramesSent() {
+        return mockWs.sent
+            .filter((item): item is string => typeof item === 'string')
+            .map((raw) => decodeJsonFrame(raw));
+    }
+
+    async function waitForWsOpen(): Promise<number> {
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+            const frame = jsonFramesSent().find((candidate) => candidate.t === 'ws_open');
+            if (frame) return frame.s;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        throw new Error('tunnel ws_open frame was not sent');
+    }
+
+    async function openBrowserStream(): Promise<{ client: WebSocket; streamId: number }> {
+        mockWs.sent.length = 0;
+        const client = new WebSocket(`${loopbackUrl.replace(/^http/, 'ws')}/ws/test`);
+        const opened = new Promise<void>((resolve, reject) => {
+            client.once('open', () => resolve());
+            client.once('error', reject);
+        });
+        const streamId = await waitForWsOpen();
+        mockWs.emit('message', encodeJsonFrame({ t: 'ws_accept', s: streamId, headers: {} }), false);
+        await opened;
+        return { client, streamId };
+    }
+
+    function waitForClose(client: WebSocket): Promise<{ code: number; reason: string }> {
+        return new Promise((resolve) => {
+            client.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+        });
+    }
+
+    it('maps an abnormal 1006 upstream close to a legal failure close', async () => {
+        const { client, streamId } = await openBrowserStream();
+        const closed = waitForClose(client);
+        mockWs.emit('message', encodeJsonFrame({ t: 'ws_close', s: streamId, code: 1006, reason: 'upstream gone' }), false);
+        const result = await closed;
+        expect(result.code).toBe(1011);
+        expect(result.reason).toBe('upstream gone');
+    }, 10_000);
+
+    it('maps a no-status 1005 upstream close to a legal failure close', async () => {
+        const { client, streamId } = await openBrowserStream();
+        const closed = waitForClose(client);
+        mockWs.emit('message', encodeJsonFrame({ t: 'ws_close', s: streamId, code: 1005 }), false);
+        expect((await closed).code).toBe(1011);
+    }, 10_000);
+
+    it('forwards a legal upstream close code unchanged', async () => {
+        const { client, streamId } = await openBrowserStream();
+        const closed = waitForClose(client);
+        mockWs.emit('message', encodeJsonFrame({ t: 'ws_close', s: streamId, code: 4001, reason: 'upstream gone' }), false);
+        const result = await closed;
+        expect(result.code).toBe(4001);
+        expect(result.reason).toBe('upstream gone');
+    }, 10_000);
+});
