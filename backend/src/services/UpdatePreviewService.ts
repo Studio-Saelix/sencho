@@ -41,17 +41,31 @@ import { errorMessageForLog, redactImageReference, sanitizeForLog } from '../uti
 
 const REDACTED_IMAGE_PREFIX = '[redacted]@';
 
+interface SafeImageReference {
+    /** Credential-free reference with no query or fragment, for parsing. */
+    reference: string;
+    /** What the log and the response may carry, with the marker only for userinfo. */
+    display: string;
+}
+
 /**
- * The reference with any registry credential removed, as the part a registry
- * and the rollback target are built from. This is the grammar-only remover,
- * not the free-text scrubber: a credential-free reference is returned
- * unchanged, so a repository named like a secret word is never rewritten.
+ * A value-level safe image reference. First remove userinfo with the
+ * grammar-only helper, so a credential-free reference named like a secret word
+ * is unchanged. Then cut at the first `?` or `#`: a valid image reference
+ * cannot contain either, so an ancillary query or fragment credential stops
+ * there without touching the repository path.
  */
-function credentialFreeReference(image: string): string {
+function safeImageReference(image: string): SafeImageReference {
     const redacted = redactImageReference(image);
-    return redacted.startsWith(REDACTED_IMAGE_PREFIX)
+    const hadCredential = redacted.startsWith(REDACTED_IMAGE_PREFIX);
+    const withoutUserinfo = hadCredential
         ? redacted.slice(REDACTED_IMAGE_PREFIX.length)
         : redacted;
+    const reference = withoutUserinfo.split(/[?#]/, 1)[0];
+    return {
+        reference,
+        display: hadCredential ? `${REDACTED_IMAGE_PREFIX}${reference}` : reference,
+    };
 }
 
 export type { SemverBump, PreviewImageCheckStatus, TagEnumOutcome, ListRegistryTagsResultFn };
@@ -322,10 +336,10 @@ async function computeImageDetection(
     imageRef: string,
     deps: ComputePreviewDeps,
 ): Promise<{ preview: UpdatePreviewImage; detected: ImageUpdateDetectResult | null }> {
-    // A credential in the authored reference must not decide the registry, the
-    // repository, or the tag. Inspect still receives the authored value, since
-    // that is the reference the Compose file names.
-    const parsed = parseImageRef(credentialFreeReference(imageRef));
+    // A credential or ancillary query in the authored reference must not decide
+    // the registry, the repository, or the tag. Inspect still receives the
+    // authored value, since that is the reference the Compose file names.
+    const parsed = parseImageRef(safeImageReference(imageRef).reference);
     if (!parsed) {
         return { preview: notCheckableImage(service, imageRef), detected: null };
     }
@@ -368,25 +382,26 @@ async function computeImageDetection(
 }
 
 /**
- * One image as the response carries it. A credential-bearing reference is
- * redacted, and the tag is read from the credential-free spelling, since the
- * authored credential otherwise reads as the tag.
+ * One image as the response carries it. A credential-bearing or query-bearing
+ * reference is sanitized, and the tag is read from the safe spelling, since
+ * the authored credential or query otherwise reads as the tag.
  */
 function responseImage(image: UpdatePreviewImage): UpdatePreviewImage {
-    const safeImage = redactImageReference(image.image);
-    if (safeImage === image.image) return image;
-    const parsed = parseImageRef(credentialFreeReference(image.image));
-    return { ...image, image: safeImage, current_tag: parsed?.tag ?? image.current_tag };
+    const safe = safeImageReference(image.image);
+    if (safe.display === image.image) return image;
+    const parsed = parseImageRef(safe.reference);
+    return { ...image, image: safe.display, current_tag: parsed?.tag ?? image.current_tag };
 }
 
 function buildRollbackTarget(image: string, currentTag: string): string | null {
-    // A credential-bearing reference parses at the password's first `@`, so
-    // the target is built from the credential-free spelling. The caller's tag
-    // is only trusted for a reference that had no credential to begin with.
-    const reference = credentialFreeReference(image);
-    const parsed = parseImageRef(reference);
+    // A credential-bearing reference parses at the password's first `@`, and a
+    // query or fragment is not part of the reference, so the target is built
+    // from the safe spelling. The caller's tag is only trusted when nothing
+    // had to be removed.
+    const safe = safeImageReference(image);
+    const parsed = parseImageRef(safe.reference);
     if (!parsed) return null;
-    const tag = reference === image ? currentTag : parsed.tag;
+    const tag = safe.reference === image ? currentTag : parsed.tag;
     // Reconstruct without the library/ prefix Docker Hub uses internally,
     // so "library/nginx" renders as "nginx:1.0.0" not "registry-1.docker.io/library/nginx:1.0.0".
     const isDockerHub = parsed.registry === 'registry-1.docker.io';
@@ -579,14 +594,15 @@ export class UpdatePreviewService {
                         emptyReason: digests.length === 0 ? 'unresolved' : null,
                     };
                 } catch (err) {
-                    // The authored reference can carry a registry credential,
-                    // and Docker echoes the reference (or its rewritten name)
-                    // in its own error. The reference value is reduced by its
-                    // grammar alone, while the error text runs the free-text
-                    // scrubber through the log-safe error helper.
+                    // The authored reference can carry a registry credential
+                    // in userinfo or in a query, and Docker echoes the
+                    // reference (or its rewritten name) in its own error. The
+                    // reference value is reduced at its own syntax, while the
+                    // error text runs the free-text scrubber through the
+                    // log-safe error helper.
                     console.warn(
                         '[UpdatePreview] local image inspect failed for %s:',
-                        sanitizeForLog(redactImageReference(imageRef)),
+                        sanitizeForLog(safeImageReference(imageRef).display),
                         errorMessageForLog(err, { imageRef }),
                     );
                     return { digests: [], platform: { os: '', architecture: '' }, emptyReason: 'inspect_failed' };

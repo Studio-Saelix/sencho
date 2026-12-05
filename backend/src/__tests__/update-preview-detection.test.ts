@@ -210,9 +210,19 @@ describe('UpdatePreviewService.getPreview with detection labels', () => {
 describe('UpdatePreviewService.getPreview image redaction', () => {
     function capturePreviewWarnings() {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-        const logged = () => warn.mock.calls.map(args => args.join(' ')).join('\n');
+        const loggedArgs = () => warn.mock.calls.flatMap(args => args.map(arg => String(arg)));
+        const logged = () => loggedArgs().join('\n');
         const previewWarn = () => warn.mock.calls.find(args => String(args[0]).includes('[UpdatePreview]'));
-        return { logged, previewWarn, restore: () => warn.mockRestore() };
+        return { logged, loggedArgs, previewWarn, restore: () => warn.mockRestore() };
+    }
+
+    function stringsDeep(value: unknown): string[] {
+        if (typeof value === 'string') return [value];
+        if (Array.isArray(value)) return value.flatMap(stringsDeep);
+        if (value !== null && typeof value === 'object') {
+            return Object.values(value as Record<string, unknown>).flatMap(stringsDeep);
+        }
+        return [];
     }
 
     it('redacts the authored credential from the inspect warning and every preview field', async () => {
@@ -243,6 +253,58 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
             // The failure reason survives the redaction.
             expect(preview.images[0].check_error).toBe('Failed to inspect local image');
             expect(preview.images[0].digest_error).toBe('Failed to inspect local image');
+        } finally {
+            logs.restore();
+        }
+    });
+
+    it('redacts userinfo and an ancillary query token from the warning and every response value', async () => {
+        const secret = 'FAKE_QG_DELTA_TOKEN';
+        const image = `https://user:pw@registry.example.com/app:latest?token=${secret}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.inspect.mockRejectedValue(new Error(`No such image: ${image}`));
+        const logs = capturePreviewWarnings();
+        try {
+            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+            const warning = logs.previewWarn();
+            expect(warning).toBeDefined();
+            for (const arg of logs.loggedArgs()) {
+                expect(arg).not.toContain('pw');
+                expect(arg).not.toContain(secret);
+            }
+            expect(logs.logged()).not.toContain(secret);
+            expect(warning?.[1]).toBe('[redacted]@registry.example.com/app:latest');
+
+            expect(preview.images[0].image).toBe('[redacted]@registry.example.com/app:latest');
+            expect(preview.summary.primary_image).toBe('[redacted]@registry.example.com/app:latest');
+            expect(preview.images[0].current_tag).toBe('latest');
+            expect(preview.summary.current_tag).toBe('latest');
+            expect(preview.rollback_target).toBe('registry.example.com/app:latest');
+            for (const text of stringsDeep(preview)) {
+                expect(text).not.toContain('pw');
+                expect(text).not.toContain(secret);
+            }
+            expect(preview.images[0].check_error).toBe('Failed to inspect local image');
+        } finally {
+            logs.restore();
+        }
+    });
+
+    it('drops a query-only token without adding a redaction prefix', async () => {
+        const secret = 'FAKE_QG_DELTA_TOKEN';
+        const image = `registry.example.com/team/app:latest?token=${secret}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.inspect.mockRejectedValue(new Error(`No such image: ${image}`));
+        const logs = capturePreviewWarnings();
+        try {
+            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+            expect(logs.logged()).not.toContain(secret);
+            expect(preview.images[0].image).toBe('registry.example.com/team/app:latest');
+            expect(preview.summary.primary_image).toBe('registry.example.com/team/app:latest');
+            expect(preview.images[0].current_tag).toBe('latest');
+            expect(preview.rollback_target).toBe('registry.example.com/team/app:latest');
+            expect(preview.images[0].image).not.toContain('[redacted]@');
+            for (const text of stringsDeep(preview)) expect(text).not.toContain(secret);
         } finally {
             logs.restore();
         }
