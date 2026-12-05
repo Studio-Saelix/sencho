@@ -243,6 +243,7 @@ export function StacksSection({ onDirtyChange }: StacksSectionProps) {
                                 value={settings.recovery_max_generations || '1'}
                                 onChange={(v) => onGuardrailChange('recovery_max_generations', v)}
                                 suffix="generations"
+                                singularSuffix="generation"
                                 min={0}
                                 max={50}
                             />

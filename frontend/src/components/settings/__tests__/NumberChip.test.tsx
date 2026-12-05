@@ -1,9 +1,11 @@
 /**
- * The shared number chip singularizes a plural suffix at 1, and snaps a typed
- * value to its own step so a fraction never reaches an integer setting's
- * route validation. The history window covers "day"; the generations chip in
- * the Stacks section uses the same control; the Docker janitor chip covers a
- * genuinely fractional step.
+ * The shared number chip shows an explicit singular suffix at 1 and leaves the
+ * plural suffix alone for every other value. A suffix with no singular form is
+ * shown exactly as passed, so "ms" is never truncated to "m". The chip also
+ * snaps a typed value to its own step so a fraction never reaches an integer
+ * setting's route validation. The history window covers "day"; the generations
+ * chip in the Stacks section uses the same control; the Docker janitor chip
+ * covers a genuinely fractional step.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
@@ -14,14 +16,30 @@ import { NumberChip } from '../SystemControls';
 afterEach(() => cleanup());
 
 describe('NumberChip suffix', () => {
-    it('reads generation when one rollback generation is retained', () => {
-        render(<NumberChip value="1" onChange={() => {}} suffix="generations" min={0} max={50} />);
+    it('reads the explicit singular at 1', () => {
+        render(<NumberChip value="1" onChange={() => {}} suffix="generations" singularSuffix="generation" min={0} max={50} />);
         expect(screen.getByText('generation')).toBeInTheDocument();
     });
 
     it('keeps the plural suffix above 1', () => {
-        render(<NumberChip value="2" onChange={() => {}} suffix="generations" min={0} max={50} />);
+        render(<NumberChip value="2" onChange={() => {}} suffix="generations" singularSuffix="generation" min={0} max={50} />);
         expect(screen.getByText('generations')).toBeInTheDocument();
+    });
+
+    it('leaves a suffix with no singular form unchanged at 1', () => {
+        render(<NumberChip value="1" onChange={() => {}} suffix="ms" min={0} max={5000} />);
+        expect(screen.getByText('ms')).toBeInTheDocument();
+    });
+
+    it('does not derive a singular from a suffix that ends in s', () => {
+        render(<NumberChip value="1" onChange={() => {}} suffix="generations" min={0} max={50} />);
+        expect(screen.getByText('generations')).toBeInTheDocument();
+    });
+
+    it('shows the singular while editing at 1', () => {
+        render(<NumberChip value="1" onChange={() => {}} suffix="days" singularSuffix="day" min={1} max={365} />);
+        fireEvent.click(screen.getByRole('button'));
+        expect(screen.getByText('day')).toBeInTheDocument();
     });
 });
 
