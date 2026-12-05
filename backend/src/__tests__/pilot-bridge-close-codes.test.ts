@@ -1,12 +1,13 @@
 /**
  * Regression for browser-facing WebSocket closes over a pilot tunnel.
  *
- * The agent forwards the upstream close code verbatim. Codes 1005 and 1006
- * describe an abnormal closure but are reserved and cannot be sent on the
- * wire, so calling `close()` with them throws. Previously the failure was
- * swallowed and the browser socket stayed open, so the page could not show
- * that the stream had failed. These tests drive the bridge with a mock
- * tunnel and assert the browser sees a legal failure close.
+ * The agent forwards the upstream close code and reason verbatim. The
+ * WebSocket protocol reserves several codes (1004, 1005, 1006, 1015) and
+ * limits a close reason to 123 bytes, so calling `close()` with one of those
+ * values throws. Previously the failure was swallowed and the browser socket
+ * stayed open, so the page could not show that the stream had failed. These
+ * tests drive the bridge with a mock tunnel and assert the browser sees a
+ * legal failure close, while legal codes and normal reasons pass through.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { EventEmitter } from 'events';
@@ -105,12 +106,82 @@ describe('PilotTunnelBridge browser close codes', () => {
         expect((await closed).code).toBe(1011);
     }, 10_000);
 
-    it('forwards a legal upstream close code unchanged', async () => {
+    it.each([1004, 1015, 999, 1000.5, 2000, 5000])(
+        'maps unsendable upstream close code %i to a legal failure close',
+        async (code) => {
+            const { client, streamId } = await openBrowserStream();
+            const closed = waitForClose(client);
+            mockWs.emit('message', encodeJsonFrame({ t: 'ws_close', s: streamId, code, reason: 'upstream gone' }), false);
+            const result = await closed;
+            expect(result.code).toBe(1011);
+            expect(result.reason).toBe('upstream gone');
+        },
+        10_000,
+    );
+
+    it('truncates an overlong reason and still delivers the close', async () => {
         const { client, streamId } = await openBrowserStream();
         const closed = waitForClose(client);
-        mockWs.emit('message', encodeJsonFrame({ t: 'ws_close', s: streamId, code: 4001, reason: 'upstream gone' }), false);
+        mockWs.emit('message', encodeJsonFrame({
+            t: 'ws_close',
+            s: streamId,
+            code: 4001,
+            reason: 'r'.repeat(200),
+        }), false);
         const result = await closed;
         expect(result.code).toBe(4001);
-        expect(result.reason).toBe('upstream gone');
+        expect(result.reason).toBe('r'.repeat(123));
+        expect(Buffer.byteLength(result.reason, 'utf8')).toBe(123);
+    }, 10_000);
+
+    it('truncates an overlong reason without splitting a UTF-8 sequence', async () => {
+        const { client, streamId } = await openBrowserStream();
+        const closed = waitForClose(client);
+        mockWs.emit('message', encodeJsonFrame({
+            t: 'ws_close',
+            s: streamId,
+            code: 4001,
+            reason: 'a'.repeat(120) + '\u20ac\u20ac',
+        }), false);
+        const result = await closed;
+        expect(result.code).toBe(4001);
+        expect(result.reason).toBe('a'.repeat(120) + '\u20ac');
+        expect(Buffer.byteLength(result.reason, 'utf8')).toBe(123);
+    }, 10_000);
+
+    it('normalizes an unsendable code and an overlong reason together', async () => {
+        const { client, streamId } = await openBrowserStream();
+        const closed = waitForClose(client);
+        mockWs.emit('message', encodeJsonFrame({
+            t: 'ws_close',
+            s: streamId,
+            code: 1004,
+            reason: 'x'.repeat(200),
+        }), false);
+        const result = await closed;
+        expect(result.code).toBe(1011);
+        expect(result.reason).toBe('x'.repeat(123));
+    }, 10_000);
+
+    it.each([1011, 1014, 3000, 4999])(
+        'forwards legal upstream close code %i unchanged',
+        async (code) => {
+            const { client, streamId } = await openBrowserStream();
+            const closed = waitForClose(client);
+            mockWs.emit('message', encodeJsonFrame({ t: 'ws_close', s: streamId, code, reason: 'upstream gone' }), false);
+            const result = await closed;
+            expect(result.code).toBe(code);
+            expect(result.reason).toBe('upstream gone');
+        },
+        10_000,
+    );
+
+    it('forwards a legal reason at the length limit unchanged', async () => {
+        const { client, streamId } = await openBrowserStream();
+        const closed = waitForClose(client);
+        const reason = 'r'.repeat(123);
+        mockWs.emit('message', encodeJsonFrame({ t: 'ws_close', s: streamId, code: 4001, reason }), false);
+        const result = await closed;
+        expect(result.reason).toBe(reason);
     }, 10_000);
 });
