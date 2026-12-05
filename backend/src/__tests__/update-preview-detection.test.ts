@@ -275,9 +275,24 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
             forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'pw@registry', 'user:pw'],
         },
         {
-            name: 'an encoded query delimiter',
-            image: 'registry.example.com/app:latest%3Ftoken=SYNTHETIC_SUFFIX_VALUE',
-            forbidden: ['SYNTHETIC_SUFFIX_VALUE', '%3F', 'token='],
+            name: 'an encoded query delimiter plus an encoded at-sign',
+            image: 'registry.example.com/app:latest%3Ftoken=prefix%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%3F', '%40', 'token='],
+        },
+        {
+            name: 'an encoded fragment',
+            image: 'registry.example.com/app:latest%23synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%23'],
+        },
+        {
+            name: 'an encoded whitespace token assignment',
+            image: 'registry.example.com/app:latest%20token=prefix%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%20', 'token='],
+        },
+        {
+            name: 'userinfo plus an encoded query delimiter and at-sign',
+            image: 'user:pw@registry.example.com/app:latest%3Ftoken=prefix%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', 'pw@registry', 'user:pw', '%3F'],
         },
         {
             name: 'a whitespace-separated token assignment',
@@ -417,6 +432,38 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
 
     it('keeps a digest-pinned keyword-named reference intact', async () => {
         const image = `registry.example.com/team/token:1.2.3@sha256:${'b'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+    });
+
+    // A single dotted or `localhost` component is a Docker Hub repository
+    // name, not a registry; only a following path makes it a registry.
+    it.each([
+        ['a dotted short name', 'my.app:1.2.3'],
+        ['an underscored short name', 'my.app_name:1.2.3'],
+        ['bare localhost', 'localhost:1.2.3'],
+        ['localhost as a registry path', 'localhost/app:1.2.3'],
+    ])('keeps %s intact and detects the higher tag', async (_name, image) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
+        expect(preview.summary.next_tag).toBe('1.2.4');
+    });
+
+    it('keeps a digest-pinned short name intact', async () => {
+        const image = `my.app:1.2.3@sha256:${'c'.repeat(64)}`;
         mocks.images.mockResolvedValue([{ service: 'web', image }]);
         mocks.compare.mockResolvedValue({ kind: 'match' });
         mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });

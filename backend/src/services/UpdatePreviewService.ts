@@ -37,7 +37,7 @@ import {
     type ServiceDetectionDirective,
     type ServiceDetectionState,
 } from './updateDetectionDirectives';
-import { errorMessageForLog, redactImageReference, sanitizeForLog } from '../utils/safeLog';
+import { decodeDockerImagePath, errorMessageForLog, redactImageReference, sanitizeForLog } from '../utils/safeLog';
 
 const REDACTED_IMAGE_PREFIX = '[redacted]@';
 const INVALID_IMAGE_REFERENCE = '[invalid image reference]';
@@ -85,7 +85,11 @@ function isValidImageReference(reference: string): boolean {
     const parts = body.split('/');
     if (parts.some(part => part.length === 0)) return false;
     const first = parts[0];
-    const registryLike = first === 'localhost' || first.includes('.') || first.includes(':');
+    // A single component is a Docker Hub repository name even when it has a
+    // dot or is `localhost`. Only a following path makes the first component
+    // a registry.
+    const registryLike = parts.length > 1
+        && (first === 'localhost' || first.includes('.') || first.includes(':'));
     if (registryLike) {
         if (!IMAGE_REGISTRY.test(first)) return false;
         parts.shift();
@@ -101,7 +105,9 @@ function credentialSeparators(image: string): number {
 }
 
 /**
- * A value-level image reference boundary. Reject a raw value with a query,
+ * A value-level image reference boundary. Validate the decoded spelling the
+ * userinfo splitter reads, so an encoded question mark, hash, whitespace or
+ * at-sign cannot change the meaning after the raw check. Reject a query,
  * fragment, whitespace, control character or ambiguous credential separator
  * before any userinfo handling, so a query or fragment containing `@` cannot
  * be read as userinfo. A valid credential has only its userinfo removed; a
@@ -109,11 +115,12 @@ function credentialSeparators(image: string): number {
  * ambiguous becomes the fixed sentinel with no reference identity.
  */
 function safeImageReference(image: string): SafeImageReference {
-    if (IMAGE_REFERENCE_FORBIDDEN.test(image) || credentialSeparators(image) > 1) {
+    const decoded = decodeDockerImagePath(image);
+    if (IMAGE_REFERENCE_FORBIDDEN.test(decoded) || credentialSeparators(decoded) > 1) {
         return { valid: false, reference: '', display: INVALID_IMAGE_REFERENCE };
     }
-    const digest = IMAGE_DIGEST_TAIL.exec(image);
-    const head = digest === null ? image : image.slice(0, digest.index);
+    const digest = IMAGE_DIGEST_TAIL.exec(decoded);
+    const head = digest === null ? decoded : decoded.slice(0, digest.index);
     if (head.lastIndexOf('@') === 0) {
         return { valid: false, reference: '', display: INVALID_IMAGE_REFERENCE };
     }
