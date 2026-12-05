@@ -97,26 +97,36 @@ function isValidImageReference(reference: string): boolean {
     return parts.length > 0 && parts.every(part => IMAGE_NAME_COMPONENT.test(part));
 }
 
-/** The count of literal credential separators, excluding the digest's own `@`. */
-function credentialSeparators(image: string): number {
+/**
+ * Reject a raw value whose encoding can turn a path delimiter into a userinfo
+ * separator. A credential needs one literal `@` before its remainder, so any
+ * percent sign outside an existing literal separator is ambiguous. Encoded
+ * characters before the separator stay allowed, since a real password can
+ * carry them.
+ */
+function hasAmbiguousRawSeparator(image: string): boolean {
     const digest = IMAGE_DIGEST_TAIL.exec(image);
     const head = digest === null ? image : image.slice(0, digest.index);
-    return (head.match(/@/g) ?? []).length;
+    const at = head.indexOf('@');
+    const atCount = (head.match(/@/g) ?? []).length;
+    if (atCount > 1) return true;
+    if (atCount === 0) return image.includes('%');
+    return head.slice(at + 1).includes('%');
 }
 
 /**
- * A value-level image reference boundary. Validate the decoded spelling the
- * userinfo splitter reads, so an encoded question mark, hash, whitespace or
- * at-sign cannot change the meaning after the raw check. Reject a query,
- * fragment, whitespace, control character or ambiguous credential separator
- * before any userinfo handling, so a query or fragment containing `@` cannot
- * be read as userinfo. A valid credential has only its userinfo removed; a
- * valid credential-free value passes through byte-identical. Everything
- * ambiguous becomes the fixed sentinel with no reference identity.
+ * A value-level image reference boundary. Reject a raw value whose encoded
+ * delimiters can move the userinfo split, then validate the decoded spelling
+ * the splitter reads, so an encoded question mark, hash or whitespace cannot
+ * change the meaning. Reject a query, fragment, whitespace, control character
+ * or ambiguous credential separator before any userinfo handling. A valid
+ * credential has only its userinfo removed; a valid credential-free value
+ * passes through byte-identical. Everything ambiguous becomes the fixed
+ * sentinel with no reference identity.
  */
 function safeImageReference(image: string): SafeImageReference {
     const decoded = decodeDockerImagePath(image);
-    if (IMAGE_REFERENCE_FORBIDDEN.test(decoded) || credentialSeparators(decoded) > 1) {
+    if (hasAmbiguousRawSeparator(image) || IMAGE_REFERENCE_FORBIDDEN.test(decoded)) {
         return { valid: false, reference: '', display: INVALID_IMAGE_REFERENCE };
     }
     const digest = IMAGE_DIGEST_TAIL.exec(decoded);

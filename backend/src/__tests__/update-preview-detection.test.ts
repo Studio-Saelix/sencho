@@ -295,6 +295,26 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
             forbidden: ['synthetic_suffix_value', 'pw@registry', 'user:pw', '%3F'],
         },
         {
+            name: 'an encoded at-sign in the reference path',
+            image: 'registry.example.com/app%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%40'],
+        },
+        {
+            name: 'an encoded colon in the reference path',
+            image: 'registry.example.com/app%3A1.2.3',
+            forbidden: ['%3A', '1.2.3'],
+        },
+        {
+            name: 'an encoded hash in the reference path',
+            image: 'registry.example.com/app%23synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%23'],
+        },
+        {
+            name: 'userinfo plus an encoded delimiter in the reference path',
+            image: 'user:pw@registry.example.com/app%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', 'pw@registry', 'user:pw', '%40'],
+        },
+        {
             name: 'a whitespace-separated token assignment',
             image: 'registry.example.com/app:latest token=SYNTHETIC_SUFFIX_VALUE',
             forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'token='],
@@ -470,5 +490,22 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
         const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
         expect(preview.images[0].image).toBe(image);
         expect(preview.summary.primary_image).toBe(image);
+    });
+
+    it('removes only the userinfo when the password carries an encoded at-sign', async () => {
+        const image = 'user:pw%40x@registry.example.com/app:1.2.3';
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe('[redacted]@registry.example.com/app:1.2.3');
+        expect(preview.summary.primary_image).toBe('[redacted]@registry.example.com/app:1.2.3');
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.rollback_target).toBe('registry.example.com/app:1.2.3');
+        for (const text of stringsDeep(preview)) {
+            expect(text).not.toContain('pw%40x');
+            expect(text).not.toContain('pw@x');
+        }
     });
 });
