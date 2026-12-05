@@ -40,29 +40,93 @@ import {
 import { errorMessageForLog, redactImageReference, sanitizeForLog } from '../utils/safeLog';
 
 const REDACTED_IMAGE_PREFIX = '[redacted]@';
+const INVALID_IMAGE_REFERENCE = '[invalid image reference]';
+
+// Docker's reference grammar for the parts this preview parses. The name
+// components are lowercase with `.`, `_`, `__` or `-` separators; the tag and
+// digest follow the distribution reference rules.
+const IMAGE_NAME_COMPONENT = /^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$/;
+const IMAGE_TAG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
+const IMAGE_DIGEST = /^[A-Za-z0-9]+(?:[+._-][A-Za-z0-9]+)*:[0-9A-Fa-f]{32,}$/;
+const IMAGE_REGISTRY = /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$/;
+const IMAGE_REFERENCE_FORBIDDEN = /[?#\s\x00-\x1F\x7F]/;
+const IMAGE_DIGEST_TAIL = /@[A-Za-z0-9]+(?:[+._-][A-Za-z0-9]+)*:[0-9A-Fa-f]{32,}$/;
 
 interface SafeImageReference {
-    /** Credential-free reference with no query or fragment, for parsing. */
+    valid: boolean;
+    /** Credential-free reference for parsing; empty when invalid. */
     reference: string;
-    /** What the log and the response may carry, with the marker only for userinfo. */
+    /** What the log and the response may carry; the sentinel when invalid. */
     display: string;
 }
 
 /**
- * A value-level safe image reference. First remove userinfo with the
- * grammar-only helper, so a credential-free reference named like a secret word
- * is unchanged. Then cut at the first `?` or `#`: a valid image reference
- * cannot contain either, so an ancillary query or fragment credential stops
- * there without touching the repository path.
+ * Whether the credential-free remainder is a strict Docker image reference:
+ * an optional registry with a domain or port, lowercase repository path
+ * components, an optional tag, and an optional digest. Anything else is
+ * ambiguous and is rejected instead of being repaired piecemeal.
+ */
+function isValidImageReference(reference: string): boolean {
+    if (reference.length === 0) return false;
+    let body = reference;
+    const digestAt = body.lastIndexOf('@');
+    if (digestAt !== -1) {
+        if (!IMAGE_DIGEST.test(body.slice(digestAt + 1))) return false;
+        body = body.slice(0, digestAt);
+        if (body.includes('@')) return false;
+    }
+    const slash = body.lastIndexOf('/');
+    const colon = body.lastIndexOf(':');
+    if (colon > slash) {
+        if (!IMAGE_TAG.test(body.slice(colon + 1))) return false;
+        body = body.slice(0, colon);
+    }
+    if (body.length === 0) return false;
+    const parts = body.split('/');
+    if (parts.some(part => part.length === 0)) return false;
+    const first = parts[0];
+    const registryLike = first === 'localhost' || first.includes('.') || first.includes(':');
+    if (registryLike) {
+        if (!IMAGE_REGISTRY.test(first)) return false;
+        parts.shift();
+    }
+    return parts.length > 0 && parts.every(part => IMAGE_NAME_COMPONENT.test(part));
+}
+
+/** The count of literal credential separators, excluding the digest's own `@`. */
+function credentialSeparators(image: string): number {
+    const digest = IMAGE_DIGEST_TAIL.exec(image);
+    const head = digest === null ? image : image.slice(0, digest.index);
+    return (head.match(/@/g) ?? []).length;
+}
+
+/**
+ * A value-level image reference boundary. Reject a raw value with a query,
+ * fragment, whitespace, control character or ambiguous credential separator
+ * before any userinfo handling, so a query or fragment containing `@` cannot
+ * be read as userinfo. A valid credential has only its userinfo removed; a
+ * valid credential-free value passes through byte-identical. Everything
+ * ambiguous becomes the fixed sentinel with no reference identity.
  */
 function safeImageReference(image: string): SafeImageReference {
+    if (IMAGE_REFERENCE_FORBIDDEN.test(image) || credentialSeparators(image) > 1) {
+        return { valid: false, reference: '', display: INVALID_IMAGE_REFERENCE };
+    }
+    const digest = IMAGE_DIGEST_TAIL.exec(image);
+    const head = digest === null ? image : image.slice(0, digest.index);
+    if (head.lastIndexOf('@') === 0) {
+        return { valid: false, reference: '', display: INVALID_IMAGE_REFERENCE };
+    }
     const redacted = redactImageReference(image);
     const hadCredential = redacted.startsWith(REDACTED_IMAGE_PREFIX);
-    const withoutUserinfo = hadCredential
+    const reference = hadCredential
         ? redacted.slice(REDACTED_IMAGE_PREFIX.length)
         : redacted;
-    const reference = withoutUserinfo.split(/[?#]/, 1)[0];
+    if (!isValidImageReference(reference)) {
+        return { valid: false, reference: '', display: INVALID_IMAGE_REFERENCE };
+    }
     return {
+        valid: true,
         reference,
         display: hadCredential ? `${REDACTED_IMAGE_PREFIX}${reference}` : reference,
     };
@@ -201,7 +265,8 @@ export interface LocalDigestInfo {
 }
 
 export interface ComputePreviewDeps {
-    getLocalDigest: (imageRef: string, parsed: ParsedRef) => Promise<LocalDigestInfo>;
+    /** `authoredRef` is the original value, used only to redact an error echo. */
+    getLocalDigest: (imageRef: string, parsed: ParsedRef, authoredRef?: string) => Promise<LocalDigestInfo>;
     compareDigest: typeof compareLocalToRemoteTagDetailed;
     listRegistryTagsResult: ListRegistryTagsResultFn;
     getCredentials: (registry: string) => Promise<RegistryCredentials | null>;
@@ -336,33 +401,40 @@ async function computeImageDetection(
     imageRef: string,
     deps: ComputePreviewDeps,
 ): Promise<{ preview: UpdatePreviewImage; detected: ImageUpdateDetectResult | null }> {
-    // A credential or ancillary query in the authored reference must not decide
-    // the registry, the repository, or the tag. Inspect still receives the
-    // authored value, since that is the reference the Compose file names.
-    const parsed = parseImageRef(safeImageReference(imageRef).reference);
+    // Reject before parsing, inspecting or logging anything from the authored
+    // value: a malformed reference can carry a query or fragment credential
+    // that no piecemeal cleanup can safely separate.
+    const safe = safeImageReference(imageRef);
+    if (!safe.valid) {
+        console.warn('[UpdatePreview] local image inspect failed: image reference is not valid');
+        return { preview: notCheckableImage(service, INVALID_IMAGE_REFERENCE), detected: null };
+    }
+    // A valid credential has already lost its userinfo, so nothing here can
+    // decide the registry, the repository, or the tag.
+    const parsed = parseImageRef(safe.reference);
     if (!parsed) {
-        return { preview: notCheckableImage(service, imageRef), detected: null };
+        return { preview: notCheckableImage(service, safe.display), detected: null };
     }
 
     const credentials = await deps.getCredentials(parsed.registry);
-    const localInfo = await deps.getLocalDigest(imageRef, parsed);
+    const localInfo = await deps.getLocalDigest(safe.reference, parsed, imageRef);
     // A locally-built / non-registry-backed image (no RepoDigests at all) is
     // not_checkable, matching ImageUpdateService.checkImage: it must never be
     // funneled into detectImageUpdate's "no local digest" error path, which
     // would misreport it as a verification failure instead of not applicable.
     if (localInfo.emptyReason === 'not_checkable') {
-        return { preview: notCheckableImage(service, imageRef), detected: null };
+        return { preview: notCheckableImage(service, safe.display), detected: null };
     }
     // Inspect failure and unresolved RepoDigests never reach the registry, and
     // detectImageUpdate's generic "no local digest" reason would blur these two
     // distinct causes together; keep the specific reason, matching what
     // ImageUpdateService.checkImage reports for the same two cases.
     if (localInfo.emptyReason === 'inspect_failed') {
-        return { preview: failedLocalDigestImage(service, imageRef, parsed.tag, 'Failed to inspect local image'), detected: null };
+        return { preview: failedLocalDigestImage(service, safe.display, parsed.tag, 'Failed to inspect local image'), detected: null };
     }
     if (localInfo.emptyReason === 'unresolved') {
         return {
-            preview: failedLocalDigestImage(service, imageRef, parsed.tag, 'Could not resolve a local registry digest'),
+            preview: failedLocalDigestImage(service, safe.display, parsed.tag, 'Could not resolve a local registry digest'),
             detected: null,
         };
     }
@@ -378,27 +450,43 @@ async function computeImageDetection(
             listRegistryTagsResult: deps.listRegistryTagsResult,
         },
     });
-    return { preview: imageFromDetect(service, imageRef, parsed.tag, detected), detected };
+    return { preview: imageFromDetect(service, safe.display, parsed.tag, detected), detected };
 }
 
 /**
- * One image as the response carries it. A credential-bearing or query-bearing
- * reference is sanitized, and the tag is read from the safe spelling, since
- * the authored credential or query otherwise reads as the tag.
+ * One image as the response carries it. A malformed reference becomes the
+ * sentinel and is not checkable. A valid credential is displayed with the
+ * marker, and the tag is read from the credential-free identity.
  */
 function responseImage(image: UpdatePreviewImage): UpdatePreviewImage {
     const safe = safeImageReference(image.image);
+    if (!safe.valid) {
+        return {
+            ...image,
+            image: INVALID_IMAGE_REFERENCE,
+            current_tag: 'unknown',
+            next_tag: null,
+            has_update: false,
+            digest_update: false,
+            tag_update: false,
+            semver_bump: 'none',
+            candidate_digest: null,
+            check_status: 'not_checkable',
+            check_error: null,
+            digest_error: null,
+        };
+    }
     if (safe.display === image.image) return image;
     const parsed = parseImageRef(safe.reference);
     return { ...image, image: safe.display, current_tag: parsed?.tag ?? image.current_tag };
 }
 
 function buildRollbackTarget(image: string, currentTag: string): string | null {
-    // A credential-bearing reference parses at the password's first `@`, and a
-    // query or fragment is not part of the reference, so the target is built
-    // from the safe spelling. The caller's tag is only trusted when nothing
-    // had to be removed.
+    // A malformed value has no reference to roll back to. A valid credential
+    // is parsed from its credential-free identity; the caller's tag is only
+    // trusted when nothing had to be removed.
     const safe = safeImageReference(image);
+    if (!safe.valid) return null;
     const parsed = parseImageRef(safe.reference);
     if (!parsed) return null;
     const tag = safe.reference === image ? currentTag : parsed.tag;
@@ -427,9 +515,12 @@ export function buildSummary(
     images: UpdatePreviewImage[],
     buildServices: string[] = [],
 ): UpdatePreview {
-    const updated = images.filter(i => i.has_update);
+    // The preview is the response surface, so sanitize before any summary field
+    // is derived. A malformed reference contributes no update and no tag.
+    const responseImages = images.map(responseImage);
+    const updated = responseImages.filter(i => i.has_update);
     const hasUpdate = updated.length > 0;
-    const primary = updated[0] ?? images[0] ?? null;
+    const primary = updated[0] ?? responseImages[0] ?? null;
     const overallBump = updated.reduce<SemverBump>(
         (acc, img) => maxBump(acc, img.semver_bump),
         'none',
@@ -444,28 +535,23 @@ export function buildSummary(
         : updated.some(i => i.next_tag !== null && i.next_tag !== i.current_tag)
             ? 'tag'
             : 'digest';
-    const verificationError = images.find(i => i.check_error)?.check_error ?? null;
-    // The preview is the response surface, so an authored credential never
-    // leaves the service. The internal image values stay raw for parsing above
-    // and for the rollback target, which redacts on its own.
-    const responseImages = images.map(responseImage);
-    const primaryResponse = primary ? responseImage(primary) : null;
+    const verificationError = responseImages.find(i => i.check_error)?.check_error ?? null;
     return {
         stack_name: stackName,
         images: responseImages,
         build_services: buildServices,
         summary: {
             has_update: hasUpdate,
-            primary_image: primaryResponse ? primaryResponse.image : null,
-            current_tag: primaryResponse ? primaryResponse.current_tag : null,
-            next_tag: primaryResponse ? primaryResponse.next_tag : null,
+            primary_image: primary ? primary.image : null,
+            current_tag: primary ? primary.current_tag : null,
+            next_tag: primary ? primary.next_tag : null,
             semver_bump: overallBump,
             update_kind: updateKind,
             blocked,
             blocked_reason: blocked ? 'Major version jumps require human review before applying.' : null,
             has_build_services: hasBuildServices,
             rebuild_available: hasBuildServices,
-            check_status: rollupPreviewCheckStatus(images),
+            check_status: rollupPreviewCheckStatus(responseImages),
             verification_failed: verificationError !== null,
             verification_error: verificationError,
         },
@@ -576,7 +662,7 @@ export class UpdatePreviewService {
             getCredentials: (registry) => RegistryService.getInstance().getAuthForRegistry(registry),
             compareDigest: compareLocalToRemoteTagDetailed,
             listRegistryTagsResult,
-            getLocalDigest: async (imageRef: string, parsed: ParsedRef): Promise<LocalDigestInfo> => {
+            getLocalDigest: async (imageRef: string, parsed: ParsedRef, authoredRef = imageRef): Promise<LocalDigestInfo> => {
                 try {
                     const inspect = await docker.getDocker().getImage(imageRef).inspect();
                     const repoDigests: string[] = inspect.RepoDigests ?? [];
@@ -594,16 +680,13 @@ export class UpdatePreviewService {
                         emptyReason: digests.length === 0 ? 'unresolved' : null,
                     };
                 } catch (err) {
-                    // The authored reference can carry a registry credential
-                    // in userinfo or in a query, and Docker echoes the
-                    // reference (or its rewritten name) in its own error. The
-                    // reference value is reduced at its own syntax, while the
-                    // error text runs the free-text scrubber through the
-                    // log-safe error helper.
+                    // A malformed value never reaches inspect. For a valid one
+                    // the authored value is used only so the error echo can be
+                    // redacted alongside the reference the log shows.
                     console.warn(
                         '[UpdatePreview] local image inspect failed for %s:',
-                        sanitizeForLog(safeImageReference(imageRef).display),
-                        errorMessageForLog(err, { imageRef }),
+                        sanitizeForLog(safeImageReference(authoredRef).display),
+                        errorMessageForLog(err, { imageRef: authoredRef }),
                     );
                     return { digests: [], platform: { os: '', architecture: '' }, emptyReason: 'inspect_failed' };
                 }

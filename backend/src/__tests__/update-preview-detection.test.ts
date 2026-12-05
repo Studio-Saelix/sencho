@@ -258,53 +258,68 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
         }
     });
 
-    it('redacts userinfo and an ancillary query token from the warning and every response value', async () => {
-        const secret = 'FAKE_QG_DELTA_TOKEN';
-        const image = `https://user:pw@registry.example.com/app:latest?token=${secret}`;
+    it.each([
+        {
+            name: 'a query token with an at-sign',
+            image: 'registry.example.com/app:latest?token=prefix@SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'token=prefix'],
+        },
+        {
+            name: 'a fragment token',
+            image: 'registry.example.com/app:latest#SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE'],
+        },
+        {
+            name: 'userinfo plus a query token with an at-sign',
+            image: 'user:pw@registry.example.com/app:latest?token=prefix@SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'pw@registry', 'user:pw'],
+        },
+        {
+            name: 'an encoded query delimiter',
+            image: 'registry.example.com/app:latest%3Ftoken=SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE', '%3F', 'token='],
+        },
+        {
+            name: 'a whitespace-separated token assignment',
+            image: 'registry.example.com/app:latest token=SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'token='],
+        },
+        {
+            name: 'a plain query-only token',
+            image: 'registry.example.com/app:latest?token=FAKE_QG_DELTA_TOKEN',
+            forbidden: ['FAKE_QG_DELTA_TOKEN'],
+        },
+        {
+            name: 'a fragment-only value whose caught error would echo the reference',
+            image: 'registry.example.com/app:latest#SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE'],
+            echo: true,
+        },
+    ])('rejects $name to the fixed sentinel', async ({ image, forbidden, echo }) => {
         mocks.images.mockResolvedValue([{ service: 'web', image }]);
-        mocks.inspect.mockRejectedValue(new Error(`No such image: ${image}`));
+        if (echo) mocks.inspect.mockRejectedValue(new Error(`No such image: ${image}`));
         const logs = capturePreviewWarnings();
         try {
             const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
-            const warning = logs.previewWarn();
-            expect(warning).toBeDefined();
+            // A malformed value never reaches Docker, so no caught error can
+            // echo the suffix and the warning carries no authored reference.
+            expect(mocks.inspect).not.toHaveBeenCalled();
+            expect(logs.loggedArgs()).toEqual([
+                '[UpdatePreview] local image inspect failed: image reference is not valid',
+            ]);
             for (const arg of logs.loggedArgs()) {
-                expect(arg).not.toContain('pw');
-                expect(arg).not.toContain(secret);
+                for (const fragment of forbidden) expect(arg).not.toContain(fragment);
             }
-            expect(logs.logged()).not.toContain(secret);
-            expect(warning?.[1]).toBe('[redacted]@registry.example.com/app:latest');
 
-            expect(preview.images[0].image).toBe('[redacted]@registry.example.com/app:latest');
-            expect(preview.summary.primary_image).toBe('[redacted]@registry.example.com/app:latest');
-            expect(preview.images[0].current_tag).toBe('latest');
-            expect(preview.summary.current_tag).toBe('latest');
-            expect(preview.rollback_target).toBe('registry.example.com/app:latest');
+            expect(preview.images[0].image).toBe('[invalid image reference]');
+            expect(preview.summary.primary_image).toBe('[invalid image reference]');
+            expect(preview.images[0].current_tag).toBe('unknown');
+            expect(preview.summary.current_tag).toBe('unknown');
+            expect(preview.rollback_target).toBeNull();
+            expect(preview.images[0].check_status).toBe('not_checkable');
             for (const text of stringsDeep(preview)) {
-                expect(text).not.toContain('pw');
-                expect(text).not.toContain(secret);
+                for (const fragment of forbidden) expect(text).not.toContain(fragment);
             }
-            expect(preview.images[0].check_error).toBe('Failed to inspect local image');
-        } finally {
-            logs.restore();
-        }
-    });
-
-    it('drops a query-only token without adding a redaction prefix', async () => {
-        const secret = 'FAKE_QG_DELTA_TOKEN';
-        const image = `registry.example.com/team/app:latest?token=${secret}`;
-        mocks.images.mockResolvedValue([{ service: 'web', image }]);
-        mocks.inspect.mockRejectedValue(new Error(`No such image: ${image}`));
-        const logs = capturePreviewWarnings();
-        try {
-            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
-            expect(logs.logged()).not.toContain(secret);
-            expect(preview.images[0].image).toBe('registry.example.com/team/app:latest');
-            expect(preview.summary.primary_image).toBe('registry.example.com/team/app:latest');
-            expect(preview.images[0].current_tag).toBe('latest');
-            expect(preview.rollback_target).toBe('registry.example.com/team/app:latest');
-            expect(preview.images[0].image).not.toContain('[redacted]@');
-            for (const text of stringsDeep(preview)) expect(text).not.toContain(secret);
         } finally {
             logs.restore();
         }
