@@ -25,6 +25,36 @@ export type StrictSettingNumberResult =
   | { ok: true; value: number }
   | { ok: false; message: string };
 
+/**
+ * Format a finite number as plain decimal text, never in exponent notation.
+ *
+ * `String(value)` already gives plain decimal for ordinary magnitudes, but it
+ * switches to exponent notation at or above 1e21 and below 1e-6. Those strings
+ * do not match the decimal grammar above, so a value accepted on write would
+ * not be accepted if the stored string came back as input. Expand the shortest
+ * round-trip representation instead of rounding, so the text denotes the same
+ * number the parser accepted.
+ */
+export function formatSettingNumber(value: number): string {
+  const text = String(value);
+  const match = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
+  if (!match) return text;
+
+  const [, sign, integerPart, fractionPart = '', exponentText] = match;
+  const digits = integerPart + fractionPart;
+  const pointIndex = integerPart.length + Number(exponentText);
+
+  let plain: string;
+  if (pointIndex <= 0) {
+    plain = `0.${'0'.repeat(-pointIndex)}${digits}`;
+  } else if (pointIndex >= digits.length) {
+    plain = digits + '0'.repeat(pointIndex - digits.length);
+  } else {
+    plain = `${digits.slice(0, pointIndex)}.${digits.slice(pointIndex)}`;
+  }
+  return sign + plain;
+}
+
 /** Describe the accepted shape and range for error messages. */
 function expectedValue(options: StrictSettingNumberOptions): string {
   const integer = options.integer !== false;
