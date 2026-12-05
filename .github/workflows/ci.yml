@@ -334,6 +334,26 @@ jobs:
           docker run --rm --entrypoint sh sencho:pr-test -c \
             'docker --version && docker compose version && git --version'
 
+      - name: Assert the image has no compiled tests
+        # The backend build type-checks the test sources and then prunes the
+        # compiled copies before the dist tree reaches the image. Fail if a
+        # change ever lets them back in.
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh sencho:pr-test -c '
+            if [ -e /app/dist/__tests__ ]; then
+              echo "FAILED: /app/dist/__tests__ is present in the image"
+              exit 1
+            fi
+            matches=$(find /app/dist -type f \( -name "*.test.js" -o -name "*.test.js.map" -o -name "*.spec.js" -o -name "*.spec.js.map" \))
+            if [ -n "$matches" ]; then
+              echo "FAILED: compiled test files found in the image:"
+              echo "$matches"
+              exit 1
+            fi
+            echo "no compiled tests under /app/dist"
+          '
+
       - name: Assert the image pins the helper digest
         # The pin is baked in as an ENV whose default is empty, so a broken
         # plumbing change would otherwise ship silently.
