@@ -19,8 +19,8 @@ describe('UpdateStatusBadge', () => {
   it('keeps the success tone on the completed pill instead of the primary hover', () => {
     render(<UpdateStatusBadge status="completed" />);
     const badge = screen.getByText('Updated').closest('div');
-    expect(badge).toHaveClass('bg-success-muted', 'text-success', 'hover:bg-success-muted');
-    expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
+    expect(badge).toHaveClass('bg-success-muted', 'text-success', 'shadow', 'hover:bg-success-muted');
+    expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80', 'shadow-none');
   });
 
   it('keeps the brand tone on the updating pill instead of the primary hover', () => {

@@ -19,13 +19,16 @@ const badgeVariants = cva(
           "border-card-border/40 bg-muted text-muted-foreground hover:bg-muted",
         // Tinted status tones own their hover as well as their resting
         // background, so a pointer over them keeps the tone instead of
-        // falling back to the default variant's primary hover.
+        // falling back to the default variant's primary hover. They also
+        // carry the default variant's shadow, since callers migrated from it
+        // and should keep their resting lift. A caller that never had the
+        // shadow opts out with `shadow-none`.
         success:
-          "border-success/30 bg-success-muted text-success hover:bg-success-muted",
+          "border-success/30 bg-success-muted text-success shadow hover:bg-success-muted",
         warning:
-          "border-warning/30 bg-warning/15 text-warning hover:bg-warning/15",
+          "border-warning/30 bg-warning/15 text-warning shadow hover:bg-warning/15",
         brand:
-          "border-brand/30 bg-brand/15 text-brand hover:bg-brand/15",
+          "border-brand/30 bg-brand/15 text-brand shadow hover:bg-brand/15",
       },
       size: {
         default: "px-2.5 py-0.5 text-xs",

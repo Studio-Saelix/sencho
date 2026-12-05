@@ -193,8 +193,8 @@ describe('NodeCard', () => {
   it('keeps the warning tone on the Update available pill instead of the primary hover', () => {
     render(<NodeCard {...baseProps(onlineNode())} updateStatus={updateAvailableStatus} onUpdate={vi.fn()} />);
     const pill = screen.getByText('Update available').closest('div');
-    expect(pill).toHaveClass('bg-warning/15', 'text-warning', 'hover:bg-warning/15');
-    expect(pill).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
+    expect(pill).toHaveClass('bg-warning/15', 'text-warning', 'shadow', 'hover:bg-warning/15');
+    expect(pill).not.toHaveClass('bg-primary', 'hover:bg-primary/80', 'shadow-none');
   });
 
   it('hides the update button and shows Pinned when updateBlocked', () => {
