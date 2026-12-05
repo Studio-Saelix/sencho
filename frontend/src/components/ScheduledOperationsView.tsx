@@ -965,7 +965,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                     <TableCell>
                       <div className="flex items-center gap-1.5">
                         {task.last_status === 'success' ? (
-                          <Badge className="bg-success-muted text-success border-success/20">Success</Badge>
+                          <Badge variant="success" className="border-success/20">Success</Badge>
                         ) : task.last_status === 'failure' ? (
                           <Badge variant="destructive">Failed</Badge>
                         ) : (
@@ -1501,7 +1501,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                         </TableCell>
                         <TableCell>
                           {run.status === 'success' ? (
-                            <Badge className="bg-success-muted text-success border-success/20">Success</Badge>
+                            <Badge variant="success" className="border-success/20">Success</Badge>
                           ) : run.status === 'failure' ? (
                             <Badge variant="destructive">Failed</Badge>
                           ) : (

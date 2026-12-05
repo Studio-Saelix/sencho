@@ -25,14 +25,14 @@ const mono = 'font-mono text-sm text-stat-value';
 function BuildChannelChip({ label }: { label: string }) {
     if (label === 'Dev') {
         return (
-            <Badge size="compact" className="bg-warning/15 text-warning border-warning/30">
+            <Badge variant="warning" size="compact">
                 <FlaskConical className="w-2.5 h-2.5 mr-0.5" strokeWidth={1.5} /> Dev
             </Badge>
         );
     }
     if (label === 'Preview') {
         return (
-            <Badge size="compact" className="bg-brand/15 text-brand border-brand/30">
+            <Badge variant="brand" size="compact">
                 Preview
             </Badge>
         );

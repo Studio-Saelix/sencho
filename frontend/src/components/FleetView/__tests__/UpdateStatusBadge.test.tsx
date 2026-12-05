@@ -16,6 +16,20 @@ describe('UpdateStatusBadge', () => {
     expect(screen.getByText('Updated')).toBeInTheDocument();
   });
 
+  it('keeps the success tone on the completed pill instead of the primary hover', () => {
+    render(<UpdateStatusBadge status="completed" />);
+    const badge = screen.getByText('Updated').closest('div');
+    expect(badge).toHaveClass('bg-success-muted', 'text-success', 'shadow', 'hover:bg-success-muted');
+    expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80', 'shadow-none');
+  });
+
+  it('keeps the brand tone on the updating pill instead of the primary hover', () => {
+    render(<UpdateStatusBadge status="updating" />);
+    const badge = screen.getByText('Updating').closest('div');
+    expect(badge).toHaveClass('bg-brand/15', 'text-brand', 'hover:bg-brand/15');
+    expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
+  });
+
   it('labels timeout and failed distinctly', () => {
     const { rerender } = render(<UpdateStatusBadge status="timeout" />);
     expect(screen.getByText('Timed out')).toBeInTheDocument();

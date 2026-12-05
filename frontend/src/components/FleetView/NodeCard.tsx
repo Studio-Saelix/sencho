@@ -212,7 +212,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                     />
                                 )}
                                 {isOnline && updateStatus?.updateAvailable && !updateStatus.updateStatus && !updateStatus?.skipActive && !(updateStatus?.updateBlocked && updateStatus?.imageChannel !== 'hardened') && (
-                                    <Badge size="compact" className="bg-warning/15 text-warning border-warning/30">
+                                    <Badge variant="warning" size="compact">
                                         Update available
                                     </Badge>
                                 )}
@@ -225,7 +225,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                     </Badge>
                                 )}
                                 {updateStatus?.isDevImage && (
-                                    <Badge size="compact" className="bg-warning/15 text-warning border-warning/30">
+                                    <Badge variant="warning" size="compact">
                                         <FlaskConical className="w-2.5 h-2.5 mr-0.5" strokeWidth={1.5} /> Integration image
                                     </Badge>
                                 )}

@@ -150,6 +150,28 @@ describe('SSOSection error surfacing', () => {
     expect(onSwitches).toHaveLength(1);
     expect(onSwitches[0]).toHaveTextContent('ON');
   });
+
+  it('keeps the Active badge flat, since it came from the secondary variant', async () => {
+    mockedFetch.mockImplementation((path: string) => {
+      if (path === '/sso/config') {
+        return Promise.resolve(res(true, [{
+          provider: 'oidc_github',
+          enabled: true,
+          displayName: 'GitHub',
+          oidcClientId: 'client',
+        }]));
+      }
+      if (path === '/sso/auth-mode') {
+        return Promise.resolve(res(true, { authenticationMode: 'local_and_sso', localLoginEnabled: true }));
+      }
+      return Promise.resolve(res(true, {}));
+    });
+    render(<SSOSection />);
+
+    const badge = (await screen.findByText('Active')).closest('div');
+    expect(badge).toHaveClass('bg-success-muted', 'text-success', 'shadow-none');
+    expect(badge).not.toHaveClass('shadow', 'bg-primary', 'hover:bg-primary/80');
+  });
 });
 
 describe('SSOSection role sync toggle', () => {

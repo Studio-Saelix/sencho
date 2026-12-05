@@ -14,12 +14,12 @@ interface UpdateStatusBadgeProps {
 export function UpdateStatusBadge({ status, error, onRetry, onDismiss, operationKind }: UpdateStatusBadgeProps) {
     const isReapply = operationKind === 'reapply_configuration';
     if (status === 'updating') return (
-        <Badge size="compact" className="bg-brand/15 text-brand border-brand/30">
+        <Badge variant="brand" size="compact">
             <Loader2 className="w-2.5 h-2.5 mr-0.5 animate-spin" /> {isReapply ? 'Reapplying' : 'Updating'}
         </Badge>
     );
     if (status === 'completed') return (
-        <Badge size="compact" className="bg-success-muted text-success border-success/30">
+        <Badge variant="success" size="compact">
             <Check className="w-2.5 h-2.5 mr-0.5" /> {isReapply ? 'Reapplied' : 'Updated'}
         </Badge>
     );

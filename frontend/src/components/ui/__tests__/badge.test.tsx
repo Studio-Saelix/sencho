@@ -34,3 +34,47 @@ it('keeps the muted variant muted on hover instead of brightening to primary', (
   expect(badge).toHaveClass('bg-muted', 'text-muted-foreground', 'hover:bg-muted');
   expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
 });
+
+it('keeps the success tone on hover instead of brightening to primary', () => {
+  render(<Badge variant="success">Success</Badge>);
+  const badge = screen.getByText('Success');
+  expect(badge).toHaveClass(
+    'bg-success-muted',
+    'text-success',
+    'shadow',
+    'border-success/30',
+    'hover:bg-success-muted',
+  );
+  expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
+});
+
+it('keeps the warning tone on hover instead of brightening to primary', () => {
+  render(<Badge variant="warning">Warning</Badge>);
+  const badge = screen.getByText('Warning');
+  expect(badge).toHaveClass(
+    'bg-warning/15',
+    'text-warning',
+    'shadow',
+    'border-warning/30',
+    'hover:bg-warning/15',
+  );
+  expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
+});
+
+it('keeps the brand tone on hover instead of brightening to primary', () => {
+  render(<Badge variant="brand">Brand</Badge>);
+  const badge = screen.getByText('Brand');
+  expect(badge).toHaveClass(
+    'bg-brand/15',
+    'text-brand',
+    'shadow',
+    'border-brand/30',
+    'hover:bg-brand/15',
+  );
+  expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
+});
+
+it('keeps the primary hover on the default variant', () => {
+  render(<Badge>Default</Badge>);
+  expect(screen.getByText('Default')).toHaveClass('bg-primary', 'hover:bg-primary/80');
+});
