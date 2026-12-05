@@ -24,6 +24,10 @@ import {
 } from '@/lib/mesh-topology-layout';
 import type { MeshAlias, MeshNodeStatus, MeshReachableMode } from '@/types/mesh';
 
+// React Flow 13 reads a numeric fitView padding as pixels. The percentage
+// below keeps the padding the canvas had on React Flow 12.
+const FIT_VIEW_PADDING = '8.3%';
+
 export type MeshGraphEdgeMode = 'tunnels' | 'aliases';
 
 interface MeshTopologyGraphProps {
@@ -199,7 +203,7 @@ export function MeshTopologyGraph({ status, aliases, edgeMode, onNodeClick }: Me
                     onNodeClick={handleNodeClick}
                     nodeTypes={nodeTypes}
                     fitView
-                    fitViewOptions={{ padding: 0.2, minZoom: 0.4 }}
+                    fitViewOptions={{ padding: FIT_VIEW_PADDING, minZoom: 0.4 }}
                     proOptions={{ hideAttribution: true }}
                     nodesConnectable={false}
                     className="bg-background"
