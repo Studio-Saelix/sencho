@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-* **pwa:** add installable app shell ([#2370](https://github.com/Studio-Saelix/sencho/issues/2370)) ([4993778](https://github.com/Studio-Saelix/sencho/commit/4993778e45058a36a491a9fd64efc47d289d92d9)), closes [#1895](https://github.com/Studio-Saelix/sencho/issues/1895)
+* **pwa:** add installable app shell ([#2370](https://github.com/Studio-Saelix/sencho/issues/2370)) ([4993778](https://github.com/Studio-Saelix/sencho/commit/4993778e45058a36a491a9fd64efc47d289d92d9)), closes [#1895](https://github.com/Studio-Saelix/sencho/issues/1895), thanks @candroid-man
 * **recovery:** evaluate retention policy and preview a dry-run plan ([#2368](https://github.com/Studio-Saelix/sencho/issues/2368)) ([40ff098](https://github.com/Studio-Saelix/sencho/commit/40ff098c353f4e61fdc2e55bc6ccaaa8fe6c4ac1))
 
 
