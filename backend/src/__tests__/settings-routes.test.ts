@@ -639,6 +639,170 @@ describe('notification_dispatch_retries setting', () => {
   });
 });
 
+describe('strict numeric parsing for numeric settings', () => {
+  // Every integer-shaped numeric key in the bulk schema, with a value inside
+  // its range. A new numeric key belongs here so the rejection matrix keeps
+  // covering the whole schema rather than one representative key.
+  const INTEGER_KEYS: Array<[key: string, valid: number]> = [
+    ['host_cpu_limit', 75],
+    ['host_ram_limit', 75],
+    ['host_disk_limit', 75],
+    ['host_alert_suppression_mins', 60],
+    ['metrics_retention_hours', 48],
+    ['log_retention_days', 30],
+    ['audit_retention_days', 120],
+    ['scan_history_per_image_limit', 100],
+    ['health_gate_window_seconds', 120],
+    ['gitops_artifact_retry_interval_mins', 30],
+    ['gitops_history_retention_days', 90],
+    ['recovery_retention_days', 14],
+    ['recovery_max_generations', 3],
+    ['notification_dispatch_retries', 2],
+  ];
+
+  // Forms Number() turns into a number, plus values that are not numbers at
+  // all. null is covered separately below because the POST path rejects it
+  // before validation.
+  const REJECTED_VALUES: unknown[] = [
+    true,
+    false,
+    [14],
+    [],
+    { value: 14 },
+    '0x10',
+    '1e1',
+    ' 7 ',
+    '7 ',
+    '',
+    ' ',
+  ];
+
+  function restore(key: string, before: string | undefined): void {
+    if (before !== undefined) DatabaseService.getInstance().updateGlobalSetting(key, before);
+  }
+
+  it('rejects non-decimal forms on every integer key via PATCH', async () => {
+    const db = DatabaseService.getInstance();
+    for (const [key] of INTEGER_KEYS) {
+      const before = db.getGlobalSettings()[key];
+      for (const value of [...REJECTED_VALUES, null]) {
+        const res = await request(app)
+          .patch('/api/settings')
+          .set('Cookie', adminCookie)
+          .send({ [key]: value });
+        expect(res.status, `${key} with ${JSON.stringify(value)}`).toBe(400);
+        expect(res.body.error, `${key} with ${JSON.stringify(value)}`).toBe('Validation failed');
+        expect(db.getGlobalSettings()[key], `${key} with ${JSON.stringify(value)}`).toBe(before);
+      }
+    }
+  });
+
+  it('rejects the same forms on the single-key POST path', async () => {
+    const db = DatabaseService.getInstance();
+    const key = 'gitops_history_retention_days';
+    const before = db.getGlobalSettings()[key];
+    for (const value of [...REJECTED_VALUES, null]) {
+      const res = await request(app)
+        .post('/api/settings')
+        .set('Cookie', adminCookie)
+        .send({ key, value });
+      expect(res.status, `POST ${JSON.stringify(value)}`).toBe(400);
+      expect(db.getGlobalSettings()[key], `POST ${JSON.stringify(value)}`).toBe(before);
+    }
+  });
+
+  it('accepts JSON integers and plain decimal strings on every integer key', async () => {
+    const db = DatabaseService.getInstance();
+    for (const [key, value] of INTEGER_KEYS) {
+      const before = db.getGlobalSettings()[key];
+      try {
+        const asNumber = await request(app)
+          .post('/api/settings')
+          .set('Cookie', adminCookie)
+          .send({ key, value });
+        expect(asNumber.status, `${key} as JSON integer`).toBe(200);
+        expect(db.getGlobalSettings()[key], `${key} as JSON integer`).toBe(String(value));
+
+        const asString = await request(app)
+          .patch('/api/settings')
+          .set('Cookie', adminCookie)
+          .send({ [key]: String(value) });
+        expect(asString.status, `${key} as decimal string`).toBe(200);
+        expect(db.getGlobalSettings()[key], `${key} as decimal string`).toBe(String(value));
+      } finally {
+        restore(key, before);
+      }
+    }
+  });
+
+  it('reports the accepted shape and range when a value is rejected', async () => {
+    const res = await request(app)
+      .patch('/api/settings')
+      .set('Cookie', adminCookie)
+      .send({ host_cpu_limit: '0x10' });
+    expect(res.status).toBe(400);
+    expect(res.body.details.host_cpu_limit[0]).toMatch(/whole number from 1 to 100/);
+  });
+
+  describe('docker_janitor_gb (fractional threshold)', () => {
+    const KEY = 'docker_janitor_gb';
+
+    it('accepts fractional JSON numbers and plain decimal strings', async () => {
+      const db = DatabaseService.getInstance();
+      const before = db.getGlobalSettings()[KEY];
+      try {
+        const cases: Array<[value: number | string, stored: string]> = [
+          [1.5, '1.5'],
+          ['2.25', '2.25'],
+          [0, '0'],
+          ['0.5', '0.5'],
+        ];
+        for (const [value, stored] of cases) {
+          const res = await request(app)
+            .patch('/api/settings')
+            .set('Cookie', adminCookie)
+            .send({ [KEY]: value });
+          expect(res.status, String(value)).toBe(200);
+          expect(db.getGlobalSettings()[KEY], String(value)).toBe(stored);
+        }
+      } finally {
+        restore(KEY, before);
+      }
+    });
+
+    it('rejects non-decimal forms on both write paths', async () => {
+      const db = DatabaseService.getInstance();
+      const before = db.getGlobalSettings()[KEY];
+      const malformed: unknown[] = [
+        ...REJECTED_VALUES,
+        null,
+        '.5',
+        '5.',
+        '1.5.0',
+        '1,5',
+        '-1',
+        '-0.5',
+      ];
+      for (const value of malformed) {
+        const patch = await request(app)
+          .patch('/api/settings')
+          .set('Cookie', adminCookie)
+          .send({ [KEY]: value });
+        expect(patch.status, `PATCH ${JSON.stringify(value)}`).toBe(400);
+        expect(patch.body.error, `PATCH ${JSON.stringify(value)}`).toBe('Validation failed');
+
+        const post = await request(app)
+          .post('/api/settings')
+          .set('Cookie', adminCookie)
+          .send({ key: KEY, value });
+        expect(post.status, `POST ${JSON.stringify(value)}`).toBe(400);
+
+        expect(db.getGlobalSettings()[KEY], String(value)).toBe(before);
+      }
+    });
+  });
+});
+
 describe('env_block_deploy_on_missing_required setting', () => {
   it('seeds to "1" (on) in a fresh database', () => {
     expect(DatabaseService.getInstance().getGlobalSettings().env_block_deploy_on_missing_required).toBe('1');
