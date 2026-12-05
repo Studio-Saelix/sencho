@@ -57,6 +57,18 @@ function tunnelFrameHeaders(req: IncomingMessage): Record<string, string> {
     return headers;
 }
 
+/**
+ * The agent reports the upstream close code verbatim. Codes 1005 (no status
+ * received) and 1006 (abnormal closure) are informational values that the
+ * WebSocket protocol forbids on the wire, so passing them to `close()` throws
+ * and the browser never learns the stream ended. Map them to 1011 (internal
+ * error) so the browser sees a failure close, matching the signal a local
+ * node gives when its upstream connection drops.
+ */
+function browserCloseCode(code: number): number {
+    return code === 1005 || code === 1006 ? 1011 : code;
+}
+
 interface StreamMeta {
     idleTimer?: NodeJS.Timeout;
 }
@@ -575,7 +587,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
                 const s = this.streams.get(frame.s);
                 if (!s || s.kind !== 'ws') return;
                 if (s.clientWs) {
-                    try { s.clientWs.close(frame.code, frame.reason); } catch { /* ignore */ }
+                    try { s.clientWs.close(browserCloseCode(frame.code), frame.reason); } catch { /* ignore */ }
                 } else if (s.rawSocket) {
                     try { s.rawSocket.destroy(); } catch { /* ignore */ }
                 }
