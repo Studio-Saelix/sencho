@@ -2847,15 +2847,23 @@ export class FileSystemService {
 
   async getBackupInfo(stackName: string): Promise<{ exists: boolean; timestamp: number | null }> {
     const backupDir = this.getBackupDir(stackName);
+    // getBackupDir already validates the name and throws for separators. Resolve
+    // and bound the result here as well, so every file read below is proven to
+    // stay inside the backup root even if that validation changes later.
+    const backupRoot = path.resolve(getBackupBaseDir());
+    const resolvedBackupDir = path.resolve(backupDir);
+    if (!resolvedBackupDir.startsWith(backupRoot + path.sep)) {
+      throw Object.assign(new Error('Path escapes backup directory'), { code: 'INVALID_PATH' });
+    }
     try {
-      await fsPromises.access(backupDir);
+      await fsPromises.access(resolvedBackupDir);
     } catch {
       return { exists: false, timestamp: null };
     }
     // A marker that does not exist means the backup slot was never filled, or
     // only holds recovery generation content. That is the normal state for a
     // stack that has never been backed up, not an error worth logging.
-    const tsFile = path.join(backupDir, '.timestamp');
+    const tsFile = path.join(resolvedBackupDir, '.timestamp');
     try {
       const ts = await fsPromises.readFile(tsFile, 'utf-8');
       return { exists: true, timestamp: parseInt(ts, 10) || null };
