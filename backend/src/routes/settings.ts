@@ -4,7 +4,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import { authMiddleware } from '../middleware/auth';
 import { requirePaid } from '../middleware/tierGates';
 import { requirePermission, checkPermission, type PermissionAction } from '../middleware/permissions';
-import { parseNotificationDispatchRetries } from '../helpers/notificationDispatchRetries';
+import { parseStrictSettingNumber, type StrictSettingNumberOptions } from '../helpers/strictSettingNumber';
 
 // Allowlist of keys readable/writable via the generic settings API, each
 // mapped to the permission required to write it. Reads project only these
@@ -101,43 +101,49 @@ function requireSettingsWritePermission(req: Request, res: Response, keys: strin
 // must not be able to set it. Checked after the permission bucket.
 const PAID_ONLY_SETTING_KEYS = new Set(['audit_retention_days']);
 
+// One shape for every numeric setting, so a new key cannot fall back to
+// z.coerce.number() and reintroduce the coercion it allows. The parser takes
+// only a JSON number or a plain decimal string, and stores the string form.
+function numericSetting(options: StrictSettingNumberOptions) {
+  return z.unknown().transform((value, ctx) => {
+    const parsed = parseStrictSettingNumber(value, options);
+    if (!parsed.ok) {
+      ctx.addIssue({ code: 'custom', message: parsed.message });
+      return z.NEVER;
+    }
+    return String(parsed.value);
+  });
+}
+
 // Bulk PATCH schema. All keys optional; present keys are fully validated.
 const SettingsPatchSchema = z.object({
-  host_cpu_limit: z.coerce.number().int().min(1).max(100).transform(String),
-  host_ram_limit: z.coerce.number().int().min(1).max(100).transform(String),
-  host_disk_limit: z.coerce.number().int().min(1).max(100).transform(String),
+  host_cpu_limit: numericSetting({ min: 1, max: 100 }),
+  host_ram_limit: numericSetting({ min: 1, max: 100 }),
+  host_disk_limit: numericSetting({ min: 1, max: 100 }),
   host_alerts_enabled: z.enum(['0', '1']),
-  host_alert_suppression_mins: z.coerce.number().int().min(1).max(1440).transform(String),
-  docker_janitor_gb: z.coerce.number().min(0).transform(String),
+  host_alert_suppression_mins: numericSetting({ min: 1, max: 1440 }),
+  docker_janitor_gb: numericSetting({ integer: false, min: 0 }),
   global_crash: z.enum(['0', '1']),
   developer_mode: z.enum(['0', '1']),
   template_registry_url: z.string().max(2048).refine(v => v === '' || /^https?:\/\/.+/.test(v), { message: 'Must be a valid URL or empty' }),
-  metrics_retention_hours: z.coerce.number().int().min(1).max(8760).transform(String),
-  log_retention_days: z.coerce.number().int().min(1).max(365).transform(String),
-  audit_retention_days: z.coerce.number().int().min(1).max(365).transform(String),
+  metrics_retention_hours: numericSetting({ min: 1, max: 8760 }),
+  log_retention_days: numericSetting({ min: 1, max: 365 }),
+  audit_retention_days: numericSetting({ min: 1, max: 365 }),
   mesh_auto_recreate: z.enum(['0', '1']),
-  scan_history_per_image_limit: z.coerce.number().int().min(5).max(1000).transform(String),
+  scan_history_per_image_limit: numericSetting({ min: 5, max: 1000 }),
   prune_orphaned_scans: z.enum(['0', '1']),
   prune_on_update: z.enum(['0', '1']),
   snapshot_documentation: z.enum(['0', '1']),
   health_gate_enabled: z.enum(['0', '1']),
-  health_gate_window_seconds: z.coerce.number().int().min(15).max(600).transform(String),
-  gitops_artifact_retry_interval_mins: z.coerce.number().int().min(1).max(1440).transform(String),
-  gitops_history_retention_days: z.coerce.number().int().min(1).max(365).transform(String),
+  health_gate_window_seconds: numericSetting({ min: 15, max: 600 }),
+  gitops_artifact_retry_interval_mins: numericSetting({ min: 1, max: 1440 }),
+  gitops_history_retention_days: numericSetting({ min: 1, max: 365 }),
   env_block_deploy_on_missing_required: z.enum(['0', '1']),
   auto_create_missing_external_networks: z.enum(['0', '1']),
   image_update_sidebar_indicators: z.enum(['0', '1']),
-  recovery_retention_days: z.coerce.number().int().min(1).max(90).transform(String),
-  recovery_max_generations: z.coerce.number().int().min(0).max(50).transform(String),
-  // Strict: do not use bare z.coerce.number() (null/false/'' become 0; true becomes 1).
-  notification_dispatch_retries: z.unknown().superRefine((v, ctx) => {
-    if (parseNotificationDispatchRetries(v) === null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'Must be an integer from 0 to 3',
-      });
-    }
-  }).transform((v) => String(parseNotificationDispatchRetries(v)!)),
+  recovery_retention_days: numericSetting({ min: 1, max: 90 }),
+  recovery_max_generations: numericSetting({ min: 0, max: 50 }),
+  notification_dispatch_retries: numericSetting({ min: 0, max: 3 }),
   session_sliding_refresh: z.enum(['0', '1']),
 }).partial();
 
