@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.98.5](https://github.com/Studio-Saelix/sencho/compare/v0.98.4...v0.98.5) (2026-12-05)
 
 
+### Highlights
+
+<!-- highlights-hash: b2568d66c682db6a -->
+
+The installable app shell lets you add Sencho to your home screen and launch it like a native app, which is a small convenience but a welcome one for operators who keep the dashboard open all day. Recovery now evaluates your retention policy and can preview a dry run plan before anything is applied, so you can see what would be pruned before committing to it.
+
+API tokens are now capped at their owner's current role, and relayed requests made with token node credentials are held to the same limit. Node credentials also refuse user session tokens outright, and proxied requests always carry an actor role. Together these close a few paths where a token could act with more authority than the person who created it.
+
+Compose parsing now reads files with the YAML 1.2 core schema, which avoids surprises with values that older schemas would coerce. Numeric settings are stored as plain decimal and reject coerced values, and the number chip requires an explicit singular suffix. A missing backup marker is treated as no backup rather than an error, and an unreadable compose file during an image check is reported as partial instead of failing the whole check.
+
+The fleet and node views got a round of polish: skipped update status now shows on node details, the Pinned pill stays muted on hover, the Mesh Routing fit margin is restored on React Flow 13, and the rollback target picker names its nodes. Blueprint previews only project GitOps when you opt in, GitOps forwards just the provider headers to the owning node, and label inventory degrades gracefully when a project env file is unusable. A stored deploy spec in update preview is now refused with a 4xx.
+
+On the security side, dompurify is pinned to the patched 3.5.x release. Recovery point audit paths were hardened and the follow-up audit findings are closed.
+
 ### Added
 
 * **pwa:** add installable app shell ([#2370](https://github.com/Studio-Saelix/sencho/issues/2370)) ([4993778](https://github.com/Studio-Saelix/sencho/commit/4993778e45058a36a491a9fd64efc47d289d92d9)), closes [#1895](https://github.com/Studio-Saelix/sencho/issues/1895), thanks @candroid-man
