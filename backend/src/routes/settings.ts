@@ -4,7 +4,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import { authMiddleware } from '../middleware/auth';
 import { requirePaid } from '../middleware/tierGates';
 import { requirePermission, checkPermission, type PermissionAction } from '../middleware/permissions';
-import { parseStrictSettingNumber, type StrictSettingNumberOptions } from '../helpers/strictSettingNumber';
+import { formatSettingNumber, parseStrictSettingNumber, type StrictSettingNumberOptions } from '../helpers/strictSettingNumber';
 
 // Allowlist of keys readable/writable via the generic settings API, each
 // mapped to the permission required to write it. Reads project only these
@@ -103,7 +103,8 @@ const PAID_ONLY_SETTING_KEYS = new Set(['audit_retention_days']);
 
 // One shape for every numeric setting, so a new key cannot fall back to
 // z.coerce.number() and reintroduce the coercion it allows. The parser takes
-// only a JSON number or a plain decimal string, and stores the string form.
+// only a JSON number or a plain decimal string, and stores plain decimal text
+// so the stored value still matches that grammar when it is read back.
 function numericSetting(options: StrictSettingNumberOptions) {
   return z.unknown().transform((value, ctx) => {
     const parsed = parseStrictSettingNumber(value, options);
@@ -111,7 +112,7 @@ function numericSetting(options: StrictSettingNumberOptions) {
       ctx.addIssue({ code: 'custom', message: parsed.message });
       return z.NEVER;
     }
-    return String(parsed.value);
+    return formatSettingNumber(parsed.value);
   });
 }
 

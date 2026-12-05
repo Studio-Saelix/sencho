@@ -770,6 +770,34 @@ describe('strict numeric parsing for numeric settings', () => {
       }
     });
 
+    it('stores an extreme magnitude in plain decimal and accepts it back', async () => {
+      const db = DatabaseService.getInstance();
+      const before = db.getGlobalSettings()[KEY];
+      try {
+        const write = await request(app)
+          .patch('/api/settings')
+          .set('Cookie', adminCookie)
+          .send({ [KEY]: 1e21 });
+        expect(write.status).toBe(200);
+        const written = db.getGlobalSettings()[KEY];
+        expect(written).toBe('1000000000000000000000');
+        expect(written).not.toMatch(/e/i);
+
+        const read = await request(app).get('/api/settings').set('Cookie', adminCookie);
+        expect(read.status).toBe(200);
+        expect(read.body[KEY]).toBe('1000000000000000000000');
+
+        const rewrite = await request(app)
+          .patch('/api/settings')
+          .set('Cookie', adminCookie)
+          .send({ [KEY]: read.body[KEY] });
+        expect(rewrite.status).toBe(200);
+        expect(db.getGlobalSettings()[KEY]).toBe('1000000000000000000000');
+      } finally {
+        restore(KEY, before);
+      }
+    });
+
     it('rejects non-decimal forms on both write paths', async () => {
       const db = DatabaseService.getInstance();
       const before = db.getGlobalSettings()[KEY];
