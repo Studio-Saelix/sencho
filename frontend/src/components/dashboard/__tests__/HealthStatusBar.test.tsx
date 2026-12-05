@@ -11,10 +11,44 @@
 import { describe, it, expect } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { HealthStatusBar } from '../HealthStatusBar';
-import type { Stats } from '../types';
+import type { Stats, SystemStats } from '../types';
 import type { RemoteReadFailure } from '@/lib/remoteReadFailure';
 
 const EMPTY_STATS: Stats = { active: 0, managed: 0, unmanaged: 0, exited: 0, total: 0 };
+
+function statsWithMemory(effectiveUsed: number): SystemStats {
+  return {
+    cpu: { usage: '12', cores: 4 },
+    memory: {
+      total: 5.8 * 1024 ** 3,
+      used: effectiveUsed,
+      free: null,
+      usagePercent: '30',
+      effectiveUsed,
+    },
+    disk: {
+      fs: '/',
+      mount: '/',
+      total: 100 * 1024 ** 3,
+      used: 40 * 1024 ** 3,
+      free: 60 * 1024 ** 3,
+      usagePercent: '40',
+    },
+  };
+}
+
+function renderWithMemory(effectiveUsed: number) {
+  return render(
+    <HealthStatusBar
+      stats={EMPTY_STATS}
+      systemStats={statsWithMemory(effectiveUsed)}
+      notifications={[]}
+      activeNodeName="edge-1"
+      nodeCount={1}
+      lastSyncAt={null}
+    />,
+  );
+}
 
 function renderBar(
   metricsStale: boolean,
@@ -37,6 +71,19 @@ function renderBar(
     />,
   );
 }
+
+describe('HealthStatusBar memory units', () => {
+  it('scales a sub-GB reading and labels it the way the memory gauge does', () => {
+    renderWithMemory(804.3 * 1024 ** 2);
+    expect(screen.getByText('804.3 MB')).toBeInTheDocument();
+    expect(screen.queryByText(/GiB/)).toBeNull();
+  });
+
+  it('uses the largest unit that fits instead of a fixed GiB figure', () => {
+    renderWithMemory(5e17);
+    expect(screen.getByText('444.1 PB')).toBeInTheDocument();
+  });
+});
 
 describe('HealthStatusBar unavailable state', () => {
   it('does not claim a health level while the first metrics read is still queued', () => {

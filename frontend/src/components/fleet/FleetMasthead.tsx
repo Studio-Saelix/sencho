@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { PageMasthead, type MastheadMetadataItem } from '@/components/ui/PageMasthead';
+import { formatBytes } from '@/lib/utils';
 import { formatAgeShort } from '@/lib/relativeTime';
 import { deriveFleetMastheadState } from './fleetMastheadState';
 
@@ -15,11 +16,6 @@ interface FleetMastheadProps {
   totalContainers: number;
   lastSyncAt: number | null;
   loading: boolean;
-}
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 GiB';
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
 }
 
 /** Owns the one-second clock so only this text re-renders each tick. */
@@ -50,7 +46,7 @@ export function FleetMasthead(props: FleetMastheadProps) {
 
   const metadata: MastheadMetadataItem[] = [
     { label: 'CPU', value: totalCpuPercent !== null ? `${totalCpuPercent.toFixed(0)}%` : '--', tone: (totalCpuPercent ?? 0) >= 80 ? 'warn' : 'value' },
-    { label: 'MEM', value: totalMemUsed !== null ? formatBytes(totalMemUsed) : '--' },
+    { label: 'MEM', value: totalMemUsed !== null ? formatBytes(totalMemUsed, 1) : '--' },
     { label: 'CONTAINERS', value: `${activeContainers}/${totalContainers}` },
   ];
 

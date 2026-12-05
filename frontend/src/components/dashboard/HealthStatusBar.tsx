@@ -6,6 +6,7 @@ import { deriveHealth } from './deriveHealth';
 import { countVisibleUnread } from '@/lib/notificationVisibility';
 import { unreadableNodeHeadline, type RemoteReadFailure } from '@/lib/remoteReadFailure';
 import { parseHostUsage } from '@/lib/hostUsage';
+import { formatBytes } from '@/lib/utils';
 
 interface HealthStatusBarProps {
   stats: Stats;
@@ -73,10 +74,6 @@ const pendingHealth = {
   tintClass: 'from-muted-foreground/[0.04] via-transparent to-transparent',
 };
 
-function formatGib(bytes: number): string {
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
-}
-
 function formatAgo(ms: number): string {
   const clamped = Math.max(0, ms);
   if (clamped < 60_000) return `${Math.round(clamped / 1000)}s`;
@@ -127,7 +124,9 @@ export function HealthStatusBar({
   const cpuReading = parseHostUsage(systemStats?.cpu.usage);
   const memReading = systemStats?.memory.effectiveUsed ?? systemStats?.memory.used ?? null;
   const cpuLabel = cpuReading !== null ? `${cpuReading.toFixed(0)}%` : '--';
-  const memLabel = memReading !== null ? formatGib(memReading) : '--';
+  // Same formatter and precision as the memory gauge, so the masthead figure
+  // and the gauge beside it name the same unit for the same reading.
+  const memLabel = memReading !== null ? formatBytes(memReading, 1) : '--';
   const lastSyncLabel = lastSyncAt ? `last sync ${formatAgo(now - lastSyncAt)}` : 'connecting…';
   const metaLine = `${activeNodeName} · ${nodeCount} ${nodeCount === 1 ? 'node' : 'nodes'} · ${lastSyncLabel}`;
   const reasonsLine = metricsUnreadable
