@@ -204,3 +204,113 @@ describe('UpdatePreviewService.getPreview with detection labels', () => {
         expect(isAuthoritativeNegativePreview(preview)).toBe(false);
     });
 });
+
+describe('UpdatePreviewService.getPreview image redaction', () => {
+    function capturePreviewWarnings() {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const logged = () => warn.mock.calls.map(args => args.join(' ')).join('\n');
+        const previewWarn = () => warn.mock.calls.find(args => String(args[0]).includes('[UpdatePreview]'));
+        return { logged, previewWarn, restore: () => warn.mockRestore() };
+    }
+
+    it('redacts the authored credential from the inspect warning and every preview field', async () => {
+        const image = 'user:pw@registry.example.com/app:latest';
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.inspect.mockRejectedValue(new Error(
+            '(HTTP code 400) unexpected - invalid reference format: repository name (pw) must be lowercase ',
+        ));
+        const logs = capturePreviewWarnings();
+        try {
+            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+            const warning = logs.previewWarn();
+            expect(warning).toBeDefined();
+            expect(warning?.[1]).toBe('[redacted]@registry.example.com/app:latest');
+            expect(String(warning?.[2])).not.toContain('pw@registry');
+            expect(String(warning?.[2])).not.toContain('(pw)');
+            expect(String(warning?.[2])).toContain('must be lowercase');
+            expect(logs.logged()).not.toContain(image);
+            expect(logs.logged()).not.toContain('user:pw');
+
+            expect(preview.images[0].image).toBe('[redacted]@registry.example.com/app:latest');
+            expect(preview.summary.primary_image).toBe('[redacted]@registry.example.com/app:latest');
+            expect(preview.rollback_target).toBe('registry.example.com/app:latest');
+            // The authored credential must not survive as a parsed tag either.
+            expect(preview.images[0].current_tag).toBe('latest');
+            expect(preview.summary.current_tag).toBe('latest');
+            expect(JSON.stringify(preview)).not.toContain('user:pw');
+            // The failure reason survives the redaction.
+            expect(preview.images[0].check_error).toBe('Failed to inspect local image');
+            expect(preview.images[0].digest_error).toBe('Failed to inspect local image');
+        } finally {
+            logs.restore();
+        }
+    });
+
+    it.each([
+        {
+            name: 'a percent-encoded credential',
+            image: 'user:Ab%2fSuperSecret:x@registry.example.com/app:latest',
+            error: 'invalid reference format: repository name (SuperSecret) must be lowercase',
+            secret: 'SuperSecret',
+            forbidden: ['SuperSecret', '%2f'],
+            imageField: '[redacted]@registry.example.com/app:latest',
+            rollback: 'registry.example.com/app:latest',
+        },
+        {
+            name: 'a Docker Hub normalized credential',
+            image: 'user:Ab%2fPass:x@docker.io/library/app:latest',
+            error: 'invalid reference format: repository name (library/Pass) must be lowercase',
+            secret: 'Pass',
+            forbidden: ['Pass', '%2f'],
+            imageField: '[redacted]@docker.io/library/app:latest',
+            rollback: 'app:latest',
+        },
+        {
+            name: 'a repository name quoted by the daemon',
+            image: 'user:Ab/cD+eF9xyz=:x@registry.example.com/app:latest',
+            error: '(HTTP code 400) unexpected - invalid reference format: repository name (cD+eF9xyz=) must be lowercase ',
+            secret: 'cD+eF9xyz=',
+            forbidden: ['cD+eF9xyz=', 'eF9xyz'],
+            imageField: '[redacted]@registry.example.com/app:latest',
+            rollback: 'registry.example.com/app:latest',
+        },
+    ])('redacts Docker\'s rewritten spelling for $name', async ({ image, error, secret, forbidden, imageField, rollback }) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.inspect.mockRejectedValue(new Error(error));
+        const logs = capturePreviewWarnings();
+        try {
+            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+            const warning = logs.previewWarn();
+            expect(warning).toBeDefined();
+            for (const text of [logs.logged(), String(warning?.[1]), String(warning?.[2])]) {
+                expect(text).not.toContain(secret);
+                for (const fragment of forbidden) expect(text).not.toContain(fragment);
+            }
+            expect(String(warning?.[1])).toContain(imageField);
+            expect(String(warning?.[2])).toContain('must be lowercase');
+            expect(preview.images[0].image).toBe(imageField);
+            expect(preview.summary.primary_image).toBe(imageField);
+            expect(preview.rollback_target).toBe(rollback);
+            expect(preview.images[0].check_error).toBe('Failed to inspect local image');
+        } finally {
+            logs.restore();
+        }
+    });
+
+    it('leaves a credential-free reference intact', async () => {
+        const image = 'registry.example.com/team/app:1.2.3';
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+    });
+
+    it('leaves a digest-pinned reference intact', async () => {
+        const image = `ghcr.io/team/app:1.2.3@sha256:${'a'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+    });
+});

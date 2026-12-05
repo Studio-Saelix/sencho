@@ -37,6 +37,22 @@ import {
     type ServiceDetectionDirective,
     type ServiceDetectionState,
 } from './updateDetectionDirectives';
+import { errorMessageForLog, redactImageForDisplay, sanitizeForLog } from '../utils/safeLog';
+
+const REDACTED_IMAGE_PREFIX = '[redacted]@';
+
+/**
+ * The reference with any registry credential removed, as the part a registry
+ * and the rollback target are built from. `redactImageForDisplay` leaves a
+ * credential-free or digest-pinned reference intact and reads Docker's
+ * rewritten spellings, so parsing here never sees the password.
+ */
+function credentialFreeReference(image: string): string {
+    const redacted = redactImageForDisplay(image);
+    return redacted.startsWith(REDACTED_IMAGE_PREFIX)
+        ? redacted.slice(REDACTED_IMAGE_PREFIX.length)
+        : redacted;
+}
 
 export type { SemverBump, PreviewImageCheckStatus, TagEnumOutcome, ListRegistryTagsResultFn };
 export {
@@ -306,7 +322,10 @@ async function computeImageDetection(
     imageRef: string,
     deps: ComputePreviewDeps,
 ): Promise<{ preview: UpdatePreviewImage; detected: ImageUpdateDetectResult | null }> {
-    const parsed = parseImageRef(imageRef);
+    // A credential in the authored reference must not decide the registry, the
+    // repository, or the tag. Inspect still receives the authored value, since
+    // that is the reference the Compose file names.
+    const parsed = parseImageRef(credentialFreeReference(imageRef));
     if (!parsed) {
         return { preview: notCheckableImage(service, imageRef), detected: null };
     }
@@ -348,9 +367,26 @@ async function computeImageDetection(
     return { preview: imageFromDetect(service, imageRef, parsed.tag, detected), detected };
 }
 
+/**
+ * One image as the response carries it. A credential-bearing reference is
+ * redacted, and the tag is read from the credential-free spelling, since the
+ * authored credential otherwise reads as the tag.
+ */
+function responseImage(image: UpdatePreviewImage): UpdatePreviewImage {
+    const safeImage = redactImageForDisplay(image.image);
+    if (safeImage === image.image) return image;
+    const parsed = parseImageRef(credentialFreeReference(image.image));
+    return { ...image, image: safeImage, current_tag: parsed?.tag ?? image.current_tag };
+}
+
 function buildRollbackTarget(image: string, currentTag: string): string | null {
-    const parsed = parseImageRef(image);
+    // A credential-bearing reference parses at the password's first `@`, so
+    // the target is built from the credential-free spelling. The caller's tag
+    // is only trusted for a reference that had no credential to begin with.
+    const reference = credentialFreeReference(image);
+    const parsed = parseImageRef(reference);
     if (!parsed) return null;
+    const tag = reference === image ? currentTag : parsed.tag;
     // Reconstruct without the library/ prefix Docker Hub uses internally,
     // so "library/nginx" renders as "nginx:1.0.0" not "registry-1.docker.io/library/nginx:1.0.0".
     const isDockerHub = parsed.registry === 'registry-1.docker.io';
@@ -358,7 +394,7 @@ function buildRollbackTarget(image: string, currentTag: string): string | null {
         ? parsed.repo.slice('library/'.length)
         : parsed.repo;
     const base = isDockerHub ? repo : `${parsed.registry}/${repo}`;
-    return `${base}:${currentTag}`;
+    return `${base}:${tag}`;
 }
 
 export function rollupPreviewCheckStatus(images: UpdatePreviewImage[]): PreviewCheckStatus {
@@ -394,15 +430,20 @@ export function buildSummary(
             ? 'tag'
             : 'digest';
     const verificationError = images.find(i => i.check_error)?.check_error ?? null;
+    // The preview is the response surface, so an authored credential never
+    // leaves the service. The internal image values stay raw for parsing above
+    // and for the rollback target, which redacts on its own.
+    const responseImages = images.map(responseImage);
+    const primaryResponse = primary ? responseImage(primary) : null;
     return {
         stack_name: stackName,
-        images,
+        images: responseImages,
         build_services: buildServices,
         summary: {
             has_update: hasUpdate,
-            primary_image: primary ? primary.image : null,
-            current_tag: primary ? primary.current_tag : null,
-            next_tag: primary ? primary.next_tag : null,
+            primary_image: primaryResponse ? primaryResponse.image : null,
+            current_tag: primaryResponse ? primaryResponse.current_tag : null,
+            next_tag: primaryResponse ? primaryResponse.next_tag : null,
             semver_bump: overallBump,
             update_kind: updateKind,
             blocked,
@@ -538,7 +579,15 @@ export class UpdatePreviewService {
                         emptyReason: digests.length === 0 ? 'unresolved' : null,
                     };
                 } catch (err) {
-                    console.error('[UpdatePreview] local image inspect failed for %s', imageRef, err);
+                    // The authored reference can carry a registry credential,
+                    // and Docker echoes the reference (or its rewritten name)
+                    // in its own error, so both go through the shared image
+                    // redaction.
+                    console.warn(
+                        '[UpdatePreview] local image inspect failed for %s:',
+                        sanitizeForLog(redactImageForDisplay(imageRef)),
+                        errorMessageForLog(err, { imageRef }),
+                    );
                     return { digests: [], platform: { os: '', architecture: '' }, emptyReason: 'inspect_failed' };
                 }
             },
