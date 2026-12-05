@@ -202,7 +202,7 @@ export function NodeManager() {
   const getStatusBadge = (status: string) => {
     switch (status) {
       case 'online':
-        return <Badge variant="default" className="bg-success text-success-foreground gap-1"><Wifi className="w-3 h-3" /> Online</Badge>;
+        return <Badge variant="default" className="bg-success text-success-foreground hover:bg-success gap-1"><Wifi className="w-3 h-3" /> Online</Badge>;
       case 'offline':
         return <Badge variant="destructive" className="gap-1"><WifiOff className="w-3 h-3" /> Offline</Badge>;
       default:

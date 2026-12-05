@@ -17,6 +17,15 @@ const badgeVariants = cva(
         outline: "text-foreground",
         muted:
           "border-card-border/40 bg-muted text-muted-foreground hover:bg-muted",
+        // Tinted status tones own their hover as well as their resting
+        // background, so a pointer over them keeps the tone instead of
+        // falling back to the default variant's primary hover.
+        success:
+          "border-success/30 bg-success-muted text-success hover:bg-success-muted",
+        warning:
+          "border-warning/30 bg-warning/15 text-warning hover:bg-warning/15",
+        brand:
+          "border-brand/30 bg-brand/15 text-brand hover:bg-brand/15",
       },
       size: {
         default: "px-2.5 py-0.5 text-xs",

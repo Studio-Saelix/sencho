@@ -301,9 +301,9 @@ export function NodeDetailsSheet({
                             ) : updateStatus.updateBlocked ? (
                                 <PinnedUpdateBadge reason={updateStatus.updateBlockedReason} className="h-5" />
                             ) : updateStatus.updateAvailable ? (
-                                <Badge className="text-[10px] px-1.5 py-0 h-5 bg-warning/15 text-warning border-warning/30">Update available</Badge>
+                                <Badge variant="warning" className="text-[10px] px-1.5 py-0 h-5">Update available</Badge>
                             ) : (
-                                <Badge className="text-[10px] px-1.5 py-0 h-5 bg-success-muted text-success border-success/30">Up to date</Badge>
+                                <Badge variant="success" className="text-[10px] px-1.5 py-0 h-5">Up to date</Badge>
                             )}
                         </p>
                     </Field>

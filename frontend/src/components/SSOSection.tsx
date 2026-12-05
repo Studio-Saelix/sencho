@@ -162,7 +162,7 @@ function ProviderCard({ providerId, type, label, initialConfig, onSave }: {
                 <div className="flex items-center gap-3">
                     <span className="font-medium text-sm">{label}</span>
                     {config.enabled && (
-                        <Badge variant="secondary" className="text-xs bg-success-muted text-success border-success/20">
+                        <Badge variant="success" className="text-xs border-success/20">
                             Active
                         </Badge>
                     )}
