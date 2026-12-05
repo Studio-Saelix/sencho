@@ -189,16 +189,36 @@ describe('NodeDetailsSheet', () => {
     expect(screen.queryByText('Up to date')).not.toBeInTheDocument();
   });
 
-  it('renders Update status as Unknown when the node could not be reached', () => {
-    render(<NodeDetailsSheet {...baseProps({ updateStatus: { ...UPDATE_STATUS, online: false, version: null } })} />);
+  it('renders Update status as Unknown when the node could not be reached, even with an active skip', () => {
+    render(<NodeDetailsSheet {...baseProps({ updateStatus: { ...UPDATE_STATUS, online: false, version: null, skipActive: true, skippedVersion: '1.1.0' } })} />);
     const updateStatusField = screen.getByText('Update status').parentElement as HTMLElement;
     expect(within(updateStatusField).getByText('Unknown')).toBeInTheDocument();
     expect(screen.queryByText('Up to date')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Skipped/)).not.toBeInTheDocument();
   });
 
   it('still renders Up to date when updateStatus confirms no update is available', () => {
     render(<NodeDetailsSheet {...baseProps({ updateStatus: { ...UPDATE_STATUS, updateAvailable: false } })} />);
     expect(screen.getByText('Up to date')).toBeInTheDocument();
+  });
+
+  it('renders the skipped version for a reachable node with an active skip, never Up to date', () => {
+    render(
+      <NodeDetailsSheet
+        {...baseProps({
+          updateStatus: {
+            ...UPDATE_STATUS,
+            updateAvailable: false,
+            skipActive: true,
+            skippedVersion: '1.1.0',
+          },
+        })}
+      />,
+    );
+    const updateStatusField = screen.getByText('Update status').parentElement as HTMLElement;
+    const skipped = within(updateStatusField).getByText(/Skipped\s*v?1\.1\.0/);
+    expect(skipped.closest('div')).toHaveClass('bg-muted', 'text-muted-foreground');
+    expect(within(updateStatusField).queryByText('Up to date')).not.toBeInTheDocument();
   });
 
   it('shows the Pinned status muted at the sheet height, not in the bright primary tone', () => {
