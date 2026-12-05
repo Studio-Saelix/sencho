@@ -315,6 +315,11 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
             forbidden: ['synthetic_suffix_value', 'pw@registry', 'user:pw', '%40'],
         },
         {
+            name: 'a non-digit registry port',
+            image: 'registry.example.com:notaport/app:1.2.3',
+            forbidden: ['notaport'],
+        },
+        {
             name: 'a whitespace-separated token assignment',
             image: 'registry.example.com/app:latest token=SYNTHETIC_SUFFIX_VALUE',
             forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'token='],
@@ -490,6 +495,40 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
         const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
         expect(preview.images[0].image).toBe(image);
         expect(preview.summary.primary_image).toBe(image);
+    });
+
+    it.each([
+        ['localhost', 'localhost:005000/app:1.2.3'],
+        ['a domain', 'registry.example.com:0005000/team/app:1.2.3'],
+        ['an IPv6 host', '[::1]:0005000/app:1.2.3'],
+    ])('keeps a padded-port registry %s intact and detects the higher tag', async (_name, image) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
+        expect(preview.summary.next_tag).toBe('1.2.4');
+    });
+
+    it('keeps a digest-pinned padded-port reference intact and detects the higher tag', async () => {
+        const image = `[::1]:0005000/app:1.2.3@sha256:${'d'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe('[::1]:0005000/app:1.2.3');
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
     });
 
     it('removes only the userinfo when the password carries an encoded at-sign', async () => {

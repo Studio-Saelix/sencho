@@ -48,7 +48,9 @@ const INVALID_IMAGE_REFERENCE = '[invalid image reference]';
 const IMAGE_NAME_COMPONENT = /^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$/;
 const IMAGE_TAG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 const IMAGE_DIGEST = /^[A-Za-z0-9]+(?:[+._-][A-Za-z0-9]+)*:[0-9A-Fa-f]{32,}$/;
-const IMAGE_REGISTRY = /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$/;
+// A registry port is any decimal digit sequence; the URL parser normalizes
+// padded spellings, so the boundary must not impose a written width.
+const IMAGE_REGISTRY = /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(?::[0-9]+)?$/;
 const IMAGE_REFERENCE_FORBIDDEN = /[?#\s\x00-\x1F\x7F]/;
 const IMAGE_DIGEST_TAIL = /@[A-Za-z0-9]+(?:[+._-][A-Za-z0-9]+)*:[0-9A-Fa-f]{32,}$/;
 
