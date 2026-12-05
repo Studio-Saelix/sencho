@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'crypto';
 import { DatabaseService, type Blueprint } from '../DatabaseService';
 import { BlueprintService, type MarkerRead } from '../BlueprintService';
-import { buildBlueprintPreview, type BlueprintPreviewResult } from '../blueprintPreviewProjection';
+import { buildBlueprintPreview, type ExecutionBlueprintPreview } from '../blueprintPreviewProjection';
 import { GitOpsStore } from './store';
 import { GitOpsTransitions, GitOpsTransitionError, type EventEnvelope } from './transitions';
 import type { GitOpsApplicationRow, GitOpsIntentRevisionRow, GitOpsRolloutCandidateRow } from './types';
@@ -34,7 +34,7 @@ export type BindingPreview = {
     sourcePolicy: string | null;
     lifecycleStatus: string | null;
   };
-  blueprintPreview: BlueprintPreviewResult | null;
+  blueprintPreview: ExecutionBlueprintPreview | null;
   markers: Array<{ nodeId: number; nodeName: string; classification: BindingMarkerClassification }>;
   rollbackLimitations: string[];
 };
@@ -319,7 +319,7 @@ export class GitOpsBindingService {
 
   private async classifyMarkers(
     blueprint: Blueprint,
-    preview: BlueprintPreviewResult | null,
+    preview: ExecutionBlueprintPreview | null,
   ): Promise<BindingPreview['markers']> {
     if (!preview) return [];
     const svc = BlueprintService.getInstance();

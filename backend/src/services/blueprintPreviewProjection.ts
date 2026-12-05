@@ -161,6 +161,10 @@ export interface BlueprintPreviewResult {
      * The canonical GitOps projection for this Blueprint's application, or the
      * absent arm when it has none. Read-only evidence: the preview never derives
      * state from it, it only reports what the projection already says.
+     *
+     * Present only when the caller asked for it with `{ gitOps: true }`. The
+     * reconciler tick and the binding preview never read it, so computing it for
+     * them would let a projection fault skip a reconcile or fail a preview.
      */
     gitops: GitOpsRevisionProjection;
     /**
@@ -170,8 +174,27 @@ export interface BlueprintPreviewResult {
      * from the one the operator confirmed, so a source acceptance, artifact
      * identity, placement approval, preflight result, or rollout authorization
      * that moved under the preview cannot execute against stale evidence.
+     *
+     * Present only when the caller asked for it with `{ gitOps: true }`, beside
+     * `gitops`.
      */
     gitopsFingerprint: string | null;
+}
+
+/**
+ * The preview an execution caller needs: the same plan and approval evidence,
+ * without the canonical GitOps projection and its digest. Derived from the
+ * wire shape so the two cannot drift.
+ */
+export type ExecutionBlueprintPreview = Omit<BlueprintPreviewResult, 'gitops' | 'gitopsFingerprint'>;
+
+export interface BlueprintPreviewOptions {
+    /**
+     * Compute the canonical GitOps projection and its evidence fingerprint.
+     * Off by default: only a caller that displays or binds that evidence (the
+     * preview and apply routes) needs it.
+     */
+    gitOps?: boolean;
 }
 
 const HEALTH_NOTE = 'Reachability is from cached node status and mode-specific contact timestamps; preview does not probe remotes.';
@@ -711,7 +734,18 @@ async function applyCreateNameConflictBlockers(
     }
 }
 
-export async function buildBlueprintPreview(blueprintId: number): Promise<BlueprintPreviewResult | null> {
+export function buildBlueprintPreview(
+    blueprintId: number,
+    options: { gitOps: true },
+): Promise<BlueprintPreviewResult | null>;
+export function buildBlueprintPreview(
+    blueprintId: number,
+    options?: BlueprintPreviewOptions,
+): Promise<ExecutionBlueprintPreview | null>;
+export async function buildBlueprintPreview(
+    blueprintId: number,
+    options: BlueprintPreviewOptions = {},
+): Promise<BlueprintPreviewResult | ExecutionBlueprintPreview | null> {
     const db = DatabaseService.getInstance();
     const blueprint = db.getBlueprint(blueprintId);
     if (!blueprint) return null;
@@ -804,9 +838,7 @@ export async function buildBlueprintPreview(blueprintId: number): Promise<Bluepr
         .filter(d => !desiredIds.has(d.node_id) && d.status !== 'withdrawn')
         .map(d => d.node_id);
 
-    const gitops = projectBlueprintRevision(blueprint.id);
-
-    return {
+    const preview: ExecutionBlueprintPreview = {
         blueprintId: blueprint.id,
         classification: blueprint.classification,
         matchedNodes: desiredNodes.map(n => ({ id: n.id, name: n.name, type: n.type })),
@@ -834,6 +866,11 @@ export async function buildBlueprintPreview(blueprintId: number): Promise<Bluepr
         healthNote: HEALTH_NOTE,
         blockers,
         warnings,
+    };
+    if (!options.gitOps) return preview;
+    const gitops = projectBlueprintRevision(blueprint.id);
+    return {
+        ...preview,
         gitops,
         gitopsFingerprint: gitopsEvidenceFingerprint(gitops),
     };

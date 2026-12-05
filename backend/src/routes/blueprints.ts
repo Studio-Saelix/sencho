@@ -730,7 +730,7 @@ blueprintsRouter.post('/:id/apply', async (req: Request, res: Response): Promise
             return;
         }
 
-        const preview = await buildBlueprintPreview(id);
+        const preview = await buildBlueprintPreview(id, { gitOps: true });
         if (!preview) {
             res.status(404).json({ error: 'Blueprint not found' });
             return;
@@ -783,7 +783,7 @@ blueprintsRouter.post('/:id/apply', async (req: Request, res: Response): Promise
             }
         };
         const refuseStale = async (code: string, message: string): Promise<void> => {
-            const fresh = await buildBlueprintPreview(id);
+            const fresh = await buildBlueprintPreview(id, { gitOps: true });
             res.status(409).json({ error: message, code, preview: fresh });
         };
 
@@ -1052,7 +1052,7 @@ blueprintsRouter.get('/:id/preview', async (req: Request, res: Response): Promis
     const id = parseIntParam(req, res, 'id');
     if (id === null) return;
     try {
-        const preview = await buildBlueprintPreview(id);
+        const preview = await buildBlueprintPreview(id, { gitOps: true });
         if (!preview) { res.status(404).json({ error: 'Blueprint not found' }); return; }
         res.json(preview);
     } catch (error) {
