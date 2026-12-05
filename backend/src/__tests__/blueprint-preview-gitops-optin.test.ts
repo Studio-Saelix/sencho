@@ -27,7 +27,7 @@ import { GitOpsTransitions } from '../services/gitops/transitions';
 import { GitOpsBindingService } from '../services/gitops/binding';
 import { BlueprintReconciler } from '../services/BlueprintReconciler';
 import { buildBlueprintPreview, gitopsEvidenceFingerprint } from '../services/blueprintPreviewProjection';
-import type { Blueprint } from '../services/DatabaseService';
+import { DatabaseService, type Blueprint } from '../services/DatabaseService';
 
 let tmpDir: string;
 let counter = 0;
@@ -99,12 +99,34 @@ describe('buildBlueprintPreview GitOps projection opt-in', () => {
     expect(preview).not.toHaveProperty('gitops');
   });
 
-  it('does not compute the projection during a reconciler tick', async () => {
-    createBlueprint();
+  it('proceeds past the preview during a reconciler tick when the projection would fault', async () => {
+    const blueprint = createBlueprint();
+    const db = DatabaseService.getInstance();
+    db.updateGlobalSetting('developer_mode', '1');
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     projection.fault = true;
+    try {
+      await expect(BlueprintReconciler.getInstance().tick()).resolves.toBeUndefined();
+      expect(projection.calls).toBe(0);
 
-    await expect(BlueprintReconciler.getInstance().tick()).resolves.toBeUndefined();
-    expect(projection.calls).toBe(0);
+      // evaluate() catches and logs per-Blueprint failures, so a resolved tick
+      // alone would also pass if the reconcile threw. Pin the post-preview
+      // decision instead: this diagnostic is emitted only after the preview
+      // returned and the approval gate was evaluated.
+      const skipped = info.mock.calls.find(([message, fields]) => (
+        String(message).includes('reconcile skipped: no valid approval')
+        && (fields as { blueprintId?: number } | undefined)?.blueprintId === blueprint.id
+      ));
+      expect(skipped).toBeDefined();
+
+      const failures = error.mock.calls.map(args => args.map(String).join(' '));
+      expect(failures.some(line => line.includes(`failed for blueprint "${blueprint.name}"`))).toBe(false);
+    } finally {
+      db.updateGlobalSetting('developer_mode', '0');
+      info.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('does not fail a binding preview when the projection faults', async () => {
