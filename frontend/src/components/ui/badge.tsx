@@ -15,6 +15,8 @@ const badgeVariants = cva(
         destructive:
           "border-transparent bg-destructive text-destructive-foreground shadow hover:bg-destructive/80",
         outline: "text-foreground",
+        muted:
+          "border-card-border/40 bg-muted text-muted-foreground hover:bg-muted",
       },
       size: {
         default: "px-2.5 py-0.5 text-xs",

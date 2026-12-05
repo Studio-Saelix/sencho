@@ -446,7 +446,7 @@ export function NodeUpdatesSheet({
                                             </Badge>
                                         )}
                                         {s.skipActive && (
-                                            <Badge className="text-[10px] px-1.5 py-0 h-5 bg-muted text-muted-foreground border-card-border/40">
+                                            <Badge variant="muted" className="text-[10px] px-1.5 py-0 h-5">
                                                 <Ban className="w-2.5 h-2.5 mr-0.5" /> Skipped {formatVersion(s.skippedVersion)}
                                             </Badge>
                                         )}

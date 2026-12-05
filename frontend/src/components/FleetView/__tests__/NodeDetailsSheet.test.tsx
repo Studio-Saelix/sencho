@@ -215,8 +215,8 @@ describe('NodeDetailsSheet', () => {
       />,
     );
     const pinned = screen.getByText('Pinned').closest('div');
-    expect(pinned).toHaveClass('h-5', 'bg-muted', 'text-muted-foreground');
-    expect(pinned).not.toHaveClass('bg-primary');
+    expect(pinned).toHaveClass('h-5', 'bg-muted', 'text-muted-foreground', 'hover:bg-muted');
+    expect(pinned).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
     expect(pinned).toHaveAttribute('title', 'Digest pin blocks automatic update.');
   });
 

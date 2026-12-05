@@ -27,3 +27,10 @@ it('lets a caller override the compact height', () => {
   expect(badge).toHaveClass('h-5');
   expect(badge).not.toHaveClass('h-4');
 });
+
+it('keeps the muted variant muted on hover instead of brightening to primary', () => {
+  render(<Badge variant="muted">Muted</Badge>);
+  const badge = screen.getByText('Muted');
+  expect(badge).toHaveClass('bg-muted', 'text-muted-foreground', 'hover:bg-muted');
+  expect(badge).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
+});
