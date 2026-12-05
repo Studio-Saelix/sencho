@@ -4,6 +4,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.98.5](https://github.com/Studio-Saelix/sencho/compare/v0.98.4...v0.98.5) (2026-12-05)
+
+
+### Added
+
+* **pwa:** add installable app shell ([#2370](https://github.com/Studio-Saelix/sencho/issues/2370)) ([4993778](https://github.com/Studio-Saelix/sencho/commit/4993778e45058a36a491a9fd64efc47d289d92d9)), closes [#1895](https://github.com/Studio-Saelix/sencho/issues/1895)
+* **recovery:** evaluate retention policy and preview a dry-run plan ([#2368](https://github.com/Studio-Saelix/sencho/issues/2368)) ([40ff098](https://github.com/Studio-Saelix/sencho/commit/40ff098c353f4e61fdc2e55bc6ccaaa8fe6c4ac1))
+
+
+### Fixed
+
+* **anatomy:** read compose with the YAML 1.2 core schema ([#2364](https://github.com/Studio-Saelix/sencho/issues/2364)) ([1ca566e](https://github.com/Studio-Saelix/sencho/commit/1ca566e82870980f52afb0e375820b78b3370d30))
+* **api-tokens:** limit API tokens to their owner's current role ([#2358](https://github.com/Studio-Saelix/sencho/issues/2358)) ([7a09de5](https://github.com/Studio-Saelix/sencho/commit/7a09de533acc88b328543b0315d068801529f9d0))
+* **api-tokens:** limit relayed requests on token node credentials to the user's role ([#2365](https://github.com/Studio-Saelix/sencho/issues/2365)) ([a8d24a0](https://github.com/Studio-Saelix/sencho/commit/a8d24a001ba58fe7405f538cd34260f58a97838e))
+* **backup:** treat a missing backup marker as no backup ([#2378](https://github.com/Studio-Saelix/sencho/issues/2378)) ([3219144](https://github.com/Studio-Saelix/sencho/commit/3219144374b285f0935ba2918f3f26698c19ac49))
+* **blueprints:** name nodes in the rollback target picker ([#2390](https://github.com/Studio-Saelix/sencho/issues/2390)) ([c64c111](https://github.com/Studio-Saelix/sencho/commit/c64c111bbef4001be4fa15e651e75177b5ca2414))
+* **dashboard:** use shared byte units for masthead memory ([#2379](https://github.com/Studio-Saelix/sencho/issues/2379)) ([3059913](https://github.com/Studio-Saelix/sencho/commit/3059913e97efbff99aa3928741681ee964faef7a))
+* **fleet:** keep the muted Pinned pill muted on hover ([#2377](https://github.com/Studio-Saelix/sencho/issues/2377)) ([b161423](https://github.com/Studio-Saelix/sencho/commit/b161423d14f1358f612ceffe464b16efcf5c3a7e))
+* **fleet:** restore the Mesh Routing fit margin on React Flow 13 ([#2376](https://github.com/Studio-Saelix/sencho/issues/2376)) ([10c9c64](https://github.com/Studio-Saelix/sencho/commit/10c9c642b2254a077567dee512577768b1cdf567))
+* **fleet:** show skipped update status on node details ([#2389](https://github.com/Studio-Saelix/sencho/issues/2389)) ([7ffdbe5](https://github.com/Studio-Saelix/sencho/commit/7ffdbe51cb41ac8d877cb7556566ea55b69ed87d))
+* **gitops:** forward only the provider headers to the owning node ([#2359](https://github.com/Studio-Saelix/sencho/issues/2359)) ([39ccbf8](https://github.com/Studio-Saelix/sencho/commit/39ccbf847f239e21b6c0cb1f4bd181e16f0f1756))
+* **gitops:** make the Blueprint preview GitOps projection opt-in ([#2375](https://github.com/Studio-Saelix/sencho/issues/2375)) ([34f7c85](https://github.com/Studio-Saelix/sencho/commit/34f7c858764b1bb66f607e2f6399c5783cfb0cf9))
+* **host-metrics:** harden nested container metrics handling ([#2361](https://github.com/Studio-Saelix/sencho/issues/2361)) ([7ad590d](https://github.com/Studio-Saelix/sencho/commit/7ad590d6d3d653cf796f5445320cfc12d4b35579))
+* **nodes:** refuse user session tokens as node credentials ([#2369](https://github.com/Studio-Saelix/sencho/issues/2369)) ([85461a3](https://github.com/Studio-Saelix/sencho/commit/85461a398056a0702201792ea81e1b8af45f600d))
+* **pilot:** map reserved upstream close codes for the browser ([#2382](https://github.com/Studio-Saelix/sencho/issues/2382)) ([41ec01e](https://github.com/Studio-Saelix/sencho/commit/41ec01ed6b23c9092fe7c13edeaee5eab6d56dcd))
+* **pilot:** normalize unsendable close codes for the browser ([#2387](https://github.com/Studio-Saelix/sencho/issues/2387)) ([b8109df](https://github.com/Studio-Saelix/sencho/commit/b8109dfd3763d69eaf3668f86f4f10f0d3ab87a0))
+* **proxy:** always send an actor role on proxied requests ([#2360](https://github.com/Studio-Saelix/sencho/issues/2360)) ([ed8418c](https://github.com/Studio-Saelix/sencho/commit/ed8418cc381a7fbf8466fe02409388d039448d0f))
+* **rbac:** apply roles assigned on a node to remote nodes ([#2367](https://github.com/Studio-Saelix/sencho/issues/2367)) ([48dc3c4](https://github.com/Studio-Saelix/sencho/commit/48dc3c46bb43d5eab9660abf989d8e7efc41ed6b))
+* **recovery:** close the follow-up recovery point audit findings ([#2356](https://github.com/Studio-Saelix/sencho/issues/2356)) ([e0d6b00](https://github.com/Studio-Saelix/sencho/commit/e0d6b00fa933f3b9fe23ad3d34b004c3d443a3b2))
+* **recovery:** harden recovery point audit paths ([#2354](https://github.com/Studio-Saelix/sencho/issues/2354)) ([534d41e](https://github.com/Studio-Saelix/sencho/commit/534d41e69e3f3dba6fba04de40ffd6e1e85c5256))
+* **settings:** reject coerced values for numeric settings ([#2383](https://github.com/Studio-Saelix/sencho/issues/2383)) ([922ed76](https://github.com/Studio-Saelix/sencho/commit/922ed76a1cb9df447c02fd84761769218500ef31))
+* **settings:** require an explicit singular suffix on the number chip ([#2381](https://github.com/Studio-Saelix/sencho/issues/2381)) ([f3d2463](https://github.com/Studio-Saelix/sencho/commit/f3d24633de718f5cff961e13f3de518003ee3ac0))
+* **settings:** store numeric settings as plain decimal ([#2386](https://github.com/Studio-Saelix/sencho/issues/2386)) ([2c58744](https://github.com/Studio-Saelix/sencho/commit/2c58744410f42eb031a4d4e605c001c64f45b48c))
+* **stacks:** degrade label inventory when a project env file is unusable ([#2363](https://github.com/Studio-Saelix/sencho/issues/2363)) ([7203930](https://github.com/Studio-Saelix/sencho/commit/7203930ddfbc1341032419760213d737b322abc1))
+* **stacks:** refuse a stored deploy spec in update preview with a 4xx ([#2366](https://github.com/Studio-Saelix/sencho/issues/2366)) ([768afff](https://github.com/Studio-Saelix/sencho/commit/768afff64a3cb066fb25aaee4c408139a2afb85e))
+* **ui:** keep tinted badge tones on hover ([#2388](https://github.com/Studio-Saelix/sencho/issues/2388)) ([c4fa910](https://github.com/Studio-Saelix/sencho/commit/c4fa910aeb6a980be38c613c352d8ce730bf562a))
+* **updates:** report an unreadable compose file as a partial image check ([#2355](https://github.com/Studio-Saelix/sencho/issues/2355)) ([e1827e1](https://github.com/Studio-Saelix/sencho/commit/e1827e120930a4a91a41f29de824705bf714708c))
+
+
+### Security
+
+* **deps:** override dompurify to the patched 3.5.x release ([#2371](https://github.com/Studio-Saelix/sencho/issues/2371)) ([6b23330](https://github.com/Studio-Saelix/sencho/commit/6b233303b9d0448b406236b64e4f225889644441))
+
 ## [0.98.4](https://github.com/Studio-Saelix/sencho/compare/v0.98.3...v0.98.4) (2026-12-02)
 
 
