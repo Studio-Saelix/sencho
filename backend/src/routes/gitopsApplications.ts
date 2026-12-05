@@ -1017,7 +1017,7 @@ gitopsApplicationsRouter.post('/:id/placement/approve', async (req: Request, res
 
   let preview: BlueprintPreviewResult | null;
   try {
-    preview = await buildBlueprintPreview(target.blueprint.id);
+    preview = await buildBlueprintPreview(target.blueprint.id, { gitOps: true });
   } catch (error) {
     console.error('[GitOps authority] Placement preview failed:', error);
     res.status(500).json({ error: 'Failed to preview the placement' });

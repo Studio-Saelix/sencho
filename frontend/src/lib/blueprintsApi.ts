@@ -433,7 +433,12 @@ export interface BindingPreview {
     currentOrigin: ContentOrigin;
     proposedOrigin: ContentOrigin;
     application: BindingPreviewApplication;
-    blueprintPreview: BlueprintPreview | null;
+    /**
+     * The plan preview, without the GitOps projection and its evidence digest:
+     * no binding surface reads them, and computing them would let a projection
+     * fault fail this preview.
+     */
+    blueprintPreview: Omit<BlueprintPreview, 'gitops' | 'gitopsFingerprint'> | null;
     markers: BindingPreviewMarker[];
     rollbackLimitations: string[];
 }
