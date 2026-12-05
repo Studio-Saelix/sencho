@@ -5,6 +5,8 @@ interface NumberChipProps {
     value: string;
     onChange: (v: string) => void;
     suffix: string;
+    /** Shown instead of suffix at value 1. Omit when the suffix has no singular form. */
+    singularSuffix?: string;
     min?: number;
     max?: number;
     step?: number;
@@ -12,7 +14,7 @@ interface NumberChipProps {
     disabled?: boolean;
 }
 
-export function NumberChip({ value, onChange, suffix, min, max, step = 1, warnOver, disabled }: NumberChipProps) {
+export function NumberChip({ value, onChange, suffix, singularSuffix, min, max, step = 1, warnOver, disabled }: NumberChipProps) {
     const [editing, setEditing] = useState(false);
     const [draft, setDraft] = useState(value);
     const inputRef = useRef<HTMLInputElement | null>(null);
@@ -54,7 +56,7 @@ export function NumberChip({ value, onChange, suffix, min, max, step = 1, warnOv
 
     const numeric = Number(value);
     const warn = typeof warnOver === 'number' && Number.isFinite(numeric) && numeric > warnOver;
-    const shownSuffix = numeric === 1 && suffix.length > 1 && suffix.endsWith('s') ? suffix.slice(0, -1) : suffix;
+    const shownSuffix = numeric === 1 && singularSuffix ? singularSuffix : suffix;
 
     const chipClass = cn(
         'inline-flex items-baseline gap-1 rounded-md border px-2.5 py-1 font-mono text-sm tabular-nums tracking-tight transition-colors min-w-[78px] justify-end focus-within:ring-2 focus-within:ring-brand/50 focus-within:outline-none',

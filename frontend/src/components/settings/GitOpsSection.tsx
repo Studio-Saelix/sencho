@@ -190,6 +190,7 @@ export function GitOpsSection({ onDirtyChange }: GitOpsSectionProps) {
                                 value={settings.gitops_history_retention_days || '30'}
                                 onChange={(v) => setSettings(prev => ({ ...prev, gitops_history_retention_days: v }))}
                                 suffix="days"
+                                singularSuffix="day"
                                 min={1}
                                 max={365}
                             />
