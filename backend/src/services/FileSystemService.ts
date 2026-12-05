@@ -2849,16 +2849,25 @@ export class FileSystemService {
     const backupDir = this.getBackupDir(stackName);
     try {
       await fsPromises.access(backupDir);
-      const tsFile = path.join(backupDir, '.timestamp');
-      try {
-        const ts = await fsPromises.readFile(tsFile, 'utf-8');
-        return { exists: true, timestamp: parseInt(ts, 10) || null };
-      } catch (e) {
-        console.warn('[FileSystemService] Backup timestamp file unreadable:', (e as Error).message);
-        return { exists: true, timestamp: null };
-      }
     } catch {
       return { exists: false, timestamp: null };
+    }
+    // A marker that does not exist means the backup slot was never filled, or
+    // only holds recovery generation content. That is the normal state for a
+    // stack that has never been backed up, not an error worth logging.
+    const tsFile = path.join(backupDir, '.timestamp');
+    try {
+      const ts = await fsPromises.readFile(tsFile, 'utf-8');
+      return { exists: true, timestamp: parseInt(ts, 10) || null };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { exists: false, timestamp: null };
+      }
+      // The marker is present but cannot be read (permissions, I/O, replaced
+      // by a directory). Keep the slot visible and report the missing
+      // timestamp, once per read.
+      console.warn('[FileSystemService] Backup timestamp file unreadable:', (e as Error).message);
+      return { exists: true, timestamp: null };
     }
   }
 
