@@ -298,6 +298,10 @@ export function NodeDetailsSheet({
                         <p className="text-xs mt-0.5">
                             {!updateStatus || !updateStatus.online ? (
                                 <Badge variant="outline" className="text-[10px] px-1.5 py-0 h-5 text-muted-foreground">Unknown</Badge>
+                            ) : updateStatus.skipActive ? (
+                                <Badge variant="muted" className="text-[10px] px-1.5 py-0 h-5">
+                                    <Ban className="w-2.5 h-2.5 mr-0.5" /> Skipped {formatVersion(updateStatus.skippedVersion)}
+                                </Badge>
                             ) : updateStatus.updateBlocked ? (
                                 <PinnedUpdateBadge reason={updateStatus.updateBlockedReason} className="h-5" />
                             ) : updateStatus.updateAvailable ? (
