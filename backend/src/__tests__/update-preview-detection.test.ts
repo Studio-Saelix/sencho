@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     labels: vi.fn(),
     compare: vi.fn(),
     inspect: vi.fn(),
+    tags: vi.fn(),
 }));
 
 vi.mock('../services/NodeRegistry', () => ({
@@ -58,7 +59,7 @@ vi.mock('../services/registry-api', async (importOriginal) => {
     return {
         ...actual,
         compareLocalToRemoteTagDetailed: mocks.compare,
-        listRegistryTagsResult: vi.fn().mockResolvedValue({ ok: true, tags: [] }),
+        listRegistryTagsResult: mocks.tags,
         selectLocalRepoDigests: () => [DIGEST_LOCAL],
         configIdForLocalBuild: () => null,
     };
@@ -81,6 +82,7 @@ beforeEach(() => {
     vi.clearAllMocks();
     mocks.inspect.mockResolvedValue({ RepoDigests: [`shared@${DIGEST_LOCAL}`], Os: 'linux', Architecture: 'amd64' });
     mocks.compare.mockResolvedValue({ kind: 'update', primaryDigest: DIGEST_REMOTE });
+    mocks.tags.mockResolvedValue({ ok: true, tags: [] });
     mocks.images.mockResolvedValue([
         { service: 'web', image: 'shared:latest' },
         { service: 'worker', image: 'shared:latest' },
@@ -309,6 +311,38 @@ describe('UpdatePreviewService.getPreview image redaction', () => {
     it('leaves a digest-pinned reference intact', async () => {
         const image = `ghcr.io/team/app:1.2.3@sha256:${'a'.repeat(64)}`;
         mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+    });
+
+    // The free-text scrubber reads "secret:1.2.3" as a keyword secret, so a
+    // repository with that name must never reach it on the parsing or response
+    // path.
+    it.each([
+        ['secret', 'registry.example.com/team/secret:1.2.3'],
+        ['password', 'registry.example.com/team/password:1.2.3'],
+        ['token', 'registry.example.com/team/token:1.2.3'],
+    ])('keeps a keyword-named %s repository intact and detects the higher tag', async (_name, image) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
+        expect(preview.summary.next_tag).toBe('1.2.4');
+    });
+
+    it('keeps a digest-pinned keyword-named reference intact', async () => {
+        const image = `registry.example.com/team/token:1.2.3@sha256:${'b'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
         const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
         expect(preview.images[0].image).toBe(image);
         expect(preview.summary.primary_image).toBe(image);

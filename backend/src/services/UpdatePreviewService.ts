@@ -37,18 +37,18 @@ import {
     type ServiceDetectionDirective,
     type ServiceDetectionState,
 } from './updateDetectionDirectives';
-import { errorMessageForLog, redactImageForDisplay, sanitizeForLog } from '../utils/safeLog';
+import { errorMessageForLog, redactImageReference, sanitizeForLog } from '../utils/safeLog';
 
 const REDACTED_IMAGE_PREFIX = '[redacted]@';
 
 /**
  * The reference with any registry credential removed, as the part a registry
- * and the rollback target are built from. `redactImageForDisplay` leaves a
- * credential-free or digest-pinned reference intact and reads Docker's
- * rewritten spellings, so parsing here never sees the password.
+ * and the rollback target are built from. This is the grammar-only remover,
+ * not the free-text scrubber: a credential-free reference is returned
+ * unchanged, so a repository named like a secret word is never rewritten.
  */
 function credentialFreeReference(image: string): string {
-    const redacted = redactImageForDisplay(image);
+    const redacted = redactImageReference(image);
     return redacted.startsWith(REDACTED_IMAGE_PREFIX)
         ? redacted.slice(REDACTED_IMAGE_PREFIX.length)
         : redacted;
@@ -373,7 +373,7 @@ async function computeImageDetection(
  * authored credential otherwise reads as the tag.
  */
 function responseImage(image: UpdatePreviewImage): UpdatePreviewImage {
-    const safeImage = redactImageForDisplay(image.image);
+    const safeImage = redactImageReference(image.image);
     if (safeImage === image.image) return image;
     const parsed = parseImageRef(credentialFreeReference(image.image));
     return { ...image, image: safeImage, current_tag: parsed?.tag ?? image.current_tag };
@@ -581,11 +581,12 @@ export class UpdatePreviewService {
                 } catch (err) {
                     // The authored reference can carry a registry credential,
                     // and Docker echoes the reference (or its rewritten name)
-                    // in its own error, so both go through the shared image
-                    // redaction.
+                    // in its own error. The reference value is reduced by its
+                    // grammar alone, while the error text runs the free-text
+                    // scrubber through the log-safe error helper.
                     console.warn(
                         '[UpdatePreview] local image inspect failed for %s:',
-                        sanitizeForLog(redactImageForDisplay(imageRef)),
+                        sanitizeForLog(redactImageReference(imageRef)),
                         errorMessageForLog(err, { imageRef }),
                     );
                     return { digests: [], platform: { os: '', architecture: '' }, emptyReason: 'inspect_failed' };
