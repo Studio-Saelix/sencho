@@ -4,6 +4,7 @@
  * Blueprint actions use distinct stack permissions. These tests lock the UI
  * gates so each role sees only actions accepted by the API.
  */
+import type { ReactNode } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { BlueprintSummary } from '@/lib/blueprintsApi';
@@ -13,7 +14,20 @@ vi.mock('@/lib/blueprintsApi', async (importOriginal) => {
     return { ...actual, getBlueprint: vi.fn(), applyBlueprint: vi.fn(), previewBlueprint: vi.fn(), deleteBlueprint: vi.fn(), pinBlueprint: vi.fn(), updateBlueprint: vi.fn(), recheckNameConflict: vi.fn() };
 });
 
-vi.mock('@/context/NodeContext', () => ({ useNodes: () => ({ nodes: [] }) }));
+const nodeState = vi.hoisted(() => ({ nodes: [] as Array<{ id: number; name: string }> }));
+vi.mock('@/context/NodeContext', () => ({ useNodes: () => ({ nodes: nodeState.nodes }) }));
+
+// The overflow menu is the design's home for the rare rollout controls; render
+// its items inline so the suite drives the dialog instead of Radix pointer
+// events in jsdom.
+vi.mock('@/components/ui/dropdown-menu', () => ({
+    DropdownMenu: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+    DropdownMenuTrigger: ({ children }: { children: ReactNode }) => <>{children}</>,
+    DropdownMenuContent: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+    DropdownMenuItem: ({ children, onSelect, ...rest }: { children: ReactNode; onSelect?: () => void }) => (
+        <button type="button" onClick={onSelect} {...rest}>{children}</button>
+    ),
+}));
 
 vi.mock('@/components/ui/toast-store', () => ({
     toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn(), info: vi.fn(), loading: vi.fn(), dismiss: vi.fn() },
@@ -70,7 +84,7 @@ import type { NameConflictActions } from './BlueprintDeploymentTable';
 import { SENCHO_OPEN_STACK_EVENT } from '@/lib/events';
 import { toast } from '@/components/ui/toast-store';
 import { BlueprintDetail } from './BlueprintDetail';
-import { absentRevision, facets, liveRevision, missingApplicationLimitation } from '@/__tests__/gitopsFixtures';
+import { absentRevision, facets, liveRevision, missingApplicationLimitation, plainSource, target } from '@/__tests__/gitopsFixtures';
 import type { FutureRolloutAuthorizationBinding } from '@/types/gitops';
 
 function summary(overrides: Partial<BlueprintSummary> = {}): BlueprintSummary {
@@ -104,6 +118,7 @@ function summary(overrides: Partial<BlueprintSummary> = {}): BlueprintSummary {
 const noop = () => {};
 
 beforeEach(() => {
+    nodeState.nodes = [];
     vi.mocked(getBlueprint).mockResolvedValue(summary());
 });
 
@@ -243,6 +258,45 @@ describe('BlueprintDetail GitOps state', () => {
         render(detail());
         await screen.findByText('Show compose source');
         expect(screen.queryByTestId('gitops-fault')).not.toBeInTheDocument();
+    });
+
+    it('names the target node in the rollback One target picker', async () => {
+        nodeState.nodes = [{ id: 1, name: 'edge-1' }];
+        vi.mocked(getBlueprint).mockResolvedValue(summary({
+            blueprint: {
+                ...summary().blueprint,
+                content_origin: 'git',
+                application_id: 'app-web',
+            },
+            gitopsRevision: liveRevision({
+                targetMode: 'blueprint',
+                blueprintId: 1,
+                facets: facets({
+                    source: plainSource('application_generation_accepted', { candidateGenerationId: null }),
+                    rollout: { status: 'rollout_queued', rolloutGenerationId: 'rgen-1' },
+                }),
+                targets: [target({ nodeId: 1 })],
+            }),
+            rollbackCandidates: [{ generationId: 'gen-previous', rolloutGenerationId: 'rgen-0', createdAt: 1 }],
+        }));
+        render(
+            <BlueprintDetail
+                blueprintId={1}
+                open
+                onOpenChange={noop}
+                onChanged={noop}
+                canEdit
+                can={() => true}
+                nodeLabels={{}}
+            />,
+        );
+
+        fireEvent.click(await screen.findByTestId('gitops-action-rollback'));
+        fireEvent.click(screen.getByRole('radio', { name: 'One target' }));
+
+        const picker = screen.getByTestId('gitops-rollback-target');
+        expect(picker).toHaveTextContent('edge-1');
+        expect(picker).not.toHaveTextContent('node 1');
     });
 
     const rolloutBinding: FutureRolloutAuthorizationBinding = {

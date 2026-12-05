@@ -431,6 +431,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                                                 onChanged={handleRolloutApplied}
                                                 can={can}
                                                 blueprintEnabled={blueprint.enabled}
+                                                nodeLabel={nodeLabel}
                                                 rollbackGenerations={summary.rollbackCandidates}
                                             />
                                             {/* This Blueprint's application in the portfolio, beside
