@@ -179,7 +179,9 @@ describe('NodeCard', () => {
       />,
     );
     expect(screen.getByText('Offline')).toBeInTheDocument();
-    expect(screen.getByText('Skipped')).toBeInTheDocument();
+    const skipped = screen.getByText('Skipped').closest('div');
+    expect(skipped).toHaveClass('bg-muted', 'text-muted-foreground', 'hover:bg-muted');
+    expect(skipped).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
     expect(screen.queryByText('Update available')).not.toBeInTheDocument();
   });
 
@@ -197,7 +199,9 @@ describe('NodeCard', () => {
         onUpdate={vi.fn()}
       />,
     );
-    expect(screen.getByText('Pinned')).toBeInTheDocument();
+    const pinned = screen.getByText('Pinned').closest('div');
+    expect(pinned).toHaveClass('bg-muted', 'text-muted-foreground', 'hover:bg-muted');
+    expect(pinned).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
     expect(screen.queryByRole('button', { name: /Update/ })).not.toBeInTheDocument();
   });
 

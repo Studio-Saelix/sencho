@@ -371,6 +371,9 @@ describe('NodeUpdatesSheet', () => {
       render(<NodeUpdatesSheet {...baseProps({ updateStatuses: [STATUSES[0], skipped] })} />);
       const row = screen.getByText('Dark').closest('.grid') as HTMLElement;
       expect(within(row).getByText('Offline')).toBeInTheDocument();
+      const skippedPill = within(row).getByText(/Skipped\s*v?1\.1\.0/).closest('div');
+      expect(skippedPill).toHaveClass('bg-muted', 'text-muted-foreground', 'hover:bg-muted');
+      expect(skippedPill).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
       expect(row).toHaveTextContent(/Skipped\s*v?1\.1\.0/);
       expect(within(row).queryByText('Up to date')).not.toBeInTheDocument();
       expect(summaryCount('Up to date')).toBe('1');
@@ -535,8 +538,8 @@ describe('NodeUpdatesSheet', () => {
     };
     render(<NodeUpdatesSheet {...baseProps({ updateStatuses: [STATUSES[0], blocked, STATUSES[2]] })} />);
     const pinned = screen.getByText('Pinned').closest('div');
-    expect(pinned).toHaveClass('h-5', 'bg-muted', 'text-muted-foreground');
-    expect(pinned).not.toHaveClass('bg-primary');
+    expect(pinned).toHaveClass('h-5', 'bg-muted', 'text-muted-foreground', 'hover:bg-muted');
+    expect(pinned).not.toHaveClass('bg-primary', 'hover:bg-primary/80');
     expect(screen.queryByRole('button', { name: /Update$/ })).not.toBeInTheDocument();
   });
 

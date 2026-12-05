@@ -220,7 +220,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                     <PinnedUpdateBadge reason={updateStatus.updateBlockedReason} />
                                 )}
                                 {updateStatus?.skipActive && (
-                                    <Badge size="compact" className="bg-muted text-muted-foreground border-card-border/40">
+                                    <Badge variant="muted" size="compact">
                                         Skipped
                                     </Badge>
                                 )}
