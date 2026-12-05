@@ -50,7 +50,12 @@ describe('FleetMasthead', () => {
     expect(screen.getByText(/3 nodes · 1 offline · /)).toBeInTheDocument();
     expect(screen.getByText('fleet')).toBeInTheDocument();
     expect(screen.getByText('7/8')).toBeInTheDocument();
-    expect(screen.getByText('3.6 GiB')).toBeInTheDocument();
+    expect(screen.getByText('3.6 GB')).toBeInTheDocument();
+  });
+
+  it('scales a sub-GB memory total instead of a fixed GiB figure', () => {
+    render(<FleetMasthead {...props} totalMemUsed={804.3 * 1024 ** 2} />);
+    expect(screen.getByText('804.3 MB')).toBeInTheDocument();
   });
 
   it('omits offline and critical from the subtitle when there are none', () => {
