@@ -190,6 +190,47 @@ describe('DockerController.buildPrunePlan', () => {
     expect(plan.items).toEqual([]);
   });
 
+  it('does not list a multi-reference image as reclaimable and never fails its confirm', async () => {
+    const multiTag = {
+      Id: 'img-multi-tag',
+      RepoTags: ['app:1', 'app:2'],
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+      Size: 100,
+      SharedSize: 0,
+      Containers: 0,
+    };
+    const singleTag = {
+      Id: 'img-single-tag',
+      RepoTags: ['app:3'],
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+      Size: 30,
+      SharedSize: 0,
+      Containers: 0,
+    };
+    mockDocker.listImages.mockResolvedValue([multiTag, singleTag]);
+    mockDocker.listContainers.mockResolvedValue([]);
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['my-stack'], 1);
+
+    expect(plan.items.map((item) => item.id)).toEqual(['img-single-tag']);
+    expect(plan.reclaimableBytes).toBe(30);
+    const estimate = await dc.estimateManagedReclaim('images', ['my-stack']);
+    expect(estimate.reclaimableBytes).toBe(30);
+
+    const removes: string[] = [];
+    mockDocker.getImage.mockImplementation((id: string) => ({
+      remove: vi.fn().mockImplementation(async () => { removes.push(id); }),
+    }));
+    const result = await dc.executePrunePlan(plan, ['my-stack']);
+
+    expect(removes).toEqual(['img-single-tag']);
+    expect(result.success).toBe(true);
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ id: 'img-single-tag', status: 'removed' }),
+    ]);
+  });
+
   it('projects target metadata and only safe ownership labels in all scope', async () => {
     mockDocker.listImages.mockResolvedValue([{
       Id: 'sha256:dangling',
@@ -730,7 +771,7 @@ describe('DockerController.buildPrunePlan', () => {
     expect(plan.items.map((i) => i.id)).toEqual(['img-free']);
   });
 
-  it('still plans a dual-tagged image that carries a registry tag and a sencho-rb hold tag', async () => {
+  it('does not plan a dual-tagged image, so confirm cannot hit the multi-reference refusal', async () => {
     mockDocker.listImages.mockResolvedValue([
       {
         Id: 'img-dual',
@@ -743,11 +784,8 @@ describe('DockerController.buildPrunePlan', () => {
     const dc = DockerController.getInstance(1);
     const plan = await dc.buildPrunePlan(['images'], 'all', [], 1);
 
-    expect(plan.items.map((i) => i.id)).toEqual(['img-dual']);
-    expect(plan.items[0]?.image?.references).toEqual([
-      'myregistry/app:1.4',
-      'sencho-rb/abc123456789/app:hold',
-    ]);
+    expect(plan.items).toEqual([]);
+    expect(plan.reclaimableBytes).toBe(0);
   });
 });
 
@@ -1235,8 +1273,9 @@ describe('DockerController.executePrunePlan', () => {
   it('does not treat a 409 as missing when the conflict text contains 404', async () => {
     const img = {
       Id: 'sha256:abc404def',
-      RepoTags: ['qa1769/app:v0', 'qa1769/app:latest'],
+      RepoTags: ['qa1769/app:v0'],
       Size: 50,
+      SharedSize: 0,
       Containers: 0,
     };
     const removes = mockImageRemove(async () => {

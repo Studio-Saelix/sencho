@@ -1519,6 +1519,9 @@ class DockerController {
       const isImageHeld = buildUnifiedHeldImagePredicate(this.nodeId);
       const prunable = rawImages.filter((img) => {
         if (img.Containers !== 0 || selfIdentity.isOwnImage(img.Id) || isImageHeld(img.Id)) return false;
+        // A multi-reference image cannot be removed by the plan's non-forced
+        // full-ID delete, so never count it as reclaimable there.
+        if ((img.RepoTags ?? []).filter((ref) => ref && ref !== '<none>:<none>').length > 1) return false;
         // Only the image's own project label proves ownership. Repository-name
         // sharing and prior container use are not evidence for a dry run either.
         return resolveStack(img.Labels) !== null;
@@ -1765,6 +1768,11 @@ class DockerController {
         if (DockerController.isRecoveryHelperImage(img)) continue;
         if (isImageHeld?.(img.Id)) continue;
         if (isFullySyntheticHoldImage(img.RepoTags ?? [])) continue;
+        // The plan removes an image by full ID with force off. Docker refuses
+        // that for an image with two or more references, so it is not
+        // reclaimable by the plan and must be untagged outside it first.
+        const references = (img.RepoTags ?? []).filter((ref) => ref && ref !== '<none>:<none>');
+        if (references.length > 1) continue;
         const refs = imageToContainerIds.get(img.Id) ?? [];
         const becomesFree = freeingImages
           && refs.length > 0
@@ -1797,7 +1805,6 @@ class DockerController {
             managed = true;
           }
         }
-        const references = (img.RepoTags ?? []).filter((ref) => ref && ref !== '<none>:<none>');
         const name = references[0] ?? '<none>:<none>';
         const unique = DockerController.imageUniqueBytes(img, sharedSizes);
         items.push({

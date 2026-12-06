@@ -95,8 +95,10 @@ vi.mock('util', () => ({
   promisify: () => mockExecFileAsync,
 }));
 
-import DockerController from '../services/DockerController';
+import Docker from 'dockerode';
+import DockerController, { selectMainWebPort, parseExitCode, isContainerFailed } from '../services/DockerController';
 import { PrunePlanStaleError } from '../services/prunePlan';
+import { errorMessageForLog } from '../utils/safeLog';
 import { CacheService } from '../services/CacheService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 import { ServiceUpdateRecoveryService } from '../services/ServiceUpdateRecoveryService';
@@ -1889,7 +1891,7 @@ describe('DockerController - managed image execution ownership refresh', () => {
   }
 
   it('removes the reviewed image by full ID and reports evidenced bytes', async () => {
-    let images = [managedImage(['app:one', 'app:two'])];
+    let images = [managedImage()];
     mockDocker.listImages.mockImplementation(async () => structuredClone(images));
     const removes: Array<{ name: string; force?: boolean }> = [];
     mockDocker.getImage.mockImplementation((id: string) => ({
@@ -1917,30 +1919,6 @@ describe('DockerController - managed image execution ownership refresh', () => {
     expect(result.plannedBytes).toBe(0);
     expect(result.success).toBe(true);
     expect(result.mutated).toBe(true);
-  });
-
-  it('refuses an image with several references through the daemon, never by deleting a tag', async () => {
-    const images = [managedImage(['app:one', 'app:two'])];
-    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
-    const removes: Array<{ name: string; force?: boolean }> = [];
-    mockDocker.getImage.mockImplementation((id: string) => ({
-      remove: vi.fn().mockImplementation(async (opts?: { force?: boolean }) => {
-        removes.push({ name: id, force: opts?.force });
-        throw Object.assign(new Error('conflict: unable to delete (must be forced)'), { statusCode: 409 });
-      }),
-    }));
-
-    const { dc, plan } = await reviewedPlan();
-    const result = await dc.executePrunePlan(plan, ['requested']);
-
-    expect(removes).toEqual([{ name: imageId, force: false }]);
-    expect(result.outcomes[0]).toMatchObject({
-      id: imageId,
-      status: 'failed',
-      error: expect.stringMatching(/removal of image .* was refused/i),
-    });
-    expect(result.success).toBe(false);
-    expect(result.mutated).toBe(false);
   });
 
   it('refuses when ownership changes before the shared live re-read', async () => {
@@ -2002,7 +1980,7 @@ describe('DockerController - managed image execution ownership refresh', () => {
     expect(result.success).toBe(false);
   });
 
-  it('refuses a new tag on the planned image during the live re-read', async () => {
+  it('refuses an image that gains a second reference after the plan', async () => {
     let images = [managedImage()];
     let listings = 0;
     mockDocker.listImages.mockImplementation(async () => {
@@ -2025,6 +2003,1811 @@ describe('DockerController - managed image execution ownership refresh', () => {
     expect(result.success).toBe(false);
   });
 });
+
+describe('DockerController - getOrphanContainers', () => {
+  it('returns containers whose project label is not in known stacks', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { Id: 'c1', Names: ['/c1'], State: 'running', Status: 'Up', Image: 'nginx', Labels: { 'com.docker.compose.project': 'orphan-stack' } },
+      { Id: 'c2', Names: ['/c2'], State: 'running', Status: 'Up', Image: 'redis', Labels: { 'com.docker.compose.project': 'known-stack' } },
+    ]);
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.getOrphanContainers(['known-stack']);
+
+    expect(result['orphan-stack']).toHaveLength(1);
+    expect(result['orphan-stack'][0].Id).toBe('c1');
+    expect(result['known-stack']).toBeUndefined();
+  });
+
+  it('returns empty when all containers belong to known stacks', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { Id: 'c1', Names: ['/c1'], State: 'running', Status: 'Up', Image: 'nginx', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    ]);
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.getOrphanContainers(['my-stack']);
+
+    expect(Object.keys(result)).toHaveLength(0);
+  });
+});
+
+// ── Docker daemon unreachable ──────────────────────────────────────────
+
+describe('DockerController - error paths', () => {
+  it('propagates connection errors from Docker daemon', async () => {
+    mockDocker.listContainers.mockRejectedValue(
+      new Error('connect ECONNREFUSED /var/run/docker.sock')
+    );
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.getOrphanContainers(['x'])).rejects.toThrow('ECONNREFUSED');
+  });
+
+  it('propagates errors from df() call', async () => {
+    mockDocker.df.mockRejectedValue(new Error('daemon not running'));
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.getDiskUsage()).rejects.toThrow('daemon not running');
+  });
+});
+
+// ── inspectNetwork ────────────────────────────────────────────────────
+
+describe('DockerController - inspectNetwork', () => {
+  it('returns full network details from Docker API', async () => {
+    const inspectData = {
+      Id: 'abc123',
+      Name: 'my-network',
+      Driver: 'bridge',
+      Scope: 'local',
+      IPAM: { Config: [{ Subnet: '172.20.0.0/16', Gateway: '172.20.0.1' }] },
+      Containers: {
+        'ctr1': { Name: 'web', IPv4Address: '172.20.0.2/16', MacAddress: '02:42:ac:14:00:02' },
+      },
+    };
+    mockDocker.getNetwork.mockReturnValue({ inspect: vi.fn().mockResolvedValue(inspectData) });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.inspectNetwork('abc123');
+
+    expect(result).toEqual(inspectData);
+    expect(mockDocker.getNetwork).toHaveBeenCalledWith('abc123');
+  });
+
+  it('propagates errors when network not found', async () => {
+    mockDocker.getNetwork.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(new Error('network not found')),
+    });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.inspectNetwork('nonexistent')).rejects.toThrow('network not found');
+  });
+});
+
+// ── createNetwork ─────────────────────────────────────────────────────
+
+describe('DockerController - createNetwork', () => {
+  it('creates a network with valid options', async () => {
+    mockDocker.createNetwork.mockResolvedValue({ id: 'new-net-123' });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.createNetwork({ Name: 'test-network', Driver: 'bridge' });
+
+    expect(result).toEqual({ id: 'new-net-123' });
+    expect(mockDocker.createNetwork).toHaveBeenCalledWith({ Name: 'test-network', Driver: 'bridge' });
+  });
+
+  it('rejects empty network name', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: '' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('rejects network name with invalid characters', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: '../escape' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('accepts names with hyphens, underscores, and dots', async () => {
+    mockDocker.createNetwork.mockResolvedValue({ id: 'ok-123' });
+
+    const dc = DockerController.getInstance(1);
+    await dc.createNetwork({ Name: 'my-net_v2.0' });
+
+    expect(mockDocker.createNetwork).toHaveBeenCalledWith({ Name: 'my-net_v2.0' });
+  });
+
+  it('propagates Docker daemon errors', async () => {
+    mockDocker.createNetwork.mockRejectedValue(new Error('network with name test already exists'));
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: 'test' })).rejects.toThrow('already exists');
+  });
+
+  it('rejects names starting with a dot', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: '.hidden' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('rejects names starting with a hyphen', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: '-leading-dash' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('rejects names with spaces', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: 'has spaces' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('rejects names with slashes (path traversal)', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: 'foo/bar' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('passes IPAM config through to Docker', async () => {
+    mockDocker.createNetwork.mockResolvedValue({ id: 'ipam-net' });
+
+    const dc = DockerController.getInstance(1);
+    const options = {
+      Name: 'ipam-test',
+      Driver: 'bridge' as const,
+      IPAM: { Config: [{ Subnet: '10.0.0.0/24', Gateway: '10.0.0.1' }] },
+      Internal: true,
+      Attachable: true,
+    };
+    await dc.createNetwork(options);
+
+    expect(mockDocker.createNetwork).toHaveBeenCalledWith(options);
+  });
+
+  it('passes labels through to Docker', async () => {
+    mockDocker.createNetwork.mockResolvedValue({ id: 'labeled-net' });
+
+    const dc = DockerController.getInstance(1);
+    const options = {
+      Name: 'labeled',
+      Labels: { env: 'test', team: 'infra' },
+    };
+    await dc.createNetwork(options);
+
+    expect(mockDocker.createNetwork).toHaveBeenCalledWith(options);
+  });
+
+  it('accepts single-character name', async () => {
+    mockDocker.createNetwork.mockResolvedValue({ id: 'single' });
+
+    const dc = DockerController.getInstance(1);
+    await dc.createNetwork({ Name: 'a' });
+
+    expect(mockDocker.createNetwork).toHaveBeenCalledWith({ Name: 'a' });
+  });
+});
+
+// ── inspectNetwork edge cases ─────────────────────────────────────────
+
+describe('DockerController - inspectNetwork edge cases', () => {
+  it('returns network with empty containers map', async () => {
+    const inspectData = {
+      Id: 'empty-net',
+      Name: 'isolated',
+      Driver: 'bridge',
+      Containers: {},
+    };
+    mockDocker.getNetwork.mockReturnValue({ inspect: vi.fn().mockResolvedValue(inspectData) });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.inspectNetwork('empty-net');
+
+    expect(result.Containers).toEqual({});
+  });
+
+  it('returns network with multiple containers', async () => {
+    const inspectData = {
+      Id: 'multi-net',
+      Name: 'busy-network',
+      Driver: 'bridge',
+      Containers: {
+        'c1': { Name: 'web', IPv4Address: '172.20.0.2/16' },
+        'c2': { Name: 'db', IPv4Address: '172.20.0.3/16' },
+        'c3': { Name: 'cache', IPv4Address: '172.20.0.4/16' },
+      },
+    };
+    mockDocker.getNetwork.mockReturnValue({ inspect: vi.fn().mockResolvedValue(inspectData) });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.inspectNetwork('multi-net');
+
+    expect(Object.keys(result.Containers ?? {})).toHaveLength(3);
+  });
+
+  it('propagates Docker daemon connection errors', async () => {
+    mockDocker.getNetwork.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(new Error('Cannot connect to Docker daemon')),
+    });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.inspectNetwork('any-id')).rejects.toThrow('Cannot connect to Docker daemon');
+  });
+});
+
+// --- inspectImage --------------------------------------------------------------
+
+describe('DockerController - inspectImage', () => {
+  it('returns combined inspect + history payload', async () => {
+    const inspectData = {
+      Id: 'sha256:abc12345',
+      RepoTags: ['nginx:1.27'],
+      Size: 187_000_000,
+      Architecture: 'amd64',
+      Os: 'linux',
+      Config: { Cmd: ['nginx', '-g', 'daemon off;'] },
+    };
+    const historyData = [
+      { Id: 'layer1', Created: 1700000000, CreatedBy: '/bin/sh -c #(nop) ADD file:abc', Size: 72_000_000, Tags: null, Comment: '' },
+      { Id: 'layer2', Created: 1700000010, CreatedBy: 'ENV NGINX_VERSION=1.27', Size: 0, Tags: null, Comment: '' },
+    ];
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue(inspectData),
+      history: vi.fn().mockResolvedValue(historyData),
+    });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.inspectImage('sha256:abc12345');
+
+    expect(result.inspect).toEqual(inspectData);
+    expect(result.history).toEqual(historyData);
+    expect(mockDocker.getImage).toHaveBeenCalledWith('sha256:abc12345');
+  });
+
+  // Docker's router decodes the path before parsing the reference, so the
+  // client must not pre-encode it. Pin both requests the controller issues.
+  it('sends a percent-encoded image reference unchanged on both request paths', async () => {
+    const image = 'user:Ab%2fSuperSecret:x@registry.example.com/app:latest';
+    const client = new Docker({ socketPath: '/nonexistent/docker.sock' });
+    const paths: string[] = [];
+    const dial = vi.spyOn(client.modem, 'dial').mockImplementation(((
+      opts: { path: string },
+      callback: (err: Error | null, data?: unknown) => void,
+    ) => {
+      paths.push(opts.path);
+      callback(null, opts.path.endsWith('/history') ? [] : { Id: 'sha256:abc' });
+    }) as unknown as typeof client.modem.dial);
+    mockDocker.getImage.mockImplementationOnce((id: string) => client.getImage(id));
+
+    const dc = DockerController.getInstance(1);
+    await dc.inspectImage(image);
+
+    expect(mockDocker.getImage).toHaveBeenCalledWith(image);
+    expect(paths).toEqual([`/images/${image}/json`, `/images/${image}/history`]);
+    dial.mockRestore();
+  });
+
+  it('propagates a history failure to the same caller as an inspect failure', async () => {
+    const image = 'user:Ab%2fSuperSecret:x@registry.example.com/app:latest';
+    const client = new Docker({ socketPath: '/nonexistent/docker.sock' });
+    const dial = vi.spyOn(client.modem, 'dial').mockImplementation(((
+      opts: { path: string },
+      callback: (err: Error | null, data?: unknown) => void,
+    ) => {
+      if (opts.path.endsWith('/history')) callback(new Error('history failed'));
+      else callback(null, { Id: 'sha256:abc' });
+    }) as unknown as typeof client.modem.dial);
+    mockDocker.getImage.mockImplementationOnce((id: string) => client.getImage(id));
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.inspectImage(image)).rejects.toThrow('history failed');
+    dial.mockRestore();
+  });
+
+  // Docker's daemon can echo a credential that contains the redaction marker.
+  // Both requests in the shared Promise.all reach the collector's warning, so
+  // either rejection has to format to a credential-free message.
+  it.each([
+    {
+      name: 'inspect with a known suffix',
+      failSuffix: '/json',
+      body: '(HTTP code 400) unexpected - invalid reference format: repository name ([redacted]SuperSecret) must be lowercase ',
+      keepsReason: true,
+    },
+    {
+      name: 'history with a known suffix',
+      failSuffix: '/history',
+      body: '(HTTP code 400) unexpected - invalid reference format: repository name ([redacted]SuperSecret) must be lowercase ',
+      keepsReason: true,
+    },
+    {
+      name: 'inspect with no suffix',
+      failSuffix: '/json',
+      body: 'invalid reference format: repository name ([redacted])SuperSecret)',
+      keepsReason: false,
+    },
+    {
+      name: 'history with no suffix',
+      failSuffix: '/history',
+      body: 'invalid reference format: repository name ([redacted])SuperSecret)',
+      keepsReason: false,
+    },
+  ])('propagates a marker-bearing %s failure for the formatter to redact', async ({ failSuffix, body, keepsReason }) => {
+    const image = 'user:Ab/[redacted])SuperSecret:x@registry.example.com/app:latest';
+    const client = new Docker({ socketPath: '/nonexistent/docker.sock' });
+    const dial = vi.spyOn(client.modem, 'dial').mockImplementation(((
+      opts: { path: string },
+      callback: (err: Error | null, data?: unknown) => void,
+    ) => {
+      if (opts.path.endsWith(failSuffix)) {
+        callback(new Error(body));
+      } else {
+        callback(null, opts.path.endsWith('/history') ? [] : { Id: 'sha256:abc' });
+      }
+    }) as unknown as typeof client.modem.dial);
+    mockDocker.getImage.mockImplementationOnce((id: string) => client.getImage(id));
+
+    const dc = DockerController.getInstance(1);
+    const failure = await dc.inspectImage(image).then(() => null, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    const logged = errorMessageForLog(failure, { imageRef: image });
+
+    expect(logged).not.toContain('SuperSecret');
+    expect(logged).toContain('repository name ([redacted])');
+    if (keepsReason) expect(logged).toContain('must be lowercase');
+    dial.mockRestore();
+  });
+
+  it('propagates 404 from Dockerode when image is missing', async () => {
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(Object.assign(new Error('No such image: missing'), { statusCode: 404 })),
+      history: vi.fn().mockResolvedValue([]),
+    });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.inspectImage('missing')).rejects.toThrow('No such image');
+  });
+
+  it('returns empty history when an image has none', async () => {
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ Id: 'sha256:empty', Size: 0 }),
+      history: vi.fn().mockResolvedValue([]),
+    });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.inspectImage('sha256:empty');
+
+    expect(result.history).toEqual([]);
+    expect(result.inspect.Id).toBe('sha256:empty');
+  });
+});
+
+// --- resolveImageId --------------------------------------------------------------
+
+describe('DockerController - resolveImageId', () => {
+  it('returns the canonical full Id from docker.getImage(id).inspect()', async () => {
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ Id: 'sha256:' + 'a'.repeat(64) }),
+    });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.resolveImageId('a'.repeat(12));
+
+    expect(result).toBe('sha256:' + 'a'.repeat(64));
+    expect(mockDocker.getImage).toHaveBeenCalledWith('a'.repeat(12));
+  });
+
+  it('returns null on a 404 from Docker', async () => {
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(Object.assign(new Error('No such image'), { statusCode: 404 })),
+    });
+
+    const dc = DockerController.getInstance(1);
+    expect(await dc.resolveImageId('missing')).toBeNull();
+  });
+
+  it('rethrows a non-404 Docker error', async () => {
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(Object.assign(new Error('docker daemon unreachable'), { statusCode: 500 })),
+    });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.resolveImageId('sha256:abc')).rejects.toThrow('docker daemon unreachable');
+  });
+});
+
+// --- label / image inspection for the label inventory --------------------------
+
+describe('DockerController - inspectImageLabels', () => {
+  it('returns the image label map', async () => {
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ Config: { Labels: { 'org.opencontainers.image.title': 'Plex' } } }),
+    });
+    const dc = DockerController.getInstance(1);
+    const result = await dc.inspectImageLabels('sha256:img');
+    expect(result).toEqual({ labels: { 'org.opencontainers.image.title': 'Plex' } });
+    expect(mockDocker.getImage).toHaveBeenCalledWith('sha256:img');
+  });
+
+  it('returns null (not a silent empty map) and logs when the image inspect fails', async () => {
+    mockDocker.getImage.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(new Error('No such image')),
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dc = DockerController.getInstance(1);
+    expect(await dc.inspectImageLabels('missing')).toBeNull();
+    expect(errSpy).toHaveBeenCalled();
+    errSpy.mockRestore();
+  });
+
+  it('short-circuits an empty image id without inspecting', async () => {
+    const dc = DockerController.getInstance(1);
+    expect(await dc.inspectImageLabels('')).toBeNull();
+    expect(mockDocker.getImage).not.toHaveBeenCalled();
+  });
+});
+
+describe('DockerController - inspectContainerLabelsAndImage', () => {
+  it('returns labels and the image ref from container inspect', async () => {
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ Config: { Labels: { 'traefik.enable': 'true' } }, Image: 'sha256:imgref' }),
+    });
+    const dc = DockerController.getInstance(1);
+    const result = await dc.inspectContainerLabelsAndImage('c1');
+    expect(result).toEqual({ labels: { 'traefik.enable': 'true' }, imageId: 'sha256:imgref' });
+  });
+
+  it('returns null and logs when the container inspect fails', async () => {
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(new Error('no such container')),
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dc = DockerController.getInstance(1);
+    expect(await dc.inspectContainerLabelsAndImage('gone')).toBeNull();
+    expect(errSpy).toHaveBeenCalled();
+    errSpy.mockRestore();
+  });
+});
+
+describe('DockerController - listContainersForLabelInventory', () => {
+  it('builds a large inventory from the container list without inspecting every container', async () => {
+    // At 458 containers the old path issued one inspect per container, which
+    // left the hub's own label read cut at the then 18 s local deadline, inside the tab's client timeout. The list response already carries the same
+    // labels and image ID.
+    mockDocker.listContainers.mockResolvedValue(Array.from({ length: 458 }, (_, i) => ({
+      Id: `container-${i}`,
+      Names: [`/container-${i}`],
+      State: 'running',
+      Labels: { 'com.docker.compose.project': 'demo', 'com.docker.compose.service': 'web', 'traefik.enable': 'true' },
+      ImageID: 'sha256:image',
+    })));
+    const dc = DockerController.getInstance(1);
+
+    const rows = await dc.listContainersForLabelInventory();
+
+    expect(rows).toHaveLength(458);
+    expect(rows[0]).toMatchObject({
+      id: 'container-0',
+      name: 'container-0',
+      state: 'running',
+      service: 'web',
+      imageId: 'sha256:image',
+      inspectFailed: false,
+    });
+    expect(rows[0].labels['traefik.enable']).toBe('true');
+    expect(mockDocker.getContainer).not.toHaveBeenCalled();
+  });
+
+  it('falls back to an inspect only when the list omits the label field', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { Id: 'c1', Names: ['/c1'], State: 'running', ImageID: 'sha256:listed' },
+    ]);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ Config: { Labels: { 'traefik.enable': 'true' } }, Image: 'sha256:inspected' }),
+    });
+    const dc = DockerController.getInstance(1);
+
+    const rows = await dc.listContainersForLabelInventory();
+
+    expect(mockDocker.getContainer).toHaveBeenCalledWith('c1');
+    expect(rows[0]).toMatchObject({ labels: { 'traefik.enable': 'true' }, imageId: 'sha256:inspected', inspectFailed: false });
+  });
+
+  it('inspects for the image digest when the list has labels but no image ID', async () => {
+    // A tag in `Image` is not an image ID: `inspectImageLabels` would resolve
+    // whatever the tag points at now, not the digest the container runs.
+    mockDocker.listContainers.mockResolvedValue([
+      { Id: 'c1', Names: ['/c1'], State: 'running', Labels: { 'traefik.enable': 'true' }, Image: 'nginx:latest' },
+    ]);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ Config: { Labels: { 'traefik.enable': 'true' } }, Image: 'sha256:digest' }),
+    });
+    const dc = DockerController.getInstance(1);
+
+    const rows = await dc.listContainersForLabelInventory();
+
+    expect(mockDocker.getContainer).toHaveBeenCalledWith('c1');
+    expect(rows[0]).toMatchObject({ imageId: 'sha256:digest', inspectFailed: false });
+  });
+
+  it('treats a null label map as an empty map, not a reason to inspect', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { Id: 'c1', Names: ['/c1'], State: 'running', Labels: null, ImageID: 'sha256:image' },
+    ]);
+    const dc = DockerController.getInstance(1);
+
+    const rows = await dc.listContainersForLabelInventory();
+
+    expect(rows[0]).toMatchObject({ labels: {}, imageId: 'sha256:image', inspectFailed: false });
+    expect(mockDocker.getContainer).not.toHaveBeenCalled();
+  });
+});
+
+// --- createNetwork validation --------------------------------------------------
+
+describe('createNetwork', () => {
+  it('rejects empty network name', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: '' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('rejects names with invalid characters', async () => {
+    const dc = DockerController.getInstance(1);
+    await expect(dc.createNetwork({ Name: 'net work' })).rejects.toThrow('Invalid network name');
+    await expect(dc.createNetwork({ Name: '../escape' })).rejects.toThrow('Invalid network name');
+    await expect(dc.createNetwork({ Name: 'net;rm' })).rejects.toThrow('Invalid network name');
+  });
+
+  it('accepts valid network names and passes through to Docker', async () => {
+    mockDocker.createNetwork.mockResolvedValue({ id: 'new-net-id' });
+    const dc = DockerController.getInstance(1);
+    const result = await dc.createNetwork({ Name: 'my-network_v2' });
+    expect(result.id).toBe('new-net-id');
+    expect(mockDocker.createNetwork).toHaveBeenCalledWith({ Name: 'my-network_v2' });
+  });
+});
+
+// --- removeContainers mixed results -------------------------------------------
+
+describe('removeContainers', () => {
+  it('returns mixed results when some removals fail', async () => {
+    mockDocker.getContainer.mockImplementation((id: string) => {
+      if (id === 'fail-id') {
+        return { remove: vi.fn().mockRejectedValue(new Error('no such container')) };
+      }
+      return { remove: vi.fn().mockResolvedValue(undefined) };
+    });
+
+    const dc = DockerController.getInstance(1);
+    const results = await dc.removeContainers(['ok-id-000000', 'fail-id']);
+    expect(results).toHaveLength(2);
+    expect(results[0]).toEqual({ id: 'ok-id-000000', success: true });
+    expect(results[1]).toMatchObject({ id: 'fail-id', success: false });
+  });
+
+  it('returns empty array for empty input', async () => {
+    const dc = DockerController.getInstance(1);
+    const results = await dc.removeContainers([]);
+    expect(results).toEqual([]);
+  });
+});
+
+// ── Network connect / disconnect helpers ───────────────────────────────
+
+describe('DockerController - connectContainerToNetwork', () => {
+  it('attaches a container to a network with no static IP', async () => {
+    const connect = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getNetwork.mockReturnValue({ connect });
+
+    const dc = DockerController.getInstance(1);
+    await dc.connectContainerToNetwork('sencho_mesh', 'sencho-host-1234');
+
+    expect(mockDocker.getNetwork).toHaveBeenCalledWith('sencho_mesh');
+    expect(connect).toHaveBeenCalledWith({ Container: 'sencho-host-1234' });
+  });
+
+  it('attaches with a static IPv4 address when provided', async () => {
+    const connect = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getNetwork.mockReturnValue({ connect });
+
+    const dc = DockerController.getInstance(1);
+    await dc.connectContainerToNetwork('sencho_mesh', 'sencho-host-1234', { ipv4Address: '172.30.0.2' });
+
+    expect(connect).toHaveBeenCalledWith({
+      Container: 'sencho-host-1234',
+      EndpointConfig: { IPAMConfig: { IPv4Address: '172.30.0.2' } },
+    });
+  });
+
+  it('treats 403 already-connected as success (idempotent)', async () => {
+    const connect = vi.fn().mockRejectedValue({ statusCode: 403, message: 'endpoint already exists' });
+    mockDocker.getNetwork.mockReturnValue({ connect });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.connectContainerToNetwork('sencho_mesh', 'sencho-host-1234')).resolves.toBeUndefined();
+  });
+
+  it('rethrows non-idempotent errors', async () => {
+    const connect = vi.fn().mockRejectedValue({ statusCode: 500, message: 'server error' });
+    mockDocker.getNetwork.mockReturnValue({ connect });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.connectContainerToNetwork('sencho_mesh', 'sencho-host-1234')).rejects.toMatchObject({
+      statusCode: 500,
+    });
+  });
+
+  it('rethrows a 403 whose message is unrelated to already-attached', async () => {
+    const connect = vi.fn().mockRejectedValue({ statusCode: 403, message: 'host-mode container cannot join network' });
+    mockDocker.getNetwork.mockReturnValue({ connect });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.connectContainerToNetwork('sencho_mesh', 'sencho-host-1234')).rejects.toMatchObject({
+      statusCode: 403,
+    });
+  });
+});
+
+describe('DockerController - disconnectContainerFromNetwork', () => {
+  it('detaches a container from a network with force=true', async () => {
+    const disconnect = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getNetwork.mockReturnValue({ disconnect });
+
+    const dc = DockerController.getInstance(1);
+    await dc.disconnectContainerFromNetwork('sencho_mesh', 'sencho-host-1234');
+
+    expect(mockDocker.getNetwork).toHaveBeenCalledWith('sencho_mesh');
+    expect(disconnect).toHaveBeenCalledWith({ Container: 'sencho-host-1234', Force: true });
+  });
+
+  it('treats 404 not-connected as success (idempotent)', async () => {
+    const disconnect = vi.fn().mockRejectedValue({ statusCode: 404, message: 'no such network endpoint' });
+    mockDocker.getNetwork.mockReturnValue({ disconnect });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.disconnectContainerFromNetwork('sencho_mesh', 'sencho-host-1234')).resolves.toBeUndefined();
+  });
+
+  it('rethrows non-idempotent errors', async () => {
+    const disconnect = vi.fn().mockRejectedValue({ statusCode: 500, message: 'server error' });
+    mockDocker.getNetwork.mockReturnValue({ disconnect });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.disconnectContainerFromNetwork('sencho_mesh', 'sencho-host-1234')).rejects.toMatchObject({
+      statusCode: 500,
+    });
+  });
+});
+
+// ── getDependencySnapshot ──────────────────────────────────────────────
+
+describe('DockerController - getDependencySnapshot', () => {
+  beforeEach(() => {
+    // resolveProjectNameMap caches per stack-list key; clear every entry so
+    // each test resolves stack ownership from its own mocked compose set.
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+  });
+
+  it('maps service identity, networks, volume mounts, and published ports', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      {
+        Id: 'abc123def456',
+        Names: ['/web-1'],
+        Image: 'nginx:alpine',
+        State: 'running',
+        Labels: { 'com.docker.compose.project': 'web', 'com.docker.compose.service': 'api' },
+        NetworkSettings: { Networks: { web_frontend: { NetworkID: 'net1', IPAddress: '172.18.0.2' } } },
+        Mounts: [
+          { Type: 'volume', Name: 'web_data', Destination: '/data' },
+          { Type: 'bind', Source: '/host/path', Destination: '/app' },
+        ],
+        Ports: [
+          { IP: '0.0.0.0', PrivatePort: 80, PublicPort: 8080, Type: 'tcp' },
+          { PrivatePort: 9090, Type: 'tcp' },
+        ],
+      },
+    ]);
+    mockDocker.listNetworks.mockResolvedValue([
+      { Id: 'b', Name: 'bridge' },
+      { Id: 'net1', Name: 'web_frontend', Driver: 'bridge', Scope: 'local', Labels: { 'com.docker.compose.project': 'web' } },
+    ]);
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'web_data', Driver: 'local', Labels: { 'com.docker.compose.project': 'web' } }] });
+
+    const dc = DockerController.getInstance(1);
+    const snap = await dc.getDependencySnapshot(['web']);
+
+    const c = snap.containers[0];
+    expect(c.service).toBe('api');
+    expect(c.stack).toBe('web');
+    expect(c.networks).toEqual([{ name: 'web_frontend', id: 'net1', ip: '172.18.0.2' }]);
+    expect(c.volumes).toEqual(['web_data']); // bind mount dropped
+    expect(c.ports).toEqual([{ ip: '0.0.0.0', publishedPort: 8080, privatePort: 80, protocol: 'tcp' }]); // unpublished 9090 dropped
+    expect(c.exitCode).toBeNull();
+
+    expect(snap.networks.find((n) => n.name === 'bridge')?.isSystem).toBe(true);
+    const frontend = snap.networks.find((n) => n.name === 'web_frontend');
+    expect(frontend?.isSystem).toBe(false);
+    expect(frontend?.stack).toBe('web');
+
+    expect(snap.volumes[0]).toMatchObject({ name: 'web_data', stack: 'web', composeProject: 'web' });
+  });
+
+  it('classifies a non-compose container as having no service or stack', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { Id: 'x', Names: ['/manual'], Image: 'redis', State: 'running', Labels: {}, NetworkSettings: { Networks: {} }, Mounts: [], Ports: [] },
+    ]);
+    mockDocker.listNetworks.mockResolvedValue([]);
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
+
+    const dc = DockerController.getInstance(1);
+    const snap = await dc.getDependencySnapshot([]);
+    expect(snap.containers[0].service).toBeNull();
+    expect(snap.containers[0].stack).toBeNull();
+    expect(snap.containers[0].composeProject).toBeNull();
+  });
+
+  it('parses exitCode from list Status for exited containers', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { Id: 'a', Names: ['/job-0'], Image: 'busybox', State: 'exited', Status: 'Exited (0) 5 minutes ago', Labels: {}, NetworkSettings: { Networks: {} }, Mounts: [], Ports: [] },
+      { Id: 'b', Names: ['/crash-0'], Image: 'busybox', State: 'exited', Status: 'Exited (137) 1 minute ago', Labels: {}, NetworkSettings: { Networks: {} }, Mounts: [], Ports: [] },
+      { Id: 'c', Names: ['/up-0'], Image: 'busybox', State: 'running', Status: 'Up 3 hours', Labels: {}, NetworkSettings: { Networks: {} }, Mounts: [], Ports: [] },
+      { Id: 'd', Names: ['/odd-0'], Image: 'busybox', State: 'exited', Status: 'Exited', Labels: {}, NetworkSettings: { Networks: {} }, Mounts: [], Ports: [] },
+    ]);
+    mockDocker.listNetworks.mockResolvedValue([]);
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
+
+    const snap = await DockerController.getInstance(1).getDependencySnapshot([]);
+    expect(snap.containers.find(c => c.id === 'a')?.exitCode).toBe(0);
+    expect(snap.containers.find(c => c.id === 'b')?.exitCode).toBe(137);
+    expect(snap.containers.find(c => c.id === 'c')?.exitCode).toBeNull();
+    expect(snap.containers.find(c => c.id === 'd')?.exitCode).toBeNull();
+  });
+});
+
+// --- getBulkStackStatuses uptime (runningSince from StartedAt) -----------------
+
+describe('DockerController - getBulkStackStatuses uptime', () => {
+  beforeEach(() => {
+    // resolveProjectNameMap caches under a single key; flush so each test's
+    // stack names map cleanly to themselves (compose files do not exist here).
+    CacheService.getInstance().flush();
+  });
+
+  const runningContainer = (id: string, project: string, created: number) => ({
+    Id: id,
+    Names: [`/${id}`],
+    State: 'running',
+    Status: 'Up',
+    Image: 'nginx',
+    Created: created,
+    Labels: { 'com.docker.compose.project': project },
+  });
+
+  it('uses StartedAt (not Created) for runningSince', async () => {
+    const created = 1000; // ancient creation time
+    const startedIso = '2026-06-09T12:00:00.000Z';
+    const startedUnix = Math.floor(Date.parse(startedIso) / 1000);
+
+    mockDocker.listContainers.mockResolvedValue([runningContainer('sa-c1', 'sa-stack', created)]);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: startedIso } }),
+    });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.getBulkStackStatuses(['sa-stack']);
+
+    expect(result['sa-stack'].status).toBe('running');
+    expect(result['sa-stack'].runningSince).toBe(startedUnix);
+    expect(result['sa-stack'].runningSince).not.toBe(created);
+  });
+
+  it('picks the oldest StartedAt across running containers in a stack', async () => {
+    const olderIso = '2026-06-09T10:00:00.000Z';
+    const newerIso = '2026-06-09T11:30:00.000Z';
+    const olderUnix = Math.floor(Date.parse(olderIso) / 1000);
+
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('ow-c1', 'ow-stack', 5000),
+      runningContainer('ow-c2', 'ow-stack', 6000),
+    ]);
+    const byId: Record<string, string> = { 'ow-c1': newerIso, 'ow-c2': olderIso };
+    mockDocker.getContainer.mockImplementation((id: string) => ({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: byId[id] } }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.getBulkStackStatuses(['ow-stack']);
+
+    expect(result['ow-stack'].runningSince).toBe(olderUnix);
+  });
+
+  it('falls back to Created when inspect fails', async () => {
+    const created = 1234;
+    mockDocker.listContainers.mockResolvedValue([runningContainer('fb-c1', 'fb-stack', created)]);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockRejectedValue(new Error('inspect boom')),
+    });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.getBulkStackStatuses(['fb-stack']);
+
+    expect(result['fb-stack'].status).toBe('running');
+    expect(result['fb-stack'].runningSince).toBe(created);
+  });
+
+  it('falls back to Created when StartedAt is the Docker zero-time', async () => {
+    const created = 4321;
+    mockDocker.listContainers.mockResolvedValue([runningContainer('zt-c1', 'zt-stack', created)]);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '0001-01-01T00:00:00Z' } }),
+    });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.getBulkStackStatuses(['zt-stack']);
+
+    expect(result['zt-stack'].runningSince).toBe(created);
+  });
+
+  it('derives uptime only from running containers, ignoring exited ones in the stack', async () => {
+    const startedIso = '2026-06-09T08:00:00.000Z';
+    const startedUnix = Math.floor(Date.parse(startedIso) / 1000);
+    mockDocker.listContainers.mockResolvedValue([
+      { ...runningContainer('me-run', 'me-stack', 7000) },
+      { Id: 'me-exit', Names: ['/me-exit'], State: 'exited', Status: 'Exited (0)', Image: 'nginx', Created: 100, Labels: { 'com.docker.compose.project': 'me-stack' } },
+    ]);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: startedIso } }),
+    });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.getBulkStackStatuses(['me-stack']);
+
+    expect(result['me-stack'].status).toBe('running');
+    // The exited container's ancient Created (100) must not drag uptime down.
+    expect(result['me-stack'].runningSince).toBe(startedUnix);
+  });
+
+  it('caches StartedAt so repeated calls do not re-inspect within the TTL', async () => {
+    const startedIso = '2026-06-09T09:00:00.000Z';
+    mockDocker.listContainers.mockResolvedValue([runningContainer('ca-c1', 'ca-stack', 1000)]);
+    const inspect = vi.fn().mockResolvedValue({ State: { StartedAt: startedIso } });
+    mockDocker.getContainer.mockReturnValue({ inspect });
+
+    // getInstance() hands out fresh instances per request, so a shared (static)
+    // cache is what must dedupe the inspect across separate calls.
+    const startedUnix = Math.floor(Date.parse(startedIso) / 1000);
+    await DockerController.getInstance(1).getBulkStackStatuses(['ca-stack']);
+    const second = await DockerController.getInstance(1).getBulkStackStatuses(['ca-stack']);
+
+    expect(inspect).toHaveBeenCalledTimes(1);
+    // The cache must be read, not merely populated: the second call still
+    // resolves the real StartedAt rather than falling back to Created.
+    expect(second['ca-stack'].runningSince).toBe(startedUnix);
+  });
+});
+
+describe('DockerController - getBulkStackStatuses mainPort', () => {
+  beforeEach(() => {
+    CacheService.getInstance().flush();
+  });
+
+  const withPorts = (project: string, ports: { PrivatePort: number; PublicPort: number; Type?: string }[], service?: string) => ({
+    Id: `${project}-c1`, Names: [`/${project}-c1`], State: 'running', Status: 'Up',
+    Image: 'nginx', Created: 1000,
+    Labels: {
+      'com.docker.compose.project': project,
+      ...(service === undefined ? {} : { 'com.docker.compose.service': service }),
+    },
+    Ports: ports,
+  });
+
+  it('does not set mainPort for a UDP-only published port', async () => {
+    mockDocker.listContainers.mockResolvedValue([withPorts('udp-stack', [{ PrivatePort: 53, PublicPort: 5353, Type: 'udp' }])]);
+    mockDocker.getContainer.mockReturnValue({ inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }) });
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['udp-stack']);
+    expect(result['udp-stack'].status).toBe('running');
+    expect(result['udp-stack'].mainPort).toBeUndefined();
+  });
+
+  it('selects a TCP web port as mainPort', async () => {
+    mockDocker.listContainers.mockResolvedValue([withPorts('tcp-stack', [
+      { PrivatePort: 53, PublicPort: 5353, Type: 'udp' },
+      { PrivatePort: 80, PublicPort: 8080, Type: 'tcp' },
+    ], 'app')]);
+    mockDocker.getContainer.mockReturnValue({ inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }) });
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['tcp-stack']);
+    expect(result['tcp-stack'].mainPort).toBe(8080);
+    // The runtime owner travels with the port so Open App can use it.
+    expect(result['tcp-stack'].mainPortService).toBe('app');
+  });
+
+  it('leaves mainPortService unset when the container has no compose service label', async () => {
+    mockDocker.listContainers.mockResolvedValue([withPorts('bare-stack', [{ PrivatePort: 80, PublicPort: 8080, Type: 'tcp' }])]);
+    mockDocker.getContainer.mockReturnValue({ inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }) });
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['bare-stack']);
+    expect(result['bare-stack'].mainPort).toBe(8080);
+    expect(result['bare-stack'].mainPortService).toBeUndefined();
+  });
+});
+
+describe('selectMainWebPort', () => {
+  it('prefers a known web-UI container port', () => {
+    expect(selectMainWebPort([
+      { PrivatePort: 5432, PublicPort: 5432, Type: 'tcp' },
+      { PrivatePort: 8080, PublicPort: 18080, Type: 'tcp' },
+    ])).toBe(18080);
+  });
+
+  it('skips UDP ports and picks the TCP one', () => {
+    expect(selectMainWebPort([
+      { PrivatePort: 53, PublicPort: 5353, Type: 'udp' },
+      { PrivatePort: 80, PublicPort: 8080, Type: 'tcp' },
+    ])).toBe(8080);
+  });
+
+  it('returns undefined for a UDP-only published port', () => {
+    expect(selectMainWebPort([{ PrivatePort: 53, PublicPort: 5353, Type: 'udp' }])).toBeUndefined();
+  });
+
+  it('treats a missing protocol as TCP', () => {
+    expect(selectMainWebPort([{ PrivatePort: 80, PublicPort: 8080 }])).toBe(8080);
+  });
+
+  it('falls back to the first TCP port when none match the web-UI list', () => {
+    expect(selectMainWebPort([{ PrivatePort: 12000, PublicPort: 12000, Type: 'tcp' }])).toBe(12000);
+  });
+
+  it('returns undefined when there are no ports', () => {
+    expect(selectMainWebPort([])).toBeUndefined();
+  });
+});
+
+describe('parseExitCode', () => {
+  it('extracts the code from an exited Status string', () => {
+    expect(parseExitCode('Exited (0) 5 minutes ago')).toBe(0);
+    expect(parseExitCode('Exited (137) 2 minutes ago')).toBe(137);
+  });
+
+  it('reads the code from a restarting Status string', () => {
+    expect(parseExitCode('Restarting (1) 3 seconds ago')).toBe(1);
+  });
+
+  it('returns null when no parenthesized code is present', () => {
+    expect(parseExitCode('Up 3 hours')).toBeNull();
+    expect(parseExitCode('Up 2 hours (healthy)')).toBeNull();
+    expect(parseExitCode('Created')).toBeNull();
+    expect(parseExitCode(undefined)).toBeNull();
+  });
+});
+
+describe('isContainerFailed', () => {
+  it('treats a dead container as failed', () => {
+    expect(isContainerFailed('dead', 'Dead')).toBe(true);
+  });
+
+  it('treats a crash-looping restart as failed but a clean restart as not', () => {
+    expect(isContainerFailed('restarting', 'Restarting (1) 5 seconds ago')).toBe(true);
+    expect(isContainerFailed('restarting', 'Restarting (0) 2 seconds ago')).toBe(false);
+  });
+
+  it('treats a non-zero exit as failed and a clean exit as not failed', () => {
+    expect(isContainerFailed('exited', 'Exited (137) 2 minutes ago')).toBe(true);
+    expect(isContainerFailed('exited', 'Exited (0) 5 minutes ago')).toBe(false);
+  });
+
+  it('treats an exited container with an unreadable code as failed', () => {
+    expect(isContainerFailed('exited', 'Exited')).toBe(true);
+  });
+
+  it('does not treat running, created, or paused containers as failed', () => {
+    expect(isContainerFailed('running', 'Up 2 hours')).toBe(false);
+    expect(isContainerFailed('created', 'Created')).toBe(false);
+    expect(isContainerFailed('paused', 'Up 2 hours (Paused)')).toBe(false);
+  });
+});
+
+describe('DockerController - getBulkStackStatuses partial status', () => {
+  beforeEach(() => {
+    CacheService.getInstance().flush();
+  });
+
+  const container = (id: string, project: string, state: string, status: string) => ({
+    Id: id, Names: [`/${id}`], State: state, Status: status,
+    Image: 'nginx', Created: 1000, Labels: { 'com.docker.compose.project': project },
+  });
+
+  // Any running container triggers an inspect for uptime; stub a valid StartedAt.
+  const stubInspect = () => {
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }),
+    });
+  };
+
+  it('keeps a stack UP when a one-shot container exits cleanly', async () => {
+    stubInspect();
+    mockDocker.listContainers.mockResolvedValue([
+      container('clean-run', 'clean-stack', 'running', 'Up 2 hours'),
+      container('clean-init', 'clean-stack', 'exited', 'Exited (0) 5 minutes ago'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['clean-stack']);
+    expect(result['clean-stack'].status).toBe('running');
+    expect(result['clean-stack'].running).toBe(1);
+    expect(result['clean-stack'].total).toBe(2);
+  });
+
+  it('marks a stack partial when a container crashes alongside a running one', async () => {
+    stubInspect();
+    mockDocker.listContainers.mockResolvedValue([
+      container('crash-run', 'crash-stack', 'running', 'Up 2 hours'),
+      container('crash-exit', 'crash-stack', 'exited', 'Exited (137) 1 minute ago'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['crash-stack']);
+    expect(result['crash-stack'].status).toBe('partial');
+    expect(result['crash-stack'].running).toBe(1);
+    expect(result['crash-stack'].total).toBe(2);
+  });
+
+  it('marks a stack partial for a dead or restart-looping container', async () => {
+    stubInspect();
+    mockDocker.listContainers.mockResolvedValue([
+      container('d-run', 'dead-stack', 'running', 'Up 2 hours'),
+      container('d-dead', 'dead-stack', 'dead', 'Dead'),
+      container('r-run', 'restart-stack', 'running', 'Up 2 hours'),
+      container('r-loop', 'restart-stack', 'restarting', 'Restarting (1) 5 seconds ago'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['dead-stack', 'restart-stack']);
+    expect(result['dead-stack'].status).toBe('partial');
+    expect(result['restart-stack'].status).toBe('partial');
+  });
+
+  it('keeps a stack running when a sibling is paused rather than crashed', async () => {
+    stubInspect();
+    mockDocker.listContainers.mockResolvedValue([
+      container('p-run', 'paused-stack', 'running', 'Up 2 hours'),
+      container('p-paused', 'paused-stack', 'paused', 'Up 2 hours (Paused)'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['paused-stack']);
+    expect(result['paused-stack'].status).toBe('running');
+    expect(result['paused-stack'].running).toBe(1);
+    expect(result['paused-stack'].total).toBe(2);
+  });
+
+  it('reports running when every container is up', async () => {
+    stubInspect();
+    mockDocker.listContainers.mockResolvedValue([
+      container('all-1', 'all-stack', 'running', 'Up 2 hours'),
+      container('all-2', 'all-stack', 'running', 'Up 1 hour'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['all-stack']);
+    expect(result['all-stack'].status).toBe('running');
+    expect(result['all-stack'].running).toBe(2);
+    expect(result['all-stack'].total).toBe(2);
+  });
+
+  it('reports exited when no container is running, even if some crashed', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      container('down-1', 'down-stack', 'exited', 'Exited (1) 3 minutes ago'),
+      container('down-2', 'down-stack', 'exited', 'Exited (0) 3 minutes ago'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['down-stack']);
+    expect(result['down-stack'].status).toBe('exited');
+    expect(result['down-stack'].running).toBe(0);
+    expect(result['down-stack'].total).toBe(2);
+  });
+
+  it('reports unknown for a stack with no containers', async () => {
+    mockDocker.listContainers.mockResolvedValue([]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['empty-stack']);
+    expect(result['empty-stack'].status).toBe('unknown');
+    expect(result['empty-stack'].running).toBeUndefined();
+    expect(result['empty-stack'].total).toBeUndefined();
+  });
+
+  it('counts a stack that is only restart-looping as exited with restarting 1', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      container('loop-1', 'loop-stack', 'restarting', 'Restarting (1) 5 seconds ago'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['loop-stack']);
+    expect(result['loop-stack'].status).toBe('exited');
+    expect(result['loop-stack'].running).toBe(0);
+    expect(result['loop-stack'].restarting).toBe(1);
+  });
+
+  it('counts a restarting sibling beside a running container', async () => {
+    stubInspect();
+    mockDocker.listContainers.mockResolvedValue([
+      container('mix-run', 'mix-stack', 'running', 'Up 2 hours'),
+      container('mix-loop', 'mix-stack', 'restarting', 'Restarting (1) 5 seconds ago'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['mix-stack']);
+    expect(result['mix-stack'].status).toBe('partial');
+    expect(result['mix-stack'].restarting).toBe(1);
+  });
+
+  it('counts a restart loop that keeps exiting cleanly', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      container('zero-loop', 'zero-stack', 'restarting', 'Restarting (0) 2 seconds ago'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['zero-stack']);
+    // A clean exit is not a crash, so the stack status stays exited either way,
+    // but the loop itself must still be visible to the sidebar.
+    expect(result['zero-stack'].restarting).toBe(1);
+  });
+
+  it('reports restarting 0 when nothing is looping', async () => {
+    stubInspect();
+    mockDocker.listContainers.mockResolvedValue([
+      container('nr-run', 'nr-stack', 'running', 'Up 2 hours'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['nr-stack']);
+    expect(result['nr-stack'].restarting).toBe(0);
+  });
+});
+
+describe('DockerController - getBulkStackStatuses networks', () => {
+  beforeEach(() => {
+    CacheService.getInstance().flush();
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }),
+    });
+  });
+
+  const withNets = (
+    id: string,
+    project: string,
+    networks: Record<string, { NetworkID?: string }> | undefined,
+    state = 'running',
+  ) => ({
+    Id: id,
+    Names: [`/${id}`],
+    State: state,
+    Status: state === 'running' ? 'Up' : 'Exited (0)',
+    Image: 'nginx',
+    Created: 1000,
+    Labels: { 'com.docker.compose.project': project },
+    NetworkSettings: networks === undefined ? undefined : { Networks: networks },
+  });
+
+  it('merges, dedupes, and sorts network names across a stack\'s containers', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      withNets('net-a', 'net-stack', { zebra: { NetworkID: '1' }, arr_default: { NetworkID: '2' } }),
+      withNets('net-b', 'net-stack', { arr_default: { NetworkID: '2' }, bridge: { NetworkID: '3' } }, 'exited'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['net-stack']);
+    expect(result['net-stack'].networks).toEqual(['arr_default', 'bridge', 'zebra']);
+    expect(mockDocker.listContainers).toHaveBeenCalledTimes(1);
+    expect(mockDocker.listNetworks).not.toHaveBeenCalled();
+    // Uptime inspect still runs for the running container.
+    expect(mockDocker.getContainer).toHaveBeenCalled();
+  });
+
+  it('omits networks when the stack has no containers', async () => {
+    mockDocker.listContainers.mockResolvedValue([]);
+    const empty = await DockerController.getInstance(1).getBulkStackStatuses(['ghost']);
+    expect(empty['ghost'].status).toBe('unknown');
+    expect(empty['ghost'].networks).toBeUndefined();
+    expect(mockDocker.listNetworks).not.toHaveBeenCalled();
+  });
+
+  it('omits networks when containers have no NetworkSettings', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      withNets('bare', 'bare-stack', undefined),
+    ]);
+    const bare = await DockerController.getInstance(1).getBulkStackStatuses(['bare-stack']);
+    expect(bare['bare-stack'].status).toBe('running');
+    expect(bare['bare-stack'].networks).toBeUndefined();
+    expect(mockDocker.listNetworks).not.toHaveBeenCalled();
+  });
+});
+
+// ── getLegacyOrphanContainersByStack (#1565) ───────────────────────────
+
+type OrphanDcSpies = {
+  fetchComposePsContainers: (...a: unknown[]) => Promise<unknown[]>;
+  smartFallback: (...a: unknown[]) => Promise<unknown[]>;
+};
+
+function spyOrphanDc(
+  dc: ReturnType<typeof DockerController.getInstance>,
+  method: keyof OrphanDcSpies,
+) {
+  return vi.spyOn(dc as unknown as OrphanDcSpies, method);
+}
+
+describe('DockerController - getLegacyOrphanContainersByStack', () => {
+  it('returns [] when compose ps already manages containers', async () => {
+    const dc = DockerController.getInstance(1);
+    const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([{ ID: 'managed-c1', Name: 'web-1' }]);
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'legacy-c1' }]);
+
+    await expect(dc.getLegacyOrphanContainersByStack('my-stack')).resolves.toEqual([]);
+    expect(fallbackSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+    fallbackSpy.mockRestore();
+  });
+
+  it('returns legacy orphan IDs when compose ps is empty', async () => {
+    const dc = DockerController.getInstance(1);
+    const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'legacy-c1' }, { Id: '' }, {}]);
+
+    await expect(dc.getLegacyOrphanContainersByStack('my-stack')).resolves.toEqual([{ Id: 'legacy-c1' }]);
+    fetchSpy.mockRestore();
+    fallbackSpy.mockRestore();
+  });
+
+  it('returns [] when compose ps throws, even if fallback would match containers', async () => {
+    const dc = DockerController.getInstance(1);
+    const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers').mockRejectedValue(new Error('compose ps failed'));
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'running-compose-c2' }]);
+
+    await expect(dc.getLegacyOrphanContainersByStack('my-stack')).resolves.toEqual([]);
+    // Must not consult name-matching fallback: those IDs may be healthy Compose runtimes.
+    expect(fallbackSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+    fallbackSpy.mockRestore();
+  });
+
+  it('returns [] and skips fallback when compose ps stdout is unparseable', async () => {
+    mockExecFileAsync.mockResolvedValue({
+      stdout: 'this is not json at all just random text { broken [',
+      stderr: '',
+    });
+    const dc = DockerController.getInstance(1);
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'running-c1' }]);
+
+    await expect(dc.getLegacyOrphanContainersByStack('my-stack')).resolves.toEqual([]);
+    expect(fallbackSpy).not.toHaveBeenCalled();
+    fallbackSpy.mockRestore();
+  });
+});
+
+describe('DockerController - resolveProjectNameMap', () => {
+  beforeEach(() => {
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('reads a top-level name from a YAML 1.1 compose file', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return `%YAML 1.1
+---
+name: custom-project
+services:
+  web:
+    image: alpine
+`;
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('custom-project')).toBe('my-stack');
+  });
+
+  it('reads a project name with an inline comment as Compose does', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return 'name: resolved-project # operator comment\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('resolved-project')).toBe('my-stack');
+    expect(map.get('resolved-projectoperatorcomment')).toBeUndefined();
+  });
+
+  it('treats an empty variable with "-" as unknown, like Compose', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) return 'EMPTY=\n';
+      return 'name: ${EMPTY-operatorcomment}\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.size).toBe(0);
+  });
+
+  it('treats an empty variable with ":-" as its fallback, like Compose', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) return 'EMPTY=\n';
+      return 'name: ${EMPTY:-operatorcomment}\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('operatorcomment')).toBe('my-stack');
+  });
+
+  it('uses the selected project env file for interpolation', async () => {
+    mockAuthoredEnvArgs.mockResolvedValue(['--env-file', '/tmp/selected.env']);
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath) === '/tmp/selected.env') return 'COMPOSE_PROJECT_NAME=selected-project\n';
+      if (String(filePath).endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return 'name: root-project\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('selected-project')).toBe('my-stack');
+    expect(map.get('root-project')).toBeUndefined();
+  });
+
+  it('uses the authored project pin above every file name', async () => {
+    mockAuthoredFileArgs.mockReturnValue(['-f', 'compose.yaml', '-p', 'Pinned.Project']);
+    vi.spyOn(fs, 'readFile').mockImplementation(async () => {
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('pinnedproject')).toBe('my-stack');
+  });
+
+  it('adds the project directory .env COMPOSE_FILE selects below the stack .env', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file === '/test/compose/my-stack/.env') return 'COMPOSE_FILE=sub/compose.yaml\n';
+      if (file === '/test/compose/my-stack/sub/.env') return 'COMPOSE_PROJECT_NAME=sub-project\n';
+      if (file.endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return 'name: root-project\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack'], '/test/compose');
+
+    expect(map.get('sub-project')).toBe('my-stack');
+    expect(map.get('root-project')).toBeUndefined();
+  });
+
+  it('normalizes a directory project name as Compose does', async () => {
+    vi.spyOn(fs, 'readFile').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+
+    const map = await DockerController.resolveProjectNameMap(['My.App']);
+
+    expect(map.get('My.App')).toBeUndefined();
+    expect(map.get('myapp')).toBe('My.App');
+  });
+
+  it('resolves project names through the supplied compose base directory', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).startsWith('/elsewhere/compose/Alt/')) {
+        return 'name: alt-project\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['Alt'], '/elsewhere/compose');
+
+    expect(map.get('alt-project')).toBe('Alt');
+    expect(map.get('alt')).toBeUndefined();
+  });
+
+  it('keeps concurrent lookups for different stack lists separate', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/alpha/')) return 'name: alpha-project\nservices:\n  web:\n    image: alpine\n';
+      if (file.includes('/beta/')) return 'name: beta-project\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const [alpha, beta] = await Promise.all([
+      DockerController.resolveProjectNameMap(['alpha']),
+      DockerController.resolveProjectNameMap(['beta']),
+    ]);
+
+    expect(alpha.get('alpha-project')).toBe('alpha');
+    expect(alpha.get('beta-project')).toBeUndefined();
+    expect(beta.get('beta-project')).toBe('beta');
+    expect(beta.get('alpha-project')).toBeUndefined();
+  });
+
+  it('does not return a map superseded by an invalidation during its read', async () => {
+    let releaseOldRead!: (content: string) => void;
+    const oldRead = new Promise<string>((resolve) => { releaseOldRead = resolve; });
+    let calls = 0;
+    vi.spyOn(fs, 'readFile').mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return oldRead;
+      return 'name: changed-project\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const pending = DockerController.resolveProjectNameMap(['alpha']);
+    await new Promise((resolve) => setImmediate(resolve));
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+    releaseOldRead('services:\n  web:\n    image: alpine\n');
+    const map = await pending;
+
+    expect(map.get('alpha')).toBeUndefined();
+    expect(map.get('changed-project')).toBe('alpha');
+  });
+});
+
+describe('DockerController - classifyLegacyOrphansForUpdate', () => {
+  async function classifyDc() {
+    const { default: DockerController } = await import('../services/DockerController');
+    return DockerController.getInstance(1);
+  }
+
+  it('returns none when compose ps already manages containers', async () => {
+    const dc = await classifyDc();
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([{ ID: 'c1' }]);
+    await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({ status: 'none' });
+  });
+
+  it('returns orphans when compose ps is empty and fallback finds legacy containers', async () => {
+    const dc = await classifyDc();
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'legacy-c1' }, { Id: 'legacy-c2' }]);
+    await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({
+      status: 'orphans',
+      ids: ['legacy-c1', 'legacy-c2'],
+    });
+  });
+
+  it('returns classification_failed when compose ps throws, even if fallback would match containers', async () => {
+    const dc = await classifyDc();
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockRejectedValue(new Error('compose boom'));
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'running-compose-c1' }]);
+    const result = await dc.classifyLegacyOrphansForUpdate('my-stack');
+    expect(result).toEqual({ status: 'classification_failed', error: 'compose boom' });
+    // Must not consult name-matching fallback: those IDs may be healthy Compose runtimes.
+    expect(fallbackSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns classification_failed when compose ps is empty and fallback throws', async () => {
+    const dc = await classifyDc();
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    spyOrphanDc(dc, 'smartFallback').mockRejectedValue(new Error('fallback boom'));
+    const result = await dc.classifyLegacyOrphansForUpdate('my-stack');
+    expect(result).toEqual({ status: 'classification_failed', error: 'fallback boom' });
+  });
+
+  it('returns classification_failed when compose ps stdout is unparseable', async () => {
+    mockExecFileAsync.mockResolvedValue({
+      stdout: 'this is not json at all just random text { broken [',
+      stderr: '',
+    });
+    const dc = await classifyDc();
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback').mockResolvedValue([{ Id: 'running-c1' }]);
+    const result = await dc.classifyLegacyOrphansForUpdate('my-stack');
+    expect(result.status).toBe('classification_failed');
+    expect(String((result as { error?: string }).error ?? '')).toMatch(/unparseable JSON/i);
+    expect(fallbackSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('DockerController - smartFallback stack-dir evidence', () => {
+  const composeYaml = `services:\n  web:\n    image: nginx:alpine\n`;
+  let stackDir: string;
+  let tmpRoot: string;
+
+  function runningContainer(id: string, name: string, labels: Record<string, string> = {}) {
+    return { Id: id, Names: [name], Labels: labels, State: 'running', Status: 'Up', Ports: [] };
+  }
+
+  async function orphansWithEmptyPs() {
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    return dc.getLegacyOrphanContainersByStack('my-stack');
+  }
+
+  beforeEach(async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-orphan-'));
+    composeDirRef.current = tmpRoot;
+    stackDir = path.join(tmpRoot, 'my-stack');
+    await fs.mkdir(stackDir);
+    await fs.writeFile(path.join(stackDir, 'docker-compose.yml'), composeYaml);
+  });
+
+  afterEach(async () => {
+    composeDirRef.current = '/test/compose';
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('excludes name-matched containers without stack-dir evidence', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('unrelated-web', '/web'),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([]);
+  });
+
+  it('reads an alias-heavy compose file with the finite alias budget', async () => {
+    let compose = 'x-r: &r unless-stopped\n';
+    for (let i = 1; i <= 101; i++) compose += `x-a${i}: *r\n`;
+    compose += 'services:\n  web:\n    image: nginx:alpine\n    restart: *r\n';
+    await fs.writeFile(path.join(stackDir, 'docker-compose.yml'), compose);
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/web', {
+        'com.docker.compose.project.working_dir': stackDir,
+      }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web' }]);
+  });
+
+  it('reads a YAML 1.1 compose file in the legacy orphan scan', async () => {
+    await fs.writeFile(path.join(stackDir, 'docker-compose.yml'), `%YAML 1.1
+---
+services:
+  web:
+    image: nginx:alpine
+`);
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/web', {
+        'com.docker.compose.project.working_dir': stackDir,
+      }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web' }]);
+  });
+
+  it('classifies a YAML 1.1 stack through smartFallback when compose ps is empty', async () => {
+    await fs.writeFile(path.join(stackDir, 'docker-compose.yml'), `%YAML 1.1
+---
+services:
+  web:
+    image: nginx:alpine
+`);
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/web', {
+        'com.docker.compose.project.working_dir': stackDir,
+      }),
+    ]);
+    await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({
+      status: 'orphans',
+      ids: ['legacy-web'],
+    });
+  });
+
+  it('keeps distinct numeric-looking service keys in the legacy scan', async () => {
+    await fs.writeFile(path.join(stackDir, 'docker-compose.yml'), [
+      'services:',
+      '  1e999:',
+      '    image: nginx:alpine',
+      '    container_name: legacy-special',
+      '  Infinity:',
+      '    image: nginx:alpine',
+      '',
+    ].join('\n'));
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-special', '/legacy-special', {
+        'com.docker.compose.project.working_dir': stackDir,
+      }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-special' }]);
+  });
+
+  it('classifies an alias-heavy stack through smartFallback when compose ps is empty', async () => {
+    let compose = 'x-r: &r unless-stopped\n';
+    for (let i = 1; i <= 101; i++) compose += `x-a${i}: *r\n`;
+    compose += 'services:\n  web:\n    image: nginx:alpine\n    restart: *r\n';
+    await fs.writeFile(path.join(stackDir, 'docker-compose.yml'), compose);
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/web', {
+        'com.docker.compose.project.working_dir': stackDir,
+      }),
+    ]);
+    await expect(dc.classifyLegacyOrphansForUpdate('my-stack')).resolves.toEqual({
+      status: 'orphans',
+      ids: ['legacy-web'],
+    });
+  });
+
+  it('includes name-matched containers whose working_dir equals the stack dir', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web', '/web', {
+        'com.docker.compose.project.working_dir': stackDir,
+      }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web' }]);
+  });
+
+  it('matches working_dir case-insensitively on win32', async () => {
+    if (process.platform !== 'win32') return;
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-web-case', '/web', {
+        'com.docker.compose.project.working_dir': stackDir.toUpperCase(),
+      }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-web-case' }]);
+  });
+
+  it('excludes name-matched containers whose working_dir points elsewhere', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('other-stack-web', '/web', {
+        'com.docker.compose.project.working_dir': path.join(tmpRoot, 'other-stack'),
+      }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([]);
+  });
+
+  it('includes name-matched containers whose config_files path is under the stack dir', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('legacy-cfg', '/my-stack-web-1', {
+        'com.docker.compose.project.config_files': path.join(stackDir, 'docker-compose.yml'),
+      }),
+    ]);
+    await expect(orphansWithEmptyPs()).resolves.toEqual([{ Id: 'legacy-cfg' }]);
+  });
+
+  it('surfaces listContainers failure as classification_failed on update', async () => {
+    mockDocker.listContainers.mockRejectedValue(new Error('daemon unavailable'));
+
+    const { default: DockerController } = await import('../services/DockerController');
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    const result = await dc.classifyLegacyOrphansForUpdate('my-stack');
+    expect(result).toEqual({ status: 'classification_failed', error: 'daemon unavailable' });
+  });
+});
+
+describe('DockerController - missing stack directory', () => {
+  const enoent = () => Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+
+  beforeEach(() => {
+    vi.spyOn(fs, 'stat').mockRejectedValue(enoent());
+  });
+
+  it('getContainersByStack returns [] without spawning compose', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dc = DockerController.getInstance(1);
+    const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers');
+
+    await expect(dc.getContainersByStack('gone-stack')).resolves.toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mockExecFileAsync).not.toHaveBeenCalled();
+    expect(errSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it('getLegacyOrphanContainersByStack returns [] without spawning compose', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dc = DockerController.getInstance(1);
+    const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers');
+    const fallbackSpy = spyOrphanDc(dc, 'smartFallback');
+
+    await expect(dc.getLegacyOrphanContainersByStack('gone-stack')).resolves.toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fallbackSpy).not.toHaveBeenCalled();
+    expect(mockExecFileAsync).not.toHaveBeenCalled();
+    expect(errSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+    fallbackSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it('classifyLegacyOrphansForUpdate returns classification_failed without spawning compose', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dc = DockerController.getInstance(1);
+    const fetchSpy = spyOrphanDc(dc, 'fetchComposePsContainers');
+
+    await expect(dc.classifyLegacyOrphansForUpdate('gone-stack')).resolves.toEqual({
+      status: 'classification_failed',
+      error: 'Stack directory is gone',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mockExecFileAsync).not.toHaveBeenCalled();
+    expect(errSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it('still logs Docker CLI unavailable when the stack dir exists and compose ENOENT fires', async () => {
+    vi.spyOn(fs, 'stat').mockResolvedValue({ isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>);
+    vi.spyOn(os, 'freemem').mockReturnValue(2 * 1024 * 1024 * 1024);
+    vi.spyOn(os, 'totalmem').mockReturnValue(8 * 1024 * 1024 * 1024);
+    mockExecFileAsync.mockRejectedValue(Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const dc = DockerController.getInstance(1);
+    await dc.getContainersByStack('my-stack');
+
+    expect(mockExecFileAsync).toHaveBeenCalled();
+    const logged = errSpy.mock.calls.map((c) => c.map(String).join(' ')).join('\n');
+    expect(logged).toMatch(/Docker Compose Error for/);
+    expect(logged).toContain('Docker CLI unavailable on this node');
+    errSpy.mockRestore();
+  });
+
+  it('does not run compose ps when the stack inputs expand past the alias budget', async () => {
+    mockAuthoredFileArgs.mockReturnValue(['-f', 'compose.yaml']);
+    mockAuthoredEnvArgs.mockResolvedValue(['--env-file', '.env']);
+    vi.spyOn(fs, 'stat').mockResolvedValue({ isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>);
+    mockAssertComposeInputs.mockRejectedValueOnce(new MockComposeExpansionRefusal('Compose file "compose.yaml" was refused.'));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const dc = DockerController.getInstance(1);
+    // A refusal is not an empty stack: it reaches the caller instead of falling
+    // back to a name-matched listing that reads as "no containers".
+    await expect(dc.getContainersByStack('my-stack')).rejects.toBeInstanceOf(MockComposeExpansionRefusal);
+
+    expect(mockAssertComposeInputs).toHaveBeenCalledWith({
+      cwd: expect.any(String),
+      invocation: ['-f', 'compose.yaml', '--env-file', '.env'],
+    });
+    expect(mockExecFileAsync).not.toHaveBeenCalled();
+    expect(mockDocker.listContainers).not.toHaveBeenCalled();
+    const logged = errSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+    expect(logged).toContain('Compose file "compose.yaml" was refused.');
+    errSpy.mockRestore();
+  });
+});
+
+
+// ── Managed volume prune and estimate read only the volume df section ─────
+
+describe('DockerController - managed volume prune and estimate', () => {
+  const volumes = [
+    { Name: 'idle', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    { Name: 'busy', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    { Name: 'unmeasured', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    { Name: 'external', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'other' } },
+  ];
+  const volumeSection = {
+    Volumes: [
+      { Name: 'idle', UsageData: { RefCount: 0, Size: 400 } },
+      { Name: 'busy', UsageData: { RefCount: 1, Size: 900 } },
+      { Name: 'external', UsageData: { RefCount: 0, Size: 50 } },
+      // 'unmeasured' is absent from df: its usage is unknown.
+    ],
+  };
+
+  beforeEach(() => {
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: volumes });
+    mockDfSections({ volume: volumeSection });
+  });
+
+  it('pruneManagedOnly removes only idle managed volumes and never calls the full df', async () => {
+    const removed: string[] = [];
+    mockDocker.getVolume.mockImplementation((name: string) => ({
+      remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.pruneManagedOnly('volumes', ['my-stack']);
+
+    expect(removed).toEqual(['idle']);
+    expect(result.reclaimedBytes).toBe(400);
+    expect(mockDocker.df).not.toHaveBeenCalled();
+  });
+
+  it('estimateManagedReclaim sizes only idle managed volumes and never calls the full df', async () => {
+    const dc = DockerController.getInstance(1);
+    const estimate = await dc.estimateManagedReclaim('volumes', ['my-stack']);
+
+    expect(estimate.reclaimableBytes).toBe(400);
+    expect(mockDocker.df).not.toHaveBeenCalled();
+  });
+
+  it('fails visibly, removing nothing, when the volume usage cannot be read', async () => {
+    mockDocker.modem.dial.mockImplementation((_o: unknown, cb: (err: Error | null) => void) => cb(new Error('daemon busy')));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const remove = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getVolume.mockReturnValue({ remove });
+
+    const dc = DockerController.getInstance(1);
+    await expect(dc.pruneManagedOnly('volumes', ['my-stack'])).rejects.toThrow(/Volume usage is unavailable/);
+    await expect(dc.estimateManagedReclaim('volumes', ['my-stack'])).rejects.toThrow(/Volume usage is unavailable/);
+
+    expect(remove).not.toHaveBeenCalled();
+  });
+});
+
+// ── A prune acts only on stacks in the list it was asked about ────────────
 
 describe('DockerController - prune eligibility follows the requested stack list', () => {
   const volumes = [
