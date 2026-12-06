@@ -591,10 +591,12 @@ describe('an id or state is not reported to a caller who may not act on it', () 
   it('lets a caller who can read every stack tell a known storage id from an unknown one', async () => {
     const pointId = pendingPointId();
     const storageId = points.RecoveryPointStore.getInstance().get(pointId)!.storageId;
-    const existing = await request(app).get(`/api/recovery/storage/${storageId}/points`).set('Cookie', viewerCookie);
-    const missing = await request(app).get(`/api/recovery/storage/${unknown()}/points`).set('Cookie', viewerCookie);
-    // The viewer reads every stack, so it may learn that an id is unknown; the next
-    // case removes that access and shows the two answers merge.
+    // A volume that only has its historical point is detached storage, so this
+    // is the administrator's answer, not a stack reader's.
+    const existing = await request(app).get(`/api/recovery/storage/${storageId}/points`).set('Cookie', adminCookie);
+    const missing = await request(app).get(`/api/recovery/storage/${unknown()}/points`).set('Cookie', adminCookie);
+    // The administrator reads every stack, so it may learn that an id is unknown;
+    // the next case removes that access and shows the two answers merge.
     expect(existing.status).toBe(200);
     expect(missing.status).toBe(400);
   });
@@ -923,6 +925,56 @@ describe('GET /api/recovery/storage', () => {
     } finally {
       ROLE_PERMISSIONS.viewer.splice(0, ROLE_PERMISSIONS.viewer.length, ...original);
     }
+  });
+});
+
+describe('a deleted stack recreated under the same name', () => {
+  it('does not inherit access to the deleted stack\'s recovery points', async () => {
+    service().markReadyForTests();
+    const repositoryId = seedRepository();
+    const storage = identityStore.StorageIdentityStore.getInstance().observe({
+      ownerNodeKey: 'docker-engine:routes',
+      kind: 'named_volume',
+      locator: 'recreated_data',
+      generationToken: 't1',
+      dependents: [{ stackName: 'recreated', serviceName: null }],
+    });
+    const point = points.RecoveryPointStore.getInstance().begin({
+      kind: 'root', storageId: storage.id, expectedGenerationToken: 't1', repositoryId,
+      trigger: 'manual', actor: 'admin', sourceOperationId: 'op-recreated', sourceNodeKey: 'docker-engine:routes', engineId: 'restic',
+    });
+
+    // Deleting the stack clears its recorded dependencies in the ready
+    // transaction. Removing them here keeps this route test on the HTTP surface
+    // while exercising the same forward fix.
+    const stackDir = path.join(process.env.COMPOSE_DIR!, 'recreated');
+    fs.mkdirSync(stackDir, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    identityStore.StorageIdentityStore.getInstance().removeDependentsForStack('recreated');
+    expect(identityStore.StorageIdentityStore.getInstance().listDependents(storage.storageKey)).toEqual([]);
+
+    // A new stack with the same name is a different owner, and this storage now
+    // only has its historical point: it is detached storage.
+    const editor = await loginNewUser('recreated-editor', 'viewer');
+    DatabaseService.getInstance().addRoleAssignment({
+      user_id: editor.userId, role: 'node-admin', resource_type: 'stack', resource_id: 'recreated', node_id: nodeId,
+    });
+
+    const list = await request(app).get(`/api/recovery/storage/${storage.id}/points`).set('Cookie', editor.cookie);
+    expect(list.status).toBe(403);
+    const verify = await request(app).post(`/api/recovery/points/${point.id}/verify`)
+      .set('Cookie', editor.cookie).send({ idempotencyKey: randomUUID() });
+    expect(verify.status).toBe(403);
+    const restore = await request(app).post(`/api/recovery/points/${point.id}/restore`)
+      .set('Cookie', editor.cookie).send({ targetVolumeName: 'free_target', idempotencyKey: randomUUID() });
+    expect(restore.status).toBe(403);
+
+    expect((await request(app).get(`/api/recovery/storage/${storage.id}/points`).set('Cookie', adminCookie)).status).toBe(200);
+    expect((await request(app).post(`/api/recovery/points/${point.id}/verify`)
+      .set('Cookie', adminCookie).send({ idempotencyKey: randomUUID() })).status).not.toBe(403);
+    expect((await request(app).post(`/api/recovery/points/${point.id}/restore`)
+      .set('Cookie', adminCookie).send({ targetVolumeName: 'free_target', idempotencyKey: randomUUID() })).status).not.toBe(403);
+    fs.rmSync(stackDir, { recursive: true, force: true });
   });
 });
 

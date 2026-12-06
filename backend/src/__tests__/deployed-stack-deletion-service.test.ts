@@ -35,6 +35,12 @@ beforeEach(() => {
   raw.prepare('DELETE FROM stack_update_recovery_generations').run();
   raw.prepare('DELETE FROM service_update_recovery').run();
   raw.prepare('DELETE FROM stack_update_cleanup_pending').run();
+  raw.prepare('DELETE FROM recovery_point_holds').run();
+  raw.prepare('DELETE FROM recovery_points').run();
+  raw.prepare('DELETE FROM recovery_storage_dependents').run();
+  raw.prepare('DELETE FROM recovery_storage_identities').run();
+  raw.prepare('DELETE FROM recovery_repositories').run();
+  vi.restoreAllMocks();
 });
 
 const NODE = 1;
@@ -383,5 +389,160 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
       warn.mockRestore();
       down.mockRestore();
     }
+  });
+});
+
+describe('recovery storage dependents at deletion', () => {
+  const ENGINE = 'docker-engine:deletion-test';
+
+  async function importRecovery() {
+    const { StorageIdentityStore } = await import('../services/recovery/storageIdentity');
+    const { RecoveryPointStore } = await import('../services/recovery/recoveryPoints');
+    const { RecoveryRepositoryStore } = await import('../services/recovery/repositories');
+    return { StorageIdentityStore, RecoveryPointStore, RecoveryRepositoryStore };
+  }
+
+  async function seedStackDir(stackName: string): Promise<void> {
+    const dir = path.join(process.env.COMPOSE_DIR!, stackName);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+  }
+
+  it('removes only the deleted stack rows and leaves points and holds', async () => {
+    const { StorageIdentityStore, RecoveryPointStore, RecoveryRepositoryStore } = await importRecovery();
+    const { ComposeService } = await import('../services/ComposeService');
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const { MeshService } = await import('../services/MeshService');
+
+    const repository = RecoveryRepositoryStore.getInstance().register({
+      ownerNodeKey: ENGINE, kind: 'local_volume', locator: 'deletion-repo-g1', failureDomain: 'same_failure_domain',
+    });
+    const identities = StorageIdentityStore.getInstance();
+    const points = RecoveryPointStore.getInstance();
+    const shared = identities.observe({
+      ownerNodeKey: ENGINE, kind: 'named_volume', locator: 'shared_data', generationToken: 't',
+      dependents: [{ stackName: 'shared-a', serviceName: null }, { stackName: 'shared-b', serviceName: 'db' }],
+    });
+    const solo = identities.observe({
+      ownerNodeKey: ENGINE, kind: 'named_volume', locator: 'a_only', generationToken: 't',
+      dependents: [{ stackName: 'shared-a', serviceName: null }],
+    });
+    const beginPoint = (storageId: string, token: string, source: string) => points.begin({
+      kind: 'root', storageId, expectedGenerationToken: token, repositoryId: repository.id,
+      trigger: 'manual', actor: 'admin', sourceOperationId: source, sourceNodeKey: ENGINE, engineId: 'restic',
+    });
+    const sharedPoint = beginPoint(shared.id, 't', 'shared-op');
+    const soloPoint = beginPoint(solo.id, 't', 'solo-op');
+    points.addHold({ pointId: sharedPoint.id, holderKind: 'operator', holderRef: 'keep-me' });
+
+    await seedStackDir('shared-a');
+    vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
+    vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE, stackName: 'shared-a', pruneVolumes: false, actor: 'tester',
+    });
+
+    expect(result).toMatchObject({ ok: true, status: 'deleted' });
+    expect(identities.listDependents(shared.storageKey)).toEqual([{ stackName: 'shared-b', serviceName: 'db' }]);
+    expect(identities.listDependents(solo.storageKey)).toEqual([]);
+    expect(points.listForStorageKey(shared.storageKey).map((point) => point.id)).toEqual([sharedPoint.id]);
+    expect(points.listForStorageKey(solo.storageKey).map((point) => point.id)).toEqual([soloPoint.id]);
+    expect(points.listHolds(sharedPoint.id)).toHaveLength(1);
+  });
+
+  it('keeps the rows when the ready commit fails, so a retry still owns the storage', async () => {
+    const { StorageIdentityStore } = await importRecovery();
+    const { ComposeService } = await import('../services/ComposeService');
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const { MeshService } = await import('../services/MeshService');
+    const identities = StorageIdentityStore.getInstance();
+    const storage = identities.observe({
+      ownerNodeKey: ENGINE, kind: 'named_volume', locator: 'retry_data', generationToken: 't',
+      dependents: [{ stackName: 'retry-stack', serviceName: null }],
+    });
+
+    await seedStackDir('retry-stack');
+    vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
+    vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
+    const commit = vi.spyOn(DatabaseService.getInstance(), 'commitStackDeletionReadyTransaction')
+      .mockReturnValueOnce(false);
+
+    const failed = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE, stackName: 'retry-stack', pruneVolumes: false, actor: 'tester',
+    });
+
+    expect(failed).toMatchObject({ ok: false, code: 'db_failed' });
+    expect(identities.listDependents(storage.storageKey)).toEqual([{ stackName: 'retry-stack', serviceName: null }]);
+
+    commit.mockRestore();
+    const retried = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE, stackName: 'retry-stack', pruneVolumes: false, actor: 'tester',
+    });
+    expect(retried).toMatchObject({ ok: true, status: 'deleted' });
+    expect(identities.listDependents(storage.storageKey)).toEqual([]);
+  });
+
+  it('keeps a held point and the last verified good root after deletion', async () => {
+    const { StorageIdentityStore, RecoveryPointStore, RecoveryRepositoryStore } = await importRecovery();
+    const { ComposeService } = await import('../services/ComposeService');
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const { MeshService } = await import('../services/MeshService');
+    const { buildRetentionPlan } = await import('../services/recovery/retentionPlan');
+
+    const repository = RecoveryRepositoryStore.getInstance().register({
+      ownerNodeKey: ENGINE, kind: 'local_volume', locator: 'retention-repo-g1', failureDomain: 'same_failure_domain',
+    });
+    RecoveryRepositoryStore.getInstance().setActive(repository.id);
+    const storage = StorageIdentityStore.getInstance().observe({
+      ownerNodeKey: ENGINE, kind: 'named_volume', locator: 'orphan_data', generationToken: 't',
+      dependents: [{ stackName: 'retention-stack', serviceName: null }],
+    });
+    const points = RecoveryPointStore.getInstance();
+    const startedAt = Date.now();
+    const held = points.begin({
+      kind: 'root', storageId: storage.id, expectedGenerationToken: 't', repositoryId: repository.id,
+      trigger: 'manual', actor: 'admin', sourceOperationId: 'held-op', sourceNodeKey: ENGINE, engineId: 'restic',
+    }, startedAt);
+    const lastGood = points.begin({
+      kind: 'root', storageId: storage.id, expectedGenerationToken: 't', repositoryId: repository.id,
+      trigger: 'manual', actor: 'admin', sourceOperationId: 'last-good-op', sourceNodeKey: ENGINE, engineId: 'restic',
+    }, startedAt + 1_000);
+    const evidence = {
+      status: 'succeeded' as const,
+      evidence: {
+        snapshotId: 'a'.repeat(64),
+        capture: { fileCount: 1, byteCount: 1, skippedCount: 0 },
+        exclusions: [],
+        consistency: 'unknown' as const,
+      },
+    };
+    points.finalize(held.id, evidence, startedAt + 2_000);
+    points.finalize(lastGood.id, evidence, startedAt + 3_000);
+    points.addHold({ pointId: held.id, holderKind: 'operator', holderRef: 'keep' });
+    points.recordVerification(lastGood.id, 'engine_check_metadata', 'verified', null, startedAt + 4_000);
+
+    await seedStackDir('retention-stack');
+    vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
+    vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE, stackName: 'retention-stack', pruneVolumes: false, actor: 'tester',
+    });
+    expect(result).toMatchObject({ ok: true });
+
+    const plan = buildRetentionPlan({ now: startedAt + 40 * 24 * 60 * 60 * 1000 });
+    const planned = plan.storages
+      .find((entry) => entry.storageKey === storage.storageKey)!
+      .points;
+    const heldPlan = planned.find((point) => point.pointId === held.id)!;
+    const lastGoodPlan = planned.find((point) => point.pointId === lastGood.id)!;
+    expect(heldPlan).toMatchObject({ decision: 'keep' });
+    expect(heldPlan.reasons).toContain('held');
+    expect(lastGoodPlan).toMatchObject({ decision: 'keep' });
+    expect(lastGoodPlan.reasons).toContain('last_verified_good_root');
   });
 });
