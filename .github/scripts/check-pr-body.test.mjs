@@ -177,6 +177,28 @@ describe('Visual Proof proof shapes', () => {
     assert.equal(result.status, 0, result.stderr);
   });
 
+  it('rejects a URL whose path only contains a media extension', () => {
+    const result = run('https://example.com/report.png.txt');
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('rejects a media extension that appears only in the query', () => {
+    const result = run('https://example.com/?file=report.png');
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('accepts a signed media URL whose path ends in the extension', () => {
+    const result = run(
+      'https://cdn.example.com/shot.png?X-Amz-Signature=abc&Expires=1',
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
   it('accepts a real GitHub attachment link', () => {
     const result = run(
       'https://github.com/user-attachments/assets/1ac5c0d7-fdd0-4304-9805-a602e4589854',

@@ -95,15 +95,24 @@ const proofPatterns = [
   // GitHub attachment links, which carry the uploaded file.
   /https?:\/\/(?:www\.)?github\.com\/user-attachments\/[^\s)>\]]+/i,
   /https?:\/\/user-images\.githubusercontent\.com\/[^\s)>\]]+/i,
-  // A media URL whose path ends in a recognized extension.
-  /https?:\/\/[^\s)>\]]+\.(?:png|jpe?g|gif|webp|mp4|webm|mov)(?:[?#][^\s)>\]]*)?/i,
   /^[ \t]*No visual proof\b/im,
 ];
 
-// Video links are parsed as URLs so a host name in prose cannot match. A
-// bare `youtube.com` has no path, and a host inside a query string belongs to
-// whatever host actually precedes it.
-function hasVideoLink(text) {
+const MEDIA_EXTENSIONS = [
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.mp4',
+  '.webm',
+  '.mov',
+];
+
+// Find a complete URL in a token and parse it. A host name in prose has no
+// scheme, and a host inside a query string belongs to whatever URL precedes
+// it, so neither can stand in for an attachment.
+function* parsedUrls(text) {
   for (const token of text.split(/\s+/)) {
     const lower = token.toLowerCase();
     const httpsAt = lower.indexOf('https://');
@@ -116,12 +125,26 @@ function hasVideoLink(text) {
           : Math.min(httpsAt, httpAt);
     if (at === -1) continue;
     const candidate = token.slice(at).replace(/[)>"'\],.;!?}]+$/, '');
-    let url;
     try {
-      url = new URL(candidate);
+      yield new URL(candidate);
     } catch {
-      continue;
+      // Not a complete URL.
     }
+  }
+}
+
+function hasMediaUrl(text) {
+  for (const url of parsedUrls(text)) {
+    const path = url.pathname.toLowerCase();
+    if (MEDIA_EXTENSIONS.some((extension) => path.endsWith(extension))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasVideoLink(text) {
+  for (const url of parsedUrls(text)) {
     const host = url.hostname.toLowerCase();
     const path = url.pathname;
     if (host === 'youtube.com' || host === 'www.youtube.com') {
@@ -150,6 +173,7 @@ function hasVideoLink(text) {
 
 const hasProof =
   proofPatterns.some((pattern) => pattern.test(visualProof)) ||
+  hasMediaUrl(visualProof) ||
   hasVideoLink(visualProof);
 
 if (!hasProof) {
