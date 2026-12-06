@@ -1787,6 +1787,7 @@ describe('DockerController - managed image execution ownership refresh', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await fs.rm(dir, { recursive: true, force: true });
   });
 
@@ -1862,6 +1863,128 @@ describe('DockerController - managed image execution ownership refresh', () => {
       error: expect.stringMatching(/ownership changed/i),
     });
     expect(success).toBe(false);
+  });
+
+  it('refuses a tag retargeted to a foreign image during the ownership refresh', async () => {
+    const foreignId = `sha256:${'5'.repeat(64)}`;
+    const tag = 'app:one';
+    let images = [{
+      Id: imageId,
+      RepoTags: [tag],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockImplementation(async () => {
+        const found = images.find((img) => img.Id === ref || img.RepoTags.includes(ref));
+        if (!found) throw new Error('No such image');
+        return { Id: found.Id };
+      }),
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(ref);
+        images = images
+          .filter((img) => img.Id !== ref)
+          .map((img) => ({ ...img, RepoTags: img.RepoTags.filter((entry) => entry !== ref) }));
+      }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+
+    // Each identity read discovers and then parses both compose files. The
+    // existing pre-removal check is the first pass; the new per-mutation
+    // refresh is the second. Moving the tag there leaves the planned image's
+    // labels untouched, so only a binding read after the refresh can catch it.
+    const realReadFile = fs.readFile;
+    let otherComposeReads = 0;
+    vi.spyOn(fs, 'readFile').mockImplementation((async (filePath: unknown, ...rest: unknown[]) => {
+      if (String(filePath).endsWith(path.join('other', 'compose.yaml'))) {
+        otherComposeReads += 1;
+        if (otherComposeReads === 3) {
+          images = [
+            { ...images[0], RepoTags: [] },
+            {
+              ...images[0],
+              Id: foreignId,
+              RepoTags: [tag],
+              Labels: { 'com.docker.compose.project': 'foreign' },
+            },
+          ];
+        }
+      }
+      return (realReadFile as (...args: unknown[]) => Promise<unknown>)(filePath, ...rest);
+    }) as unknown as typeof fs.readFile);
+
+    const result = await dc.executePrunePlan(plan, ['requested']);
+
+    expect(removed).toEqual([]);
+    expect(result.success).toBe(false);
+    expect(result.outcomes[0]).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/moved to a different image/i),
+    });
+  });
+
+  it('refuses the final ID removal when a tag appears during its ownership refresh', async () => {
+    const tag = 'app:one';
+    const lateTag = 'app:late';
+    let images = [{
+      Id: imageId,
+      RepoTags: [tag],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockImplementation(async () => {
+        const found = images.find((img) => img.Id === ref || img.RepoTags.includes(ref));
+        if (!found) throw new Error('No such image');
+        return { Id: found.Id };
+      }),
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(ref);
+        images = images
+          .filter((img) => img.Id !== ref)
+          .map((img) => ({ ...img, RepoTags: img.RepoTags.filter((entry) => entry !== ref) }));
+      }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+
+    // Discovery and parse make two reads per identity pass. Pass one is the
+    // existing check, pass two the tag-removal refresh, and pass three the
+    // final-ID refresh, where a new tag is attached to the planned image.
+    const realReadFile = fs.readFile;
+    let otherComposeReads = 0;
+    vi.spyOn(fs, 'readFile').mockImplementation((async (filePath: unknown, ...rest: unknown[]) => {
+      if (String(filePath).endsWith(path.join('other', 'compose.yaml'))) {
+        otherComposeReads += 1;
+        if (otherComposeReads === 5) {
+          images = [{ ...images[0], RepoTags: [lateTag] }];
+        }
+      }
+      return (realReadFile as (...args: unknown[]) => Promise<unknown>)(filePath, ...rest);
+    }) as unknown as typeof fs.readFile);
+
+    const result = await dc.executePrunePlan(plan, ['requested']);
+
+    expect(removed).toEqual([tag]);
+    expect(result.success).toBe(false);
+    expect(result.outcomes[0]).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/repository tags/i),
+    });
+    expect(removed).not.toContain(imageId);
   });
 });
 

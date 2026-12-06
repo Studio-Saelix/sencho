@@ -2214,6 +2214,13 @@ class DockerController {
 
     let mutated = false;
     for (const ref of plannedRefs) {
+      // Ownership first: it awaits node-wide identity and an image listing. Only
+      // after that read completes do we resolve the mutable tag, so a tag moved
+      // during the refresh is observed by the binding read immediately below.
+      const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
+      if (ownershipRefusal) {
+        return DockerController.plannedImageResult(ownershipRefusal, mutated);
+      }
       // A tag is a mutable name. Resolve it immediately before this removal and
       // require it to still name the planned image; if it moved (or cannot be
       // resolved), the daemon cannot guarantee the identity of the reference, so
@@ -2241,12 +2248,6 @@ class DockerController {
           error: `Image reference ${sanitizeForLog(ref)} moved to a different image since the plan was built; `
             + 'refresh the plan and confirm again',
         }, mutated);
-      }
-      // Ownership is re-read for every mutation. The ID guard proves which
-      // image the tag names; this proves this stack may still delete it.
-      const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
-      if (ownershipRefusal) {
-        return DockerController.plannedImageResult(ownershipRefusal, mutated);
       }
       try {
         await this.docker.getImage(ref).remove({ force: false });
@@ -2286,6 +2287,14 @@ class DockerController {
       { id: item.id, target: 'images', status: 'removed', sizeBytes: item.sizeBytes ?? 0 },
       true,
     );
+    // The final ID-addressed removal is a mutation too. Refresh ownership first:
+    // the refresh awaits node-wide identity and a listing, so the zero-tag read
+    // must happen after it, or a tag added during that window is missed and the
+    // image is deleted with the tag.
+    const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
+    if (ownershipRefusal) {
+      return DockerController.plannedImageResult(ownershipRefusal, mutated);
+    }
     let listed: { Id: string; RepoTags?: string[] | null } | undefined;
     try {
       listed = await this.listedImageById(item.id);
@@ -2304,18 +2313,20 @@ class DockerController {
       }, mutated);
     }
     if (!listed) return removed;
+    if (listed.Id !== item.id) {
+      return DockerController.plannedImageResult({
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: 'Image identity changed before its final removal; refresh the plan and confirm again',
+      }, mutated);
+    }
     const remaining = normalizePruneImageReferences(listed.RepoTags);
     if (remaining.length > 0) {
       return DockerController.plannedImageResult(
         DockerController.remainingImageFailure(item, plannedRefs, remaining),
         mutated,
       );
-    }
-    // The final ID-addressed removal is a mutation too. Refresh ownership again
-    // so a project edit between the last untag and this call is refused.
-    const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
-    if (ownershipRefusal) {
-      return DockerController.plannedImageResult(ownershipRefusal, mutated);
     }
     try {
       await this.docker.getImage(item.id).remove({ force: false });
