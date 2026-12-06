@@ -173,6 +173,14 @@ describe('CommunitySupportProvider account loading', () => {
     expect(options).toMatchObject({ localOnly: true });
   });
 
+  it('rejects a state view that names another account', async () => {
+    mockedFetch.mockImplementation(() => json(activeState({ userId: 8, revision: 9 })));
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.state).toBeNull();
+  });
+
   it('clears state and exposes an error when the read fails', async () => {
     mockedFetch.mockImplementation(() => json({ error: 'state unavailable' }, 500));
     const { result } = renderHook(() => useCommunitySupport(), { wrapper });
