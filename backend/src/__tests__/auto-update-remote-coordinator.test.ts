@@ -47,7 +47,7 @@ describe('remote automatic update coordinator', () => {
     expect(mocks.fetch).toHaveBeenCalledTimes(1);
     const body = JSON.parse(String(mocks.fetch.mock.calls[0][1].body));
     expect(body).toMatchObject({ contractVersion: 1, stack: 'web', digestUpdateImages: ['nginx:1'], observationToken: 'observation' });
-    expect(result).toEqual({ handled: true, result: 'Stack "web": updated (nginx:1).' });
+    expect(result).toEqual({ handled: true, result: 'Stack "web": updated (nginx:1).', applied: true });
   });
 
   it('expands the wildcard from the roster and authorizes every stack before work', async () => {
@@ -182,7 +182,7 @@ describe('remote automatic update coordinator', () => {
     const result = await new AutoUpdateRemoteCoordinator().execute(input());
     const body = JSON.parse(String(mocks.fetch.mock.calls[0][1].body));
     expect(body).not.toHaveProperty('digestCandidates');
-    expect(result).toEqual({ handled: true, result: 'Stack "web": updated (nginx:1).' });
+    expect(result).toEqual({ handled: true, result: 'Stack "web": updated (nginx:1).', applied: true });
   });
 
   it('carries the trigger the run was asked for', async () => {
@@ -435,7 +435,7 @@ describe('remote automatic update with update detection labels', () => {
       imageResults: new Map<string, ImageCheckResult>([['nginx:1', rebuild], ['worker:1', { hasUpdate: true, digestUpdate: true, checkStatus: 'ok' }]]),
     }));
     const result = await new AutoUpdateRemoteCoordinator().execute(input());
-    expect(result).toEqual({ handled: true, result: 'Stack "web": updated (worker:1). Also pulled: app (update skipped).' });
+    expect(result).toEqual({ handled: true, result: 'Stack "web": updated (worker:1). Also pulled: app (update skipped).', applied: true });
     expect(JSON.parse(String(mocks.fetch.mock.calls[0][1].body)).digestUpdateImages).toEqual(['worker:1']);
   });
 });

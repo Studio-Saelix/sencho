@@ -4,6 +4,10 @@ import { isDebugEnabled } from '../utils/debug';
 import { getAuditSummary } from '../utils/audit-summaries';
 import { sanitizeForLog } from '../utils/safeLog';
 import { GITOPS_HOOK_INGEST_RE, WEBHOOK_TRIGGER_RE } from '../helpers/routePatterns';
+import {
+  isPotentialCommunitySupportActionPath,
+  readCommunitySupportMilestone,
+} from '../helpers/communitySupportMilestone';
 import { CommunitySupportService } from '../services/CommunitySupportService';
 import { authMiddleware } from './auth';
 
@@ -44,6 +48,23 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
   const ip = req.ip || xff || '';
   const apiPath = req.path;
 
+  // Campaign actions are attributed only to the signed-in person. API tokens
+  // and machine credentials never qualify. The in-flight mark starts before
+  // the action runs, so the card is hidden while a deploy, recovery or other
+  // value action is still in progress.
+  const campaignUserId = req.method === 'POST'
+    && req.user
+    && req.user.userId > 0
+    && !req.user.apiToken
+    && !req.machineAuthScope
+    ? req.user.userId
+    : null;
+  const campaignCandidate = campaignUserId !== null
+    && isPotentialCommunitySupportActionPath(req.method, `/api${apiPath}`);
+  if (campaignUserId !== null && campaignCandidate) {
+    CommunitySupportService.getInstance().beginAction(campaignUserId);
+  }
+
   res.on('finish', () => {
     try {
       if (isDebugEnabled()) {
@@ -59,30 +80,26 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
         ip_address: ip,
         summary: getAuditSummary(req.method, apiPath, res.statusCode, req.body),
       });
-
-      // Community Support eligibility is driven only by successful,
-      // user-attributed POST milestones. API tokens and machine credentials
-      // (node_proxy / pilot_tunnel) are refused here, which excludes
-      // background work, webhooks, scheduled runs and node-proxy actions.
-      // Fire-and-forget, and guarded so a campaign failure can never break the
-      // request that triggered it.
-      if (
-        req.method === 'POST'
-        && res.statusCode >= 200
-        && res.statusCode < 300
-        && req.user
-        && req.user.userId > 0
-        && !req.user.apiToken
-        && !req.machineAuthScope
-      ) {
-        try {
-          CommunitySupportService.getInstance().recordAction(req.user.userId, req.method, `/api${apiPath}`);
-        } catch (campaignErr) {
-          console.error('[CommunitySupport] Audit hook failed:', campaignErr);
-        }
-      }
     } catch (err) {
       console.error('[Audit] Failed to write audit log:', err);
+    }
+
+    // Community Support eligibility is driven only by an explicit route
+    // marker set after a genuine value action completed. A 2xx response with
+    // no marker (disabled, skipped, queued-only or failed dispatch) records
+    // nothing. The end mark is always released, and a campaign failure can
+    // never break the request.
+    if (campaignUserId !== null && campaignCandidate) {
+      const campaign = CommunitySupportService.getInstance();
+      campaign.endAction(campaignUserId);
+      try {
+        const milestone = readCommunitySupportMilestone(res);
+        if (milestone && res.statusCode >= 200 && res.statusCode < 300) {
+          campaign.recordMilestone(campaignUserId, milestone, req.method, `/api${apiPath}`);
+        }
+      } catch (campaignErr) {
+        console.error('[CommunitySupport] Audit hook failed:', campaignErr);
+      }
     }
   });
 

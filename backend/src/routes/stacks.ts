@@ -24,6 +24,7 @@ import {
   type UpdateTrigger,
 } from '../services/updatePolicy';
 import { SENCHO_UPDATE_LABEL } from '../helpers/senchoLabels';
+import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import DockerController from '../services/DockerController';
 import { DatabaseService, type ScanPolicy, type StackDossierFields } from '../services/DatabaseService';
 import { type CacheFetchOutcome } from '../services/CacheService';
@@ -2591,6 +2592,7 @@ stacksRouter.post('/:stackName/deploy', async (req: Request, res: Response) => {
     ok = true;
     const healthGateId = HealthGateService.getInstance().beginStack(req.nodeId, stackName, 'deploy', req.user?.username ?? null, { deployedGenerationId: deployResult.deployedGenerationId });
     linkStackUpdateRecoveryGate(deployResult.recoveryId, healthGateId);
+    markCommunitySupportMilestone(res, 'deploy');
     res.json({ message: 'Deployed successfully', healthGateId, ...policyEvidenceFor(res) });
     notifyActionSuccess('deploy_success', `${stackName} deployed`, stackName, req.user?.username ?? 'system');
     if (!skipScan) {
@@ -3538,6 +3540,7 @@ stacksRouter.post('/:stackName/update', async (req: Request, res: Response) => {
     });
     dlog(`[Stacks] Update completed: ${sanitizeForLog(stackName)}`);
     if (debug) console.debug(`[Stacks:debug] Update finished in ${Date.now() - t0}ms`);
+    markCommunitySupportMilestone(res, 'update');
     res.json({
       status: 'Update completed',
       healthGateId,
@@ -3785,6 +3788,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // Echo the generation the point was bound to. A hub-driven rollout
       // rollback requires this to equal the generation it asked for, so a
       // node that ignored the request cannot be reported as a restore.
+      markCommunitySupportMilestone(res, 'recovery');
       res.json({
         message: 'Stack rolled back from recovery generation.',
         recoveryId: currentGen.id,
@@ -3842,6 +3846,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     );
     invalidateNodeCaches(req.nodeId);
     dlog(`[Stacks] Rollback completed: ${sanitizeForLog(stackName)}`);
+    markCommunitySupportMilestone(res, 'recovery');
     res.json({ message: 'Stack rolled back: compose and env files restored.', ...policyEvidenceFor(res) });
     notifyActionSuccess('deploy_success', `${stackName} rolled back`, stackName, req.user?.username ?? 'system');
   } catch (error: unknown) {
@@ -4005,6 +4010,7 @@ stacksRouter.post('/:stackName/backup', async (req: Request, res: Response) => {
     // rollup caches, so drop it or the finding this clears keeps showing.
     invalidateNodeCaches(req.nodeId);
     dlog(`[Stacks] Backup completed: ${sanitizeForLog(stackName)}`);
+    markCommunitySupportMilestone(res, 'recovery');
     res.json({ success: true });
   } catch (error: unknown) {
     console.error('[Stacks] Backup failed: %s', sanitizeForLog(stackName), error);

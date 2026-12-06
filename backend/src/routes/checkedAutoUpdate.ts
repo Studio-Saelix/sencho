@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { buildPolicyGateOptions, policyEvidenceFor } from '../helpers/policyGate';
+import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import { REGISTRY_DELIVERY_BODY_FIELD } from '../helpers/registryDeliveryBodyLimits';
 import { invalidateFleetUpdateCache } from '../helpers/fleetUpdateCache';
 import { isValidStackName } from '../utils/validation';
@@ -126,7 +127,10 @@ checkedAutoUpdateRouter.post('/execute-checked', authMiddleware, async (req: Req
         },
       },
     });
-    if (result.applied) invalidateFleetUpdateCache();
+    if (result.applied) {
+      invalidateFleetUpdateCache();
+      markCommunitySupportMilestone(res, 'update');
+    }
     res.json({
       ...envelope, result: result.result, applied: result.applied, healthGateId: result.healthGateId,
       ...(result.endpointRefusal ? { endpointRefusal: result.endpointRefusal } : {}),

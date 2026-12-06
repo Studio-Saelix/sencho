@@ -49,6 +49,10 @@ export interface CommunitySupportStateView {
     eligibleAt: number | null;
     status: CommunitySupportStatus;
     promptCount: number;
+    /** Alias of promptCount: the number of displays this campaign has spent. */
+    displayCount: number;
+    promptActive: boolean;
+    promptId: string | null;
     promptDue: boolean;
     lastPromptAt: number | null;
     nextPromptAt: number | null;
@@ -58,25 +62,6 @@ export interface CommunitySupportStateView {
     revision: number;
     repositoryUrl: string;
     manual: boolean;
-}
-
-/**
- * Classify a successful POST route as an infrastructure milestone. Paths are
- * the full audit path (`/api/...`); background, webhook and node-proxy work
- * never reaches this function with a human user id.
- */
-export function classifyCommunitySupportMilestone(method: string, path: string): CommunitySupportMilestoneKind | null {
-    if (method.toUpperCase() !== 'POST') return null;
-    const normalized = path.startsWith('/api/') ? path.slice(4) : path;
-    if (/^\/stacks\/[^/]+\/deploy\/?$/.test(normalized)) return 'deploy';
-    if (/^\/stacks\/[^/]+\/update\/?$/.test(normalized)) return 'update';
-    if (/^\/auto-update\/execute(-checked)?\/?$/.test(normalized)) return 'update';
-    if (/^\/stacks\/[^/]+\/(rollback|backup)\/?$/.test(normalized)) return 'recovery';
-    if (/^\/blueprints\/[^/]+\/apply\/?$/.test(normalized)) return 'gitops';
-    if (/^\/blueprints\/apply-local\/?$/.test(normalized)) return 'gitops';
-    if (/^\/gitops\/applications\/[^/]+\/rollout\/authorize\/?$/.test(normalized)) return 'gitops';
-    if (/^\/nodes\/?$/.test(normalized)) return 'fleet';
-    return null;
 }
 
 /**
@@ -103,6 +88,7 @@ export function computeNextCommunitySupportPromptAt(
  */
 export class CommunitySupportService {
     private static instance: CommunitySupportService;
+    private readonly inFlight = new Map<number, number>();
 
     public static getInstance(): CommunitySupportService {
         if (!CommunitySupportService.instance) {
@@ -112,20 +98,44 @@ export class CommunitySupportService {
     }
 
     /**
-     * Record one successful, user-attributed milestone. Called fire-and-forget
-     * from the audit middleware; it must never throw into the request.
+     * Mark a milestone request as in flight for this user. The card is hidden
+     * while a deploy, recovery or other value action is running, so it cannot
+     * interrupt work or recoveries.
      */
-    public recordAction(userId: number, method: string, path: string, now = Date.now()): void {
+    public beginAction(userId: number): void {
+        this.inFlight.set(userId, (this.inFlight.get(userId) ?? 0) + 1);
+    }
+
+    public endAction(userId: number): void {
+        const next = (this.inFlight.get(userId) ?? 0) - 1;
+        if (next <= 0) this.inFlight.delete(userId);
+        else this.inFlight.set(userId, next);
+    }
+
+    public isActionInFlight(userId: number): boolean {
+        return (this.inFlight.get(userId) ?? 0) > 0;
+    }
+
+    /**
+     * Record one genuine, user-attributed value action. The kind is supplied by
+     * the route that actually completed the action; a skipped, disabled or
+     * failed 2xx response never sets a marker and therefore never reaches here.
+     */
+    public recordMilestone(
+        userId: number,
+        kind: CommunitySupportMilestoneKind,
+        sourceMethod: string,
+        sourcePath: string,
+        now = Date.now(),
+    ): void {
         try {
             if (!Number.isInteger(userId) || userId <= 0) return;
-            const kind = classifyCommunitySupportMilestone(method, path);
-            if (!kind) return;
             const bucket = Math.floor(now / COMMUNITY_SUPPORT_ACTION_BUCKET_MS);
             const inserted = DatabaseService.getInstance().recordCommunitySupportAction({
                 userId,
                 kind,
-                sourceMethod: method.toUpperCase(),
-                sourcePath: path,
+                sourceMethod: sourceMethod.toUpperCase(),
+                sourcePath,
                 dedupKey: `${userId}:${kind}:${bucket}`,
                 createdAt: now,
             });
@@ -170,26 +180,39 @@ export class CommunitySupportService {
         return this.buildView(row, now, manual);
     }
 
-    /** Later and dismiss share the bounded backoff: suppress until the next interval. */
-    public deferPrompt(userId: number, now = Date.now()): CommunitySupportStateView {
-        return this.transition(userId, now, (state) => {
-            if (state.status === 'opted_out' || state.self_reported_at !== null) return null;
-            if (state.prompt_count >= MAX_AUTOMATIC_PROMPTS) return null;
-            const nextCount = state.prompt_count + 1;
-            if (nextCount >= MAX_AUTOMATIC_PROMPTS) {
-                return {
-                    prompt_count: nextCount,
-                    last_prompt_at: now,
-                    next_prompt_at: null,
-                    suppression_until: null,
-                    status: 'suppressed',
-                };
+    /**
+     * Reserve one display for the prompt currently due. Atomic at the database
+     * layer, so four simultaneous mounts reserve exactly one display.
+     */
+    public reservePrompt(userId: number, now = Date.now()): CommunitySupportStateView {
+        try {
+            if (this.isEnabled() && !this.isActionInFlight(userId)) {
+                this.evaluateEligibility(userId, now);
+                DatabaseService.getInstance().reserveCommunitySupportPrompt(userId, COMMUNITY_SUPPORT_CAMPAIGN_ID, now);
             }
-            const nextPromptAt = computeNextCommunitySupportPromptAt(now, nextCount);
-            if (nextPromptAt === null) return null;
+        } catch (err) {
+            console.error('[CommunitySupport] Failed to reserve a prompt display:', getErrorMessage(err, 'unknown'));
+        }
+        return this.getState(userId, { evaluate: false, now });
+    }
+
+    /**
+     * Later and dismiss consume the active prompt only. The supplied id must
+     * match the prompt currently on screen; a stale, missing or repeated id is
+     * a no-op and never advances the interval again.
+     */
+    public deferPrompt(userId: number, promptId: string | null, now = Date.now()): CommunitySupportStateView {
+        if (!promptId) return this.getState(userId, { evaluate: false, now });
+        return this.transition(userId, now, (state) => {
+            if (state.prompt_active !== 1 || state.prompt_id !== promptId) return null;
+            if (state.status === 'opted_out' || state.self_reported_at !== null) return null;
+            if (state.prompt_count > MAX_AUTOMATIC_PROMPTS) return null;
+            const nextPromptAt = state.prompt_count >= MAX_AUTOMATIC_PROMPTS
+                ? null
+                : computeNextCommunitySupportPromptAt(now, state.prompt_count);
             return {
-                prompt_count: nextCount,
-                last_prompt_at: now,
+                prompt_active: 0,
+                prompt_id: null,
                 next_prompt_at: nextPromptAt,
                 suppression_until: nextPromptAt,
                 status: 'suppressed',
@@ -199,11 +222,18 @@ export class CommunitySupportService {
 
     /** Permanent opt-out. Durable across new milestones and later browser opens. */
     public optOut(userId: number, now = Date.now()): CommunitySupportStateView {
+        const db = DatabaseService.getInstance();
+        if (!db.getCommunitySupportState(userId)) {
+            db.insertCommunitySupportPreferenceState(userId, COMMUNITY_SUPPORT_CAMPAIGN_ID, 'opted_out', now);
+            return this.getState(userId, { evaluate: false, now });
+        }
         return this.transition(userId, now, (state) => {
             if (state.status === 'opted_out' && state.opted_out_at !== null) return null;
             return {
                 status: 'opted_out',
                 opted_out_at: state.opted_out_at ?? now,
+                prompt_active: 0,
+                prompt_id: null,
                 next_prompt_at: null,
                 suppression_until: null,
             };
@@ -213,14 +243,22 @@ export class CommunitySupportService {
     /**
      * Self-report ("I starred it") is permanent prompt suppression recorded as
      * unverified. It never counts as a confirmed star and never completes the
-     * campaign.
+     * campaign. A preference chosen before eligibility is persisted the same
+     * way, so later milestones cannot re-arm prompts.
      */
     public selfReport(userId: number, now = Date.now()): CommunitySupportStateView {
+        const db = DatabaseService.getInstance();
+        if (!db.getCommunitySupportState(userId)) {
+            db.insertCommunitySupportPreferenceState(userId, COMMUNITY_SUPPORT_CAMPAIGN_ID, 'suppressed', now);
+            return this.getState(userId, { evaluate: false, now });
+        }
         return this.transition(userId, now, (state) => {
             if (state.self_reported_at !== null) return null;
             return {
                 status: state.status === 'opted_out' ? 'opted_out' : 'suppressed',
                 self_reported_at: now,
+                prompt_active: 0,
+                prompt_id: null,
                 next_prompt_at: null,
                 suppression_until: null,
             };
@@ -251,32 +289,45 @@ export class CommunitySupportService {
         };
     }
 
+    private isEnabled(): boolean {
+        return process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED !== '1';
+    }
+
     private buildView(row: CommunitySupportStateRow | undefined, now: number, manual: boolean): CommunitySupportStateView {
+        const enabled = this.isEnabled();
         const eligible = row?.eligible_at !== null && row?.eligible_at !== undefined;
         const optedOut = row?.status === 'opted_out' || (row?.opted_out_at !== null && row?.opted_out_at !== undefined);
         const selfReported = row?.self_reported_at !== null && row?.self_reported_at !== undefined;
+        const promptActive = row?.prompt_active === 1;
 
         let status: CommunitySupportStatus = 'eligible';
         if (row) {
             if (optedOut) status = 'opted_out';
+            else if (selfReported) status = 'suppressed';
             else if (!eligible) status = 'eligible';
-            else if (selfReported || row.prompt_count >= MAX_AUTOMATIC_PROMPTS) status = 'suppressed';
+            else if (promptActive) status = 'active';
+            else if (row.prompt_count >= MAX_AUTOMATIC_PROMPTS) status = 'suppressed';
             else if (row.suppression_until !== null && now < row.suppression_until) status = 'suppressed';
             else if (row.prompt_count === 0) status = 'eligible';
             else status = 'active';
         }
 
-        const enabled = process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED !== '1';
         const promptDue = Boolean(
             enabled
             && row
+            && !this.isActionInFlight(row.user_id)
             && eligible
             && !optedOut
             && !selfReported
-            && row.prompt_count < MAX_AUTOMATIC_PROMPTS
-            && row.next_prompt_at !== null
-            && now >= row.next_prompt_at
-            && (row.suppression_until === null || now >= row.suppression_until),
+            && (
+                promptActive
+                || (
+                    row.prompt_count < MAX_AUTOMATIC_PROMPTS
+                    && row.next_prompt_at !== null
+                    && now >= row.next_prompt_at
+                    && (row.suppression_until === null || now >= row.suppression_until)
+                )
+            ),
         );
 
         return {
@@ -286,6 +337,9 @@ export class CommunitySupportService {
             eligibleAt: row?.eligible_at ?? null,
             status,
             promptCount: row?.prompt_count ?? 0,
+            displayCount: row?.prompt_count ?? 0,
+            promptActive,
+            promptId: promptActive ? row?.prompt_id ?? null : null,
             promptDue,
             lastPromptAt: row?.last_prompt_at ?? null,
             nextPromptAt: row?.next_prompt_at ?? null,

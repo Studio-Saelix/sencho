@@ -1636,6 +1636,8 @@ export interface CommunitySupportStateRow {
     campaign_id: string;
     eligible_at: number | null;
     prompt_count: number;
+    prompt_active: number;
+    prompt_id: string | null;
     last_prompt_at: number | null;
     next_prompt_at: number | null;
     status: CommunitySupportStatus;
@@ -1669,6 +1671,8 @@ export type CommunitySupportStatePatch = Partial<Pick<
     | 'campaign_id'
     | 'eligible_at'
     | 'prompt_count'
+    | 'prompt_active'
+    | 'prompt_id'
     | 'last_prompt_at'
     | 'next_prompt_at'
     | 'status'
@@ -1761,6 +1765,7 @@ export class DatabaseService {
         this.migrateNodeBootstrapTrustHostCase();
         this.migratePublicExposure();
         this.migrateSealedSecrets();
+        this.migrateCommunitySupportPromptIdentity();
 
         // Reset the cache once at end of constructor in case any migration
         // populated it via getGlobalSettings() and a subsequent migration
@@ -1875,6 +1880,17 @@ export class DatabaseService {
         this.tryAddColumn('node_sealing_keys', 'pinned_confidential', 'INTEGER NOT NULL DEFAULT 0');
         this.tryAddColumn('node_sealing_keys', 'confirmed_by', 'TEXT');
         this.tryAddColumn('node_sealing_keys', 'confirmed_at', 'INTEGER');
+    }
+
+    /**
+     * Prompt display identity. The campaign's budget is spent on a display, not
+     * on a deferral, so the state needs an active flag and the stable id of the
+     * prompt currently on screen. Additive: rows created before this migration
+     * are not active and can become due again from their next_prompt_at.
+     */
+    private migrateCommunitySupportPromptIdentity(): void {
+        this.tryAddColumn('community_support_state', 'prompt_active', 'INTEGER NOT NULL DEFAULT 0');
+        this.tryAddColumn('community_support_state', 'prompt_id', 'TEXT');
     }
 
     /**
@@ -2484,6 +2500,8 @@ export class DatabaseService {
         campaign_id TEXT NOT NULL,
         eligible_at INTEGER,
         prompt_count INTEGER NOT NULL DEFAULT 0,
+        prompt_active INTEGER NOT NULL DEFAULT 0,
+        prompt_id TEXT,
         last_prompt_at INTEGER,
         next_prompt_at INTEGER,
         status TEXT NOT NULL DEFAULT 'eligible'
@@ -11955,8 +11973,9 @@ stmt.run('gitops_schema_version', '1');
 
     public getCommunitySupportState(userId: number): CommunitySupportStateRow | undefined {
         return this.db.prepare(
-            `SELECT user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
-                    suppression_until, opted_out_at, self_reported_at, revision, updated_at
+            `SELECT user_id, campaign_id, eligible_at, prompt_count, prompt_active, prompt_id,
+                    last_prompt_at, next_prompt_at, status, suppression_until, opted_out_at,
+                    self_reported_at, revision, updated_at
              FROM community_support_state WHERE user_id = ?`,
         ).get(userId) as CommunitySupportStateRow | undefined;
     }
@@ -11973,9 +11992,10 @@ stmt.run('gitops_schema_version', '1');
             if (!existing) {
                 this.db.prepare(
                     `INSERT INTO community_support_state
-                        (user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
-                         suppression_until, opted_out_at, self_reported_at, revision, updated_at)
-                     VALUES (?, ?, ?, 0, NULL, ?, 'eligible', NULL, NULL, NULL, 1, ?)`,
+                        (user_id, campaign_id, eligible_at, prompt_count, prompt_active, prompt_id,
+                         last_prompt_at, next_prompt_at, status, suppression_until, opted_out_at,
+                         self_reported_at, revision, updated_at)
+                     VALUES (?, ?, ?, 0, 0, NULL, NULL, ?, 'eligible', NULL, NULL, NULL, 1, ?)`,
                 ).run(userId, campaignId, now, now, now);
                 return;
             }
@@ -11991,6 +12011,59 @@ stmt.run('gitops_schema_version', '1');
         // The row is created or updated in the same transaction, so a re-read is
         // always present here.
         return this.getCommunitySupportState(userId)!;
+    }
+
+    /**
+     * Reserve one prompt display in a single conditional UPDATE. The condition
+     * is the whole "a display is due" rule, so simultaneous mounts cannot both
+     * increment: SQLite re-evaluates the WHERE under the write lock, and the
+     * loser sees prompt_active = 1 or a next_prompt_at in the future.
+     *
+     * Returns true when this call reserved the display.
+     */
+    public reserveCommunitySupportPrompt(userId: number, campaignId: string, now: number): boolean {
+        const result = this.db.prepare(
+            `UPDATE community_support_state
+             SET prompt_count = prompt_count + 1,
+                 prompt_active = 1,
+                 prompt_id = ? || ':' || CAST(eligible_at AS TEXT) || ':' || CAST(prompt_count + 1 AS TEXT),
+                 last_prompt_at = ?,
+                 next_prompt_at = NULL,
+                 suppression_until = NULL,
+                 status = 'active',
+                 revision = revision + 1,
+                 updated_at = ?
+             WHERE user_id = ?
+               AND prompt_active = 0
+               AND eligible_at IS NOT NULL
+               AND opted_out_at IS NULL
+               AND self_reported_at IS NULL
+               AND prompt_count < 3
+               AND next_prompt_at IS NOT NULL
+               AND next_prompt_at <= ?
+               AND (suppression_until IS NULL OR suppression_until <= ?)`,
+        ).run(campaignId, now, now, userId, now, now);
+        return result.changes > 0;
+    }
+
+    /**
+     * Persist a preference chosen before any value action made the user
+     * eligible. It creates the row with `eligible_at` NULL, so a later
+     * eligibility evaluation can see the preference and must not re-arm it.
+     */
+    public insertCommunitySupportPreferenceState(
+        userId: number,
+        campaignId: string,
+        status: 'opted_out' | 'suppressed',
+        now: number,
+    ): void {
+        this.db.prepare(
+            `INSERT OR IGNORE INTO community_support_state
+                (user_id, campaign_id, eligible_at, prompt_count, prompt_active, prompt_id,
+                 last_prompt_at, next_prompt_at, status, suppression_until, opted_out_at,
+                 self_reported_at, revision, updated_at)
+             VALUES (?, ?, NULL, 0, 0, NULL, NULL, NULL, ?, NULL, ?, ?, 1, ?)`,
+        ).run(userId, campaignId, status, status === 'opted_out' ? now : null, status === 'suppressed' ? now : null, now);
     }
 
     /** Insert a deduped campaign action. Returns true only when this call inserted a new row. */
@@ -12042,6 +12115,8 @@ stmt.run('gitops_schema_version', '1');
             campaign_id: 'campaign_id',
             eligible_at: 'eligible_at',
             prompt_count: 'prompt_count',
+            prompt_active: 'prompt_active',
+            prompt_id: 'prompt_id',
             last_prompt_at: 'last_prompt_at',
             next_prompt_at: 'next_prompt_at',
             status: 'status',

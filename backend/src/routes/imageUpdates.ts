@@ -28,6 +28,7 @@ import { FileSystemService } from '../services/FileSystemService';
 import { authMiddleware } from '../middleware/auth';
 import { checkPermission, requirePermission, type PermissionAction } from '../middleware/permissions';
 import { buildPolicyGateOptions } from '../helpers/policyGate';
+import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import { FLEET_UPDATE_CACHE_KEY, invalidateFleetUpdateCache } from '../helpers/fleetUpdateCache';
 import { isValidStackName } from '../utils/validation';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -737,6 +738,7 @@ autoUpdateRouter.post('/execute', authMiddleware, async (req: Request, res: Resp
           res.status(503).json({ error: result.result });
           return;
         }
+        if (result.applied) markCommunitySupportMilestone(res, 'update');
         res.json({ result: result.result });
       } catch (error) {
         if (error !== denied) throw error;
@@ -762,6 +764,7 @@ autoUpdateRouter.post('/execute', authMiddleware, async (req: Request, res: Resp
     const docker = DockerController.getInstance(req.nodeId);
     const imageUpdateService = ImageUpdateService.getInstance();
     const results: string[] = [];
+    let appliedAny = false;
 
     for (const stackName of stackNames) {
       try {
@@ -806,6 +809,7 @@ autoUpdateRouter.post('/execute', authMiddleware, async (req: Request, res: Resp
           // a remote node carries `scheduled` through the checked request instead.
           trigger: 'automatic',
         });
+        if (applied.applied) appliedAny = true;
         results.push(applied.applied ? `${applied.message}${alsoPullsNote(gate)}` : applied.message);
       } catch (e) {
         const msg = getErrorMessage(e, String(e));
@@ -819,6 +823,7 @@ autoUpdateRouter.post('/execute', authMiddleware, async (req: Request, res: Resp
     }
 
     invalidateFleetUpdateCache();
+    if (appliedAny) markCommunitySupportMilestone(res, 'update');
     res.json({ result: results.join('\n') });
   } catch (error) {
     const msg = getErrorMessage(error, 'Auto-update execution failed');

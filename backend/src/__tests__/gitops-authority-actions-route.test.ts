@@ -364,6 +364,8 @@ beforeEach(() => {
   GitOpsStore.resetForTests();
   GitOpsTransitions.resetForTests();
   setRegistryReadinessDepsForTests(registryReadyTestDeps());
+  DatabaseService.getInstance().getDb().prepare('DELETE FROM community_support_state').run();
+  DatabaseService.getInstance().getDb().prepare('DELETE FROM community_support_actions').run();
 });
 
 afterEach(async () => {
@@ -1659,6 +1661,12 @@ describe('POST /api/gitops/applications/:id/rollout/authorize', () => {
     // configured snapshot, and this one must not claim one.
     expect(approval.policy_provenance_json).toBeNull();
     expect(store.getRolloutGeneration(row.rollout_generation_id!)?.provenance).toBe('rollout_authorization');
+
+    const adminId = DatabaseService.getInstance().getUserByUsername('testadmin')!.id;
+    const milestone = DatabaseService.getInstance().getDb().prepare(
+      "SELECT kind FROM community_support_actions WHERE user_id = ? AND kind = 'gitops'",
+    ).get(adminId);
+    expect(milestone).toBeTruthy();
   });
 
   it('refuses when placement approval is missing', async () => {
@@ -1717,6 +1725,12 @@ describe('POST /api/gitops/applications/:id/rollout/authorize', () => {
     holdBlockedRolloutDispatch(seeded.applicationId, { reason: 'a different reason', holdable: true });
     expect(GitOpsStore.getInstance().getApplication(seeded.applicationId)!.pause_reason)
       .toBe('Deploy to node 2 failed: registry unreachable.');
+
+    const adminId = DatabaseService.getInstance().getUserByUsername('testadmin')!.id;
+    const milestone = DatabaseService.getInstance().getDb().prepare(
+      "SELECT kind FROM community_support_actions WHERE user_id = ? AND kind = 'gitops'",
+    ).get(adminId);
+    expect(milestone).toBeUndefined();
   });
 
   it('does not hold a transient dispatch refusal such as lock contention', async () => {

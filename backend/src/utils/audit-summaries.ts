@@ -79,6 +79,7 @@ export const AUDIT_ROUTE_SUMMARIES: Record<string, string> = {
 
   // Community Support campaign (per-user, browser-first). Summaries never
   // claim a confirmed star.
+  'POST /community-support/shown': 'Displayed the Community Support prompt',
   'POST /community-support/later': 'Deferred the Community Support prompt',
   'POST /community-support/dismiss': 'Dismissed the Community Support prompt',
   'POST /community-support/opt-out': 'Opted out of the Community Support campaign',

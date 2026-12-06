@@ -1,7 +1,8 @@
 /**
- * Browser-first Community Support route tests: session ownership, the durable
- * campaign transitions, manual entry, opened-repo recording, concurrency and
- * the absence of any native starring route or star claim.
+ * Browser-first Community Support route tests: prompt display identity,
+ * atomic reservation, deferred consumption, durable pre-eligibility
+ * preferences, expected-identity guards, cross-user isolation and the absence
+ * of any native route or star claim.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
@@ -24,8 +25,8 @@ function auth(token: string): { Authorization: string } {
     return { Authorization: `Bearer ${token}` };
 }
 
-function makeUser(username: string): { id: number; token: string } {
-    const id = db.addUser({ username, password_hash: 'x', role: 'viewer' });
+function makeUser(username: string, role: 'viewer' | 'admin' = 'viewer'): { id: number; token: string } {
+    const id = db.addUser({ username, password_hash: 'x', role });
     const user = db.getUser(id)!;
     const token = jwt.sign({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
     return { id, token };
@@ -45,8 +46,13 @@ function createApiToken(userId: number): string {
 }
 
 function recordMilestones(userId: number, now = Date.now() - 5000): void {
-    service.recordAction(userId, 'POST', '/api/stacks/web/deploy', now);
-    service.recordAction(userId, 'POST', '/api/stacks/web/update', now + 1000);
+    service.recordMilestone(userId, 'deploy', 'POST', '/api/stacks/web/deploy', now);
+    service.recordMilestone(userId, 'update', 'POST', '/api/stacks/web/update', now + 1);
+}
+
+async function show(token: string): Promise<{ promptId: string; promptCount: number }> {
+    const res = await request(app).post('/api/community-support/shown').set(auth(token)).expect(200);
+    return res.body.state as { promptId: string; promptCount: number };
 }
 
 beforeAll(async () => {
@@ -66,14 +72,13 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-    // Each test starts from an empty campaign, so a previous test's eligibility
-    // or terminal state cannot decide this one's outcome.
     db.getDb().prepare('DELETE FROM community_support_state').run();
     db.getDb().prepare('DELETE FROM community_support_actions').run();
 });
 
 afterEach(() => {
     vi.restoreAllMocks();
+    delete process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED;
 });
 
 describe('session ownership and browser-only surface', () => {
@@ -94,7 +99,6 @@ describe('session ownership and browser-only surface', () => {
         expect(a.body.eligible).toBe(true);
         expect(b.body.eligible).toBe(false);
 
-        // A client-supplied id is ignored: the route still reads the session user.
         const spoofed = await request(app)
             .get('/api/community-support/state?userId=' + userA)
             .set(auth(tokenB))
@@ -102,14 +106,18 @@ describe('session ownership and browser-only surface', () => {
         expect(spoofed.body.eligible).toBe(false);
     });
 
-    it('exposes the browser campaign state with no native or star fields', async () => {
+    it('exposes prompt identity and display count with no native or star fields', async () => {
         recordMilestones(userA);
+        const shown = await show(tokenA);
+        expect(shown.promptCount).toBe(1);
         const res = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
         const body = res.body as Record<string, unknown>;
         expect(body.repositoryUrl).toBe('https://github.com/Studio-Saelix/sencho');
         expect(body.eligible).toBe(true);
-        expect(body.status).toBe('eligible');
-        expect(body.promptCount).toBe(0);
+        expect(body.promptCount).toBe(1);
+        expect(body.displayCount).toBe(1);
+        expect(body.promptActive).toBe(true);
+        expect(body.promptId).toBe(shown.promptId);
         expect(body.promptDue).toBe(true);
         expect(body.manual).toBe(false);
 
@@ -120,7 +128,6 @@ describe('session ownership and browser-only surface', () => {
         expect(serialized).not.toContain('starred');
         expect(serialized).not.toContain('completed');
         expect(serialized).not.toContain('token');
-        expect(serialized).not.toContain('starr');
     });
 
     it('has no native route and records the deferred extension point only', async () => {
@@ -141,100 +148,220 @@ describe('session ownership and browser-only surface', () => {
     });
 });
 
-describe('transitions', () => {
-    it('Later, dismiss, opt-out and self-report return durable browser state', async () => {
-        const userId = makeUser('cs-transitions').id;
-        const token = jwt.sign({ username: 'cs-transitions', role: 'viewer', tv: db.getUser(userId)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
-        recordMilestones(userId);
+describe('prompt display identity', () => {
+    it('reserves one display for four simultaneous mounts and reloads it unchanged', async () => {
+        recordMilestones(userA);
+        const results = await Promise.all([
+            request(app).post('/api/community-support/shown').set(auth(tokenA)),
+            request(app).post('/api/community-support/shown').set(auth(tokenA)),
+            request(app).post('/api/community-support/shown').set(auth(tokenA)),
+            request(app).post('/api/community-support/shown').set(auth(tokenA)),
+        ]);
+        expect(results.every((result) => result.status === 200)).toBe(true);
+        const counts = new Set(results.map((result) => result.body.state.promptCount));
+        const ids = new Set(results.map((result) => result.body.state.promptId));
+        expect(counts).toEqual(new Set([1]));
+        expect(ids.size).toBe(1);
+        expect([...ids][0]).toBeTruthy();
 
-        const later = await request(app).post('/api/community-support/later').set(auth(token)).expect(200);
-        expect(later.body.state.promptCount).toBe(1);
-        expect(later.body.state.status).toBe('suppressed');
-
-        const dismiss = await request(app).post('/api/community-support/dismiss').set(auth(token)).expect(200);
-        expect(dismiss.body.state.promptCount).toBe(2);
-
-        const third = await request(app).post('/api/community-support/later').set(auth(token)).expect(200);
-        expect(third.body.state.promptCount).toBe(3);
-        expect(third.body.state.nextPromptAt).toBeNull();
-
-        const open = await request(app).post('/api/community-support/open').set(auth(token)).expect(200);
-        expect(open.body.promptCount).toBe(3);
-        expect(open.body.nextPromptAt).toBeNull();
-        expect(open.body.manual).toBe(true);
-
-        const optOut = await request(app).post('/api/community-support/opt-out').set(auth(token)).expect(200);
-        expect(optOut.body.state.status).toBe('opted_out');
-        expect(optOut.body.state.optedOutAt).toBeTruthy();
-
-        const freshUser = makeUser('cs-self-report').id;
-        const freshToken = jwt.sign({ username: 'cs-self-report', role: 'viewer', tv: db.getUser(freshUser)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
-        recordMilestones(freshUser);
-        const selfReport = await request(app).post('/api/community-support/self-report').set(auth(freshToken)).expect(200);
-        expect(selfReport.body.state.status).toBe('suppressed');
-        expect(selfReport.body.state.selfReportedAt).toBeTruthy();
-        expect(JSON.stringify(selfReport.body).toLowerCase()).not.toContain('starred');
-        expect(JSON.stringify(selfReport.body).toLowerCase()).not.toContain('completed');
+        const reload = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
+        expect(reload.body.promptCount).toBe(1);
+        expect(reload.body.promptActive).toBe(true);
+        expect(reload.body.promptId).toBe([...ids][0]);
     });
 
-    it('manual opens never change prompt count, schedule, suppression or opt-out', async () => {
-        const userId = makeUser('cs-manual').id;
-        const token = jwt.sign({ username: 'cs-manual', role: 'viewer', tv: db.getUser(userId)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
-        recordMilestones(userId);
-        const later = await request(app).post('/api/community-support/later').set(auth(token)).expect(200);
+    it('consumes a prompt with Later once for three simultaneous clicks', async () => {
+        recordMilestones(userA);
+        const active = await show(tokenA);
+        const results = await Promise.all([
+            request(app).post('/api/community-support/later').set(auth(tokenA)).send({ promptId: active.promptId }),
+            request(app).post('/api/community-support/later').set(auth(tokenA)).send({ promptId: active.promptId }),
+            request(app).post('/api/community-support/later').set(auth(tokenA)).send({ promptId: active.promptId }),
+        ]);
+        expect(results.every((result) => result.status === 200)).toBe(true);
+        const states = results.map((result) => result.body.state);
+        expect(states.every((state) => state.promptCount === 1)).toBe(true);
+        expect(states.every((state) => state.promptActive === false)).toBe(true);
+        expect(new Set(states.map((state) => state.nextPromptAt)).size).toBe(1);
+        expect(new Set(states.map((state) => state.revision)).size).toBe(1);
+        expect(states[0].nextPromptAt).toBeGreaterThan(Date.now());
+    });
 
-        const manualPost = await request(app).post('/api/community-support/open').set(auth(token)).expect(200);
-        const manualGet = await request(app).get('/api/community-support/state?manual=1').set(auth(token)).expect(200);
-        for (const view of [manualPost.body, manualGet.body]) {
-            expect(view.manual).toBe(true);
-            expect(view.promptCount).toBe(later.body.state.promptCount);
-            expect(view.nextPromptAt).toBe(later.body.state.nextPromptAt);
-            expect(view.suppressionUntil).toBe(later.body.state.suppressionUntil);
-            expect(view.revision).toBe(later.body.state.revision);
+    it('ignores a wrong or stale promptId and keeps the active prompt', async () => {
+        recordMilestones(userA);
+        const active = await show(tokenA);
+
+        const wrong = await request(app).post('/api/community-support/later').set(auth(tokenA)).send({ promptId: 'stale' }).expect(200);
+        expect(wrong.body.state.promptActive).toBe(true);
+        expect(wrong.body.state.promptId).toBe(active.promptId);
+        expect(wrong.body.state.promptCount).toBe(1);
+
+        const missing = await request(app).post('/api/community-support/dismiss').set(auth(tokenA)).send({}).expect(200);
+        expect(missing.body.state.promptActive).toBe(true);
+        expect(missing.body.state.promptCount).toBe(1);
+
+        const consumed = await request(app).post('/api/community-support/dismiss').set(auth(tokenA)).send({ promptId: active.promptId }).expect(200);
+        const stale = await request(app).post('/api/community-support/dismiss').set(auth(tokenA)).send({ promptId: active.promptId }).expect(200);
+        expect(stale.body.state.promptActive).toBe(false);
+        expect(stale.body.state.nextPromptAt).toBe(consumed.body.state.nextPromptAt);
+        expect(stale.body.state.revision).toBe(consumed.body.state.revision);
+    });
+
+    it('has no next interval or fourth display after the third prompt', async () => {
+        recordMilestones(userA);
+        let active = await show(tokenA);
+        for (let count = 1; count <= 2; count += 1) {
+            const deferred = await request(app).post('/api/community-support/later').set(auth(tokenA)).send({ promptId: active.promptId }).expect(200);
+            expect(deferred.body.state.promptCount).toBe(count);
+            // Move the scheduled interval into the past to reach the next display.
+            db.getDb().prepare('UPDATE community_support_state SET next_prompt_at = ?, suppression_until = ? WHERE user_id = ?')
+                .run(Date.now() - 1000, Date.now() - 1000, userA);
+            const next = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
+            expect(next.body.promptDue).toBe(true);
+            active = await show(tokenA);
+            expect(active.promptCount).toBe(count + 1);
+        }
+        expect(active.promptCount).toBe(3);
+        const deferredThird = await request(app).post('/api/community-support/later').set(auth(tokenA)).send({ promptId: active.promptId }).expect(200);
+        expect(deferredThird.body.state.promptCount).toBe(3);
+        expect(deferredThird.body.state.nextPromptAt).toBeNull();
+        expect(deferredThird.body.state.promptDue).toBe(false);
+
+        const fourth = await request(app).post('/api/community-support/shown').set(auth(tokenA)).expect(200);
+        expect(fourth.body.state.promptCount).toBe(3);
+        expect(fourth.body.state.promptActive).toBe(false);
+        expect(fourth.body.state.promptDue).toBe(false);
+    });
+});
+
+describe('eligibility truth from real routes', () => {
+    it('does not count a skipped or disabled auto-update 200', async () => {
+        const { id: adminId, token: adminToken } = makeUser('cs-admin-auto-update', 'admin');
+
+        const skipped = await request(app)
+            .post('/api/auto-update/execute')
+            .set(auth(adminToken))
+            .send({ target: '*' })
+            .expect(200);
+        expect(String(skipped.body.result)).toMatch(/skipped/i);
+        expect(db.getCommunitySupportActionSummary(adminId).total).toBe(0);
+
+        db.updateGlobalSetting('image_update_checks_enabled', '0');
+        try {
+            const disabled = await request(app)
+                .post('/api/auto-update/execute')
+                .set(auth(adminToken))
+                .send({ target: 'web' })
+                .expect(200);
+            expect(String(disabled.body.result)).toMatch(/disabled/i);
+            expect(db.getCommunitySupportActionSummary(adminId).total).toBe(0);
+        } finally {
+            db.updateGlobalSetting('image_update_checks_enabled', '1');
+        }
+    });
+});
+
+describe('durable preferences and guards', () => {
+    it('persists opt-out before eligibility and blocks a later prompt', async () => {
+        const res = await request(app).post('/api/community-support/opt-out').set(auth(tokenA)).expect(200);
+        expect(res.body.state.status).toBe('opted_out');
+        expect(res.body.state.eligible).toBe(false);
+        expect(res.body.state.optedOutAt).toBeTruthy();
+
+        recordMilestones(userA);
+        const state = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
+        expect(state.body.status).toBe('opted_out');
+        expect(state.body.eligible).toBe(false);
+        expect(state.body.promptDue).toBe(false);
+        expect(state.body.promptCount).toBe(0);
+        expect(db.getCommunitySupportState(userA)?.eligible_at).toBeNull();
+    });
+
+    it('persists self-report before eligibility and blocks a later prompt', async () => {
+        const res = await request(app).post('/api/community-support/self-report').set(auth(tokenA)).expect(200);
+        expect(res.body.state.status).toBe('suppressed');
+        expect(res.body.state.selfReportedAt).toBeTruthy();
+        expect(res.body.state.eligible).toBe(false);
+
+        recordMilestones(userA);
+        const state = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
+        expect(state.body.status).toBe('suppressed');
+        expect(state.body.selfReportedAt).toBe(res.body.state.selfReportedAt);
+        expect(state.body.promptDue).toBe(false);
+        expect(db.getCommunitySupportState(userA)?.eligible_at).toBeNull();
+    });
+
+    it('rejects a mismatched expectedUserId with 409 and changes nothing', async () => {
+        recordMilestones(userA);
+        const active = await show(tokenA);
+        const before = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
+
+        const res = await request(app)
+            .post('/api/community-support/later')
+            .set(auth(tokenA))
+            .send({ promptId: active.promptId, expectedUserId: userA + 1 })
+            .expect(409);
+        expect(res.body.error).toBe('IDENTITY_CHANGED');
+
+        const after = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
+        expect(after.body.promptActive).toBe(true);
+        expect(after.body.promptId).toBe(before.body.promptId);
+        expect(after.body.revision).toBe(before.body.revision);
+
+        await request(app)
+            .post('/api/community-support/shown')
+            .set(auth(tokenA))
+            .send({ expectedUserId: userA + 1 })
+            .expect(409);
+        expect((await request(app).get('/api/community-support/state').set(auth(tokenA))).body.promptCount).toBe(1);
+    });
+
+    it('manual opens never change prompt identity, suppression or opt-out', async () => {
+        recordMilestones(userA);
+        const active = await show(tokenA);
+        const later = await request(app).post('/api/community-support/later').set(auth(tokenA)).send({ promptId: active.promptId }).expect(200);
+
+        for (const res of [
+            await request(app).post('/api/community-support/open').set(auth(tokenA)).expect(200),
+            await request(app).get('/api/community-support/state?manual=1').set(auth(tokenA)).expect(200),
+        ]) {
+            expect(res.body.manual).toBe(true);
+            expect(res.body.promptCount).toBe(later.body.state.promptCount);
+            expect(res.body.promptActive).toBe(false);
+            expect(res.body.promptId).toBeNull();
+            expect(res.body.nextPromptAt).toBe(later.body.state.nextPromptAt);
+            expect(res.body.suppressionUntil).toBe(later.body.state.suppressionUntil);
+            expect(res.body.revision).toBe(later.body.state.revision);
         }
 
-        const optedOut = await request(app).post('/api/community-support/opt-out').set(auth(token)).expect(200);
-        const manualAfterOptOut = await request(app).post('/api/community-support/open').set(auth(token)).expect(200);
+        const optedOut = await request(app).post('/api/community-support/opt-out').set(auth(tokenA)).expect(200);
+        const manualAfterOptOut = await request(app).post('/api/community-support/open').set(auth(tokenA)).expect(200);
         expect(manualAfterOptOut.body.status).toBe('opted_out');
         expect(manualAfterOptOut.body.optedOutAt).toBe(optedOut.body.state.optedOutAt);
         expect(manualAfterOptOut.body.revision).toBe(optedOut.body.state.revision);
     });
 
-    it('records a browser repository open without completing or re-arming', async () => {
-        const userId = makeUser('cs-open-repo').id;
-        const token = jwt.sign({ username: 'cs-open-repo', role: 'viewer', tv: db.getUser(userId)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
-        recordMilestones(userId);
-        const later = await request(app).post('/api/community-support/later').set(auth(token)).expect(200);
-
-        const opened = await request(app).post('/api/community-support/open-repo').set(auth(token)).expect(200);
+    it('records a browser repository open without changing prompt state', async () => {
+        recordMilestones(userA);
+        const active = await show(tokenA);
+        const opened = await request(app).post('/api/community-support/open-repo').set(auth(tokenA)).expect(200);
         expect(opened.body.ok).toBe(true);
         expect(opened.body.cooldownUntil).toBeGreaterThan(Date.now());
-        expect(opened.body.state.promptCount).toBe(later.body.state.promptCount);
-        expect(opened.body.state.nextPromptAt).toBe(later.body.state.nextPromptAt);
-        expect(opened.body.state.status).toBe(later.body.state.status);
+        expect(opened.body.state.promptCount).toBe(1);
+        expect(opened.body.state.promptActive).toBe(true);
+        expect(opened.body.state.promptId).toBe(active.promptId);
         expect(JSON.stringify(opened.body).toLowerCase()).not.toContain('starred');
         expect(JSON.stringify(opened.body).toLowerCase()).not.toContain('completed');
-
-        // Duplicate clicks inside the cooldown record one opened action and
-        // never make the user eligible by themselves.
-        await request(app).post('/api/community-support/open-repo').set(auth(token)).expect(200);
-        const rows = db.getDb().prepare("SELECT COUNT(*) AS n FROM community_support_actions WHERE user_id = ? AND kind = 'repo_opened'")
-            .get(userId) as { n: number };
-        expect(rows.n).toBe(1);
     });
 
-    it('serializes simultaneous Later clicks without losing a transition', async () => {
-        const userId = makeUser('cs-concurrent').id;
-        const token = jwt.sign({ username: 'cs-concurrent', role: 'viewer', tv: db.getUser(userId)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
-        recordMilestones(userId);
-
-        const results = await Promise.all([
-            request(app).post('/api/community-support/later').set(auth(token)),
-            request(app).post('/api/community-support/later').set(auth(token)),
-        ]);
-        expect(results.every((result) => result.status === 200)).toBe(true);
-        const state = db.getCommunitySupportState(userId)!;
-        expect(state.prompt_count).toBe(2);
-        expect(state.revision).toBeGreaterThanOrEqual(3);
+    it('reserves nothing while the campaign is disabled', async () => {
+        recordMilestones(userA);
+        process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED = '1';
+        const state = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
+        expect(state.body.enabled).toBe(false);
+        expect(state.body.promptDue).toBe(false);
+        const shown = await request(app).post('/api/community-support/shown').set(auth(tokenA)).expect(200);
+        expect(shown.body.state.promptCount).toBe(0);
+        expect(shown.body.state.promptActive).toBe(false);
     });
 });

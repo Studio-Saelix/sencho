@@ -91,7 +91,7 @@ function checkedResult(value: unknown, stack: string): CheckedResult | null {
 
 /** Uses checked execution only when both machine contracts are live on the target. */
 export class AutoUpdateRemoteCoordinator {
-  async execute(input: RemoteAutoUpdateInput): Promise<{ handled: false } | { handled: true; result: string; failed?: boolean }> {
+  async execute(input: RemoteAutoUpdateInput): Promise<{ handled: false } | { handled: true; result: string; failed?: boolean; applied?: boolean }> {
     const meta = await NodeRegistry.getInstance().probeRemoteMeta(input.nodeId, AbortSignal.timeout(10_000));
     const nodeName = NodeRegistry.getInstance().getNode(input.nodeId)?.name ?? `node ${input.nodeId}`;
     // A node that did not answer is an unreachable failure, handled here rather
@@ -129,9 +129,10 @@ export class AutoUpdateRemoteCoordinator {
     const digestCandidates = detection
       && meta.meta.capabilities.includes(SENCHO_CHECKED_CANDIDATE_DIGEST_CAPABILITY);
     const results: string[] = [];
+    const appliedState = { applied: false };
     for (const stack of stacks) {
       try {
-        results.push(await this.executeStack(input, stack, detection, digestCandidates));
+        results.push(await this.executeStack(input, stack, detection, digestCandidates, appliedState));
       } catch (error) {
         console.error(
           `[AutoUpdateCoordinator] Remote stack update failed for ${sanitizeForLog(stack)}:`,
@@ -140,7 +141,11 @@ export class AutoUpdateRemoteCoordinator {
         results.push(`Stack "${stack}" failed: Remote automatic update did not complete.`);
       }
     }
-    return { handled: true, result: results.length ? results.join('\n') : 'No stacks found on node; skipped.' };
+    return {
+      handled: true,
+      result: results.length ? results.join('\n') : 'No stacks found on node; skipped.',
+      ...(appliedState.applied ? { applied: true } : {}),
+    };
   }
 
   /** The failure lines for a node that answered nothing: unreachable, never "too old". */
@@ -186,6 +191,7 @@ export class AutoUpdateRemoteCoordinator {
     stack: string,
     detection: boolean,
     digestCandidates: boolean,
+    appliedState: { applied: boolean },
   ): Promise<string> {
     // The target's own gate decides the candidate when its build can see one. A
     // build that cannot is a different decision, and it is the hub's to make:
@@ -233,6 +239,7 @@ export class AutoUpdateRemoteCoordinator {
       const verification = await awaitHubPostUpdateVerification({
         nodeId: input.nodeId, stack, targetResponse: { status: response.status, body: result }, caller: 'coordinator', transport: input.scanner,
       });
+      appliedState.applied = true;
       const message = `Stack "${stack}": updated (${prepared.images.join(', ')}).${prepared.alsoPulls}`;
       return verification.detail ? `${message} ${verification.detail}` : message;
     }

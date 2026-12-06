@@ -23,6 +23,31 @@ function resolveCampaignUser(req: Request, res: Response): number | null {
     return req.user.userId;
 }
 
+/**
+ * Optional expected-identity assertion on a mutation. A mismatching id is
+ * refused before any write, so a stale browser tab cannot act on the session
+ * that replaced it.
+ */
+function checkExpectedUser(req: Request, res: Response, userId: number): boolean {
+    const raw = (req.body ?? {}) as { expectedUserId?: unknown };
+    if (raw.expectedUserId === undefined) return true;
+    const expected = typeof raw.expectedUserId === 'number'
+        ? raw.expectedUserId
+        : typeof raw.expectedUserId === 'string' && raw.expectedUserId.trim() !== ''
+            ? Number(raw.expectedUserId)
+            : Number.NaN;
+    if (!Number.isInteger(expected) || expected !== userId) {
+        res.status(409).json({ error: 'IDENTITY_CHANGED' });
+        return false;
+    }
+    return true;
+}
+
+function promptIdFromBody(req: Request): string | null {
+    const raw = (req.body ?? {}) as { promptId?: unknown };
+    return typeof raw.promptId === 'string' && raw.promptId.length > 0 ? raw.promptId : null;
+}
+
 function readState(req: Request, res: Response, manual: boolean): void {
     const userId = resolveCampaignUser(req, res);
     if (userId === null) return;
@@ -51,11 +76,28 @@ communitySupportRouter.post('/open', (req: Request, res: Response): void => {
     readState(req, res, true);
 });
 
+/**
+ * Reserve the prompt display before rendering the card. Repeated mounts while
+ * a prompt is active return the same promptId and do not increment the count.
+ */
+communitySupportRouter.post('/shown', (req: Request, res: Response): void => {
+    const userId = resolveCampaignUser(req, res);
+    if (userId === null) return;
+    if (!checkExpectedUser(req, res, userId)) return;
+    try {
+        res.json({ ok: true, state: CommunitySupportService.getInstance().reservePrompt(userId) });
+    } catch (err) {
+        console.error('[CommunitySupport] Prompt display reservation failed:', getErrorMessage(err, 'unknown'));
+        res.status(500).json({ error: 'Failed to reserve the Community Support prompt' });
+    }
+});
+
 communitySupportRouter.post('/later', (req: Request, res: Response): void => {
     const userId = resolveCampaignUser(req, res);
     if (userId === null) return;
+    if (!checkExpectedUser(req, res, userId)) return;
     try {
-        res.json({ ok: true, state: CommunitySupportService.getInstance().deferPrompt(userId) });
+        res.json({ ok: true, state: CommunitySupportService.getInstance().deferPrompt(userId, promptIdFromBody(req)) });
     } catch (err) {
         console.error('[CommunitySupport] Later transition failed:', getErrorMessage(err, 'unknown'));
         res.status(500).json({ error: 'Failed to defer the Community Support prompt' });
@@ -65,8 +107,9 @@ communitySupportRouter.post('/later', (req: Request, res: Response): void => {
 communitySupportRouter.post('/dismiss', (req: Request, res: Response): void => {
     const userId = resolveCampaignUser(req, res);
     if (userId === null) return;
+    if (!checkExpectedUser(req, res, userId)) return;
     try {
-        res.json({ ok: true, state: CommunitySupportService.getInstance().deferPrompt(userId) });
+        res.json({ ok: true, state: CommunitySupportService.getInstance().deferPrompt(userId, promptIdFromBody(req)) });
     } catch (err) {
         console.error('[CommunitySupport] Dismiss transition failed:', getErrorMessage(err, 'unknown'));
         res.status(500).json({ error: 'Failed to dismiss the Community Support prompt' });
@@ -76,6 +119,7 @@ communitySupportRouter.post('/dismiss', (req: Request, res: Response): void => {
 communitySupportRouter.post('/opt-out', (req: Request, res: Response): void => {
     const userId = resolveCampaignUser(req, res);
     if (userId === null) return;
+    if (!checkExpectedUser(req, res, userId)) return;
     try {
         res.json({ ok: true, state: CommunitySupportService.getInstance().optOut(userId) });
     } catch (err) {
@@ -87,6 +131,7 @@ communitySupportRouter.post('/opt-out', (req: Request, res: Response): void => {
 communitySupportRouter.post('/self-report', (req: Request, res: Response): void => {
     const userId = resolveCampaignUser(req, res);
     if (userId === null) return;
+    if (!checkExpectedUser(req, res, userId)) return;
     try {
         res.json({ ok: true, state: CommunitySupportService.getInstance().selfReport(userId) });
     } catch (err) {
@@ -98,6 +143,7 @@ communitySupportRouter.post('/self-report', (req: Request, res: Response): void 
 communitySupportRouter.post('/open-repo', (req: Request, res: Response): void => {
     const userId = resolveCampaignUser(req, res);
     if (userId === null) return;
+    if (!checkExpectedUser(req, res, userId)) return;
     try {
         const result = CommunitySupportService.getInstance().recordRepoOpened(userId);
         res.json({ ok: true, cooldownUntil: result.cooldownUntil, state: result.state });
