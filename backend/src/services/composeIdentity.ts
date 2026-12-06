@@ -177,21 +177,28 @@ async function readProjectEnv(
   const env = new ComposeEnvFiles((name) => process.env[name]);
   const unknownResult = (): ProjectEnvRead => ({ env, unknown: true, explicitSelection: false, disabled: false });
 
-  // The disable flag is a Compose boolean, not JavaScript truthiness: `false`
-  // and `0` leave the `.env` enabled. An empty value counts as unset, and a
-  // spelling Compose's parser refuses stops the run, so identity is unknown.
-  let disabled = false;
-  const rawDisabled = process.env.COMPOSE_DISABLE_ENV_FILE;
-  if (rawDisabled !== undefined && rawDisabled !== '') {
-    const parsed = parseComposeBoolean(rawDisabled);
-    if (parsed === null) return unknownResult();
-    disabled = parsed;
-  }
-
+  // Selection comes first, as it does in Compose: an explicit `--env-file` or
+  // `COMPOSE_ENV_FILES` replaces the default project `.env`, so the disable
+  // flag that governs only that default input is neither read nor validated.
   const listedEnvFiles = process.env.COMPOSE_ENV_FILES
     ? splitComposeEnvFileList(process.env.COMPOSE_ENV_FILES)
     : [];
   const explicitSelection = selectedEnvFiles.length > 0 || listedEnvFiles.length > 0;
+
+  // Only the implicit default input consults the disable flag. It is a Compose
+  // boolean, not JavaScript truthiness: `false` and `0` leave the `.env`
+  // enabled, while a present empty value and any spelling Go's ParseBool
+  // refuses stops Compose, so identity is unknown rather than unset.
+  let disabled = false;
+  if (!explicitSelection) {
+    const rawDisabled = process.env.COMPOSE_DISABLE_ENV_FILE;
+    if (rawDisabled !== undefined) {
+      const parsed = parseComposeBoolean(rawDisabled);
+      if (parsed === null) return unknownResult();
+      disabled = parsed;
+    }
+  }
+
   const files = selectedEnvFiles.length > 0
     ? [...selectedEnvFiles]
     : (listedEnvFiles.length > 0

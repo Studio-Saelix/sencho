@@ -170,20 +170,39 @@ describe('readComposeProjectIdentity - COMPOSE_DISABLE_ENV_FILE', () => {
       .resolves.toEqual({ project: 'root-project', unknown: false });
   });
 
-  it.each(['', 'yes', 'enabled'])('treats %j as Compose does', async (value) => {
+  it.each(['', 'yes', 'enabled'])('reports unknown for a present %j, as Compose does', async (value) => {
     vi.stubEnv('COMPOSE_DISABLE_ENV_FILE', value);
     const dir = await fixture(TEST_STACK, {
       'compose.yaml': COMPOSE,
       '.env': 'COMPOSE_PROJECT_NAME=env-project\n',
     });
 
-    if (value === '') {
-      await expect(readComposeProjectIdentity(TEST_STACK, 1, dir))
-        .resolves.toEqual({ project: 'env-project', unknown: false });
-      return;
-    }
     await expect(readComposeProjectIdentity(TEST_STACK, 1, dir))
       .resolves.toEqual({ project: null, unknown: true });
+  });
+
+  it('does not validate the disable flag when --env-file selected the input', async () => {
+    vi.stubEnv('COMPOSE_DISABLE_ENV_FILE', 'yes');
+    envArgsRef.current = ['--env-file', 'chosen.env'];
+    const dir = await fixture(TEST_STACK, {
+      'compose.yaml': COMPOSE,
+      'chosen.env': 'COMPOSE_PROJECT_NAME=chosen-project\n',
+    });
+
+    await expect(readComposeProjectIdentity(TEST_STACK, 1, dir))
+      .resolves.toEqual({ project: 'chosen-project', unknown: false });
+  });
+
+  it('does not validate the disable flag when COMPOSE_ENV_FILES selected the input', async () => {
+    vi.stubEnv('COMPOSE_DISABLE_ENV_FILE', 'yes');
+    vi.stubEnv('COMPOSE_ENV_FILES', 'chosen.env');
+    const dir = await fixture(TEST_STACK, {
+      'compose.yaml': COMPOSE,
+      'chosen.env': 'COMPOSE_PROJECT_NAME=chosen-project\n',
+    });
+
+    await expect(readComposeProjectIdentity(TEST_STACK, 1, dir))
+      .resolves.toEqual({ project: 'chosen-project', unknown: false });
   });
 });
 
