@@ -665,6 +665,31 @@ describe('execution', () => {
     expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId))
       .toMatchObject({ staleSince: expect.any(Number) });
   });
+
+  it('skips the restic unlock when the repository lock is no longer ours', async () => {
+    const { repositoryId, fake } = seedPlan();
+    let open!: () => void;
+    fake.forgetGate = new Promise<void>((resolve) => { open = resolve; });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.useFakeTimers({ now: Date.now() });
+
+    const result = await admit(currentDigest());
+    // Another process released or fenced this run's lock while the forget was
+    // still running. Its restic helper now owns the repository, so clearing all
+    // restic locks would remove work this run no longer holds.
+    recoveryDbModule.recoveryDb()
+      .prepare("DELETE FROM recovery_locks WHERE scope = 'repository' AND resource_key = ?")
+      .run(repositoryId);
+    await vi.advanceTimersByTimeAsync(operations.LOCK_LEASE_TTL_MS / 4);
+    open();
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(fake.calls).toEqual(['forget', 'read']);
+    expect(fake.calls).not.toContain('unlock');
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    expect(warn.mock.calls.some(([format]) => String(format).includes('no longer owns'))).toBe(true);
+  });
 });
 
 describe('restart', () => {

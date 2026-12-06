@@ -2134,8 +2134,20 @@ export class RecoveryEngineService {
     const finishWithRestic = async (outcome: OperationFinish): Promise<void> => {
       // restic now takes its own lock. Any non-success ending after a helper ran
       // clears it while Sencho still holds the repository lock, so the next run
-      // is not blocked by a dead helper's lock.
-      if (resticRan) await this.clearResticLocks(operationId, repository);
+      // is not blocked by a dead helper's lock. A run that lost the lock no
+      // longer owns the repository: another process and its helper may own it
+      // now, and `unlock --remove-all` would remove that helper's lock.
+      if (resticRan) {
+        const lock = this.operations.getLock('repository', repository.id);
+        if (lock?.ownerOperationId === operationId) {
+          await this.clearResticLocks(operationId, repository);
+        } else {
+          console.warn(
+            '[Recovery] Retention run %s no longer owns the repository lock; skipping the restic unlock',
+            operationId,
+          );
+        }
+      }
       this.operations.finish(operationId, outcome);
     };
     const settleLeaseLost = async (): Promise<void> => {
