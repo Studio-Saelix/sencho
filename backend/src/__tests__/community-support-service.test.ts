@@ -295,16 +295,15 @@ describe('prompt state machine', () => {
         const state = service.selfReport(userId, now);
         expect(state.selfReportedAt).toBe(now);
         expect(state.status).toBe('suppressed');
-        expect(state.completedAt).toBeNull();
         expect(state.promptDue).toBe(false);
         expect(state.nextPromptAt).toBeNull();
-        // A star is never counted as a milestone or a verified completion.
+        // A later milestone never re-arms a self-reported campaign.
         record(userId, '/api/stacks/b/deploy', now + DAY);
         record(userId, '/api/stacks/b/update', now + DAY);
         const after = service.getState(userId, { now: now + DAY });
         expect(after.selfReportedAt).toBe(now);
         expect(after.promptDue).toBe(false);
-        expect(after.completedAt).toBeNull();
+        expect(after.nextPromptAt).toBeNull();
     });
 
     it('opt-out is permanent and survives new milestones', () => {
@@ -321,28 +320,6 @@ describe('prompt state machine', () => {
         expect(after.optedOutAt).toBe(now);
         expect(after.promptCount).toBe(state.promptCount);
         expect(after.promptDue).toBe(false);
-    });
-
-    it('completion is durable across new actions and never re-arms', () => {
-        const now = Date.UTC(2026, 0, 10, 10);
-        const userId = eligibleUser('prompt-complete', now);
-        const before = db.getCommunitySupportState(userId)!;
-        const completed = db.updateCommunitySupportState(userId, before.revision, {
-            status: 'completed',
-            completion_source: 'test',
-            completed_at: now,
-            next_prompt_at: null,
-            suppression_until: null,
-        }, now);
-        expect(completed).toBe(true);
-        service.deferPrompt(userId, now + 1000);
-        record(userId, '/api/stacks/b/deploy', now + DAY);
-        record(userId, '/api/stacks/b/update', now + DAY);
-        const after = service.getState(userId, { now: now + 2 * DAY });
-        expect(after.status).toBe('completed');
-        expect(after.completedAt).toBe(now);
-        expect(after.promptDue).toBe(false);
-        expect(after.nextPromptAt).toBeNull();
     });
 
     it('never advances prompt state or durable terminal state from a manual open', () => {
@@ -390,7 +367,7 @@ describe('prompt state machine', () => {
         expect(opened.state.status).toBe(before.status);
         expect(opened.state.promptCount).toBe(before.promptCount);
         expect(opened.state.nextPromptAt).toBe(before.nextPromptAt);
-        expect(opened.state.completedAt).toBeNull();
+        expect(opened.state.optedOutAt).toBeNull();
         // Duplicate clicks inside the cooldown record one action.
         service.recordRepoOpened(userId, now + 1000);
         const rows = db.getDb().prepare("SELECT COUNT(*) AS n FROM community_support_actions WHERE user_id = ? AND kind = 'repo_opened'")

@@ -1,13 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { authMiddleware } from '../middleware/auth';
 import { rejectApiTokenScope } from '../middleware/apiTokenScope';
-import {
-    CommunitySupportDeviceFlowError,
-    CommunitySupportDeviceFlowNotFoundError,
-    CommunitySupportGithubIdentityConflictError,
-    CommunitySupportNativeDisabledError,
-    CommunitySupportService,
-} from '../services/CommunitySupportService';
+import { CommunitySupportService } from '../services/CommunitySupportService';
 import { getErrorMessage } from '../utils/errors';
 
 const API_TOKEN_MESSAGE = 'Community Support campaign state cannot be managed by API tokens.';
@@ -29,11 +23,15 @@ function resolveCampaignUser(req: Request, res: Response): number | null {
     return req.user.userId;
 }
 
-function respondNativeDisabled(res: Response): void {
-    res.status(404).json({
-        error: 'Native GitHub starring is not configured on this instance. Use the browser repository link instead.',
-        code: 'NATIVE_DISABLED',
-    });
+function readState(req: Request, res: Response, manual: boolean): void {
+    const userId = resolveCampaignUser(req, res);
+    if (userId === null) return;
+    try {
+        res.json(CommunitySupportService.getInstance().getState(userId, { manual }));
+    } catch (err) {
+        console.error('[CommunitySupport] State read failed:', getErrorMessage(err, 'unknown'));
+        res.status(500).json({ error: 'Failed to read Community Support campaign state' });
+    }
 }
 
 export const communitySupportRouter = Router();
@@ -41,30 +39,16 @@ export const communitySupportRouter = Router();
 communitySupportRouter.use(authMiddleware);
 
 communitySupportRouter.get('/state', (req: Request, res: Response): void => {
-    const userId = resolveCampaignUser(req, res);
-    if (userId === null) return;
-    try {
-        const manual = req.query.manual === '1' || req.query.manual === 'true';
-        res.json(CommunitySupportService.getInstance().getState(userId, { manual }));
-    } catch (err) {
-        console.error('[CommunitySupport] State read failed:', getErrorMessage(err, 'unknown'));
-        res.status(500).json({ error: 'Failed to read Community Support campaign state' });
-    }
+    const manual = req.query.manual === '1' || req.query.manual === 'true';
+    readState(req, res, manual);
 });
 
 /**
  * Manual Settings entry. It returns the same state and never advances a prompt
- * count, next prompt, suppression, opt-out or completion.
+ * count, next prompt, suppression, opt-out or self-report.
  */
 communitySupportRouter.post('/open', (req: Request, res: Response): void => {
-    const userId = resolveCampaignUser(req, res);
-    if (userId === null) return;
-    try {
-        res.json(CommunitySupportService.getInstance().getState(userId, { manual: true }));
-    } catch (err) {
-        console.error('[CommunitySupport] Manual open failed:', getErrorMessage(err, 'unknown'));
-        res.status(500).json({ error: 'Failed to read Community Support campaign state' });
-    }
+    readState(req, res, true);
 });
 
 communitySupportRouter.post('/later', (req: Request, res: Response): void => {
@@ -120,79 +104,5 @@ communitySupportRouter.post('/open-repo', (req: Request, res: Response): void =>
     } catch (err) {
         console.error('[CommunitySupport] Repository open failed:', getErrorMessage(err, 'unknown'));
         res.status(500).json({ error: 'Failed to record the repository open' });
-    }
-});
-
-communitySupportRouter.post('/connect/device/start', async (req: Request, res: Response): Promise<void> => {
-    const userId = resolveCampaignUser(req, res);
-    if (userId === null) return;
-    try {
-        res.json(await CommunitySupportService.getInstance().startDeviceFlow(userId));
-    } catch (err) {
-        if (err instanceof CommunitySupportNativeDisabledError) {
-            respondNativeDisabled(res);
-            return;
-        }
-        if (err instanceof CommunitySupportDeviceFlowError) {
-            console.error('[CommunitySupport] Device authorization failed:', err.message);
-            res.status(502).json({ error: 'GitHub device authorization is unavailable right now.', code: 'GITHUB_UNAVAILABLE' });
-            return;
-        }
-        console.error('[CommunitySupport] Device authorization failed:', getErrorMessage(err, 'unknown'));
-        res.status(500).json({ error: 'Failed to start GitHub device authorization' });
-    }
-});
-
-communitySupportRouter.post('/connect/device/poll', async (req: Request, res: Response): Promise<void> => {
-    const userId = resolveCampaignUser(req, res);
-    if (userId === null) return;
-    const flowId = (req.body ?? {}).flowId;
-    if (typeof flowId !== 'string' || flowId.length === 0) {
-        res.status(400).json({ error: 'flowId is required' });
-        return;
-    }
-    try {
-        res.json(await CommunitySupportService.getInstance().pollDeviceFlow(userId, flowId));
-    } catch (err) {
-        if (err instanceof CommunitySupportNativeDisabledError) {
-            respondNativeDisabled(res);
-            return;
-        }
-        if (err instanceof CommunitySupportDeviceFlowNotFoundError) {
-            res.status(404).json({ error: err.message, code: err.code });
-            return;
-        }
-        if (err instanceof CommunitySupportGithubIdentityConflictError) {
-            res.status(409).json({ error: err.message, code: err.code });
-            return;
-        }
-        console.error('[CommunitySupport] Device authorization poll failed:', getErrorMessage(err, 'unknown'));
-        res.status(500).json({ error: 'Failed to poll GitHub device authorization' });
-    }
-});
-
-communitySupportRouter.post('/star', async (req: Request, res: Response): Promise<void> => {
-    const userId = resolveCampaignUser(req, res);
-    if (userId === null) return;
-    try {
-        res.json(await CommunitySupportService.getInstance().star(userId));
-    } catch (err) {
-        if (err instanceof CommunitySupportNativeDisabledError) {
-            respondNativeDisabled(res);
-            return;
-        }
-        console.error('[CommunitySupport] Star action failed:', getErrorMessage(err, 'unknown'));
-        res.status(500).json({ error: 'Failed to star the repository' });
-    }
-});
-
-communitySupportRouter.post('/check', async (req: Request, res: Response): Promise<void> => {
-    const userId = resolveCampaignUser(req, res);
-    if (userId === null) return;
-    try {
-        res.json(await CommunitySupportService.getInstance().check(userId));
-    } catch (err) {
-        console.error('[CommunitySupport] Star check failed:', getErrorMessage(err, 'unknown'));
-        res.status(500).json({ error: 'Failed to check the repository star' });
     }
 });

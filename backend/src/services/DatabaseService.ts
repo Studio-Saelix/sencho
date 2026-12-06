@@ -1627,7 +1627,7 @@ function toSealedSecretDeliveryRow(row: SealedSecretDeliveryDbRow): SealedSecret
     };
 }
 
-export type CommunitySupportStatus = 'eligible' | 'active' | 'suppressed' | 'completed' | 'opted_out';
+export type CommunitySupportStatus = 'eligible' | 'active' | 'suppressed' | 'opted_out';
 
 export type CommunitySupportMilestoneKind = 'deploy' | 'update' | 'recovery' | 'gitops' | 'fleet';
 
@@ -1640,23 +1640,10 @@ export interface CommunitySupportStateRow {
     next_prompt_at: number | null;
     status: CommunitySupportStatus;
     suppression_until: number | null;
-    completion_source: string | null;
-    completed_at: number | null;
     opted_out_at: number | null;
     self_reported_at: number | null;
     revision: number;
     updated_at: number;
-}
-
-export interface CommunitySupportGithubConnectionRow {
-    user_id: number;
-    github_user_id: number;
-    login: string;
-    access_token_encrypted: string | null;
-    token_expires_at: number | null;
-    connected_at: number;
-    verified_at: number;
-    status: string;
 }
 
 export interface CommunitySupportActionRow {
@@ -1686,8 +1673,6 @@ export type CommunitySupportStatePatch = Partial<Pick<
     | 'next_prompt_at'
     | 'status'
     | 'suppression_until'
-    | 'completion_source'
-    | 'completed_at'
     | 'opted_out_at'
     | 'self_reported_at'
 >>;
@@ -2502,25 +2487,12 @@ export class DatabaseService {
         last_prompt_at INTEGER,
         next_prompt_at INTEGER,
         status TEXT NOT NULL DEFAULT 'eligible'
-          CHECK (status IN ('eligible', 'active', 'suppressed', 'completed', 'opted_out')),
+          CHECK (status IN ('eligible', 'active', 'suppressed', 'opted_out')),
         suppression_until INTEGER,
-        completion_source TEXT,
-        completed_at INTEGER,
         opted_out_at INTEGER,
         self_reported_at INTEGER,
         revision INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS community_support_github_connections (
-        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-        github_user_id INTEGER NOT NULL UNIQUE,
-        login TEXT NOT NULL,
-        access_token_encrypted TEXT,
-        token_expires_at INTEGER,
-        connected_at INTEGER NOT NULL,
-        verified_at INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'connected'
       );
 
       CREATE TABLE IF NOT EXISTS community_support_actions (
@@ -8189,7 +8161,6 @@ stmt.run('gitops_schema_version', '1');
             this.deleteRoleAssignmentsByUser(id);
             this.db.prepare('DELETE FROM api_tokens WHERE user_id = ?').run(id);
             this.db.prepare('DELETE FROM community_support_state WHERE user_id = ?').run(id);
-            this.db.prepare('DELETE FROM community_support_github_connections WHERE user_id = ?').run(id);
             this.db.prepare('DELETE FROM community_support_actions WHERE user_id = ?').run(id);
             this.deleteUserMfa(id);
             this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
@@ -11985,8 +11956,7 @@ stmt.run('gitops_schema_version', '1');
     public getCommunitySupportState(userId: number): CommunitySupportStateRow | undefined {
         return this.db.prepare(
             `SELECT user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
-                    suppression_until, completion_source, completed_at, opted_out_at, self_reported_at,
-                    revision, updated_at
+                    suppression_until, opted_out_at, self_reported_at, revision, updated_at
              FROM community_support_state WHERE user_id = ?`,
         ).get(userId) as CommunitySupportStateRow | undefined;
     }
@@ -11994,8 +11964,8 @@ stmt.run('gitops_schema_version', '1');
     /**
      * Create the campaign row on first eligibility, or fill in `eligible_at` on a
      * row that exists without it. An existing live campaign is never reset: its
-     * prompt count, schedule, suppression, completion, self-report and opt-out
-     * are left untouched, so a later milestone cannot re-arm the campaign.
+     * prompt count, schedule, suppression, self-report and opt-out are left
+     * untouched, so a later milestone cannot re-arm the campaign.
      */
     public ensureCommunitySupportEligible(userId: number, campaignId: string, now: number): CommunitySupportStateRow {
         const write = this.db.transaction((): void => {
@@ -12004,15 +11974,12 @@ stmt.run('gitops_schema_version', '1');
                 this.db.prepare(
                     `INSERT INTO community_support_state
                         (user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
-                         suppression_until, completion_source, completed_at, opted_out_at, self_reported_at,
-                         revision, updated_at)
-                     VALUES (?, ?, ?, 0, NULL, ?, 'eligible', NULL, NULL, NULL, NULL, NULL, 1, ?)`,
+                         suppression_until, opted_out_at, self_reported_at, revision, updated_at)
+                     VALUES (?, ?, ?, 0, NULL, ?, 'eligible', NULL, NULL, NULL, 1, ?)`,
                 ).run(userId, campaignId, now, now, now);
                 return;
             }
-            const durable = existing.status === 'completed'
-                || existing.status === 'opted_out'
-                || existing.self_reported_at !== null;
+            const durable = existing.status === 'opted_out' || existing.self_reported_at !== null;
             if (existing.eligible_at !== null || durable) return;
             this.db.prepare(
                 `UPDATE community_support_state
@@ -12024,21 +11991,6 @@ stmt.run('gitops_schema_version', '1');
         // The row is created or updated in the same transaction, so a re-read is
         // always present here.
         return this.getCommunitySupportState(userId)!;
-    }
-
-    /**
-     * Record a verified completion even when no campaign row was created (the
-     * manual Settings entry can offer the native action before eligibility).
-     * This never sets `eligible_at`: a star is an outcome, not a milestone.
-     */
-    public insertCommunitySupportCompletedState(userId: number, campaignId: string, source: string, now: number): void {
-        this.db.prepare(
-            `INSERT OR IGNORE INTO community_support_state
-                (user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
-                 suppression_until, completion_source, completed_at, opted_out_at, self_reported_at,
-                 revision, updated_at)
-             VALUES (?, ?, NULL, 0, NULL, NULL, 'completed', NULL, ?, ?, NULL, NULL, 1, ?)`,
-        ).run(userId, campaignId, source, now, now);
     }
 
     /** Insert a deduped campaign action. Returns true only when this call inserted a new row. */
@@ -12094,8 +12046,6 @@ stmt.run('gitops_schema_version', '1');
             next_prompt_at: 'next_prompt_at',
             status: 'status',
             suppression_until: 'suppression_until',
-            completion_source: 'completion_source',
-            completed_at: 'completed_at',
             opted_out_at: 'opted_out_at',
             self_reported_at: 'self_reported_at',
         };
@@ -12116,64 +12066,4 @@ stmt.run('gitops_schema_version', '1');
         return result.changes > 0;
     }
 
-    public getCommunitySupportGithubConnection(userId: number): CommunitySupportGithubConnectionRow | undefined {
-        return this.db.prepare(
-            `SELECT user_id, github_user_id, login, access_token_encrypted, token_expires_at,
-                    connected_at, verified_at, status
-             FROM community_support_github_connections WHERE user_id = ?`,
-        ).get(userId) as CommunitySupportGithubConnectionRow | undefined;
-    }
-
-    public getCommunitySupportConnectionByGithubId(githubUserId: number): CommunitySupportGithubConnectionRow | undefined {
-        return this.db.prepare(
-            `SELECT user_id, github_user_id, login, access_token_encrypted, token_expires_at,
-                    connected_at, verified_at, status
-             FROM community_support_github_connections WHERE github_user_id = ?`,
-        ).get(githubUserId) as CommunitySupportGithubConnectionRow | undefined;
-    }
-
-    public upsertCommunitySupportConnection(input: {
-        userId: number;
-        githubUserId: number;
-        login: string;
-        accessTokenEncrypted: string | null;
-        tokenExpiresAt: number | null;
-        connectedAt: number;
-        verifiedAt: number;
-        status: string;
-    }): void {
-        this.db.prepare(
-            `INSERT INTO community_support_github_connections
-                (user_id, github_user_id, login, access_token_encrypted, token_expires_at,
-                 connected_at, verified_at, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(user_id) DO UPDATE SET
-                github_user_id = excluded.github_user_id,
-                login = excluded.login,
-                access_token_encrypted = excluded.access_token_encrypted,
-                token_expires_at = excluded.token_expires_at,
-                connected_at = excluded.connected_at,
-                verified_at = excluded.verified_at,
-                status = excluded.status`,
-        ).run(
-            input.userId,
-            input.githubUserId,
-            input.login,
-            input.accessTokenEncrypted,
-            input.tokenExpiresAt,
-            input.connectedAt,
-            input.verifiedAt,
-            input.status,
-        );
-    }
-
-    public setCommunitySupportConnectionStatus(userId: number, status: string): void {
-        this.db.prepare(
-            'UPDATE community_support_github_connections SET status = ? WHERE user_id = ?',
-        ).run(status, userId);
-    }
-
-    public deleteCommunitySupportConnection(userId: number): void {
-        this.db.prepare('DELETE FROM community_support_github_connections WHERE user_id = ?').run(userId);
-    }
 }
