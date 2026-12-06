@@ -1627,6 +1627,71 @@ function toSealedSecretDeliveryRow(row: SealedSecretDeliveryDbRow): SealedSecret
     };
 }
 
+export type CommunitySupportStatus = 'eligible' | 'active' | 'suppressed' | 'completed' | 'opted_out';
+
+export type CommunitySupportMilestoneKind = 'deploy' | 'update' | 'recovery' | 'gitops' | 'fleet';
+
+export interface CommunitySupportStateRow {
+    user_id: number;
+    campaign_id: string;
+    eligible_at: number | null;
+    prompt_count: number;
+    last_prompt_at: number | null;
+    next_prompt_at: number | null;
+    status: CommunitySupportStatus;
+    suppression_until: number | null;
+    completion_source: string | null;
+    completed_at: number | null;
+    opted_out_at: number | null;
+    self_reported_at: number | null;
+    revision: number;
+    updated_at: number;
+}
+
+export interface CommunitySupportGithubConnectionRow {
+    user_id: number;
+    github_user_id: number;
+    login: string;
+    access_token_encrypted: string | null;
+    token_expires_at: number | null;
+    connected_at: number;
+    verified_at: number;
+    status: string;
+}
+
+export interface CommunitySupportActionRow {
+    id: number;
+    user_id: number;
+    kind: string;
+    source_method: string;
+    source_path: string;
+    dedup_key: string;
+    created_at: number;
+}
+
+export interface CommunitySupportActionSummary {
+    total: number;
+    kinds: number;
+    deploys: number;
+    days: number;
+}
+
+/** Mutable state columns a transition may set. Never includes user_id/revision/updated_at. */
+export type CommunitySupportStatePatch = Partial<Pick<
+    CommunitySupportStateRow,
+    | 'campaign_id'
+    | 'eligible_at'
+    | 'prompt_count'
+    | 'last_prompt_at'
+    | 'next_prompt_at'
+    | 'status'
+    | 'suppression_until'
+    | 'completion_source'
+    | 'completed_at'
+    | 'opted_out_at'
+    | 'self_reported_at'
+>>;
+
 export class DatabaseService {
     private static instance: DatabaseService;
     private db: Database.Database;
@@ -2428,6 +2493,49 @@ export class DatabaseService {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (user_id, domain)
       );
+
+      CREATE TABLE IF NOT EXISTS community_support_state (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        campaign_id TEXT NOT NULL,
+        eligible_at INTEGER,
+        prompt_count INTEGER NOT NULL DEFAULT 0,
+        last_prompt_at INTEGER,
+        next_prompt_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'eligible'
+          CHECK (status IN ('eligible', 'active', 'suppressed', 'completed', 'opted_out')),
+        suppression_until INTEGER,
+        completion_source TEXT,
+        completed_at INTEGER,
+        opted_out_at INTEGER,
+        self_reported_at INTEGER,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS community_support_github_connections (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        github_user_id INTEGER NOT NULL UNIQUE,
+        login TEXT NOT NULL,
+        access_token_encrypted TEXT,
+        token_expires_at INTEGER,
+        connected_at INTEGER NOT NULL,
+        verified_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'connected'
+      );
+
+      CREATE TABLE IF NOT EXISTS community_support_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        source_method TEXT NOT NULL,
+        source_path TEXT NOT NULL,
+        dedup_key TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_community_support_actions_user
+        ON community_support_actions(user_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_community_support_actions_kind
+        ON community_support_actions(user_id, kind);
 
       CREATE TABLE IF NOT EXISTS stack_git_sources (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -8080,6 +8188,9 @@ stmt.run('gitops_schema_version', '1');
             this.deleteUserPreferenceDomains(id);
             this.deleteRoleAssignmentsByUser(id);
             this.db.prepare('DELETE FROM api_tokens WHERE user_id = ?').run(id);
+            this.db.prepare('DELETE FROM community_support_state WHERE user_id = ?').run(id);
+            this.db.prepare('DELETE FROM community_support_github_connections WHERE user_id = ?').run(id);
+            this.db.prepare('DELETE FROM community_support_actions WHERE user_id = ?').run(id);
             this.deleteUserMfa(id);
             this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
         });
@@ -11867,5 +11978,202 @@ stmt.run('gitops_schema_version', '1');
              ORDER BY pushed_at DESC
              LIMIT ?`
         ).all(secretId, limit) as SecretPushRow[];
+    }
+
+    // --- Community Support campaign ---
+
+    public getCommunitySupportState(userId: number): CommunitySupportStateRow | undefined {
+        return this.db.prepare(
+            `SELECT user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
+                    suppression_until, completion_source, completed_at, opted_out_at, self_reported_at,
+                    revision, updated_at
+             FROM community_support_state WHERE user_id = ?`,
+        ).get(userId) as CommunitySupportStateRow | undefined;
+    }
+
+    /**
+     * Create the campaign row on first eligibility, or fill in `eligible_at` on a
+     * row that exists without it. An existing live campaign is never reset: its
+     * prompt count, schedule, suppression, completion, self-report and opt-out
+     * are left untouched, so a later milestone cannot re-arm the campaign.
+     */
+    public ensureCommunitySupportEligible(userId: number, campaignId: string, now: number): CommunitySupportStateRow {
+        const write = this.db.transaction((): void => {
+            const existing = this.getCommunitySupportState(userId);
+            if (!existing) {
+                this.db.prepare(
+                    `INSERT INTO community_support_state
+                        (user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
+                         suppression_until, completion_source, completed_at, opted_out_at, self_reported_at,
+                         revision, updated_at)
+                     VALUES (?, ?, ?, 0, NULL, ?, 'eligible', NULL, NULL, NULL, NULL, NULL, 1, ?)`,
+                ).run(userId, campaignId, now, now, now);
+                return;
+            }
+            const durable = existing.status === 'completed'
+                || existing.status === 'opted_out'
+                || existing.self_reported_at !== null;
+            if (existing.eligible_at !== null || durable) return;
+            this.db.prepare(
+                `UPDATE community_support_state
+                 SET eligible_at = ?, next_prompt_at = ?, revision = revision + 1, updated_at = ?
+                 WHERE user_id = ? AND eligible_at IS NULL`,
+            ).run(now, existing.prompt_count === 0 ? now : existing.next_prompt_at, now, userId);
+        });
+        write();
+        // The row is created or updated in the same transaction, so a re-read is
+        // always present here.
+        return this.getCommunitySupportState(userId)!;
+    }
+
+    /**
+     * Record a verified completion even when no campaign row was created (the
+     * manual Settings entry can offer the native action before eligibility).
+     * This never sets `eligible_at`: a star is an outcome, not a milestone.
+     */
+    public insertCommunitySupportCompletedState(userId: number, campaignId: string, source: string, now: number): void {
+        this.db.prepare(
+            `INSERT OR IGNORE INTO community_support_state
+                (user_id, campaign_id, eligible_at, prompt_count, last_prompt_at, next_prompt_at, status,
+                 suppression_until, completion_source, completed_at, opted_out_at, self_reported_at,
+                 revision, updated_at)
+             VALUES (?, ?, NULL, 0, NULL, NULL, 'completed', NULL, ?, ?, NULL, NULL, 1, ?)`,
+        ).run(userId, campaignId, source, now, now);
+    }
+
+    /** Insert a deduped campaign action. Returns true only when this call inserted a new row. */
+    public recordCommunitySupportAction(input: {
+        userId: number;
+        kind: string;
+        sourceMethod: string;
+        sourcePath: string;
+        dedupKey: string;
+        createdAt: number;
+    }): boolean {
+        const result = this.db.prepare(
+            `INSERT OR IGNORE INTO community_support_actions
+                (user_id, kind, source_method, source_path, dedup_key, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(input.userId, input.kind, input.sourceMethod, input.sourcePath, input.dedupKey, input.createdAt);
+        return result.changes > 0;
+    }
+
+    public getCommunitySupportActionSummary(userId: number): CommunitySupportActionSummary {
+        const row = this.db.prepare(
+            `SELECT COUNT(*) AS total,
+                    COUNT(DISTINCT kind) AS kinds,
+                    COALESCE(SUM(CASE WHEN kind = 'deploy' THEN 1 ELSE 0 END), 0) AS deploys,
+                    COUNT(DISTINCT DATE(created_at / 1000, 'unixepoch')) AS days
+             FROM community_support_actions
+             WHERE user_id = ?
+               AND kind IN ('deploy', 'update', 'recovery', 'gitops', 'fleet')`,
+        ).get(userId) as { total: number; kinds: number; deploys: number; days: number } | undefined;
+        return {
+            total: row?.total ?? 0,
+            kinds: row?.kinds ?? 0,
+            deploys: row?.deploys ?? 0,
+            days: row?.days ?? 0,
+        };
+    }
+
+    /**
+     * Apply one state transition under a revision compare-and-set. Returns false
+     * when another writer won the revision, so the caller can re-read and retry.
+     */
+    public updateCommunitySupportState(
+        userId: number,
+        expectedRevision: number,
+        patch: CommunitySupportStatePatch,
+        now: number,
+    ): boolean {
+        const columnMap: Record<keyof CommunitySupportStatePatch, string> = {
+            campaign_id: 'campaign_id',
+            eligible_at: 'eligible_at',
+            prompt_count: 'prompt_count',
+            last_prompt_at: 'last_prompt_at',
+            next_prompt_at: 'next_prompt_at',
+            status: 'status',
+            suppression_until: 'suppression_until',
+            completion_source: 'completion_source',
+            completed_at: 'completed_at',
+            opted_out_at: 'opted_out_at',
+            self_reported_at: 'self_reported_at',
+        };
+        const fields: string[] = [];
+        const values: Array<string | number | null> = [];
+        for (const key of Object.keys(columnMap) as Array<keyof CommunitySupportStatePatch>) {
+            if (patch[key] === undefined) continue;
+            fields.push(`${columnMap[key]} = ?`);
+            values.push(patch[key] as string | number | null);
+        }
+        if (fields.length === 0) return true;
+        fields.push('revision = revision + 1', 'updated_at = ?');
+        values.push(now, userId, expectedRevision);
+        const result = this.db.prepare(
+            `UPDATE community_support_state SET ${fields.join(', ')}
+             WHERE user_id = ? AND revision = ?`,
+        ).run(...values);
+        return result.changes > 0;
+    }
+
+    public getCommunitySupportGithubConnection(userId: number): CommunitySupportGithubConnectionRow | undefined {
+        return this.db.prepare(
+            `SELECT user_id, github_user_id, login, access_token_encrypted, token_expires_at,
+                    connected_at, verified_at, status
+             FROM community_support_github_connections WHERE user_id = ?`,
+        ).get(userId) as CommunitySupportGithubConnectionRow | undefined;
+    }
+
+    public getCommunitySupportConnectionByGithubId(githubUserId: number): CommunitySupportGithubConnectionRow | undefined {
+        return this.db.prepare(
+            `SELECT user_id, github_user_id, login, access_token_encrypted, token_expires_at,
+                    connected_at, verified_at, status
+             FROM community_support_github_connections WHERE github_user_id = ?`,
+        ).get(githubUserId) as CommunitySupportGithubConnectionRow | undefined;
+    }
+
+    public upsertCommunitySupportConnection(input: {
+        userId: number;
+        githubUserId: number;
+        login: string;
+        accessTokenEncrypted: string | null;
+        tokenExpiresAt: number | null;
+        connectedAt: number;
+        verifiedAt: number;
+        status: string;
+    }): void {
+        this.db.prepare(
+            `INSERT INTO community_support_github_connections
+                (user_id, github_user_id, login, access_token_encrypted, token_expires_at,
+                 connected_at, verified_at, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+                github_user_id = excluded.github_user_id,
+                login = excluded.login,
+                access_token_encrypted = excluded.access_token_encrypted,
+                token_expires_at = excluded.token_expires_at,
+                connected_at = excluded.connected_at,
+                verified_at = excluded.verified_at,
+                status = excluded.status`,
+        ).run(
+            input.userId,
+            input.githubUserId,
+            input.login,
+            input.accessTokenEncrypted,
+            input.tokenExpiresAt,
+            input.connectedAt,
+            input.verifiedAt,
+            input.status,
+        );
+    }
+
+    public setCommunitySupportConnectionStatus(userId: number, status: string): void {
+        this.db.prepare(
+            'UPDATE community_support_github_connections SET status = ? WHERE user_id = ?',
+        ).run(status, userId);
+    }
+
+    public deleteCommunitySupportConnection(userId: number): void {
+        this.db.prepare('DELETE FROM community_support_github_connections WHERE user_id = ?').run(userId);
     }
 }

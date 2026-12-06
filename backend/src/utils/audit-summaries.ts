@@ -77,6 +77,19 @@ export const AUDIT_ROUTE_SUMMARIES: Record<string, string> = {
   'PUT /user-preferences': 'Updated interface preferences',
   'DELETE /user-preferences': 'Reset interface preferences',
 
+  // Community Support campaign (per-user). Summaries never include the
+  // GitHub identity, token or device code.
+  'POST /community-support/later': 'Deferred the Community Support prompt',
+  'POST /community-support/dismiss': 'Dismissed the Community Support prompt',
+  'POST /community-support/opt-out': 'Opted out of the Community Support campaign',
+  'POST /community-support/self-report': 'Self-reported a Community Support star',
+  'POST /community-support/open': 'Opened the Community Support campaign manually',
+  'POST /community-support/open-repo': 'Opened the Community Support repository',
+  'POST /community-support/connect/device/start': 'Started a GitHub device connection',
+  'POST /community-support/connect/device/poll': 'Checked a GitHub device connection',
+  'POST /community-support/star': 'Starred the Sencho repository',
+  'POST /community-support/check': 'Checked the Sencho repository star',
+
   // Auth
   'PUT /auth/password': 'Changed password',
   'POST /auth/generate-node-token': 'Generated node token',
@@ -296,6 +309,10 @@ export function getAuditSummary(method: string, apiPath: string, statusCode?: nu
       else if (method === 'GET') kind = 'Read';
       else if (method === 'DELETE') kind = 'Reset';
       return `${kind} of interface preferences failed (${statusCode})`;
+    }
+    if (normalized.startsWith('community-support/')) {
+      const outcome = statusCode >= 500 ? 'failed' : 'refused';
+      return `Community Support action ${outcome} (${statusCode})`;
     }
     if (method === 'POST' && normalized.startsWith('system/prune/system')) {
       if (statusCode === 409) return 'Prune blocked: plan stale';

@@ -4,6 +4,7 @@ import { isDebugEnabled } from '../utils/debug';
 import { getAuditSummary } from '../utils/audit-summaries';
 import { sanitizeForLog } from '../utils/safeLog';
 import { GITOPS_HOOK_INGEST_RE, WEBHOOK_TRIGGER_RE } from '../helpers/routePatterns';
+import { CommunitySupportService } from '../services/CommunitySupportService';
 import { authMiddleware } from './auth';
 
 /**
@@ -58,6 +59,28 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
         ip_address: ip,
         summary: getAuditSummary(req.method, apiPath, res.statusCode, req.body),
       });
+
+      // Community Support eligibility is driven only by successful,
+      // user-attributed POST milestones. API tokens and machine credentials
+      // (node_proxy / pilot_tunnel) are refused here, which excludes
+      // background work, webhooks, scheduled runs and node-proxy actions.
+      // Fire-and-forget, and guarded so a campaign failure can never break the
+      // request that triggered it.
+      if (
+        req.method === 'POST'
+        && res.statusCode >= 200
+        && res.statusCode < 300
+        && req.user
+        && req.user.userId > 0
+        && !req.user.apiToken
+        && !req.machineAuthScope
+      ) {
+        try {
+          CommunitySupportService.getInstance().recordAction(req.user.userId, req.method, `/api${apiPath}`);
+        } catch (campaignErr) {
+          console.error('[CommunitySupport] Audit hook failed:', campaignErr);
+        }
+      }
     } catch (err) {
       console.error('[Audit] Failed to write audit log:', err);
     }

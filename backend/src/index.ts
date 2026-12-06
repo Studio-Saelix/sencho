@@ -41,6 +41,7 @@ import { apiTokensRouter } from './routes/apiTokens';
 import { auditLogRouter } from './routes/auditLog';
 import { settingsRouter } from './routes/settings';
 import { userPreferencesRouter } from './routes/userPreferences';
+import { communitySupportRouter } from './routes/communitySupport';
 import { scheduledTasksRouter } from './routes/scheduledTasks';
 import { meshRouter } from './routes/mesh';
 import { agentsRouter } from './routes/agents';
@@ -164,6 +165,9 @@ app.use('/api/git-sources', gitSourcesRouter);
 app.use('/api/stacks', stackGitSourceRouter);
 app.use('/api/settings', settingsRouter);
 app.use('/api/user-preferences', userPreferencesRouter);
+// Per-user campaign state lives in the hub's SQLite database, keyed by hub user
+// ids. Mounted like user-preferences: hub-only, never forwarded to a remote node.
+app.use('/api/community-support', communitySupportRouter);
 app.use('/api/scheduled-tasks', scheduledTasksRouter);
 app.use('/api/mesh', meshRouter);
 app.use('/api/blueprints', blueprintsRouter);
