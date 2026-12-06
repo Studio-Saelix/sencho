@@ -18,7 +18,7 @@ import type Database from 'better-sqlite3';
  *   - a point with a hold (deploy checkpoint, policy, mobility, drain, last
  *     known good, operator, restore intent) cannot be deleted.
  */
-export const RECOVERY_SCHEMA_VERSION = 4;
+export const RECOVERY_SCHEMA_VERSION = 5;
 export const RECOVERY_SCHEMA_STATE_KEY = 'recovery_schema_version';
 /** Stable authority id for every storage and repository record this instance owns. */
 export const RECOVERY_AUTHORITY_STATE_KEY = 'recovery_authority_id';
@@ -96,6 +96,91 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_restore_target_live
   WHERE target_volume IS NOT NULL AND phase NOT IN ('committed','rolled_back','completion_unknown');
 CREATE INDEX IF NOT EXISTS idx_recovery_restore_intents_phase
   ON recovery_restore_intents(phase);
+`;
+
+/**
+ * The operation columns every version carries. The v5 rebuild copies exactly
+ * these, so a column added later needs either a default here or its own
+ * migration step. `request_digest` is listed because the added-columns step puts
+ * it on an older table before the rebuild copies the rows.
+ */
+export const OPERATION_CARRIED_COLUMNS = [
+  'id', 'idempotency_key', 'kind', 'storage_id', 'point_id', 'actor', 'transport',
+  'state', 'error_class', 'process_epoch', 'created_at', 'updated_at', 'request_digest',
+] as const;
+
+/**
+ * The live operation row. v5 adds `retention_prune`, and a CHECK cannot be
+ * altered, so the kind list is the one field the rebuild exists for.
+ */
+function operationsSql(table: string): string {
+  return `
+CREATE TABLE IF NOT EXISTS ${table} (
+  id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL CHECK (kind IN ('create_point','verify_point','restore','repository_init','retention_prune')),
+  storage_id TEXT NULL,
+  point_id TEXT NULL,
+  actor TEXT NOT NULL,
+  transport TEXT NOT NULL CHECK (transport IN ('local','node_proxy','pilot_tunnel')),
+  state TEXT NOT NULL CHECK (state IN (
+    'queued','running','succeeded','partial','failed','cancelled','completion_unknown'
+  )),
+  error_class TEXT NULL,
+  process_epoch TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER NULL,
+  request_digest TEXT NULL
+);`;
+}
+
+const OPERATION_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_recovery_operations_state
+  ON recovery_operations(state);
+`;
+
+/**
+ * One guarded retention execution: the reviewed plan digest, the snapshots the
+ * administrator approved, what was actually forgotten and whether a prune ran.
+ * The operation row is the authority on the outcome; this row is the evidence a
+ * person reads after a partial or interrupted run.
+ */
+const MAINTENANCE_RUNS_SQL = `
+CREATE TABLE IF NOT EXISTS recovery_maintenance_runs (
+  id TEXT PRIMARY KEY,
+  operation_id TEXT NOT NULL UNIQUE REFERENCES recovery_operations(id),
+  repository_id TEXT NOT NULL REFERENCES recovery_repositories(id),
+  plan_digest TEXT NOT NULL,
+  plan_generated_at INTEGER NOT NULL,
+  policy_json TEXT NOT NULL,
+  expected_snapshots_json TEXT NOT NULL,
+  forgotten_point_ids_json TEXT NOT NULL DEFAULT '[]',
+  remaining_point_ids_json TEXT NOT NULL DEFAULT '[]',
+  forget_state TEXT NOT NULL CHECK (forget_state IN ('pending','partial','complete')),
+  prune_state TEXT NOT NULL CHECK (prune_state IN ('pending','succeeded','failed')),
+  prune_started_at INTEGER NULL,
+  reclaimed_bytes INTEGER NULL,
+  error_class TEXT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
+/**
+ * Append-only record that a point's snapshot was removed. The point row stays for
+ * audit (a restore intent may name it), but its bytes are gone, so retention and
+ * every read must refuse it as retired.
+ */
+const FORGOTTEN_POINTS_SQL = `
+CREATE TABLE IF NOT EXISTS recovery_forgotten_points (
+  point_id TEXT PRIMARY KEY REFERENCES recovery_points(id),
+  snapshot_id TEXT NOT NULL,
+  repository_id TEXT NOT NULL,
+  storage_key TEXT NOT NULL,
+  operation_id TEXT NOT NULL REFERENCES recovery_operations(id),
+  forgotten_at INTEGER NOT NULL
+);
 `;
 
 function pointHoldsSql(table: string): string {
@@ -211,25 +296,8 @@ CREATE TRIGGER IF NOT EXISTS recovery_point_verifications_append_only
   BEFORE UPDATE ON recovery_point_verifications
   BEGIN SELECT RAISE(ABORT, 'verification records are append-only'); END;
 
-CREATE TABLE IF NOT EXISTS recovery_operations (
-  id TEXT PRIMARY KEY,
-  idempotency_key TEXT NOT NULL UNIQUE,
-  kind TEXT NOT NULL CHECK (kind IN ('create_point','verify_point','restore','repository_init')),
-  storage_id TEXT NULL,
-  point_id TEXT NULL,
-  actor TEXT NOT NULL,
-  transport TEXT NOT NULL CHECK (transport IN ('local','node_proxy','pilot_tunnel')),
-  state TEXT NOT NULL CHECK (state IN (
-    'queued','running','succeeded','partial','failed','cancelled','completion_unknown'
-  )),
-  error_class TEXT NULL,
-  process_epoch TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  completed_at INTEGER NULL
-);
-CREATE INDEX IF NOT EXISTS idx_recovery_operations_state
-  ON recovery_operations(state);
+${operationsSql('recovery_operations')}
+${OPERATION_INDEXES}
 
 CREATE TABLE IF NOT EXISTS recovery_locks (
   scope TEXT NOT NULL CHECK (scope IN ('storage','repository')),
@@ -237,6 +305,7 @@ CREATE TABLE IF NOT EXISTS recovery_locks (
   owner_operation_id TEXT NOT NULL REFERENCES recovery_operations(id),
   process_epoch TEXT NOT NULL,
   acquired_at INTEGER NOT NULL,
+  lease_expires_at INTEGER NULL,
   stale_since INTEGER NULL,
   PRIMARY KEY (scope, resource_key)
 );
@@ -274,6 +343,9 @@ CREATE TABLE IF NOT EXISTS recovery_repository_checks (
 );
 CREATE INDEX IF NOT EXISTS idx_recovery_repository_checks
   ON recovery_repository_checks(repository_id, checked_at);
+
+${MAINTENANCE_RUNS_SQL}
+${FORGOTTEN_POINTS_SQL}
 `;
 
 export type RecoverySchemaOutcome =
@@ -289,6 +361,9 @@ export type RecoverySchemaOutcome =
  */
 const ADDED_COLUMNS: ReadonlyArray<{ table: string; column: string; definition: string }> = [
   { table: 'recovery_operations', column: 'request_digest', definition: 'TEXT NULL' },
+  // v5. Added before the operations rebuild so an older table has the column to
+  // copy. A fresh table already declares it.
+  { table: 'recovery_locks', column: 'lease_expires_at', definition: 'INTEGER NULL' },
   // v4. Runs before the v3 rebuild, which recreates the table from
   // `restoreIntentsSql` and copies RESTORE_INTENT_CARRIED_COLUMNS, so a v2
   // table has the column to copy and a v3 table, which skips the rebuild, gains it.
@@ -388,6 +463,22 @@ export function applyRecoverySchema(db: Database.Database): RecoverySchemaOutcom
           createSql: pointHoldsSql('recovery_point_holds_v3'),
           carriedColumns: ['point_id', 'holder_kind', 'holder_ref', 'created_at'],
           after: '',
+        });
+        db.exec('PRAGMA legacy_alter_table = OFF');
+      }
+
+      // v5: the operation kind list gains `retention_prune`. A CHECK cannot be
+      // altered, so every row is copied into a table that accepts it. Foreign keys
+      // are off and legacy_alter_table keeps the child tables' REFERENCES on this
+      // name instead of following the temporary table.
+      if (!definitionHas(db, 'recovery_operations', 'retention_prune')) {
+        db.exec('PRAGMA legacy_alter_table = ON');
+        rebuildTable(db, {
+          table: 'recovery_operations',
+          newTable: 'recovery_operations_v5',
+          createSql: operationsSql('recovery_operations_v5'),
+          carriedColumns: OPERATION_CARRIED_COLUMNS,
+          after: OPERATION_INDEXES,
         });
         db.exec('PRAGMA legacy_alter_table = OFF');
       }
