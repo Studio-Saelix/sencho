@@ -206,6 +206,42 @@ describe('Prune plan routes', () => {
     expect(invalidate).toHaveBeenCalledWith('stack-statuses:1');
   });
 
+  it('carries planned and estimated byte provenance into the plan response', async () => {
+    stubFsStacks();
+    const plan = samplePlan('fp-provenance');
+    vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+      buildPrunePlan: vi.fn().mockResolvedValue(plan),
+      executePrunePlan: vi.fn().mockResolvedValue({
+        outcomes: [{
+          id: 'img1',
+          target: 'images',
+          status: 'removed',
+          sizeBytes: 600,
+          sizeBytesSource: 'evidenced',
+          sizeBytesEstimated: true,
+        }],
+        reclaimedBytes: 600,
+        plannedBytes: 42,
+        reclaimedBytesEstimated: true,
+        success: true,
+        mutated: true,
+      }),
+    } as unknown as ReturnType<typeof DockerController.getInstance>);
+
+    const res = await request(app)
+      .post('/api/system/prune/system')
+      .set('Authorization', authHeader)
+      .send({ target: 'images', scope: 'managed', planFingerprint: 'fp-provenance' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.reclaimedBytes).toBe(600);
+    expect(res.body.plannedBytes).toBe(42);
+    expect(res.body.reclaimedBytesEstimated).toBe(true);
+    expect(res.body.message).toMatch(/estimate/i);
+    expect(res.body.message).toContain('Planned estimate 42 bytes');
+  });
+
   it('rejects an overlapping destructive prune on the same node', async () => {
     stubFsStacks();
     const plan = samplePlan('fp-lock');

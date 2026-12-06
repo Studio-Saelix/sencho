@@ -142,6 +142,7 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
       success: true,
       reclaimedBytes: 2048,
       reclaimedBytesUnknown: false,
+      reclaimedBytesEstimated: false,
       failures: [],
     });
 
@@ -157,6 +158,7 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
       success: true,
       reclaimedBytes: 0,
       reclaimedBytesUnknown: false,
+      reclaimedBytesEstimated: false,
       failures: [],
     });
 
@@ -171,6 +173,7 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
       success: true,
       reclaimedBytes: 0,
       reclaimedBytesUnknown: false,
+      reclaimedBytesEstimated: false,
       failures: [],
     });
     setTimeout(() => fs.writeFileSync(markerFile, 'requested', { mode: 0o600 }), 50);
@@ -195,6 +198,22 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
       markerFile,
       pendingFile,
       waitMs: 0,
+      prune,
+    });
+
+    expect(prune).not.toHaveBeenCalled();
+    expect(fs.existsSync(pendingFile)).toBe(false);
+  });
+
+  it('stops waiting when a failed helper removes the pending marker', async () => {
+    fs.writeFileSync(pendingFile, 'requested', { mode: 0o600 });
+    const prune = vi.fn();
+    setTimeout(() => fs.rmSync(pendingFile, { force: true }), 50);
+
+    await SelfUpdateService.getInstance().runRequestedImagePrune({
+      markerFile,
+      pendingFile,
+      waitMs: 5_000,
       prune,
     });
 

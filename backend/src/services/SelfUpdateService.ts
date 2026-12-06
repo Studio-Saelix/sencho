@@ -523,10 +523,32 @@ class SelfUpdateService {
    */
   async initialize(): Promise<void> {
     if (!this.canSelfUpdate) this.applyDetection(await this.detect());
-    // A previous process may have completed a self-update with prune enabled.
-    // The helper writes only a marker; the verified prune runs here, where
-    // rollback holds can be read.
-    await this.runRequestedImagePrune();
+    // A previous process may have completed a self-update or provider
+    // replacement with prune enabled. Consume its marker in the background:
+    // startup and endpoint acknowledgement must not wait for a prune, and the
+    // actionable marker is published only after the helper's verdict is
+    // durable.
+    void this.runRequestedImagePrune().catch((error) => {
+      console.error('[SelfUpdate] Post-update image prune consumer failed:', getErrorMessage(error, 'unexpected error'));
+    });
+  }
+
+  /**
+   * How long the background consumer may wait for the actionable request. A
+   * provider replacement writes its ack window into the pending marker; a
+   * self-update marker is plain text and uses the short default. The cap keeps
+   * a crashed helper from leaving a consumer alive indefinitely.
+   */
+  private pendingWaitMs(pendingFile: string): number {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pendingFile, 'utf8')) as { waitMs?: unknown };
+      if (typeof parsed?.waitMs === 'number' && Number.isFinite(parsed.waitMs) && parsed.waitMs >= 0) {
+        return Math.min(parsed.waitMs, 30 * 60_000);
+      }
+    } catch {
+      // A plain or partially written marker uses the default.
+    }
+    return 30_000;
   }
 
   /**
@@ -554,15 +576,17 @@ class SelfUpdateService {
     }
     if (!requested && !pending) return;
 
-    // The helper writes the pending marker before the recreate. The new
-    // process can boot before the success request lands, so wait briefly for
-    // it instead of losing the prune until the next restart.
+    // The helper writes the pending marker before the recreate and the
+    // actionable request only after its verdict is durable. The new process
+    // can boot in between, so wait in the background for that request while
+    // stopping early if the helper removes the pending marker on failure.
     if (!requested) {
-      const deadline = Date.now() + (options.waitMs ?? 30_000);
+      const deadline = Date.now() + (options.waitMs ?? this.pendingWaitMs(pendingFile));
       while (!requested && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 250));
         try {
           requested = fs.existsSync(markerFile);
+          if (!requested && !fs.existsSync(pendingFile)) break;
         } catch {
           break;
         }
@@ -572,7 +596,7 @@ class SelfUpdateService {
       // The recreate failed or never published a success request. Clear the
       // pending marker so a later boot does not wait for it again.
       try {
-        fs.unlinkSync(pendingFile);
+        if (fs.existsSync(pendingFile)) fs.unlinkSync(pendingFile);
       } catch (error) {
         console.warn('[SelfUpdate] Could not clear a stale post-update prune request:', getErrorMessage(error, 'remove failed'));
       }
@@ -597,7 +621,9 @@ class SelfUpdateService {
       } else if (result.reclaimedBytesUnknown) {
         console.log('[SelfUpdate] Post-update image prune completed; reclaimed bytes unknown');
       } else {
-        console.log(`[SelfUpdate] Post-update image prune reclaimed ${result.reclaimedBytes} bytes`);
+        console.log(
+          `[SelfUpdate] Post-update image prune ${result.reclaimedBytesEstimated ? 'estimated ' : ''}reclaimed ${result.reclaimedBytes} bytes`,
+        );
       }
     } catch (error) {
       console.error('[SelfUpdate] Post-update image prune failed:', getErrorMessage(error, 'unexpected error'));

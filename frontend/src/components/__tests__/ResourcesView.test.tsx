@@ -845,6 +845,37 @@ describe('ResourcesView', () => {
     expect(msg).toMatch(/Freed/);
   });
 
+  it('labels estimated freed bytes and reports planned bytes separately', async () => {
+    mockedFetch.mockImplementation((url: string, opts?: RequestInit) => {
+      if (url === '/system/prune/plan' && opts?.method === 'POST') {
+        return Promise.resolve(jsonResponse(reclaimPlan()));
+      }
+      if (url === '/system/prune/system' && opts?.method === 'POST') {
+        return Promise.resolve(jsonResponse({
+          reclaimedBytes: 1048576,
+          reclaimedBytesEstimated: true,
+          plannedBytes: 2048,
+          outcomes: [],
+        }));
+      }
+      if (url === '/system/docker-df') return Promise.resolve(jsonResponse(reclaimableUsage(1000, 500)));
+      if (url === '/system/resources') return Promise.resolve(jsonResponse({ images: [], volumes: [], networks: [] }));
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const user = userEvent.setup();
+    render(<ResourcesView />);
+    await user.click(await screen.findByRole('button', { name: 'Reclaim' }));
+    await waitFor(() => expect(screen.getByText(/2 items/)).toBeInTheDocument());
+    await user.click(await screen.findByRole('button', { name: /^Reclaim/ }));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    const msg = (toast.success as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(msg).toMatch(/Estimated freed/);
+    expect(msg).toMatch(/Planned estimate/);
+    expect(msg).toMatch(/not counted as freed/);
+  });
+
   it('badges a rollback-protected image without changing its managed/unused status', async () => {
     mockedFetch.mockImplementation((url: string) => {
       if (url === '/system/resources') {

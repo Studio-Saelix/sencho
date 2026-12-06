@@ -428,7 +428,13 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
         // Written before Sencho starts so the new process waits for the
         // success request instead of racing its own startup.
         try {
-          await deps.writeJson(pruneFiles.pending, { operationId: plan.operationId, at: deps.now() });
+          await deps.writeJson(pruneFiles.pending, {
+            operationId: plan.operationId,
+            at: deps.now(),
+            // The background consumer may wait through the ack and outcome
+            // window without blocking this process's acknowledgement.
+            waitMs: (plan.ackSeconds + 60) * 1000,
+          });
         } catch (error) {
           log(`could not record the post-update prune request: ${errorText(error)}`);
         }
@@ -436,16 +442,6 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
       log(`recreating ${plan.senchoService}`);
       const sencho = await deps.compose(['up', '-d', '--no-deps', '--force-recreate', plan.senchoService]);
       if (!sencho.ok) return await fail('sencho', `Recreating "${plan.senchoService}" failed: ${trimOutput(sencho.output)}`);
-      if (plan.pruneOnUpdate) {
-        // The provider is already healthy and Sencho is recreated. The new
-        // process consumes this marker and runs the verified prune where holds
-        // are readable. A marker that cannot be written only skips the prune.
-        try {
-          await deps.writeJson(pruneFiles.requested, { operationId: plan.operationId, at: deps.now() });
-        } catch (error) {
-          log(`could not publish the post-update prune request: ${errorText(error)}`);
-        }
-      }
     }
 
     const deadline = deps.now() + plan.ackSeconds * 1000;
@@ -469,10 +465,17 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
       // unpublishable success as a verification failure so recovery runs.
       return await fail('verify', `The replacement was verified but its outcome could not be recorded: ${errorText(error)}`);
     }
-    // This helper never prunes images. It cannot read Sencho's rollback holds,
-    // so any delete it attempted could remove an image a recovery still needs.
-    // The old provider's image may stay dangling until a later verified prune
-    // in the Sencho process, which is the only place the keep-set is readable.
+    // Only after the verdict is durable may the new Sencho process prune. The
+    // old provider image is still the rollback target until this point. The
+    // request is consumed after reconciliation, so acknowledgement is never
+    // blocked by it.
+    if (plan.pruneOnUpdate && plan.scope !== 'provider') {
+      try {
+        await deps.writeJson(pruneFiles.requested, { operationId: plan.operationId, at: deps.now() });
+      } catch (error) {
+        log(`could not publish the post-update prune request: ${errorText(error)}`);
+      }
+    }
     log('replacement verified');
     return outcome;
   } catch (error) {

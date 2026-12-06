@@ -3804,7 +3804,7 @@ export class ComposeService {
             const reclaimed = result.reclaimedBytesUnknown
               ? ' · reclaimed unknown'
               : result.reclaimedBytes > 0
-                ? ` · reclaimed ${(result.reclaimedBytes / (1024 * 1024)).toFixed(1)} MB`
+                ? ` · ${result.reclaimedBytesEstimated ? 'estimated ' : ''}reclaimed ${(result.reclaimedBytes / (1024 * 1024)).toFixed(1)} MB`
                 : '';
             sendOutput(`=== Pruned dangling images${reclaimed} ===\n`);
           }

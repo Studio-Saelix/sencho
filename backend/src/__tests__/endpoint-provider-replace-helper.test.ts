@@ -208,13 +208,23 @@ describe('replaceProvider', () => {
     expect(f.created).toEqual([]);
   });
 
-  it('requests the verified prune from the new Sencho after a stack replacement', async () => {
-    const f = staged(fake({ onSleep: ackAt(20_000) }));
+  it('requests the verified prune only after the acknowledgement is durable', async () => {
     const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
+    let requestedBeforeAck: boolean | null = null;
+    const f = staged(fake({
+      onSleep: (files, now) => {
+        if (now >= 20_000 && !files.has(ackPath)) {
+          requestedBeforeAck = files.has(markers.requested);
+          files.set(ackPath, { operationId: OP, ok: true, detail: null });
+        }
+      },
+    }));
 
     await replaceProvider(plan({ pruneOnUpdate: true }), f.deps);
 
-    // The new process consumes these and runs the verified prune itself.
+    expect(requestedBeforeAck).toBe(false);
+    // The new process consumes these and runs the verified prune itself only
+    // once the helper's success verdict is durable.
     expect(f.files.get(markers.pending)).toMatchObject({ operationId: OP });
     expect(f.files.get(markers.requested)).toMatchObject({ operationId: OP });
   });
@@ -429,14 +439,15 @@ describe('replaceProvider', () => {
     expect(f.log).toContainEqual(expect.stringContaining('could not write the outcome file'));
   });
 
-  it('recovers when a verified success cannot publish its outcome', async () => {
+  it('recovers when a verified success cannot publish its outcome, without requesting a prune', async () => {
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
     const f = staged(fake({ onSleep: ackAt(10_000) }));
     const writeJson = f.deps.writeJson;
     f.deps.writeJson = async (path, value) => {
       if (path === outcomePath) throw new Error('ENOSPC: no space left on device');
       await writeJson(path, value);
     };
-    const outcome = await replaceProvider(plan({ scope: 'provider' }), f.deps);
+    const outcome = await replaceProvider(plan({ pruneOnUpdate: true }), f.deps);
     expect(outcome).toMatchObject({
       ok: false,
       phase: 'verify',
@@ -445,6 +456,10 @@ describe('replaceProvider', () => {
     });
     expect(f.removed).toEqual(['new-proxy-id']);
     expect(f.created).toHaveLength(1);
+    // The actionable request is never published when the verdict is not
+    // durable, and the pending marker is cleared by the failure path.
+    expect(f.files.has(markers.requested)).toBe(false);
+    expect(f.files.has(markers.pending)).toBe(false);
   });
 
   it('restores the snapshot when reading the ack throws after the replacement', async () => {

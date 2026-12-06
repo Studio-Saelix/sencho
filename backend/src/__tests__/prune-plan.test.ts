@@ -752,13 +752,6 @@ describe('DockerController.buildPrunePlan', () => {
 });
 
 describe('DockerController.executePrunePlan', () => {
-  const multiTagImage = {
-    Id: 'img-multi',
-    RepoTags: ['qa1769/app:v0', 'qa1769-external/keep:v0'],
-    Size: 50,
-    Containers: 0,
-  };
-
   function mockImageRemove(
     onRemove?: (name: string, opts?: { force?: boolean }) => void | Promise<void>,
     resolveId: (name: string) => string | null = () => 'img-multi',
@@ -1051,7 +1044,7 @@ describe('DockerController.executePrunePlan', () => {
     ]);
   });
 
-  it('re-checks isImageHeld immediately before deleting, skipping a hold that started after the plan was built', async () => {
+  it('fails a plan when its only image gains a hold before removal', async () => {
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img1', RepoTags: ['app:latest'], Size: 1000, Containers: 0 },
     ]);
@@ -1070,11 +1063,17 @@ describe('DockerController.executePrunePlan', () => {
 
     expect(imageRemove).not.toHaveBeenCalled();
     expect(result.outcomes).toEqual([
-      expect.objectContaining({ id: 'img1', target: 'images', status: 'skipped', reason: expect.stringMatching(/held/i) }),
+      expect.objectContaining({
+        id: 'img1',
+        target: 'images',
+        status: 'failed',
+        error: expect.stringMatching(/held/i),
+      }),
     ]);
+    expect(result.success).toBe(false);
   });
 
-  it('re-reads the live hold set immediately before deleting even when the caller predicate is stale', async () => {
+  it('fails when the live hold set catches a stale caller predicate', async () => {
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img1', RepoTags: ['app:latest'], Size: 1000, Containers: 0 },
     ]);
@@ -1097,8 +1096,14 @@ describe('DockerController.executePrunePlan', () => {
 
     expect(imageRemove).not.toHaveBeenCalled();
     expect(result.outcomes).toEqual([
-      expect.objectContaining({ id: 'img1', target: 'images', status: 'skipped', reason: expect.stringMatching(/held/i) }),
+      expect.objectContaining({
+        id: 'img1',
+        target: 'images',
+        status: 'failed',
+        error: expect.stringMatching(/held/i),
+      }),
     ]);
+    expect(result.success).toBe(false);
   });
 
   it('never removes an image that only became dangling after the plan was reviewed', async () => {
@@ -1158,10 +1163,11 @@ describe('DockerController.executePrunePlan', () => {
       expect.objectContaining({
         id: holdImg.Id,
         target: 'images',
-        status: 'skipped',
-        reason: 'Sencho rollback-hold image',
+        status: 'failed',
+        error: expect.stringMatching(/protected or held/i),
       }),
     ]);
+    expect(result.success).toBe(false);
   });
 
   it('marks the plan stale when a free image gains a new RepoTag between plan and rebuild', async () => {
@@ -1208,154 +1214,20 @@ describe('DockerController.executePrunePlan', () => {
     }));
   });
 
-  it('untags each reviewed name and reports removed once the image is gone', async () => {
-    const removes = mockImageRemove();
-    const result = await executeForcedFreshImagePlan([[multiTagImage], [multiTagImage], []]);
-
-    expect(removes.map((entry) => entry.name)).toEqual(['qa1769/app:v0', 'qa1769-external/keep:v0']);
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({
-      id: 'img-multi',
-      status: 'removed',
-    }));
-    expect(result.mutated).toBe(true);
-    expect(result.success).toBe(true);
-  });
-
-  it('refuses a planned reference that moved to a foreign image after an earlier tag removal', async () => {
-    const imageId = `sha256:${'1'.repeat(64)}`;
-    const foreignId = `sha256:${'2'.repeat(64)}`;
-    const img = {
-      Id: imageId,
-      RepoTags: ['app:one', 'app:two'],
-      Size: 50,
-      Containers: 0,
-    };
-    mockDocker.listImages.mockResolvedValue([img]);
-    // After the first tag is removed, the daemon retargets the second tag to an
-    // image that was never in the plan.
-    let appTwoId = imageId;
-    const removes = mockImageRemove(async (name) => {
-      if (name === 'app:one') appTwoId = foreignId;
-    }, (name) => (name === 'app:two' ? appTwoId : imageId));
-
-    const dc = DockerController.getInstance(1);
-    const plan = await dc.buildPrunePlan(['images'], 'all', [], 1);
-    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
-    const result = await dc.executePrunePlan(plan, []);
-
-    expect(removes.map((entry) => entry.name)).toEqual(['app:one']);
-    expect(result.mutated).toBe(true);
-    expect(result.success).toBe(false);
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({
-      id: imageId,
-      target: 'images',
-      status: 'failed',
-      error: expect.stringMatching(/moved to a different image/i),
-    }));
-  });
-
-  it('treats a first-ref 404 as absent and still removes when a later reviewed tag succeeds', async () => {
-    const removes = mockImageRemove(async (name) => {
-      if (name === 'qa1769/app:v0') {
-        throw Object.assign(new Error('No such image: qa1769/app:v0'), { statusCode: 404 });
-      }
-    });
-    const result = await executeForcedFreshImagePlan([[multiTagImage], [multiTagImage], []]);
-
-    expect(removes).toEqual([
-      { name: 'qa1769/app:v0', force: false },
-      { name: 'qa1769-external/keep:v0', force: false },
-    ]);
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({ status: 'removed' }));
-    expect(result.mutated).toBe(true);
-    expect(result.success).toBe(true);
-  });
-
-  it('does not report removed when a later 404 leaves another reviewed tag present', async () => {
-    mockImageRemove(async (name) => {
-      if (name === 'qa1769-external/keep:v0') {
-        throw Object.assign(new Error('No such image'), { statusCode: 404 });
-      }
-    });
-    const result = await executeForcedFreshImagePlan([
-      [multiTagImage],
-      [multiTagImage],
-      [{ ...multiTagImage, RepoTags: ['qa1769/app:v0'] }],
-    ]);
-
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({
-      status: 'failed',
-      error: expect.stringMatching(/qa1769\/app:v0/),
-    }));
-    expect(result.outcomes[0]).not.toEqual(expect.objectContaining({ status: 'removed' }));
-    expect(result.mutated).toBe(true);
-    expect(result.success).toBe(false);
-  });
-
-  it('stops on a hard untag error, lists remaining tags, and marks mutated', async () => {
-    const removes = mockImageRemove(async (name) => {
-      if (name === 'qa1769-external/keep:v0') {
-        throw Object.assign(new Error('conflict: unable to delete (must be forced)'), { statusCode: 409 });
-      }
-    });
-    const result = await executeForcedFreshImagePlan([
-      [multiTagImage],
-      [multiTagImage],
-      [{ ...multiTagImage, RepoTags: ['qa1769-external/keep:v0'] }],
-    ]);
-
-    expect(removes.map((entry) => entry.name)).toEqual(['qa1769/app:v0', 'qa1769-external/keep:v0']);
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({
-      status: 'failed',
-      error: expect.stringMatching(/qa1769-external\/keep:v0/),
-    }));
-    expect(result.mutated).toBe(true);
-    expect(result.success).toBe(false);
-  });
-
-  it('never removes an unexpected tag that appears during execution', async () => {
-    const img = { Id: 'img-multi', RepoTags: ['qa1769/app:v0'], Size: 50, Containers: 0 };
-    const removes = mockImageRemove();
-    const result = await executeForcedFreshImagePlan([
-      [img],
-      [img],
-      [{ ...img, RepoTags: ['qa1769-external/keep:v0'] }],
-    ]);
-
-    expect(removes.map((entry) => entry.name)).toEqual(['qa1769/app:v0']);
-    expect(removes.map((entry) => entry.name)).not.toContain('qa1769-external/keep:v0');
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({
-      status: 'failed',
-      error: expect.stringMatching(/not in the reviewed set/i),
-    }));
-    expect(result.mutated).toBe(true);
-  });
-
-  it('removes a dangling planned image by id with force false', async () => {
-    const img = { Id: 'img-dang', RepoTags: ['<none>:<none>'], Size: 20, Containers: 0 };
+  it('removes a dangling planned image by id and reports evidenced bytes', async () => {
+    const img = { Id: 'img-dang', RepoTags: ['<none>:<none>'], Size: 20, SharedSize: 0, Containers: 0 };
     const removes = mockImageRemove();
     const result = await executeForcedFreshImagePlan([[img], [img], [img]]);
 
     expect(removes).toEqual([{ name: 'img-dang', force: false }]);
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({ status: 'removed' }));
-    expect(result.mutated).toBe(true);
-    expect(result.success).toBe(true);
-  });
-
-  it('id-removes leftover none tags after reviewed names are gone', async () => {
-    const img = { Id: 'img-multi', RepoTags: ['qa1769/app:v0'], Size: 50, Containers: 0 };
-    const removes = mockImageRemove();
-    const result = await executeForcedFreshImagePlan([
-      [img],
-      [img],
-      [{ ...img, RepoTags: ['<none>:<none>'] }],
-    ]);
-
-    expect(removes).toEqual([
-      { name: 'qa1769/app:v0', force: false },
-      { name: 'img-multi', force: false },
-    ]);
-    expect(result.outcomes[0]).toEqual(expect.objectContaining({ status: 'removed' }));
+    expect(result.outcomes[0]).toEqual(expect.objectContaining({
+      status: 'removed',
+      sizeBytes: 20,
+      sizeBytesSource: 'evidenced',
+      sizeBytesEstimated: false,
+    }));
+    expect(result.reclaimedBytes).toBe(20);
+    expect(result.plannedBytes).toBe(0);
     expect(result.mutated).toBe(true);
     expect(result.success).toBe(true);
   });
@@ -1375,10 +1247,10 @@ describe('DockerController.executePrunePlan', () => {
     }, () => 'sha256:abc404def');
     const result = await executeForcedFreshImagePlan([[img], [img], [img]]);
 
-    expect(removes).toEqual([{ name: 'qa1769/app:v0', force: false }]);
+    expect(removes).toEqual([{ name: 'sha256:abc404def', force: false }]);
     expect(result.outcomes[0]).toEqual(expect.objectContaining({
       status: 'failed',
-      error: expect.stringMatching(/qa1769\/app:v0/),
+      error: expect.stringMatching(/removal of image .* was refused/i),
     }));
     expect(result.mutated).toBe(false);
     expect(result.success).toBe(false);
@@ -1396,22 +1268,62 @@ describe('DockerController.executePrunePlan', () => {
 
     expect(result.outcomes[0]).toEqual(expect.objectContaining({
       status: 'failed',
-      error: expect.stringMatching(/dangling image could not be removed/i),
+      error: expect.stringMatching(/removal of image .* was refused/i),
     }));
     expect(result.mutated).toBe(false);
     expect(result.success).toBe(false);
   });
 
-  it('fails honestly when completion re-list throws after a successful untag', async () => {
+  it('fails honestly when the image cannot be re-read before removal', async () => {
     const img = { Id: 'img-multi', RepoTags: ['qa1769/app:v0'], Size: 50, Containers: 0 };
     mockImageRemove();
     const result = await executeForcedFreshImagePlan([[img], [img], new Error('daemon busy')]);
 
     expect(result.outcomes[0]).toEqual(expect.objectContaining({
       status: 'failed',
-      error: expect.stringMatching(/could not confirm remaining/i),
+      error: expect.stringMatching(/could not re-read image/i),
     }));
-    expect(result.mutated).toBe(true);
+    expect(result.mutated).toBe(false);
     expect(result.success).toBe(false);
+  });
+
+  it('reports planned container bytes separately from reclaimed bytes', async () => {
+    const dc = DockerController.getInstance(1);
+    const plan = {
+      scope: 'all' as const,
+      targets: ['containers' as const],
+      items: [{
+        target: 'containers' as const,
+        id: 'c1',
+        name: 'c1',
+        sizeBytes: 42,
+        managed: false,
+        reason: 'Container is exited and no longer running',
+      }],
+      reclaimableBytes: 42,
+      fingerprint: 'planned-container',
+      createdAt: Date.now(),
+      nodeId: 1,
+    };
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({
+        State: { Status: 'exited' },
+        Config: { Labels: {} },
+        Image: 'img-1',
+      }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const result = await dc.executePrunePlan(plan, []);
+
+    expect(result.outcomes[0]).toMatchObject({
+      status: 'removed',
+      sizeBytes: 42,
+      sizeBytesSource: 'planned',
+    });
+    expect(result.reclaimedBytes).toBe(0);
+    expect(result.plannedBytes).toBe(42);
+    expect(result.reclaimedBytesEstimated).toBe(false);
   });
 });

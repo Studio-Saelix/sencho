@@ -903,7 +903,9 @@ export class SchedulerService {
                     failures.push(failure);
                     continue;
                 }
-                const reclaimed = result.reclaimedBytesUnknown ? 'unknown' : `${result.reclaimedBytes ?? 0}`;
+                const reclaimed = result.reclaimedBytesUnknown
+                    ? 'unknown'
+                    : `${result.reclaimedBytes ?? 0}${result.reclaimedBytesEstimated ? ' (estimated)' : ''}`;
                 results.push(`${target}: ${reclaimed} bytes reclaimed`);
             } catch (error: unknown) {
                 const msg = error instanceof Error ? error.message : String(error);

@@ -90,6 +90,8 @@ export type PruneItemOutcome =
      * `evidenced`.
      */
     sizeBytesSource?: 'planned' | 'evidenced';
+    /** Set with `evidenced` when shared layers make the byte count a lower bound. */
+    sizeBytesEstimated?: boolean;
   }
   | { id: string; target: PruneTarget; status: 'skipped'; reason: string }
   | { id: string; target: PruneTarget; status: 'failed'; error: string };

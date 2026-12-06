@@ -248,8 +248,11 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
       );
       const pruneStartedAt = Date.now();
       const result = await dockerController.executePrunePlan(built, knownStacks, isImageHeld);
+      const provenance = result.plannedBytes > 0
+        ? `, planned estimate ${result.plannedBytes} bytes not counted`
+        : '';
       console.log(
-        `[Resources] System prune completed: reclaimed ${result.reclaimedBytes} bytes, outcomes=${result.outcomes.length}`,
+        `[Resources] System prune completed: reclaimed ${result.reclaimedBytes} bytes${provenance}, outcomes=${result.outcomes.length}`,
       );
       if (isDebugEnabled()) {
         console.debug('[Resources:debug] System prune (plan)', {
@@ -257,6 +260,8 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
           scope: pruneScope,
           ms: Date.now() - pruneStartedAt,
           reclaimedBytes: result.reclaimedBytes,
+          plannedBytes: result.plannedBytes,
+          reclaimedBytesEstimated: result.reclaimedBytesEstimated,
           success: result.success,
         });
       }
@@ -265,13 +270,28 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
       }
       const failedOutcomes = result.outcomes.filter((outcome) => outcome.status === 'failed');
       const firstFailure = failedOutcomes[0];
+      const plannedNote = result.plannedBytes > 0
+        ? ` Planned estimate ${result.plannedBytes} bytes were not counted as reclaimed.`
+        : '';
+      const estimatedNote = result.reclaimedBytesEstimated
+        ? ' Reclaimed bytes are an estimate because shared layers are excluded.'
+        : '';
+      const unknownNote = result.reclaimedBytesUnknown
+        ? ' Reclaimed bytes are unknown because a removed image had no size.'
+        : '';
       res.json({
-        message: result.success
+        message: (result.success
           ? 'Prune completed'
           : `Prune did not complete: ${failedOutcomes.length} failure${failedOutcomes.length === 1 ? '' : 's'}`
-            + (firstFailure ? `; ${firstFailure.error}` : ''),
+            + (firstFailure ? `; ${firstFailure.error}` : ''))
+          + estimatedNote
+          + unknownNote
+          + plannedNote,
         success: result.success,
         reclaimedBytes: result.reclaimedBytes,
+        plannedBytes: result.plannedBytes,
+        ...(result.reclaimedBytesUnknown ? { reclaimedBytesUnknown: true } : {}),
+        reclaimedBytesEstimated: result.reclaimedBytesEstimated,
         outcomes: result.outcomes,
       });
       return;
@@ -290,6 +310,8 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
       success: boolean;
       reclaimedBytes: number;
       reclaimedBytesUnknown?: boolean;
+      reclaimedBytesEstimated?: boolean;
+      plannedBytes?: number;
       failures?: string[];
       outcomes?: PruneItemOutcome[];
     };
@@ -320,15 +342,25 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
     }
     const failureCount = result.failures?.length ?? 0;
     const firstFailure = result.failures?.[0];
-    const failureMessage = result.success
+    const plannedNote = result.plannedBytes && result.plannedBytes > 0
+      ? ` Planned estimate ${result.plannedBytes} bytes were not counted as reclaimed.`
+      : '';
+    const estimatedNote = result.reclaimedBytesEstimated
+      ? ' Reclaimed bytes are an estimate because shared layers are excluded.'
+      : '';
+    const failureMessage = (result.success
       ? 'Prune completed'
       : `Prune did not complete: ${failureCount} failure${failureCount === 1 ? '' : 's'}`
-        + (firstFailure ? `; ${firstFailure}` : '');
+        + (firstFailure ? `; ${firstFailure}` : ''))
+      + estimatedNote
+      + plannedNote;
     res.json({
       message: failureMessage,
       success: result.success,
       reclaimedBytes: result.reclaimedBytes,
       ...(result.reclaimedBytesUnknown ? { reclaimedBytesUnknown: true } : {}),
+      ...(result.reclaimedBytesEstimated ? { reclaimedBytesEstimated: true } : {}),
+      ...(result.plannedBytes && result.plannedBytes > 0 ? { plannedBytes: result.plannedBytes } : {}),
       ...(result.failures && result.failures.length > 0 ? { failures: result.failures } : {}),
       ...(result.outcomes !== undefined ? { outcomes: result.outcomes } : {}),
     });
