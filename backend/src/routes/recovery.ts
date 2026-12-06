@@ -557,7 +557,7 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
       ? RecoveryPointStore.getInstance().listForStorageKey(storageKey)
         .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !retired.has(point.id))
       : [];
-    const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
+    const latestVerifications = RecoveryPointStore.getInstance().latestVerificationsForPoints(points.map((p) => p.id));
     // The listing never starts a helper, so it cannot re-read the volume's inode;
     // Docker's creation time is enough to see a volume that was deleted and
     // recreated, and its old points stop covering it at once instead of at the
@@ -566,7 +566,7 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
       storage: current,
       access: 'supported',
       points,
-      verifications,
+      verifications: latestVerifications,
       liveGenerationChanged: current !== null && !generationTokenMatchesVolume(current.generationToken, source.createdAt),
     };
     const evaluated = evaluateRootCoverage(input, now, ROOT_COVERAGE_FRESHNESS_MS);
@@ -700,13 +700,13 @@ async function listFsRootEntries(req: Request, input: {
       ? RecoveryPointStore.getInstance().listForStorageKey(identity.storageKey)
         .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !input.retired.has(point.id))
       : [];
-    const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
+    const latestVerifications = RecoveryPointStore.getInstance().latestVerificationsForPoints(points.map((p) => p.id));
     const senchoPath = entry.location?.senchoPath ?? null;
     const coverageInput: RootCoverageInput = {
       storage: identity,
       access: 'supported',
       points,
-      verifications,
+      verifications: latestVerifications,
       liveGenerationChanged: identity !== null
         && (senchoPath === null || await fsGenerationChanged(identity.generationToken, senchoPath)),
     };
@@ -840,7 +840,7 @@ recoveryRouter.get('/storage/:storageId/points', handle(async (req, res) => {
     // A point whose snapshot was forgotten is kept for audit but is no longer a
     // point anyone can restore, verify or read, so it is not listed as one.
     .filter((point) => !retired.has(point.id));
-  const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
+  const latestVerifications = RecoveryPointStore.getInstance().latestVerificationsForPoints(points.map((p) => p.id));
   res.json({
     storage: {
       id: storage.id,
@@ -851,7 +851,9 @@ recoveryRouter.get('/storage/:storageId/points', handle(async (req, res) => {
     },
     points: points.map((point) => ({
       point,
-      verifications: verifications.get(point.id) ?? [],
+      // The latest check only: the history is not needed to decide coverage, and
+      // a repository check appends a row per point on every run.
+      latestVerification: latestVerifications.get(point.id)?.[0] ?? null,
     })),
   });
 }));

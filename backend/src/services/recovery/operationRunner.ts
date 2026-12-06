@@ -1616,7 +1616,7 @@ export class RecoveryEngineService {
       if (read.evidence.self.type !== 'directory') {
         throw new RecoveryError('invalid_request', { reason: 'not_a_directory' });
       }
-      const verifications = this.points.verificationsForPoints([opened.point.id]).get(opened.point.id) ?? [];
+      const verifications = this.points.latestVerificationsForPoints([opened.point.id]).get(opened.point.id) ?? [];
       return {
         point: describePointReadEvidence(opened.point, opened.storage, verifications),
         path: input.path,
