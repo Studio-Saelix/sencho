@@ -28,6 +28,7 @@ import { RecoveryOperationStore } from '../services/recovery/operations';
 import { RecoveryPointStore } from '../services/recovery/recoveryPoints';
 import { RecoveryRepositoryStore } from '../services/recovery/repositories';
 import { buildRetentionPlan } from '../services/recovery/retentionPlan';
+import { getRecoveryMaintenanceStatus } from '../services/recovery/maintenanceStatus';
 import { MaintenanceRunStore } from '../services/recovery/maintenanceRuns';
 import { RestoreIntentStore } from '../services/recovery/restoreIntents';
 import { RestoreFenceStore } from '../services/recovery/restoreFence';
@@ -411,6 +412,27 @@ recoveryRouter.post('/repository', handle(async (req, res) => {
 }));
 
 // --- Retention --------------------------------------------------------------
+
+/**
+ * The maintenance status. A read of the recovery machinery itself, so an
+ * operator can decide what to do without taking a point first: the active
+ * repository and its latest check, recent maintenance runs, every lock, and
+ * measured disk capacity.
+ *
+ * It starts no helper and runs no restic command. Capacity is cached for a
+ * minute so repeated reads do not call the daemon each time, and a failed
+ * daemon call reports `unknown` with a warning rather than failing the answer.
+ * It never prunes and never blocks a capture: a full disk is a warning here,
+ * and only a real `insufficient_space` elsewhere fails closed.
+ *
+ * `system:settings` because the answer names the repository locator and host
+ * paths.
+ */
+recoveryRouter.get('/maintenance', handle(async (req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(await getRecoveryMaintenanceStatus(req.nodeId));
+}));
 
 /**
  * The retention plan. A dry run: it reads stored point evidence, holds and

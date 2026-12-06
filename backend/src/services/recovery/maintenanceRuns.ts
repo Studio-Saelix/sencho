@@ -154,6 +154,22 @@ export class MaintenanceRunStore {
     return row ? toRun(row) : null;
   }
 
+  /**
+   * The most recent runs, newest first, bounded so a status read never loads the
+   * whole history. With a repository id, only that repository's runs.
+   */
+  listRecent(limit: number, repositoryId?: string): MaintenanceRun[] {
+    const count = Math.max(1, Math.min(100, Math.trunc(limit)));
+    const rows = repositoryId === undefined
+      ? recoveryDb().prepare(
+        'SELECT * FROM recovery_maintenance_runs ORDER BY created_at DESC, id DESC LIMIT ?',
+      ).all(count) as MaintenanceRunRow[]
+      : recoveryDb().prepare(
+        'SELECT * FROM recovery_maintenance_runs WHERE repository_id = ? ORDER BY created_at DESC, id DESC LIMIT ?',
+      ).all(repositoryId, count) as MaintenanceRunRow[];
+    return rows.map(toRun);
+  }
+
   /** Apply the fields the worker learned. Every call also moves `updated_at`. */
   update(operationId: string, patch: MaintenanceRunUpdate, now = Date.now()): MaintenanceRun | null {
     const current = this.getByOperation(operationId);
