@@ -17,6 +17,9 @@ function statusCopy(
   if (!state) {
     return 'Campaign status is unavailable. You can still open the repository on GitHub.';
   }
+  if (state.enabled === false) {
+    return 'Reminders are turned off on this instance. You can still open the repository on GitHub.';
+  }
   if (state.status === 'opted_out' || state.optedOutAt !== null) {
     return 'Reminders are off. You can still open the repository on GitHub.';
   }

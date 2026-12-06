@@ -44,6 +44,7 @@ export const COMMUNITY_SUPPORT_NATIVE_EXTENSION: CommunitySupportNativeStarringE
 
 export interface CommunitySupportStateView {
     campaignId: string;
+    enabled: boolean;
     eligible: boolean;
     eligibleAt: number | null;
     status: CommunitySupportStatus;
@@ -265,8 +266,10 @@ export class CommunitySupportService {
             else status = 'active';
         }
 
+        const enabled = process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED !== '1';
         const promptDue = Boolean(
-            row
+            enabled
+            && row
             && eligible
             && !optedOut
             && !selfReported
@@ -278,6 +281,7 @@ export class CommunitySupportService {
 
         return {
             campaignId: row?.campaign_id ?? COMMUNITY_SUPPORT_CAMPAIGN_ID,
+            enabled,
             eligible,
             eligibleAt: row?.eligible_at ?? null,
             status,

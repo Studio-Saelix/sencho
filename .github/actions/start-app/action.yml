@@ -68,6 +68,7 @@ runs:
         PORT: ${{ inputs.port }}
         NODE_ENV: test
         SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND: 'true'
+        SENCHO_COMMUNITY_SUPPORT_DISABLED: '1'
 
     - name: Start frontend dev server
       shell: bash

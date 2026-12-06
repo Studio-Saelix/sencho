@@ -374,4 +374,19 @@ describe('prompt state machine', () => {
             .get(userId) as { n: number };
         expect(rows.n).toBe(1);
     });
+
+    it('stops prompting when an operator disables the campaign', () => {
+        const now = Date.UTC(2026, 0, 11, 10);
+        const userId = eligibleUser('prompt-operator-disabled', now);
+        process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED = '1';
+        try {
+            const state = service.getState(userId, { now });
+            expect(state.enabled).toBe(false);
+            expect(state.eligible).toBe(true);
+            expect(state.promptDue).toBe(false);
+        } finally {
+            delete process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED;
+        }
+        expect(service.getState(userId, { now }).promptDue).toBe(true);
+    });
 });

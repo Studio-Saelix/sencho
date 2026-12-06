@@ -12,6 +12,8 @@ export type CommunitySupportStatus = 'eligible' | 'active' | 'suppressed' | 'opt
  *  only; nothing in this shape claims a confirmed star or a completion. */
 export interface CommunitySupportState {
   campaignId: string;
+  /** False when an operator disables the card on this instance. */
+  enabled?: boolean;
   eligible: boolean;
   eligibleAt: number | null;
   status: CommunitySupportStatus;
