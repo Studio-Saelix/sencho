@@ -478,6 +478,7 @@ jobs:
           node --check scripts/perf/scale-benchmark.mjs
           node --check scripts/perf/idle-footprint.mjs
           node --check scripts/check-version-transition.mjs
+          node --check .github/scripts/check-pr-body.mjs
 
       - name: Unit tests
         run: |
@@ -491,3 +492,4 @@ jobs:
           node --test scripts/perf/idle-footprint.test.mjs
           node --test scripts/check-workflow-expressions.test.mjs
           node --test scripts/check-version-transition.test.mjs
+          node --test .github/scripts/check-pr-body.test.mjs

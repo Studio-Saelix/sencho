@@ -18,7 +18,7 @@ Fixes #
 
 ## Visual Proof
 
-<!-- Required for UI or behaviour changes. Before and after that can be switched or tabbed. Use a video when motion matters. If there is none, write N/A and why. Attach with the gh image extension or drag and drop; never commit files. -->
+<!-- Attach screenshots or a short video. When the change alters an existing surface, include before and after in a form a reviewer can switch between. Do not describe what a screenshot would show: attach the image. If this PR cannot produce visual proof (docs, CI, backend-only, dependency, release), write exactly `No visual proof` and at most one short clause saying why. Attach with the gh image extension or drag and drop; never commit files. -->
 
 ## Testing
 
@@ -45,7 +45,7 @@ None, because
 - [ ] Small and focused, one concern
 - [ ] What changed and why explained
 - [ ] Risk stated, with the back-out
-- [ ] Before/after proof attached, or N/A with reason
+- [ ] Before/after screenshots attached, or `No visual proof` with a one-line reason
 - [ ] Self-reviewed for correctness, security and performance
 - [ ] Lint, typecheck, tests and build pass locally, or CI covers them
 - [ ] Database changes are additive and forward-only, and rolling back is safe
