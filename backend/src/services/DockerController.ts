@@ -2061,6 +2061,73 @@ class DockerController {
     return DockerController.listedImageMatch(images, id);
   }
 
+  /**
+   * A managed image is only ever mutated while its project still resolves to
+   * the reviewed stack. This re-reads node-wide identity and the image's
+   * current labels immediately before one mutation, so a Compose edit between
+   * two removals cannot make the image ambiguous or hand it to another stack.
+   *
+   * Returns the refusal outcome when the image must not be mutated, or null
+   * when the refreshed owner still equals the plan's stack.
+   */
+  private async managedImageMutationRefusal(
+    item: PrunePlanItem,
+    scope: PruneScope,
+    knownSet: Set<string>,
+  ): Promise<PruneItemOutcome | null> {
+    if (scope !== 'managed') return null;
+    let liveOwnership: OwnershipIndex;
+    try {
+      liveOwnership = await this.destructiveOwnership();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: `Image ownership cannot be established before removal: ${sanitizeForLog(message)}. `
+          + 'Refresh the plan and confirm again',
+      };
+    }
+    let listed: { Labels?: Record<string, string> | null } | undefined;
+    try {
+      listed = await this.listedImageById(item.id);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: `Could not re-read image ownership before removal: ${sanitizeForLog(message)}. `
+          + 'Refresh the plan and confirm again',
+      };
+    }
+    if (!listed) {
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: 'Image no longer exists before its removal; refresh the plan and confirm again',
+      };
+    }
+    const owner = DockerController.resolveContainerStack(
+      listed.Labels ?? undefined,
+      liveOwnership.projectToStack,
+      knownSet,
+      liveOwnership.dirToStack,
+      liveOwnership.resolvedBase,
+    );
+    if (owner !== (item.stackName ?? null)) {
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: 'Image ownership changed since the plan was built; refresh and confirm again',
+      };
+    }
+    return null;
+  }
+
   private async executePlannedImage(
     item: PrunePlanItem,
     selfIdentity: SelfIdentityService,
@@ -2175,6 +2242,12 @@ class DockerController {
             + 'refresh the plan and confirm again',
         }, mutated);
       }
+      // Ownership is re-read for every mutation. The ID guard proves which
+      // image the tag names; this proves this stack may still delete it.
+      const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
+      if (ownershipRefusal) {
+        return DockerController.plannedImageResult(ownershipRefusal, mutated);
+      }
       try {
         await this.docker.getImage(ref).remove({ force: false });
         mutated = true;
@@ -2182,7 +2255,7 @@ class DockerController {
         if (!DockerController.dockerIsNotFound(error)) break;
       }
     }
-    return this.completePlannedImage(item, plannedRefs, mutated);
+    return this.completePlannedImage(item, plannedRefs, mutated, scope, knownSet);
   }
 
   private static remainingImageFailure(
@@ -2206,6 +2279,8 @@ class DockerController {
     item: PrunePlanItem,
     plannedRefs: string[],
     mutated: boolean,
+    scope: PruneScope,
+    knownSet: Set<string>,
   ): Promise<{ outcome: PruneItemOutcome; mutated: boolean }> {
     const removed = DockerController.plannedImageResult(
       { id: item.id, target: 'images', status: 'removed', sizeBytes: item.sizeBytes ?? 0 },
@@ -2235,6 +2310,12 @@ class DockerController {
         DockerController.remainingImageFailure(item, plannedRefs, remaining),
         mutated,
       );
+    }
+    // The final ID-addressed removal is a mutation too. Refresh ownership again
+    // so a project edit between the last untag and this call is refused.
+    const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
+    if (ownershipRefusal) {
+      return DockerController.plannedImageResult(ownershipRefusal, mutated);
     }
     try {
       await this.docker.getImage(item.id).remove({ force: false });

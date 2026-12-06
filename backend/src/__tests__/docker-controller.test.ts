@@ -1768,6 +1768,103 @@ describe('DockerController - managed image prune accounting', () => {
 
 // ── getOrphanContainers ────────────────────────────────────────────────
 
+describe('DockerController - managed image execution ownership refresh', () => {
+  const imageId = `sha256:${'3'.repeat(64)}`;
+  let dir: string;
+
+  beforeEach(async () => {
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-image-owner-'));
+    composeDirRef.current = dir;
+    allStacksRef.current = ['requested', 'other'];
+    for (const stack of allStacksRef.current) {
+      await fs.mkdir(path.join(dir, stack), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, stack, 'compose.yaml'),
+        `name: ${stack}\nservices:\n  web:\n    image: alpine\n`,
+      );
+    }
+  });
+
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * A managed image with two tags. `collisionAt` rewrites the other stack's
+   * Compose file to claim the requested project after that tag was removed,
+   * while both tags still resolve to the same full image ID.
+   */
+  async function run(
+    collisionAt: 'first-tag' | 'last-tag' | null,
+  ): Promise<{ removed: string[]; outcome: Record<string, unknown>; success: boolean }> {
+    let images = [{
+      Id: imageId,
+      RepoTags: ['app:one', 'app:two'],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockResolvedValue({ Id: imageId }),
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(ref);
+        if (
+          (ref === 'app:one' && collisionAt === 'first-tag')
+          || (ref === 'app:two' && collisionAt === 'last-tag')
+        ) {
+          await fs.writeFile(
+            path.join(dir, 'other', 'compose.yaml'),
+            'name: requested\nservices:\n  web:\n    image: alpine\n',
+          );
+        }
+        images = ref === imageId
+          ? []
+          : images.map((img) => ({ ...img, RepoTags: img.RepoTags.filter((tag) => tag !== ref) }));
+      }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    const result = await dc.executePrunePlan(plan, ['requested']);
+    return { removed, outcome: result.outcomes[0] as unknown as Record<string, unknown>, success: result.success };
+  }
+
+  it('removes both tags and the image when ownership does not change', async () => {
+    const { removed, outcome, success } = await run(null);
+
+    expect(removed).toEqual(['app:one', 'app:two', imageId]);
+    expect(outcome).toMatchObject({ status: 'removed' });
+    expect(success).toBe(true);
+  });
+
+  it('refuses the second tag when ownership becomes ambiguous after the first removal', async () => {
+    const { removed, outcome, success } = await run('first-tag');
+
+    expect(removed).toEqual(['app:one']);
+    expect(outcome).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/ownership changed/i),
+    });
+    expect(success).toBe(false);
+  });
+
+  it('refuses the final ID removal when ownership becomes ambiguous after the last tag', async () => {
+    const { removed, outcome, success } = await run('last-tag');
+
+    expect(removed).toEqual(['app:one', 'app:two']);
+    expect(outcome).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/ownership changed/i),
+    });
+    expect(success).toBe(false);
+  });
+});
+
 describe('DockerController - getOrphanContainers', () => {
   it('returns containers whose project label is not in known stacks', async () => {
     mockDocker.listContainers.mockResolvedValue([
