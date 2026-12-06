@@ -83,7 +83,6 @@ export interface ProviderReplacePlan {
   providerContainerId: string;
   /** A rewritten Compose file (Sencho repin) to copy onto the host before recreating. */
   composeCopy: { stagedPath: string; targetPath: string } | null;
-  pruneOnUpdate: boolean;
   providerReadySeconds: number;
   ackSeconds: number;
 }
@@ -141,7 +140,6 @@ export interface HelperDocker {
   create(options: Record<string, unknown>): Promise<string>;
   connect(network: string, containerId: string, endpoint: Record<string, unknown>): Promise<void>;
   start(containerId: string): Promise<void>;
-  pruneDanglingImages(): Promise<void>;
 }
 
 export interface HelperDeps {
@@ -437,13 +435,10 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
       // unpublishable success as a verification failure so recovery runs.
       return await fail('verify', `The replacement was verified but its outcome could not be recorded: ${errorText(error)}`);
     }
-    // Prune only after the success verdict is durable. The previous provider's
-    // image ID is the rollback target, and a mutable tag update can leave that
-    // image dangling; pruning before the outcome write would delete the very
-    // image a recovery needs if publishing the outcome then fails.
-    if (plan.pruneOnUpdate) {
-      await deps.docker.pruneDanglingImages().catch(error => log(`dangling image prune failed: ${errorText(error)}`));
-    }
+    // This helper never prunes images. It cannot read Sencho's rollback holds,
+    // so any delete it attempted could remove an image a recovery still needs.
+    // The old provider's image may stay dangling until a later verified prune
+    // in the Sencho process, which is the only place the keep-set is readable.
     log('replacement verified');
     return outcome;
   } catch (error) {

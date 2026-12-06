@@ -5,8 +5,19 @@
  * app/data` named volume logged "/app/data mount not found - update error
  * recovery will be unavailable" at boot.
  */
-import { describe, expect, it } from 'vitest';
-import { buildSelfUpdateComposeCmd, buildSelfUpdateRunArgs, findDataDirHost, shQuote } from '../services/SelfUpdateService';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import os from 'os';
+import path from 'path';
+import DockerController from '../services/DockerController';
+import SelfUpdateService, {
+  buildSelfUpdateComposeCmd,
+  buildSelfUpdateRunArgs,
+  findDataDirHost,
+  POST_UPDATE_PRUNE_FILE,
+  POST_UPDATE_PRUNE_PENDING_FILE,
+  shQuote,
+} from '../services/SelfUpdateService';
 
 describe('findDataDirHost', () => {
   it('returns the host path for a bind mount at /app/data', () => {
@@ -60,26 +71,30 @@ describe('buildSelfUpdateComposeCmd', () => {
   const stderrTmp = '/tmp/_sencho_err';
   const errorFile = '/app/data/.sencho-update-error';
 
-  it('appends a success-guarded dangling-image prune when pruneOnUpdate is true', () => {
+  it('requests a verified prune from the new process when pruneOnUpdate is true', () => {
     const cmd = buildSelfUpdateComposeCmd(fFlags, 'sencho', stderrTmp, errorFile, true);
-    expect(cmd).toContain('if [ $ec -eq 0 ]; then docker image prune -f');
-    // The digest-pulled recovery helper is untagged, so a bare prune would
-    // remove it. The label filter keeps the only program that can read points.
-    expect(cmd).toContain("--filter 'label!=dev.sencho.recovery.helper'");
-    // The prune suppresses its own output and `|| true` so it can never alter
-    // the helper exit code; the command still ends on exit $ec.
-    expect(cmd).toContain("docker image prune -f --filter 'label!=dev.sencho.recovery.helper' >/dev/null 2>&1 || true");
+    // The helper never runs a prune: it cannot read Sencho's rollback holds.
+    expect(cmd).not.toContain('docker image prune');
+    // A pending marker goes down before the recreate so a new process that
+    // boots first waits for the success request instead of losing the prune.
+    expect(cmd).toContain(`printf %s ${shQuote('requested')} > ${shQuote(POST_UPDATE_PRUNE_PENDING_FILE)}`);
+    expect(cmd.indexOf(POST_UPDATE_PRUNE_PENDING_FILE)).toBeLessThan(cmd.indexOf('up -d --no-deps'));
+    // The pending marker is removed again when the recreate fails.
+    expect(cmd).toContain(`rm -f ${shQuote(POST_UPDATE_PRUNE_PENDING_FILE)}`);
+    expect(cmd).toContain(`printf %s ${shQuote('requested')} > ${shQuote(POST_UPDATE_PRUNE_FILE)}`);
     expect(cmd.trim().endsWith('exit $ec')).toBe(true);
-    // Order matters: the prune must run after $ec is captured and after the
-    // error-file write, or it could shadow the recreate's exit code / clobber
-    // the error file. Lock the ordering, not just the presence of the line.
-    expect(cmd.indexOf('ec=$?')).toBeLessThan(cmd.indexOf('docker image prune'));
-    expect(cmd.indexOf(errorFile)).toBeLessThan(cmd.indexOf('docker image prune'));
+    // The success request runs only after $ec is captured and after the
+    // error-file write, so it can neither shadow the recreate's exit code nor
+    // clobber the error file.
+    expect(cmd.indexOf('ec=$?')).toBeLessThan(cmd.indexOf(POST_UPDATE_PRUNE_FILE));
+    expect(cmd.indexOf(errorFile)).toBeLessThan(cmd.indexOf(POST_UPDATE_PRUNE_FILE));
   });
 
-  it('omits the prune entirely when pruneOnUpdate is false', () => {
+  it('omits the prune request entirely when pruneOnUpdate is false', () => {
     const cmd = buildSelfUpdateComposeCmd(fFlags, 'sencho', stderrTmp, errorFile, false);
     expect(cmd).not.toContain('docker image prune');
+    expect(cmd).not.toContain(POST_UPDATE_PRUNE_FILE);
+    expect(cmd).not.toContain(POST_UPDATE_PRUNE_PENDING_FILE);
   });
 
   it('always recreates the service and persists the error file on failure', () => {
@@ -100,6 +115,112 @@ describe('buildSelfUpdateComposeCmd', () => {
     // The recreate line stays intact: its redirection and the real exit-code
     // capture follow the quoted args, so the injected `ec=0` never runs as shell.
     expect(cmd).toContain(`2>${stderrTmp}; ec=$?;`);
+  });
+});
+
+describe('SelfUpdateService.runRequestedImagePrune', () => {
+  const markerFile = path.join(os.tmpdir(), `sencho-prune-marker-${process.pid}`);
+
+  afterEach(() => {
+    fs.rmSync(markerFile, { force: true });
+    vi.restoreAllMocks();
+  });
+
+  it('consumes the marker and runs the verified prune in this process', async () => {
+    fs.writeFileSync(markerFile, 'requested');
+    const prune = vi.fn().mockResolvedValue({
+      success: true,
+      reclaimedBytes: 2048,
+      reclaimedBytesUnknown: false,
+      failures: [],
+    });
+
+    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, prune });
+
+    expect(fs.existsSync(markerFile)).toBe(false);
+    expect(prune).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the controller verified prune when the request is consumed', async () => {
+    fs.writeFileSync(markerFile, 'requested');
+    const prune = vi.spyOn(DockerController.prototype, 'pruneDanglingImages').mockResolvedValue({
+      success: true,
+      reclaimedBytes: 0,
+      reclaimedBytesUnknown: false,
+      failures: [],
+    });
+
+    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile });
+
+    expect(prune).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for the success request when only the pending marker exists', async () => {
+    const pendingFile = path.join(os.tmpdir(), `sencho-prune-pending-${process.pid}`);
+    fs.writeFileSync(pendingFile, 'requested');
+    const prune = vi.fn().mockResolvedValue({
+      success: true,
+      reclaimedBytes: 0,
+      reclaimedBytesUnknown: false,
+      failures: [],
+    });
+    setTimeout(() => fs.writeFileSync(markerFile, 'requested'), 50);
+
+    await SelfUpdateService.getInstance().runRequestedImagePrune({
+      markerFile,
+      pendingFile,
+      waitMs: 2_000,
+      prune,
+    });
+
+    expect(prune).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(markerFile)).toBe(false);
+    expect(fs.existsSync(pendingFile)).toBe(false);
+    fs.rmSync(pendingFile, { force: true });
+  });
+
+  it('clears a pending marker without pruning when no success request arrives', async () => {
+    const pendingFile = path.join(os.tmpdir(), `sencho-prune-pending-${process.pid}`);
+    fs.writeFileSync(pendingFile, 'requested');
+    const prune = vi.fn();
+
+    await SelfUpdateService.getInstance().runRequestedImagePrune({
+      markerFile,
+      pendingFile,
+      waitMs: 0,
+      prune,
+    });
+
+    expect(prune).not.toHaveBeenCalled();
+    expect(fs.existsSync(pendingFile)).toBe(false);
+  });
+
+  it('does nothing when no prune was requested', async () => {
+    fs.rmSync(markerFile, { force: true });
+    const prune = vi.fn();
+
+    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, prune });
+
+    expect(prune).not.toHaveBeenCalled();
+  });
+
+  it('reports a rejected prune instead of throwing', async () => {
+    fs.writeFileSync(markerFile, 'requested');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const prune = vi.fn().mockResolvedValue({
+      success: false,
+      reclaimedBytes: 0,
+      reclaimedBytesUnknown: false,
+      failures: ['Image references changed before removal: img-1'],
+    });
+
+    await expect(SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, prune }))
+      .resolves.toBeUndefined();
+
+    expect(warn).toHaveBeenCalledWith(
+      '[SelfUpdate] Post-update image prune did not complete:',
+      expect.stringContaining('Image references changed'),
+    );
   });
 });
 

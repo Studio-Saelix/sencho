@@ -2898,7 +2898,9 @@ describe('ComposeService - updateStack prune-on-update', () => {
     setupAutoCloseSpawn();
     mockListContainers.mockResolvedValue([]);
     mockGetGlobalSettings.mockReturnValue({ prune_on_update: '1' });
-    mockPruneDanglingImages.mockResolvedValue({ reclaimedBytes: 2_097_152 });
+    mockPruneDanglingImages.mockResolvedValue({
+      success: true, reclaimedBytes: 2_097_152, reclaimedBytesUnknown: false, failures: [],
+    });
 
     const svc = ComposeService.getInstance(1);
     const promise = svc.updateStack('my-stack');
@@ -2916,7 +2918,9 @@ describe('ComposeService - updateStack prune-on-update', () => {
     // The containerd image store reports SpaceReclaimed=0 even when it removes
     // images, so a zero figure must be omitted rather than shown as "0.0 MB".
     setupAutoCloseSpawn();
-    mockPruneDanglingImages.mockResolvedValueOnce({ reclaimedBytes: 0 });
+    mockPruneDanglingImages.mockResolvedValueOnce({
+      success: true, reclaimedBytes: 0, reclaimedBytesUnknown: false, failures: [],
+    });
     let p = ComposeService.getInstance(1).updateStack('my-stack', ws);
     await vi.advanceTimersByTimeAsync(3100);
     await p;
@@ -2924,11 +2928,50 @@ describe('ComposeService - updateStack prune-on-update', () => {
 
     ws.send.mockClear();
     setupAutoCloseSpawn();
-    mockPruneDanglingImages.mockResolvedValueOnce({ reclaimedBytes: 5 * 1024 * 1024 });
+    mockPruneDanglingImages.mockResolvedValueOnce({
+      success: true, reclaimedBytes: 5 * 1024 * 1024, reclaimedBytesUnknown: false, failures: [],
+    });
     p = ComposeService.getInstance(1).updateStack('my-stack', ws);
     await vi.advanceTimersByTimeAsync(3100);
     await p;
     expect(ws.send).toHaveBeenCalledWith('=== Pruned dangling images · reclaimed 5.0 MB ===\n');
+  });
+
+  it('streams unknown reclaimed bytes rather than a misleading zero', async () => {
+    mockListContainers.mockResolvedValue([]);
+    mockGetGlobalSettings.mockReturnValue({ prune_on_update: '1' });
+    const ws = createMockWs();
+    setupAutoCloseSpawn();
+    mockPruneDanglingImages.mockResolvedValueOnce({
+      success: true, reclaimedBytes: 1024, reclaimedBytesUnknown: true, failures: [],
+    });
+
+    const p = ComposeService.getInstance(1).updateStack('my-stack', ws);
+    await vi.advanceTimersByTimeAsync(3100);
+    await p;
+
+    expect(ws.send).toHaveBeenCalledWith('=== Pruned dangling images · reclaimed unknown ===\n');
+  });
+
+  it('reports a rejected prune distinctly from a successful no-op', async () => {
+    mockListContainers.mockResolvedValue([]);
+    mockGetGlobalSettings.mockReturnValue({ prune_on_update: '1' });
+    const ws = createMockWs();
+    setupAutoCloseSpawn();
+    mockPruneDanglingImages.mockResolvedValueOnce({
+      success: false,
+      reclaimedBytes: 0,
+      reclaimedBytesUnknown: false,
+      failures: ['Image references changed before removal: img-1'],
+    });
+
+    const p = ComposeService.getInstance(1).updateStack('my-stack', ws);
+    await vi.advanceTimersByTimeAsync(3100);
+    await p;
+
+    expect(ws.send).toHaveBeenCalledWith(
+      '=== Image prune did not complete: Image references changed before removal: img-1 ===\n',
+    );
   });
 
   it('does not prune when prune_on_update=0', async () => {

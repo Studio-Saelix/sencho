@@ -17,7 +17,6 @@ import {
   type ProviderReplacePlan,
 } from './endpointProviderReplace';
 import { createHandoffWriter, handoffOwner, type HandoffFileSystem } from './handoffFile';
-import { RECOVERY_HELPER_IMAGE_LABEL } from './recoveryHelperImage';
 
 export { HELPER_DOCKER_TIMEOUT_MS };
 
@@ -63,13 +62,6 @@ export function buildDeps(
         await docker.getNetwork(network).connect({ Container: id, EndpointConfig: endpoint });
       },
       start: async (id) => { await docker.getContainer(id).start(); },
-      // A provider replacement pulls a new Sencho image, so the old one can be
-      // left dangling. The recovery helper is pulled by digest as well and is
-      // untagged: the label filter keeps it, because it is the only program that
-      // can read this node's points.
-      pruneDanglingImages: async () => {
-        await docker.pruneImages({ filters: { dangling: ['true'], 'label!': [RECOVERY_HELPER_IMAGE_LABEL] } });
-      },
     },
     compose: (args) => new Promise(resolve => {
       execFile('docker', ['compose', ...projectFlags, ...args], {

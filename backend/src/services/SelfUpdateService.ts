@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as fs from 'fs';
 import path from 'path';
-import DockerController from './DockerController';
+import DockerController, { type ImagePruneResult } from './DockerController';
 import { DatabaseService } from './DatabaseService';
 import { disableCapability, enableCapability } from './CapabilityRegistry';
 import SelfIdentityService from './SelfIdentityService';
@@ -17,7 +17,7 @@ import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './D
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
-import { RECOVERY_HELPER_IMAGE_PRUNE_FILTER } from '../helpers/recoveryHelperImage';
+
 import {
   ENDPOINT_PROVIDER_HELPER_MAX_LIFETIME_MS,
   ENDPOINT_PROVIDER_LAUNCH_TIMEOUT_MS,
@@ -66,6 +66,16 @@ const UPDATE_ERROR_FILE = '/app/data/.sencho-update-error';
 // to copy onto the host compose file. Uses the same /app/data handoff as the
 // error file because the main process cannot reliably write to the compose working dir.
 const STAGED_PATCH_FILE = '/app/data/.sencho-compose-patch';
+
+// Marker the helper writes after a successful recreate. The new gateway
+// process consumes it and runs the verified image prune itself, because only a
+// process that can read rollback holds may delete an image.
+export const POST_UPDATE_PRUNE_FILE = '/app/data/.sencho-prune-images';
+
+// Written before the recreate and removed again if it fails. The new process
+// uses it to wait for the success request that the helper writes after the
+// recreate, closing the race where the new process boots before that write.
+export const POST_UPDATE_PRUNE_PENDING_FILE = '/app/data/.sencho-prune-pending';
 
 // How long a cached pin classification is served before a routine caller
 // re-reads it. Only config files Sencho can read directly through its own bind
@@ -195,7 +205,9 @@ export function buildComposeReadArgs(workingDir: string, imageName: string, conf
  * composeCopy is present the rewritten compose file is copied onto the host
  * BEFORE the recreate; a failed copy aborts before recreate so a half-applied
  * update never runs. The recreate writes the error file only on failure; the
- * optional dangling prune runs only on success, so the branches never overlap.
+ * optional prune request marker runs only on success, so the branches never
+ * overlap. The helper never prunes: the new gateway process consumes the marker
+ * so the verified prune can read rollback holds.
  */
 export function buildSelfUpdateComposeCmd(
   fFlags: string[],
@@ -206,6 +218,8 @@ export function buildSelfUpdateComposeCmd(
   composeCopy?: ComposeCopy,
   successMarkerFile?: string,
   successMarkerContent = '{"ok":true}',
+  pruneMarkerFile = POST_UPDATE_PRUNE_FILE,
+  prunePendingFile = POST_UPDATE_PRUNE_PENDING_FILE,
 ): string {
   // --no-deps: only Sencho is recreated, never a dependency Compose would
   // otherwise restart with it (such as the proxy carrying the Docker API).
@@ -216,11 +230,20 @@ export function buildSelfUpdateComposeCmd(
   return [
     'sleep 3',
     ...copyStep,
+    // Publish "an update is in progress" before the recreate. The new process
+    // may boot before the success request below is written, so it waits for
+    // that request while this marker exists.
+    ...(pruneOnUpdate
+      ? [`printf %s ${shQuote('requested')} > ${shQuote(prunePendingFile)} 2>/dev/null || true`]
+      : []),
     recreate,
     'ec=$?',
     `if [ $ec -ne 0 ]; then { echo "exit=$ec"; cat ${stderrTmp}; } > ${errorFile} 2>/dev/null; fi`,
     ...(pruneOnUpdate
-      ? [`if [ $ec -eq 0 ]; then docker image prune -f --filter ${shQuote(RECOVERY_HELPER_IMAGE_PRUNE_FILTER)} >/dev/null 2>&1 || true; fi`]
+      ? [`if [ $ec -ne 0 ]; then rm -f ${shQuote(prunePendingFile)} 2>/dev/null || true; fi`]
+      : []),
+    ...(pruneOnUpdate
+      ? [`if [ $ec -eq 0 ]; then printf %s ${shQuote('requested')} > ${shQuote(pruneMarkerFile)} 2>/dev/null || true; fi`]
       : []),
     ...(successMarkerFile
       ? [`if [ $ec -eq 0 ]; then printf %s ${shQuote(successMarkerContent)} > ${shQuote(successMarkerFile)}; fi`]
@@ -505,8 +528,86 @@ class SelfUpdateService {
    * node that was slow to start still gains self-management without a restart.
    */
   async initialize(): Promise<void> {
-    if (this.canSelfUpdate) return;
-    this.applyDetection(await this.detect());
+    if (!this.canSelfUpdate) this.applyDetection(await this.detect());
+    // A previous process may have completed a self-update with prune enabled.
+    // The helper writes only a marker; the verified prune runs here, where
+    // rollback holds can be read.
+    await this.runRequestedImagePrune();
+  }
+
+  /**
+   * Run the verified image prune a completed self-update requested. Kept
+   * separate from the helper so the hold set is read in a process that can see
+   * it. The marker is removed before the attempt: a request that cannot be
+   * pruned is reported in the log, not retried on every later boot.
+   */
+  async runRequestedImagePrune(options: {
+    markerFile?: string;
+    pendingFile?: string;
+    waitMs?: number;
+    prune?: () => Promise<ImagePruneResult>;
+  } = {}): Promise<void> {
+    const markerFile = options.markerFile ?? POST_UPDATE_PRUNE_FILE;
+    const pendingFile = options.pendingFile ?? POST_UPDATE_PRUNE_PENDING_FILE;
+    let requested = false;
+    let pending = false;
+    try {
+      requested = fs.existsSync(markerFile);
+      pending = fs.existsSync(pendingFile);
+    } catch (error) {
+      console.warn('[SelfUpdate] Could not check for a post-update prune request:', getErrorMessage(error, 'read failed'));
+      return;
+    }
+    if (!requested && !pending) return;
+
+    // The helper writes the pending marker before the recreate. The new
+    // process can boot before the success request lands, so wait briefly for
+    // it instead of losing the prune until the next restart.
+    if (!requested) {
+      const deadline = Date.now() + (options.waitMs ?? 10_000);
+      while (!requested && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        try {
+          requested = fs.existsSync(markerFile);
+        } catch {
+          break;
+        }
+      }
+    }
+    if (!requested) {
+      // The recreate failed or never published a success request. Clear the
+      // pending marker so a later boot does not wait for it again.
+      try {
+        fs.unlinkSync(pendingFile);
+      } catch (error) {
+        console.warn('[SelfUpdate] Could not clear a stale post-update prune request:', getErrorMessage(error, 'remove failed'));
+      }
+      return;
+    }
+
+    // Remove the request before attempting the prune. A prune that cannot be
+    // verified is reported in the log, not retried on every later boot.
+    for (const file of [markerFile, pendingFile]) {
+      try {
+        fs.unlinkSync(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn('[SelfUpdate] Could not clear the post-update prune request:', getErrorMessage(error, 'remove failed'));
+        }
+      }
+    }
+    try {
+      const result = await (options.prune ?? (() => DockerController.getInstance().pruneDanglingImages()))();
+      if (!result.success) {
+        console.warn('[SelfUpdate] Post-update image prune did not complete:', result.failures.join('; '));
+      } else if (result.reclaimedBytesUnknown) {
+        console.log('[SelfUpdate] Post-update image prune completed; reclaimed bytes unknown');
+      } else {
+        console.log(`[SelfUpdate] Post-update image prune reclaimed ${result.reclaimedBytes} bytes`);
+      }
+    } catch (error) {
+      console.error('[SelfUpdate] Post-update image prune failed:', getErrorMessage(error, 'unexpected error'));
+    }
   }
 
   /** Timer lifecycle: resume a retry armed by a transient boot failure. */
@@ -1364,7 +1465,6 @@ class SelfUpdateService {
       senchoService: ctx.serviceName,
       providerContainerId: provider.containerId,
       composeCopy,
-      pruneOnUpdate: mode === 'update' && DatabaseService.getInstance().getGlobalSettings()['prune_on_update'] === '1',
       providerReadySeconds: PROVIDER_READY_SECONDS,
       ackSeconds: PROVIDER_ACK_SECONDS,
     };

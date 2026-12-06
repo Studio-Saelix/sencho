@@ -57,6 +57,29 @@ export type {
   PruneTarget,
 } from './prunePlan';
 export { PrunePlanStaleError } from './prunePlan';
+
+/**
+ * Result of an image prune that verifies every removal against a reviewed
+ * listing. `reclaimedBytes` is the sum of the sizes the daemon reported for
+ * the images this run actually removed; `reclaimedBytesUnknown` is set when a
+ * removed image had no reported size, so callers must say "unknown" instead of
+ * presenting that total as complete. `failures` is empty only when every
+ * reviewed removal was verified or the image was already absent.
+ */
+export interface ImagePruneResult {
+  success: boolean;
+  reclaimedBytes: number;
+  reclaimedBytesUnknown: boolean;
+  failures: string[];
+}
+
+/** Shared shape of the non-plan prune results; image paths add the detail fields. */
+export interface PruneResult {
+  success: boolean;
+  reclaimedBytes: number;
+  reclaimedBytesUnknown?: boolean;
+  failures?: string[];
+}
 import {
   classifyManagedImageCandidate,
   managedImagePlanReason,
@@ -685,75 +708,209 @@ class DockerController {
     return tags.every((t) => t === '<none>:<none>');
   }
 
+  /** The held-image state read immediately before a review or removal. */
+  private async readImageHoldState(): Promise<
+    { unknown: true } | { unknown: false; isHeld: (imageId: string) => boolean }
+  > {
+    try {
+      // Dynamic import keeps the static cycle out of the module graph (the
+      // recovery services import this controller).
+      const { readHeldImageLookup } = await import('./recoveryHeldImages');
+      return readHeldImageLookup(this.nodeId);
+    } catch (error) {
+      console.error(
+        '[DockerController] Could not read held images:',
+        sanitizeForLog(getErrorMessage(error, String(error))),
+      );
+      return { unknown: true };
+    }
+  }
+
+  /** The daemon-reported size of an image, or null when it is unavailable. */
+  private static evidencedImageBytes(img: { Size?: number; VirtualSize?: number }): number | null {
+    if (typeof img.Size === 'number' && Number.isFinite(img.Size) && img.Size >= 0) return img.Size;
+    if (typeof img.VirtualSize === 'number' && Number.isFinite(img.VirtualSize) && img.VirtualSize >= 0) {
+      return img.VirtualSize;
+    }
+    return null;
+  }
+
   /**
-   * Enumerate candidate images and delete individually. Used when a recovery
-   * hold predicate is supplied so held images are never removed by a bulk
-   * Docker prune API. Reclaimed bytes come from a LayersSize before/after delta.
+   * The one verified image-prune primitive. It reviews a listing, excludes the
+   * recovery helper, Sencho's own images and every fresh rollback hold, then
+   * re-reads each candidate's live summary and the hold set immediately before
+   * removal. A removal is only attempted when the same full image ID is still
+   * present, has no containers, still carries the reviewed reference set, and
+   * still passes the caller's eligibility and ownership check. The delete is by
+   * full ID with `force: false`, so a tag or container added after the last read
+   * makes the daemon refuse rather than lose the new reference.
+   *
+   * An image that was not in the reviewed listing is never a candidate, so a
+   * newly dangling image is left alone. Any rejected or unverified removal
+   * makes the whole result a failure; an image that disappeared before its turn
+   * counts as already absent. Reclaimed bytes are the sum of the sizes the
+   * daemon reported for images this run actually removed, and become unknown
+   * when any of those sizes was unavailable.
    */
-  private async pruneImagesEnumerated(
-    eligible: (img: { Id: string; RepoTags?: string[] | null; Containers?: number }) => boolean,
-    isImageHeld?: (imageId: string) => boolean,
-  ): Promise<{ success: boolean; reclaimedBytes: number }> {
-    const beforeDf = await this.safeDfSnapshot();
+  private async pruneImagesVerified(options: {
+    context: string;
+    eligible: (img: {
+      Id: string;
+      RepoTags?: string[] | null;
+      Labels?: Record<string, string> | null;
+      Containers?: number;
+      Size?: number;
+      VirtualSize?: number;
+    }) => boolean;
+    /** Re-check ownership against live state; false refuses the removal. */
+    verify?: (
+      fresh: { Id: string; RepoTags?: string[] | null; Labels?: Record<string, string> | null; Containers?: number; Size?: number; VirtualSize?: number },
+      reviewed: { Id: string; RepoTags?: string[] | null; Labels?: Record<string, string> | null; Containers?: number; Size?: number; VirtualSize?: number },
+    ) => Promise<boolean> | boolean;
+    /** Extra hold predicate supplied by a caller. It can only protect more images. */
+    isImageHeld?: (imageId: string) => boolean;
+  }): Promise<ImagePruneResult> {
+    const failures: string[] = [];
+    const initialHolds = await this.readImageHoldState();
+    if (initialHolds.unknown) {
+      return {
+        success: false,
+        reclaimedBytes: 0,
+        reclaimedBytesUnknown: true,
+        failures: ['Held image state is unreadable, so no image was removed'],
+      };
+    }
+
     type ImageSummary = {
       Id: string;
       RepoTags?: string[] | null;
       Labels?: Record<string, string> | null;
       Containers?: number;
+      Size?: number;
+      VirtualSize?: number;
     };
-    const rawImages = await this.docker.listImages({ all: false }) as ImageSummary[];
-    // Sencho's own images are never candidates, whoever calls this: the recovery
-    // helper is unused by any container and would otherwise read as prunable, and
-    // removing it takes away the only program that can read that node's points.
     const selfIdentity = SelfIdentityService.getInstance();
-    const candidates = rawImages
-      .filter((img) => eligible(img)
-        && !DockerController.isRecoveryHelperImage(img)
-        && !selfIdentity.isOwnImage(img.Id)
-        && !isImageHeld?.(img.Id));
+    const isProtected = (
+      img: ImageSummary,
+      holds: { isHeld: (imageId: string) => boolean },
+    ): boolean =>
+      DockerController.isRecoveryHelperImage(img)
+      || selfIdentity.isOwnImage(img.Id)
+      || isFullySyntheticHoldImage(img.RepoTags ?? [])
+      || holds.isHeld(img.Id)
+      || options.isImageHeld?.(img.Id) === true;
 
-    // A registration can lag a pull, and a candidate can be tagged or start
-    // being used between the listing and the removal. Re-read the summaries once
-    // before deleting so the durable label, self identity and the eligibility
-    // predicate are asked again against the state removal will act on.
-    const freshById = new Map<string, ImageSummary>();
-    for (const img of await this.docker.listImages({ all: false }) as ImageSummary[]) freshById.set(img.Id, img);
-    let rejected = false;
-    for (const img of candidates) {
-      const fresh = freshById.get(img.Id);
-      if (!fresh) continue;
-      if (!eligible(fresh) || DockerController.isRecoveryHelperImage(fresh)) continue;
-      if (selfIdentity.isOwnImage(fresh.Id) || isImageHeld?.(fresh.Id)) continue;
+    // The reviewed listing is the only source of candidates. An image that
+    // becomes dangling after this point is not on it and is left alone.
+    const reviewed = (await this.docker.listImages({ all: false }) as ImageSummary[])
+      .filter((img) => options.eligible(img) && !isProtected(img, initialHolds));
+
+    let reclaimedBytes = 0;
+    let reclaimedBytesUnknown = false;
+    for (const planned of reviewed) {
+      // Re-read the hold set for every removal: a rollback hold created after
+      // the review must protect its image, and an unreadable set stops pruning.
+      const holds = await this.readImageHoldState();
+      if (holds.unknown) {
+        failures.push('Held image state became unreadable, so the remaining images were not removed');
+        break;
+      }
+      if (isProtected(planned, holds)) {
+        failures.push(`Image ${sanitizeForLog(planned.Id)} is protected or held`);
+        continue;
+      }
+
+      // Read the candidate's live summary immediately before this removal. A
+      // single list per candidate is deliberate: it is the state the delete
+      // is about to act on, not a snapshot shared with an earlier candidate.
+      let fresh: ImageSummary | undefined;
       try {
-        // Not forced: a tag or container added after the listing must make the
-        // daemon refuse the removal instead of losing the new reference.
+        fresh = (await this.docker.listImages({ all: false }) as ImageSummary[])
+          .find((img) => img.Id === planned.Id);
+      } catch (error) {
+        failures.push(
+          `Could not re-read image ${sanitizeForLog(planned.Id)} before removal: `
+          + sanitizeForLog(getErrorMessage(error, String(error))),
+        );
+        continue;
+      }
+      // Already removed by someone else: nothing left to verify.
+      if (!fresh) continue;
+      if (fresh.Id !== planned.Id) {
+        failures.push(`Image identity changed before removal: ${sanitizeForLog(planned.Id)}`);
+        continue;
+      }
+      if (isProtected(fresh, holds)) {
+        failures.push(`Image ${sanitizeForLog(fresh.Id)} became protected or held before removal`);
+        continue;
+      }
+      if ((fresh.Containers ?? 0) !== 0) {
+        failures.push(`Image ${sanitizeForLog(fresh.Id)} gained a container before removal`);
+        continue;
+      }
+      if (!pruneImageReferencesEqual(planned.RepoTags, fresh.RepoTags)) {
+        failures.push(`Image references changed before removal: ${sanitizeForLog(fresh.Id)}`);
+        continue;
+      }
+      if (!options.eligible(fresh)) {
+        failures.push(`Image ${sanitizeForLog(fresh.Id)} is no longer eligible for this prune`);
+        continue;
+      }
+      if (options.verify) {
+        let verified = false;
+        try {
+          verified = await options.verify(fresh, planned);
+        } catch (error) {
+          failures.push(
+            `Image ${sanitizeForLog(fresh.Id)} ownership could not be read before removal: `
+            + sanitizeForLog(getErrorMessage(error, String(error))),
+          );
+          continue;
+        }
+        if (!verified) {
+          failures.push(`Image ${sanitizeForLog(fresh.Id)} ownership could not be verified before removal`);
+          continue;
+        }
+      }
+
+      try {
+        // Not forced: a tag or container added after the reads above must make
+        // the daemon refuse the removal instead of losing the new reference.
         await this.docker.getImage(fresh.Id).remove({ force: false });
-      } catch (e) {
-        if (!DockerController.dockerIsNotFound(e)) rejected = true;
-        console.error(`[pruneImagesEnumerated] Failed to remove image ${sanitizeForLog(fresh.Id)}:`, e);
+        const size = DockerController.evidencedImageBytes(fresh);
+        if (size === null) reclaimedBytesUnknown = true;
+        else reclaimedBytes += size;
+      } catch (error) {
+        if (DockerController.dockerIsNotFound(error)) continue;
+        failures.push(
+          `Removal of image ${sanitizeForLog(fresh.Id)} was refused: `
+          + sanitizeForLog(getErrorMessage(error, String(error))),
+        );
       }
     }
 
-    const afterDf = await this.safeDfSnapshot();
-    let reclaimedBytes = 0;
-    if (typeof beforeDf?.LayersSize === 'number' && typeof afterDf?.LayersSize === 'number') {
-      reclaimedBytes = Math.max(0, beforeDf.LayersSize - afterDf.LayersSize);
+    if (failures.length > 0) {
+      console.warn(`[${options.context}] Verified image prune did not complete: ${failures.join('; ')}`);
     }
-    return { success: !rejected, reclaimedBytes };
+    return {
+      success: failures.length === 0,
+      reclaimedBytes,
+      reclaimedBytesUnknown,
+      failures,
+    };
   }
 
   // Sencho's own image, networks, and named volumes are always in use by the
   // running container, so Docker's server-side prune APIs (pruneContainers,
-  // pruneImages, pruneNetworks) skip them by definition, and so does the
-  // volume prune, which lists only unused volumes (pruneVolumesEnumerated). No
-  // extra self-guard is needed at this layer; the `managed` scope path goes
-  // through `pruneManagedOnly`, which adds an explicit self filter for
-  // defense-in-depth.
+  // pruneNetworks) skip them by definition, and so does the volume prune, which
+  // lists only unused volumes (pruneVolumesEnumerated). Images never use a
+  // server-side prune: `pruneImagesVerified` excludes the recovery helper and
+  // self image explicitly, because the helper is untagged and unused.
   public async pruneSystem(
     target: 'containers' | 'images' | 'networks' | 'volumes',
     labelFilter?: string,
     isImageHeld?: (imageId: string) => boolean,
-  ) {
+  ): Promise<PruneResult> {
     let spaceReclaimed = 0;
     if (target === 'containers') {
       const filters: Record<string, string[]> = {};
@@ -761,19 +918,15 @@ class DockerController {
       const r = await this.docker.pruneContainers({ filters });
       spaceReclaimed = r.SpaceReclaimed || 0;
     } else if (target === 'images') {
-      if (isImageHeld) {
-        return this.pruneImagesEnumerated((img) => (img.Containers ?? 0) === 0, isImageHeld);
-      }
-      // Remove all unused images, not just dangling ones. The recovery helper is
-      // pulled by digest, so no container references it and it reads as unused;
-      // the negated label keeps the only program that can read this node's points.
-      const filters: Record<string, string[] | Record<string, boolean>> = {
-        dangling: { 'false': true },
-        'label!': [RECOVERY_HELPER_IMAGE_LABEL],
-      };
-      if (labelFilter) filters.label = [labelFilter];
-      const r = await this.docker.pruneImages({ filters });
-      spaceReclaimed = r.SpaceReclaimed || 0;
+      // Never Docker's bulk image prune: it selects its own candidates at
+      // request time and cannot see rollback holds. The verified enumeration
+      // reviews unused images and re-reads holds before each removal.
+      return this.pruneImagesVerified({
+        context: 'pruneSystem(images)',
+        eligible: (img) => (img.Containers ?? 0) === 0
+          && (!labelFilter || DockerController.matchesLabelFilter(img.Labels, labelFilter)),
+        isImageHeld,
+      });
     } else if (target === 'networks') {
       const filters: Record<string, string[]> = {};
       if (labelFilter) filters.label = [labelFilter];
@@ -853,12 +1006,16 @@ class DockerController {
   // which uses { dangling: { 'false': true } } to remove every unused image.
   // Used by the prune-on-update flow to reclaim the layers a pull/recreate
   // orphans, without touching tagged images for stopped stacks.
-  public async pruneDanglingImages(isImageHeld?: (imageId: string) => boolean): Promise<{ success: boolean; reclaimedBytes: number }> {
-    // Always enumerate, even with no hold predicate: the bulk prune API cannot
-    // consult SelfIdentityService, and the recovery helper is untagged and
-    // unreferenced, so Docker would remove the only program that can read this
-    // node's points. `pruneImagesEnumerated` always skips Sencho's own images.
-    return this.pruneImagesEnumerated((img) => DockerController.isDanglingImage(img), isImageHeld);
+  public async pruneDanglingImages(isImageHeld?: (imageId: string) => boolean): Promise<ImagePruneResult> {
+    // Always use the verified enumeration: the bulk prune API cannot consult
+    // SelfIdentityService or recovery holds, and the recovery helper is
+    // untagged and unreferenced, so Docker would remove the only program that
+    // can read this node's points.
+    return this.pruneImagesVerified({
+      context: 'pruneDanglingImages',
+      eligible: (img) => DockerController.isDanglingImage(img),
+      isImageHeld,
+    });
   }
 
   public async getImages() {
@@ -1140,7 +1297,7 @@ class DockerController {
     target: 'images' | 'volumes' | 'networks',
     knownStackNames: string[],
     isImageHeld?: (imageId: string) => boolean,
-  ): Promise<{ success: boolean; reclaimedBytes: number }> {
+  ): Promise<PruneResult> {
     const knownSet = new Set(knownStackNames);
     // A destructive prune reads ownership fresh over every stack on the node:
     // a cache entry or a narrower list can predate a save or a direct compose
@@ -1223,76 +1380,27 @@ class DockerController {
     } else if (target === 'images') {
       // A scoped image delete needs the image's own project label. A free image
       // whose repository merely matches a stack, or that a stack's container
-      // used before, is not ownership evidence and is never deleted here.
+      // used before, is not ownership evidence and is never deleted here. The
+      // verified primitive re-reads each live summary and the hold set, and the
+      // ownership check below re-reads node-wide identity before removal.
       const resolveStack = (
         labels: Record<string, string> | undefined,
         index: OwnershipIndex,
       ) => DockerController.resolveContainerStack(
         labels, index.projectToStack, knownSet, index.dirToStack, index.resolvedBase,
       );
-      const rawImages = (await this.docker.listImages({ all: false })) as Array<{
-        Id: string;
-        RepoTags?: string[] | null;
-        Labels?: Record<string, string>;
-        Size?: number;
-        Containers?: number;
-      }>;
-      const prunable = rawImages.filter((img) => {
-        if (img.Containers !== 0 || selfIdentity.isOwnImage(img.Id)) return false;
-        if (DockerController.isRecoveryHelperImage(img)) return false;
-        if (isImageHeld?.(img.Id)) return false;
-        return resolveStack(img.Labels, ownership) !== null;
+      return this.pruneImagesVerified({
+        context: 'pruneManagedOnly(images)',
+        eligible: (img) => (img.Containers ?? 0) === 0 && resolveStack(img.Labels ?? undefined, ownership) !== null,
+        verify: async (fresh, planned) => {
+          const reviewedStack = resolveStack(planned.Labels ?? undefined, ownership);
+          if (reviewedStack === null) return false;
+          const liveOwnership = await this.destructiveOwnership();
+          const liveStack = resolveStack(fresh.Labels ?? undefined, liveOwnership);
+          return liveStack !== null && liveStack === reviewedStack;
+        },
+        isImageHeld,
       });
-      // df-before / df-after delta is the only honest measurement of bytes
-      // actually freed. Per-image (Size - SharedSize) undercounts layers
-      // shared exclusively between prunable images (Docker frees the layer
-      // once, but the per-image formula subtracts it from every referrer).
-      const beforeDf = await this.safeDfSnapshot();
-      for (const img of prunable) {
-        // Ownership, labels and container references are read again immediately
-        // before this removal. A project edit, retag or newly retained container
-        // during the slow calls above cannot make the old snapshot authoritative.
-        const liveOwnership = await this.destructiveOwnership();
-        const freshImages = (await this.docker.listImages({ all: false })) as Array<{
-          Id: string;
-          Labels?: Record<string, string> | null;
-          Containers?: number;
-        }>;
-        const fresh = freshImages.find((entry) => entry.Id === img.Id);
-        if (!fresh) continue;
-        if ((fresh.Containers ?? 0) !== 0) continue;
-        if (DockerController.isRecoveryHelperImage(fresh)) continue;
-        if (selfIdentity.isOwnImage(fresh.Id) || isImageHeld?.(fresh.Id)) continue;
-        if (resolveStack(fresh.Labels ?? undefined, liveOwnership) === null) continue;
-        const refs = await this.docker.listContainers({ all: true }) as Array<{ ImageID?: string }>;
-        if (refs.some((container) => container.ImageID === fresh.Id)) continue;
-        try {
-          // Not forced: the daemon refuses a removal whose image gained a
-          // reference or user after the listing.
-          await this.docker.getImage(img.Id).remove({ force: false });
-        } catch (e) {
-          console.error(`[pruneManagedOnly] Failed to remove image ${fresh.Id}:`, e);
-        }
-      }
-      const afterDf = await this.safeDfSnapshot();
-      if (typeof beforeDf?.LayersSize === 'number' && typeof afterDf?.LayersSize === 'number') {
-        // Clamp to 0: a concurrent pull during the prune can grow on-disk
-        // bytes, and attributing that growth to "reclaimed" would mislead.
-        reclaimedBytes = Math.max(0, beforeDf.LayersSize - afterDf.LayersSize);
-      } else if (beforeDf) {
-        // After-snapshot failed but we have the before-snapshot, so fall
-        // back to a per-image lower bound. (We deliberately do not fall back
-        // on after-only: after the prune those image IDs are gone from the
-        // daemon's view, so a SharedSize map built from afterDf would treat
-        // every pruned image as having no sharing and over-report.)
-        console.warn('[pruneManagedOnly] docker df after-snapshot unavailable; reporting per-image lower bound');
-        const shared = DockerController.mapSharedSizesFromDf(beforeDf);
-        for (const img of prunable) {
-          reclaimedBytes += Math.max(0, (img.Size ?? 0) - (shared.get(img.Id) ?? 0));
-        }
-      } else {
-        console.warn('[pruneManagedOnly] docker df unavailable on both ends; reporting 0 reclaimed');
-      }
     }
 
     return { success: true, reclaimedBytes };
@@ -1776,12 +1884,25 @@ class DockerController {
         }
 
         if (target === 'images') {
-          if (isImageHeld?.(item.id)) {
+          // Re-read holds immediately before this removal; the predicate the
+          // caller built when the plan was reviewed can be older than a
+          // generation captured in between.
+          const holds = await this.readImageHoldState();
+          if (holds.unknown) {
+            outcomes.push({
+              id: item.id,
+              target: 'images',
+              status: 'failed',
+              error: 'Held image state is unreadable, so this image was not removed',
+            });
+            continue;
+          }
+          if (holds.isHeld(item.id) || isImageHeld?.(item.id)) {
             outcomes.push({
               id: item.id,
               target: 'images',
               status: 'skipped',
-              reason: 'Image held for pending service-update recovery',
+              reason: 'Image held for pending recovery',
             });
             continue;
           }

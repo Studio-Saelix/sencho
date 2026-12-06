@@ -128,7 +128,6 @@ describe('helper wiring', () => {
     senchoService: 'sencho',
     providerContainerId: 'proxy-id',
     composeCopy: null,
-    pruneOnUpdate: false,
     providerReadySeconds: 60,
     ackSeconds: 180,
   };

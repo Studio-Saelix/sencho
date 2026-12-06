@@ -71,6 +71,8 @@ vi.mock('util', () => ({
 
 import DockerController from '../services/DockerController';
 import { CacheService } from '../services/CacheService';
+import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
+import { ServiceUpdateRecoveryService } from '../services/ServiceUpdateRecoveryService';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -1069,6 +1071,53 @@ describe('DockerController.executePrunePlan', () => {
     expect(imageRemove).not.toHaveBeenCalled();
     expect(result.outcomes).toEqual([
       expect.objectContaining({ id: 'img1', target: 'images', status: 'skipped', reason: expect.stringMatching(/held/i) }),
+    ]);
+  });
+
+  it('re-reads the live hold set immediately before deleting even when the caller predicate is stale', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img1', RepoTags: ['app:latest'], Size: 1000, Containers: 0 },
+    ]);
+    const imageRemove = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: imageRemove });
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'all', [], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+
+    // The predicate handed to execute was built before the plan and is stale;
+    // the per-item read of the live recovery services must still see the hold.
+    const stackHeld = vi.spyOn(StackUpdateRecoveryService.getInstance(), 'getHeldImageIds')
+      .mockReturnValue(new Set());
+    vi.spyOn(ServiceUpdateRecoveryService.getInstance(), 'getHeldImageIds')
+      .mockReturnValue(new Set());
+    stackHeld.mockReturnValue(new Set(['img1']));
+
+    const result = await dc.executePrunePlan(plan, [], () => false);
+
+    expect(imageRemove).not.toHaveBeenCalled();
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ id: 'img1', target: 'images', status: 'skipped', reason: expect.stringMatching(/held/i) }),
+    ]);
+  });
+
+  it('never removes an image that only became dangling after the plan was reviewed', async () => {
+    const reviewed = { Id: 'img-reviewed', RepoTags: [], Size: 100, Containers: 0 };
+    mockDocker.listImages.mockResolvedValue([reviewed]);
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'all', [], 1);
+    expect(plan.items.map((item) => item.id)).toEqual(['img-reviewed']);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+
+    const late = { Id: 'img-late', RepoTags: [], Size: 900, Containers: 0 };
+    mockDocker.listImages.mockResolvedValue([reviewed, late]);
+    const removes = mockImageRemove();
+
+    const result = await dc.executePrunePlan(plan, []);
+
+    expect(removes.map((entry) => entry.name)).toEqual(['img-reviewed']);
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ id: 'img-reviewed', target: 'images', status: 'removed' }),
     ]);
   });
 

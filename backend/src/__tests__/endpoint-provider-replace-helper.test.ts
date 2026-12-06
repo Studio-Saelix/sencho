@@ -25,7 +25,6 @@ function plan(overrides: Partial<ProviderReplacePlan> = {}): ProviderReplacePlan
     senchoService: 'sencho',
     providerContainerId: 'old-proxy-id-0000000000',
     composeCopy: null,
-    pruneOnUpdate: false,
     providerReadySeconds: 60,
     ackSeconds: 180,
     ...overrides,
@@ -63,7 +62,6 @@ interface Fake {
   removed: string[];
   removedFiles: string[];
   connected: Array<[string, string]>;
-  pruned: string[];
   log: string[];
 }
 
@@ -81,7 +79,7 @@ function fake(options: {
 } = {}): Fake {
   let now = 0;
   const files = new Map<string, unknown>();
-  const state: Omit<Fake, 'deps'> = { files, composeCalls: [], created: [], removed: [], removedFiles: [], connected: [], pruned: [], log: [] };
+  const state: Omit<Fake, 'deps'> = { files, composeCalls: [], created: [], removed: [], removedFiles: [], connected: [], log: [] };
   const deps: HelperDeps = {
     docker: {
       ping: options.ping ?? (async () => undefined),
@@ -96,7 +94,6 @@ function fake(options: {
       },
       connect: async (network, id) => { state.connected.push([network, id]); },
       start: async () => undefined,
-      pruneDanglingImages: async () => { state.pruned.push('dangling'); },
     },
     compose: async (args) => {
       state.composeCalls.push(args);
@@ -241,15 +238,6 @@ describe('replaceProvider', () => {
   it('accepts an ack that arrives late but inside the deadline', async () => {
     const f = staged(fake({ onSleep: ackAt(170_000) }));
     expect((await replaceProvider(plan(), f.deps)).ok).toBe(true);
-  });
-
-  it('prunes dangling images only after a verified success, and only when enabled', async () => {
-    const enabled = staged(fake({ onSleep: ackAt(10_000) }));
-    await replaceProvider(plan({ pruneOnUpdate: true }), enabled.deps);
-    expect(enabled.pruned).toEqual(['dangling']);
-    const failed = staged(fake());
-    await replaceProvider(plan({ pruneOnUpdate: true }), failed.deps);
-    expect(failed.pruned).toEqual([]);
   });
 
   it('restores the previous provider when its recreate fails (unhealthy or bad config) and never touches Sencho', async () => {
@@ -405,20 +393,6 @@ describe('replaceProvider', () => {
     expect(f.files.has(outcomePath)).toBe(false);
     expect(f.files.has(helperFiles.recreated(HELPER_DATA_DIR, OP))).toBe(false);
     expect(f.log).toContainEqual(expect.stringContaining('could not write the outcome file'));
-  });
-
-  it('does not prune the rollback image before the success outcome is durable', async () => {
-    const f = staged(fake({ onSleep: ackAt(10_000) }));
-    const writeJson = f.deps.writeJson;
-    f.deps.writeJson = async (path, value) => {
-      if (path === outcomePath) throw new Error('ENOSPC: no space left on device');
-      await writeJson(path, value);
-    };
-    const outcome = await replaceProvider(plan({ scope: 'provider', pruneOnUpdate: true }), f.deps);
-    expect(outcome).toMatchObject({ ok: false, rollback: { restored: true } });
-    // The snapshot's old image ID is the rollback target. Pruning before the
-    // verdict is durable would delete it and make that rollback impossible.
-    expect(f.pruned).toEqual([]);
   });
 
   it('recovers when a verified success cannot publish its outcome', async () => {

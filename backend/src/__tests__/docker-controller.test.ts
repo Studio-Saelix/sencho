@@ -840,15 +840,21 @@ describe('DockerController - pruneSystem', () => {
     expect(result).toEqual({ success: true, reclaimedBytes: 1024 });
   });
 
-  it('prunes images with dangling false filter', async () => {
-    mockDocker.pruneImages.mockResolvedValue({ SpaceReclaimed: 2048 });
+  it('prunes unused images through the verified enumeration, never the bulk API', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-free', RepoTags: ['app:1'], Containers: 0, Size: 2048 },
+      { Id: 'img-used', RepoTags: ['app:2'], Containers: 1, Size: 4096 },
+    ]);
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
     const dc = DockerController.getInstance(1);
-    await dc.pruneSystem('images');
+    const result = await dc.pruneSystem('images');
 
-    expect(mockDocker.pruneImages).toHaveBeenCalledWith({
-      filters: expect.objectContaining({ dangling: { 'false': true } }),
-    });
+    expect(mockDocker.pruneImages).not.toHaveBeenCalled();
+    expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
+    expect(removeFn).toHaveBeenCalledWith({ force: false });
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 2048, reclaimedBytesUnknown: false });
   });
 
   it('includes label filter when provided', async () => {
@@ -891,37 +897,31 @@ describe('DockerController - pruneSystem', () => {
 // ── pruneDanglingImages ────────────────────────────────────────────────
 
 describe('DockerController - pruneDanglingImages', () => {
-  it('enumerates only dangling images and returns reclaimed bytes', async () => {
+  it('enumerates only dangling images and returns evidenced reclaimed bytes', async () => {
     mockDocker.listImages.mockResolvedValue([
-      { Id: 'img-dangling', RepoTags: [], Containers: 0 },
-      { Id: 'img-tagged', RepoTags: ['app:1'], Containers: 0 },
+      { Id: 'img-dangling', RepoTags: [], Containers: 0, Size: 2000 },
+      { Id: 'img-tagged', RepoTags: ['app:1'], Containers: 0, Size: 500 },
     ]);
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000 })
-      .mockResolvedValueOnce({ LayersSize: 3000 });
     const removeFn = vi.fn().mockResolvedValue(undefined);
     mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneDanglingImages();
 
-    // The bulk API cannot consult SelfIdentityService, so every dangling-image
-    // prune enumerates instead and skips Sencho's own images.
+    // The bulk API cannot consult SelfIdentityService or holds, so every
+    // dangling-image prune enumerates instead and skips Sencho's own images.
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-dangling');
     // A candidate that gained a tag after the listing must not lose it.
     expect(removeFn).toHaveBeenCalledWith({ force: false });
-    expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
+    expect(result).toEqual({ success: true, reclaimedBytes: 2000, reclaimedBytesUnknown: false, failures: [] });
   });
 
   it('reports a failed enumerated prune instead of success', async () => {
     mockDocker.listImages.mockResolvedValue([
-      { Id: 'img-rejected', RepoTags: [], Containers: 0 },
+      { Id: 'img-rejected', RepoTags: [], Containers: 0, Size: 100 },
     ]);
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000 })
-      .mockResolvedValueOnce({ LayersSize: 5000 });
     const removeFn = vi.fn().mockRejectedValue(new Error('removal refused'));
     mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
@@ -936,14 +936,11 @@ describe('DockerController - pruneDanglingImages', () => {
 // recovery must never be deleted by any image-prune path. ──────────────
 
 describe('DockerController - prune holds (isImageHeld)', () => {
-  it('pruneSystem("images") falls back to enumerate-and-delete when isImageHeld is given, skipping the held image', async () => {
+  it('pruneSystem("images") enumerates and skips a held image', async () => {
     mockDocker.listImages.mockResolvedValue([
-      { Id: 'img-held', RepoTags: ['app:1'], Containers: 0 },
-      { Id: 'img-free', RepoTags: ['app:2'], Containers: 0 },
+      { Id: 'img-held', RepoTags: ['app:1'], Containers: 0, Size: 2000 },
+      { Id: 'img-free', RepoTags: ['app:2'], Containers: 0, Size: 2000 },
     ]);
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000 })
-      .mockResolvedValueOnce({ LayersSize: 3000 });
     const removeFn = vi.fn().mockResolvedValue(undefined);
     mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
@@ -954,18 +951,15 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
     expect(removeFn).toHaveBeenCalledWith({ force: false });
-    expect(result).toEqual({ success: true, reclaimedBytes: 2000 });
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 2000 });
   });
 
-  it('pruneDanglingImages falls back to enumerate-and-delete when isImageHeld is given, skipping the held image', async () => {
+  it('pruneDanglingImages skips a held dangling image', async () => {
     mockDocker.listImages.mockResolvedValue([
-      { Id: 'img-held', RepoTags: [], Containers: 0 },
-      { Id: 'img-free', RepoTags: ['<none>:<none>'], Containers: 0 },
-      { Id: 'img-tagged', RepoTags: ['app:1'], Containers: 0 }, // not dangling; excluded regardless of hold
+      { Id: 'img-held', RepoTags: [], Containers: 0, Size: 1000 },
+      { Id: 'img-free', RepoTags: ['<none>:<none>'], Containers: 0, Size: 1000 },
+      { Id: 'img-tagged', RepoTags: ['app:1'], Containers: 0, Size: 1000 }, // not dangling; excluded regardless of hold
     ]);
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000 })
-      .mockResolvedValueOnce({ LayersSize: 4000 });
     const removeFn = vi.fn().mockResolvedValue(undefined);
     mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
@@ -976,13 +970,10 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
     expect(removeFn).toHaveBeenCalledWith({ force: false });
-    expect(result).toEqual({ success: true, reclaimedBytes: 1000 });
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 1000 });
   });
 
   it('pruneManagedOnly("images") re-checks isImageHeld immediately before each delete', async () => {
-    mockDocker.df
-      .mockResolvedValueOnce({ LayersSize: 5000, Images: [] })
-      .mockResolvedValueOnce({ LayersSize: 4000, Images: [] });
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img-held', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
       { Id: 'img-free', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
@@ -1000,15 +991,117 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     expect(result.success).toBe(true);
   });
 
-  it('pruneSystem("images") keeps the bulk Docker prune API when no isImageHeld predicate is given', async () => {
-    mockDocker.pruneImages.mockResolvedValue({ SpaceReclaimed: 999 });
+  it('pruneSystem("images") still enumerates when no isImageHeld predicate is given', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-free', RepoTags: ['app:1'], Containers: 0, Size: 999 },
+    ]);
+    mockDocker.getImage.mockReturnValue({ remove: vi.fn().mockResolvedValue(undefined) });
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneSystem('images');
 
-    expect(mockDocker.pruneImages).toHaveBeenCalled();
-    expect(mockDocker.listImages).not.toHaveBeenCalled();
-    expect(result).toEqual({ success: true, reclaimedBytes: 999 });
+    // The bulk API cannot see holds or Sencho's own images, so it is never used.
+    expect(mockDocker.pruneImages).not.toHaveBeenCalled();
+    expect(mockDocker.listImages).toHaveBeenCalled();
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 999 });
+  });
+});
+
+// ── Verified image-prune races ─────────────────────────────────────────
+
+describe('DockerController - verified image prune races', () => {
+  afterEach(() => {
+    // These tests install per-call implementations; clear them so later
+    // suites in this file do not inherit a stale listing sequence.
+    mockDocker.listImages.mockReset();
+    mockDocker.getImage.mockReset();
+    mockDocker.listImages.mockResolvedValue([]);
+    vi.restoreAllMocks();
+    vi.spyOn(StackUpdateRecoveryService.getInstance(), 'getHeldImageIds').mockReturnValue(new Set());
+    vi.spyOn(ServiceUpdateRecoveryService.getInstance(), 'getHeldImageIds').mockReturnValue(new Set());
+  });
+
+  it('pruneSystem("images") refuses a candidate retagged between review and removal', async () => {
+    const reviewed = { Id: 'img-retag', RepoTags: ['app:1'], Containers: 0, Size: 1000 };
+    let listings = 0;
+    mockDocker.listImages.mockImplementation(async () => {
+      listings += 1;
+      return [listings === 1 ? reviewed : { ...reviewed, RepoTags: ['app:1', 'extra:keep'] }];
+    });
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+
+    const result = await DockerController.getInstance(1).pruneSystem('images');
+
+    // The delete is by full ID, and the changed reviewed reference set means
+    // the candidate is refused rather than deleted under its new tag.
+    expect(removeFn).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.failures?.join(' ')).toMatch(/references changed/i);
+  });
+
+  it('pruneDanglingImages leaves a newly dangling image that was not reviewed', async () => {
+    const reviewed = { Id: 'img-reviewed', RepoTags: [], Containers: 0, Size: 500 };
+    const late = { Id: 'img-late', RepoTags: [], Containers: 0, Size: 900 };
+    let listings = 0;
+    mockDocker.listImages.mockImplementation(async () => {
+      listings += 1;
+      return listings === 1 ? [reviewed] : [reviewed, late];
+    });
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((id: string) => ({
+      remove: vi.fn().mockImplementation(async () => { removed.push(id); }),
+    }));
+
+    const result = await DockerController.getInstance(1).pruneDanglingImages();
+
+    expect(removed).toEqual(['img-reviewed']);
+    expect(result).toMatchObject({
+      success: true,
+      reclaimedBytes: 500,
+      reclaimedBytesUnknown: false,
+    });
+  });
+
+  it('pruneManagedOnly refuses a candidate that gains a rollback hold after review', async () => {
+    const image = {
+      Id: 'img-late-hold',
+      Containers: 0,
+      Size: 300,
+      Labels: { 'com.docker.compose.project': 'any-stack' },
+    };
+    mockDocker.listImages.mockImplementation(async () => {
+      // The hold is captured after the review listing and before the
+      // per-candidate hold read that precedes removal.
+      holdStackImages(['img-late-hold']);
+      return [image];
+    });
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+
+    const result = await DockerController.getInstance(1).pruneManagedOnly('images', ['any-stack']);
+
+    expect(removeFn).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.failures?.join(' ')).toMatch(/protected or held/i);
+  });
+
+  it('does not remove any image when the held state becomes unreadable', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-a', RepoTags: [], Containers: 0, Size: 100 },
+    ]);
+    vi.spyOn(StackUpdateRecoveryService.getInstance(), 'getHeldImageIds').mockReturnValue(null);
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+
+    const result = await DockerController.getInstance(1).pruneDanglingImages();
+
+    expect(removeFn).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      success: false,
+      reclaimedBytes: 0,
+      reclaimedBytesUnknown: true,
+    });
   });
 });
 
@@ -1526,83 +1619,48 @@ describe('DockerController - managed image prune accounting', () => {
     expect(result.reclaimableBytes).toBe(0);
   });
 
-  it('pruneManagedOnly reports the LayersSize delta as the reclaimed total', async () => {
-    // df-before reports 5000 bytes on disk; df-after reports 3400. The
-    // honest reclaim is 1600, independent of per-image Size/SharedSize.
-    // Two prunable images that share a layer exclusively would be
-    // undercounted by the per-image formula (1200) but Docker actually
-    // frees the shared layer too.
-    mockDocker.df
-      .mockResolvedValueOnce({
-        LayersSize: 5000,
-        Images: [
-          { Id: 'img-a', SharedSize: 400 },
-          { Id: 'img-b', SharedSize: 400 },
-        ],
-      })
-      .mockResolvedValueOnce({ LayersSize: 3400, Images: [] });
+  it('pruneManagedOnly sums the sizes of images it actually removed', async () => {
+    // A df delta can include unrelated churn, so the verified primitive only
+    // counts the images whose removal it evidenced.
+    mockDocker.df.mockResolvedValue({ LayersSize: 5000, Images: [] });
     mockDocker.listImages.mockResolvedValue([
-      { Id: 'img-a', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
-      { Id: 'img-b', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
+      { Id: 'img-a', Containers: 0, Size: 700, Labels: { 'com.docker.compose.project': 'any-stack' } },
+      { Id: 'img-b', Containers: 0, Size: 900, Labels: { 'com.docker.compose.project': 'any-stack' } },
     ]);
-    mockDocker.listContainers.mockResolvedValue([]);
     const removeFn = vi.fn().mockResolvedValue(undefined);
     mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneManagedOnly('images', ['any-stack']);
 
-    expect(result).toEqual({ success: true, reclaimedBytes: 1600 });
+    expect(result).toEqual({
+      success: true,
+      reclaimedBytes: 1600,
+      reclaimedBytesUnknown: false,
+      failures: [],
+    });
     expect(removeFn).toHaveBeenCalledTimes(2);
   });
 
-  it('pruneManagedOnly falls back to per-image lower bound using before-snapshot when after-df fails', async () => {
-    // Before-snapshot succeeded (SharedSize known); after-snapshot failed.
-    // Fall back to Σ(Size - SharedSize) over the prunable set: a
-    // conservative lower bound, but defensible because each pruned image's
-    // SharedSize was known at the start.
-    mockDocker.df
-      .mockResolvedValueOnce({
-        Images: [
-          { Id: 'img-a', SharedSize: 400 },
-          { Id: 'img-b', SharedSize: 400 },
-        ],
-      })
-      .mockRejectedValueOnce(new Error('df unavailable after prune'));
+  it('pruneManagedOnly reports unknown bytes instead of a df delta when a removed size is unavailable', async () => {
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img-a', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
-      { Id: 'img-b', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
+      { Id: 'img-b', Containers: 0, Labels: { 'com.docker.compose.project': 'any-stack' } },
     ]);
-    mockDocker.listContainers.mockResolvedValue([]);
-    mockDocker.getImage.mockReturnValue({ remove: vi.fn().mockResolvedValue(undefined) });
-
-    const dc = DockerController.getInstance(1);
-    const result = await dc.pruneManagedOnly('images', ['any-stack']);
-
-    // (1000 - 400) + (1000 - 400) = 1200
-    expect(result).toEqual({ success: true, reclaimedBytes: 1200 });
-  });
-
-  it('pruneManagedOnly reports 0 reclaimed when both df snapshots fail', async () => {
-    // Without the before-snapshot we cannot build a meaningful per-image
-    // bound (after-only has stale image IDs missing from its view), so the
-    // destructive path completes the removes and reports 0 rather than a
-    // misleading approximation.
-    mockDocker.df
-      .mockRejectedValueOnce(new Error('df unavailable before'))
-      .mockRejectedValueOnce(new Error('df unavailable after'));
-    mockDocker.listImages.mockResolvedValue([
-      { Id: 'img-a', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
-    ]);
-    mockDocker.listContainers.mockResolvedValue([]);
     const removeFn = vi.fn().mockResolvedValue(undefined);
     mockDocker.getImage.mockReturnValue({ remove: removeFn });
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneManagedOnly('images', ['any-stack']);
 
-    expect(result).toEqual({ success: true, reclaimedBytes: 0 });
-    expect(removeFn).toHaveBeenCalledTimes(1);
+    // The known image's 1000 bytes are evidenced; the missing size makes the
+    // total unknown rather than claiming the 4000-byte df delta.
+    expect(result).toMatchObject({
+      success: true,
+      reclaimedBytes: 1000,
+      reclaimedBytesUnknown: true,
+    });
+    expect(removeFn).toHaveBeenCalledTimes(2);
   });
 
   it('estimateManagedReclaim under-reports when layers are shared exclusively between prunable images', async () => {
@@ -1641,7 +1699,6 @@ describe('DockerController - managed image prune accounting', () => {
         { Id: 'img-b', SharedSize: 400 },
       ],
     };
-    const dfAfter = { LayersSize: 3400, Images: [] };
     const listImages = [
       { Id: 'img-a', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
       { Id: 'img-b', Containers: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
@@ -1654,9 +1711,8 @@ describe('DockerController - managed image prune accounting', () => {
     const dc = DockerController.getInstance(1);
     const estimate = await dc.estimateManagedReclaim('images', ['any-stack']);
 
-    // Reset the df mock for the destructive path: before then after.
+    // The verified destructive path does not read df at all.
     mockDocker.df.mockReset();
-    mockDocker.df.mockResolvedValueOnce(dfBefore).mockResolvedValueOnce(dfAfter);
     mockDocker.getImage.mockReturnValue({ remove: vi.fn().mockResolvedValue(undefined) });
     const prune = await dc.pruneManagedOnly('images', ['any-stack']);
 
@@ -4249,16 +4305,20 @@ describe('DockerController - prune eligibility follows the requested stack list'
       await fs.mkdir(path.join(dir, 'img-stack'), { recursive: true });
       await fs.writeFile(composeFile, 'name: img-project\nservices:\n  web:\n    image: alpine\n');
       mockDocker.listContainers.mockResolvedValue([]);
-      mockDocker.listImages.mockResolvedValue([
-        { Id: 'img1', RepoTags: ['app:1'], Containers: 0, Labels: { 'com.docker.compose.project': 'img-project' } },
-      ]);
+      // The project edit lands after the candidate review listing and before
+      // the per-candidate live read that precedes the delete.
+      let listings = 0;
+      mockDocker.listImages.mockImplementation(async () => {
+        listings += 1;
+        if (listings > 1) {
+          await fs.writeFile(composeFile, 'name: other-project\nservices:\n  web:\n    image: alpine\n');
+        }
+        return [
+          { Id: 'img1', RepoTags: ['app:1'], Containers: 0, Size: 100, Labels: { 'com.docker.compose.project': 'img-project' } },
+        ];
+      });
       const remove = vi.fn().mockResolvedValue(undefined);
       mockDocker.getImage.mockReturnValue({ remove });
-      // The project edit lands after the candidate list and before the delete.
-      mockDocker.df.mockImplementation(async () => {
-        await fs.writeFile(composeFile, 'name: other-project\nservices:\n  web:\n    image: alpine\n');
-        return { LayersSize: 100 };
-      });
 
       await DockerController.getInstance(1).pruneManagedOnly('images', ['img-stack']);
 
@@ -4271,6 +4331,10 @@ describe('DockerController - prune eligibility follows the requested stack list'
 
   it('skips a planned image whose ownership changed before execution', async () => {
     vi.restoreAllMocks();
+    // Keep the hold sets readable after restoring the other spies; an
+    // unreadable hold set now fails closed and would mask the ownership check.
+    vi.spyOn(StackUpdateRecoveryService.getInstance(), 'getHeldImageIds').mockReturnValue(new Set());
+    vi.spyOn(ServiceUpdateRecoveryService.getInstance(), 'getHeldImageIds').mockReturnValue(new Set());
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-image-plan-owner-'));
     const composeFile = path.join(dir, 'img-stack', 'compose.yaml');
     composeDirRef.current = dir;

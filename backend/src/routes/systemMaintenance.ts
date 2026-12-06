@@ -281,7 +281,13 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
     const target = targets[0];
     console.log(`[Resources] System prune: ${sanitizeForLog(target)} (scope: ${pruneScope})`);
     const pruneStartedAt = Date.now();
-    let result: { success: boolean; reclaimedBytes: number; outcomes?: PruneItemOutcome[] };
+    let result: {
+      success: boolean;
+      reclaimedBytes: number;
+      reclaimedBytesUnknown?: boolean;
+      failures?: string[];
+      outcomes?: PruneItemOutcome[];
+    };
     if (pruneScope === 'managed' && target !== 'containers') {
       result = await dockerController.pruneManagedOnly(
         target as 'images' | 'volumes' | 'networks',
@@ -297,7 +303,8 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
       result = await dockerController.pruneSystem(target, undefined, isImageHeld);
     }
 
-    console.log(`[Resources] System prune completed: ${sanitizeForLog(target)}, reclaimed ${result.reclaimedBytes} bytes`);
+    const reclaimedLabel = result.reclaimedBytesUnknown ? 'unknown' : `${result.reclaimedBytes}`;
+    console.log(`[Resources] System prune completed: ${sanitizeForLog(target)}, reclaimed ${reclaimedLabel} bytes`);
     if (isDebugEnabled()) {
       console.debug('[Resources:debug] System prune', {
         target, scope: pruneScope, ms: Date.now() - pruneStartedAt, reclaimedBytes: result.reclaimedBytes,
@@ -310,6 +317,8 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
       message: 'Prune completed',
       success: result.success,
       reclaimedBytes: result.reclaimedBytes,
+      ...(result.reclaimedBytesUnknown ? { reclaimedBytesUnknown: true } : {}),
+      ...(result.failures && result.failures.length > 0 ? { failures: result.failures } : {}),
       ...(result.outcomes !== undefined ? { outcomes: result.outcomes } : {}),
     });
   } catch (error: unknown) {
