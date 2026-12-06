@@ -810,14 +810,21 @@ Schema v6 adds `repository_check` to the operation kinds. The migration rebuilds
 
 ### Run the recovery benchmark
 
-A reproducible script measures the repository read paths at 10, 100 and 1,000 points. It creates a temporary SQLite database through the real recovery schema, seeds several storages with historical verifications, holds and a last-good root, and prints JSON with the query plans, database and WAL sizes, latest-evidence read times against the old unbounded read, transaction p50/p95 and the retention plan build time.
+A reproducible script measures the repository read paths at 10, 100 and 1,000 points. It creates a temporary SQLite database through the real recovery schema, seeds several storages with 120 verifications per point (one per repository check), holds and a last-good root, and prints JSON with the query plans, database and WAL sizes, latest-evidence read times against the old unbounded read, transaction p50/p95 and the retention plan build time.
+
+It also reports the bound directly: the latest read returns one row per point, while the old path returns one row per point per check. Beside that it prints the serialized `GET /api/recovery/storage/{storageId}/points` payload bytes for the `latestVerification` shape and the old `verifications` shape, and a heap delta for each read. Run with `--expose-gc` for a forced collection; without it the heap figure is labeled rough.
 
 ```bash
 cd backend
-npx ts-node --transpile-only scripts/recovery-benchmark.ts
+node --expose-gc -r ts-node/register/transpile-only scripts/recovery-benchmark.ts
+# With the helper image available:
+SENCHO_RECOVERY_HELPER_IMAGE=localhost/sencho-recovery-helper:sen-i1 \
+  node --expose-gc -r ts-node/register/transpile-only scripts/recovery-benchmark.ts
 ```
 
-With Docker and a pinned `SENCHO_RECOVERY_HELPER_IMAGE`, it also runs one real forget/prune in the helper image and samples its peak CPU, memory and tmpfs use; without either it says so and skips that part. It is for a person and for review evidence, not a CI gate.
+With Docker and a pinned `SENCHO_RECOVERY_HELPER_IMAGE`, it runs a real forget/prune in the helper image and samples its peak CPU and memory. The helper image is distroless and has no shell, `df` or `du`, and the host user cannot read its `/proc/<pid>/root`, so the peak tmpfs figure is reported as `null` with that reason; peak memory includes the tmpfs charge. Without Docker or the image it says so and skips that part, naming the reason. It is for a person and for review evidence, not a CI gate.
+
+The benchmark's `newRouteTransportParity` section records both new routes over a direct call, a direct proxy and a Pilot tunnel; the maintenance and repository-check route suites exercise the same three transports. `GET /api/recovery/maintenance` has no capability field yet, so an older node answers a bare `404` over a proxy; adding a maintenance-status gate is left to the next remote-parity slice. The repository check is already gated by `repositoryCheck`.
 
 ### Browse a point's contents
 
