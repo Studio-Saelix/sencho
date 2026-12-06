@@ -1986,6 +1986,38 @@ describe('DockerController - managed image execution ownership refresh', () => {
     });
     expect(removed).not.toContain(imageId);
   });
+
+  it('reports removed with the planned bytes when the last untag removes the image', async () => {
+    let images = [{
+      Id: imageId,
+      RepoTags: ['app:one'],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+      SharedSize: 0,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    mockDocker.getImage.mockImplementation(() => ({
+      inspect: vi.fn().mockResolvedValue({ Id: imageId }),
+      // Removing the only tag takes the image out of the daemon's listing.
+      remove: vi.fn().mockImplementation(async () => { images = []; }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+    const result = await dc.executePrunePlan(plan, ['requested']);
+
+    expect(result.outcomes[0]).toMatchObject({
+      id: imageId,
+      target: 'images',
+      status: 'removed',
+      sizeBytes: 50,
+    });
+    expect(result.reclaimedBytes).toBe(50);
+    expect(result.success).toBe(true);
+    expect(result.mutated).toBe(true);
+  });
 });
 
 describe('DockerController - getOrphanContainers', () => {

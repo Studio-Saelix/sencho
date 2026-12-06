@@ -2287,15 +2287,25 @@ class DockerController {
       { id: item.id, target: 'images', status: 'removed', sizeBytes: item.sizeBytes ?? 0 },
       true,
     );
-    // The final ID-addressed removal is a mutation too. Refresh ownership first:
-    // the refresh awaits node-wide identity and a listing, so the zero-tag read
-    // must happen after it, or a tag added during that window is missed and the
-    // image is deleted with the tag.
-    const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
-    if (ownershipRefusal) {
-      return DockerController.plannedImageResult(ownershipRefusal, mutated);
+    // The final ID-addressed removal is a mutation too. Read node-wide identity
+    // first: the refresh awaits, so the zero-tag read must happen after it or a
+    // tag added during that window is missed and the image is deleted with it.
+    let liveOwnership: OwnershipIndex | null = null;
+    if (scope === 'managed') {
+      try {
+        liveOwnership = await this.destructiveOwnership();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: `Image ownership cannot be established before removal: ${sanitizeForLog(message)}. `
+            + 'Refresh the plan and confirm again',
+        }, mutated);
+      }
     }
-    let listed: { Id: string; RepoTags?: string[] | null } | undefined;
+    let listed: { Id: string; RepoTags?: string[] | null; Labels?: Record<string, string> | null } | undefined;
     try {
       listed = await this.listedImageById(item.id);
     } catch (error) {
@@ -2312,6 +2322,8 @@ class DockerController {
           + 'Refresh the plan and confirm remaining references before pruning again.',
       }, mutated);
     }
+    // Untagging the last reviewed tag may remove the image itself. There is
+    // nothing left to delete then, and both scopes report the planned bytes.
     if (!listed) return removed;
     if (listed.Id !== item.id) {
       return DockerController.plannedImageResult({
@@ -2327,6 +2339,23 @@ class DockerController {
         DockerController.remainingImageFailure(item, plannedRefs, remaining),
         mutated,
       );
+    }
+    if (scope === 'managed' && liveOwnership) {
+      const owner = DockerController.resolveContainerStack(
+        listed.Labels ?? undefined,
+        liveOwnership.projectToStack,
+        knownSet,
+        liveOwnership.dirToStack,
+        liveOwnership.resolvedBase,
+      );
+      if (owner !== (item.stackName ?? null)) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: 'Image ownership changed since the plan was built; refresh and confirm again',
+        }, mutated);
+      }
     }
     try {
       await this.docker.getImage(item.id).remove({ force: false });
