@@ -742,12 +742,14 @@ class DockerController {
    * removal. A removal is only attempted when the same full image ID is still
    * present, has no containers, still carries the reviewed reference set, and
    * still passes the caller's eligibility and ownership check. The delete is by
-   * full ID with `force: false`. Docker refuses that removal when a container
-   * references the image or the image has two or more references, so those
-   * cases cannot lose a new reference. Docker has no conditional delete: a
-   * single tag or a rollback hold created in the final window between the live
-   * list and the DELETE is an inherent residual and is documented, not claimed
-   * closed.
+   * full ID with `force: false`. Docker refuses that removal when a registered
+   * container references the image or the image has two or more references.
+   * Docker has no conditional delete: a single tag, a rollback hold, or a
+   * container create that has resolved the image but not registered its
+   * container yet can slip through the final window between the live list and
+   * the DELETE. A create in flight is not visible to the daemon's reference
+   * check and cannot be closed from outside the daemon. These are inherent
+   * residuals and are documented, not claimed closed.
    *
    * An image that was not in the reviewed listing is never a candidate, so a
    * newly dangling image is left alone. Any rejected or unverified removal
@@ -878,10 +880,11 @@ class DockerController {
       }
 
       try {
-        // Not forced. The daemon refuses this when a container now references
-        // the image or it has two or more references. A single tag or a hold
-        // created in the final window after the list is an inherent residual:
-        // Docker has no conditional delete that could close it.
+        // Not forced. The daemon refuses this when a registered container now
+        // references the image or it has two or more references. A single tag,
+        // a hold, or a container create in flight that has not registered its
+        // container yet can still slip through the final window after the list;
+        // Docker has no conditional delete that could close that residual.
         await this.docker.getImage(fresh.Id).remove({ force: false });
         const size = DockerController.evidencedImageBytes(fresh);
         if (size === null) reclaimedBytesUnknown = true;
