@@ -1,0 +1,42 @@
+---
+title: Community Support
+sidebarTitle: Community Support
+description: A quiet, dismissible reminder to star Sencho on GitHub after a meaningful deploy, update, or recovery, with a permanent Settings entry and no GitHub token or account connection.
+keywords: ["community support", "github star", "star sencho", "support", "reminders"]
+---
+
+Sencho is built in the open, and a GitHub star is the clearest signal that helps other operators find it. Community Support is an optional, local-only campaign that asks once in a while, after Sencho has already done something useful for you.
+
+It never blocks work, never interrupts a deploy, and never stars anything on its own. There is no GitHub token to paste, no OAuth setup, and no account to connect.
+
+## The milestone prompt
+
+The campaign watches for successful value actions on this Sencho hub, such as a deploy, an update, a recovery or backup action, a GitOps apply, or adding a node. It waits until the moment is meaningful, then shows a small card in the bottom-left corner.
+
+The card invites you to open the repository and star it there with your normal GitHub session. It appears at most three times, with a growing pause between prompts. You can close it with **Maybe later**, turn reminders off with **Don't show again**, or close it with Escape.
+
+Opening the repository records that you opened it. It is not treated as proof that you starred it.
+
+## The permanent Settings entry
+
+Open **Settings → Help → Support** to find **Community Support** at any time. The entry stays available after the campaign is finished or turned off, and it works without any GitHub connection.
+
+From that page you can open the repository on GitHub. If you have already starred Sencho, **I've starred Sencho** records your own note and stops the reminders. That note is unverified: Sencho does not check it against GitHub and never reports it as a confirmed star.
+
+Opening Settings does not reset the prompt count, the next prompt, a temporary pause, opt-out, or completion. It only lets you act now.
+
+## Honest outcomes
+
+Sencho never claims a star it cannot prove. Opening the repository records an opened outcome. **I've starred Sencho** records an unverified self-report and permanently stops the reminders. Neither action marks a verified star.
+
+Because the campaign never receives a GitHub token, it also never checks your stars in the background. There is no polling, no automatic unstar detection, and no reconnect prompt.
+
+## Local state, no telemetry
+
+Campaign state is per signed-in person and stays in this hub's own database. It is driven by successful actions that already happen in your Sencho instance. Sencho sends no telemetry, runs no background poll, and makes no GitHub request for this campaign.
+
+No campaign data leaves the hub. Turning reminders off leaves the permanent Settings entry in place.
+
+## Operator control
+
+An operator can stop the card from prompting on an instance with `SENCHO_COMMUNITY_SUPPORT_DISABLED=1`. The Settings entry and the browser link remain available, and each person's own opt-out still applies.
