@@ -283,6 +283,43 @@ describe('CommunitySupportProvider mutations', () => {
     expect(result.current.state?.revision).toBe(4);
   });
 
+  it('ignores a delayed state read that lands after an acknowledged opt-out', async () => {
+    let releaseRead: (response: Response) => void = () => {};
+    let getCalls = 0;
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
+        getCalls += 1;
+        if (getCalls === 1) return json(activeState());
+        return new Promise<Response>((resolve) => { releaseRead = resolve; });
+      }
+      if (method === 'POST' && endpoint === '/community-support/opt-out') {
+        return json({ ok: true, state: optedOutState({ revision: 4 }) });
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.state?.promptActive).toBe(true));
+
+    let read: Promise<void> = Promise.resolve();
+    act(() => {
+      read = result.current.refresh();
+    });
+    await act(async () => {
+      await result.current.optOut();
+    });
+    await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
+
+    await act(async () => {
+      releaseRead(responseOf(activeState()));
+      await read;
+    });
+
+    expect(result.current.state?.status).toBe('opted_out');
+    expect(result.current.state?.revision).toBe(4);
+  });
+
   it('switches accounts cleanly, ignores the old response and tags new mutations', async () => {
     let oldResolve: (response: Response) => void = () => {};
     let getCalls = 0;
