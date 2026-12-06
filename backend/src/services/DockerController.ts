@@ -1,5 +1,6 @@
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import Docker from 'dockerode';
+import { createHash } from 'crypto';
 import { isIP } from 'node:net';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isSecretVolume, isSecretVolumeRef, SecretVolumeProtectedError, secretVolumeAccessMessage } from '../helpers/secretVolume';
@@ -14,12 +15,15 @@ import { NodeRegistry } from './NodeRegistry';
 import { CacheService } from './CacheService';
 import { FileSystemService } from './FileSystemService';
 import SelfIdentityService from './SelfIdentityService';
+import { readComposeProjectIdentity, normalizeComposeProjectName } from './composeIdentity';
 import {
   fingerprintPrunePlan,
   normalizePruneImageReferences,
   normalizePruneTargets,
   projectPruneOwnershipLabels,
   pruneImageReferencesEqual,
+  volumeCreationPrecedesPlan,
+  volumeCreationSecond,
   PRUNEABLE_CONTAINER_STATES,
   PrunePlanStaleError,
   type PruneItemOutcome,
@@ -29,7 +33,7 @@ import {
   type PruneTarget,
 } from './prunePlan';
 import type { NetworkingNetworkBase } from './network/networkingTypes';
-import { isPathWithinBase, isValidStackName } from '../utils/validation';
+import { isValidStackName } from '../utils/validation';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, sanitizeForLog } from '../utils/safeLog';
@@ -54,10 +58,8 @@ export type {
 } from './prunePlan';
 export { PrunePlanStaleError } from './prunePlan';
 import {
-  buildManagedImageRepoSet,
   classifyManagedImageCandidate,
   managedImagePlanReason,
-  type ManagedContainerForAttribution,
 } from '../helpers/managedImageAttribution';
 
 /** Parsed row from `docker compose ps --format json`. */
@@ -75,13 +77,40 @@ const COMPOSE_DIR = process.env.COMPOSE_DIR || '/app/compose';
 
 /** Canonical compose file name variants, checked in priority order. */
 const COMPOSE_FILE_NAMES = ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'] as const;
-
 /** Cached mapping from compose `name:` field to stack directory name. TTL-based to avoid re-parsing YAML on every poll. */
 const PROJECT_NAME_CACHE_TTL_MS = 60_000;
-const PROJECT_NAME_CACHE_KEY = 'project-name-map';
+/**
+ * Every cached map is keyed by the exact stack list and compose base directory
+ * it was built from, so a map for one list can never answer for another.
+ */
+const PROJECT_NAME_CACHE_NAMESPACE = 'project-name-map';
 
-/** The fields of the typed `docker df` sections that the Resources figures read. */
-interface DfVolumeEntry {
+/** Compose's own project-name normalization, shared with recovery authorization. */
+export { normalizeComposeProjectName } from './composeIdentity';
+
+/** A stable cache key for one compose base directory and one set of stacks. */
+function projectNameCacheKey(baseDir: string, stackNames: readonly string[], nodeId: number): string {
+  const canonical = JSON.stringify([nodeId, path.resolve(baseDir), [...new Set(stackNames)].sort()]);
+  const digest = createHash('sha256').update(canonical).digest('hex');
+  return `${PROJECT_NAME_CACHE_NAMESPACE}:${digest}`;
+}
+
+/**
+ * Node-wide ownership evidence used by every attribution path. An unknown stack
+ * makes the claim set incomplete; a destructive caller refuses rather than
+ * deleting against it.
+ */
+interface OwnershipIndex {
+  /** Effective Compose project name to the one stack that proves it. */
+  projectToStack: Map<string, string>;
+  /** Absolute stack directory to stack, for path-label contradictions. */
+  dirToStack: Map<string, string>;
+  resolvedBase: string;
+  unknownStacks: string[];
+  ambiguousProjects: Set<string>;
+}
+
+/** The fields of the typed `docker df` sections that the Resources figures read. */interface DfVolumeEntry {
   Name?: string;
   Labels?: Record<string, string> | null;
   UsageData?: { RefCount?: number; Size?: number } | null;
@@ -856,20 +885,21 @@ class DockerController {
     const debug = isDebugEnabled();
     const t0 = debug ? Date.now() : 0;
     const knownSet = new Set(knownStackNames);
+    const baseDir = this.composeBaseDir();
 
     const [rawImages, rawVolumeData, rawNetworks, allContainers, projectToStack] = await Promise.all([
       this.docker.listImages({ all: false }),
       this.docker.listVolumes(),
       this.docker.listNetworks(),
       this.docker.listContainers({ all: true }),
-      DockerController.resolveProjectNameMap(knownStackNames),
+      DockerController.resolveProjectNameMap(knownStackNames, baseDir, { nodeId: this.nodeId }),
     ]);
 
     const rawVolumes: any[] = (this.validateApiData<any>(rawVolumeData)).Volumes || [];
 
     // Build fallback lookup structures for container-to-stack resolution
-    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames, baseDir);
+    const resolvedBase = path.resolve(baseDir);
 
     // Build imageId → set of Sencho stacks (multi-stack reverse index).
     const imageToStacks = new Map<string, Set<string>>();
@@ -930,7 +960,9 @@ class DockerController {
       .filter((img) => !isFullySyntheticHoldImage(img.RepoTags));
 
     const volumes: ClassifiedVolume[] = rawVolumes.map((vol: any) => {
-      const stack = DockerController.resolveProjectLabel(vol.Labels?.['com.docker.compose.project'], knownSet, projectToStack);
+      const stack = DockerController.resolveContainerStack(
+        vol.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
+      );
       const managedStatus: ClassifiedVolume['managedStatus'] = stack ? 'managed' : 'unmanaged';
       return {
         Name: vol.Name,
@@ -948,7 +980,9 @@ class DockerController {
       if (DockerController.SYSTEM_NETWORKS.has(net.Name)) {
         return { Id: net.Id, Name: net.Name, Driver: net.Driver, Scope: net.Scope, managedBy: null, managedStatus: 'system' as const, isSencho: false };
       }
-      const stack = DockerController.resolveProjectLabel(net.Labels?.['com.docker.compose.project'], knownSet, projectToStack);
+      const stack = DockerController.resolveContainerStack(
+        net.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
+      );
       const managedStatus: ClassifiedNetwork['managedStatus'] = stack ? 'managed' : 'unmanaged';
       return {
         Id: net.Id,
@@ -1108,135 +1142,138 @@ class DockerController {
     isImageHeld?: (imageId: string) => boolean,
   ): Promise<{ success: boolean; reclaimedBytes: number }> {
     const knownSet = new Set(knownStackNames);
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStackNames);
+    // A destructive prune reads ownership fresh over every stack on the node:
+    // a cache entry or a narrower list can predate a save or a direct compose
+    // edit, and must not make another stack eligible.
+    const ownership = await this.destructiveOwnership();
     const selfIdentity = SelfIdentityService.getInstance();
     let reclaimedBytes = 0;
 
     if (target === 'volumes') {
       const rawVolumeData = await this.docker.listVolumes();
       const rawVolumes: any[] = (this.validateApiData<any>(rawVolumeData)).Volumes || [];
-      const volumeUsage = await this.volumeUsageOrThrow();
-      const prunable = rawVolumes.filter((v: any) => {
-        const usage = volumeUsage.get(v.Name);
+      // The first listing is only the reviewed name set. A name is not an
+      // incarnation: after an earlier removal, that name can resolve to a new,
+      // foreign volume. Every removal therefore re-reads its live volume, its
+      // usage (after the previous removal) and ownership, and refuses on any
+      // change or missing evidence instead of falling back to an earlier read.
+      for (const listed of rawVolumes) {
+        // The reviewed listing and the ownership read at the start are enough
+        // to rule a name out; a name they never attributed to a known stack is
+        // skipped without paying for the live reads below. This can only shrink
+        // eligibility, never widen it.
+        const reviewedCandidate = DockerController.resolveContainerStack(
+          listed.Labels, ownership.projectToStack, knownSet, ownership.dirToStack, ownership.resolvedBase,
+        );
+        if (!reviewedCandidate) continue;
+        if (selfIdentity.isOwnVolume(listed.Name)) continue;
+        if (isSecretVolumeRef(listed.Name, listed.Labels)) continue;
+        if (DockerController.isRecoveryRepositoryLabel(listed.Labels)) continue;
+        const volumeUsage = await this.volumeUsageOrThrow();
+        const usage = volumeUsage.get(listed.Name);
         // Missing from df: unknown usage; do not prune.
-        if (!usage || usage.refCount !== 0) return false;
-        return !!DockerController.resolveProjectLabel(v.Labels?.['com.docker.compose.project'], knownSet, projectToStack)
-          && !selfIdentity.isOwnVolume(v.Name)
-          && !isSecretVolumeRef(v.Name, v.Labels)
-          && !DockerController.isRecoveryRepositoryLabel(v.Labels);
-      });
-      // Removals are independent and Docker handles concurrent volume
-      // deletes; parallelize so wall time matches the slowest single
-      // remove rather than the sum of all of them.
-      await Promise.all(prunable.map(async (vol) => {
+        if (!usage || usage.refCount !== 0) continue;
+        const currentVolumeData = await this.docker.listVolumes();
+        const vol = (this.validateApiData<any>(currentVolumeData)).Volumes
+          ?.find((entry: any) => entry.Name === listed.Name);
+        if (!vol) continue;
+        // Docker has no volume ID and reports the creation time to the second,
+        // so only a real timestamp that is strictly before this removal can
+        // prove the volume existed before the call, and the reviewed timestamp
+        // must still match. A volume created this second could be a replacement.
+        const reviewedSeconds = volumeCreationSecond(listed.CreatedAt);
+        const creationSeconds = volumeCreationSecond(vol.CreatedAt);
+        if (reviewedSeconds === null || creationSeconds === null) continue;
+        if (creationSeconds !== reviewedSeconds) continue;
+        if (!(creationSeconds < Math.floor(Date.now() / 1000))) continue;
+        if (vol.CreatedAt !== listed.CreatedAt) continue;
+        if (selfIdentity.isOwnVolume(vol.Name)) continue;
+        if (isSecretVolumeRef(vol.Name, vol.Labels)) continue;
+        if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) continue;
+        const liveOwnership = await this.destructiveOwnership();
+        const reviewedStack = DockerController.resolveContainerStack(
+          listed.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
+        );
+        const stack = DockerController.resolveContainerStack(
+          vol.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
+        );
+        if (!stack || !reviewedStack || stack !== reviewedStack) continue;
         try {
           await this.docker.getVolume(vol.Name).remove({ force: true });
-          reclaimedBytes += volumeUsage.get(vol.Name)?.size ?? 0;
+          reclaimedBytes += usage.size ?? 0;
         } catch (e) {
           console.error(`[pruneManagedOnly] Failed to remove volume ${vol.Name}:`, e);
         }
-      }));
+      }
     } else if (target === 'networks') {
       const rawNetworks = await this.docker.listNetworks();
-      const prunable = (rawNetworks as any[]).filter((n: any) => {
-        return !!DockerController.resolveProjectLabel(n.Labels?.['com.docker.compose.project'], knownSet, projectToStack)
-          && !selfIdentity.isOwnNetwork(n.Id)
-          && !selfIdentity.isOwnNetwork(n.Name);
-      });
-      await Promise.all(prunable.map(async (net) => {
+      for (const net of rawNetworks as any[]) {
+        if (selfIdentity.isOwnNetwork(net.Id) || selfIdentity.isOwnNetwork(net.Name)) continue;
+        const liveOwnership = await this.destructiveOwnership();
+        const stack = DockerController.resolveContainerStack(
+          net.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
+        );
+        if (!stack) continue;
         try {
           await this.docker.getNetwork(net.Id).remove({ force: true });
         } catch (e) {
           console.error(`[pruneManagedOnly] Failed to remove network ${net.Name}:`, e);
         }
-      }));
-    } else if (target === 'images') {
-      const allContainers = await this.docker.listContainers({ all: true });
-      const resolvedBase = path.resolve(COMPOSE_DIR);
-      const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-      const resolveStack = (labels: Record<string, string> | undefined) => {
-        const viaPath = DockerController.resolveContainerStack(
-          labels, projectToStack, knownSet, absDirToStack, resolvedBase,
-        );
-        if (viaPath) return viaPath;
-        // Match resolveProjectLabel: stack directory names in knownSet resolve
-        // even when the project-name map cache was built for a different list.
-        return DockerController.resolveProjectLabel(
-          labels?.['com.docker.compose.project'], knownSet, projectToStack,
-        );
-      };
-      const unmanagedImageIds = new Set<string>();
-      const managedImageIds = new Set<string>();
-      const managedContainers: ManagedContainerForAttribution[] = [];
-      for (const c of allContainers as Array<{
-        Image?: string;
-        ImageID?: string;
-        Labels?: Record<string, string>;
-      }>) {
-        const stack = resolveStack(c.Labels);
-        if (!c.ImageID) continue;
-        if (stack) {
-          managedImageIds.add(c.ImageID);
-          managedContainers.push({ Image: c.Image, ImageID: c.ImageID, stack });
-        } else {
-          unmanagedImageIds.add(c.ImageID);
-        }
       }
-      const rawImages = await this.docker.listImages({ all: false }) as Array<{
+    } else if (target === 'images') {
+      // A scoped image delete needs the image's own project label. A free image
+      // whose repository merely matches a stack, or that a stack's container
+      // used before, is not ownership evidence and is never deleted here.
+      const resolveStack = (
+        labels: Record<string, string> | undefined,
+        index: OwnershipIndex,
+      ) => DockerController.resolveContainerStack(
+        labels, index.projectToStack, knownSet, index.dirToStack, index.resolvedBase,
+      );
+      const rawImages = (await this.docker.listImages({ all: false })) as Array<{
         Id: string;
         RepoTags?: string[] | null;
         Labels?: Record<string, string>;
         Size?: number;
         Containers?: number;
       }>;
-      const { repoKeys } = buildManagedImageRepoSet(managedContainers, rawImages);
       const prunable = rawImages.filter((img) => {
         if (img.Containers !== 0 || selfIdentity.isOwnImage(img.Id)) return false;
         if (DockerController.isRecoveryHelperImage(img)) return false;
         if (isImageHeld?.(img.Id)) return false;
-        return classifyManagedImageCandidate({
-          imageId: img.Id,
-          labels: img.Labels,
-          repoTags: img.RepoTags,
-          becomesFree: false,
-          managedImageIds,
-          unmanagedImageIds,
-          repoKeys,
-          resolveStack,
-        }).eligible;
+        return resolveStack(img.Labels, ownership) !== null;
       });
       // df-before / df-after delta is the only honest measurement of bytes
       // actually freed. Per-image (Size - SharedSize) undercounts layers
       // shared exclusively between prunable images (Docker frees the layer
       // once, but the per-image formula subtracts it from every referrer).
       const beforeDf = await this.safeDfSnapshot();
-      // A pull that has not been registered yet, or a container that started
-      // using the image, must not lose the durable helper label or the image to
-      // a stale candidate list. Re-read the summaries immediately before the
-      // removals and keep only what still passes the same guards.
-      type ManagedImageSummary = {
-        Id: string;
-        Labels?: Record<string, string> | null;
-        Containers?: number;
-      };
-      const freshById = new Map<string, ManagedImageSummary>();
-      for (const img of await this.docker.listImages({ all: false }) as ManagedImageSummary[]) freshById.set(img.Id, img);
-      const stillPrunable = prunable.filter((img) => {
-        const fresh = freshById.get(img.Id);
-        if (!fresh) return false;
-        if (DockerController.isRecoveryHelperImage(fresh)) return false;
-        if (selfIdentity.isOwnImage(fresh.Id)) return false;
-        return (fresh.Containers ?? 0) === 0;
-      });
-      await Promise.all(stillPrunable.map(async (img) => {
+      for (const img of prunable) {
+        // Ownership, labels and container references are read again immediately
+        // before this removal. A project edit, retag or newly retained container
+        // during the slow calls above cannot make the old snapshot authoritative.
+        const liveOwnership = await this.destructiveOwnership();
+        const freshImages = (await this.docker.listImages({ all: false })) as Array<{
+          Id: string;
+          Labels?: Record<string, string> | null;
+          Containers?: number;
+        }>;
+        const fresh = freshImages.find((entry) => entry.Id === img.Id);
+        if (!fresh) continue;
+        if ((fresh.Containers ?? 0) !== 0) continue;
+        if (DockerController.isRecoveryHelperImage(fresh)) continue;
+        if (selfIdentity.isOwnImage(fresh.Id) || isImageHeld?.(fresh.Id)) continue;
+        if (resolveStack(fresh.Labels ?? undefined, liveOwnership) === null) continue;
+        const refs = await this.docker.listContainers({ all: true }) as Array<{ ImageID?: string }>;
+        if (refs.some((container) => container.ImageID === fresh.Id)) continue;
         try {
           // Not forced: the daemon refuses a removal whose image gained a
           // reference or user after the listing.
           await this.docker.getImage(img.Id).remove({ force: false });
         } catch (e) {
-          console.error(`[pruneManagedOnly] Failed to remove image ${img.Id}:`, e);
+          console.error(`[pruneManagedOnly] Failed to remove image ${fresh.Id}:`, e);
         }
-      }));
+      }
       const afterDf = await this.safeDfSnapshot();
       if (typeof beforeDf?.LayersSize === 'number' && typeof afterDf?.LayersSize === 'number') {
         // Clamp to 0: a concurrent pull during the prune can grow on-disk
@@ -1279,7 +1316,9 @@ class DockerController {
     knownStackNames: string[],
   ): Promise<{ reclaimableBytes: number }> {
     const knownSet = new Set(knownStackNames);
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStackNames);
+    const planCreatedAt = Date.now();
+    const ownership = await this.destructiveOwnership();
+    const { projectToStack, dirToStack: absDirToStack, resolvedBase } = ownership;
     const selfIdentity = SelfIdentityService.getInstance();
     let reclaimableBytes = 0;
 
@@ -1290,7 +1329,8 @@ class DockerController {
       const prunable = rawVolumes.filter((v: any) => {
         const usage = volumeUsage.get(v.Name);
         if (!usage || usage.refCount !== 0) return false;
-        return !!DockerController.resolveProjectLabel(v.Labels?.['com.docker.compose.project'], knownSet, projectToStack)
+        if (!volumeCreationPrecedesPlan(v.CreatedAt, planCreatedAt)) return false;
+        return !!DockerController.resolveContainerStack(v.Labels, projectToStack, knownSet, absDirToStack, resolvedBase)
           && !selfIdentity.isOwnVolume(v.Name)
           && !isSecretVolumeRef(v.Name, v.Labels);
       });
@@ -1299,37 +1339,10 @@ class DockerController {
       // Networks have no on-disk size; the dry-run still reports 0 so the
       // shape matches the destructive path.
     } else if (target === 'images') {
-      const allContainers = await this.docker.listContainers({ all: true });
-      const resolvedBase = path.resolve(COMPOSE_DIR);
-      const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-      const resolveStack = (labels: Record<string, string> | undefined) => {
-        const viaPath = DockerController.resolveContainerStack(
+      const resolveStack = (labels: Record<string, string> | undefined) =>
+        DockerController.resolveContainerStack(
           labels, projectToStack, knownSet, absDirToStack, resolvedBase,
         );
-        if (viaPath) return viaPath;
-        // Match resolveProjectLabel: stack directory names in knownSet resolve
-        // even when the project-name map cache was built for a different list.
-        return DockerController.resolveProjectLabel(
-          labels?.['com.docker.compose.project'], knownSet, projectToStack,
-        );
-      };
-      const unmanagedImageIds = new Set<string>();
-      const managedImageIds = new Set<string>();
-      const managedContainers: ManagedContainerForAttribution[] = [];
-      for (const c of allContainers as Array<{
-        Image?: string;
-        ImageID?: string;
-        Labels?: Record<string, string>;
-      }>) {
-        const stack = resolveStack(c.Labels);
-        if (!c.ImageID) continue;
-        if (stack) {
-          managedImageIds.add(c.ImageID);
-          managedContainers.push({ Image: c.Image, ImageID: c.ImageID, stack });
-        } else {
-          unmanagedImageIds.add(c.ImageID);
-        }
-      }
       const rawImages = await this.docker.listImages({ all: false }) as Array<{
         Id: string;
         RepoTags?: string[] | null;
@@ -1337,24 +1350,16 @@ class DockerController {
         Size?: number;
         Containers?: number;
       }>;
-      const { repoKeys } = buildManagedImageRepoSet(managedContainers, rawImages);
       // Dynamic import for the same cycle reason as getDiskUsage: a held image
-      // can carry compose labels (docker tag preserves them), so the repo/label
+      // can carry compose labels (docker tag preserves them), so the label
       // classifier would otherwise count it and over-report the estimate.
       const { buildUnifiedHeldImagePredicate } = await import('./recoveryHeldImages');
       const isImageHeld = buildUnifiedHeldImagePredicate(this.nodeId);
       const prunable = rawImages.filter((img) => {
         if (img.Containers !== 0 || selfIdentity.isOwnImage(img.Id) || isImageHeld(img.Id)) return false;
-        return classifyManagedImageCandidate({
-          imageId: img.Id,
-          labels: img.Labels,
-          repoTags: img.RepoTags,
-          becomesFree: false,
-          managedImageIds,
-          unmanagedImageIds,
-          repoKeys,
-          resolveStack,
-        }).eligible;
+        // Only the image's own project label proves ownership. Repository-name
+        // sharing and prior container use are not evidence for a dry run either.
+        return resolveStack(img.Labels) !== null;
       });
       const sharedSizes = DockerController.mapSharedSizesFromDf(await this.safeDfSnapshot());
       for (const img of prunable) {
@@ -1400,10 +1405,9 @@ class DockerController {
   ): Promise<PrunePlan> {
     const ordered = normalizePruneTargets(targets);
     const knownSet = new Set(knownStackNames);
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStackNames);
+    const planCreatedAt = Date.now();
+    const { projectToStack, dirToStack: absDirToStack, resolvedBase } = await this.destructiveOwnership();
     const selfIdentity = SelfIdentityService.getInstance();
-    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
 
     // `size: true` makes the daemon compute every container's writable layer,
     // which only the containers target reports.
@@ -1454,6 +1458,7 @@ class DockerController {
         Name: string;
         Driver?: string;
         Labels?: Record<string, string>;
+        CreatedAt?: string;
       }> }>(rawVolumeData)).Volumes || [];
       for (const vol of rawVolumes) {
         if (selfIdentity.isOwnVolume(vol.Name)) continue;
@@ -1461,6 +1466,10 @@ class DockerController {
         if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) continue;
         const usage = volumeUsage.get(vol.Name);
         if (!usage || usage.refCount !== 0) continue;
+        // Reject an incarnation Docker cannot prove up front: no timestamp, the
+        // zero sentinel, or a creation time in the plan's own second (which
+        // could be a replacement made after review began).
+        if (!volumeCreationPrecedesPlan(vol.CreatedAt, planCreatedAt)) continue;
         const stack = DockerController.resolveContainerStack(
           vol.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
         );
@@ -1475,6 +1484,7 @@ class DockerController {
           stackName: stack ?? undefined,
           volume: {
             driver: vol.Driver,
+            createdAt: vol.CreatedAt,
             ownershipLabels: projectPruneOwnershipLabels(vol.Labels),
           },
         });
@@ -1547,18 +1557,10 @@ class DockerController {
       const managedImageIds = new Set<string>();
       const imageToStack = new Map<string, string>();
       const imageToContainerIds = new Map<string, string[]>();
-      const managedContainers: ManagedContainerForAttribution[] = [];
-      const resolveStack = (labels: Record<string, string> | undefined) => {
-        const viaPath = DockerController.resolveContainerStack(
+      const resolveStack = (labels: Record<string, string> | undefined) =>
+        DockerController.resolveContainerStack(
           labels, projectToStack, knownSet, absDirToStack, resolvedBase,
         );
-        if (viaPath) return viaPath;
-        // Match resolveProjectLabel: stack directory names in knownSet resolve
-        // even when the project-name map cache was built for a different list.
-        return DockerController.resolveProjectLabel(
-          labels?.['com.docker.compose.project'], knownSet, projectToStack,
-        );
-      };
       for (const c of allContainers) {
         if (!c.ImageID) continue;
         const refs = imageToContainerIds.get(c.ImageID) ?? [];
@@ -1567,7 +1569,6 @@ class DockerController {
         const stack = resolveStack(c.Labels);
         if (stack) {
           managedImageIds.add(c.ImageID);
-          managedContainers.push({ Image: c.Image, ImageID: c.ImageID, stack });
           if (!imageToStack.has(c.ImageID)) imageToStack.set(c.ImageID, stack);
         } else {
           unmanagedImageIds.add(c.ImageID);
@@ -1594,7 +1595,6 @@ class DockerController {
         console.warn('[DockerController] Image listing has no shared sizes; using the slower docker df');
         sharedSizes = DockerController.mapSharedSizesFromDf(await this.safeDfSnapshot());
       }
-      const { repoKeys } = buildManagedImageRepoSet(managedContainers, rawImages);
       // An image becomes free only when every container that references it is
       // also in this plan (not merely when any planned container uses it).
       const freeingImages = ordered.includes('containers');
@@ -1617,23 +1617,16 @@ class DockerController {
           const classification = classifyManagedImageCandidate({
             imageId: img.Id,
             labels: img.Labels,
-            repoTags: img.RepoTags,
             becomesFree,
-            managedImageIds,
             unmanagedImageIds,
-            repoKeys,
             resolveStack,
           });
           if (!classification.eligible) continue;
           managed = true;
           planReason = managedImagePlanReason(classification.reason);
-          // Repo-match deliberately omits stackName (repository sharing is not ownership).
-          // Label reasons supply classification.stackName; otherwise keep imageToStack when present.
-          if (classification.reason === 'repo-match') {
-            stackName = undefined;
-          } else {
-            stackName = classification.stackName ?? stackName;
-          }
+          // Label ownership supplies the stack. A becomes-free image has no
+          // image-level proof and must not name a stack.
+          stackName = classification.stackName;
         } else {
           // All-scope: foreign compose projects stay eligible; keep stack when known.
           const labeled = resolveStack(img.Labels);
@@ -1679,7 +1672,7 @@ class DockerController {
       items,
       reclaimableBytes,
       fingerprint,
-      createdAt: Date.now(),
+      createdAt: planCreatedAt,
       nodeId,
     };
   }
@@ -1714,10 +1707,7 @@ class DockerController {
     if (!fresh) throw new PrunePlanStaleError();
 
     const knownSet = new Set(knownStackNames);
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStackNames);
     const selfIdentity = SelfIdentityService.getInstance();
-    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
 
     const outcomes: PruneItemOutcome[] = [];
     let reclaimedBytes = 0;
@@ -1738,7 +1728,7 @@ class DockerController {
       try {
         if (target === 'containers') {
           const outcome = await this.executePlannedContainer(
-            item, fresh.scope, knownSet, projectToStack, absDirToStack, resolvedBase, selfIdentity,
+            item, fresh.scope, knownSet, selfIdentity,
           );
           if (outcome.status !== 'removed' && outcome.imageId) {
             blockedImageIds.add(outcome.imageId);
@@ -1771,7 +1761,7 @@ class DockerController {
 
         if (target === 'volumes') {
           const outcome = await this.executePlannedVolume(
-            item, fresh.scope, knownSet, projectToStack, absDirToStack, resolvedBase, selfIdentity,
+            item, fresh.scope, knownSet, selfIdentity, fresh.createdAt,
           );
           outcomes.push(outcome);
           if (outcome.status === 'removed') reclaimedBytes += outcome.sizeBytes ?? item.sizeBytes ?? 0;
@@ -1780,7 +1770,7 @@ class DockerController {
 
         if (target === 'networks') {
           outcomes.push(await this.executePlannedNetwork(
-            item, fresh.scope, knownSet, projectToStack, absDirToStack, resolvedBase, selfIdentity,
+            item, fresh.scope, knownSet, selfIdentity,
           ));
           continue;
         }
@@ -1808,7 +1798,7 @@ class DockerController {
             }
           }
           const { outcome, mutated: imageMutated } = await this.executePlannedImage(
-            item, selfIdentity,
+            item, selfIdentity, fresh.scope, knownSet,
           );
           outcomes.push(outcome);
           if (imageMutated) planMutated = true;
@@ -1854,9 +1844,6 @@ class DockerController {
     item: PrunePlanItem,
     scope: PruneScope,
     knownSet: Set<string>,
-    projectToStack: Map<string, string>,
-    absDirToStack: Map<string, string>,
-    resolvedBase: string,
     selfIdentity: SelfIdentityService,
   ): Promise<
     | { id: string; target: 'containers'; status: 'removed'; sizeBytes?: number; imageId?: string }
@@ -1887,19 +1874,20 @@ class DockerController {
         imageId,
       };
     }
-    if (scope === 'managed') {
-      const stack = DockerController.resolveContainerStack(
-        inspected.Config?.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
-      );
-      if (!stack) {
-        return {
-          id: item.id,
-          target: 'containers',
-          status: 'skipped',
-          reason: 'No longer a managed stack container',
-          imageId,
-        };
-      }
+    const liveOwnership = await this.destructiveOwnership();
+    const currentStack = DockerController.resolveContainerStack(
+      inspected.Config?.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
+    );
+    if (currentStack !== (item.stackName ?? null)) {
+      return {
+        id: item.id,
+        target: 'containers',
+        status: 'skipped',
+        reason: scope === 'managed' && !currentStack
+          ? 'No longer a managed stack container'
+          : 'Container ownership changed since the plan was built',
+        imageId,
+      };
     }
     await this.docker.getContainer(item.id).remove({ force: false });
     return { id: item.id, target: 'containers', status: 'removed', sizeBytes: item.sizeBytes, imageId };
@@ -1909,32 +1897,20 @@ class DockerController {
     item: PrunePlanItem,
     scope: PruneScope,
     knownSet: Set<string>,
-    projectToStack: Map<string, string>,
-    absDirToStack: Map<string, string>,
-    resolvedBase: string,
     selfIdentity: SelfIdentityService,
+    planCreatedAt: number,
   ): Promise<PruneItemOutcome> {
+    if (item.target !== 'volumes') {
+      return { id: item.id, target: 'volumes', status: 'failed', error: 'Plan item is not a volume target' };
+    }
     if (selfIdentity.isOwnVolume(item.id)) {
       return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Sencho self volume' };
     }
     if (isSecretVolumeRef(item.id)) {
       return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume holds a delivered secret' };
     }
-    const rawVolumeData = await this.docker.listVolumes();
-    const rawVolumes = (this.validateApiData<{ Volumes?: Array<{
-      Name: string;
-      Labels?: Record<string, string>;
-    }> }>(rawVolumeData)).Volumes || [];
-    const vol = rawVolumes.find((v) => v.Name === item.id);
-    if (!vol) {
-      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume no longer exists' };
-    }
-    if (isSecretVolumeRef(vol.Name, vol.Labels)) {
-      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume holds a delivered secret' };
-    }
-    if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) {
-      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume holds recovery points' };
-    }
+    // Usage can take seconds. Read it first, then inspect the live volume and
+    // re-resolve ownership immediately before the delete.
     const usageSnapshot = await this.safeVolumeDfSnapshot();
     if (!usageSnapshot) {
       return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume usage unavailable' };
@@ -1943,13 +1919,49 @@ class DockerController {
     if (!usage || usage.refCount !== 0) {
       return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume is in use' };
     }
-    if (scope === 'managed') {
-      const stack = DockerController.resolveContainerStack(
-        vol.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
-      );
-      if (!stack) {
-        return { id: item.id, target: 'volumes', status: 'skipped', reason: 'No longer a managed volume' };
-      }
+    const rawVolumeData = await this.docker.listVolumes();
+    const rawVolumes = (this.validateApiData<{ Volumes?: Array<{
+      Name: string;
+      Labels?: Record<string, string>;
+      CreatedAt?: string;
+    }> }>(rawVolumeData)).Volumes || [];
+    const vol = rawVolumes.find((v) => v.Name === item.id);
+    if (!vol) {
+      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume no longer exists' };
+    }
+    if (item.volume.createdAt === undefined || vol.CreatedAt === undefined) {
+      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume creation time unavailable' };
+    }
+    const plannedSeconds = volumeCreationSecond(item.volume.createdAt);
+    const liveSeconds = volumeCreationSecond(vol.CreatedAt);
+    if (plannedSeconds === null || liveSeconds === null) {
+      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume creation time unavailable' };
+    }
+    if (liveSeconds !== plannedSeconds) {
+      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume was replaced since the plan was built' };
+    }
+    if (!volumeCreationPrecedesPlan(vol.CreatedAt, planCreatedAt)) {
+      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume was created during the reviewed plan' };
+    }
+    if (isSecretVolumeRef(vol.Name, vol.Labels)) {
+      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume holds a delivered secret' };
+    }
+    if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) {
+      return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume holds recovery points' };
+    }
+    const liveOwnership = await this.destructiveOwnership();
+    const currentStack = DockerController.resolveContainerStack(
+      vol.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
+    );
+    if (currentStack !== (item.stackName ?? null)) {
+      return {
+        id: item.id,
+        target: 'volumes',
+        status: 'skipped',
+        reason: scope === 'managed' && !currentStack
+          ? 'No longer a managed volume'
+          : 'Volume ownership changed since the plan was built',
+      };
     }
     await this.docker.getVolume(item.id).remove({ force: false });
     return { id: item.id, target: 'volumes', status: 'removed', sizeBytes: item.sizeBytes ?? usage.size };
@@ -1959,9 +1971,6 @@ class DockerController {
     item: PrunePlanItem,
     scope: PruneScope,
     knownSet: Set<string>,
-    projectToStack: Map<string, string>,
-    absDirToStack: Map<string, string>,
-    resolvedBase: string,
     selfIdentity: SelfIdentityService,
   ): Promise<PruneItemOutcome> {
     if (selfIdentity.isOwnNetwork(item.id)) {
@@ -1983,13 +1992,19 @@ class DockerController {
     if (inspected.Containers && Object.keys(inspected.Containers).length > 0) {
       return { id: item.id, target: 'networks', status: 'skipped', reason: 'Network is in use' };
     }
-    if (scope === 'managed') {
-      const stack = DockerController.resolveContainerStack(
-        inspected.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
-      );
-      if (!stack) {
-        return { id: item.id, target: 'networks', status: 'skipped', reason: 'No longer a managed network' };
-      }
+    const liveOwnership = await this.destructiveOwnership();
+    const currentStack = DockerController.resolveContainerStack(
+      inspected.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
+    );
+    if (currentStack !== (item.stackName ?? null)) {
+      return {
+        id: item.id,
+        target: 'networks',
+        status: 'skipped',
+        reason: scope === 'managed' && !currentStack
+          ? 'No longer a managed network'
+          : 'Network ownership changed since the plan was built',
+      };
     }
     await this.docker.getNetwork(item.id).remove();
     return { id: item.id, target: 'networks', status: 'removed' };
@@ -2014,6 +2029,25 @@ class DockerController {
     return { outcome, mutated };
   }
 
+  /**
+   * The full image ID a mutable reference currently names, read live. An
+   * inspect answers directly; a daemon that cannot inspect the reference falls
+   * back to one listing, and a reference that is not found is null so the
+   * caller refuses rather than deleting by a name it cannot bind.
+   */
+  private async liveImageIdForReference(ref: string): Promise<string | null> {
+    const image = this.docker.getImage(ref) as { inspect?: () => Promise<{ Id?: string }> };
+    if (typeof image.inspect === 'function') {
+      const inspected = await image.inspect();
+      return typeof inspected?.Id === 'string' ? inspected.Id : null;
+    }
+    const images = await this.docker.listImages({ all: false }) as Array<{
+      Id: string;
+      RepoTags?: string[] | null;
+    }>;
+    return images.find((entry) => normalizePruneImageReferences(entry.RepoTags).includes(ref))?.Id ?? null;
+  }
+
   private async listedImageById(id: string): Promise<{
     Id: string;
     RepoTags?: string[] | null;
@@ -2027,9 +2061,78 @@ class DockerController {
     return DockerController.listedImageMatch(images, id);
   }
 
+  /**
+   * A managed image is only ever mutated while its project still resolves to
+   * the reviewed stack. This re-reads node-wide identity and the image's
+   * current labels immediately before one mutation, so a Compose edit between
+   * two removals cannot make the image ambiguous or hand it to another stack.
+   *
+   * Returns the refusal outcome when the image must not be mutated, or null
+   * when the refreshed owner still equals the plan's stack.
+   */
+  private async managedImageMutationRefusal(
+    item: PrunePlanItem,
+    scope: PruneScope,
+    knownSet: Set<string>,
+  ): Promise<PruneItemOutcome | null> {
+    if (scope !== 'managed') return null;
+    let liveOwnership: OwnershipIndex;
+    try {
+      liveOwnership = await this.destructiveOwnership();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: `Image ownership cannot be established before removal: ${sanitizeForLog(message)}. `
+          + 'Refresh the plan and confirm again',
+      };
+    }
+    let listed: { Labels?: Record<string, string> | null } | undefined;
+    try {
+      listed = await this.listedImageById(item.id);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: `Could not re-read image ownership before removal: ${sanitizeForLog(message)}. `
+          + 'Refresh the plan and confirm again',
+      };
+    }
+    if (!listed) {
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: 'Image no longer exists before its removal; refresh the plan and confirm again',
+      };
+    }
+    const owner = DockerController.resolveContainerStack(
+      listed.Labels ?? undefined,
+      liveOwnership.projectToStack,
+      knownSet,
+      liveOwnership.dirToStack,
+      liveOwnership.resolvedBase,
+    );
+    if (owner !== (item.stackName ?? null)) {
+      return {
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: 'Image ownership changed since the plan was built; refresh and confirm again',
+      };
+    }
+    return null;
+  }
+
   private async executePlannedImage(
     item: PrunePlanItem,
     selfIdentity: SelfIdentityService,
+    scope: PruneScope,
+    knownSet: Set<string>,
   ): Promise<{ outcome: PruneItemOutcome; mutated: boolean }> {
     if (selfIdentity.isOwnImage(item.id)) {
       return DockerController.plannedImageResult({
@@ -2066,6 +2169,36 @@ class DockerController {
         error: 'Image references changed since the plan was built; refresh and confirm again',
       });
     }
+    if (scope === 'managed') {
+      // A managed image is deleted only against its current project ownership.
+      // The plan's map was read before the preview, so a project edit or a
+      // newly retained reference must be observed here, at the removal.
+      const liveOwnership = await this.destructiveOwnership();
+      const liveOwner = DockerController.resolveContainerStack(
+        img.Labels ?? undefined,
+        liveOwnership.projectToStack,
+        knownSet,
+        liveOwnership.dirToStack,
+        liveOwnership.resolvedBase,
+      );
+      if (liveOwner !== (item.stackName ?? null)) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'skipped',
+          reason: 'Image ownership changed since the plan was built',
+        });
+      }
+      const current = await this.listedImageById(item.id);
+      if (!current || !pruneImageReferencesEqual(plannedRefs, current.RepoTags)) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: 'Image references changed since the plan was built; refresh and confirm again',
+        });
+      }
+    }
     const allContainers = await this.docker.listContainers({ all: true }) as Array<{
       ImageID?: string;
       Labels?: Record<string, string>;
@@ -2081,6 +2214,41 @@ class DockerController {
 
     let mutated = false;
     for (const ref of plannedRefs) {
+      // Ownership first: it awaits node-wide identity and an image listing. Only
+      // after that read completes do we resolve the mutable tag, so a tag moved
+      // during the refresh is observed by the binding read immediately below.
+      const ownershipRefusal = await this.managedImageMutationRefusal(item, scope, knownSet);
+      if (ownershipRefusal) {
+        return DockerController.plannedImageResult(ownershipRefusal, mutated);
+      }
+      // A tag is a mutable name. Resolve it immediately before this removal and
+      // require it to still name the planned image; if it moved (or cannot be
+      // resolved), the daemon cannot guarantee the identity of the reference, so
+      // refuse rather than delete by a name that now points somewhere else.
+      let liveId: string | null;
+      try {
+        liveId = await this.liveImageIdForReference(ref);
+      } catch (error) {
+        liveId = null;
+      }
+      if (liveId === null) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: 'Could not confirm the image a reference names before removal; '
+            + 'refresh the plan and confirm again',
+        }, mutated);
+      }
+      if (liveId !== item.id) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: `Image reference ${sanitizeForLog(ref)} moved to a different image since the plan was built; `
+            + 'refresh the plan and confirm again',
+        }, mutated);
+      }
       try {
         await this.docker.getImage(ref).remove({ force: false });
         mutated = true;
@@ -2088,7 +2256,7 @@ class DockerController {
         if (!DockerController.dockerIsNotFound(error)) break;
       }
     }
-    return this.completePlannedImage(item, plannedRefs, mutated);
+    return this.completePlannedImage(item, plannedRefs, mutated, scope, knownSet);
   }
 
   private static remainingImageFailure(
@@ -2112,12 +2280,32 @@ class DockerController {
     item: PrunePlanItem,
     plannedRefs: string[],
     mutated: boolean,
+    scope: PruneScope,
+    knownSet: Set<string>,
   ): Promise<{ outcome: PruneItemOutcome; mutated: boolean }> {
     const removed = DockerController.plannedImageResult(
       { id: item.id, target: 'images', status: 'removed', sizeBytes: item.sizeBytes ?? 0 },
       true,
     );
-    let listed: { Id: string; RepoTags?: string[] | null } | undefined;
+    // The final ID-addressed removal is a mutation too. Read node-wide identity
+    // first: the refresh awaits, so the zero-tag read must happen after it or a
+    // tag added during that window is missed and the image is deleted with it.
+    let liveOwnership: OwnershipIndex | null = null;
+    if (scope === 'managed') {
+      try {
+        liveOwnership = await this.destructiveOwnership();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: `Image ownership cannot be established before removal: ${sanitizeForLog(message)}. `
+            + 'Refresh the plan and confirm again',
+        }, mutated);
+      }
+    }
+    let listed: { Id: string; RepoTags?: string[] | null; Labels?: Record<string, string> | null } | undefined;
     try {
       listed = await this.listedImageById(item.id);
     } catch (error) {
@@ -2134,13 +2322,40 @@ class DockerController {
           + 'Refresh the plan and confirm remaining references before pruning again.',
       }, mutated);
     }
+    // Untagging the last reviewed tag may remove the image itself. There is
+    // nothing left to delete then, and both scopes report the planned bytes.
     if (!listed) return removed;
+    if (listed.Id !== item.id) {
+      return DockerController.plannedImageResult({
+        id: item.id,
+        target: 'images',
+        status: 'failed',
+        error: 'Image identity changed before its final removal; refresh the plan and confirm again',
+      }, mutated);
+    }
     const remaining = normalizePruneImageReferences(listed.RepoTags);
     if (remaining.length > 0) {
       return DockerController.plannedImageResult(
         DockerController.remainingImageFailure(item, plannedRefs, remaining),
         mutated,
       );
+    }
+    if (scope === 'managed' && liveOwnership) {
+      const owner = DockerController.resolveContainerStack(
+        listed.Labels ?? undefined,
+        liveOwnership.projectToStack,
+        knownSet,
+        liveOwnership.dirToStack,
+        liveOwnership.resolvedBase,
+      );
+      if (owner !== (item.stackName ?? null)) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: 'Image ownership changed since the plan was built; refresh and confirm again',
+        }, mutated);
+      }
     }
     try {
       await this.docker.getImage(item.id).remove({ force: false });
@@ -2205,11 +2420,12 @@ class DockerController {
     // sizes unknown does the reclaimable-images figure fall back to a full df.
     // Real daemons return UsageData: null from listVolumes, so volume bytes
     // come from the volume df section.
+    const baseDir = this.composeBaseDir();
     const [rawImages, dfVolumes, dfContainers, projectToStack] = await Promise.all([
       this.docker.listImages(LIST_IMAGES_WITH_SHARED_SIZE),
       this.dfSection<{ Volumes?: DfVolumeEntry[] }>('volume'),
       this.dfSection<{ Containers?: DfContainerEntry[] }>('container'),
-      DockerController.resolveProjectNameMap(knownStackNames),
+      DockerController.resolveProjectNameMap(knownStackNames, baseDir, { nodeId: this.nodeId }),
     ]);
     const images = this.validateApiData<Array<{
       Id: string;
@@ -2228,8 +2444,8 @@ class DockerController {
     const reclaimableImages = await this.reclaimableImagesFromListing(images);
 
     const knownSet = new Set(knownStackNames);
-    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames, baseDir);
+    const resolvedBase = path.resolve(baseDir);
 
     const managedImageIds = new Set<string>();
     for (const c of dfContainers.Containers ?? []) {
@@ -2254,8 +2470,8 @@ class DockerController {
     let unmanagedVolumeBytes = 0;
     for (const vol of dfVolumes.Volumes ?? []) {
       const size = measuredVolumeSize(vol.UsageData);
-      const managed = DockerController.resolveProjectLabel(
-        vol.Labels?.['com.docker.compose.project'], knownSet, projectToStack,
+      const managed = DockerController.resolveContainerStack(
+        vol.Labels ?? undefined, projectToStack, knownSet, absDirToStack, resolvedBase,
       );
       if (managed) managedVolumeBytes += size;
       else unmanagedVolumeBytes += size;
@@ -2483,9 +2699,10 @@ class DockerController {
       Labels?: Record<string, string> | null;
       ImageID?: string;
     }>;
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStacks);
-    const absDirToStack = DockerController.buildAbsDirMap(knownStacks);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const baseDir = this.composeBaseDir();
+    const projectToStack = await DockerController.resolveProjectNameMap(knownStacks, baseDir, { nodeId: this.nodeId });
+    const absDirToStack = DockerController.buildAbsDirMap(knownStacks, baseDir);
+    const resolvedBase = path.resolve(baseDir);
     const knownStackSet = new Set(knownStacks);
 
     const CONCURRENCY = 8;
@@ -2563,9 +2780,10 @@ class DockerController {
     const boundedLimit = Number.isInteger(limit) && limit > 0 ? limit : 1000;
     const listed = allListed.slice(0, boundedLimit);
     const truncated = allListed.length > listed.length;
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStacks);
-    const absDirToStack = DockerController.buildAbsDirMap(knownStacks);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const baseDir = this.composeBaseDir();
+    const projectToStack = await DockerController.resolveProjectNameMap(knownStacks, baseDir, { nodeId: this.nodeId });
+    const absDirToStack = DockerController.buildAbsDirMap(knownStacks, baseDir);
+    const resolvedBase = path.resolve(baseDir);
     const knownStackSet = new Set(knownStacks);
 
     const rows = await mapWithConcurrency(listed, 8, async (raw): Promise<SocketInventoryContainerRow> => {
@@ -2857,14 +3075,15 @@ class DockerController {
     const t0 = debug ? Date.now() : 0;
     const knownSet = new Set(knownStackNames);
 
+    const baseDir = this.composeBaseDir();
     const [rawNetworks, rawContainers, projectToStack] = await Promise.all([
       this.docker.listNetworks(),
       this.docker.listContainers({ all: true }),
-      DockerController.resolveProjectNameMap(knownStackNames),
+      DockerController.resolveProjectNameMap(knownStackNames, baseDir, { nodeId: this.nodeId }),
     ]);
 
-    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames, baseDir);
+    const resolvedBase = path.resolve(baseDir);
 
     const networks = this.validateApiData<any[]>(rawNetworks);
     const containers = this.validateApiData<any[]>(rawContainers);
@@ -2877,10 +3096,12 @@ class DockerController {
 
       const stack = isSystem
         ? null
-        : DockerController.resolveProjectLabel(
-            net.Labels?.['com.docker.compose.project'],
-            knownSet,
+        : DockerController.resolveContainerStack(
+            net.Labels,
             projectToStack,
+            knownSet,
+            absDirToStack,
+            resolvedBase,
           );
       const managedStatus: TopologyNetwork['managedStatus'] = isSystem
         ? 'system'
@@ -2956,15 +3177,16 @@ class DockerController {
   public async getDependencySnapshot(knownStackNames: string[]): Promise<DependencySnapshot> {
     const knownSet = new Set(knownStackNames);
 
+    const baseDir = this.composeBaseDir();
     const [rawContainers, rawNetworks, rawVolumeData, projectToStack] = await Promise.all([
       this.docker.listContainers({ all: true }),
       this.docker.listNetworks(),
       this.docker.listVolumes(),
-      DockerController.resolveProjectNameMap(knownStackNames),
+      DockerController.resolveProjectNameMap(knownStackNames, baseDir, { nodeId: this.nodeId }),
     ]);
 
-    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames, baseDir);
+    const resolvedBase = path.resolve(baseDir);
 
     const containersRaw = this.validateApiData<any[]>(rawContainers);
     const networksRaw = this.validateApiData<any[]>(rawNetworks);
@@ -3023,7 +3245,7 @@ class DockerController {
         ingress,
         ...(typeof net.EnableIPv6 === 'boolean' ? { enableIPv6: net.EnableIPv6 } : {}),
         composeProject: project,
-        stack: DockerController.resolveProjectLabel(project ?? undefined, knownSet, projectToStack),
+        stack: DockerController.resolveContainerStack(net.Labels, projectToStack, knownSet, absDirToStack, resolvedBase),
       };
     });
 
@@ -3033,7 +3255,7 @@ class DockerController {
         name: vol.Name,
         driver: vol.Driver ?? 'local',
         composeProject: project,
-        stack: DockerController.resolveProjectLabel(project ?? undefined, knownSet, projectToStack),
+        stack: DockerController.resolveContainerStack(vol.Labels, projectToStack, knownSet, absDirToStack, resolvedBase),
         ...(isSecretVolume(vol.Labels) ? { secret: true as const } : {}),
       };
     });
@@ -3086,129 +3308,209 @@ class DockerController {
     }));
   }
 
-  /** Resolves a Docker Compose project label to a known Sencho stack name, or null. */
-  private static resolveProjectLabel(
-    project: string | undefined,
-    knownSet: Set<string>,
-    projectToStack: Map<string, string>,
-  ): string | null {
-    if (!project) return null;
-    if (knownSet.has(project)) return project;
-    return projectToStack.get(project) ?? null;
+  /** This node's authoritative Compose base directory. */
+  private composeBaseDir(): string {
+    return NodeRegistry.getInstance().getComposeDir(this.nodeId);
+  }
+
+  /**
+   * The node-wide ownership evidence. A destructive caller reads it fresh and
+   * refuses when any stack's identity is unknown, because an unknown stack could
+   * claim the same project name as a resource about to be deleted.
+   */
+  private async destructiveOwnership(): Promise<OwnershipIndex> {
+    const baseDir = this.composeBaseDir();
+    // A strict roster has no silent omission: if a stack cannot be observed,
+    // the destructive operation refuses rather than narrowing its evidence.
+    const allStackNames = await FileSystemService.getInstance(this.nodeId).getStacksStrict();
+    const index = await DockerController.buildOwnershipIndex(allStackNames, baseDir, this.nodeId);
+    if (index.unknownStacks.length > 0) {
+      throw new Error(
+        'Stack ownership cannot be established for: ' +
+        index.unknownStacks.map(sanitizeForLog).join(', '),
+      );
+    }
+    return index;
   }
 
   /** Builds a map from absolute stack directory paths to stack names. */
-  private static buildAbsDirMap(stackNames: string[]): Map<string, string> {
+  private static buildAbsDirMap(stackNames: string[], baseDir: string): Map<string, string> {
     const map = new Map<string, string>();
     for (const stackDir of stackNames) {
-      const stackPath = path.join(COMPOSE_DIR, stackDir);
+      const stackPath = path.resolve(baseDir, stackDir);
       map.set(stackPath, stackDir);
-      map.set(path.resolve(stackPath), stackDir);
     }
     return map;
   }
 
   /**
-   * Resolves which Sencho stack a container belongs to using a multi-fallback strategy.
-   * Handles containers whose labels predate Sencho's reorganization of compose files into subdirectories.
+   * The stack a lifecycle path label names, or null when the path is not inside
+   * exactly one stack directory. A label is evidence only for that stack.
+   */
+  private static stackForPath(rawPath: string, dirToStack: Map<string, string>): string | null {
+    if (!path.isAbsolute(rawPath)) return null;
+    const candidate = path.resolve(rawPath);
+    let owner: string | null = null;
+    let ownerLength = -1;
+    for (const [stackDir, stack] of dirToStack) {
+      if (candidate !== stackDir && !candidate.startsWith(stackDir + path.sep)) continue;
+      if (stackDir.length > ownerLength) {
+        owner = stack;
+        ownerLength = stackDir.length;
+      }
+    }
+    return owner;
+  }
+
+  /**
+   * Resolves which Sencho stack a Docker resource belongs to.
+   *
+   * The Compose project label is the only evidence that can establish ownership.
+   * It is accepted only when exactly one stack on the node proves that effective
+   * project name (a colliding claim is omitted from the index). Working-directory
+   * and config-file labels, when present, must name that same stack: a path that
+   * names another stack, a deleted directory or anywhere outside the base is a
+   * contradiction, never absence. A resource without a project label is not
+   * owned, so a path-only legacy resource is not eligible.
    */
   private static resolveContainerStack(
     containerLabels: Record<string, string> | undefined,
     projectToStack: Map<string, string>,
     knownStackSet: Set<string>,
     absDirToStack: Map<string, string>,
-    resolvedBase: string,
+    _resolvedBase: string,
   ): string | null {
     if (!containerLabels) return null;
 
-    // Primary: match by project name (handles name: overrides and standard directory-based names)
-    const project = containerLabels['com.docker.compose.project'];
-    if (project) {
-      const stack = projectToStack.get(project);
-      if (stack) return stack;
-    }
-
-    // Fallback 1: match by working_dir
+    const pathLabels: string[] = [];
     const workingDir = containerLabels['com.docker.compose.project.working_dir'];
-    if (workingDir) {
-      const match = absDirToStack.get(workingDir) ?? absDirToStack.get(path.resolve(workingDir));
-      if (match) return match;
-    }
-
-    // Fallback 2: match by service name
-    const serviceName = containerLabels['com.docker.compose.service'];
-    if (serviceName && knownStackSet.has(serviceName)) return serviceName;
-
-    // Fallback 3: extract stack from config_files path
+    if (workingDir) pathLabels.push(workingDir);
     const configFiles = containerLabels['com.docker.compose.project.config_files'];
     if (configFiles) {
-      const firstFile = configFiles.split(',')[0].trim();
-      const resolvedFile = path.resolve(firstFile);
-      if (isPathWithinBase(resolvedFile, resolvedBase)) {
-        const relative = resolvedFile.slice(resolvedBase.length + 1);
-        const firstSegment = relative.split(path.sep)[0].replace(/\.(ya?ml)$/, '');
-        if (knownStackSet.has(firstSegment)) return firstSegment;
+      for (const file of configFiles.split(',')) {
+        const trimmed = file.trim();
+        if (trimmed) pathLabels.push(trimmed);
       }
     }
 
-    return null;
+    let pathStack: string | null = null;
+    for (const label of pathLabels) {
+      const owner = DockerController.stackForPath(label, absDirToStack);
+      if (!owner) return null;
+      if (pathStack !== null && pathStack !== owner) return null;
+      pathStack = owner;
+    }
+
+    const project = containerLabels['com.docker.compose.project'];
+    if (!project) return null;
+    const stack = projectToStack.get(project);
+    if (!stack || !knownStackSet.has(stack)) return null;
+    if (pathStack !== null && pathStack !== stack) return null;
+    return stack;
   }
 
   /**
-   * Builds (or returns cached) mapping from Docker project name to Sencho stack directory name.
-   * Compose files with a top-level `name:` field override the default project name.
-   *
-   * Public because recovery authorization resolves a volume's Compose project
-   * label through it: a project name can differ from the stack directory, and a
-   * check against the wrong one would either over- or under-authorize.
+   * Resolves the effective Compose project name of every stack on the node.
+   * Claims come from the authored invocation Compose would run, never from a
+   * reimplementation. A project claimed by more than one stack is ambiguous and
+   * is omitted, as is a stack whose identity cannot be established.
    */
-  static async resolveProjectNameMap(stackNames: string[]): Promise<Map<string, string>> {
-    return CacheService.getInstance().getOrFetch(
-      PROJECT_NAME_CACHE_KEY,
-      PROJECT_NAME_CACHE_TTL_MS,
-      async () => {
-        const map = new Map<string, string>();
+  private static async buildOwnershipIndex(
+    stackNames: readonly string[],
+    baseDir: string,
+    nodeId: number,
+  ): Promise<OwnershipIndex> {
+    const claims = new Map<string, Set<string>>();
+    const unknownStacks: string[] = [];
+    const resolvedBase = path.resolve(baseDir);
 
-        await Promise.all(stackNames.map(async (stackDir) => {
-          map.set(stackDir, stackDir);
+    await mapWithConcurrency([...new Set(stackNames)], 8, async (stackDir) => {
+      const identity = await readComposeProjectIdentity(stackDir, nodeId, baseDir);
+      if (identity.unknown) {
+        unknownStacks.push(stackDir);
+        return;
+      }
+      const project = identity.project ?? normalizeComposeProjectName(stackDir);
+      if (!project) {
+        unknownStacks.push(stackDir);
+        return;
+      }
+      const owners = claims.get(project) ?? new Set<string>();
+      owners.add(stackDir);
+      claims.set(project, owners);
+    });
 
-          for (const fileName of COMPOSE_FILE_NAMES) {
-            const filePath = path.join(COMPOSE_DIR, stackDir, fileName);
-            try {
-              const content = await fs.readFile(filePath, 'utf-8');
-              const parsed = parseComposeYaml(content);
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                const name = (parsed as Record<string, unknown>).name;
-                if (typeof name === 'string') {
-                  map.set(name, stackDir);
-                }
-              }
-              break;
-            } catch (err: unknown) {
-              const code = (err as NodeJS.ErrnoException)?.code;
-              if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-                console.error('[DockerController] Failed to read %s:', sanitizeForLog(filePath), sanitizeForLog((err as Error)?.message ?? String(err)));
-                break;
-              }
-            }
-          }
-        }));
+    const projectToStack = new Map<string, string>();
+    const ambiguousProjects = new Set<string>();
+    for (const [project, owners] of claims) {
+      const [onlyOwner] = owners;
+      if (owners.size === 1 && onlyOwner) projectToStack.set(project, onlyOwner);
+      else ambiguousProjects.add(project);
+    }
 
-        return map;
-      },
-    );
+    return {
+      projectToStack,
+      dirToStack: DockerController.buildAbsDirMap([...stackNames], baseDir),
+      resolvedBase,
+      unknownStacks,
+      ambiguousProjects,
+    };
+  }
+
+  /**
+   * Builds (or returns cached) mapping from Docker project name to Sencho stack
+   * directory name. The cache is keyed by the exact stack list and base, and is
+   * invalidated on stack writes. Only the destructive paths may rely on
+   * ownership, and they bypass this cache.
+   */
+  static async resolveProjectNameMap(
+    stackNames: string[],
+    baseDir: string = COMPOSE_DIR,
+    options: { fresh?: boolean; nodeId?: number } = {},
+  ): Promise<Map<string, string>> {
+    const requested = [...new Set(stackNames)];
+    const nodeId = options.nodeId ?? NodeRegistry.getInstance().getDefaultNodeId();
+    if (options.fresh) {
+      return (await DockerController.buildOwnershipIndex(requested, baseDir, nodeId)).projectToStack;
+    }
+
+    const cache = CacheService.getInstance();
+    const key = projectNameCacheKey(baseDir, requested, nodeId);
+    // A bounded retry covers an invalidation that lands while this fetch runs.
+    // The map is cheap to rebuild, and a destructive caller must never receive
+    // the superseded value the fetch would otherwise return.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const generation = cache.getGeneration(key);
+      const value = await cache.getOrFetch(
+        key,
+        PROJECT_NAME_CACHE_TTL_MS,
+        () => DockerController.buildProjectNameMap(requested, baseDir, nodeId),
+      );
+      if (cache.getGeneration(key) === generation) return value;
+    }
+    return DockerController.buildProjectNameMap(requested, baseDir, nodeId);
+  }
+
+  /** Reads the requested stack identities and maps only the project names they prove. */
+  private static async buildProjectNameMap(
+    stackNames: readonly string[],
+    baseDir: string,
+    nodeId: number,
+  ): Promise<Map<string, string>> {
+    return (await DockerController.buildOwnershipIndex(stackNames, baseDir, nodeId)).projectToStack;
   }
 
   public async getBulkStackStatuses(stackNames: string[]): Promise<Record<string, BulkStackInfo>> {
+    const baseDir = this.composeBaseDir();
     // Run Docker API call and project name resolution in parallel
     const [allContainers, projectToStack] = await Promise.all([
       this.docker.listContainers({ all: true }),
-      DockerController.resolveProjectNameMap(stackNames),
+      DockerController.resolveProjectNameMap(stackNames, baseDir, { nodeId: this.nodeId }),
     ]);
 
-    const absDirToStack = DockerController.buildAbsDirMap(stackNames);
+    const absDirToStack = DockerController.buildAbsDirMap(stackNames, baseDir);
     const knownStackSet = new Set(stackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const resolvedBase = path.resolve(baseDir);
 
     const result: Record<string, BulkStackInfo> = {};
     for (const name of stackNames) {
@@ -3371,14 +3673,15 @@ class DockerController {
    * with ownership info (Sencho-managed stack name or external).
    */
   public async getPortsInUse(knownStackNames: string[]): Promise<Record<number, PortInUseInfo>> {
+    const baseDir = this.composeBaseDir();
     const [allContainers, projectToStack] = await Promise.all([
       this.docker.listContainers({ all: false }),
-      DockerController.resolveProjectNameMap(knownStackNames),
+      DockerController.resolveProjectNameMap(knownStackNames, baseDir, { nodeId: this.nodeId }),
     ]);
 
-    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames);
+    const absDirToStack = DockerController.buildAbsDirMap(knownStackNames, baseDir);
     const knownStackSet = new Set(knownStackNames);
-    const resolvedBase = path.resolve(COMPOSE_DIR);
+    const resolvedBase = path.resolve(baseDir);
 
     const result: Record<number, PortInUseInfo> = {};
 

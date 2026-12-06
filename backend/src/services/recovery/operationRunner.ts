@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
 import type Docker from 'dockerode';
-import DockerController from '../DockerController';
+import DockerController, { normalizeComposeProjectName } from '../DockerController';
 import { DatabaseService } from '../DatabaseService';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
 import type { LocalVolumeProtectionHealth } from './capability';
@@ -43,8 +43,11 @@ import { StackOpLockService } from '../StackOpLockService';
 import {
   describeVolumeLocator,
   knownStacksFor,
+  mapLimited,
   observeVolumeInUse,
   probeGenerationToken,
+  RENDER_CONCURRENCY,
+  renderStackModel,
   resolveVolumeDependents,
   type DependentResolution,
 } from './volumeSources';
@@ -201,6 +204,60 @@ export type EngineFactory = (context: {
   operationId: string;
   signal: AbortSignal;
 }) => BackupEngine;
+
+/** Every stack that proves ownership of a restore target name. */
+interface RestoreTargetOwners {
+  /** Effective Compose project name to every stack that claims it. */
+  projects: Map<string, Set<string>>;
+  /** Exact declared volume name to every stack that claims it. */
+  volumes: Map<string, Set<string>>;
+  /** A known stack's model could not be established, so the set is incomplete. */
+  unknown: boolean;
+}
+
+function addOwner(map: Map<string, Set<string>>, key: string, owner: string): void {
+  const owners = map.get(key) ?? new Set<string>();
+  owners.add(owner);
+  map.set(key, owners);
+}
+
+/**
+ * Resolve every owner of a target volume name from each known stack's effective
+ * model. Exact declared names and project prefixes stay separate: a declared
+ * volume named `data` does not make every `data_*` name that stack's, and a
+ * project named `data` does not make the exact name `data` its volume.
+ * A stack whose model cannot be rendered makes the whole answer incomplete.
+ */
+async function collectRestoreTargetOwners(
+  nodeId: number,
+  knownStackNames: readonly string[],
+): Promise<RestoreTargetOwners> {
+  const projects = new Map<string, Set<string>>();
+  const volumes = new Map<string, Set<string>>();
+  let unknown = false;
+  const models = await mapLimited(
+    [...knownStackNames],
+    RENDER_CONCURRENCY,
+    // A volume used only by a disabled profile is still declared by the stack.
+    (stackName) => renderStackModel(nodeId, stackName, { allProfiles: true }),
+  );
+  for (let index = 0; index < knownStackNames.length; index += 1) {
+    const model = models[index];
+    if (!model || model === 'unrenderable') {
+      unknown = true;
+      continue;
+    }
+    const stackName = knownStackNames[index];
+    const project = normalizeComposeProjectName(model.projectName);
+    if (project) addOwner(projects, project, stackName);
+    for (const resource of Object.values(model.volumes)) {
+      if (typeof resource.name === 'string' && resource.name.length > 0) {
+        addOwner(volumes, resource.name, stackName);
+      }
+    }
+  }
+  return { projects, volumes, unknown };
+}
 
 export class RecoveryEngineService {
   private static instances = new Map<number, RecoveryEngineService>();
@@ -1049,19 +1106,25 @@ export class RecoveryEngineService {
 
     const knownStackNames = await knownStacksFor(this.nodeId);
 
-    // A target named `<project>_...` for a known stack's Compose project would
-    // plant data under a name that stack's own volumes use, so it needs the same
-    // access that changing that stack does. The project name can differ from the
-    // stack directory (a `name:` key, or a case difference), and Compose names its
-    // volumes after the project, so both spellings have to be checked.
-    const projectToStack = await DockerController.resolveProjectNameMap(knownStackNames);
-    const crossStackTargets = new Map<string, string>();
-    for (const stackName of knownStackNames) crossStackTargets.set(stackName, stackName);
-    for (const [projectName, stackName] of projectToStack) crossStackTargets.set(projectName, stackName);
-    for (const [prefix, stackName] of crossStackTargets) {
-      if (!input.targetVolumeName.startsWith(`${prefix}_`)) continue;
-      if (!input.authorizeCrossStack(stackName)) throw new RecoveryError('permission_denied');
+    // A target named after a known stack's Compose project would plant data
+    // under a name that stack's own volumes use, so it needs the same access
+    // that changing that stack does. Each stack's effective model proves its
+    // project name and declared volume names; shared names keep every owner,
+    // and exact volume names never widen into project prefixes.
+    const targetOwners = await collectRestoreTargetOwners(this.nodeId, knownStackNames);
+    for (const owner of targetOwners.volumes.get(input.targetVolumeName) ?? []) {
+      if (!input.authorizeCrossStack(owner)) throw new RecoveryError('permission_denied');
     }
+    for (const [project, owners] of targetOwners.projects) {
+      if (!input.targetVolumeName.startsWith(`${project}_`)) continue;
+      for (const owner of owners) {
+        if (!input.authorizeCrossStack(owner)) throw new RecoveryError('permission_denied');
+      }
+    }
+    // A stack whose model cannot be rendered might declare this target. The
+    // caller must hold the node-wide rule, exactly as an unrenderable source
+    // dependent is handled, rather than letting the target check fail open.
+    if (targetOwners.unknown) this.requireNodeWideAccess(input.authorize);
     // Sencho's own volumes (the recovery repository, a volume mounted into this
     // container) are not restore targets even when the volume is currently gone
     // and the existence check below would see nothing to refuse.

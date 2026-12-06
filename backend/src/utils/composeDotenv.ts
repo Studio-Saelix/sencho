@@ -542,8 +542,45 @@ export class ComposeEnvFiles {
    *  `raw` is Compose's `format: raw`: each line is `NAME=value` with the value
    *  kept literally, quotes, `$` and `#` included. */
   read(content: string, options: { raw?: boolean } = {}): void {
+    this.readInto(
+      content,
+      options,
+      (name) => this.lookup(name),
+      (name, value) => { this.values.set(name, value); },
+    );
+  }
+
+  /**
+   * Read one file's text at lower precedence: a name the process environment or
+   * an earlier file already answers keeps that value, and only the names left
+   * unanswered are added. Compose reads a project directory's `.env` this way
+   * after `COMPOSE_FILE` moves the project away from the stack root.
+   *
+   * The file's own references still resolve against everything already read
+   * (and earlier lines of this file), so its values are interpolated the same
+   * way a normal read would interpolate them.
+   */
+  readLowerPrecedence(content: string, options: { raw?: boolean } = {}): void {
+    const collected = new Map<string, string>();
+    this.readInto(
+      content,
+      options,
+      (name) => this.lookup(name) ?? collected.get(name),
+      (name, value) => { collected.set(name, value); },
+    );
+    for (const [name, value] of collected) {
+      if (this.lookup(name) === undefined) this.values.set(name, value);
+    }
+  }
+
+  private readInto(
+    content: string,
+    options: { raw?: boolean },
+    lookup: ComposeEnvLookup,
+    assign: (name: string, value: string) => void,
+  ): void {
     if (options.raw) {
-      this.readRaw(content);
+      this.readRaw(content, lookup, assign);
       return;
     }
     // Compose reads a file's bytes and drops a leading BOM before parsing it
@@ -553,9 +590,7 @@ export class ComposeEnvFiles {
     const text = content.startsWith(UTF8_BOM) ? content.slice(1) : content;
     const limits = this.limits;
     if (limits === undefined) {
-      parseEnvFileText(text, (name) => this.lookup(name), (name, value) => {
-        this.values.set(name, value);
-      });
+      parseEnvFileText(text, lookup, assign);
       return;
     }
     // A statement's reads are what its interpolation copies out of variables;
@@ -568,7 +603,7 @@ export class ComposeEnvFiles {
     parseEnvFileText(
       text,
       (name) => {
-        const value = this.lookup(name);
+        const value = lookup(name);
         if (value !== undefined) {
           statementReads += value.length;
           if (statementReads > limits.maxStatementReads) throw new ComposeEnvLimitError('a value expands past the limit');
@@ -579,13 +614,13 @@ export class ComposeEnvFiles {
       (name, value) => {
         statementReads = 0;
         spend(value.length);
-        this.values.set(name, value);
+        assign(name, value);
       },
       limits,
     );
   }
 
-  private readRaw(content: string): void {
+  private readRaw(content: string, lookup: ComposeEnvLookup, assign: (name: string, value: string) => void): void {
     // Compose's raw reader skips blank lines and lines whose first non-space
     // character is `#`, rejects a name that holds a space or a tab, and lets a
     // line with no `=` inherit the name's value. "Space" at the start of a line
@@ -604,11 +639,11 @@ export class ComposeEnvFiles {
       const name = eq === -1 ? entry : entry.slice(0, eq);
       if (name === '' || /[ \t]/.test(name)) throw new ComposeEnvFileError('a raw variable name is empty or contains a space or tab');
       if (eq !== -1) {
-        this.values.set(name, entry.slice(eq + 1));
+        assign(name, entry.slice(eq + 1));
         continue;
       }
-      const inherited = this.lookup(name);
-      if (inherited !== undefined) this.values.set(name, inherited);
+      const inherited = lookup(name);
+      if (inherited !== undefined) assign(name, inherited);
     }
   }
 }

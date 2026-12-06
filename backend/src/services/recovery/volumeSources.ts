@@ -431,7 +431,11 @@ export async function resolveVolumeDependents(input: {
 
   // Containers that mount it now.
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
-  const projectToStack = await DockerController.resolveProjectNameMap([...input.knownStackNames]);
+  const projectToStack = await DockerController.resolveProjectNameMap(
+    [...input.knownStackNames],
+    FileSystemService.getInstance(input.nodeId).getBaseDir(),
+    { nodeId: input.nodeId },
+  );
   let mountedByContainer = false;
   for (const container of containers) {
     const mounts = container.Mounts ?? [];
@@ -439,15 +443,14 @@ export async function resolveVolumeDependents(input: {
     mountedByContainer = true;
     const project = container.Labels?.['com.docker.compose.project'];
     if (!project) continue;
-    const stack = projectToStack.get(project) ?? (input.knownStackNames.includes(project) ? project : null);
+    const stack = projectToStack.get(project) ?? null;
     if (stack) add(stack, container.Labels?.['com.docker.compose.service'] ?? null);
   }
 
   // The volume's own Compose project label.
   const volumeProject = input.volumeLabels['com.docker.compose.project'];
   if (volumeProject) {
-    const stack = projectToStack.get(volumeProject)
-      ?? (input.knownStackNames.includes(volumeProject) ? volumeProject : null);
+    const stack = projectToStack.get(volumeProject) ?? null;
     if (stack) add(stack, null);
   }
 
@@ -483,9 +486,15 @@ export type RenderResult = ReturnType<typeof parseEffectiveModel> | 'unrenderabl
  * it and `null` when the stack has no readable Compose file at all (which is not
  * a claim about this volume).
  */
-export async function renderStackModel(nodeId: number, stackName: string): Promise<RenderResult> {
+export async function renderStackModel(
+  nodeId: number,
+  stackName: string,
+  opts: { allProfiles?: boolean } = {},
+): Promise<RenderResult> {
   try {
-    const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
+    const result = await ComposeService.getInstance(nodeId).renderConfig(stackName, {
+      allProfiles: opts.allProfiles,
+    });
     if (result.rendered === null) {
       if (result.timedOut) return 'unrenderable';
       // "No such file" is not proof that the stack has no compose file: Compose

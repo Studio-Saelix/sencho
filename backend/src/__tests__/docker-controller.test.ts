@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ── Hoisted mocks ──────────────────────────────────────────────────────
 
-const { mockDocker, composeDirRef, mockExecFileAsync, mockAssertComposeInputs, MockComposeExpansionRefusal } = vi.hoisted(() => {
+const { mockDocker, composeDirRef, allStacksRef, mockExecFileAsync, mockAssertComposeInputs, mockAuthoredFileArgs, mockAuthoredEnvArgs, MockComposeExpansionRefusal } = vi.hoisted(() => {
   class MockComposeExpansionRefusal extends Error {
     constructor(message: string) {
       super(message);
@@ -33,11 +33,24 @@ const { mockDocker, composeDirRef, mockExecFileAsync, mockAssertComposeInputs, M
   return {
     mockDocker,
     composeDirRef: { current: '/test/compose' },
+    allStacksRef: { current: [] as string[] },
     mockExecFileAsync: vi.fn(),
     mockAssertComposeInputs: vi.fn<(opts: unknown) => Promise<void>>().mockResolvedValue(undefined),
+    mockAuthoredFileArgs: vi.fn<() => string[]>(() => []),
+    mockAuthoredEnvArgs: vi.fn<() => Promise<string[]>>(async () => []),
     MockComposeExpansionRefusal,
   };
 });
+
+vi.mock('../services/FileSystemService', () => ({
+  FileSystemService: {
+    getInstance: () => ({
+      getStacks: async () => allStacksRef.current,
+      getStacksStrict: async () => allStacksRef.current,
+      getBaseDir: () => composeDirRef.current,
+    }),
+  },
+}));
 
 // `compose ps` composition is guarded by the alias-expansion helper, whose own
 // read is covered by its tests. Here it stays out of the way, and the test
@@ -50,8 +63,8 @@ vi.mock('../helpers/composeExpansionGuard', () => ({
 // The ps path builds its compose prefix from these helpers; a fixed prefix lets
 // the test assert the guard sees the whole invocation, not only the -f values.
 vi.mock('../utils/authoredComposeArgs', () => ({
-  authoredComposeFileArgs: () => ['-f', 'compose.yaml'],
-  authoredComposeEnvFileArgs: async () => ['--env-file', '.env'],
+  authoredComposeFileArgs: mockAuthoredFileArgs,
+  authoredComposeEnvFileArgs: mockAuthoredEnvArgs,
 }));
 
 vi.mock('../services/NodeRegistry', () => ({
@@ -84,6 +97,7 @@ vi.mock('util', () => ({
 
 import Docker from 'dockerode';
 import DockerController, { selectMainWebPort, parseExitCode, isContainerFailed } from '../services/DockerController';
+import { PrunePlanStaleError } from '../services/prunePlan';
 import { errorMessageForLog } from '../utils/safeLog';
 import { CacheService } from '../services/CacheService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
@@ -99,7 +113,13 @@ beforeEach(async () => {
   const guard = await import('../helpers/dockerEndpointGuard');
   vi.spyOn(guard, 'evaluateDockerEndpointContainer').mockResolvedValue(null);
   composeDirRef.current = '/test/compose';
+  allStacksRef.current = [
+    'my-stack', 'any-stack', 'alpha', 'beta', 'MyApp', 'stack-a', 'stack-b',
+    'requested', 'other', 'app', 'effective-stack', 'declared-stack',
+  ];
   mockExecFileAsync.mockResolvedValue({ stdout: '', stderr: '' });
+  mockAuthoredFileArgs.mockReturnValue([]);
+  mockAuthoredEnvArgs.mockResolvedValue([]);
   // Empty held sets by default so the held-image exclusion paths (getDiskUsage
   // with excludeHeldImages, estimateManagedReclaim) are hermetic. The
   // DatabaseService mock above exposes none of the recovery-row queries, so
@@ -996,7 +1016,7 @@ describe('DockerController - prune holds (isImageHeld)', () => {
 
 describe('DockerController - getClassifiedResources', () => {
   beforeEach(() => {
-    CacheService.getInstance().invalidate('project-name-map');
+    CacheService.getInstance().invalidateNamespace('project-name-map');
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -1370,7 +1390,12 @@ describe('DockerController - buildPrunePlan call budget', () => {
   });
 
   it('a volumes plan reads only the volume section of df, never the full snapshot', async () => {
-    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'old-data', Driver: 'local', Labels: { 'com.docker.compose.project': 'my-stack' } }] });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{
+      Name: 'old-data',
+      Driver: 'local',
+      CreatedAt: '2026-01-01T00:00:00Z',
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+    }] });
     mockDfSections({ volume: { Volumes: [{ Name: 'old-data', UsageData: { RefCount: 0, Size: 900 } }] } });
 
     const dc = DockerController.getInstance(1);
@@ -1673,7 +1698,7 @@ describe('DockerController - managed image prune accounting', () => {
   });
 
   it('returns the same free image ID set from plan, estimate, and pruneManagedOnly including working-dir ownership', async () => {
-    CacheService.getInstance().invalidate('project-name-map');
+    CacheService.getInstance().invalidateNamespace('project-name-map');
     const listImages = [
       {
         Id: 'img-label',
@@ -1687,7 +1712,7 @@ describe('DockerController - managed image prune accounting', () => {
         Containers: 0,
         Size: 100,
         RepoTags: ['svc2:1'],
-        Labels: { 'com.docker.compose.project.working_dir': '/app/compose/any-stack' },
+        Labels: { 'com.docker.compose.project.working_dir': '/test/compose/any-stack' },
       },
       {
         Id: 'img-repo',
@@ -1732,14 +1757,268 @@ describe('DockerController - managed image prune accounting', () => {
     await dc.pruneManagedOnly('images', ['any-stack']);
 
     const planIds = plan.items.map((i) => i.id).sort();
-    expect(planIds).toEqual(['img-label', 'img-repo', 'img-workdir']);
-    expect(estimate.reclaimableBytes).toBe(300);
+    // Only the image's own project label proves ownership. A repository-name
+    // match and a path-only label are not ownership evidence.
+    expect(planIds).toEqual(['img-label']);
+    expect(estimate.reclaimableBytes).toBe(100);
     const removeCalls = mockDocker.getImage.mock.calls.map((c: unknown[]) => c[0]).sort();
     expect(removeCalls).toEqual(planIds);
   });
 });
 
 // ── getOrphanContainers ────────────────────────────────────────────────
+
+describe('DockerController - managed image execution ownership refresh', () => {
+  const imageId = `sha256:${'3'.repeat(64)}`;
+  let dir: string;
+
+  beforeEach(async () => {
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-image-owner-'));
+    composeDirRef.current = dir;
+    allStacksRef.current = ['requested', 'other'];
+    for (const stack of allStacksRef.current) {
+      await fs.mkdir(path.join(dir, stack), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, stack, 'compose.yaml'),
+        `name: ${stack}\nservices:\n  web:\n    image: alpine\n`,
+      );
+    }
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * A managed image with two tags. `collisionAt` rewrites the other stack's
+   * Compose file to claim the requested project after that tag was removed,
+   * while both tags still resolve to the same full image ID.
+   */
+  async function run(
+    collisionAt: 'first-tag' | 'last-tag' | null,
+  ): Promise<{ removed: string[]; outcome: Record<string, unknown>; success: boolean }> {
+    let images = [{
+      Id: imageId,
+      RepoTags: ['app:one', 'app:two'],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockResolvedValue({ Id: imageId }),
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(ref);
+        if (
+          (ref === 'app:one' && collisionAt === 'first-tag')
+          || (ref === 'app:two' && collisionAt === 'last-tag')
+        ) {
+          await fs.writeFile(
+            path.join(dir, 'other', 'compose.yaml'),
+            'name: requested\nservices:\n  web:\n    image: alpine\n',
+          );
+        }
+        images = ref === imageId
+          ? []
+          : images.map((img) => ({ ...img, RepoTags: img.RepoTags.filter((tag) => tag !== ref) }));
+      }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    const result = await dc.executePrunePlan(plan, ['requested']);
+    return { removed, outcome: result.outcomes[0] as unknown as Record<string, unknown>, success: result.success };
+  }
+
+  it('removes both tags and the image when ownership does not change', async () => {
+    const { removed, outcome, success } = await run(null);
+
+    expect(removed).toEqual(['app:one', 'app:two', imageId]);
+    expect(outcome).toMatchObject({ status: 'removed' });
+    expect(success).toBe(true);
+  });
+
+  it('refuses the second tag when ownership becomes ambiguous after the first removal', async () => {
+    const { removed, outcome, success } = await run('first-tag');
+
+    expect(removed).toEqual(['app:one']);
+    expect(outcome).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/ownership changed/i),
+    });
+    expect(success).toBe(false);
+  });
+
+  it('refuses the final ID removal when ownership becomes ambiguous after the last tag', async () => {
+    const { removed, outcome, success } = await run('last-tag');
+
+    expect(removed).toEqual(['app:one', 'app:two']);
+    expect(outcome).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/ownership changed/i),
+    });
+    expect(success).toBe(false);
+  });
+
+  it('refuses a tag retargeted to a foreign image during the ownership refresh', async () => {
+    const foreignId = `sha256:${'5'.repeat(64)}`;
+    const tag = 'app:one';
+    let images = [{
+      Id: imageId,
+      RepoTags: [tag],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockImplementation(async () => {
+        const found = images.find((img) => img.Id === ref || img.RepoTags.includes(ref));
+        if (!found) throw new Error('No such image');
+        return { Id: found.Id };
+      }),
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(ref);
+        images = images
+          .filter((img) => img.Id !== ref)
+          .map((img) => ({ ...img, RepoTags: img.RepoTags.filter((entry) => entry !== ref) }));
+      }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+
+    // Each identity read discovers and then parses both compose files. The
+    // existing pre-removal check is the first pass; the new per-mutation
+    // refresh is the second. Moving the tag there leaves the planned image's
+    // labels untouched, so only a binding read after the refresh can catch it.
+    const realReadFile = fs.readFile;
+    let otherComposeReads = 0;
+    vi.spyOn(fs, 'readFile').mockImplementation((async (filePath: unknown, ...rest: unknown[]) => {
+      if (String(filePath).endsWith(path.join('other', 'compose.yaml'))) {
+        otherComposeReads += 1;
+        if (otherComposeReads === 3) {
+          images = [
+            { ...images[0], RepoTags: [] },
+            {
+              ...images[0],
+              Id: foreignId,
+              RepoTags: [tag],
+              Labels: { 'com.docker.compose.project': 'foreign' },
+            },
+          ];
+        }
+      }
+      return (realReadFile as (...args: unknown[]) => Promise<unknown>)(filePath, ...rest);
+    }) as unknown as typeof fs.readFile);
+
+    const result = await dc.executePrunePlan(plan, ['requested']);
+
+    expect(removed).toEqual([]);
+    expect(result.success).toBe(false);
+    expect(result.outcomes[0]).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/moved to a different image/i),
+    });
+  });
+
+  it('refuses the final ID removal when a tag appears during its ownership refresh', async () => {
+    const tag = 'app:one';
+    const lateTag = 'app:late';
+    let images = [{
+      Id: imageId,
+      RepoTags: [tag],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockImplementation(async () => {
+        const found = images.find((img) => img.Id === ref || img.RepoTags.includes(ref));
+        if (!found) throw new Error('No such image');
+        return { Id: found.Id };
+      }),
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(ref);
+        images = images
+          .filter((img) => img.Id !== ref)
+          .map((img) => ({ ...img, RepoTags: img.RepoTags.filter((entry) => entry !== ref) }));
+      }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+
+    // Discovery and parse make two reads per identity pass. Pass one is the
+    // existing check, pass two the tag-removal refresh, and pass three the
+    // final-ID refresh, where a new tag is attached to the planned image.
+    const realReadFile = fs.readFile;
+    let otherComposeReads = 0;
+    vi.spyOn(fs, 'readFile').mockImplementation((async (filePath: unknown, ...rest: unknown[]) => {
+      if (String(filePath).endsWith(path.join('other', 'compose.yaml'))) {
+        otherComposeReads += 1;
+        if (otherComposeReads === 5) {
+          images = [{ ...images[0], RepoTags: [lateTag] }];
+        }
+      }
+      return (realReadFile as (...args: unknown[]) => Promise<unknown>)(filePath, ...rest);
+    }) as unknown as typeof fs.readFile);
+
+    const result = await dc.executePrunePlan(plan, ['requested']);
+
+    expect(removed).toEqual([tag]);
+    expect(result.success).toBe(false);
+    expect(result.outcomes[0]).toMatchObject({
+      id: imageId,
+      status: 'failed',
+      error: expect.stringMatching(/repository tags/i),
+    });
+    expect(removed).not.toContain(imageId);
+  });
+
+  it('reports removed with the planned bytes when the last untag removes the image', async () => {
+    let images = [{
+      Id: imageId,
+      RepoTags: ['app:one'],
+      Labels: { 'com.docker.compose.project': 'requested' },
+      Containers: 0,
+      Size: 50,
+      SharedSize: 0,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    mockDocker.getImage.mockImplementation(() => ({
+      inspect: vi.fn().mockResolvedValue({ Id: imageId }),
+      // Removing the only tag takes the image out of the daemon's listing.
+      remove: vi.fn().mockImplementation(async () => { images = []; }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['requested'], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+    const result = await dc.executePrunePlan(plan, ['requested']);
+
+    expect(result.outcomes[0]).toMatchObject({
+      id: imageId,
+      target: 'images',
+      status: 'removed',
+      sizeBytes: 50,
+    });
+    expect(result.reclaimedBytes).toBe(50);
+    expect(result.success).toBe(true);
+    expect(result.mutated).toBe(true);
+  });
+});
 
 describe('DockerController - getOrphanContainers', () => {
   it('returns containers whose project label is not in known stacks', async () => {
@@ -2414,9 +2693,9 @@ describe('DockerController - disconnectContainerFromNetwork', () => {
 
 describe('DockerController - getDependencySnapshot', () => {
   beforeEach(() => {
-    // resolveProjectNameMap caches under a constant key; clear it so each test
-    // resolves stack ownership from its own mocked compose set.
-    CacheService.getInstance().invalidate('project-name-map');
+    // resolveProjectNameMap caches per stack-list key; clear every entry so
+    // each test resolves stack ownership from its own mocked compose set.
+    CacheService.getInstance().invalidateNamespace('project-name-map');
   });
 
   it('maps service identity, networks, volume mounts, and published ports', async () => {
@@ -3009,23 +3288,164 @@ describe('DockerController - getLegacyOrphanContainersByStack', () => {
 });
 
 describe('DockerController - resolveProjectNameMap', () => {
+  beforeEach(() => {
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+  });
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   it('reads a top-level name from a YAML 1.1 compose file', async () => {
-    CacheService.getInstance().invalidate('project-name-map');
-    vi.spyOn(fs, 'readFile').mockImplementation(async () => `%YAML 1.1
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return `%YAML 1.1
 ---
 name: custom-project
 services:
   web:
     image: alpine
-`);
+`;
+    });
 
     const map = await DockerController.resolveProjectNameMap(['my-stack']);
 
     expect(map.get('custom-project')).toBe('my-stack');
+  });
+
+  it('reads a project name with an inline comment as Compose does', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return 'name: resolved-project # operator comment\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('resolved-project')).toBe('my-stack');
+    expect(map.get('resolved-projectoperatorcomment')).toBeUndefined();
+  });
+
+  it('treats an empty variable with "-" as unknown, like Compose', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) return 'EMPTY=\n';
+      return 'name: ${EMPTY-operatorcomment}\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.size).toBe(0);
+  });
+
+  it('treats an empty variable with ":-" as its fallback, like Compose', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/.env')) return 'EMPTY=\n';
+      return 'name: ${EMPTY:-operatorcomment}\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('operatorcomment')).toBe('my-stack');
+  });
+
+  it('uses the selected project env file for interpolation', async () => {
+    mockAuthoredEnvArgs.mockResolvedValue(['--env-file', '/tmp/selected.env']);
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath) === '/tmp/selected.env') return 'COMPOSE_PROJECT_NAME=selected-project\n';
+      if (String(filePath).endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return 'name: root-project\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('selected-project')).toBe('my-stack');
+    expect(map.get('root-project')).toBeUndefined();
+  });
+
+  it('uses the authored project pin above every file name', async () => {
+    mockAuthoredFileArgs.mockReturnValue(['-f', 'compose.yaml', '-p', 'Pinned.Project']);
+    vi.spyOn(fs, 'readFile').mockImplementation(async () => {
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack']);
+
+    expect(map.get('pinnedproject')).toBe('my-stack');
+  });
+
+  it('adds the project directory .env COMPOSE_FILE selects below the stack .env', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file === '/test/compose/my-stack/.env') return 'COMPOSE_FILE=sub/compose.yaml\n';
+      if (file === '/test/compose/my-stack/sub/.env') return 'COMPOSE_PROJECT_NAME=sub-project\n';
+      if (file.endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return 'name: root-project\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack'], '/test/compose');
+
+    expect(map.get('sub-project')).toBe('my-stack');
+    expect(map.get('root-project')).toBeUndefined();
+  });
+
+  it('normalizes a directory project name as Compose does', async () => {
+    vi.spyOn(fs, 'readFile').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+
+    const map = await DockerController.resolveProjectNameMap(['My.App']);
+
+    expect(map.get('My.App')).toBeUndefined();
+    expect(map.get('myapp')).toBe('My.App');
+  });
+
+  it('resolves project names through the supplied compose base directory', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).startsWith('/elsewhere/compose/Alt/')) {
+        return 'name: alt-project\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['Alt'], '/elsewhere/compose');
+
+    expect(map.get('alt-project')).toBe('Alt');
+    expect(map.get('alt')).toBeUndefined();
+  });
+
+  it('keeps concurrent lookups for different stack lists separate', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/alpha/')) return 'name: alpha-project\nservices:\n  web:\n    image: alpine\n';
+      if (file.includes('/beta/')) return 'name: beta-project\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const [alpha, beta] = await Promise.all([
+      DockerController.resolveProjectNameMap(['alpha']),
+      DockerController.resolveProjectNameMap(['beta']),
+    ]);
+
+    expect(alpha.get('alpha-project')).toBe('alpha');
+    expect(alpha.get('beta-project')).toBeUndefined();
+    expect(beta.get('beta-project')).toBe('beta');
+    expect(beta.get('alpha-project')).toBeUndefined();
+  });
+
+  it('does not return a map superseded by an invalidation during its read', async () => {
+    let releaseOldRead!: (content: string) => void;
+    const oldRead = new Promise<string>((resolve) => { releaseOldRead = resolve; });
+    let calls = 0;
+    vi.spyOn(fs, 'readFile').mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return oldRead;
+      return 'name: changed-project\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const pending = DockerController.resolveProjectNameMap(['alpha']);
+    await new Promise((resolve) => setImmediate(resolve));
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+    releaseOldRead('services:\n  web:\n    image: alpine\n');
+    const map = await pending;
+
+    expect(map.get('alpha')).toBeUndefined();
+    expect(map.get('changed-project')).toBe('alpha');
   });
 });
 
@@ -3320,6 +3740,8 @@ describe('DockerController - missing stack directory', () => {
   });
 
   it('does not run compose ps when the stack inputs expand past the alias budget', async () => {
+    mockAuthoredFileArgs.mockReturnValue(['-f', 'compose.yaml']);
+    mockAuthoredEnvArgs.mockResolvedValue(['--env-file', '.env']);
     vi.spyOn(fs, 'stat').mockResolvedValue({ isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>);
     mockAssertComposeInputs.mockRejectedValueOnce(new MockComposeExpansionRefusal('Compose file "compose.yaml" was refused.'));
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -3346,10 +3768,10 @@ describe('DockerController - missing stack directory', () => {
 
 describe('DockerController - managed volume prune and estimate', () => {
   const volumes = [
-    { Name: 'idle', Labels: { 'com.docker.compose.project': 'my-stack' } },
-    { Name: 'busy', Labels: { 'com.docker.compose.project': 'my-stack' } },
-    { Name: 'unmeasured', Labels: { 'com.docker.compose.project': 'my-stack' } },
-    { Name: 'external', Labels: { 'com.docker.compose.project': 'other' } },
+    { Name: 'idle', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    { Name: 'busy', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    { Name: 'unmeasured', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    { Name: 'external', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'other' } },
   ];
   const volumeSection = {
     Volumes: [
@@ -3398,5 +3820,646 @@ describe('DockerController - managed volume prune and estimate', () => {
     await expect(dc.estimateManagedReclaim('volumes', ['my-stack'])).rejects.toThrow(/Volume usage is unavailable/);
 
     expect(remove).not.toHaveBeenCalled();
+  });
+});
+
+// ── A prune acts only on stacks in the list it was asked about ────────────
+
+describe('DockerController - prune eligibility follows the requested stack list', () => {
+  const volumes = [
+    { Name: 'alpha-project_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'alpha-project' } },
+    { Name: 'beta-project_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'beta-project' } },
+  ];
+  const volumeSection = {
+    Volumes: volumes.map((volume) => ({ Name: volume.Name, UsageData: { RefCount: 0, Size: 10 } })),
+  };
+  let removed: string[];
+
+  beforeEach(() => {
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+    removed = [];
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: volumes });
+    mockDocker.listContainers.mockResolvedValue([]);
+    mockDocker.listImages.mockResolvedValue([]);
+    mockDocker.listNetworks.mockResolvedValue([]);
+    mockDfSections({ volume: volumeSection });
+    mockDocker.getVolume.mockImplementation((name: string) => ({
+      remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
+    }));
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/alpha/')) return 'name: alpha-project\nservices:\n  web:\n    image: alpine\n';
+      if (file.includes('/beta/')) return 'name: beta-project\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('does not remove another stack\'s volume when the cache was warmed from all stacks', async () => {
+    await DockerController.resolveProjectNameMap(['alpha', 'beta']);
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['alpha']);
+
+    expect(removed).toEqual(['alpha-project_data']);
+  });
+
+  it('refuses a relocated project env that would claim the requested stack\'s project', async () => {
+    allStacksRef.current = ['requested', 'other'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file === '/test/compose/other/.env') return 'COMPOSE_FILE=sub/compose.yaml\n';
+      if (file === '/test/compose/other/sub/.env') return 'COMPOSE_PROJECT_NAME=shared-project\n';
+      if (file.endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      if (file.startsWith('/test/compose/other/')) {
+        return 'name: fallback-other\nservices:\n  web:\n    image: alpine\n';
+      }
+      return 'name: shared-project\nservices:\n  web:\n    image: alpine\n';
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      {
+        Name: 'shared-project_data',
+        CreatedAt: '2026-01-01T00:00:00Z',
+        Labels: { 'com.docker.compose.project': 'shared-project' },
+      },
+    ] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'shared-project_data', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['requested']);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('removes the requested stack\'s own volume when the cache was warmed from a different list', async () => {
+    await DockerController.resolveProjectNameMap(['beta']);
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['alpha']);
+
+    expect(removed).toEqual(['alpha-project_data']);
+  });
+
+  it('refuses and removes nothing when a stack\'s ownership cannot be read', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(fs, 'readFile').mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' }));
+    // The directory project would be eligible if the failed read were treated as
+    // an implicit directory name. Unknown ownership must refuse, not delete.
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'alpha_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'alpha' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+    await expect(DockerController.getInstance(1).pruneManagedOnly('volumes', ['alpha']))
+      .rejects.toThrow(/Stack ownership cannot be established/);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('does not treat a directory alias as ownership when the stack declares another project', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/MyApp/')) return 'name: staging\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'myapp_data', Labels: { 'com.docker.compose.project': 'myapp' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'myapp_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['MyApp']);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('does not resolve a project claimed by more than one requested stack', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/stack-a/') || String(filePath).includes('/stack-b/')) {
+        return 'name: shared-project\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'shared_data', Labels: { 'com.docker.compose.project': 'shared-project' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'shared_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['stack-a', 'stack-b']);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('does not attribute a volume by service name without project or path evidence', async () => {
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'service_data', Labels: { 'com.docker.compose.service': 'alpha' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'service_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+
+    expect(plan.items).toEqual([]);
+  });
+
+  it('reads ownership fresh instead of trusting a cache entry after a compose edit', async () => {
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'alpha_data', Labels: { 'com.docker.compose.project': 'alpha' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    vi.spyOn(fs, 'readFile').mockImplementation(async () => 'services:\n  web:\n    image: alpine\n');
+    await DockerController.resolveProjectNameMap(['alpha']);
+
+    // A direct edit changes the project without going through a Sencho write.
+    vi.spyOn(fs, 'readFile').mockImplementation(async () =>
+      'name: beta-project\nservices:\n  web:\n    image: alpine\n');
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['alpha']);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('estimates only the requested stack\'s volumes after an all-stack lookup', async () => {
+    await DockerController.resolveProjectNameMap(['alpha', 'beta']);
+
+    const estimate = await DockerController.getInstance(1).estimateManagedReclaim('volumes', ['alpha']);
+
+    expect(estimate.reclaimableBytes).toBe(10);
+  });
+
+  it('keeps a plan and its execution scoped to the requested list when the cache changes in between', async () => {
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+    expect(plan.items.map((item) => item.id)).toEqual(['alpha-project_data']);
+
+    // Another request resolves a different list between the preview and execute.
+    await DockerController.resolveProjectNameMap(['alpha', 'beta']);
+    await dc.executePrunePlan(plan, ['alpha']);
+
+    expect(removed).toEqual(['alpha-project_data']);
+  });
+
+  it('refuses a plan whose ownership changed before execution, even after invalidation', async () => {
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+    expect(plan.items.map((item) => item.id)).toEqual(['alpha-project_data']);
+
+    // The stack is saved under a different project and the cache is dropped.
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/alpha/')) return 'name: beta-project\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    CacheService.getInstance().invalidateNamespace('project-name-map');
+
+    await expect(dc.executePrunePlan(plan, ['alpha'])).rejects.toBeInstanceOf(PrunePlanStaleError);
+    expect(removed).toEqual([]);
+  });
+
+  it('skips a volume whose owner changed between freshness check and removal', async () => {
+    const alpha = {
+      Name: 'alpha-project_data',
+      CreatedAt: '2026-01-01T00:00:00Z',
+      Labels: { 'com.docker.compose.project': 'alpha-project' },
+    };
+    const beta = { ...alpha, Labels: { 'com.docker.compose.project': 'beta-project' } };
+    mockDocker.listVolumes
+      .mockResolvedValueOnce({ Volumes: [alpha] })
+      .mockResolvedValueOnce({ Volumes: [alpha] })
+      .mockResolvedValue({ Volumes: [beta] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha', 'beta'], 1);
+
+    const result = await dc.executePrunePlan(plan, ['alpha', 'beta']);
+
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ status: 'skipped', reason: 'Volume ownership changed since the plan was built' }),
+    ]);
+    expect(removed).toEqual([]);
+  });
+
+  it('skips a volume that was replaced under the same name after the plan', async () => {
+    const older = {
+      Name: 'alpha-project_data',
+      CreatedAt: '2026-01-01T00:00:00Z',
+      Labels: { 'com.docker.compose.project': 'alpha-project' },
+    };
+    const replaced = { ...older, CreatedAt: '2026-01-02T00:00:00Z' };
+    mockDocker.listVolumes
+      .mockResolvedValueOnce({ Volumes: [older] })
+      .mockResolvedValueOnce({ Volumes: [older] })
+      .mockResolvedValue({ Volumes: [replaced] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+
+    const result = await dc.executePrunePlan(plan, ['alpha']);
+
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ status: 'skipped', reason: 'Volume was replaced since the plan was built' }),
+    ]);
+    expect(removed).toEqual([]);
+  });
+
+  it('uses the node compose directory for prune and estimate', async () => {
+    composeDirRef.current = '/node/compose';
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).startsWith('/node/compose/alpha/')) {
+        return 'name: node-project\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'node-project_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'node-project' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'node-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+
+    const estimate = await dc.estimateManagedReclaim('volumes', ['alpha']);
+    await dc.pruneManagedOnly('volumes', ['alpha']);
+
+    expect(estimate.reclaimableBytes).toBe(10);
+    expect(removed).toEqual(['node-project_data']);
+  });
+
+  it('uses the node compose directory for plan and execute', async () => {
+    composeDirRef.current = '/node/compose';
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).startsWith('/node/compose/alpha/')) {
+        return 'name: node-project\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'node-project_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'node-project' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'node-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+    await dc.executePrunePlan(plan, ['alpha']);
+
+    expect(plan.items.map((item) => item.id)).toEqual(['node-project_data']);
+    expect(removed).toEqual(['node-project_data']);
+  });
+
+  it('rejects a project label contradicted by a path outside the requested list', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/requested/') || file.includes('/other/')) {
+        return 'services:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{
+      Name: 'requested_data',
+      Labels: {
+        'com.docker.compose.project': 'requested',
+        'com.docker.compose.project.working_dir': '/test/compose/other',
+        'com.docker.compose.project.config_files': '/test/compose/other/compose.yaml',
+      },
+    }] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'requested_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['requested']);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('does not attribute a path-only resource to a stack outside the requested list', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/requested/') || file.includes('/other/')) {
+        return 'services:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{
+      Name: 'other_data',
+      Labels: { 'com.docker.compose.project.working_dir': '/test/compose/other' },
+    }] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'other_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['requested']);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('does not attribute a container whose explicit paths name no known stack', async () => {
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'foreign-c1',
+      Names: ['/foreign'],
+      State: 'exited',
+      ImageID: 'img-foreign',
+      Labels: {
+        'com.docker.compose.project': 'requested',
+        'com.docker.compose.project.working_dir': '/srv/foreign',
+        'com.docker.compose.project.config_files': '/srv/foreign/compose.yaml',
+      },
+    }]);
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(
+      ['containers'], 'managed', ['requested'], 1,
+    );
+
+    expect(plan.items).toEqual([]);
+  });
+
+  it('does not attribute a container whose paths name another stack', async () => {
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'other-c1',
+      Names: ['/other'],
+      State: 'exited',
+      ImageID: 'img-other',
+      Labels: {
+        'com.docker.compose.project': 'requested',
+        'com.docker.compose.project.working_dir': '/test/compose/other',
+        'com.docker.compose.project.config_files': '/test/compose/other/compose.yaml',
+      },
+    }]);
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(
+      ['containers'], 'managed', ['requested'], 1,
+    );
+
+    expect(plan.items).toEqual([]);
+  });
+
+  it('does not attribute a path-only or service-only container', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      {
+        Id: 'path-c1', Names: ['/path'], State: 'exited', ImageID: 'img-path',
+        Labels: { 'com.docker.compose.project.working_dir': '/test/compose/requested' },
+      },
+      {
+        Id: 'service-c1', Names: ['/service'], State: 'exited', ImageID: 'img-service',
+        Labels: { 'com.docker.compose.service': 'requested' },
+      },
+    ]);
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(
+      ['containers'], 'managed', ['requested'], 1,
+    );
+
+    expect(plan.items).toEqual([]);
+  });
+
+  it('excludes a zero-date or same-second volume from the plan', async () => {
+    const fixed = Date.parse('2026-06-01T12:00:00.000Z');
+    vi.spyOn(Date, 'now').mockReturnValue(fixed);
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'zero_data', CreatedAt: '0001-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'requested' } },
+      { Name: 'same_second_data', CreatedAt: '2026-06-01T12:00:00Z', Labels: { 'com.docker.compose.project': 'requested' } },
+      { Name: 'old_data', CreatedAt: '2026-06-01T11:59:59Z', Labels: { 'com.docker.compose.project': 'requested' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'zero_data', UsageData: { RefCount: 0, Size: 10 } },
+      { Name: 'same_second_data', UsageData: { RefCount: 0, Size: 10 } },
+      { Name: 'old_data', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(
+      ['volumes'], 'managed', ['requested'], 1,
+    );
+
+    expect(plan.items.map((item) => item.id)).toEqual(['old_data']);
+  });
+
+  it('skips a zero-date volume in immediate prune', async () => {
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'zero_data', CreatedAt: '0001-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'requested' } },
+      { Name: 'old_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'requested' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'zero_data', UsageData: { RefCount: 0, Size: 10 } },
+      { Name: 'old_data', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['requested']);
+
+    expect(removed).toEqual(['old_data']);
+  });
+
+  it('re-resolves managed image ownership immediately before the delete', async () => {
+    vi.restoreAllMocks();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-image-owner-'));
+    const composeFile = path.join(dir, 'img-stack', 'compose.yaml');
+    composeDirRef.current = dir;
+    allStacksRef.current = ['img-stack'];
+    try {
+      await fs.mkdir(path.join(dir, 'img-stack'), { recursive: true });
+      await fs.writeFile(composeFile, 'name: img-project\nservices:\n  web:\n    image: alpine\n');
+      mockDocker.listContainers.mockResolvedValue([]);
+      mockDocker.listImages.mockResolvedValue([
+        { Id: 'img1', RepoTags: ['app:1'], Containers: 0, Labels: { 'com.docker.compose.project': 'img-project' } },
+      ]);
+      const remove = vi.fn().mockResolvedValue(undefined);
+      mockDocker.getImage.mockReturnValue({ remove });
+      // The project edit lands after the candidate list and before the delete.
+      mockDocker.df.mockImplementation(async () => {
+        await fs.writeFile(composeFile, 'name: other-project\nservices:\n  web:\n    image: alpine\n');
+        return { LayersSize: 100 };
+      });
+
+      await DockerController.getInstance(1).pruneManagedOnly('images', ['img-stack']);
+
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      composeDirRef.current = '/test/compose';
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips a planned image whose ownership changed before execution', async () => {
+    vi.restoreAllMocks();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-image-plan-owner-'));
+    const composeFile = path.join(dir, 'img-stack', 'compose.yaml');
+    composeDirRef.current = dir;
+    allStacksRef.current = ['img-stack'];
+    try {
+      await fs.mkdir(path.join(dir, 'img-stack'), { recursive: true });
+      await fs.writeFile(composeFile, 'name: img-project\nservices:\n  web:\n    image: alpine\n');
+      mockDocker.listContainers.mockResolvedValue([]);
+      mockDocker.listImages.mockResolvedValue([
+        { Id: 'img1', RepoTags: ['app:1'], Size: 100, Containers: 0, Labels: { 'com.docker.compose.project': 'img-project' } },
+      ]);
+      const remove = vi.fn().mockResolvedValue(undefined);
+      mockDocker.getImage.mockReturnValue({ remove });
+      const dc = DockerController.getInstance(1);
+      const plan = await dc.buildPrunePlan(['images'], 'managed', ['img-stack'], 1);
+      expect(plan.items.map((item) => item.id)).toEqual(['img1']);
+
+      await fs.writeFile(composeFile, 'name: other-project\nservices:\n  web:\n    image: alpine\n');
+      vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+      const result = await dc.executePrunePlan(plan, ['img-stack']);
+
+      expect(result.outcomes).toEqual([
+        expect.objectContaining({ status: 'skipped', reason: 'Image ownership changed since the plan was built' }),
+      ]);
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      composeDirRef.current = '/test/compose';
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses when a selected project env file cannot be read', async () => {
+    mockAuthoredEnvArgs.mockResolvedValue(['--env-file', '/srv/env/missing.env']);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'requested_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'requested' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'requested_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+    await expect(DockerController.getInstance(1).pruneManagedOnly('volumes', ['requested']))
+      .rejects.toThrow(/Stack ownership cannot be established/);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('resolves an interpolated project name from the stack environment', async () => {
+    vi.restoreAllMocks();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-project-env-'));
+    composeDirRef.current = dir;
+    try {
+      await fs.mkdir(path.join(dir, 'app'), { recursive: true });
+      await fs.writeFile(path.join(dir, 'app', 'compose.yaml'), 'name: ${PROJECT_NAME}\nservices:\n  web:\n    image: alpine\n');
+      await fs.writeFile(path.join(dir, 'app', '.env'), 'PROJECT_NAME=resolved-project\n');
+      mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+        { Name: 'resolved-project_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'resolved-project' } },
+      ] });
+      mockDfSections({ volume: { Volumes: [{ Name: 'resolved-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+      await DockerController.getInstance(1).pruneManagedOnly('volumes', ['app']);
+
+      expect(removed).toEqual(['resolved-project_data']);
+    } finally {
+      composeDirRef.current = '/test/compose';
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses an override project name instead of the root file name', async () => {
+    vi.restoreAllMocks();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-project-override-'));
+    composeDirRef.current = dir;
+    try {
+      await fs.mkdir(path.join(dir, 'app'), { recursive: true });
+      await fs.writeFile(path.join(dir, 'app', 'compose.yaml'), 'name: root-project\nservices:\n  web:\n    image: alpine\n');
+      await fs.writeFile(path.join(dir, 'app', 'compose.override.yaml'), 'name: override-project\n');
+      mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+        { Name: 'override-project_data', CreatedAt: '2026-01-01T00:00:00Z', Labels: { 'com.docker.compose.project': 'override-project' } },
+      ] });
+      mockDfSections({ volume: { Volumes: [{ Name: 'override-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+
+      await DockerController.getInstance(1).pruneManagedOnly('volumes', ['app']);
+
+      expect(removed).toEqual(['override-project_data']);
+    } finally {
+      composeDirRef.current = '/test/compose';
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a volume replaced before the plan freshness rebuild', async () => {
+    const older = {
+      Name: 'alpha-project_data',
+      CreatedAt: '2026-01-01T00:00:00Z',
+      Labels: { 'com.docker.compose.project': 'alpha-project' },
+    };
+    const replaced = { ...older, CreatedAt: '2026-01-02T00:00:00Z' };
+    mockDocker.listVolumes
+      .mockResolvedValueOnce({ Volumes: [older] })
+      .mockResolvedValueOnce({ Volumes: [replaced] })
+      .mockResolvedValue({ Volumes: [replaced] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+
+    await expect(dc.executePrunePlan(plan, ['alpha'])).rejects.toBeInstanceOf(PrunePlanStaleError);
+    expect(removed).toEqual([]);
+  });
+
+  it('refuses a volume reassigned before the plan freshness rebuild', async () => {
+    const alpha = {
+      Name: 'alpha-project_data',
+      CreatedAt: '2026-01-01T00:00:00Z',
+      Labels: { 'com.docker.compose.project': 'alpha-project' },
+    };
+    const beta = { ...alpha, Labels: { 'com.docker.compose.project': 'beta-project' } };
+    mockDocker.listVolumes
+      .mockResolvedValueOnce({ Volumes: [alpha] })
+      .mockResolvedValueOnce({ Volumes: [beta] })
+      .mockResolvedValue({ Volumes: [beta] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha', 'beta'], 1);
+
+    await expect(dc.executePrunePlan(plan, ['alpha', 'beta'])).rejects.toBeInstanceOf(PrunePlanStaleError);
+    expect(removed).toEqual([]);
+  });
+
+  it('excludes a volume with no creation time from the plan', async () => {
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'alpha-project_data', Labels: { 'com.docker.compose.project': 'alpha-project' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+
+    expect(plan.items).toEqual([]);
+    const result = await dc.executePrunePlan(plan, ['alpha']);
+    expect(result.outcomes).toEqual([]);
+    expect(removed).toEqual([]);
+  });
+
+  it('revalidates immediate prune ownership after the usage read', async () => {
+    let compose = 'services:\n  web:\n    image: alpine\n';
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'alpha_data', Labels: { 'com.docker.compose.project': 'alpha' } },
+    ] });
+    vi.spyOn(fs, 'readFile').mockImplementation(async () => compose);
+    mockDocker.modem.dial.mockImplementation(
+      (_opts: unknown, cb: (err: Error | null, data?: unknown) => void) => {
+        compose = 'name: beta-project\nservices:\n  web:\n    image: alpine\n';
+        cb(null, { Volumes: [{ Name: 'alpha_data', UsageData: { RefCount: 0, Size: 10 } }] });
+      },
+    );
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['alpha']);
+
+    expect(removed).toEqual([]);
+  });
+
+  it('revalidates plan ownership after the usage read', async () => {
+    const alpha = {
+      Name: 'alpha-project_data',
+      CreatedAt: '2026-01-01T00:00:00Z',
+      Labels: { 'com.docker.compose.project': 'alpha-project' },
+    };
+    let compose = 'name: alpha-project\nservices:\n  web:\n    image: alpine\n';
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [alpha] });
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/alpha/')) return compose;
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDfSections({ volume: { Volumes: [{ Name: 'alpha-project_data', UsageData: { RefCount: 0, Size: 10 } }] } });
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['volumes'], 'managed', ['alpha'], 1);
+    let usageReads = 0;
+    mockDocker.modem.dial.mockImplementation(
+      (_opts: unknown, cb: (err: Error | null, data?: unknown) => void) => {
+        usageReads += 1;
+        // The first read belongs to the freshness rebuild; edit after its usage.
+        if (usageReads > 1) compose = 'name: beta-project\nservices:\n  web:\n    image: alpine\n';
+        cb(null, { Volumes: [{ Name: 'alpha-project_data', UsageData: { RefCount: 0, Size: 10 } }] });
+      },
+    );
+
+    const result = await dc.executePrunePlan(plan, ['alpha']);
+
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ status: 'skipped', reason: 'No longer a managed volume' }),
+    ]);
+    expect(removed).toEqual([]);
   });
 });

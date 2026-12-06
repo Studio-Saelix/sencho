@@ -319,11 +319,16 @@ function containerName(container: { Names?: string[] }): string {
   return typeof first === 'string' ? first.replace(/^\//, '') : '';
 }
 
-async function projectToStackMap(knownStackNames: readonly string[]): Promise<Map<string, string>> {
+async function projectToStackMap(nodeId: number, knownStackNames: readonly string[]): Promise<Map<string, string>> {
   // Imported lazily: DockerController imports the recovery fence, and this
   // module is loaded by the engine that imports the controller.
   const { default: DockerController } = await import('../DockerController');
-  return DockerController.resolveProjectNameMap([...knownStackNames]);
+  const { FileSystemService } = await import('../FileSystemService');
+  return DockerController.resolveProjectNameMap(
+    [...knownStackNames],
+    FileSystemService.getInstance(nodeId).getBaseDir(),
+    { nodeId },
+  );
 }
 
 async function inspectContainer(
@@ -422,7 +427,7 @@ async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarg
     Labels?: Record<string, string>;
     Mounts?: Array<{ Type?: string; Name?: string; Source?: string; RW?: boolean }>;
   }>;
-  const projectToStack = await projectToStackMap(deps.knownStackNames);
+  const projectToStack = await projectToStackMap(deps.nodeId, deps.knownStackNames);
   const ownMounts = resolved.kind === 'bind_root' ? await readOwnMounts() : null;
   const facts: OverwriteContainerFact[] = [];
   for (const container of listed) {

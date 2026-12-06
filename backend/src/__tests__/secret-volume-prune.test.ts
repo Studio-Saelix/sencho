@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockDocker } = vi.hoisted(() => {
+const { mockDocker, allStacksRef } = vi.hoisted(() => {
   const mockDocker = {
     df: vi.fn(),
     listImages: vi.fn().mockResolvedValue([]),
@@ -22,8 +22,18 @@ const { mockDocker } = vi.hoisted(() => {
     pruneVolumes: vi.fn(),
     modem: { dial: vi.fn() },
   };
-  return { mockDocker };
+  return { mockDocker, allStacksRef: { current: [] as string[] } };
 });
+
+vi.mock('../services/FileSystemService', () => ({
+  FileSystemService: {
+    getInstance: () => ({
+      getStacks: async () => allStacksRef.current,
+      getStacksStrict: async () => allStacksRef.current,
+      getBaseDir: () => '/test/compose',
+    }),
+  },
+}));
 
 vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
@@ -60,7 +70,7 @@ import { SecretVolumeProtectedError } from '../helpers/secretVolume';
 
 const PROJECT = { 'com.docker.compose.project': 'my-stack' };
 // What `GET /volumes` reports for a plain local volume.
-const LOCAL = { Driver: 'local', Options: null };
+const LOCAL = { Driver: 'local', Options: null, CreatedAt: '2026-01-01T00:00:00Z' };
 const SECRET_LABELLED = { Name: 'my-stack_tok', Labels: { ...PROJECT, 'io.sencho.secret': '' }, ...LOCAL };
 const SECRET_RESERVED = { Name: 'sencho_edge_secret', Labels: { ...PROJECT }, ...LOCAL };
 const ORDINARY = { Name: 'my-stack_data', Labels: { ...PROJECT }, ...LOCAL };
@@ -72,7 +82,8 @@ function unused(...names: string[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  CacheService.getInstance().invalidate('project-name-map');
+  allStacksRef.current = ['my-stack'];
+  CacheService.getInstance().invalidateNamespace('project-name-map');
   mockDocker.listImages.mockResolvedValue([]);
   mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
   mockDocker.listNetworks.mockResolvedValue([]);
@@ -170,6 +181,36 @@ describe('pruneSystem volumes', () => {
 });
 
 describe('pruneManagedOnly volumes', () => {
+  it('re-reads the live volume before each removal and keeps a foreign replacement', async () => {
+    const first = { Name: 'my-stack_first', Labels: { ...PROJECT }, ...LOCAL };
+    const second = { Name: 'my-stack_second', Labels: { ...PROJECT }, ...LOCAL };
+    let listed: Array<{ Name: string; CreatedAt?: string; Labels?: Record<string, string> }> = [first, second];
+    allStacksRef.current = ['my-stack', 'other'];
+    mockDocker.listVolumes.mockImplementation(async () => ({ Volumes: structuredClone(listed) }));
+    mockDocker.df.mockResolvedValue(unused(first.Name, second.Name));
+    const removed: string[] = [];
+    mockDocker.getVolume.mockImplementation((name: string) => ({
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(name);
+        // The daemon recreates the second name as a volume owned by another
+        // stack while the first removal completes.
+        if (name === first.Name) {
+          listed = [{
+            Name: second.Name,
+            CreatedAt: new Date().toISOString(),
+            Labels: { 'com.docker.compose.project': 'other' },
+          }];
+        } else {
+          listed = listed.filter((volume) => volume.Name !== name);
+        }
+      }),
+    }));
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['my-stack']);
+
+    expect(removed).toEqual([first.Name]);
+  });
+
   it('never removes a secret volume of a known stack', async () => {
     const all = [SECRET_LABELLED, SECRET_RESERVED, ORDINARY];
     mockDocker.listVolumes.mockResolvedValue({ Volumes: all });
@@ -197,8 +238,8 @@ describe('prune plan', () => {
   });
 
   it('skips a planned volume that became a secret volume before it was removed', async () => {
-    const plain = { Name: 'my-stack_late', Labels: { ...PROJECT } };
-    const labelled = { Name: 'my-stack_late', Labels: { ...PROJECT, 'io.sencho.secret': 'edge-tunnel-run-token' } };
+    const plain = { Name: 'my-stack_late', CreatedAt: '2026-01-01T00:00:00Z', Labels: { ...PROJECT } };
+    const labelled = { ...plain, Labels: { ...PROJECT, 'io.sencho.secret': 'edge-tunnel-run-token' } };
     mockDocker.df.mockResolvedValue(unused('my-stack_late'));
     // Plan, then the freshness rebuild, see the plain volume; the executor's own
     // read sees the label.

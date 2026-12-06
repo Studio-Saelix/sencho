@@ -14,11 +14,21 @@ import { NodeRegistry } from '../services/NodeRegistry';
 import SelfIdentityService from '../services/SelfIdentityService';
 import { classifyDie } from '../services/ContainerLifecycleClassifier';
 
+vi.mock('../services/FileSystemService', () => ({
+  FileSystemService: {
+    getInstance: () => ({
+      getStacks: async () => [],
+      getStacksStrict: async () => [],
+      getBaseDir: () => '/app/compose',
+    }),
+  },
+}));
+
 /** A daemon with one recovery repository volume, one spare volume and no containers. */
 function fakeDocker(volumes: string[], images: Array<{ Id: string; RepoTags?: string[]; Labels?: Record<string, string> }> = []) {
   const removed: string[] = [];
   const removedImages: string[] = [];
-  const createdAt = new Date().toISOString();
+  const createdAt = '2026-01-01T00:00:00Z';
   const docker = {
     info: async () => ({ ID: 'engine-own' }),
     listVolumes: async () => ({
@@ -121,7 +131,7 @@ describe('prune paths', () => {
           Name: name,
           Driver: 'local',
           Labels: { 'dev.sencho.recovery.repository': 'repository-1' },
-          CreatedAt: new Date().toISOString(),
+          CreatedAt: '2026-01-01T00:00:00Z',
         }),
         remove: async () => { fake.removed.push(name); },
       }),
@@ -137,8 +147,8 @@ describe('prune paths', () => {
       ...(fake.docker as unknown as Record<string, unknown>),
       listVolumes: async () => ({
         Volumes: [
-          { Name: 'sencho-recovery-labelled-g1', Driver: 'local', Labels: { 'dev.sencho.recovery.repository': 'r' }, CreatedAt: new Date().toISOString() },
-          { Name: 'ordinary', Driver: 'local', Labels: {}, CreatedAt: new Date().toISOString() },
+          { Name: 'sencho-recovery-labelled-g1', Driver: 'local', Labels: { 'dev.sencho.recovery.repository': 'r' }, CreatedAt: '2026-01-01T00:00:00Z' },
+          { Name: 'ordinary', Driver: 'local', Labels: {}, CreatedAt: '2026-01-01T00:00:00Z' },
         ],
       }),
     } as unknown as Docker);
