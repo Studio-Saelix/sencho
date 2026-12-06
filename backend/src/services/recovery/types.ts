@@ -418,6 +418,12 @@ export interface RecoveryNodeDescriptor {
    * instead of sending it to a node with no such route.
    */
   retentionExecute: boolean;
+  /**
+   * Whether this node can run an on-demand repository-wide check with no point
+   * to name. A node that predates the field is read as `false`, so the hub
+   * refuses the request with `update_required` instead of a bare `404`.
+   */
+  repositoryCheck: boolean;
 }
 
 /** A read of a saved point's contents: one directory page, or one file body. */
@@ -428,7 +434,7 @@ export type RestoreScope = 'root' | 'path';
 
 // --- Operations and locks ---------------------------------------------------
 
-export type RecoveryOperationKind = 'create_point' | 'verify_point' | 'restore' | 'repository_init' | 'retention_prune';
+export type RecoveryOperationKind = 'create_point' | 'verify_point' | 'restore' | 'repository_init' | 'retention_prune' | 'repository_check';
 
 /** The states an operation can end in. `completion_unknown` is never success and never retried silently. */
 export const TERMINAL_OPERATION_STATES = ['succeeded', 'partial', 'failed', 'cancelled', 'completion_unknown'] as const;

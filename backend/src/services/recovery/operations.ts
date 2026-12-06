@@ -502,7 +502,7 @@ export class RecoveryOperationStore {
           SELECT id FROM recovery_operations
           WHERE kind = 'repository_init'
              OR (? IS NOT NULL AND recovery_locks.resource_key = ?
-                 AND kind IN ('create_point','verify_point','restore'))
+                 AND kind IN ('create_point','verify_point','restore','repository_check'))
         )
     `).run(activeId, activeId).changes;
   }

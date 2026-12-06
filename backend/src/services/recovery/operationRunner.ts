@@ -1083,6 +1083,52 @@ export class RecoveryEngineService {
   }
 
   /**
+   * Admit one on-demand repository-wide check, with no point to name.
+   *
+   * The check covers the whole active repository, so it is admitted exactly like
+   * a verification: the same repository lock, the same evidence write for every
+   * point, and the same ending. It works on a repository with no points because a
+   * new repository still needs to be proven before anything is captured.
+   */
+  async admitRepositoryCheck(input: {
+    actor: string;
+    idempotencyKey: string;
+    requestDigest: string;
+    transport: RecoveryOperation['transport'];
+    method: IntegrityMethod;
+  }): Promise<AdmissionResult> {
+    this.requireReady();
+    const replay = this.operations.findReplay({
+      idempotencyKey: input.idempotencyKey,
+      kind: 'repository_check',
+      actor: input.actor,
+      transport: input.transport,
+      requestDigest: input.requestDigest,
+    });
+    if (replay) return { operation: replay, replayed: true };
+    const repository = this.repositories.getActive();
+    if (!repository) throw new RecoveryError('repository_unavailable', { reason: 'repository_not_initialized' });
+
+    const started = this.operations.admit(
+      {
+        idempotencyKey: input.idempotencyKey,
+        kind: 'repository_check',
+        storageId: null,
+        pointId: null,
+        actor: input.actor,
+        transport: input.transport,
+        requestDigest: input.requestDigest,
+      },
+      [{ scope: 'repository', resourceKey: repository.id }],
+    );
+    if (started.replayed) return { operation: started.operation, replayed: true };
+
+    const operationId = started.operation.id;
+    this.schedule(operationId, () => this.runRepositoryCheck(operationId, repository, input.method));
+    return { operation: this.operations.get(operationId) ?? started.operation, replayed: false };
+  }
+
+  /**
    * Admit one guarded repository-wide retention run.
    *
    * The plan is re-evaluated here, under admission, and again in the worker once
@@ -2103,6 +2149,47 @@ export class RecoveryEngineService {
       result.evidence.result === 'mismatch'
         ? { state: 'failed', errorClass: 'integrity_mismatch' }
         : { state: 'succeeded' },
+    );
+    await this.refreshHealthDeep(operationId);
+  }
+
+  private async runRepositoryCheck(
+    operationId: string,
+    repository: RepositoryDescriptor,
+    method: IntegrityMethod,
+  ): Promise<void> {
+    const signal = this.work.get(operationId)?.controller.signal ?? new AbortController().signal;
+    let outcome: Awaited<ReturnType<typeof checkRepository>>;
+    try {
+      const secret = this.repositories.readSecret(repository.id);
+      outcome = await checkRepository({
+        runner: this.helperRunner(),
+        repositoryVolume: repository.locator,
+        secret,
+        operationId,
+        signal,
+      }, method);
+    } catch (err) {
+      const errorClass = classifyRecoveryError(err);
+      console.warn('[Recovery] Repository check could not run:', errorMessageForLog(err));
+      recordRepositoryCheck(repository.id, method, 'error', operationId);
+      this.operations.finish(operationId, { state: 'failed', errorClass });
+      await this.refreshHealthDeep(operationId);
+      return;
+    }
+    if (outcome.result === 'error' && outcome.errorClass === 'interrupted') {
+      this.operations.finish(operationId, { state: 'cancelled' });
+      return;
+    }
+    recordRepositoryCheck(repository.id, method, outcome.result, operationId);
+    // A check that ran and found damage is not a pass, as on the verify path.
+    this.operations.finish(
+      operationId,
+      outcome.result === 'mismatch'
+        ? { state: 'failed', errorClass: 'integrity_mismatch' }
+        : outcome.result === 'error'
+          ? { state: 'failed', errorClass: outcome.errorClass }
+          : { state: 'succeeded' },
     );
     await this.refreshHealthDeep(operationId);
   }

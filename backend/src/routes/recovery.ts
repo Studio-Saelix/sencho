@@ -247,6 +247,11 @@ const verifyBody = idempotencyBody.extend({
   method: z.enum(['engine_check_metadata', 'engine_check_read_data']).optional(),
 });
 
+/** An on-demand repository-wide check, with no point to name. */
+const repositoryCheckBody = idempotencyBody.extend({
+  method: z.enum(['engine_check_metadata', 'engine_check_read_data']).optional(),
+});
+
 const restoreBody = idempotencyBody.extend({
   targetVolumeName: volumeNameField,
   /**
@@ -409,6 +414,30 @@ recoveryRouter.post('/repository', handle(async (req, res) => {
     failureDomain: RECOVERY_FAILURE_DOMAIN,
     warning: SAME_FAILURE_DOMAIN_WARNING,
   });
+}));
+
+/**
+ * Run an on-demand check of the whole active repository, without naming a point.
+ *
+ * A repository with no points still needs to be proven before anything is
+ * captured, and a recovery point is not the subject of a repository-wide check.
+ * The check takes the repository lock, so it answers `409` while a capture,
+ * verification, restore or retention run holds it. The result is written against
+ * every point in the repository, exactly as the verify route writes it. A new
+ * request answers `202`; a replay of the same key answers `200`.
+ */
+recoveryRouter.post('/repository/check', handle(async (req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  const body = parseBody(repositoryCheckBody, req.body);
+  const method = body.method ?? 'engine_check_metadata';
+  const result = await engineService(req).admitRepositoryCheck({
+    actor: actorOf(req),
+    idempotencyKey: body.idempotencyKey,
+    requestDigest: sha256Digest(['repository_check', method]),
+    transport: req.machineAuthScope ?? 'local',
+    method,
+  });
+  res.status(result.replayed ? 200 : 202).json({ operation: result.operation });
 }));
 
 // --- Retention --------------------------------------------------------------
@@ -1441,6 +1470,19 @@ function operationResult(operation: RecoveryOperation): unknown {
           : null,
       };
     }
+    case 'repository_check': {
+      const active = RecoveryRepositoryStore.getInstance().getActive();
+      return {
+        repository: active
+          ? {
+              id: active.id,
+              locator: active.locator,
+              fingerprint: active.repositoryFingerprint,
+              lastCheck: RecoveryPointStore.getInstance().latestRepositoryCheck(active.id),
+            }
+          : null,
+      };
+    }
     case 'retention_prune': {
       // The run's evidence lives beside the operation, so a client describes the
       // forgotten and remaining points without reading internal columns.
@@ -1461,10 +1503,11 @@ function restoreTargetOf(intent: { targetVolume: string | null; targetPaths: { h
 
 /** The access an operation's kind requires, checked against its storage. */
 async function authorizeOperation(req: Request, operation: RecoveryOperation, access: RecoveryAccess): Promise<boolean> {
-  // Repository provisioning and retention are repository-administration work:
-  // their evidence and cancellation are held to global `system:settings`, never
-  // to a stack grant or a node-scoped role.
-  if (operation.kind === 'repository_init' || operation.kind === 'retention_prune') {
+  // Repository provisioning, retention and an on-demand repository check are
+  // repository-administration work: their evidence and cancellation are held to
+  // global `system:settings`, never to a stack grant or a node-scoped role.
+  if (operation.kind === 'repository_init' || operation.kind === 'retention_prune'
+    || operation.kind === 'repository_check') {
     return authorizeStorageAccess(req, 'configure', null).allowed;
   }
   if (!operation.storageId) return authorizeStorageAccess(req, access, null).allowed;
