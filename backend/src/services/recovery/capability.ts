@@ -95,6 +95,7 @@ export function buildLocalRecoveryNodeDescriptor(): RecoveryNodeDescriptor {
     pointReads: ['list', 'download'],
     storageKinds: localStorageKinds(),
     restoreScopes: ['root', 'path'],
+    retentionExecute: true,
   };
 }
 
@@ -158,7 +159,7 @@ const RESTORE_MODES: readonly RestoreMode[] = ['new_volume', 'staged_overwrite']
  */
 export function parseRecoveryNodeDescriptor(data: unknown): RecoveryNodeDescriptor | null {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
-  const { contractVersion, volumeProtection, restoreModes, pointReads, storageKinds, restoreScopes } = data as Record<string, unknown>;
+  const { contractVersion, volumeProtection, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute } = data as Record<string, unknown>;
   if (typeof contractVersion !== 'number' || !Number.isInteger(contractVersion) || contractVersion < 1) return null;
   if (!volumeProtection || typeof volumeProtection !== 'object') return null;
   const vp = volumeProtection as Record<string, unknown>;
@@ -174,6 +175,10 @@ export function parseRecoveryNodeDescriptor(data: unknown): RecoveryNodeDescript
   if (kinds === null) return null;
   const scopes = parseKnownList(restoreScopes, RESTORE_SCOPES, ['root']);
   if (scopes === null) return null;
+  // A node that predates the field cannot execute a retention run. A value that
+  // is not a boolean is not a descriptor this build reads, rather than a
+  // permissive default.
+  if (retentionExecute !== undefined && typeof retentionExecute !== 'boolean') return null;
   return {
     contractVersion,
     volumeProtection: reported,
@@ -181,6 +186,7 @@ export function parseRecoveryNodeDescriptor(data: unknown): RecoveryNodeDescript
     pointReads: reads,
     storageKinds: kinds,
     restoreScopes: scopes,
+    retentionExecute: retentionExecute === true,
   };
 }
 
@@ -253,58 +259,45 @@ export interface RemoteRecoveryRead {
   pointReads: PointReadKind[] | null;
   storageKinds: StorageKind[] | null;
   restoreScopes: RestoreScope[] | null;
+  /** Whether the node advertised guarded retention execution; null when the read did not say. */
+  retentionExecute: boolean | null;
 }
 
 export function resolveRemoteRecoveryRead(read: NodeProxyJsonRead): RemoteRecoveryRead {
+  const unread = (status: VolumeProtectionStatus): RemoteRecoveryRead => ({
+    status, restoreModes: null, pointReads: null, storageKinds: null, restoreScopes: null, retentionExecute: null,
+  });
   switch (read.kind) {
     case 'route_missing':
-      return { status: { ...KEY, state: 'update_required', reason: 'node_contract_older' }, restoreModes: null, pointReads: null, storageKinds: null, restoreScopes: null };
+      return unread({ ...KEY, state: 'update_required', reason: 'node_contract_older' });
     case 'no_target':
     case 'transport':
-      return { status: { ...KEY, state: 'unknown', reason: 'node_unreachable' }, restoreModes: null, pointReads: null, storageKinds: null, restoreScopes: null };
+      return unread({ ...KEY, state: 'unknown', reason: 'node_unreachable' });
     case 'http':
-      return {
-        status: read.status === 401 || read.status === 403
-          ? { ...KEY, state: 'unknown', reason: 'node_refused' }
-          : { ...KEY, state: 'unknown', reason: 'node_error' },
-        restoreModes: null,
-        pointReads: null,
-        storageKinds: null,
-        restoreScopes: null,
-      };
+      return unread(read.status === 401 || read.status === 403
+        ? { ...KEY, state: 'unknown', reason: 'node_refused' }
+        : { ...KEY, state: 'unknown', reason: 'node_error' });
     case 'ok':
       break;
   }
   const descriptor = parseRecoveryNodeDescriptor(read.data);
   if (!descriptor) {
-    return { status: { ...KEY, state: 'unknown', reason: 'descriptor_invalid' }, restoreModes: null, pointReads: null, storageKinds: null, restoreScopes: null };
+    return unread({ ...KEY, state: 'unknown', reason: 'descriptor_invalid' });
   }
   if (descriptor.contractVersion !== RECOVERY_CONTRACT_VERSION) {
-    return {
-      status: {
-        ...KEY,
-        state: 'update_required',
-        reason: descriptor.contractVersion < RECOVERY_CONTRACT_VERSION ? 'node_contract_older' : 'hub_contract_older',
-      },
-      restoreModes: null,
-      pointReads: null,
-      storageKinds: null,
-      restoreScopes: null,
-    };
+    return unread({
+      ...KEY,
+      state: 'update_required',
+      reason: descriptor.contractVersion < RECOVERY_CONTRACT_VERSION ? 'node_contract_older' : 'hub_contract_older',
+    });
   }
   const vp = descriptor.volumeProtection;
   if (vp.version !== VOLUME_PROTECTION_CAPABILITY_VERSION) {
-    return {
-      status: {
-        ...KEY,
-        state: 'update_required',
-        reason: vp.version < VOLUME_PROTECTION_CAPABILITY_VERSION ? 'node_contract_older' : 'hub_contract_older',
-      },
-      restoreModes: null,
-      pointReads: null,
-      storageKinds: null,
-      restoreScopes: null,
-    };
+    return unread({
+      ...KEY,
+      state: 'update_required',
+      reason: vp.version < VOLUME_PROTECTION_CAPABILITY_VERSION ? 'node_contract_older' : 'hub_contract_older',
+    });
   }
   return {
     status: vp,
@@ -312,6 +305,7 @@ export function resolveRemoteRecoveryRead(read: NodeProxyJsonRead): RemoteRecove
     pointReads: descriptor.pointReads,
     storageKinds: descriptor.storageKinds,
     restoreScopes: descriptor.restoreScopes,
+    retentionExecute: descriptor.retentionExecute,
   };
 }
 

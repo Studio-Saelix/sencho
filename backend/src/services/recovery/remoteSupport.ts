@@ -46,6 +46,8 @@ interface CacheEntry {
   storageKinds: StorageKind[] | null;
   /** The restore scopes the node executes, or null when the read did not say. */
   restoreScopes: RestoreScope[] | null;
+  /** Whether the node advertised guarded retention execution, or null when the read did not say. */
+  retentionExecute: boolean | null;
 }
 
 const cache = new Map<number, CacheEntry>();
@@ -79,6 +81,8 @@ export interface RecoverySupportRead {
   storageKinds: StorageKind[] | null;
   /** The restore scopes the node advertised, or null when the read did not say. */
   restoreScopes: RestoreScope[] | null;
+  /** Whether the node advertised guarded retention execution, or null when the read did not say. */
+  retentionExecute: boolean | null;
   fetchedAt: number;
 }
 
@@ -101,6 +105,7 @@ export async function resolveRemoteRecoverySupport(
       pointReads: cached.pointReads,
       storageKinds: cached.storageKinds,
       restoreScopes: cached.restoreScopes,
+      retentionExecute: cached.retentionExecute,
       fetchedAt: at,
     };
   }
@@ -120,6 +125,7 @@ export async function resolveRemoteRecoverySupport(
   let pointReads: PointReadKind[] | null;
   let storageKinds: StorageKind[] | null;
   let restoreScopes: RestoreScope[] | null;
+  let retentionExecute: boolean | null;
   if (read.kind === 'ok' && echoed !== operationId) {
     // An answer to some other dispatch, or from a hop that drops the header, is
     // not evidence about this one.
@@ -132,6 +138,7 @@ export async function resolveRemoteRecoverySupport(
     pointReads = null;
     storageKinds = null;
     restoreScopes = null;
+    retentionExecute = null;
   } else {
     const resolved = resolveRemoteRecoveryRead(read);
     status = normalizeRemoteStatus(resolved.status);
@@ -140,11 +147,14 @@ export async function resolveRemoteRecoverySupport(
     pointReads = status === resolved.status ? resolved.pointReads : null;
     storageKinds = status === resolved.status ? resolved.storageKinds : null;
     restoreScopes = status === resolved.status ? resolved.restoreScopes : null;
+    retentionExecute = status === resolved.status ? resolved.retentionExecute : null;
   }
   cache.set(nodeId, {
-    expiresAt: at + RECOVERY_SUPPORT_CACHE_TTL_MS, status, restoreModes, pointReads, storageKinds, restoreScopes,
+    expiresAt: at + RECOVERY_SUPPORT_CACHE_TTL_MS, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute,
   });
-  return { operationId, status, restoreModes, pointReads, storageKinds, restoreScopes, fetchedAt: at };
+  return {
+    operationId, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, fetchedAt: at,
+  };
 }
 
 export type RecoveryPreflight =
@@ -173,9 +183,18 @@ export async function preflightRecoveryRequest(
   nodeId: number,
   requiredMode?: RestoreMode,
   requiredRead?: PointReadKind,
-  requirements: { storageKind?: StorageKind; restoreScope?: RestoreScope } = {},
+  requirements: { storageKind?: StorageKind; restoreScope?: RestoreScope; retentionExecute?: boolean } = {},
 ): Promise<RecoveryPreflight> {
-  const { status, restoreModes, pointReads, storageKinds, restoreScopes } = await resolveRemoteRecoverySupport(nodeId);
+  const { status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute } = await resolveRemoteRecoverySupport(nodeId);
+  if (requirements.retentionExecute === true && retentionExecute !== true && status.state !== 'unknown') {
+    return {
+      ok: false,
+      httpStatus: 409,
+      code: 'UPDATE_REQUIRED',
+      errorClass: 'update_required',
+      message: 'This node needs an update before it can run a retention execution.',
+    };
+  }
   if (requirements.storageKind !== undefined && storageKinds !== null && !storageKinds.includes(requirements.storageKind)) {
     return {
       ok: false,

@@ -280,6 +280,7 @@ function requirePoint(deps: OverwriteDeps, pointId: string): TargetObservation["
     repository: repository
       ? { id: repository.id, active: deps.repositories.getActive()?.id === repository.id }
       : null,
+    retired: deps.points.isRetired(point.id),
   });
   if (!eligibility.usable) {
     if (eligibility.reason === 'storage_missing') throw new RecoveryError('identity_unknown');
@@ -289,6 +290,9 @@ function requirePoint(deps: OverwriteDeps, pointId: string): TargetObservation["
         reason: 'repository_replaced',
         detail: 'This point is in a recovery repository that has been replaced, and it can no longer be restored here.',
       });
+    }
+    if (eligibility.reason === 'forgotten') {
+      throw new RecoveryError('invalid_request', { reason: 'point_not_readable' });
     }
     throw new RecoveryError('invalid_request');
   }

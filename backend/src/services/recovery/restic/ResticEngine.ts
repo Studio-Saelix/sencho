@@ -44,6 +44,7 @@ import type {
   PointDirectoryRead,
   PointEntry,
   PointExclusion,
+  RecoveryErrorClass,
   RecoveryPoint,
   RestoreEvidence,
   RestoreIntent,
@@ -243,6 +244,43 @@ export class ResticEngine implements BackupEngine, PointContentReader {
     const outcome = await this.deps.runCheck(repository.locator, method, ctx);
     if (outcome.result === 'error') return { ok: false, errorClass: outcome.errorClass };
     return { ok: true, evidence: { result: outcome.result } };
+  }
+
+  /**
+   * Remove approved snapshots from a repository. The argv and the failure
+   * classification live in `localRepository`, never in a route.
+   */
+  async forgetSnapshots(
+    repositoryId: string,
+    snapshotIds: readonly string[],
+    ctx: EngineExecutionContext,
+  ): Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }> {
+    const repository = this.deps.repositoryFor(repositoryId);
+    if (!repository) return { ok: false, errorClass: 'repository_unavailable' };
+    if (!this.deps.runForget) return { ok: false, errorClass: 'capability_unavailable' };
+    return this.deps.runForget(repository.locator, snapshotIds, ctx);
+  }
+
+  /** Reclaim the space no remaining snapshot references. */
+  async pruneRepository(
+    repositoryId: string,
+    ctx: EngineExecutionContext,
+  ): Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }> {
+    const repository = this.deps.repositoryFor(repositoryId);
+    if (!repository) return { ok: false, errorClass: 'repository_unavailable' };
+    if (!this.deps.runPrune) return { ok: false, errorClass: 'capability_unavailable' };
+    return this.deps.runPrune(repository.locator, ctx);
+  }
+
+  /** The snapshot ids the repository holds now, the truth a forget is resolved against. */
+  async listSnapshotIds(
+    repositoryId: string,
+    ctx: EngineExecutionContext,
+  ): Promise<{ ok: true; snapshotIds: string[] } | { ok: false; errorClass: RecoveryErrorClass }> {
+    const repository = this.deps.repositoryFor(repositoryId);
+    if (!repository) return { ok: false, errorClass: 'repository_unavailable' };
+    if (!this.deps.listSnapshots) return { ok: false, errorClass: 'capability_unavailable' };
+    return this.deps.listSnapshots(repository.locator, ctx);
   }
 
   async restore(intent: RestoreIntent, ctx: EngineExecutionContext): Promise<EngineResult<RestoreEvidence>> {
@@ -577,6 +615,20 @@ export interface ResticEngineDeps {
     method: IntegrityMethod,
     ctx: EngineExecutionContext,
   ) => Promise<{ result: 'verified' | 'mismatch' } | { result: 'error'; errorClass: import('../types').RecoveryErrorClass }>;
+  /** Optional so an engine built before guarded maintenance still constructs. */
+  runForget?: (
+    repositoryVolume: string,
+    snapshotIds: readonly string[],
+    ctx: EngineExecutionContext,
+  ) => Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }>;
+  runPrune?: (
+    repositoryVolume: string,
+    ctx: EngineExecutionContext,
+  ) => Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }>;
+  listSnapshots?: (
+    repositoryVolume: string,
+    ctx: EngineExecutionContext,
+  ) => Promise<{ ok: true; snapshotIds: string[] } | { ok: false; errorClass: RecoveryErrorClass }>;
 }
 
 /** The host-directory half of the engine's dependencies. */

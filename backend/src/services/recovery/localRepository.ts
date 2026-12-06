@@ -246,6 +246,110 @@ export async function checkRepository(
   return outcome;
 }
 
+/**
+ * The class a maintenance command failed with. An abort is `interrupted`; every
+ * other non-zero exit is `node_error`. restic's stderr is never returned to a
+ * client, only a redacted tail is logged.
+ */
+function maintenanceFailure(
+  result: HelperRunResult,
+  secret: string,
+  what: 'forget' | 'prune' | 'snapshots',
+): { ok: false; errorClass: RecoveryErrorClass } {
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.exitCode !== 0 || result.killed) {
+    console.warn(
+      '[Recovery] Repository %s exited %s%s: %s',
+      what,
+      String(result.exitCode),
+      result.killed ? ' (killed)' : '',
+      stderrNote(result, secret),
+    );
+    return { ok: false, errorClass: 'node_error' };
+  }
+  return { ok: false, errorClass: 'node_error' };
+}
+
+/**
+ * Remove the given snapshots from the repository. `--no-lock` is deliberate:
+ * Sencho's repository lock is the mutual exclusion, so a killed helper cannot
+ * leave restic's own lock blocking every later run.
+ */
+export async function forgetSnapshots(
+  ctx: RepositoryRunContext,
+  snapshotIds: readonly string[],
+): Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }> {
+  if (snapshotIds.length === 0) return { ok: true };
+  const result = await ctx.runner.run({
+    profile: 'forget',
+    operationId: ctx.operationId,
+    cmd: resticCommand('/repo', ['forget', ...snapshotIds, '--no-lock']),
+    mounts: { repository: ctx.repositoryVolume },
+    stdinSecret: ctx.secret,
+    signal: ctx.signal,
+  });
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.killed || result.exitCode !== 0) return maintenanceFailure(result, ctx.secret, 'forget');
+  return { ok: true };
+}
+
+/** Reclaim the space unreferenced by any remaining snapshot. */
+export async function pruneRepository(
+  ctx: RepositoryRunContext,
+): Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }> {
+  const result = await ctx.runner.run({
+    profile: 'prune',
+    operationId: ctx.operationId,
+    cmd: resticCommand('/repo', ['prune', '--no-lock']),
+    mounts: { repository: ctx.repositoryVolume },
+    stdinSecret: ctx.secret,
+    signal: ctx.signal,
+  });
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.killed || result.exitCode !== 0) return maintenanceFailure(result, ctx.secret, 'prune');
+  return { ok: true };
+}
+
+/**
+ * The snapshot ids the repository actually holds now. After a forget, this
+ * listing is the durable truth: an approved snapshot missing from it was
+ * removed, whether the forget command reported success or not.
+ */
+export async function listSnapshotIds(
+  ctx: RepositoryRunContext,
+): Promise<{ ok: true; snapshotIds: string[] } | { ok: false; errorClass: RecoveryErrorClass }> {
+  const lines: string[] = [];
+  const result = await ctx.runner.run({
+    profile: 'read',
+    operationId: ctx.operationId,
+    cmd: resticCommand('/repo', ['snapshots', '--json', '--no-lock']),
+    mounts: { repository: ctx.repositoryVolume },
+    stdinSecret: ctx.secret,
+    signal: ctx.signal,
+    onStdoutLine: (line) => {
+      lines.push(line);
+    },
+  });
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.killed || result.exitCode !== 0) return maintenanceFailure(result, ctx.secret, 'snapshots');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(lines.join('\n'));
+  } catch {
+    console.error('[Recovery] Snapshot listing could not be parsed: %s', stderrNote(result, ctx.secret));
+    return { ok: false, errorClass: 'node_error' };
+  }
+  if (!Array.isArray(parsed)) return { ok: false, errorClass: 'node_error' };
+  const snapshotIds: string[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const id = typeof record.id === 'string' ? record.id : typeof record.short_id === 'string' ? record.short_id : null;
+    if (id) snapshotIds.push(id);
+  }
+  return { ok: true, snapshotIds };
+}
+
 export interface ProvisionDeps {
   nodeId: number;
   docker: Docker;

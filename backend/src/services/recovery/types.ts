@@ -250,6 +250,8 @@ export const RECOVERY_REFUSAL_REASONS = [
   'unsupported_target',
   /** The directory is not currently a root any stack on this node declares and Sencho may write. */
   'root_not_authorized',
+  /** The plan the caller reviewed no longer matches the plan evaluated under the lock. */
+  'plan_changed',
 ] as const;
 export type RecoveryRefusalReason = (typeof RECOVERY_REFUSAL_REASONS)[number];
 
@@ -409,6 +411,13 @@ export interface RecoveryNodeDescriptor {
    * sends a path restore to a node that would restore the whole point instead.
    */
   restoreScopes: RestoreScope[];
+  /**
+   * Whether this node runs guarded retention execution: forget the approved
+   * snapshots, then prune, in one operation. A node that predates the field is
+   * read as `false`, so the hub refuses the request with `update_required`
+   * instead of sending it to a node with no such route.
+   */
+  retentionExecute: boolean;
 }
 
 /** A read of a saved point's contents: one directory page, or one file body. */
@@ -419,7 +428,7 @@ export type RestoreScope = 'root' | 'path';
 
 // --- Operations and locks ---------------------------------------------------
 
-export type RecoveryOperationKind = 'create_point' | 'verify_point' | 'restore' | 'repository_init';
+export type RecoveryOperationKind = 'create_point' | 'verify_point' | 'restore' | 'repository_init' | 'retention_prune';
 
 /** The states an operation can end in. `completion_unknown` is never success and never retried silently. */
 export const TERMINAL_OPERATION_STATES = ['succeeded', 'partial', 'failed', 'cancelled', 'completion_unknown'] as const;
@@ -465,6 +474,12 @@ export type RecoveryLock = RecoveryLockTarget & {
   ownerOperationId: string;
   processEpoch: string;
   acquiredAt: number;
+  /**
+   * When the owner last proved it is alive. The lease is bookkeeping only: an
+   * expired lease never makes a lock stealable. Process-epoch fencing and
+   * `stale_since` remain the only ways a lock stops excluding others.
+   */
+  leaseExpiresAt: number | null;
   /**
    * Set when the owner ended `completion_unknown`, at runtime or by boot
    * reconciliation. The row is removed only by a reviewed release.
