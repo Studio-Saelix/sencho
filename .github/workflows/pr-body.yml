@@ -1,0 +1,40 @@
+name: PR Body
+
+# The pull request template is the only source of body structure. A body that
+# drops a section or puts one out of order hides information a reviewer needs,
+# so this gate reads the nine headings from the event payload and checks them
+# in order. Extra sections and checklist items are allowed.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-body-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-body:
+    name: PR body follows the template
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The body comes from the event payload, never from the checkout: the
+      # commit tree holds the template, not what the author wrote. It is
+      # written to a file so free text never reaches a command line.
+      - name: Write the pull request body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BODY_FILE: ${{ runner.temp }}/pr-body.md
+        run: printf '%s\n' "$PR_BODY" > "$PR_BODY_FILE"
+
+      - name: Check the pull request body
+        env:
+          PR_BODY_FILE: ${{ runner.temp }}/pr-body.md
+        run: node .github/scripts/check-pr-body.mjs "$PR_BODY_FILE"
