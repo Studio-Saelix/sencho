@@ -290,3 +290,36 @@ describe('recovery repository provisioning', () => {
     expect(docker.volumes.has(first.repository.locator)).toBe(true);
   });
 });
+
+describe('maintenance commands', () => {
+  const context = (scripted: ReturnType<typeof scriptedRunner>) => ({
+    runner: scripted.runner as never,
+    repositoryVolume: 'sencho-recovery-maintenance',
+    secret: 'secret',
+    operationId: 'op-maintenance',
+  });
+
+  it('runs forget and prune under restic\'s own lock, and keeps --no-lock only on the listing', async () => {
+    const scripted = scriptedRunner([
+      { exitCode: 0 },
+      { exitCode: 0 },
+      { exitCode: 0, stdout: '[{"id":"snap-keep"}]' },
+    ]);
+    const ctx = context(scripted);
+
+    await expect(localRepository.forgetSnapshots(ctx, ['snap-a', 'snap-b'])).resolves.toEqual({ ok: true });
+    await expect(localRepository.pruneRepository(ctx)).resolves.toEqual({ ok: true });
+    await expect(localRepository.listSnapshotIds(ctx)).resolves.toEqual({ ok: true, snapshotIds: ['snap-keep'] });
+
+    // `--no-lock` is only valid with `--dry-run` for forget and prune: adding it
+    // made every real run fail with exit 1, so the exact argv is pinned here.
+    expect(scripted.calls.map((call) => call.cmd)).toEqual([
+      ['/restic', '--repo', '/repo', '--no-cache', 'forget', 'snap-a', 'snap-b'],
+      ['/restic', '--repo', '/repo', '--no-cache', 'prune'],
+      ['/restic', '--repo', '/repo', '--no-cache', 'snapshots', '--json', '--no-lock'],
+    ]);
+    expect(scripted.calls[0].cmd).not.toContain('--no-lock');
+    expect(scripted.calls[1].cmd).not.toContain('--no-lock');
+    expect(scripted.calls[2].cmd).toContain('--no-lock');
+  });
+});

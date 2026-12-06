@@ -1110,7 +1110,10 @@ export class RecoveryEngineService {
     const repositoryId = plan.activeRepositoryId;
     if (repositoryId === null) throw new RecoveryError('repository_unavailable');
     if (!/^[0-9a-f]{64}$/.test(input.planDigest) || input.planDigest !== plan.digest) {
-      throw new RecoveryError('precondition_failed', { reason: 'plan_changed' });
+      throw new RecoveryError('precondition_failed', {
+        reason: 'plan_changed',
+        detail: 'The retention plan changed since it was previewed. Request a new plan and confirm it again.',
+      });
     }
     // A read that is already open would be cut off by the prune. Refusing the run
     // is honest: the administrator retries when the node is idle.
@@ -1197,7 +1200,10 @@ export class RecoveryEngineService {
         // The plan only removes a finished capture, which always has a snapshot.
         // If a row disagrees, the plan changed under the reviewer.
         if (!stored || !stored.snapshotId) {
-          throw new RecoveryError('precondition_failed', { reason: 'plan_changed' });
+          throw new RecoveryError('precondition_failed', {
+            reason: 'plan_changed',
+            detail: 'The retention plan changed since it was previewed. Request a new plan and confirm it again.',
+          });
         }
         expected.push({
           pointId: point.pointId,
@@ -2123,9 +2129,18 @@ export class RecoveryEngineService {
      */
     let leaseLost = false;
     let pruneStarted = false;
-    const settleLeaseLost = (): void => {
+    /** True once a restic helper may have taken the repository's own lock. */
+    let resticRan = false;
+    const finishWithRestic = async (outcome: OperationFinish): Promise<void> => {
+      // restic now takes its own lock. Any non-success ending after a helper ran
+      // clears it while Sencho still holds the repository lock, so the next run
+      // is not blocked by a dead helper's lock.
+      if (resticRan) await this.clearResticLocks(operationId, repository);
+      this.operations.finish(operationId, outcome);
+    };
+    const settleLeaseLost = async (): Promise<void> => {
       runs.update(operationId, { errorClass: 'interrupted' });
-      this.operations.finish(operationId, { state: 'completion_unknown' });
+      await finishWithRestic({ state: 'completion_unknown' });
     };
     // The run is locked out from new reads for its whole life; the worker ends
     // that in `finally`, whatever way it settles.
@@ -2172,7 +2187,7 @@ export class RecoveryEngineService {
         signal,
       };
       if (leaseLost) {
-        settleLeaseLost();
+        await settleLeaseLost();
         return;
       }
       // A cancellation before the forget starts has not touched the repository,
@@ -2183,11 +2198,12 @@ export class RecoveryEngineService {
         return;
       }
 
-      // Forget every approved snapshot in one call. `--no-lock` means a killed
-      // helper leaves no restic lock behind; Sencho's own repository lock is the
-      // exclusion. A thrown run is a failed attempt, not a reason to skip the
-      // listing that proves what was removed.
+      // Forget every approved snapshot in one call. restic takes its own lock
+      // (only `--dry-run` accepts `--no-lock`), and Sencho's repository lock is
+      // the outer exclusion. A thrown run is a failed attempt, not a reason to
+      // skip the listing that proves what was removed.
       let forget: { ok: true } | { ok: false; errorClass: RecoveryErrorClass };
+      resticRan = true;
       try {
         forget = await forgetSnapshots(ctx, work.expected.map((snapshot) => snapshot.snapshotId));
       } catch (err) {
@@ -2208,7 +2224,7 @@ export class RecoveryEngineService {
         // The repository state is unproven. Never guess: the run stays unknown
         // and its repository lock is left stale for a person to review.
         runs.update(operationId, { errorClass: 'interrupted', forgetState: 'pending' });
-        this.operations.finish(operationId, { state: 'completion_unknown' });
+        await finishWithRestic({ state: 'completion_unknown' });
         return;
       }
       const present = new Set(listing.snapshotIds);
@@ -2238,7 +2254,7 @@ export class RecoveryEngineService {
       // The repository may have changed without exclusion while the forget ran.
       // The removals are recorded above; nothing else runs.
       if (leaseLost) {
-        settleLeaseLost();
+        await settleLeaseLost();
         return;
       }
 
@@ -2246,8 +2262,7 @@ export class RecoveryEngineService {
         // Never prune what was not fully forgotten: the remaining packs are still
         // referenced by snapshots the administrator did not approve for removal.
         const errorClass = forget.ok ? 'node_error' : forget.errorClass;
-        this.operations.finish(
-          operationId,
+        await finishWithRestic(
           forgetState === 'partial'
             ? { state: 'partial', errorClass }
             : { state: 'failed', errorClass },
@@ -2258,7 +2273,7 @@ export class RecoveryEngineService {
       if (signal.aborted) {
         // The snapshots are already forgotten and marked; stopping before the
         // prune is a clean cancellation, not an unknown outcome.
-        this.operations.finish(operationId, { state: 'cancelled' });
+        await finishWithRestic({ state: 'cancelled' });
         return;
       }
 
@@ -2270,14 +2285,13 @@ export class RecoveryEngineService {
         // space reclaim failed.
         runs.update(operationId, { pruneState: 'failed', errorClass: prune.errorClass });
         if (leaseLost) {
-          settleLeaseLost();
+          await settleLeaseLost();
           return;
         }
         // An interrupted prune is a cancellation: the approved removals are done
         // and a prune is idempotent, so it can be run again later. A real error
         // is still a failure.
-        this.operations.finish(
-          operationId,
+        await finishWithRestic(
           prune.errorClass === 'interrupted'
             ? { state: 'cancelled' }
             : { state: 'failed', errorClass: prune.errorClass },
@@ -2285,21 +2299,22 @@ export class RecoveryEngineService {
         return;
       }
       if (leaseLost) {
-        settleLeaseLost();
+        await settleLeaseLost();
         return;
       }
       runs.update(operationId, { pruneState: 'succeeded' });
+      // restic released its own lock on success, so there is nothing to clear.
       this.operations.finish(operationId, { state: 'succeeded' });
     } catch (err) {
       if (leaseLost) {
         if (pruneStarted) runs.update(operationId, { pruneState: 'failed', errorClass: 'interrupted' });
-        settleLeaseLost();
+        await settleLeaseLost();
         return;
       }
       if (signal.aborted) {
         if (pruneStarted) runs.update(operationId, { pruneState: 'failed', errorClass: 'interrupted' });
         runs.update(operationId, { errorClass: 'interrupted' });
-        this.operations.finish(operationId, { state: 'cancelled' });
+        await finishWithRestic({ state: 'cancelled' });
         return;
       }
       const errorClass = classifyRecoveryError(err);
@@ -2309,11 +2324,11 @@ export class RecoveryEngineService {
         // lock stays stale for review.
         console.error('[Recovery] Retention run %s failed unexpectedly:', operationId, errorMessageForLog(err));
         runs.update(operationId, { errorClass: 'interrupted' });
-        this.operations.finish(operationId, { state: 'completion_unknown' });
+        await finishWithRestic({ state: 'completion_unknown' });
         return;
       }
       runs.update(operationId, { errorClass });
-      this.operations.finish(operationId, { state: 'failed', errorClass });
+      await finishWithRestic({ state: 'failed', errorClass });
     } finally {
       clearInterval(heartbeat);
       endRepositoryMaintenance(repository.id);

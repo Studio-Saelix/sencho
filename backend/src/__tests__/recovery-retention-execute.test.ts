@@ -254,6 +254,11 @@ interface FakeRunner {
   listingFails: boolean;
   /** Return an aborted forget, optionally after removing one snapshot first. */
   forgetAborted: boolean;
+  /** Return a killed forget/prune, which can leave restic's own lock behind. */
+  forgetKilled: boolean;
+  pruneKilled: boolean;
+  /** Called as each helper starts, so a test can inspect state at that moment. */
+  onRun: ((profile: string) => void) | null;
   /** Return an aborted prune. */
   pruneAborted: boolean;
   /** A snapshot the fake forget removes even when the command then fails, for a partial case. */
@@ -275,13 +280,18 @@ function fakeRunner(snapshotIds: string[]): FakeRunner {
     pruneExit: 0,
     listingFails: false,
     forgetAborted: false,
+    forgetKilled: false,
+    pruneKilled: false,
+    onRun: null,
     pruneAborted: false,
     removeOnFailure: null,
     forgetGate: null,
     async run(spec) {
       runner.calls.push(spec.profile);
+      runner.onRun?.(spec.profile);
       if (spec.profile === 'forget') {
         if (runner.forgetGate) await runner.forgetGate;
+        if (runner.forgetKilled) return { exitCode: null, stderrTail: '', aborted: false, killed: true };
         if (runner.forgetAborted || spec.signal?.aborted) {
           if (runner.removeOnFailure) runner.present.delete(runner.removeOnFailure);
           return { exitCode: null, stderrTail: '', aborted: true, killed: false };
@@ -296,6 +306,7 @@ function fakeRunner(snapshotIds: string[]): FakeRunner {
         return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
       }
       if (spec.profile === 'prune') {
+        if (runner.pruneKilled) return { exitCode: null, stderrTail: '', aborted: false, killed: true };
         if (runner.pruneAborted || spec.signal?.aborted) {
           return { exitCode: null, stderrTail: '', aborted: true, killed: false };
         }
@@ -396,7 +407,11 @@ function currentDigest(): string {
 describe('admission', () => {
   it('refuses a stale or malformed digest with plan_changed and touches nothing', async () => {
     const { fake } = seedPlan();
-    await expect(admit('b'.repeat(64))).rejects.toMatchObject({ errorClass: 'precondition_failed', reason: 'plan_changed' });
+    await expect(admit('b'.repeat(64))).rejects.toMatchObject({
+      errorClass: 'precondition_failed',
+      reason: 'plan_changed',
+      detail: 'The retention plan changed since it was previewed. Request a new plan and confirm it again.',
+    });
     await expect(admit('not-a-digest')).rejects.toMatchObject({ errorClass: 'precondition_failed' });
     expect(fake.calls).toEqual([]);
   });
@@ -464,6 +479,8 @@ describe('execution', () => {
 
     expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id)?.state).toBe('succeeded');
     expect(fake.calls).toEqual(['forget', 'read', 'prune']);
+    // restic released its own lock, so no unlock helper runs on success.
+    expect(fake.calls).not.toContain('unlock');
     const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
     expect(run).toMatchObject({ forgetState: 'complete', pruneState: 'succeeded' });
     expect(run?.forgottenPointIds).toEqual([oldPoint.id]);
@@ -505,10 +522,50 @@ describe('execution', () => {
 
     expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
       .toMatchObject({ state: 'failed', errorClass: 'node_error' });
-    expect(fake.calls).toEqual(['forget', 'read', 'prune']);
+    expect(fake.calls).toEqual(['forget', 'read', 'prune', 'unlock']);
     const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
     expect(run).toMatchObject({ forgetState: 'complete', pruneState: 'failed' });
     expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
+  });
+
+  it('clears restic\'s lock after a killed forget while Sencho still holds the repository lock', async () => {
+    const { repositoryId, fake } = seedPlan();
+    const store = operations.RecoveryOperationStore.getInstance();
+    let unlockSawSenchoLock = false;
+    fake.forgetKilled = true;
+    fake.onRun = (profile) => {
+      if (profile === 'unlock') unlockSawSenchoLock = store.getLock('repository', repositoryId) !== null;
+    };
+
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(fake.calls).toEqual(['forget', 'read', 'unlock']);
+    expect(unlockSawSenchoLock).toBe(true);
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'failed', errorClass: 'node_error' });
+    // The Sencho lock is released only after the restic lock was cleared.
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId)).toBeNull();
+  });
+
+  it('clears restic\'s lock after a killed prune', async () => {
+    const { repositoryId, fake } = seedPlan();
+    const store = operations.RecoveryOperationStore.getInstance();
+    let unlockSawSenchoLock = false;
+    fake.pruneKilled = true;
+    fake.onRun = (profile) => {
+      if (profile === 'unlock') unlockSawSenchoLock = store.getLock('repository', repositoryId) !== null;
+    };
+
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(fake.calls).toEqual(['forget', 'read', 'prune', 'unlock']);
+    expect(unlockSawSenchoLock).toBe(true);
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'failed', errorClass: 'node_error' });
+    expect(maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id)?.pruneState).toBe('failed');
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId)).toBeNull();
   });
 
   it('counts a snapshot that was already absent as forgotten', async () => {
@@ -542,7 +599,7 @@ describe('execution', () => {
 
     expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
       .toMatchObject({ state: 'partial', errorClass: 'interrupted' });
-    expect(fake.calls).toEqual(['forget', 'read']);
+    expect(fake.calls).toEqual(['forget', 'read', 'unlock']);
     const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
     expect(run).toMatchObject({ forgetState: 'partial', pruneState: 'pending' });
     expect(run?.forgottenPointIds).toEqual([oldPoint.id]);
@@ -563,7 +620,7 @@ describe('execution', () => {
 
     expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
       .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
-    expect(fake.calls).toEqual(['forget', 'read']);
+    expect(fake.calls).toEqual(['forget', 'read', 'unlock']);
     const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
     expect(run).toMatchObject({ errorClass: 'interrupted' });
     expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId))
@@ -581,7 +638,7 @@ describe('execution', () => {
 
     expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
       .toMatchObject({ state: 'cancelled', errorClass: null });
-    expect(fake.calls).toEqual(['forget', 'read', 'prune']);
+    expect(fake.calls).toEqual(['forget', 'read', 'prune', 'unlock']);
     const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
     expect(run).toMatchObject({ forgetState: 'complete', pruneState: 'failed', errorClass: 'interrupted' });
     expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
@@ -682,6 +739,14 @@ describe('route', () => {
       .set('Authorization', authHeader)
       .send({ idempotencyKey: 'k' });
     expect(missing.status).toBe(400);
+
+    const stale = await request(app)
+      .post('/api/recovery/retention/execute')
+      .set('Authorization', authHeader)
+      .send({ idempotencyKey: 'stale-key', planDigest: 'b'.repeat(64) });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ errorClass: 'precondition_failed', reason: 'plan_changed' });
+    expect(stale.body.error).toMatch(/retention plan changed since it was previewed/);
 
     const accepted = await request(app)
       .post('/api/recovery/retention/execute')

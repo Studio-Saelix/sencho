@@ -271,9 +271,10 @@ function maintenanceFailure(
 }
 
 /**
- * Remove the given snapshots from the repository. `--no-lock` is deliberate:
- * Sencho's repository lock is the mutual exclusion, so a killed helper cannot
- * leave restic's own lock blocking every later run.
+ * Remove the given snapshots from the repository. restic takes its own lock here
+ * (`--no-lock` is only accepted with `--dry-run`); Sencho's repository lock is
+ * the outer exclusion, and a non-success ending clears restic's lock before
+ * Sencho releases it.
  */
 export async function forgetSnapshots(
   ctx: RepositoryRunContext,
@@ -283,7 +284,7 @@ export async function forgetSnapshots(
   const result = await ctx.runner.run({
     profile: 'forget',
     operationId: ctx.operationId,
-    cmd: resticCommand('/repo', ['forget', ...snapshotIds, '--no-lock']),
+    cmd: resticCommand('/repo', ['forget', ...snapshotIds]),
     mounts: { repository: ctx.repositoryVolume },
     stdinSecret: ctx.secret,
     signal: ctx.signal,
@@ -300,7 +301,7 @@ export async function pruneRepository(
   const result = await ctx.runner.run({
     profile: 'prune',
     operationId: ctx.operationId,
-    cmd: resticCommand('/repo', ['prune', '--no-lock']),
+    cmd: resticCommand('/repo', ['prune']),
     mounts: { repository: ctx.repositoryVolume },
     stdinSecret: ctx.secret,
     signal: ctx.signal,
