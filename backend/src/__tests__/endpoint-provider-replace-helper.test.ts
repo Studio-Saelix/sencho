@@ -10,6 +10,7 @@ import {
   type HelperDeps,
   type ProviderReplacePlan,
 } from '../helpers/endpointProviderReplace';
+import { postUpdatePruneFiles } from '../helpers/postUpdatePrune';
 
 const OP = '3f2b8c1e-5a4d-4e7f-9b2a-1c3d5e7f9a0b';
 
@@ -25,6 +26,7 @@ function plan(overrides: Partial<ProviderReplacePlan> = {}): ProviderReplacePlan
     senchoService: 'sencho',
     providerContainerId: 'old-proxy-id-0000000000',
     composeCopy: null,
+    pruneOnUpdate: false,
     providerReadySeconds: 60,
     ackSeconds: 180,
     ...overrides,
@@ -204,6 +206,38 @@ describe('replaceProvider', () => {
     ]);
     expect(f.files.get(outcomePath)).toEqual({ operationId: OP, ok: true });
     expect(f.created).toEqual([]);
+  });
+
+  it('requests the verified prune from the new Sencho after a stack replacement', async () => {
+    const f = staged(fake({ onSleep: ackAt(20_000) }));
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
+
+    await replaceProvider(plan({ pruneOnUpdate: true }), f.deps);
+
+    // The new process consumes these and runs the verified prune itself.
+    expect(f.files.get(markers.pending)).toMatchObject({ operationId: OP });
+    expect(f.files.get(markers.requested)).toMatchObject({ operationId: OP });
+  });
+
+  it('does not write a prune marker when only the provider is replaced', async () => {
+    const f = staged(fake({ onSleep: ackAt(20_000) }));
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
+
+    await replaceProvider(plan({ scope: 'provider', pruneOnUpdate: true }), f.deps);
+
+    expect(f.files.has(markers.pending)).toBe(false);
+    expect(f.files.has(markers.requested)).toBe(false);
+  });
+
+  it('removes prune markers when the replacement fails before the ack', async () => {
+    const f = staged(fake());
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
+
+    const outcome = await replaceProvider(plan({ pruneOnUpdate: true }), f.deps);
+
+    expect(outcome.ok).toBe(false);
+    expect(f.files.has(markers.pending)).toBe(false);
+    expect(f.files.has(markers.requested)).toBe(false);
   });
 
   it('recreates only the provider when the plan is provider-scoped, and still waits for the ack', async () => {

@@ -742,8 +742,12 @@ class DockerController {
    * removal. A removal is only attempted when the same full image ID is still
    * present, has no containers, still carries the reviewed reference set, and
    * still passes the caller's eligibility and ownership check. The delete is by
-   * full ID with `force: false`, so a tag or container added after the last read
-   * makes the daemon refuse rather than lose the new reference.
+   * full ID with `force: false`. Docker refuses that removal when a container
+   * references the image or the image has two or more references, so those
+   * cases cannot lose a new reference. Docker has no conditional delete: a
+   * single tag or a rollback hold created in the final window between the live
+   * list and the DELETE is an inherent residual and is documented, not claimed
+   * closed.
    *
    * An image that was not in the reviewed listing is never a candidate, so a
    * newly dangling image is left alone. Any rejected or unverified removal
@@ -874,8 +878,10 @@ class DockerController {
       }
 
       try {
-        // Not forced: a tag or container added after the reads above must make
-        // the daemon refuse the removal instead of losing the new reference.
+        // Not forced. The daemon refuses this when a container now references
+        // the image or it has two or more references. A single tag or a hold
+        // created in the final window after the list is an inherent residual:
+        // Docker has no conditional delete that could close it.
         await this.docker.getImage(fresh.Id).remove({ force: false });
         const size = DockerController.evidencedImageBytes(fresh);
         if (size === null) reclaimedBytesUnknown = true;
@@ -2405,7 +2411,13 @@ class DockerController {
     knownSet: Set<string>,
   ): Promise<{ outcome: PruneItemOutcome; mutated: boolean }> {
     const removed = DockerController.plannedImageResult(
-      { id: item.id, target: 'images', status: 'removed', sizeBytes: item.sizeBytes ?? 0 },
+      {
+        id: item.id,
+        target: 'images',
+        status: 'removed',
+        sizeBytes: item.sizeBytes ?? 0,
+        sizeBytesSource: 'planned',
+      },
       true,
     );
     // The final ID-addressed removal is a mutation too. Read node-wide identity

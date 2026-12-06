@@ -165,6 +165,7 @@ async function fixture(mode: 'provider' | 'stack'): Promise<Fixture> {
     senchoService: 'sencho',
     providerContainerId,
     composeCopy: null,
+    pruneOnUpdate: false,
     providerReadySeconds: 20,
     ackSeconds: 30,
   };

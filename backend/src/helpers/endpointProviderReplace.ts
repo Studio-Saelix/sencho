@@ -20,6 +20,8 @@
  * unit-tested without Docker; `endpointProviderHelper.ts` wires the real ones.
  */
 
+import { postUpdatePruneFiles } from './postUpdatePrune';
+
 export const ENDPOINT_PROVIDER_DIR = 'endpoint-provider';
 /** The data directory as the helper container sees it. */
 export const HELPER_DATA_DIR = '/app/data';
@@ -83,6 +85,8 @@ export interface ProviderReplacePlan {
   providerContainerId: string;
   /** A rewritten Compose file (Sencho repin) to copy onto the host before recreating. */
   composeCopy: { stagedPath: string; targetPath: string } | null;
+  /** Request a verified image prune in the new Sencho process after the recreation. */
+  pruneOnUpdate: boolean;
   providerReadySeconds: number;
   ackSeconds: number;
 }
@@ -322,6 +326,7 @@ async function readAck(plan: ProviderReplacePlan, deps: HelperDeps): Promise<Pro
  */
 export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDeps): Promise<ProviderOutcome> {
   const dataDir = handoffBase(deps);
+  const pruneFiles = postUpdatePruneFiles(dataDir);
   /** The helper log is diagnostic. A broken stderr stream must never skip recovery. */
   const log = (message: string): void => {
     try {
@@ -352,6 +357,16 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
       await deps.removeFile(helperFiles.recreated(dataDir, plan.operationId));
     } catch (removeError) {
       log(`could not remove the recreation marker: ${errorText(removeError)}`);
+    }
+    if (plan.pruneOnUpdate) {
+      // A failed replacement must not leave a prune request for a later boot.
+      for (const file of [pruneFiles.requested, pruneFiles.pending]) {
+        try {
+          await deps.removeFile(file);
+        } catch (removeError) {
+          log(`could not remove the post-update prune marker: ${errorText(removeError)}`);
+        }
+      }
     }
     const outcome: ProviderOutcome = {
       operationId: plan.operationId,
@@ -409,9 +424,28 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
     if (plan.scope === 'provider') {
       log('Sencho stays running; waiting for it to reconnect through the new Docker endpoint');
     } else {
+      if (plan.pruneOnUpdate) {
+        // Written before Sencho starts so the new process waits for the
+        // success request instead of racing its own startup.
+        try {
+          await deps.writeJson(pruneFiles.pending, { operationId: plan.operationId, at: deps.now() });
+        } catch (error) {
+          log(`could not record the post-update prune request: ${errorText(error)}`);
+        }
+      }
       log(`recreating ${plan.senchoService}`);
       const sencho = await deps.compose(['up', '-d', '--no-deps', '--force-recreate', plan.senchoService]);
       if (!sencho.ok) return await fail('sencho', `Recreating "${plan.senchoService}" failed: ${trimOutput(sencho.output)}`);
+      if (plan.pruneOnUpdate) {
+        // The provider is already healthy and Sencho is recreated. The new
+        // process consumes this marker and runs the verified prune where holds
+        // are readable. A marker that cannot be written only skips the prune.
+        try {
+          await deps.writeJson(pruneFiles.requested, { operationId: plan.operationId, at: deps.now() });
+        } catch (error) {
+          log(`could not publish the post-update prune request: ${errorText(error)}`);
+        }
+      }
     }
 
     const deadline = deps.now() + plan.ackSeconds * 1000;

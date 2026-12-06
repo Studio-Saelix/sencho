@@ -894,6 +894,15 @@ export class SchedulerService {
         for (const target of targets) {
             try {
                 const result = await docker.pruneSystem(target, labelFilter, isImageHeld);
+                if (result.success === false) {
+                    const detail = result.failures && result.failures.length > 0
+                        ? result.failures.join('; ')
+                        : 'one or more removals were not verified';
+                    const failure = `${target}: failed (${detail})`;
+                    results.push(failure);
+                    failures.push(failure);
+                    continue;
+                }
                 const reclaimed = result.reclaimedBytesUnknown ? 'unknown' : `${result.reclaimedBytes ?? 0}`;
                 results.push(`${target}: ${reclaimed} bytes reclaimed`);
             } catch (error: unknown) {

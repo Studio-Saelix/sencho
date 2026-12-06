@@ -263,8 +263,13 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
       if (result.mutated) {
         invalidateNodeCaches(req.nodeId);
       }
+      const failedOutcomes = result.outcomes.filter((outcome) => outcome.status === 'failed');
+      const firstFailure = failedOutcomes[0];
       res.json({
-        message: 'Prune completed',
+        message: result.success
+          ? 'Prune completed'
+          : `Prune did not complete: ${failedOutcomes.length} failure${failedOutcomes.length === 1 ? '' : 's'}`
+            + (firstFailure ? `; ${firstFailure.error}` : ''),
         success: result.success,
         reclaimedBytes: result.reclaimedBytes,
         outcomes: result.outcomes,
@@ -313,8 +318,14 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
     if (target === 'containers') {
       invalidateNodeCaches(req.nodeId);
     }
+    const failureCount = result.failures?.length ?? 0;
+    const firstFailure = result.failures?.[0];
+    const failureMessage = result.success
+      ? 'Prune completed'
+      : `Prune did not complete: ${failureCount} failure${failureCount === 1 ? '' : 's'}`
+        + (firstFailure ? `; ${firstFailure}` : '');
     res.json({
-      message: 'Prune completed',
+      message: failureMessage,
       success: result.success,
       reclaimedBytes: result.reclaimedBytes,
       ...(result.reclaimedBytesUnknown ? { reclaimedBytesUnknown: true } : {}),

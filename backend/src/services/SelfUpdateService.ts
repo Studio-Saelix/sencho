@@ -17,7 +17,10 @@ import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './D
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
-
+import {
+  POST_UPDATE_PRUNE_FILE,
+  POST_UPDATE_PRUNE_PENDING_FILE,
+} from '../helpers/postUpdatePrune';
 import {
   ENDPOINT_PROVIDER_HELPER_MAX_LIFETIME_MS,
   ENDPOINT_PROVIDER_LAUNCH_TIMEOUT_MS,
@@ -54,6 +57,7 @@ export {
   PROVIDER_ACK_SECONDS,
   PROVIDER_READY_SECONDS,
 };
+export { POST_UPDATE_PRUNE_FILE, POST_UPDATE_PRUNE_PENDING_FILE };
 
 const execFileAsync = promisify(execFile);
 
@@ -66,16 +70,6 @@ const UPDATE_ERROR_FILE = '/app/data/.sencho-update-error';
 // to copy onto the host compose file. Uses the same /app/data handoff as the
 // error file because the main process cannot reliably write to the compose working dir.
 const STAGED_PATCH_FILE = '/app/data/.sencho-compose-patch';
-
-// Marker the helper writes after a successful recreate. The new gateway
-// process consumes it and runs the verified image prune itself, because only a
-// process that can read rollback holds may delete an image.
-export const POST_UPDATE_PRUNE_FILE = '/app/data/.sencho-prune-images';
-
-// Written before the recreate and removed again if it fails. The new process
-// uses it to wait for the success request that the helper writes after the
-// recreate, closing the race where the new process boots before that write.
-export const POST_UPDATE_PRUNE_PENDING_FILE = '/app/data/.sencho-prune-pending';
 
 // How long a cached pin classification is served before a routine caller
 // re-reads it. Only config files Sencho can read directly through its own bind
@@ -564,7 +558,7 @@ class SelfUpdateService {
     // process can boot before the success request lands, so wait briefly for
     // it instead of losing the prune until the next restart.
     if (!requested) {
-      const deadline = Date.now() + (options.waitMs ?? 10_000);
+      const deadline = Date.now() + (options.waitMs ?? 30_000);
       while (!requested && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 250));
         try {
@@ -1465,6 +1459,7 @@ class SelfUpdateService {
       senchoService: ctx.serviceName,
       providerContainerId: provider.containerId,
       composeCopy,
+      pruneOnUpdate: mode === 'update' && DatabaseService.getInstance().getGlobalSettings()['prune_on_update'] === '1',
       providerReadySeconds: PROVIDER_READY_SECONDS,
       ackSeconds: PROVIDER_ACK_SECONDS,
     };

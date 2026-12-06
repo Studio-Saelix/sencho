@@ -221,9 +221,8 @@ describe('triggerComposeReapply with the Docker endpoint', () => {
     const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
     expect(plan).toMatchObject({
       operationId: OP, mode: 'reapply', project: 'stack', providerService: 'socket-proxy', senchoService: 'sencho',
-      providerContainerId: 'proxy-id', composeCopy: null,
+      providerContainerId: 'proxy-id', composeCopy: null, pruneOnUpdate: false,
     });
-    expect(plan).not.toHaveProperty('pruneOnUpdate');
   });
 
   it('validates with the same authoritative project name staging and replacement use', async () => {
@@ -534,8 +533,7 @@ describe('triggerUpdate with the Docker endpoint', () => {
     const calls = mockExecFileAsync.mock.calls.map(call => call[1] as string[]);
     expect(calls[0]).toEqual(['pull', 'saelix/sencho:0.99.0']);
     expect(calls[1].slice(-2)).toEqual(['stage', OP]);
-    expect(JSON.parse(fs.readFileSync(planFile, 'utf8'))).toMatchObject({ mode: 'update' });
-    expect(JSON.parse(fs.readFileSync(planFile, 'utf8'))).not.toHaveProperty('pruneOnUpdate');
+    expect(JSON.parse(fs.readFileSync(planFile, 'utf8'))).toMatchObject({ mode: 'update', pruneOnUpdate: true });
   });
 
   it('does not stage when the Sencho pull fails', async () => {

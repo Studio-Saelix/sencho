@@ -5,7 +5,7 @@
  * app/data` named volume logged "/app/data mount not found - update error
  * recovery will be unavailable" at boot.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -119,15 +119,25 @@ describe('buildSelfUpdateComposeCmd', () => {
 });
 
 describe('SelfUpdateService.runRequestedImagePrune', () => {
-  const markerFile = path.join(os.tmpdir(), `sencho-prune-marker-${process.pid}`);
+  let tempDir: string;
+  let markerFile: string;
+  let pendingFile: string;
+
+  beforeEach(() => {
+    // mkdtempSync gives an unpredictable, owner-only directory, so a test file
+    // never creates a predictable path another process could pre-create.
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sencho-prune-'));
+    markerFile = path.join(tempDir, 'requested');
+    pendingFile = path.join(tempDir, 'pending');
+  });
 
   afterEach(() => {
-    fs.rmSync(markerFile, { force: true });
+    fs.rmSync(tempDir, { recursive: true, force: true });
     vi.restoreAllMocks();
   });
 
   it('consumes the marker and runs the verified prune in this process', async () => {
-    fs.writeFileSync(markerFile, 'requested');
+    fs.writeFileSync(markerFile, 'requested', { mode: 0o600 });
     const prune = vi.fn().mockResolvedValue({
       success: true,
       reclaimedBytes: 2048,
@@ -135,14 +145,14 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
       failures: [],
     });
 
-    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, prune });
+    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, pendingFile, prune });
 
     expect(fs.existsSync(markerFile)).toBe(false);
     expect(prune).toHaveBeenCalledTimes(1);
   });
 
   it('uses the controller verified prune when the request is consumed', async () => {
-    fs.writeFileSync(markerFile, 'requested');
+    fs.writeFileSync(markerFile, 'requested', { mode: 0o600 });
     const prune = vi.spyOn(DockerController.prototype, 'pruneDanglingImages').mockResolvedValue({
       success: true,
       reclaimedBytes: 0,
@@ -150,21 +160,20 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
       failures: [],
     });
 
-    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile });
+    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, pendingFile });
 
     expect(prune).toHaveBeenCalledTimes(1);
   });
 
   it('waits for the success request when only the pending marker exists', async () => {
-    const pendingFile = path.join(os.tmpdir(), `sencho-prune-pending-${process.pid}`);
-    fs.writeFileSync(pendingFile, 'requested');
+    fs.writeFileSync(pendingFile, 'requested', { mode: 0o600 });
     const prune = vi.fn().mockResolvedValue({
       success: true,
       reclaimedBytes: 0,
       reclaimedBytesUnknown: false,
       failures: [],
     });
-    setTimeout(() => fs.writeFileSync(markerFile, 'requested'), 50);
+    setTimeout(() => fs.writeFileSync(markerFile, 'requested', { mode: 0o600 }), 50);
 
     await SelfUpdateService.getInstance().runRequestedImagePrune({
       markerFile,
@@ -176,12 +185,10 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
     expect(prune).toHaveBeenCalledTimes(1);
     expect(fs.existsSync(markerFile)).toBe(false);
     expect(fs.existsSync(pendingFile)).toBe(false);
-    fs.rmSync(pendingFile, { force: true });
   });
 
   it('clears a pending marker without pruning when no success request arrives', async () => {
-    const pendingFile = path.join(os.tmpdir(), `sencho-prune-pending-${process.pid}`);
-    fs.writeFileSync(pendingFile, 'requested');
+    fs.writeFileSync(pendingFile, 'requested', { mode: 0o600 });
     const prune = vi.fn();
 
     await SelfUpdateService.getInstance().runRequestedImagePrune({
@@ -196,16 +203,15 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
   });
 
   it('does nothing when no prune was requested', async () => {
-    fs.rmSync(markerFile, { force: true });
     const prune = vi.fn();
 
-    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, prune });
+    await SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, pendingFile, prune });
 
     expect(prune).not.toHaveBeenCalled();
   });
 
   it('reports a rejected prune instead of throwing', async () => {
-    fs.writeFileSync(markerFile, 'requested');
+    fs.writeFileSync(markerFile, 'requested', { mode: 0o600 });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const prune = vi.fn().mockResolvedValue({
       success: false,
@@ -214,7 +220,7 @@ describe('SelfUpdateService.runRequestedImagePrune', () => {
       failures: ['Image references changed before removal: img-1'],
     });
 
-    await expect(SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, prune }))
+    await expect(SelfUpdateService.getInstance().runRequestedImagePrune({ markerFile, pendingFile, prune }))
       .resolves.toBeUndefined();
 
     expect(warn).toHaveBeenCalledWith(

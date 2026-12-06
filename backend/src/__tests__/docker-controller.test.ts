@@ -2069,6 +2069,7 @@ describe('DockerController - managed image execution ownership refresh', () => {
       target: 'images',
       status: 'removed',
       sizeBytes: 50,
+      sizeBytesSource: 'planned',
     });
     expect(result.reclaimedBytes).toBe(50);
     expect(result.success).toBe(true);
