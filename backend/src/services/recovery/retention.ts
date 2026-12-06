@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { isCompletePoint, latestVerificationFor } from './coverage';
 import { pointRestoreEligibility } from './pointEligibility';
 import type {
@@ -18,8 +19,8 @@ import type {
  *
  * This module is pure. It reads the evidence it is given and answers, for every
  * recorded point, whether retention would keep it and why. It removes nothing
- * and starts no helper, so an administrator previewing a plan and a future
- * scheduled run use exactly the same decision.
+ * and starts no helper, so an administrator previewing a plan and the guarded
+ * execution that follows use exactly the same decision.
  *
  * The defaults are locked: path undo points are kept for 14 days and capped at
  * 100 per storage identity; verified root points are kept for 30 days and
@@ -73,6 +74,7 @@ export type RetentionKeepReason =
   | 'held'
   | 'referenced'
   | 'last_verified_good_root'
+  | 'already_forgotten'
   | 'pending_capture'
   | 'partial_capture'
   | 'failed_capture'
@@ -95,6 +97,12 @@ export interface RetentionPointEvidence {
   verifications: readonly IntegrityVerification[];
   /** Restore intents that still name this point, even if a hold row is missing. */
   references: readonly string[];
+  /**
+   * True when a retention run already removed this point's snapshot. The point
+   * row stays for audit, but its bytes are gone: it is kept, never counted and
+   * never a removal candidate.
+   */
+  retired: boolean;
 }
 
 /** One stable storage identity and every point recorded against it. */
@@ -160,9 +168,15 @@ export interface RetentionStoragePlan {
 }
 
 export interface RetentionPlan {
-  /** This release has no execution path. The field is the contract, not a toggle. */
+  /** Always true: this value is the decision, and `POST /retention/execute` is the run. */
   dryRun: true;
   generatedAt: number;
+  /**
+   * A stable hash of the decisions and the repository generation, excluding the
+   * clock. An execution request names it, so a plan that changed between the
+   * preview and the run is refused instead of forgetting a different set.
+   */
+  digest: string;
   policy: RetentionPolicy;
   activeRepositoryId: string | null;
   storages: RetentionStoragePlan[];
@@ -181,6 +195,61 @@ const RULE_FOR_KIND: Readonly<Record<RecoveryPointKind, 'rootPoints' | 'pathPoin
   root: 'rootPoints',
   path: 'pathPoints',
 };
+
+/** Format version of the plan digest. Changing what is hashed changes this. */
+export const RETENTION_PLAN_DIGEST_VERSION = 1;
+
+export type RetentionPlanDigestSource = Pick<RetentionPlan, 'policy' | 'activeRepositoryId' | 'storages'>;
+
+/** JSON with object keys in a fixed order, so two equal objects hash the same. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * A stable hash of the plan's exact decisions and the repository generation it
+ * read. It binds every point, kept and removed, so a new point, a new hold or a
+ * changed decision changes the digest. The transient clock (`generatedAt`), the
+ * derived age and rank, the reasons and the warnings are deliberately excluded:
+ * a plan generated a minute later for the same evidence hashes the same.
+ */
+export function retentionPlanDigest(plan: RetentionPlanDigestSource): string {
+  const points = plan.storages
+    .flatMap((storage) => storage.points.map((point) => ({
+      storageKey: storage.storageKey,
+      currentStorageId: storage.currentStorageId,
+      currentGeneration: storage.currentGeneration,
+      pointId: point.pointId,
+      repositoryId: point.repositoryId,
+      storageId: point.storage.id,
+      storageGeneration: point.storage.generation,
+      decision: point.decision,
+    })))
+    .sort((a, b) => a.storageKey.localeCompare(b.storageKey) || a.pointId.localeCompare(b.pointId));
+  const payload = {
+    version: RETENTION_PLAN_DIGEST_VERSION,
+    policy: plan.policy,
+    activeRepositoryId: plan.activeRepositoryId,
+    points: points.map((point) => [
+      point.storageKey,
+      point.currentStorageId,
+      point.currentGeneration,
+      point.pointId,
+      point.repositoryId,
+      point.storageId,
+      point.storageGeneration,
+      point.decision,
+    ]),
+  };
+  return createHash('sha256').update(canonicalJson(payload)).digest('hex');
+}
 
 function newestFirst(a: RecoveryPoint, b: RecoveryPoint): number {
   return ((b.completedAt ?? 0) - (a.completedAt ?? 0)) || a.id.localeCompare(b.id);
@@ -208,6 +277,7 @@ function retentionRestoreEligibility(
     repository: activeRepositoryId === null
       ? null
       : { id: activeRepositoryId, active: point.repositoryId === activeRepositoryId },
+    retired: evidence.retired,
   });
 }
 
@@ -335,6 +405,9 @@ function persistentReasons(
   const reasons: RetentionKeepReason[] = [];
   if (evidence.holds.length > 0) reasons.push('held');
   if (evidence.references.length > 0) reasons.push('referenced');
+  // A forgotten point's snapshot is gone. The point stays as an audit row, so it
+  // must never be selected again, counted, or named as a removal candidate.
+  if (evidence.retired) reasons.push('already_forgotten');
   if (lastGood?.point.id === point.id) reasons.push('last_verified_good_root');
   // Protection does not hide a bad check or a completion the evaluator rejected.
   // The reason list is the contract an administrator reviews before an execution.
@@ -441,9 +514,10 @@ export function evaluateRetentionPlan(input: RetentionEvaluationInput): Retentio
   }
 
   const all = storages.flatMap((storage) => storage.points);
-  return {
+  const plan: RetentionPlan = {
     dryRun: true,
     generatedAt: input.now,
+    digest: '',
     policy,
     activeRepositoryId: input.activeRepositoryId,
     storages,
@@ -457,4 +531,6 @@ export function evaluateRetentionPlan(input: RetentionEvaluationInput): Retentio
     },
     warnings,
   };
+  plan.digest = retentionPlanDigest(plan);
+  return plan;
 }

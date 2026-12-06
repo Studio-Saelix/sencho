@@ -88,6 +88,7 @@ export function pointReadEligibility(
   point: RecoveryPoint,
   storage: Pick<StorageIdentity, 'kind'>,
   repository: { id: string; active: boolean },
+  retired = false,
 ): PointReadEligibility {
   if (point.kind !== 'root' || (storage.kind !== 'named_volume' && storage.kind !== 'bind_root')) {
     return { readable: false, reason: 'unsupported_entry_type' };
@@ -96,6 +97,7 @@ export function pointReadEligibility(
     point,
     storage: { id: point.storageId },
     repository,
+    retired,
   });
   if (!eligibility.usable) {
     if (eligibility.reason === 'repository_missing' || eligibility.reason === 'repository_replaced') {
@@ -111,18 +113,43 @@ export function pointReadEligibility(
 /**
  * Point reads in flight, by repository. A read holds no restic lock (`--no-lock`),
  * so a prune or a forget could not see it; `activeReadCount` is the count a
- * repository maintenance path must consult to wait for or refuse in-flight
- * reads. Nothing calls it yet: today only the node-wide total gates admission.
+ * repository maintenance path consults before it starts a run, so an in-flight
+ * read is never cut off by a prune.
  */
 const activeReads = new Map<string, number>();
 let totalActiveReads = 0;
 
 /**
+ * Repositories under a retention run. A run forgets and prunes snapshots, so new
+ * reads must be refused for its whole duration; `acquirePointReadSlot` checks
+ * this before counting. The set is in this process only, which is enough: a run
+ * started here is the only one that can hold the repository lock.
+ */
+const maintenanceRepositories = new Set<string>();
+
+/** Refuse new reads for a repository while a retention run owns it. */
+export function beginRepositoryMaintenance(repositoryId: string): void {
+  maintenanceRepositories.add(repositoryId);
+}
+
+/** Reopen a repository to reads when the run settles, however it settled. */
+export function endRepositoryMaintenance(repositoryId: string): void {
+  maintenanceRepositories.delete(repositoryId);
+}
+
+/** Whether a retention run currently owns this repository. */
+export function isRepositoryMaintenanceActive(repositoryId: string): boolean {
+  return maintenanceRepositories.has(repositoryId);
+}
+
+/**
  * Take one read slot for a repository, or null when the node is already at its
- * bound. The returned release is idempotent, so every ending (success, failure,
- * abort, idle stop) can call it without counting twice.
+ * bound or a retention run owns the repository. The returned release is
+ * idempotent, so every ending (success, failure, abort, idle stop) can call it
+ * without counting twice.
  */
 export function acquirePointReadSlot(repositoryId: string): (() => void) | null {
+  if (maintenanceRepositories.has(repositoryId)) return null;
   if (totalActiveReads >= POINT_READ_CONCURRENCY) return null;
   totalActiveReads += 1;
   activeReads.set(repositoryId, (activeReads.get(repositoryId) ?? 0) + 1);
@@ -146,6 +173,7 @@ export function activeReadCount(repositoryId: string): number {
 export function resetPointReadSlotsForTests(): void {
   activeReads.clear();
   totalActiveReads = 0;
+  maintenanceRepositories.clear();
 }
 
 // --- Evidence ---------------------------------------------------------------

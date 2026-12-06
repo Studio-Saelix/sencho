@@ -10,7 +10,9 @@ export type PointRestoreRefusal =
   | 'snapshot_missing'
   | 'repository_missing'
   | 'repository_replaced'
-  | 'storage_missing';
+  | 'storage_missing'
+  /** The point's snapshot was removed by a retention run, so it can never be used again. */
+  | 'forgotten';
 
 /** A finished point whose evidence is a usable restore source. */
 export type RestorablePoint = Extract<RecoveryPoint, { status: 'succeeded' | 'partial' }>;
@@ -25,6 +27,11 @@ export interface PointRestoreContext<S extends Pick<StorageIdentity, 'id'>, R ex
   storage: S | null;
   /** The repository row the point names, or null when it is missing. */
   repository: R | null;
+  /**
+   * True when the point's snapshot was removed by a retention run. The point row
+   * stays for audit, so every path that would use the snapshot must refuse it.
+   */
+  retired?: boolean;
 }
 
 /**
@@ -63,5 +70,9 @@ export function pointRestoreEligibility<
     || !storage || storage.id !== point.storageId) {
     return { usable: false, reason: 'storage_missing' };
   }
+  // A point whose snapshot was forgotten is kept as an audit row but has no
+  // bytes left to restore or read. Checked last so the more fundamental facts
+  // (a missing storage or repository) are reported first.
+  if (context.retired) return { usable: false, reason: 'forgotten' };
   return { usable: true, point, storage, repository };
 }

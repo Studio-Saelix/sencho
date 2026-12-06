@@ -21,10 +21,10 @@ import type {
 /**
  * Read one consistent snapshot of the stored point evidence and evaluate it.
  *
- * The plan is a dry run and starts no helper or restic command. Both triggers
- * the retention surface will have (an administrator asking for a plan, and a
- * future scheduled run) call this function, so they cannot disagree about what
- * is kept.
+ * The plan is a decision and starts no helper or restic command. Both triggers
+ * the retention surface has (an administrator asking for a plan, and the guarded
+ * execution that follows one) call this function, so they cannot disagree about
+ * what is kept.
  *
  * All reads happen in one SQLite transaction: a hold written between reading a
  * point and reading its holds would otherwise let the plan call a protected
@@ -125,6 +125,14 @@ function readEvidence(): EvidenceSnapshot {
       WHERE phase NOT IN ('committed', 'rolled_back')
       ORDER BY id
     `).all() as IntentRefRow[];
+    // Points whose snapshot a retention run already removed. They stay as audit
+    // rows, but no plan may select them again: read in the same transaction as
+    // the points, so a run finishing mid-read cannot make one snapshot both
+    // forgotten and a removal candidate.
+    const forgottenRows = db.prepare(
+      'SELECT point_id FROM recovery_forgotten_points',
+    ).all() as Array<{ point_id: string }>;
+    const forgottenPointIds = new Set(forgottenRows.map((row) => row.point_id));
 
     const storageById = new Map(storageRows.map((row) => [row.id, row]));
     const rowsByStorageKey = new Map<string, StorageRow[]>();
@@ -180,6 +188,7 @@ function readEvidence(): EvidenceSnapshot {
           holds: holdsByPoint.get(point.id) ?? [],
           verifications: verificationsByPoint.get(point.id) ?? [],
           references: [...new Set(referencesByPoint.get(point.id) ?? [])].sort(),
+          retired: forgottenPointIds.has(point.id),
         };
       });
       storages.push({
