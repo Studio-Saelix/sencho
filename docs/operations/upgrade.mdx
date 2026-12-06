@@ -24,11 +24,38 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. No manual steps are required.
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.98.5 also changes how roles and node credentials are enforced and has operator steps of its own; see [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
 </Note>
+
+---
+
+## Upgrading to 0.98.5
+
+0.98.5 tightens how roles and credentials are enforced on remote nodes. Upgrade the control instance first, then its nodes. Some of the changes fail closed, so an action that worked on 0.98.4 can be refused until the matching step below is done.
+
+### API tokens follow the owner's role
+
+An API token acts with the narrower of its scope and the owner's current role. When neither role covers the other, every call with that token answers `401 Invalid or expired token`. After upgrading, these pairings are refused:
+
+- A **Deploy Only** token owned by a Viewer or an Auditor.
+- A **Read Only** or **Observe Only** token owned by a Deployer.
+
+The token works again if the owner's role changes back. Role assignments the owner holds on individual nodes or stacks never extend a token. See [API tokens · Owner role](/features/api-tokens#owner-role) for the full matrix.
+
+### Re-enroll a node saved with a user sign-in token
+
+A user session token is no longer accepted as a node credential. A node saved with one before this release keeps serving the control instance's unattended work, such as scheduled runs, webhook updates, blueprints, and automatic updates, because those calls carry no user role. Interactive actions from a non-admin user are refused on the control instance. Once the node runs this release, it also refuses a relayed request that carries a forwarded role, so admin actions over that saved credential stop as well. Replace the saved credential with a node token or an API token in **Settings → Nodes**. See [Node compatibility · Node credentials](/features/node-compatibility#node-credentials).
+
+### Roles assigned on a node need both sides on this release
+
+A role assigned on a node applies to actions on that node only when both the control instance and the node run 0.98.5. Until the node runs this release, the control instance refuses an action that depends on the assignment and names the node in the message. A control instance that predates this release cannot send the assignment, so the role does not apply there either. See [Scoped permissions on remote nodes](/features/rbac#scoped-permissions-on-remote-nodes) and the [capability list](/features/node-compatibility#capability-list).
+
+### Upgrade a control instance older than 0.97.0 first
+
+A control instance older than 0.97.0 must be upgraded to 0.97.0 or later before it manages a node that runs this release. See [Upgrade the control instance first](/features/node-compatibility#upgrade-the-control-instance-first).
 
 ---
 
