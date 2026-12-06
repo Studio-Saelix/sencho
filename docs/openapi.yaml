@@ -2378,6 +2378,159 @@ components:
               enum: [verified, mismatch, error]
             checkedAt: { type: integer }
 
+    RecoveryMaintenanceStatus:
+      type: object
+      required: [repository, missingSecondaryCopy, maintenanceRuns, locks, capacity, warnings]
+      description: |
+        The recovery machinery's own state. Reading it starts no helper and runs no
+        restic command. Capacity is cached for a minute; a failed daemon call reports
+        `unknown` values with a warning rather than failing the answer.
+      properties:
+        repository:
+          type: object
+          required: [id, locator, generation, fingerprint, secretState, health, reason, failureDomain, warning, lastCheck]
+          properties:
+            id: { type: ["string", "null"] }
+            locator: { type: ["string", "null"] }
+            generation: { type: ["integer", "null"] }
+            fingerprint: { type: ["string", "null"] }
+            secretState:
+              type: ["string", "null"]
+              enum: [absent, stored, null]
+            health:
+              type: string
+              enum: [available, unavailable, update_required, unknown]
+            reason: { type: string }
+            failureDomain:
+              type: string
+              enum: [same_failure_domain, separate, unknown]
+            warning:
+              type: string
+              description: The same-host failure domain warning.
+            lastCheck:
+              oneOf:
+                - type: object
+                  required: [method, result, checkedAt]
+                  properties:
+                    method:
+                      type: string
+                      enum: [engine_check_metadata, engine_check_read_data]
+                    result:
+                      type: string
+                      enum: [verified, mismatch, error]
+                    checkedAt: { type: integer }
+                - type: "null"
+        missingSecondaryCopy:
+          type: object
+          required: [warning, onlyLocalVolumes]
+          properties:
+            warning: { type: string }
+            onlyLocalVolumes:
+              type: boolean
+              description: True when every repository on this node is a same-host Docker volume.
+        maintenanceRuns:
+          type: array
+          description: The most recent guarded retention runs, newest first, bounded to ten.
+          items:
+            $ref: "#/components/schemas/RecoveryMaintenanceRun"
+        locks:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoveryMaintenanceLock"
+        capacity:
+          type: object
+          required: [measuredAt, dockerRoot, repositoryVolume, warning]
+          properties:
+            measuredAt: { type: ["integer", "null"] }
+            dockerRoot:
+              type: object
+              required: [status, path, usedBytes, totalBytes, percent, warning]
+              properties:
+                status:
+                  type: string
+                  enum: [measured, unknown]
+                path: { type: ["string", "null"] }
+                usedBytes: { type: ["integer", "null"] }
+                totalBytes: { type: ["integer", "null"] }
+                percent: { type: ["number", "null"] }
+                warning: { type: ["string", "null"] }
+            repositoryVolume:
+              type: object
+              required: [status, name, sizeBytes, warning]
+              properties:
+                status:
+                  type: string
+                  enum: [measured, unknown]
+                name: { type: ["string", "null"] }
+                sizeBytes: { type: ["integer", "null"] }
+                warning: { type: ["string", "null"] }
+            warning: { type: ["string", "null"] }
+        warnings:
+          type: array
+          items: { type: string }
+
+    RecoveryMaintenanceRun:
+      type: object
+      required: [id, operationId, repositoryId, planDigest, planGeneratedAt, policy, expectedSnapshots, forgottenPointIds, remainingPointIds, forgetState, pruneState, pruneStartedAt, reclaimedBytes, errorClass, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        operationId: { type: string }
+        repositoryId: { type: string }
+        planDigest: { type: string }
+        planGeneratedAt: { type: integer }
+        policy: {}
+        expectedSnapshots:
+          type: array
+          items:
+            type: object
+            required: [pointId, snapshotId, storageKey, kind, repositoryId]
+            properties:
+              pointId: { type: string }
+              snapshotId: { type: string }
+              storageKey: { type: string }
+              kind:
+                type: string
+                enum: [root, path]
+              repositoryId: { type: string }
+        forgottenPointIds:
+          type: array
+          items: { type: string }
+        remainingPointIds:
+          type: array
+          items: { type: string }
+        forgetState:
+          type: string
+          enum: [pending, partial, complete]
+        pruneState:
+          type: string
+          enum: [pending, succeeded, failed]
+        pruneStartedAt: { type: ["integer", "null"] }
+        reclaimedBytes: { type: ["integer", "null"] }
+        errorClass: { type: ["string", "null"] }
+        createdAt: { type: integer }
+        updatedAt: { type: integer }
+
+    RecoveryMaintenanceLock:
+      type: object
+      required: [scope, resourceKey, ownerOperationId, ownerOperationKind, processEpoch, acquiredAt, leaseExpiresAt, staleSince, needsReview, reviewReason]
+      properties:
+        scope:
+          type: string
+          enum: [storage, repository]
+        resourceKey: { type: string }
+        ownerOperationId: { type: string }
+        ownerOperationKind: { type: ["string", "null"] }
+        processEpoch: { type: string }
+        acquiredAt: { type: integer }
+        leaseExpiresAt: { type: ["integer", "null"] }
+        staleSince: { type: ["integer", "null"] }
+        needsReview:
+          type: boolean
+          description: A stale lock, or a lease that expired while its process is still alive.
+        reviewReason:
+          type: ["string", "null"]
+          enum: [stale, lease_expired, null]
+
     RecoveryRetentionPlan:
       type: object
       required: [dryRun, generatedAt, digest, policy, activeRepositoryId, storages, summary, warnings]
@@ -6827,6 +6980,19 @@ paths:
                     items:
                       type: string
                       enum: [named_volume, bind_root]
+                  retentionExecute:
+                    type: boolean
+                    description: |
+                      Whether this node can run a guarded retention execution. A node that
+                      omits the field is read as `false`, and a control instance answers a
+                      retention execution for it with `409 update_required`.
+                  repositoryCheck:
+                    type: boolean
+                    description: |
+                      Whether this node can run an on-demand repository check. A node that
+                      omits the field is read as `false`, and a control instance answers
+                      `POST /api/recovery/repository/check` for it with `409 update_required`
+                      instead of a bare `404`.
                   restoreScopes:
                     type: array
                     description: |
@@ -6947,6 +7113,98 @@ paths:
           $ref: "#/components/responses/RecoveryConflict"
         "503":
           $ref: "#/components/responses/RecoveryUnavailable"
+        "500":
+          $ref: "#/components/responses/RecoveryInternalError"
+
+  /api/recovery/repository/check:
+    post:
+      operationId: checkRecoveryRepository
+      tags: [Recovery]
+      summary: Check the whole recovery repository on demand
+      description: |
+        Runs a repository-wide integrity check without naming a point, which is
+        what a repository with no points still needs before anything is captured.
+        The default method checks metadata; `engine_check_read_data` also reads
+        every pack file back, which takes longer and costs real disk reads. The
+        check takes the repository lock, so it answers `409` while a capture,
+        verification, restore or retention run holds it. Its result is recorded
+        against every point in the repository, as a verification does. A check
+        that finds damage ends the operation `failed` with `integrity_mismatch`;
+        a check that could not run ends `failed` with its class. Requires
+        permission to change system settings. A new request answers `202`; a
+        replay of the same key answers `200`.
+      parameters:
+        - $ref: "#/components/parameters/nodeId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idempotencyKey]
+              properties:
+                idempotencyKey:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                method:
+                  type: string
+                  enum: [engine_check_metadata, engine_check_read_data]
+                  default: engine_check_metadata
+      responses:
+        "202":
+          description: The check was admitted and is running.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryAcceptedOperation"
+        "200":
+          description: A replay of the same request returned the operation it already created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryAcceptedOperation"
+        "400":
+          $ref: "#/components/responses/RecoveryBadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/RecoveryForbidden"
+        "409":
+          $ref: "#/components/responses/RecoveryConflict"
+        "503":
+          $ref: "#/components/responses/RecoveryUnavailable"
+        "500":
+          $ref: "#/components/responses/RecoveryInternalError"
+
+  /api/recovery/maintenance:
+    get:
+      operationId: getRecoveryMaintenance
+      tags: [Recovery]
+      summary: Read the recovery machinery's status
+      description: |
+        Reports the active repository and its latest repository-wide check, the
+        ten most recent maintenance runs, every storage and repository lock, and
+        measured disk capacity. This read starts no helper and runs no restic
+        command; it never prunes and never blocks a capture. Capacity is measured
+        from the Docker root filesystem and `docker system df` and cached for a
+        minute, so repeated reads do not call the daemon each time. A failed
+        daemon call reports `unknown` values with a warning instead of failing
+        the whole answer. `system:settings` is required because the answer names
+        the repository locator and host paths.
+      parameters:
+        - $ref: "#/components/parameters/nodeId"
+      responses:
+        "200":
+          description: Repository, maintenance runs, locks and capacity.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryMaintenanceStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/RecoveryForbidden"
         "500":
           $ref: "#/components/responses/RecoveryInternalError"
 
@@ -7111,7 +7369,13 @@ paths:
       operationId: listRecoveryPoints
       tags: [Recovery]
       summary: List a volume's recovery points
-      description: Returns the storage identity with every point recorded against its key, newest first, each with its verifications. A caller who may not read the storage is refused. The volume itself need not exist any more.
+      description: |
+        Returns the storage identity with every point recorded against its key,
+        newest first, each with its latest integrity check. The whole verification
+        history is not loaded: a repository check appends a row per point, so the
+        answer carries one row or `null`, chosen by newest time, then a
+        non-verified result, then the lower id. The volume itself need not exist
+        any more.
       parameters:
         - name: storageId
           in: path
@@ -7147,14 +7411,17 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [point, verifications]
+                      required: [point, latestVerification]
                       properties:
                         point:
                           $ref: "#/components/schemas/RecoveryPoint"
-                        verifications:
-                          type: array
-                          items:
-                            $ref: "#/components/schemas/RecoveryVerification"
+                        latestVerification:
+                          oneOf:
+                            - $ref: "#/components/schemas/RecoveryVerification"
+                            - type: "null"
+                          description: |
+                            The newest check of this point, or `null` when it has none. A
+                            point created after the repository's last check stays null.
         "400":
           $ref: "#/components/responses/RecoveryBadRequest"
         "401":
