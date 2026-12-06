@@ -1,0 +1,147 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ExternalLink, Star, X } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { useCommunitySupport } from '@/context/CommunitySupportContext';
+import {
+  COMMUNITY_SUPPORT_REPOSITORY_URL,
+  shouldShowCommunitySupportCard,
+} from '@/lib/communitySupport';
+
+/**
+ * One global, dismissible Community Support card. It is browser-only: the
+ * repository link opens GitHub in a new tab and records an opened outcome. It
+ * never claims a confirmed star and never marks the campaign complete.
+ */
+export function CommunitySupportCard() {
+  const { state, later, dismiss, optOut, recordOpen } = useCommunitySupport();
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
+  const [announcement, setAnnouncement] = useState('');
+
+  const visible = shouldShowCommunitySupportCard(state);
+  const repositoryUrl = state?.repositoryUrl ?? COMMUNITY_SUPPORT_REPOSITORY_URL;
+
+  const runAction = useCallback(async (action: () => Promise<unknown>) => {
+    if (pendingRef.current) return;
+    pendingRef.current = true;
+    setPending(true);
+    try {
+      await action();
+    } finally {
+      pendingRef.current = false;
+      setPending(false);
+    }
+  }, []);
+
+  const handleLater = useCallback(() => {
+    void runAction(later);
+  }, [later, runAction]);
+
+  const handleDismiss = useCallback(() => {
+    void runAction(dismiss);
+  }, [dismiss, runAction]);
+
+  const handleOptOut = useCallback(() => {
+    void runAction(optOut);
+  }, [optOut, runAction]);
+
+  const handleOpen = useCallback(() => {
+    setAnnouncement('Opened the Sencho repository on GitHub in a new tab.');
+    void recordOpen();
+  }, [recordOpen]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || pendingRef.current) return;
+      event.preventDefault();
+      handleDismiss();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [visible, handleDismiss]);
+
+  if (!visible) return null;
+
+  const titleId = 'community-support-card-title';
+
+  return (
+    <Card
+      role="region"
+      aria-labelledby={titleId}
+      aria-live="polite"
+      aria-busy={pending}
+      data-testid="community-support-card"
+      className="fixed bottom-4 left-4 z-[150] w-[calc(100%-2rem)] max-w-sm max-md:bottom-[calc(var(--sn-mobile-tabbar-h)_+_env(safe-area-inset-bottom)_+_0.75rem)] max-md:left-0 max-md:right-0 max-md:w-full max-md:max-w-none"
+    >
+      <div className="p-5">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Star className="h-4 w-4 text-brand" aria-hidden />
+            <h2 id={titleId} className="text-sm font-medium text-stat-value">
+              Support Sencho
+            </h2>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Dismiss support card"
+            className="-mr-2 -mt-2 h-8 w-8 shrink-0"
+            onClick={handleDismiss}
+            disabled={pending}
+          >
+            <X aria-hidden />
+          </Button>
+        </div>
+
+        <p className="mt-3 text-sm leading-relaxed text-stat-subtitle">
+          Sencho is built in the open. If it has been useful, a GitHub star helps other
+          operators find it.
+        </p>
+
+        <div className="mt-4">
+          <Button asChild size="sm">
+            <a
+              href={repositoryUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={handleOpen}
+            >
+              Open on GitHub
+              <ExternalLink aria-hidden />
+            </a>
+          </Button>
+        </div>
+
+        <p className="mt-3 text-xs leading-relaxed text-stat-subtitle">
+          Opens the repository in a new tab. Sencho cannot confirm a star from the browser.
+        </p>
+
+        <div className="mt-3 flex flex-wrap items-center gap-4">
+          <button
+            type="button"
+            className="text-xs text-stat-subtitle underline-offset-4 hover:text-stat-value hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={handleLater}
+            disabled={pending}
+          >
+            Maybe later
+          </button>
+          <button
+            type="button"
+            className="text-xs text-stat-subtitle underline-offset-4 hover:text-stat-value hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={handleOptOut}
+            disabled={pending}
+          >
+            Don&apos;t show again
+          </button>
+        </div>
+
+        <p role="status" aria-live="polite" className="sr-only">
+          {announcement}
+        </p>
+      </div>
+    </Card>
+  );
+}
