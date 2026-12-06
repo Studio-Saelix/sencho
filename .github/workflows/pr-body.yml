@@ -19,7 +19,18 @@ concurrency:
 jobs:
   pr-body:
     name: PR body follows the template
-    if: github.event.pull_request.draft == false
+    # Generated pull requests do not use the template, so the body check would
+    # fail them for a reason unrelated to their change. Release-please and
+    # Dependabot are recognized by actor, author and head branch. Drafts are
+    # skipped because the body is still being written.
+    if: >-
+      github.event.pull_request.draft == false
+      && github.actor != 'release-please[bot]'
+      && github.actor != 'dependabot[bot]'
+      && github.event.pull_request.user.login != 'release-please[bot]'
+      && github.event.pull_request.user.login != 'dependabot[bot]'
+      && !startsWith(github.event.pull_request.head.ref, 'release-please--')
+      && !startsWith(github.event.pull_request.head.ref, 'dependabot/')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
