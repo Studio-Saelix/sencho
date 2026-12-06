@@ -279,16 +279,35 @@ describe('applyRecoverySchema', () => {
       INSERT INTO recovery_repositories (id, authority_id, owner_node_key, kind, locator, failure_domain, created_at)
         VALUES ('r1', 'a', 'docker-engine:a', 'local_volume', 'repo', 'same_failure_domain', 1);
       INSERT INTO recovery_operations
-        (id, idempotency_key, kind, actor, transport, state, process_epoch, created_at, updated_at, request_digest)
-        VALUES ('op1', 'k1', 'create_point', 'admin', 'local', 'succeeded', 'e', 1, 2, '${'a'.repeat(64)}');
+        (id, idempotency_key, kind, storage_id, point_id, actor, transport, state, error_class,
+         process_epoch, created_at, updated_at, completed_at, request_digest)
+        VALUES ('op1', 'k1', 'create_point', 's1', 'p1', 'admin', 'local', 'succeeded', NULL,
+         'e', 1, 2, 123456, '${'a'.repeat(64)}');
+      INSERT INTO recovery_points
+        (id, schema_version, storage_id, storage_generation, kind, path_scope, repository_id, snapshot_id,
+         status, consistency, capture_json, exclusions_json, trigger_kind, actor, source_operation_id,
+         source_node_key, engine_id, capability_version, started_at, completed_at)
+        VALUES ('p1', 4, 's1', 1, 'root', NULL, 'r1', 'snap', 'succeeded', 'crash_consistent_live',
+         '{"fileCount":1,"byteCount":1,"skippedCount":0}', '[]', 'manual', 'admin', 'op-src',
+         'docker-engine:a', 'restic', 1, 3, 4);
       INSERT INTO recovery_locks (scope, resource_key, owner_operation_id, process_epoch, acquired_at)
         VALUES ('repository', 'r1', 'op1', 'e', 1);
     `);
 
     expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 5 });
-    // The old operation row survives the rebuild, digest included.
-    expect(db.prepare("SELECT id, kind, request_digest FROM recovery_operations WHERE id = 'op1'").get())
-      .toEqual({ id: 'op1', kind: 'create_point', request_digest: 'a'.repeat(64) });
+    // Every operation column survives the rebuild, including completed_at.
+    const operationRow = {
+      id: 'op1', idempotency_key: 'k1', kind: 'create_point', storage_id: 's1', point_id: 'p1',
+      actor: 'admin', transport: 'local', state: 'succeeded', error_class: null,
+      process_epoch: 'e', created_at: 1, updated_at: 2, completed_at: 123456,
+      request_digest: 'a'.repeat(64),
+    };
+    expect(db.prepare("SELECT * FROM recovery_operations WHERE id = 'op1'").get()).toEqual(operationRow);
+    // The seeded point, repository and lock survive too.
+    expect(db.prepare("SELECT * FROM recovery_points WHERE id = 'p1'").get()).toMatchObject({
+      id: 'p1', storage_id: 's1', repository_id: 'r1', snapshot_id: 'snap', status: 'succeeded', completed_at: 4,
+    });
+    expect(db.prepare("SELECT id FROM recovery_repositories WHERE id = 'r1'").get()).toEqual({ id: 'r1' });
     // The rebuilt CHECK accepts the new kind.
     expect(() => db.prepare(`
       INSERT INTO recovery_operations
@@ -300,8 +319,9 @@ describe('applyRecoverySchema', () => {
       .toEqual({ resource_key: 'r1', lease_expires_at: null });
     // Both new tables exist at v5.
     expect(tables(db)).toEqual(expect.arrayContaining(['recovery_maintenance_runs', 'recovery_forgotten_points']));
-    // A second boot changes nothing.
+    // A second boot changes nothing, including the operation row.
     expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 5 });
+    expect(db.prepare("SELECT * FROM recovery_operations WHERE id = 'op1'").get()).toEqual(operationRow);
   });
 
   it('creates the host-directory paths column on a fresh install', () => {

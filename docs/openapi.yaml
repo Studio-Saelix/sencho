@@ -2578,7 +2578,7 @@ components:
           enum: [pending, partial, complete]
         pruneState:
           type: string
-          enum: [pending, succeeded, failed]
+          enum: [pending, succeeded, failed, skipped]
         pruneStartedAt: { type: ["integer", "null"] }
         reclaimedBytes: { type: ["integer", "null"] }
         errorClass:
@@ -7004,14 +7004,16 @@ paths:
         never removed.
 
         A forget that leaves some approved snapshots in place ends `partial` and
-        never prunes. A forget interrupted after it removed some snapshots still
-        lists the repository first, so those snapshots are marked forgotten. An
-        interrupted prune ends `cancelled`, because the approved removals are done
-        and a prune is idempotent; a real prune error after a complete forget ends
-        `failed`, and the forgotten points stay forgotten. A run whose repository
-        state cannot be proven, including a lost lock lease or a failed listing,
-        ends `completion_unknown`; its repository lock stays stale until an
-        administrator reviews it and re-checks the repository.
+        never prunes. A plan with nothing approved is a no-op: it succeeds with
+        `pruneState: skipped` and starts no helper. A forget interrupted after it
+        removed some snapshots still lists the repository first, so those
+        snapshots are marked forgotten. An interrupted prune ends `cancelled`,
+        because the approved removals are done and a prune is idempotent; a real
+        prune error after a complete forget ends `failed`, and the forgotten
+        points stay forgotten. A run whose repository state cannot be proven,
+        including a lost lock lease or a failed listing, ends `completion_unknown`;
+        its repository lock stays stale until an administrator reviews it and
+        re-checks the repository.
 
         Requires permission to change system settings. A new request answers
         `202`; a replay of the same key answers `200` with the same operation.

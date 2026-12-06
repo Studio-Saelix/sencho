@@ -13,7 +13,7 @@ import type { RecoveryErrorClass, RecoveryPointKind } from './types';
  */
 
 export type MaintenanceForgetState = 'pending' | 'partial' | 'complete';
-export type MaintenancePruneState = 'pending' | 'succeeded' | 'failed';
+export type MaintenancePruneState = 'pending' | 'succeeded' | 'failed' | 'skipped';
 
 /** One snapshot the administrator approved for removal, in deterministic order. */
 export interface ExpectedSnapshot {

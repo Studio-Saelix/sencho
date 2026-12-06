@@ -312,6 +312,14 @@ export async function pruneRepository(
 }
 
 /**
+ * The listing is JSON written to stdout. A line reader caps a line at 64 KiB and
+ * would silently drop the rest of a large but valid listing, so it is read as raw
+ * chunks. This bound leaves room for tens of thousands of snapshots while still
+ * failing closed on a runaway response.
+ */
+export const MAX_SNAPSHOT_LISTING_BYTES = 16 * 1024 * 1024;
+
+/**
  * The snapshot ids the repository actually holds now. After a forget, this
  * listing is the durable truth: an approved snapshot missing from it was
  * removed, whether the forget command reported success or not.
@@ -319,7 +327,9 @@ export async function pruneRepository(
 export async function listSnapshotIds(
   ctx: RepositoryRunContext,
 ): Promise<{ ok: true; snapshotIds: string[] } | { ok: false; errorClass: RecoveryErrorClass }> {
-  const lines: string[] = [];
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  let oversized = false;
   const result = await ctx.runner.run({
     profile: 'read',
     operationId: ctx.operationId,
@@ -327,15 +337,26 @@ export async function listSnapshotIds(
     mounts: { repository: ctx.repositoryVolume },
     stdinSecret: ctx.secret,
     signal: ctx.signal,
-    onStdoutLine: (line) => {
-      lines.push(line);
+    onStdoutChunk: (chunk) => {
+      bytes += chunk.length;
+      if (bytes > MAX_SNAPSHOT_LISTING_BYTES) {
+        // Stop buffering but keep draining the stream, so the helper still ends
+        // and the run does not hang on a response this build will refuse.
+        oversized = true;
+        return;
+      }
+      chunks.push(chunk);
     },
   });
   if (result.aborted) return { ok: false, errorClass: 'interrupted' };
   if (result.killed || result.exitCode !== 0) return maintenanceFailure(result, ctx.secret, 'snapshots');
+  if (oversized) {
+    console.error('[Recovery] Snapshot listing exceeded %d bytes and was refused', MAX_SNAPSHOT_LISTING_BYTES);
+    return { ok: false, errorClass: 'node_error' };
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(lines.join('\n'));
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     console.error('[Recovery] Snapshot listing could not be parsed: %s', stderrNote(result, ctx.secret));
     return { ok: false, errorClass: 'node_error' };

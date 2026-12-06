@@ -27,6 +27,7 @@ import {
   type HelperProfile,
 } from '../services/recovery/restic/helperRunner';
 import { ProvenHostRoot, UnprovenHostPath } from '../services/recovery/hostRoots';
+import { MAX_SNAPSHOT_LISTING_BYTES, listSnapshotIds } from '../services/recovery/localRepository';
 
 const IMAGE = 'ghcr.io/studio-saelix/sencho-recovery-helper@sha256:' + 'a'.repeat(64);
 const AUTHORITY = 'authority-1';
@@ -291,6 +292,8 @@ describe('recovery helper profiles', () => {
 
 interface FakeContainerHooks {
   exitCode?: number | null;
+  /** Raw stdout a helper emits through the attach stream. */
+  stdout?: Buffer;
   onWait?: (kill: (signal: string) => void) => Promise<number | null>;
 }
 
@@ -316,6 +319,18 @@ function fakeDocker(hooks: FakeContainerHooks = {}, listResult: FakeDocker['list
         id,
         start: async () => undefined,
         attach: async () => {
+          if (hooks.stdout) {
+            const { Duplex } = await import('stream');
+            // A duplex whose write side swallows the password on stdin and whose
+            // read side is the helper's stdout, so demuxStream can deliver it.
+            const stream = new Duplex({
+              read: () => undefined,
+              write: (_chunk, _encoding, callback) => callback(),
+            });
+            stream.push(hooks.stdout);
+            stream.push(null);
+            return stream;
+          }
           const { PassThrough } = await import('stream');
           return new PassThrough();
         },
@@ -335,7 +350,7 @@ function fakeDocker(hooks: FakeContainerHooks = {}, listResult: FakeDocker['list
     }),
     listContainers: async () => listResult,
     modem: {
-      demuxStream: () => undefined,
+      demuxStream: (stream: NodeJS.ReadableStream, stdout: NodeJS.WritableStream) => { stream.pipe(stdout); },
       followProgress: () => undefined,
     },
     pull: () => undefined,
@@ -356,6 +371,40 @@ function runnerFor(fake: FakeDocker, epoch = EPOCH): RecoveryHelperRunner {
 }
 
 describe('recovery helper runner', () => {
+  it('parses a snapshot listing larger than the line cap through the real runner', async () => {
+    const snapshots = Array.from({ length: 1_200 }, (_, index) => ({
+      id: `${index}`.padStart(64, 'a'),
+      short_id: `short-${index}`,
+    }));
+    const payload = Buffer.from(JSON.stringify(snapshots));
+    // The old line reader silently dropped everything past 64 KiB, so a valid
+    // listing became an unparseable one.
+    expect(payload.length).toBeGreaterThan(64 * 1024);
+    expect(payload.length).toBeLessThan(MAX_SNAPSHOT_LISTING_BYTES);
+
+    const fake = fakeDocker({ exitCode: 0, stdout: payload });
+    const result = await listSnapshotIds({
+      runner: runnerFor(fake),
+      repositoryVolume: 'repo-vol',
+      secret: PASSWORD,
+      operationId: 'listing-large',
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshotIds).toHaveLength(snapshots.length);
+    expect(result.snapshotIds[0]).toBe(snapshots[0].id);
+
+    // Above the documented bound the listing fails closed instead of buffering
+    // an unbounded response.
+    const oversized = fakeDocker({ exitCode: 0, stdout: Buffer.alloc(MAX_SNAPSHOT_LISTING_BYTES + 1, 0x20) });
+    expect(await listSnapshotIds({
+      runner: runnerFor(oversized),
+      repositoryVolume: 'repo-vol',
+      secret: PASSWORD,
+      operationId: 'listing-oversized',
+    })).toEqual({ ok: false, errorClass: 'node_error' });
+  });
+
   it('removes the container however the run ends', async () => {
     const success = fakeDocker({ exitCode: 0 });
     await runnerFor(success).run({

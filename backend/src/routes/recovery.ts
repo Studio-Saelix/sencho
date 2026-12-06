@@ -1437,7 +1437,12 @@ function restoreTargetOf(intent: { targetVolume: string | null; targetPaths: { h
 
 /** The access an operation's kind requires, checked against its storage. */
 async function authorizeOperation(req: Request, operation: RecoveryOperation, access: RecoveryAccess): Promise<boolean> {
-  if (operation.kind === 'repository_init') return authorizeStorageAccess(req, 'configure', null).allowed;
+  // Repository provisioning and retention are repository-administration work:
+  // their evidence and cancellation are held to global `system:settings`, never
+  // to a stack grant or a node-scoped role.
+  if (operation.kind === 'repository_init' || operation.kind === 'retention_prune') {
+    return authorizeStorageAccess(req, 'configure', null).allowed;
+  }
   if (!operation.storageId) return authorizeStorageAccess(req, access, null).allowed;
   const storage = StorageIdentityStore.getInstance().getById(operation.storageId);
   if (!storage) return authorizeStorageAccess(req, access, null).allowed;

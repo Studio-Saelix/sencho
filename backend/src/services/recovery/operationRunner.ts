@@ -1054,6 +1054,11 @@ export class RecoveryEngineService {
     await this.requireStorageAccess(storage, input.authorize);
     if (!point) throw new RecoveryError('invalid_request');
     if (point.status !== 'succeeded' && point.status !== 'partial') throw new RecoveryError('invalid_request');
+    if (this.points.isRetired(point.id)) {
+      // The snapshot a retention run removed cannot be verified: a check would
+      // record evidence for bytes that no longer exist.
+      throw new RecoveryError('invalid_request', { reason: 'point_not_readable' });
+    }
     if (!storage) throw new RecoveryError('identity_unknown');
     const repository = this.repositories.get(point.repositoryId);
     if (!repository) throw new RecoveryError('repository_unavailable');
@@ -1130,42 +1135,34 @@ export class RecoveryEngineService {
     const repository = this.repositories.get(repositoryId);
     if (!repository) throw new RecoveryError('repository_unavailable');
 
-    beginRepositoryMaintenance(repositoryId);
-    let started;
-    try {
-      started = this.operations.admit(
-        {
-          idempotencyKey: input.idempotencyKey,
-          kind: 'retention_prune',
-          storageId: null,
-          pointId: null,
-          actor: input.actor,
-          transport: input.transport,
-          requestDigest: input.requestDigest,
-        },
-        locks,
-        (operation) => MaintenanceRunStore.getInstance().create({
-          operationId: operation.id,
-          repositoryId,
-          planDigest: plan.digest,
-          planGeneratedAt: plan.generatedAt,
-          policy: plan.policy,
-          expectedSnapshots: expected,
-        }),
-      );
-    } catch (err) {
-      // Nothing was admitted, so the repository is readable again at once.
-      endRepositoryMaintenance(repositoryId);
-      throw err;
-    }
+    // Establish the read fence only after a synchronous successful admission.
+    // A rejected contender must never begin one: ending it in an error path
+    // would delete the running owner's fence and let a reader in just before the
+    // prune. There is no await between the plan read and this admission.
+    const started = this.operations.admit(
+      {
+        idempotencyKey: input.idempotencyKey,
+        kind: 'retention_prune',
+        storageId: null,
+        pointId: null,
+        actor: input.actor,
+        transport: input.transport,
+        requestDigest: input.requestDigest,
+      },
+      locks,
+      (operation) => MaintenanceRunStore.getInstance().create({
+        operationId: operation.id,
+        repositoryId,
+        planDigest: plan.digest,
+        planGeneratedAt: plan.generatedAt,
+        policy: plan.policy,
+        expectedSnapshots: expected,
+      }),
+    );
 
     if (started.replayed || !started.setup) {
       // A concurrent identical request admitted the run between the lookup and
-      // here. Its worker owns the maintenance window; only end ours when that
-      // operation is no longer live in this process.
-      const live = (started.operation.state === 'queued' || started.operation.state === 'running')
-        && started.operation.processEpoch === this.processEpoch;
-      if (!live) endRepositoryMaintenance(repositoryId);
+      // here. Its admission owns the fence; this caller must not touch it.
       return {
         operation: started.operation,
         replayed: true,
@@ -1173,6 +1170,7 @@ export class RecoveryEngineService {
       };
     }
 
+    beginRepositoryMaintenance(repositoryId);
     const operationId = started.operation.id;
     this.schedule(operationId, () => this.runRetentionExecute(operationId, {
       repository,
@@ -2220,6 +2218,15 @@ export class RecoveryEngineService {
       if (signal.aborted) {
         runs.update(operationId, { errorClass: 'interrupted' });
         this.operations.finish(operationId, { state: 'cancelled' });
+        return;
+      }
+
+      // A plan with nothing approved is a no-op, not a standalone prune. Make
+      // no restic or helper call: a scheduled run with an empty set succeeds
+      // without touching the repository.
+      if (work.expected.length === 0) {
+        runs.update(operationId, { forgetState: 'complete', pruneState: 'skipped', errorClass: null });
+        this.operations.finish(operationId, { state: 'succeeded' });
         return;
       }
 

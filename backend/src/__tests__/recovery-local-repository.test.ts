@@ -40,7 +40,9 @@ function scriptedRunner(script: ScriptedResult[]) {
         calls.push(spec);
         const next = script.shift();
         if (!next) throw new Error('helper was run more times than the script allows');
-        if (next.stdout && spec.onStdoutLine) {
+        if (next.stdout && spec.onStdoutChunk) {
+          spec.onStdoutChunk(Buffer.from(next.stdout), { pause: () => undefined, resume: () => undefined });
+        } else if (next.stdout && spec.onStdoutLine) {
           for (const line of next.stdout.split('\n')) if (line !== '') spec.onStdoutLine(line);
         }
         const result: HelperRunResult = {

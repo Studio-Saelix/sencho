@@ -106,7 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_recovery_restore_intents_phase
  */
 export const OPERATION_CARRIED_COLUMNS = [
   'id', 'idempotency_key', 'kind', 'storage_id', 'point_id', 'actor', 'transport',
-  'state', 'error_class', 'process_epoch', 'created_at', 'updated_at', 'request_digest',
+  'state', 'error_class', 'process_epoch', 'created_at', 'updated_at', 'completed_at', 'request_digest',
 ] as const;
 
 /**
@@ -146,8 +146,16 @@ CREATE INDEX IF NOT EXISTS idx_recovery_operations_state
  * The operation row is the authority on the outcome; this row is the evidence a
  * person reads after a partial or interrupted run.
  */
-const MAINTENANCE_RUNS_SQL = `
-CREATE TABLE IF NOT EXISTS recovery_maintenance_runs (
+export const MAINTENANCE_RUN_CARRIED_COLUMNS = [
+  'id', 'operation_id', 'repository_id', 'plan_digest', 'plan_generated_at', 'policy_json',
+  'expected_snapshots_json', 'forgotten_point_ids_json', 'remaining_point_ids_json',
+  'forget_state', 'prune_state', 'prune_started_at', 'reclaimed_bytes', 'error_class',
+  'created_at', 'updated_at',
+] as const;
+
+function maintenanceRunsSql(table: string): string {
+  return `
+CREATE TABLE IF NOT EXISTS ${table} (
   id TEXT PRIMARY KEY,
   operation_id TEXT NOT NULL UNIQUE REFERENCES recovery_operations(id),
   repository_id TEXT NOT NULL REFERENCES recovery_repositories(id),
@@ -158,14 +166,14 @@ CREATE TABLE IF NOT EXISTS recovery_maintenance_runs (
   forgotten_point_ids_json TEXT NOT NULL DEFAULT '[]',
   remaining_point_ids_json TEXT NOT NULL DEFAULT '[]',
   forget_state TEXT NOT NULL CHECK (forget_state IN ('pending','partial','complete')),
-  prune_state TEXT NOT NULL CHECK (prune_state IN ('pending','succeeded','failed')),
+  prune_state TEXT NOT NULL CHECK (prune_state IN ('pending','succeeded','failed','skipped')),
   prune_started_at INTEGER NULL,
   reclaimed_bytes INTEGER NULL,
   error_class TEXT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
-);
-`;
+);`;
+}
 
 /**
  * Append-only record that a point's snapshot was removed. The point row stays for
@@ -344,7 +352,7 @@ CREATE TABLE IF NOT EXISTS recovery_repository_checks (
 CREATE INDEX IF NOT EXISTS idx_recovery_repository_checks
   ON recovery_repository_checks(repository_id, checked_at);
 
-${MAINTENANCE_RUNS_SQL}
+${maintenanceRunsSql('recovery_maintenance_runs')}
 ${FORGOTTEN_POINTS_SQL}
 `;
 
@@ -479,6 +487,20 @@ export function applyRecoverySchema(db: Database.Database): RecoverySchemaOutcom
           createSql: operationsSql('recovery_operations_v5'),
           carriedColumns: OPERATION_CARRIED_COLUMNS,
           after: OPERATION_INDEXES,
+        });
+        db.exec('PRAGMA legacy_alter_table = OFF');
+      }
+
+      // The retention run's prune state gained `skipped` for a no-op plan. A
+      // table written by an earlier v5 build is rebuilt so it accepts the value.
+      if (!definitionHas(db, 'recovery_maintenance_runs', "'skipped'")) {
+        db.exec('PRAGMA legacy_alter_table = ON');
+        rebuildTable(db, {
+          table: 'recovery_maintenance_runs',
+          newTable: 'recovery_maintenance_runs_v5b',
+          createSql: maintenanceRunsSql('recovery_maintenance_runs_v5b'),
+          carriedColumns: MAINTENANCE_RUN_CARRIED_COLUMNS,
+          after: '',
         });
         db.exec('PRAGMA legacy_alter_table = OFF');
       }

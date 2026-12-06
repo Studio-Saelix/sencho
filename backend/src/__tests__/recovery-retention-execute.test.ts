@@ -271,6 +271,7 @@ interface FakeRunner {
     cmd: readonly string[];
     signal?: AbortSignal;
     onStdoutLine?: (line: string) => void;
+    onStdoutChunk?: (chunk: Buffer, control: { pause: () => void; resume: () => void }) => void;
   }) => Promise<{ exitCode: number | null; stderrTail: string; aborted: boolean; killed: boolean }>;
 }
 
@@ -319,7 +320,10 @@ function fakeRunner(snapshotIds: string[]): FakeRunner {
       }
       if (spec.profile === 'read') {
         if (runner.listingFails) return { exitCode: 1, stderrTail: 'listing failed', aborted: false, killed: false };
-        spec.onStdoutLine?.(JSON.stringify([...runner.present].map((id) => ({ id, short_id: id.slice(0, 8) }))));
+        const payload = Buffer.from(JSON.stringify(
+          [...runner.present].map((id) => ({ id, short_id: id.slice(0, 8) })),
+        ));
+        spec.onStdoutChunk?.(payload, { pause: () => undefined, resume: () => undefined });
         return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
       }
       if (spec.profile === 'unlock') {
@@ -412,6 +416,19 @@ function currentDigest(): string {
   return retentionPlan.buildRetentionPlan().digest;
 }
 
+/** A plan with nothing to remove: one recent, verified root. */
+function seedNoopPlan(): { repositoryId: string; storageKey: string; point: RecoveryPoint; fake: FakeRunner } {
+  const { repository, storageIdentity } = seedRepository();
+  const point = seedPoint({
+    storageId: storageIdentity.id, repositoryId: repository.id, completedAt: Date.now() - DAY, snapshotId: 'snap-keep',
+  });
+  const fake = fakeRunner([point.snapshotId as string]);
+  const service = runnerModule.RecoveryEngineService.getInstance(1);
+  service.setHelperRunnerForTests(fake as never);
+  service.markReadyForTests();
+  return { repositoryId: repository.id, storageKey: storageIdentity.storageKey, point, fake };
+}
+
 describe('admission', () => {
   it('refuses a stale or malformed digest with plan_changed and touches nothing', async () => {
     const { fake } = seedPlan();
@@ -454,6 +471,25 @@ describe('admission', () => {
     await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
     expect(locks.getLock('repository', repositoryId)).toBeNull();
   });
+
+  it('keeps the owner\'s read fence when a contender is refused', async () => {
+    const { repositoryId, fake } = seedPlan();
+    let open!: () => void;
+    fake.forgetGate = new Promise<void>((resolve) => { open = resolve; });
+    const first = await admit(currentDigest(), 'owner-key');
+    expect(first.replayed).toBe(false);
+
+    // A second run is refused by the repository lock. Its admission must not
+    // start and then delete the fence the owner is relying on.
+    await expect(admit(currentDigest(), 'contender-key')).rejects.toMatchObject({ errorClass: 'lock_held' });
+    expect(pointContents.acquirePointReadSlot(repositoryId)).toBeNull();
+
+    open();
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+    const release = pointContents.acquirePointReadSlot(repositoryId);
+    expect(release).not.toBeNull();
+    release!();
+  });
 });
 
 describe('re-evaluation under the lock', () => {
@@ -480,6 +516,25 @@ describe('re-evaluation under the lock', () => {
 });
 
 describe('execution', () => {
+  it('runs no helper and skips prune when the approved set is empty', async () => {
+    const { repositoryId, point, fake } = seedNoopPlan();
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(fake.calls).toEqual([]);
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'succeeded', errorClass: null });
+    const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
+    expect(run).toMatchObject({
+      forgetState: 'complete',
+      pruneState: 'skipped',
+      forgottenPointIds: [],
+      remainingPointIds: [],
+    });
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(point.id)).toBe(false);
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId)).toBeNull();
+  });
+
   it('forgets the approved snapshot, marks it, then prunes and succeeds', async () => {
     const { repositoryId, oldPoint, recentPoint, fake } = seedPlan();
     const result = await admit(currentDigest());
@@ -498,6 +553,28 @@ describe('execution', () => {
     // New reads are allowed again once the run settled.
     expect(pointContents.acquirePointReadSlot(repositoryId)).not.toBeNull();
     pointContents.resetPointReadSlotsForTests();
+  });
+
+  it('marks removals from a snapshot listing larger than 64 KiB and still succeeds', async () => {
+    const { oldPoint, fake } = seedPlan();
+    for (let index = 0; index < 1_200; index += 1) {
+      fake.present.add(`decoy-${index}-${'x'.repeat(40)}`);
+    }
+    const listingBytes = Buffer.byteLength(JSON.stringify(
+      [...fake.present].map((id) => ({ id, short_id: id.slice(0, 8) })),
+    ));
+    expect(listingBytes).toBeGreaterThan(64 * 1024);
+
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'succeeded', errorClass: null });
+    expect(fake.calls).toEqual(['forget', 'read', 'prune']);
+    const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
+    expect(run).toMatchObject({ forgetState: 'complete', pruneState: 'succeeded' });
+    expect(run?.forgottenPointIds).toEqual([oldPoint.id]);
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
   });
 
   it('ends partial and never prunes when an approved snapshot remains', async () => {
@@ -722,6 +799,81 @@ describe('execution', () => {
   });
 });
 
+describe('verification of a retired point', () => {
+  function retire(point: RecoveryPoint, repositoryId: string, storageKey: string): void {
+    const operation = operations.RecoveryOperationStore.getInstance().start({
+      idempotencyKey: `retire-${point.id}`,
+      kind: 'create_point',
+      storageId: point.storageId,
+      actor: 'admin',
+      transport: 'local',
+      requestDigest: 'd'.repeat(64),
+    }).operation;
+    pointsModule.RecoveryPointStore.getInstance().markForgotten([{
+      pointId: point.id,
+      snapshotId: point.snapshotId as string,
+      repositoryId,
+      storageKey,
+    }], operation.id);
+  }
+
+  function verify(pointId: string, idempotencyKey: string) {
+    return runnerModule.RecoveryEngineService.getInstance(1).admitVerify({
+      nodeId: 1,
+      pointId,
+      actor: 'admin',
+      idempotencyKey,
+      requestDigest: runnerModule.sha256Digest(['verify_point', pointId, 'engine_check_metadata']),
+      transport: 'local',
+      method: 'engine_check_metadata',
+      authorize: () => true,
+    });
+  }
+
+  async function fakeDockerForDependents(): Promise<void> {
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
+      info: async () => ({ ID: 'engine-retention-verify' }),
+      listContainers: async () => [],
+      listVolumes: async () => ({ Volumes: [] }),
+      getVolume: () => ({
+        inspect: async () => { throw Object.assign(new Error('no such volume'), { statusCode: 404 }); },
+      }),
+    } as never);
+  }
+
+  it('refuses a fresh verify for a point whose snapshot was forgotten', async () => {
+    const { oldPoint, repositoryId, storageKey } = seedPlan();
+    retire(oldPoint, repositoryId, storageKey);
+    await fakeDockerForDependents();
+
+    await expect(verify(oldPoint.id, 'verify-fresh')).rejects.toMatchObject({
+      errorClass: 'invalid_request',
+      reason: 'point_not_readable',
+    });
+  });
+
+  it('replays an operation that was admitted before the point was retired', async () => {
+    const { oldPoint, repositoryId, storageKey } = seedPlan();
+    const key = 'verify-replay';
+    const replay = operations.RecoveryOperationStore.getInstance().start({
+      idempotencyKey: key,
+      kind: 'verify_point',
+      storageId: oldPoint.storageId,
+      pointId: oldPoint.id,
+      actor: 'admin',
+      transport: 'local',
+      requestDigest: runnerModule.sha256Digest(['verify_point', oldPoint.id, 'engine_check_metadata']),
+    }).operation;
+    retire(oldPoint, repositoryId, storageKey);
+    await fakeDockerForDependents();
+
+    const result = await verify(oldPoint.id, key);
+    expect(result.replayed).toBe(true);
+    expect(result.operation.id).toBe(replay.id);
+  });
+});
+
 describe('restart', () => {
   it('keeps a stale retention repository lock and marks its run interrupted, while other kinds are released', () => {
     const { repository } = seedRepository();
@@ -824,5 +976,38 @@ describe('route', () => {
 
     await engine.whenIdleForTests();
     expect(fake.calls).toContain('prune');
+  });
+
+  it('holds retention operation reads and cancellation to global system settings', async () => {
+    const bcrypt = (await import('bcrypt')).default;
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const db = DatabaseService.getInstance();
+    const nodeId = db.getDefaultNode()!.id!;
+    const hash = await bcrypt.hash('x', 1);
+    db.addUser({ username: 'retention-auth-viewer', password_hash: hash, role: 'viewer' });
+    const nodeAdminId = db.addUser({ username: 'retention-auth-node-admin', password_hash: hash, role: 'viewer' });
+    db.addRoleAssignment({ user_id: nodeAdminId, role: 'node-admin', resource_type: 'node', resource_id: String(nodeId) });
+    const viewer = `Bearer ${jwt.sign({ username: 'retention-auth-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const nodeAdmin = `Bearer ${jwt.sign({ username: 'retention-auth-node-admin' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const store = operations.RecoveryOperationStore.getInstance();
+
+    for (const transport of ['local', 'node_proxy', 'pilot_tunnel'] as const) {
+      const operation = store.start({
+        idempotencyKey: `retention-auth-${transport}`,
+        kind: 'retention_prune',
+        actor: 'admin',
+        transport,
+        requestDigest: 'c'.repeat(64),
+      }).operation;
+
+      // A Viewer may not read the operation or its maintenance evidence.
+      expect((await request(app).get(`/api/recovery/operations/${operation.id}`).set('Authorization', viewer)).status).toBe(403);
+      // A Node Admin has no repository-administration authority here either.
+      expect((await request(app).get(`/api/recovery/operations/${operation.id}`).set('Authorization', nodeAdmin)).status).toBe(403);
+      expect((await request(app).post(`/api/recovery/operations/${operation.id}/cancel`).set('Authorization', nodeAdmin)).status).toBe(403);
+      // The global administrator is allowed to read and cancel.
+      expect((await request(app).get(`/api/recovery/operations/${operation.id}`).set('Authorization', authHeader)).status).toBe(200);
+      expect((await request(app).post(`/api/recovery/operations/${operation.id}/cancel`).set('Authorization', authHeader)).status).toBe(202);
+    }
   });
 });
