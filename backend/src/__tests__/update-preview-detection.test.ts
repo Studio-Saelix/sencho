@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     labels: vi.fn(),
     compare: vi.fn(),
     inspect: vi.fn(),
+    tags: vi.fn(),
 }));
 
 vi.mock('../services/NodeRegistry', () => ({
@@ -58,7 +59,7 @@ vi.mock('../services/registry-api', async (importOriginal) => {
     return {
         ...actual,
         compareLocalToRemoteTagDetailed: mocks.compare,
-        listRegistryTagsResult: vi.fn().mockResolvedValue({ ok: true, tags: [] }),
+        listRegistryTagsResult: mocks.tags,
         selectLocalRepoDigests: () => [DIGEST_LOCAL],
         configIdForLocalBuild: () => null,
     };
@@ -81,6 +82,7 @@ beforeEach(() => {
     vi.clearAllMocks();
     mocks.inspect.mockResolvedValue({ RepoDigests: [`shared@${DIGEST_LOCAL}`], Os: 'linux', Architecture: 'amd64' });
     mocks.compare.mockResolvedValue({ kind: 'update', primaryDigest: DIGEST_REMOTE });
+    mocks.tags.mockResolvedValue({ ok: true, tags: [] });
     mocks.images.mockResolvedValue([
         { service: 'web', image: 'shared:latest' },
         { service: 'worker', image: 'shared:latest' },
@@ -202,5 +204,347 @@ describe('UpdatePreviewService.getPreview with detection labels', () => {
         const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
         expect(preview.summary.has_update).toBe(false);
         expect(isAuthoritativeNegativePreview(preview)).toBe(false);
+    });
+});
+
+describe('UpdatePreviewService.getPreview image redaction', () => {
+    function capturePreviewWarnings() {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const loggedArgs = () => warn.mock.calls.flatMap(args => args.map(arg => String(arg)));
+        const logged = () => loggedArgs().join('\n');
+        const previewWarn = () => warn.mock.calls.find(args => String(args[0]).includes('[UpdatePreview]'));
+        return { logged, loggedArgs, previewWarn, restore: () => warn.mockRestore() };
+    }
+
+    function stringsDeep(value: unknown): string[] {
+        if (typeof value === 'string') return [value];
+        if (Array.isArray(value)) return value.flatMap(stringsDeep);
+        if (value !== null && typeof value === 'object') {
+            return Object.values(value as Record<string, unknown>).flatMap(stringsDeep);
+        }
+        return [];
+    }
+
+    it('redacts the authored credential from the inspect warning and every preview field', async () => {
+        const image = 'user:pw@registry.example.com/app:latest';
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.inspect.mockRejectedValue(new Error(
+            '(HTTP code 400) unexpected - invalid reference format: repository name (pw) must be lowercase ',
+        ));
+        const logs = capturePreviewWarnings();
+        try {
+            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+            const warning = logs.previewWarn();
+            expect(warning).toBeDefined();
+            expect(warning?.[1]).toBe('[redacted]@registry.example.com/app:latest');
+            expect(String(warning?.[2])).not.toContain('pw@registry');
+            expect(String(warning?.[2])).not.toContain('(pw)');
+            expect(String(warning?.[2])).toContain('must be lowercase');
+            expect(logs.logged()).not.toContain(image);
+            expect(logs.logged()).not.toContain('user:pw');
+
+            expect(preview.images[0].image).toBe('[redacted]@registry.example.com/app:latest');
+            expect(preview.summary.primary_image).toBe('[redacted]@registry.example.com/app:latest');
+            expect(preview.rollback_target).toBe('registry.example.com/app:latest');
+            // The authored credential must not survive as a parsed tag either.
+            expect(preview.images[0].current_tag).toBe('latest');
+            expect(preview.summary.current_tag).toBe('latest');
+            expect(JSON.stringify(preview)).not.toContain('user:pw');
+            // The failure reason survives the redaction.
+            expect(preview.images[0].check_error).toBe('Failed to inspect local image');
+            expect(preview.images[0].digest_error).toBe('Failed to inspect local image');
+        } finally {
+            logs.restore();
+        }
+    });
+
+    it.each([
+        {
+            name: 'a query token with an at-sign',
+            image: 'registry.example.com/app:latest?token=prefix@SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'token=prefix'],
+        },
+        {
+            name: 'a fragment token',
+            image: 'registry.example.com/app:latest#SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE'],
+        },
+        {
+            name: 'userinfo plus a query token with an at-sign',
+            image: 'user:pw@registry.example.com/app:latest?token=prefix@SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'pw@registry', 'user:pw'],
+        },
+        {
+            name: 'an encoded query delimiter plus an encoded at-sign',
+            image: 'registry.example.com/app:latest%3Ftoken=prefix%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%3F', '%40', 'token='],
+        },
+        {
+            name: 'an encoded fragment',
+            image: 'registry.example.com/app:latest%23synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%23'],
+        },
+        {
+            name: 'an encoded whitespace token assignment',
+            image: 'registry.example.com/app:latest%20token=prefix%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%20', 'token='],
+        },
+        {
+            name: 'userinfo plus an encoded query delimiter and at-sign',
+            image: 'user:pw@registry.example.com/app:latest%3Ftoken=prefix%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', 'pw@registry', 'user:pw', '%3F'],
+        },
+        {
+            name: 'an encoded at-sign in the reference path',
+            image: 'registry.example.com/app%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%40'],
+        },
+        {
+            name: 'an encoded colon in the reference path',
+            image: 'registry.example.com/app%3A1.2.3',
+            forbidden: ['%3A', '1.2.3'],
+        },
+        {
+            name: 'an encoded hash in the reference path',
+            image: 'registry.example.com/app%23synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', '%23'],
+        },
+        {
+            name: 'userinfo plus an encoded delimiter in the reference path',
+            image: 'user:pw@registry.example.com/app%40synthetic_suffix_value',
+            forbidden: ['synthetic_suffix_value', 'pw@registry', 'user:pw', '%40'],
+        },
+        {
+            name: 'a non-digit registry port',
+            image: 'registry.example.com:notaport/app:1.2.3',
+            forbidden: ['notaport'],
+        },
+        {
+            name: 'a whitespace-separated token assignment',
+            image: 'registry.example.com/app:latest token=SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE', 'token='],
+        },
+        {
+            name: 'a plain query-only token',
+            image: 'registry.example.com/app:latest?token=FAKE_QG_DELTA_TOKEN',
+            forbidden: ['FAKE_QG_DELTA_TOKEN'],
+        },
+        {
+            name: 'a fragment-only value whose caught error would echo the reference',
+            image: 'registry.example.com/app:latest#SYNTHETIC_SUFFIX_VALUE',
+            forbidden: ['SYNTHETIC_SUFFIX_VALUE'],
+            echo: true,
+        },
+    ])('rejects $name to the fixed sentinel', async ({ image, forbidden, echo }) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        if (echo) mocks.inspect.mockRejectedValue(new Error(`No such image: ${image}`));
+        const logs = capturePreviewWarnings();
+        try {
+            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+            // A malformed value never reaches Docker, so no caught error can
+            // echo the suffix and the warning carries no authored reference.
+            expect(mocks.inspect).not.toHaveBeenCalled();
+            expect(logs.loggedArgs()).toEqual([
+                '[UpdatePreview] local image inspect failed: image reference is not valid',
+            ]);
+            for (const arg of logs.loggedArgs()) {
+                for (const fragment of forbidden) expect(arg).not.toContain(fragment);
+            }
+
+            expect(preview.images[0].image).toBe('[invalid image reference]');
+            expect(preview.summary.primary_image).toBe('[invalid image reference]');
+            expect(preview.images[0].current_tag).toBe('unknown');
+            expect(preview.summary.current_tag).toBe('unknown');
+            expect(preview.rollback_target).toBeNull();
+            expect(preview.images[0].check_status).toBe('not_checkable');
+            for (const text of stringsDeep(preview)) {
+                for (const fragment of forbidden) expect(text).not.toContain(fragment);
+            }
+        } finally {
+            logs.restore();
+        }
+    });
+
+    it.each([
+        {
+            name: 'a percent-encoded credential',
+            image: 'user:Ab%2fSuperSecret:x@registry.example.com/app:latest',
+            error: 'invalid reference format: repository name (SuperSecret) must be lowercase',
+            secret: 'SuperSecret',
+            forbidden: ['SuperSecret', '%2f'],
+            imageField: '[redacted]@registry.example.com/app:latest',
+            rollback: 'registry.example.com/app:latest',
+        },
+        {
+            name: 'a Docker Hub normalized credential',
+            image: 'user:Ab%2fPass:x@docker.io/library/app:latest',
+            error: 'invalid reference format: repository name (library/Pass) must be lowercase',
+            secret: 'Pass',
+            forbidden: ['Pass', '%2f'],
+            imageField: '[redacted]@docker.io/library/app:latest',
+            rollback: 'app:latest',
+        },
+        {
+            name: 'a repository name quoted by the daemon',
+            image: 'user:Ab/cD+eF9xyz=:x@registry.example.com/app:latest',
+            error: '(HTTP code 400) unexpected - invalid reference format: repository name (cD+eF9xyz=) must be lowercase ',
+            secret: 'cD+eF9xyz=',
+            forbidden: ['cD+eF9xyz=', 'eF9xyz'],
+            imageField: '[redacted]@registry.example.com/app:latest',
+            rollback: 'registry.example.com/app:latest',
+        },
+    ])('redacts Docker\'s rewritten spelling for $name', async ({ image, error, secret, forbidden, imageField, rollback }) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.inspect.mockRejectedValue(new Error(error));
+        const logs = capturePreviewWarnings();
+        try {
+            const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+            const warning = logs.previewWarn();
+            expect(warning).toBeDefined();
+            for (const text of [logs.logged(), String(warning?.[1]), String(warning?.[2])]) {
+                expect(text).not.toContain(secret);
+                for (const fragment of forbidden) expect(text).not.toContain(fragment);
+            }
+            expect(String(warning?.[1])).toContain(imageField);
+            expect(String(warning?.[2])).toContain('must be lowercase');
+            expect(preview.images[0].image).toBe(imageField);
+            expect(preview.summary.primary_image).toBe(imageField);
+            expect(preview.rollback_target).toBe(rollback);
+            expect(preview.images[0].check_error).toBe('Failed to inspect local image');
+        } finally {
+            logs.restore();
+        }
+    });
+
+    it('leaves a credential-free reference intact', async () => {
+        const image = 'registry.example.com/team/app:1.2.3';
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+    });
+
+    it('leaves a digest-pinned reference intact', async () => {
+        const image = `ghcr.io/team/app:1.2.3@sha256:${'a'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+    });
+
+    // The free-text scrubber reads "secret:1.2.3" as a keyword secret, so a
+    // repository with that name must never reach it on the parsing or response
+    // path.
+    it.each([
+        ['secret', 'registry.example.com/team/secret:1.2.3'],
+        ['password', 'registry.example.com/team/password:1.2.3'],
+        ['token', 'registry.example.com/team/token:1.2.3'],
+    ])('keeps a keyword-named %s repository intact and detects the higher tag', async (_name, image) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
+        expect(preview.summary.next_tag).toBe('1.2.4');
+    });
+
+    it('keeps a digest-pinned keyword-named reference intact', async () => {
+        const image = `registry.example.com/team/token:1.2.3@sha256:${'b'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+    });
+
+    // A single dotted or `localhost` component is a Docker Hub repository
+    // name, not a registry; only a following path makes it a registry.
+    it.each([
+        ['a dotted short name', 'my.app:1.2.3'],
+        ['an underscored short name', 'my.app_name:1.2.3'],
+        ['bare localhost', 'localhost:1.2.3'],
+        ['localhost as a registry path', 'localhost/app:1.2.3'],
+    ])('keeps %s intact and detects the higher tag', async (_name, image) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
+        expect(preview.summary.next_tag).toBe('1.2.4');
+    });
+
+    it('keeps a digest-pinned short name intact', async () => {
+        const image = `my.app:1.2.3@sha256:${'c'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+    });
+
+    it.each([
+        ['localhost', 'localhost:005000/app:1.2.3'],
+        ['a domain', 'registry.example.com:0005000/team/app:1.2.3'],
+        ['an IPv6 host', '[::1]:0005000/app:1.2.3'],
+    ])('keeps a padded-port registry %s intact and detects the higher tag', async (_name, image) => {
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe(image);
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
+        expect(preview.summary.next_tag).toBe('1.2.4');
+    });
+
+    it('keeps a digest-pinned padded-port reference intact and detects the higher tag', async () => {
+        const image = `[::1]:0005000/app:1.2.3@sha256:${'d'.repeat(64)}`;
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe(image);
+        expect(preview.summary.primary_image).toBe(image);
+        expect(preview.rollback_target).toBe('[::1]:0005000/app:1.2.3');
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.images[0].has_update).toBe(true);
+        expect(preview.summary.has_update).toBe(true);
+    });
+
+    it('removes only the userinfo when the password carries an encoded at-sign', async () => {
+        const image = 'user:pw%40x@registry.example.com/app:1.2.3';
+        mocks.images.mockResolvedValue([{ service: 'web', image }]);
+        mocks.compare.mockResolvedValue({ kind: 'match' });
+        mocks.tags.mockResolvedValue({ ok: true, tags: ['1.2.3', '1.2.4'] });
+        const preview = await UpdatePreviewService.getInstance().getPreview(1, 'stack');
+        expect(preview.images[0].image).toBe('[redacted]@registry.example.com/app:1.2.3');
+        expect(preview.summary.primary_image).toBe('[redacted]@registry.example.com/app:1.2.3');
+        expect(preview.images[0].current_tag).toBe('1.2.3');
+        expect(preview.images[0].next_tag).toBe('1.2.4');
+        expect(preview.rollback_target).toBe('registry.example.com/app:1.2.3');
+        for (const text of stringsDeep(preview)) {
+            expect(text).not.toContain('pw%40x');
+            expect(text).not.toContain('pw@x');
+        }
     });
 });
