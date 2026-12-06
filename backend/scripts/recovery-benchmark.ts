@@ -41,7 +41,7 @@ import type { IntegrityVerification, RecoveryPoint, RecoveryPointHold } from '..
 
 const SIZES = [10, 100, 1_000];
 const STORAGES = 5;
-const VERIFICATIONS_PER_POINT = 8;
+const VERIFICATIONS_PER_POINT = 120;
 const NOW = Date.UTC(2026, 0, 1);
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -119,16 +119,24 @@ function seed(db: Database.Database, pointCount: number): SeedResult {
         pointId, `s${storageIndex}`, kind, pathScope, repositoryId, `snap-${pointId}`,
         capture, `op-${pointId}`, completedAt - 1_000, completedAt,
       );
-      // Many historical rows per point, newest last. Every point but the first
-      // of a storage ends on a mismatch, so the retention plan keeps it and the
-      // biggest cost is the read, not a deletion decision.
-      const results: Array<'verified' | 'mismatch' | 'error'> = [
-        'error', 'mismatch', 'verified', 'error', 'verified', 'mismatch', 'error',
-        index % 100 === 0 ? 'verified' : 'mismatch',
-      ];
+      // One row per repository check: 120 checks per point, newest last. Every
+      // point but the first of a storage ends on a mismatch, so the retention
+      // plan keeps it and the biggest cost is the read, not a deletion decision.
+      const results: Array<'verified' | 'mismatch' | 'error'> = [];
+      for (let n = 0; n < VERIFICATIONS_PER_POINT; n += 1) {
+        if (n === VERIFICATIONS_PER_POINT - 1) {
+          results.push(index % 100 === 0 ? 'verified' : 'mismatch');
+        } else if (n % 7 === 0) {
+          results.push('error');
+        } else if (n % 5 === 0) {
+          results.push('mismatch');
+        } else {
+          results.push('verified');
+        }
+      }
       for (let n = 0; n < VERIFICATIONS_PER_POINT; n += 1) {
         insertVerification.run(
-          `v-${pointId}-${n}`,
+          `v-${pointId}-${String(n).padStart(3, '0')}`,
           pointId,
           results[n],
           NOW - (VERIFICATIONS_PER_POINT - n) * DAY,
@@ -139,6 +147,47 @@ function seed(db: Database.Database, pointCount: number): SeedResult {
   })();
 
   return { pointIds, repositoryId, storageKeys };
+}
+
+function countRows(map: Map<string, IntegrityVerification[]>): number {
+  let rows = 0;
+  for (const value of map.values()) rows += value.length;
+  return rows;
+}
+
+/**
+ * The bytes a `GET /storage/:storageId/points` answer would carry. The new shape
+ * keeps only the latest check per point; the old one carried every row.
+ */
+function serializedPointPayloadBytes(
+  points: readonly RecoveryPoint[],
+  verificationsByPoint: Map<string, IntegrityVerification[]>,
+  latestOnly: boolean,
+): number {
+  const payload = {
+    storage: { id: 's0', kind: 'named_volume', locator: 'data-0', generation: 1, state: 'current' },
+    points: points.map((point) => (latestOnly
+      ? { point, latestVerification: verificationsByPoint.get(point.id)?.[0] ?? null }
+      : { point, verifications: verificationsByPoint.get(point.id) ?? [] })),
+  };
+  return Buffer.byteLength(JSON.stringify(payload));
+}
+
+interface HeapDelta {
+  bytes: number;
+  gcExposed: boolean;
+}
+
+const gc = (globalThis as unknown as { gc?: () => void }).gc;
+
+/** A heap delta after a forced collection when V8 exposes `global.gc()`. */
+function measureHeap(run: () => void): HeapDelta {
+  gc?.();
+  const before = process.memoryUsage().heapUsed;
+  run();
+  gc?.();
+  const after = process.memoryUsage().heapUsed;
+  return { bytes: Math.max(0, after - before), gcExposed: typeof gc === 'function' };
 }
 
 /** The old read exactly as it was: one IN over every point, no bind-limit chunking. */
@@ -330,6 +379,23 @@ async function benchmarkSize(pointCount: number, root: string): Promise<Record<s
     oldSingleStatementError = (error as Error).message;
   }
 
+  // What each answer returns to JavaScript, and what it would serialize.
+  const oldChunked = oldVerificationsForPoints(db, ids);
+  const latestRows = countRows(latest);
+  const oldRows = countRows(oldChunked);
+  const pointRows = db.prepare('SELECT * FROM recovery_points').all() as RecoveryPointRow[];
+  const points = pointRows.map(pointFromRow)
+    .sort((a, b) => (b.startedAt - a.startedAt) || a.id.localeCompare(b.id));
+  const latestPayloadBytes = serializedPointPayloadBytes(points, latest, true);
+  const oldPayloadBytes = serializedPointPayloadBytes(points, oldChunked, false);
+
+  let latestHeld: Map<string, IntegrityVerification[]> | null = null;
+  const latestHeap = measureHeap(() => { latestHeld = readLatestVerifications(db, ids); });
+  void latestHeld;
+  let oldHeld: Map<string, IntegrityVerification[]> | null = null;
+  const oldHeap = measureHeap(() => { oldHeld = oldVerificationsForPoints(db, ids); });
+  void oldHeld;
+
   const planTimes: number[] = [];
   let planSummary: { kept: number; removed: number } | null = null;
   for (let index = 0; index < 10; index += 1) {
@@ -358,9 +424,29 @@ async function benchmarkSize(pointCount: number, root: string): Promise<Record<s
     points: pointCount,
     storages: seedResult.storageKeys.length,
     verificationsSeeded: pointCount * VERIFICATIONS_PER_POINT,
+    checksPerPoint: VERIFICATIONS_PER_POINT,
     filesAfterSeed: afterSeed,
     filesAfterSeedCheckpoint: afterSeedCheckpoint,
     filesAfterLatestRead: afterLatestRead,
+    rowsReturnedToJavaScript: {
+      latest: latestRows,
+      old: oldRows,
+      bound: `latest returns ${latestRows} rows; the old path returns ${oldRows} (${VERIFICATIONS_PER_POINT} checks per point)`,
+    },
+    serializedPointsPayloadBytes: {
+      latest: latestPayloadBytes,
+      old: oldPayloadBytes,
+      saved: oldPayloadBytes - latestPayloadBytes,
+      route: 'GET /api/recovery/storage/{storageId}/points',
+    },
+    heapDeltaBytes: {
+      latest: latestHeap.bytes,
+      old: oldHeap.bytes,
+      gcExposed: latestHeap.gcExposed,
+      note: latestHeap.gcExposed
+        ? 'measured with global.gc() before and after each read'
+        : 'rough figure: run with node --expose-gc for a forced collection',
+    },
     latestReadAvgMs: round(latestTimes.reduce((sum, value) => sum + value, 0) / latestTimes.length),
     oldChunkedReadAvgMs: round(oldChunkedTimes.reduce((sum, value) => sum + value, 0) / oldChunkedTimes.length),
     oldSingleStatementReadAvgMs: oldSingleStatementAvgMs,
@@ -397,11 +483,16 @@ async function benchmarkSize(pointCount: number, root: string): Promise<Record<s
 interface DockerBenchmark {
   skipped: boolean;
   reason?: string;
+  image?: string;
+  resticVersion?: string;
   peakCpuPercent?: number;
   peakMemoryBytes?: number;
-  peakTmpfsUsedBytes?: number;
+  peakTmpfsUsedBytes?: number | null;
   exitCode?: number;
   snapshots?: number;
+  samples?: number;
+  tmpfsMethod?: string;
+  error?: string;
 }
 
 function dockerAvailable(): boolean {
@@ -437,51 +528,84 @@ async function dockerBenchmark(): Promise<DockerBenchmark> {
 
   try {
     run(['volume', 'create', volume]);
-    run(['run', '--rm', '--entrypoint', '/restic', '-e', `RESTIC_PASSWORD=${password}`,
+    const resticVersion = run(['run', '--rm', '--entrypoint', '/restic', image, 'version']).split('\n')[0];
+    // The helper image has a read-only root filesystem, so every run needs the
+    // same writable scratch the helper profile mounts.
+    run(['run', '--rm', '--entrypoint', '/restic', '--tmpfs', '/tmp:rw,size=512m',
+      '-e', `RESTIC_PASSWORD=${password}`,
       '-v', `${volume}:/repo`, '-v', `${dataDir}:/data`, image, 'init', '-r', '/repo']);
     // Several snapshots with different bytes give prune real unreferenced packs.
-    for (let index = 0; index < 12; index += 1) {
-      fs.writeFileSync(path.join(dataDir, `chunk-${index}.bin`), randomBytes(256 * 1024));
-      run(['run', '--rm', '--entrypoint', '/restic', '-e', `RESTIC_PASSWORD=${password}`,
-        '-v', `${volume}:/repo`, '-v', `${dataDir}:/data`, image, 'backup', '/data', '-r', '/repo']);
+    const snapshots = 60;
+    for (let index = 0; index < snapshots; index += 1) {
+      const chunk = `chunk-${index}.bin`;
+      fs.writeFileSync(path.join(dataDir, chunk), randomBytes(4 * 1024 * 1024));
+      run(['run', '--rm', '--entrypoint', '/restic', '--tmpfs', '/tmp:rw,size=512m',
+        '-e', `RESTIC_PASSWORD=${password}`,
+        '-v', `${volume}:/repo`, '-v', `${dataDir}:/data`, image, 'backup', `/data/${chunk}`, '-r', '/repo']);
     }
-    run(['run', '-d', '--name', container, '--entrypoint', '/bin/sh',
-      '--tmpfs', '/tmp:rw,size=1g',
+    // Forget one snapshot, then repack the remaining small packs. The pack
+    // rewrite is the real prune work that uses the helper's tmpfs, so the sample
+    // sees a running helper rather than a few unlinks.
+    run(['run', '--rm', '--entrypoint', '/restic', '--tmpfs', '/tmp:rw,size=1g,mode=1777',
       '-e', `RESTIC_PASSWORD=${password}`,
-      '-v', `${volume}:/repo`, image, '-c', '/restic forget --keep-last 1 -r /repo && /restic prune -r /repo']);
+      '-v', `${volume}:/repo`, image, 'forget', '--keep-last', String(snapshots - 1), '-r', '/repo']);
+    // The distroless helper has no shell, df or du, and the host user cannot
+    // read its /proc/<pid>/root, so tmpfs use is not measurable here. The peak
+    // memory figure below includes the tmpfs charge.
+    const tmpfsMethod = 'not measurable: the helper image is distroless and the host cannot read its /proc/<pid>/root/tmp';
+    run(['run', '-d', '--name', container, '--entrypoint', '/restic',
+      '--tmpfs', '/tmp:rw,size=1g,mode=1777', '--memory', '2g', '--pids-limit', '256',
+      '-e', `RESTIC_PASSWORD=${password}`,
+      '-v', `${volume}:/repo`,
+      image, 'prune', '--repack-smaller-than', '15m', '-r', '/repo']);
 
     let peakCpuPercent = 0;
     let peakMemoryBytes = 0;
-    let peakTmpfsUsedBytes = 0;
+    let samples = 0;
     for (;;) {
-      const running = run(['inspect', '-f', '{{.State.Running}}', container]);
+      let running: string;
+      try {
+        running = run(['inspect', '-f', '{{.State.Running}}', container]);
+      } catch {
+        break;
+      }
       if (running !== 'true') break;
+      let stats: string;
       try {
-        const stats = run(['stats', '--no-stream', '--format', '{{.CPUPerc}}|{{.MemUsage}}', container]);
-        const [cpuText, memText] = stats.split('|');
-        peakCpuPercent = Math.max(peakCpuPercent, Number.parseFloat(cpuText) || 0);
-        const used = parseBytes((memText ?? '').split('/')[0] ?? '');
-        if (used !== null) peakMemoryBytes = Math.max(peakMemoryBytes, used);
-      } catch { /* the container may have exited between inspect and stats */ }
-      try {
-        const df = run(['exec', container, 'df', '-k', '/tmp']);
-        const line = df.split('\n').find((row) => row.trim().endsWith('/tmp'));
-        const kb = line ? Number(line.trim().split(/\s+/)[2]) : NaN;
-        if (Number.isFinite(kb)) peakTmpfsUsedBytes = Math.max(peakTmpfsUsedBytes, kb * 1024);
-      } catch { /* tmpfs read raced the exit */ }
-      await new Promise((resolve) => setTimeout(resolve, 250));
+        stats = run(['stats', '--no-stream', '--format', '{{.CPUPerc}}|{{.MemUsage}}', container]);
+      } catch {
+        // The container exited between inspect and stats.
+        break;
+      }
+      const [cpuText, memText] = stats.split('|');
+      peakCpuPercent = Math.max(peakCpuPercent, Number.parseFloat(cpuText) || 0);
+      const used = parseBytes((memText ?? '').split('/')[0] ?? '');
+      if (used !== null) peakMemoryBytes = Math.max(peakMemoryBytes, used);
+      samples += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const exitCode = Number(run(['wait', container]));
+    let error: string | undefined;
+    if (exitCode !== 0) {
+      try {
+        error = run(['logs', container]).split('\n').filter(Boolean).slice(-4).join(' ').slice(0, 600);
+      } catch { /* the log is best-effort evidence */ }
+    }
     return {
       skipped: false,
+      image,
+      resticVersion,
       peakCpuPercent: round(peakCpuPercent),
       peakMemoryBytes,
-      peakTmpfsUsedBytes,
+      peakTmpfsUsedBytes: null,
       exitCode,
-      snapshots: 12,
+      snapshots,
+      samples,
+      tmpfsMethod,
+      ...(error ? { error } : {}),
     };
   } catch (error) {
-    return { skipped: true, reason: `helper run failed: ${(error as Error).message.split('\n')[0]}` };
+    return { skipped: true, reason: `helper run failed: ${(error as Error).message.split('\n')[0]}`, image };
   } finally {
     try { execFileSync('docker', ['rm', '-f', container], { stdio: 'ignore' }); } catch { /* already gone */ }
     try { execFileSync('docker', ['volume', 'rm', '-f', volume], { stdio: 'ignore' }); } catch { /* already gone */ }
@@ -499,9 +623,19 @@ async function main(): Promise<void> {
   }
 
   const docker = await dockerBenchmark();
+  const conclusion = results.map((result) => {
+    const row = result as {
+      points: number;
+      checksPerPoint: number;
+      rowsReturnedToJavaScript: { latest: number; old: number };
+      serializedPointsPayloadBytes: { latest: number; old: number };
+    };
+    return `${row.points} points: latest returns ${row.rowsReturnedToJavaScript.latest} rows, the old path returns ${row.rowsReturnedToJavaScript.old} (${row.checksPerPoint} checks per point); the point payload is ${row.serializedPointsPayloadBytes.latest} bytes versus ${row.serializedPointsPayloadBytes.old}.`;
+  }).join(' ');
   const output = {
     generatedAt: new Date().toISOString(),
     node: process.version,
+    conclusion,
     sizes: results,
     dockerHelper: docker,
     existingCoverage: [
@@ -510,14 +644,29 @@ async function main(): Promise<void> {
       'backend/src/__tests__/recovery-retention-execute.test.ts (interrupted run and lock rules, no Docker)',
     ],
     newRouteTransportParity: {
-      note: 'The maintenance status and repository check answer the same over every transport; the route reads only the request body and authorization.',
-      local: 'session or API token',
-      directProxy: 'Authorization: Bearer <node_proxy> + x-node-id at the hub',
-      pilot: 'Authorization: Bearer <pilot_tunnel> at the hub',
+      note: 'Both routes answer the same over every transport; they read only the request body and authorization.',
+      routes: {
+        'GET /api/recovery/maintenance': {
+          local: 'session or API token',
+          directProxy: 'Authorization: Bearer <node_proxy> + x-node-id at the hub',
+          pilot: 'Authorization: Bearer <pilot_tunnel> at the hub',
+        },
+        'POST /api/recovery/repository/check': {
+          local: 'session or API token',
+          directProxy: 'Authorization: Bearer <node_proxy> + x-node-id at the hub',
+          pilot: 'Authorization: Bearer <pilot_tunnel> at the hub',
+        },
+      },
       coveredBy: [
         'backend/src/__tests__/recovery-maintenance.test.ts (local, node_proxy and pilot_tunnel)',
-        'backend/src/__tests__/recovery-capability-dispatch.test.ts (route preflight and header echo)',
+        'backend/src/__tests__/recovery-repository-check.test.ts (local, node_proxy and pilot_tunnel)',
+        'backend/src/__tests__/recovery-capability-dispatch.test.ts (repository-check preflight and header echo)',
       ],
+    },
+    maintenanceRemoteGate: {
+      needed: true,
+      reason: 'GET /api/recovery/maintenance has no capability field, so an older node answers a bare 404 over a proxy instead of 409 UPDATE_REQUIRED. The repository check is already gated by repositoryCheck.',
+      nextSlice: 'Add a maintenance-status capability field, or a descriptor version bump, in the remote parity slice. It is left out here so this slice adds no second capability field.',
     },
   };
   process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);

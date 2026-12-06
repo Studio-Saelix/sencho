@@ -7,8 +7,9 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
+import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -167,6 +168,21 @@ describe('POST /api/recovery/repository/check', () => {
     store.finish(holder.id, { state: 'succeeded' });
     const retried = await post({ idempotencyKey: key });
     expect(retried.status).toBe(202);
+  });
+
+  it.each(['local', 'node_proxy', 'pilot_tunnel'] as const)('answers the same over a %s transport', async (scope) => {
+    seedRepository();
+    service().markReadyForTests();
+    fakeHelper(() => ({ exitCode: 0, stderrTail: '', aborted: false, killed: false }));
+    const req = request(app)
+      .post('/api/recovery/repository/check')
+      .send({ idempotencyKey: randomUUID() });
+    if (scope === 'local') req.set('Cookie', adminCookie);
+    else req.set('Authorization', `Bearer ${jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' })}`);
+    const res = await req;
+    expect(res.status).toBe(202);
+    expect(res.body.operation).toMatchObject({ kind: 'repository_check', transport: scope });
+    await service().whenIdleForTests();
   });
 
   it('answers 503 repository_unavailable when this node has no active repository', async () => {
