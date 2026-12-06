@@ -93,7 +93,8 @@ export function CommunitySupportCard() {
       aria-live="polite"
       aria-busy={pending}
       data-testid="community-support-card"
-      className="fixed bottom-4 left-4 z-[150] w-[calc(100%-2rem)] max-w-sm max-md:bottom-[calc(var(--sn-mobile-tabbar-h)_+_env(safe-area-inset-bottom)_+_0.75rem)] max-md:left-0 max-md:right-0 max-md:w-full max-md:max-w-none"
+      data-sn-glass="panel"
+      className="fixed bottom-4 right-4 z-40 w-[calc(100%-2rem)] max-w-sm animate-fade-up border border-glass-border border-t-[color:var(--glass-border)] bg-popover/95 !shadow-none ring-1 ring-glass-border backdrop-blur-[10px] backdrop-saturate-[1.15] drop-shadow-xl transition-colors hover:border-t-[color:var(--glass-border)] max-md:bottom-[calc(var(--sn-mobile-tabbar-h)_+_env(safe-area-inset-bottom)_+_0.75rem)] max-md:left-0 max-md:right-0 max-md:w-full max-md:max-w-none"
     >
       <div className="p-5">
         <div className="flex items-start justify-between gap-3">

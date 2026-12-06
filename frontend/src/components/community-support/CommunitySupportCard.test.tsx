@@ -213,6 +213,40 @@ describe('CommunitySupportCard visibility matrix', () => {
     expect(shownCalls).toHaveLength(1);
   });
 
+  it('uses the bottom-right floating glass family, z-40 and entrance motion', async () => {
+    renderCard({ initial: activeState() });
+    const region = await screen.findByRole('region', { name: 'Support Sencho' });
+
+    expect(region).toHaveClass('bottom-4');
+    expect(region).toHaveClass('right-4');
+    expect(region).not.toHaveClass('left-4');
+    expect(region).toHaveClass('z-40');
+    const zClasses = region.className.split(/\s+/).filter((token) => token.startsWith('z-'));
+    expect(zClasses).toEqual(['z-40']);
+    expect(Number(zClasses[0].slice(2))).toBeLessThanOrEqual(50);
+
+    expect(region).toHaveClass('bg-popover/95');
+    expect(region).toHaveClass('backdrop-blur-[10px]');
+    expect(region).toHaveClass('backdrop-saturate-[1.15]');
+    expect(region).toHaveClass('border');
+    expect(region).toHaveClass('border-glass-border');
+    expect(region).toHaveClass('border-t-[color:var(--glass-border)]');
+    expect(region).toHaveClass('hover:border-t-[color:var(--glass-border)]');
+    expect(region).not.toHaveClass('border-t-card-border-top');
+    expect(region).toHaveClass('ring-1');
+    expect(region).toHaveClass('ring-glass-border');
+    expect(region).toHaveClass('drop-shadow-xl');
+    expect(region).toHaveClass('!shadow-none');
+    expect(region).toHaveClass('animate-fade-up');
+    expect(region).toHaveAttribute('data-sn-glass', 'panel');
+    expect(region).not.toHaveClass('bg-card');
+
+    expect(region).toHaveClass('max-md:left-0');
+    expect(region).toHaveClass('max-md:right-0');
+    expect(region).toHaveClass('max-md:w-full');
+    expect(region).toHaveClass('max-md:max-w-none');
+  });
+
   it('stays visible while the reserved prompt is active', async () => {
     renderCard({ initial: activeState() });
 
