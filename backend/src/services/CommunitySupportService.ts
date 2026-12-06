@@ -43,6 +43,9 @@ export const COMMUNITY_SUPPORT_NATIVE_EXTENSION: CommunitySupportNativeStarringE
 });
 
 export interface CommunitySupportStateView {
+    /** Owning account id. A browser tab may only apply state for its own
+     *  authenticated account; the field lets the client enforce that. */
+    userId: number;
     campaignId: string;
     enabled: boolean;
     eligible: boolean;
@@ -177,7 +180,7 @@ export class CommunitySupportService {
                 row = this.evaluateEligibility(userId, now) ?? row;
             }
         }
-        return this.buildView(row, now, manual);
+        return this.buildView(userId, row, now, manual);
     }
 
     /**
@@ -293,7 +296,12 @@ export class CommunitySupportService {
         return process.env.SENCHO_COMMUNITY_SUPPORT_DISABLED !== '1';
     }
 
-    private buildView(row: CommunitySupportStateRow | undefined, now: number, manual: boolean): CommunitySupportStateView {
+    private buildView(
+        userId: number,
+        row: CommunitySupportStateRow | undefined,
+        now: number,
+        manual: boolean,
+    ): CommunitySupportStateView {
         const enabled = this.isEnabled();
         const eligible = row?.eligible_at !== null && row?.eligible_at !== undefined;
         const optedOut = row?.status === 'opted_out' || (row?.opted_out_at !== null && row?.opted_out_at !== undefined);
@@ -331,6 +339,7 @@ export class CommunitySupportService {
         );
 
         return {
+            userId,
             campaignId: row?.campaign_id ?? COMMUNITY_SUPPORT_CAMPAIGN_ID,
             enabled,
             eligible,

@@ -42,6 +42,7 @@ class FakeBroadcastChannel {
 function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
   const now = Date.now();
   return {
+    userId: 7,
     campaignId: 'community-support-2026',
     eligible: true,
     eligibleAt: now - 1000,
@@ -168,7 +169,7 @@ describe('CommunitySupportProvider account loading', () => {
 
     await waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(1), { timeout: 2000 });
     const [endpoint, options] = mockedFetch.mock.calls[0];
-    expect(endpoint).toBe('/community-support/state');
+    expect(endpoint).toBe('/community-support/state?expectedUserId=7');
     expect(options).toMatchObject({ localOnly: true });
   });
 
@@ -187,7 +188,7 @@ describe('CommunitySupportProvider display reservation', () => {
     let shownCalls = 0;
     mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
       const method = (options?.method ?? 'GET').toUpperCase();
-      if (method === 'GET' && endpoint === '/community-support/state') return json(makeState());
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) return json(makeState());
       if (method === 'POST' && endpoint === '/community-support/shown') {
         shownCalls += 1;
         return json({ ok: true, state: activeState({ revision: 2 }) });
@@ -212,7 +213,7 @@ describe('CommunitySupportProvider display reservation', () => {
     let shownCalls = 0;
     mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
       const method = (options?.method ?? 'GET').toUpperCase();
-      if (method === 'GET' && endpoint === '/community-support/state') return json(activeState());
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) return json(activeState());
       if (method === 'POST' && endpoint === '/community-support/shown') shownCalls += 1;
       return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
     });
@@ -242,7 +243,7 @@ describe('CommunitySupportProvider mutations', () => {
     let getCalls = 0;
     mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
       const method = (options?.method ?? 'GET').toUpperCase();
-      if (method === 'GET' && endpoint === '/community-support/state') {
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
         getCalls += 1;
         return json(getCalls === 1 ? activeState() : optedOutState());
       }
@@ -285,10 +286,10 @@ describe('CommunitySupportProvider mutations', () => {
   it('switches accounts cleanly, ignores the old response and tags new mutations', async () => {
     let oldResolve: (response: Response) => void = () => {};
     let getCalls = 0;
-    const user8State = optedOutState({ revision: 9 });
+    const user8State = optedOutState({ revision: 9, userId: 8 });
     mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
       const method = (options?.method ?? 'GET').toUpperCase();
-      if (method === 'GET' && endpoint === '/community-support/state') {
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
         getCalls += 1;
         if (getCalls === 1) {
           return new Promise<Response>((resolve) => {
@@ -330,13 +331,58 @@ describe('CommunitySupportProvider mutations', () => {
     expect(JSON.parse(String(optOutCall?.[1]?.body))).toEqual({ expectedUserId: 8 });
   });
 
-  it('refetches after a 409 identity change without writing the stale response', async () => {
+  it('never installs account B state under A after a 409 state read', async () => {
+    const reconcile = vi.fn();
+    window.addEventListener('sencho:session-reconcile', reconcile);
     let getCalls = 0;
+    const stateB = activeState({ userId: 8, revision: 5, promptId: 'b-prompt' });
     mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
       const method = (options?.method ?? 'GET').toUpperCase();
-      if (method === 'GET' && endpoint === '/community-support/state') {
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
         getCalls += 1;
-        return json(getCalls === 1 ? makeState() : optedOutState({ revision: 6 }));
+        // React still shows A; the cookie now belongs to B.
+        if (endpoint.includes('expectedUserId=7')) {
+          return json({ error: 'IDENTITY_CHANGED', code: 'IDENTITY_CHANGED' }, 409);
+        }
+        return json(stateB);
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    const { result, rerender } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.state).toBeNull();
+    expect(getCalls).toBe(1);
+    expect(reconcile).toHaveBeenCalled();
+
+    // No retry under the stale account.
+    await act(async () => { await Promise.resolve(); });
+    expect(getCalls).toBe(1);
+
+    auth.userId = 8;
+    rerender();
+
+    await waitFor(() => expect(result.current.state?.userId).toBe(8));
+    expect(result.current.state?.promptId).toBe('b-prompt');
+    expect(getCalls).toBe(2);
+    const lastStateCall = mockedFetch.mock.calls
+      .filter(([endpoint]) => String(endpoint).startsWith('/community-support/state'))
+      .at(-1);
+    expect(String(lastStateCall?.[0])).toContain('expectedUserId=8');
+    window.removeEventListener('sencho:session-reconcile', reconcile);
+  });
+
+  it('does not refresh under the stale account after a mutation 409', async () => {
+    const reconcile = vi.fn();
+    window.addEventListener('sencho:session-reconcile', reconcile);
+    let getCalls = 0;
+    const stateB = optedOutState({ userId: 8, revision: 6 });
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
+        getCalls += 1;
+        return json(endpoint.includes('expectedUserId=7') ? makeState() : stateB);
       }
       if (method === 'POST' && endpoint === '/community-support/opt-out') {
         return json({ error: 'IDENTITY_CHANGED', code: 'IDENTITY_CHANGED' }, 409);
@@ -344,16 +390,23 @@ describe('CommunitySupportProvider mutations', () => {
       return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
     });
 
-    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    const { result, rerender } = renderHook(() => useCommunitySupport(), { wrapper });
     await waitFor(() => expect(result.current.loading).toBe(false));
 
     await act(async () => {
       await result.current.optOut();
     });
 
+    expect(result.current.state).toBeNull();
+    expect(getCalls).toBe(1);
+    expect(reconcile).toHaveBeenCalled();
+
+    auth.userId = 8;
+    rerender();
     await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
     expect(result.current.state?.revision).toBe(6);
     expect(getCalls).toBe(2);
+    window.removeEventListener('sencho:session-reconcile', reconcile);
   });
 });
 
@@ -390,7 +443,7 @@ describe('CommunitySupportProvider cross-tab sync', () => {
   it('refreshes once on window focus when the state may be stale', async () => {
     let getCalls = 0;
     mockedFetch.mockImplementation((endpoint: string) => {
-      if (endpoint === '/community-support/state') {
+      if (endpoint.startsWith('/community-support/state')) {
         getCalls += 1;
         return json(getCalls === 1 ? suppressedState() : optedOutState({ revision: 5 }));
       }
@@ -411,7 +464,7 @@ describe('CommunitySupportProvider cross-tab sync', () => {
   it('refreshes once on visibilitychange to visible when the state may be stale', async () => {
     let getCalls = 0;
     mockedFetch.mockImplementation((endpoint: string) => {
-      if (endpoint === '/community-support/state') {
+      if (endpoint.startsWith('/community-support/state')) {
         getCalls += 1;
         return json(getCalls === 1 ? suppressedState() : optedOutState({ revision: 5 }));
       }

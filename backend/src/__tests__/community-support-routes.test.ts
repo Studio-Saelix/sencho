@@ -120,6 +120,7 @@ describe('session ownership and browser-only surface', () => {
         expect(shown.promptCount).toBe(1);
         const res = await request(app).get('/api/community-support/state').set(auth(tokenA)).expect(200);
         const body = res.body as Record<string, unknown>;
+        expect(body.userId).toBe(userA);
         expect(body.repositoryUrl).toBe('https://github.com/Studio-Saelix/sencho');
         expect(body.eligible).toBe(true);
         expect(body.promptCount).toBe(1);
@@ -322,6 +323,35 @@ describe('durable preferences and guards', () => {
             .send({ expectedUserId: userA + 1 })
             .expect(409);
         expect((await request(app).get('/api/community-support/state').set(auth(tokenA))).body.promptCount).toBe(1);
+    });
+
+    it('refuses a state read whose expectedUserId does not match the session', async () => {
+        recordMilestones(userA);
+        await show(tokenA);
+
+        const mismatch = await request(app)
+            .get('/api/community-support/state')
+            .query({ expectedUserId: userA + 1 })
+            .set(auth(tokenA))
+            .expect(409);
+        expect(mismatch.body.error).toBe('IDENTITY_CHANGED');
+        expect(mismatch.body).not.toHaveProperty('promptId');
+        expect(mismatch.body).not.toHaveProperty('eligible');
+
+        const own = await request(app)
+            .get('/api/community-support/state')
+            .query({ expectedUserId: userA })
+            .set(auth(tokenA))
+            .expect(200);
+        expect(own.body.userId).toBe(userA);
+        expect(own.body.promptActive).toBe(true);
+
+        // The manual Settings read accepts the same guard.
+        await request(app)
+            .get('/api/community-support/state?manual=1')
+            .query({ expectedUserId: userA + 1 })
+            .set(auth(tokenA))
+            .expect(409);
     });
 
     it('manual opens never change prompt identity, suppression or opt-out', async () => {

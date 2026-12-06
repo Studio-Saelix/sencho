@@ -19,7 +19,6 @@ export function CommunitySupportCard() {
   const { panelState } = useDeployFeedback();
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
-  const reserveRequestedRef = useRef<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
 
   // Never interrupt a deploy, recovery or failed operation with a support card.
@@ -28,19 +27,24 @@ export function CommunitySupportCard() {
       || panelState.status === 'streaming'
       || panelState.status === 'failed');
 
-  const visible = !operationSuppressed && error === null && shouldShowCommunitySupportCard(state);
+  // A state can be due before it owns a prompt id (slow /shown). The card is
+  // only actionable once the reservation returned an id, so it stays hidden
+  // until then and there are no dismissal controls to lose an intent on.
+  const due = shouldShowCommunitySupportCard(state);
+  const visible = !operationSuppressed
+    && error === null
+    && due
+    && state?.promptId !== null
+    && state?.promptId !== undefined;
   const repositoryUrl = state?.repositoryUrl ?? COMMUNITY_SUPPORT_REPOSITORY_URL;
 
   useEffect(() => {
-    if (!visible || !state) return;
+    if (!due || !state) return;
     if (state.promptActive || state.promptId !== null) return;
-    const key = `${state.campaignId}:${state.eligibleAt ?? 'null'}:${state.promptCount}`;
-    if (reserveRequestedRef.current === key) return;
-    reserveRequestedRef.current = key;
-    // One reservation for this due display; the provider also guards repeated
-    // calls, and the backend keeps it atomic across mounts and tabs.
+    // One reservation per due state; the provider dedupes and the backend
+    // keeps it atomic across mounts and tabs.
     void reserveDisplay();
-  }, [visible, state, reserveDisplay]);
+  }, [due, state, reserveDisplay]);
 
   const runAction = useCallback(async (action: () => Promise<unknown>) => {
     if (pendingRef.current) return;

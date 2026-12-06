@@ -24,6 +24,7 @@ const DAY = 24 * 60 * 60 * 1000;
 function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
   const now = Date.now();
   return {
+    userId: 7,
     campaignId: 'community-support-2026',
     eligible: true,
     eligibleAt: now - 1000,
@@ -71,6 +72,12 @@ describe('communitySupport client', () => {
 
     await fetchCommunitySupportState({ manual: true });
     expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/state?manual=1', { localOnly: true });
+
+    await fetchCommunitySupportState({ expectedUserId: 7 });
+    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/state?expectedUserId=7', { localOnly: true });
+
+    await fetchCommunitySupportState({ manual: true, expectedUserId: 7 });
+    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/state?manual=1&expectedUserId=7', { localOnly: true });
   });
 
   it('reserves a display with the expected account', async () => {
@@ -154,6 +161,16 @@ describe('communitySupport state helpers', () => {
       promptCount: 1,
       displayCount: 1,
     }))).toBe(true);
+    // A sibling session sees promptActive while another operation is in
+    // flight, but the server's due decision stays authoritative.
+    expect(shouldShowCommunitySupportCard(makeState({
+      status: 'active',
+      promptActive: true,
+      promptId: 'p1',
+      promptCount: 1,
+      displayCount: 1,
+      promptDue: false,
+    }))).toBe(false);
     expect(shouldShowCommunitySupportCard(makeState({ enabled: false }))).toBe(false);
     expect(shouldShowCommunitySupportCard(makeState({ eligible: false, promptDue: false }))).toBe(false);
     expect(shouldShowCommunitySupportCard(makeState({ status: 'opted_out', optedOutAt: 1, promptDue: false }))).toBe(false);

@@ -19,6 +19,7 @@ const DAY = 24 * 60 * 60 * 1000;
 function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
   const now = Date.now();
   return {
+    userId: 7,
     campaignId: 'community-support-2026',
     eligible: true,
     eligibleAt: now - 1000,
@@ -51,7 +52,7 @@ function json(body: unknown, status = 200): Promise<Response> {
 function installApi(initial: CommunitySupportState, initialStatus = 200, selfReported?: CommunitySupportState) {
   mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
     const method = (options?.method ?? 'GET').toUpperCase();
-    if (method === 'GET' && endpoint === '/community-support/state') {
+    if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
       return json(initialStatus >= 400 ? { error: 'state unavailable' } : initial, initialStatus);
     }
     if (method === 'POST' && endpoint === '/community-support/self-report') {

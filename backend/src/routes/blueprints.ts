@@ -879,7 +879,11 @@ blueprintsRouter.post('/:id/apply', async (req: Request, res: Response): Promise
         const message = effectiveApproval === 'approved'
             ? messageForConfirmedOutcomes(outcomeSummary)
             : messageForSnapshotFinishedWithStaleApproval(outcomeSummary);
-        if (effectiveApproval === 'approved') markCommunitySupportMilestone(res, 'gitops');
+        // Eligibility follows a genuine completed action, not the approval
+        // gate: an all-failed, all-pending, skipped or zero-action apply is
+        // approved but did not deploy anything. Partial success (ok > 0) still
+        // counts.
+        if (outcomeSummary.ok > 0) markCommunitySupportMilestone(res, 'gitops');
         res.json({
             message,
             blueprintId: id,

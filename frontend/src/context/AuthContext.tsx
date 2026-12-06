@@ -188,8 +188,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAppStatus('notAuthenticated');
       noteIdentityTransition();
     };
+    // A feature that sees a 409 identity conflict asks the shell to re-read
+    // the authenticated account before using the session cookie again.
+    const handleReconcile = () => {
+      void checkAuth();
+    };
     window.addEventListener('sencho-unauthorized', handleUnauthorized);
-    return () => window.removeEventListener('sencho-unauthorized', handleUnauthorized);
+    window.addEventListener('sencho:session-reconcile', handleReconcile);
+    return () => {
+      window.removeEventListener('sencho-unauthorized', handleUnauthorized);
+      window.removeEventListener('sencho:session-reconcile', handleReconcile);
+    };
   }, []);
 
   // Cross-tab identity changes: cookies are not storage events, so a second

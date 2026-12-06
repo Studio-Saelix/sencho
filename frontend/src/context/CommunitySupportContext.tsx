@@ -38,6 +38,8 @@ const CommunitySupportContext = createContext<CommunitySupportContextValue | und
 const BROADCAST_CHANNEL = 'community-support';
 const RESUME_STALE_MS = 30_000;
 const RESUME_DEDUPE_MS = 1_000;
+/** Asks the auth shell to re-read the session after a 409 identity conflict. */
+const SESSION_RECONCILE_EVENT = 'sencho:session-reconcile';
 
 function messageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
@@ -76,6 +78,10 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
   const refreshTokenRef = useRef<object | null>(null);
   const mutationCountByAccountRef = useRef(new Map<number, number>());
   const reserveKeyRef = useRef<string | null>(null);
+  // The state object whose reservation already came back without a prompt id.
+  // A retry waits for a different state, i.e. a state change or the next
+  // refresh, so an unreserved answer cannot spin a tight /shown loop.
+  const reserveUnreservedStateRef = useRef<CommunitySupportState | null>(null);
   const lastSyncAtRef = useRef(0);
   const lastResumeRefreshAtRef = useRef(0);
   const channelRef = useRef<BroadcastChannel | null>(null);
@@ -86,6 +92,9 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
     options: { fromBroadcast?: boolean } = {},
   ): boolean => {
     if (accountRef.current !== account) return false;
+    // A response that names another account (cookie swapped behind React's
+    // back) must never be installed under this one.
+    if (next.userId !== account) return false;
     const current = stateRef.current;
     const accept = current === null
       ? true
@@ -109,6 +118,18 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
     }
   }, []);
 
+  /**
+   * A 409 means the cookie belongs to another account than the one React
+   * shows. Applying that answer (or re-reading under the stale account) would
+   * install the wrong person's campaign, so ask the shell to re-read the
+   * session and wait for the account id to change before reading again.
+   */
+  const reconcileSession = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(SESSION_RECONCILE_EVENT));
+    }
+  }, []);
+
   const refresh = useCallback((options: { manual?: boolean } = {}): Promise<void> => {
     const account = accountRef.current;
     if (account === null) return Promise.resolve();
@@ -121,13 +142,23 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
 
     const run = (async () => {
       try {
-        const next = await fetchCommunitySupportState(options);
+        const next = await fetchCommunitySupportState({ ...options, expectedUserId: account });
         if (!mountedRef.current) return;
         if (seq !== requestSeqRef.current || accountRef.current !== account) return;
         applyState(next, account);
       } catch (err) {
         if (!mountedRef.current) return;
         if (seq !== requestSeqRef.current || accountRef.current !== account) return;
+        if (err instanceof CommunitySupportRequestError && err.status === 409) {
+          // Discard the read and stop acting under the stale account.
+          requestSeqRef.current += 1;
+          stateRef.current = null;
+          setState(null);
+          setStateAccount(account);
+          setError(null);
+          reconcileSession();
+          return;
+        }
         lastSyncAtRef.current = 0;
         setError(messageOf(err, 'Could not load Community Support.'));
       } finally {
@@ -141,7 +172,7 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
 
     refreshInFlightRef.current = run;
     return run;
-  }, [applyState]);
+  }, [applyState, reconcileSession]);
 
   const runMutation = useCallback(async (
     action: (account: number) => Promise<CommunitySupportState>,
@@ -157,7 +188,8 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
     const seq = requestSeqRef.current;
     const mutationCount = mutationCountByAccountRef.current.get(account) ?? 0;
     mutationCountByAccountRef.current.set(account, mutationCount + 1);
-    let refetch = false;
+    let staleRevision = false;
+    let reconcile = false;
 
     try {
       const next = await action(account);
@@ -165,7 +197,7 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
       if (seq !== requestSeqRef.current || accountRef.current !== account) return null;
       const current = stateRef.current;
       if (current && next.revision < current.revision) {
-        refetch = true;
+        staleRevision = true;
         return null;
       }
       const applied = applyState(next, account);
@@ -175,9 +207,13 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
       if (!mountedRef.current) return null;
       if (seq !== requestSeqRef.current || accountRef.current !== account) return null;
       if (err instanceof CommunitySupportRequestError && err.status === 409) {
-        // The cookie now belongs to a different account. Discard this answer
-        // and reconcile against the session's current identity.
-        refetch = true;
+        // The cookie now belongs to a different account. Discard this answer,
+        // stop using the stale identity and let the shell re-read the session.
+        reconcile = true;
+        stateRef.current = null;
+        setState(null);
+        setStateAccount(account);
+        setError(null);
         return null;
       }
       lastSyncAtRef.current = 0;
@@ -188,9 +224,10 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
       if (remaining <= 0) mutationCountByAccountRef.current.delete(account);
       else mutationCountByAccountRef.current.set(account, remaining);
       if (mountedRef.current && accountRef.current === account) setLoading(false);
-      if (refetch && mountedRef.current && accountRef.current === account) void refresh();
+      if (reconcile) reconcileSession();
+      if (staleRevision && mountedRef.current && accountRef.current === account) void refresh();
     }
-  }, [applyState, broadcastState, refresh]);
+  }, [applyState, broadcastState, refresh, reconcileSession]);
 
   const beginAccount = useCallback((account: number | null) => {
     // Invalidate every response captured for the previous account before the
@@ -199,6 +236,7 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
     refreshInFlightRef.current = null;
     refreshTokenRef.current = null;
     reserveKeyRef.current = null;
+    reserveUnreservedStateRef.current = null;
     stateRef.current = null;
     setStateAccount(account);
     lastSyncAtRef.current = 0;
@@ -252,6 +290,10 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
     if (!current || account === null) return current;
     if (current.promptActive || current.promptId !== null) return current;
     if (!current.eligible || current.enabled === false || !current.promptDue) return current;
+    // A prior attempt already came back without a reservation for this exact
+    // state. Wait for a new state (a refresh or a transition) rather than
+    // retrying in a loop.
+    if (reserveUnreservedStateRef.current === current) return current;
 
     const key = `${current.campaignId}:${current.eligibleAt ?? 'null'}:${current.promptCount}`;
     if (reserveKeyRef.current === key) return current;
@@ -261,7 +303,15 @@ export function CommunitySupportProvider({ children }: { children: ReactNode }) 
       (accountIdForRequest) => reserveCommunitySupportPrompt(accountIdForRequest),
       'Could not reserve the Community Support prompt.',
     );
-    if (next === null && stateRef.current === current) reserveKeyRef.current = null;
+    if (next === null || !next.promptId) {
+      // No active prompt id: forget the attempt key so a later eligible state
+      // retries, and pin the answer we already have so this state does not
+      // immediately re-request.
+      reserveKeyRef.current = null;
+      reserveUnreservedStateRef.current = next ?? stateRef.current;
+    } else {
+      reserveUnreservedStateRef.current = null;
+    }
     return next;
   }, [runMutation]);
 

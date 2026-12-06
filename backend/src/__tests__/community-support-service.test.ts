@@ -6,6 +6,9 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
+import http from 'node:http';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import {
     isPotentialCommunitySupportActionPath,
@@ -485,5 +488,117 @@ describe('durable preferences and manual entry', () => {
         const enabled = service.getState(userId, { now });
         expect(enabled.enabled).toBe(true);
         expect(enabled.promptDue).toBe(true);
+    });
+});
+
+describe('in-flight settlement on every terminal path', () => {
+    function lifecycleApp(
+        userId: number,
+        handler: (req: express.Request, res: express.Response) => void | Promise<void>,
+    ): express.Express {
+        const app = express();
+        app.use(express.json());
+        // The authenticated user must exist before the audit middleware runs.
+        app.use('/api', (req, _res, next) => {
+            req.nodeId = 1;
+            req.user = { username: `lifecycle-${userId}`, role: 'viewer', userId } as never;
+            next();
+        });
+        app.use('/api', auditLog);
+        app.post('/api/stacks/:stack/deploy', handler);
+        return app;
+    }
+
+    async function until(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+            if (Date.now() > deadline) throw new Error('condition not met in time');
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+    }
+
+    it('releases once and records once for a normal marked 2xx', async () => {
+        const userId = createUser('lifecycle-normal');
+        const endAction = vi.spyOn(service, 'endAction');
+        const app = lifecycleApp(userId, (_req, res) => {
+            markCommunitySupportMilestone(res, 'deploy');
+            res.json({ ok: true });
+        });
+
+        await request(app).post('/api/stacks/web/deploy').expect(200);
+
+        expect(endAction).toHaveBeenCalledTimes(1);
+        expect(endAction).toHaveBeenCalledWith(userId);
+        expect(service.isActionInFlight(userId)).toBe(false);
+        expect(db.getCommunitySupportActionSummary(userId).total).toBe(1);
+    });
+
+    it('releases once and records nothing for a marked 500', async () => {
+        const userId = createUser('lifecycle-500');
+        const endAction = vi.spyOn(service, 'endAction');
+        const app = lifecycleApp(userId, (_req, res) => {
+            markCommunitySupportMilestone(res, 'deploy');
+            res.status(500).json({ error: 'failed' });
+        });
+
+        await request(app).post('/api/stacks/web/deploy').expect(500);
+
+        expect(endAction).toHaveBeenCalledTimes(1);
+        expect(service.isActionInFlight(userId)).toBe(false);
+        expect(db.getCommunitySupportActionSummary(userId).total).toBe(0);
+    });
+
+    it('does not release while the handler is still running after a raw close', async () => {
+        const userId = createUser('lifecycle-close');
+        let handlerStarted: () => void = () => {};
+        const started = new Promise<void>((resolve) => { handlerStarted = resolve; });
+        let releaseHandler: () => void = () => {};
+        const app = lifecycleApp(userId, async (_req, res) => {
+            handlerStarted();
+            await new Promise<void>((resolve) => { releaseHandler = resolve; });
+            res.json({ ok: true });
+        });
+
+        const server = app.listen(0);
+        await once(server, 'listening');
+        const port = (server.address() as AddressInfo).port;
+        const client = http.request({
+            port,
+            path: '/api/stacks/web/deploy',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+        }, (response) => response.resume());
+        client.on('error', () => {});
+        client.end('{}');
+
+        await started;
+        expect(service.isActionInFlight(userId)).toBe(true);
+        client.destroy();
+
+        // The connection close alone must not settle the running operation.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(service.isActionInFlight(userId)).toBe(true);
+
+        releaseHandler();
+        await until(() => !service.isActionInFlight(userId));
+        expect(db.getCommunitySupportActionSummary(userId).total).toBe(0);
+        server.close();
+    });
+
+    it('settles once when the handler completes a destroyed response', async () => {
+        const userId = createUser('lifecycle-destroyed');
+        const endAction = vi.spyOn(service, 'endAction');
+        const app = lifecycleApp(userId, async (_req, res) => {
+            // Simulate the client having gone away before the handler finished.
+            res.destroy();
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            res.status(500).end();
+        });
+
+        await request(app).post('/api/stacks/web/deploy').catch(() => undefined);
+
+        await until(() => !service.isActionInFlight(userId));
+        expect(endAction).toHaveBeenCalledTimes(1);
+        expect(db.getCommunitySupportActionSummary(userId).total).toBe(0);
     });
 });

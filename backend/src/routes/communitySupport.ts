@@ -28,14 +28,31 @@ function resolveCampaignUser(req: Request, res: Response): number | null {
  * refused before any write, so a stale browser tab cannot act on the session
  * that replaced it.
  */
-function checkExpectedUser(req: Request, res: Response, userId: number): boolean {
-    const raw = (req.body ?? {}) as { expectedUserId?: unknown };
-    if (raw.expectedUserId === undefined) return true;
-    const expected = typeof raw.expectedUserId === 'number'
-        ? raw.expectedUserId
-        : typeof raw.expectedUserId === 'string' && raw.expectedUserId.trim() !== ''
-            ? Number(raw.expectedUserId)
+function parseExpectedUserId(raw: unknown): number {
+    return typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+            ? Number(raw)
             : Number.NaN;
+}
+
+/**
+ * Optional expected-identity assertion. Mutations send it in the body; the
+ * state read sends it in the query, so a GET cannot install a different
+ * account's campaign state after a cookie swap. A mismatching id is refused
+ * before any write and without returning campaign state.
+ */
+function checkExpectedUser(
+    req: Request,
+    res: Response,
+    userId: number,
+    source: 'body' | 'query' = 'body',
+): boolean {
+    const raw = source === 'query'
+        ? (req.query ?? {}).expectedUserId
+        : (req.body ?? {} as { expectedUserId?: unknown }).expectedUserId;
+    if (raw === undefined) return true;
+    const expected = parseExpectedUserId(raw);
     if (!Number.isInteger(expected) || expected !== userId) {
         res.status(409).json({ error: 'IDENTITY_CHANGED' });
         return false;
@@ -51,6 +68,7 @@ function promptIdFromBody(req: Request): string | null {
 function readState(req: Request, res: Response, manual: boolean): void {
     const userId = resolveCampaignUser(req, res);
     if (userId === null) return;
+    if (!checkExpectedUser(req, res, userId, 'query')) return;
     try {
         res.json(CommunitySupportService.getInstance().getState(userId, { manual }));
     } catch (err) {

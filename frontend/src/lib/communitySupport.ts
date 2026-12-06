@@ -25,6 +25,8 @@ export class CommunitySupportRequestError extends Error {
 /** Mirrors the backend campaign state view. A browser open records an outcome
  *  only; nothing in this shape claims a confirmed star or a completion. */
 export interface CommunitySupportState {
+  /** Owning account id. A response for another account is never applied. */
+  userId: number;
   campaignId: string;
   /** False when an operator disables the card on this instance. */
   enabled?: boolean;
@@ -91,13 +93,23 @@ function postJson(endpoint: string, payload: unknown): Promise<Response> {
   });
 }
 
-function stateRequest(options: { manual?: boolean } = {}): string {
-  return `${ENDPOINT}/state${options.manual ? '?manual=1' : ''}`;
+function stateRequest(options: { manual?: boolean; expectedUserId?: number } = {}): string {
+  const params = new URLSearchParams();
+  if (options.manual) params.set('manual', '1');
+  if (options.expectedUserId !== undefined) {
+    params.set('expectedUserId', String(options.expectedUserId));
+  }
+  const query = params.toString();
+  return `${ENDPOINT}/state${query ? `?${query}` : ''}`;
 }
 
-/** Read the campaign state. A manual read is the read-only Settings path. */
+/**
+ * Read the campaign state. A manual read is the read-only Settings path.
+ * `expectedUserId` binds the read to the account React currently shows; the
+ * server answers 409 instead of returning another session's state.
+ */
 export async function fetchCommunitySupportState(
-  options: { manual?: boolean } = {},
+  options: { manual?: boolean; expectedUserId?: number } = {},
 ): Promise<CommunitySupportState> {
   const response = await apiFetch(stateRequest(options), { localOnly: true });
   return readBody<CommunitySupportState>(response, 'Could not load Community Support.');
@@ -170,8 +182,11 @@ export async function recordCommunitySupportRepoOpened(
 
 /**
  * Whether the global card may render. Only a successful, eligible, enabled
- * state with an active or due prompt shows it; suppressed, opted-out,
- * self-reported and exhausted states are silent.
+ * state the server says is prompt-due shows it; suppressed, opted-out,
+ * self-reported and exhausted states are silent. `promptActive` alone is not
+ * enough: while another operation is in flight the server reports an active
+ * prompt with `promptDue: false`, and the card must stay hidden even in a
+ * sibling session.
  */
 export function shouldShowCommunitySupportCard(
   state: CommunitySupportState | null,
@@ -183,7 +198,7 @@ export function shouldShowCommunitySupportCard(
   if (state.status === 'opted_out' || state.optedOutAt !== null) return false;
   if (state.selfReportedAt !== null) return false;
   if (state.suppressionUntil !== null && state.suppressionUntil > now) return false;
-  return state.promptActive || state.promptDue;
+  return state.promptDue;
 }
 
 /** The reminder phase has run out without a self-report or opt-out. */

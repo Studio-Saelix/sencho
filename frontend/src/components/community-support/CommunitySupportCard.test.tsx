@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
 const auth = vi.hoisted(() => ({ userId: 7 }));
@@ -18,6 +18,13 @@ import { CommunitySupportProvider, useCommunitySupport } from '@/context/Communi
 import type { CommunitySupportState } from '@/lib/communitySupport';
 import { CommunitySupportCard } from './CommunitySupportCard';
 import { CommunitySupportSettings } from './CommunitySupportSettings';
+import { shouldShowCommunitySupportCard } from '@/lib/communitySupport';
+/**
+ * Captured from the real backend after a prompt reservation while another
+ * value action is in flight (promptActive true, promptDue false). The owning
+ * `userId` is included because the current state view carries it.
+ */
+import siblingInflightState from './__fixtures__/sibling-inflight-state.json';
 
 const mockedFetch = vi.mocked(apiFetch);
 const REPO_URL = 'https://github.com/Studio-Saelix/sencho';
@@ -50,6 +57,7 @@ class FakeBroadcastChannel {
 function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
   const now = Date.now();
   return {
+    userId: 7,
     campaignId: 'community-support-2026',
     eligible: true,
     eligibleAt: now - 1000,
@@ -131,7 +139,7 @@ interface ApiPlan {
 function installApi(plan: ApiPlan) {
   mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
     const method = (options?.method ?? 'GET').toUpperCase();
-    if (method === 'GET' && endpoint === '/community-support/state') {
+    if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
       if (plan.initialStatus && plan.initialStatus >= 400) {
         return json({ error: 'state unavailable' }, plan.initialStatus);
       }
@@ -470,5 +478,145 @@ describe('CommunitySupportCard accessibility', () => {
     expect(within(region).getByRole('button', { name: 'Dismiss support card' })).toBeInTheDocument();
 
     before.remove();
+  });
+});
+
+describe('CommunitySupportCard server suppression', () => {
+  it('stays hidden for a sibling in-flight state even while a prompt is active', async () => {
+    expect(siblingInflightState.promptDue).toBe(false);
+    expect(siblingInflightState.promptActive).toBe(true);
+    expect(shouldShowCommunitySupportCard(siblingInflightState as unknown as CommunitySupportState)).toBe(false);
+
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
+        return json(siblingInflightState);
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    render(cardTree());
+    await screen.findByText('active:1');
+
+    expect(card()).toBeNull();
+    expect(mockedFetch.mock.calls.filter(([endpoint]) => !String(endpoint).startsWith('/community-support/state'))).toHaveLength(0);
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/shown', expect.anything());
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/later', expect.anything());
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/dismiss', expect.anything());
+  });
+});
+
+describe('CommunitySupportCard reservation lifecycle', () => {
+  it('keeps a slow reservation hidden and only then offers a working Later', async () => {
+    let releaseShown: (response: Response) => void = () => {};
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) return json(makeState());
+      if (method === 'POST' && endpoint === '/community-support/shown') {
+        return new Promise<Response>((resolve) => { releaseShown = resolve; });
+      }
+      if (method === 'POST' && endpoint === '/community-support/later') {
+        return json({ ok: true, state: suppressedState({ promptCount: 1, revision: 3 }) });
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    render(cardTree());
+    await waitFor(() => expect(mockedFetch.mock.calls.some(([endpoint]) => endpoint === '/community-support/shown')).toBe(true));
+
+    // The state is due but not reserved: nothing actionable may be visible.
+    expect(card()).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Maybe later' })).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/later', expect.anything());
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/dismiss', expect.anything());
+
+    await act(async () => {
+      releaseShown({ ok: true, status: 200, json: async () => ({ ok: true, state: activeState() }) } as Response);
+    });
+
+    await screen.findByTestId('community-support-card');
+    fireEvent.click(screen.getByRole('button', { name: 'Maybe later' }));
+
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/later', expect.objectContaining({
+      method: 'POST',
+      localOnly: true,
+    })));
+    const laterCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/later');
+    expect(JSON.parse(String(laterCall?.[1]?.body))).toEqual({ expectedUserId: 7, promptId: 'p1' });
+  });
+
+  it('retries an unreserved success after a later due refresh and allows Later', async () => {
+    let shownCalls = 0;
+    let getCalls = 0;
+    const captured: { current: ReturnType<typeof useCommunitySupport> | null } = { current: null };
+    function Capture() {
+      captured.current = useCommunitySupport();
+      return <CommunitySupportCard />;
+    }
+
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) {
+        getCalls += 1;
+        return json(makeState({ revision: getCalls }));
+      }
+      if (method === 'POST' && endpoint === '/community-support/shown') {
+        shownCalls += 1;
+        if (shownCalls === 1) {
+          // A competing operation answered successfully but reserved nothing.
+          return json({ ok: true, state: makeState({ promptDue: false, revision: 2 }) });
+        }
+        return json({ ok: true, state: activeState({ revision: 3 }) });
+      }
+      if (method === 'POST' && endpoint === '/community-support/later') {
+        return json({ ok: true, state: suppressedState({ promptCount: 1, revision: 4 }) });
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    render(<CommunitySupportProvider><Capture /></CommunitySupportProvider>);
+
+    await waitFor(() => expect(shownCalls).toBe(1));
+    expect(card()).toBeNull();
+    expect(captured.current!.state?.promptId).toBeNull();
+
+    await act(async () => {
+      await captured.current!.refresh();
+    });
+
+    await waitFor(() => expect(shownCalls).toBe(2));
+    const view = await screen.findByTestId('community-support-card');
+    expect(captured.current!.state?.promptId).toBe('p1');
+
+    fireEvent.click(within(view).getByRole('button', { name: 'Maybe later' }));
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/later', expect.objectContaining({
+      method: 'POST',
+      localOnly: true,
+    })));
+    const laterCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/later');
+    expect(JSON.parse(String(laterCall?.[1]?.body))).toEqual({ expectedUserId: 7, promptId: 'p1' });
+  });
+
+  it('shows no card while a due state has no prompt id', async () => {
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint.startsWith('/community-support/state')) return json(makeState());
+      if (method === 'POST' && endpoint === '/community-support/shown') {
+        // Successful but unreserved, as during a competing operation.
+        return json({ ok: true, state: makeState({ promptDue: false, revision: 2 }) });
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    render(cardTree());
+    await waitFor(() => expect(mockedFetch.mock.calls.some(([endpoint]) => endpoint === '/community-support/shown')).toBe(true));
+    await act(async () => { await Promise.resolve(); });
+
+    expect(card()).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Maybe later' })).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/later', expect.anything());
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/dismiss', expect.anything());
   });
 });
