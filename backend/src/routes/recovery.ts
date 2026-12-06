@@ -495,6 +495,9 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
   const roots: unknown[] = [];
   const coverageInputs: RootCoverageInput[] = [];
   const now = Date.now();
+  // One read per request, shared by the volume loop and the directory listing: a
+  // root must not scan the forgotten-point table once per root.
+  const retired = RecoveryPointStore.getInstance().retiredPointIds();
 
   for (const name of names) {
     let source: Awaited<ReturnType<typeof inspectVolumeSource>>;
@@ -550,7 +553,6 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
     // Only the active repository counts: a replaced repository keeps its points
     // as evidence, and they stop describing what this node can restore. A point
     // whose snapshot retention forgot no longer covers anything either.
-    const retired = RecoveryPointStore.getInstance().retiredPointIds();
     const points = current
       ? RecoveryPointStore.getInstance().listForStorageKey(storageKey)
         .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !retired.has(point.id))
@@ -590,6 +592,7 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
     ownerNodeKey,
     knownStackNames,
     now,
+    retired,
   });
   roots.push(...fs.roots);
   coverageInputs.push(...fs.coverageInputs);
@@ -612,6 +615,8 @@ async function listFsRootEntries(req: Request, input: {
   ownerNodeKey: string;
   knownStackNames: string[];
   now: number;
+  /** Points a retention run already forgot, loaded once by the request. */
+  retired: ReadonlySet<string>;
 }): Promise<{ roots: unknown[]; coverageInputs: RootCoverageInput[] }> {
   const roots: unknown[] = [];
   const coverageInputs: RootCoverageInput[] = [];
@@ -691,10 +696,9 @@ async function listFsRootEntries(req: Request, input: {
     const identity = entry.identity;
     // A forgotten point has no bytes to cover a root with, so it is filtered
     // before coverage sees it.
-    const retired = RecoveryPointStore.getInstance().retiredPointIds();
     const points = identity
       ? RecoveryPointStore.getInstance().listForStorageKey(identity.storageKey)
-        .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !retired.has(point.id))
+        .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !input.retired.has(point.id))
       : [];
     const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
     const senchoPath = entry.location?.senchoPath ?? null;

@@ -2115,21 +2115,38 @@ export class RecoveryEngineService {
     const signal = this.work.get(operationId)?.controller.signal ?? new AbortController().signal;
     const runs = MaintenanceRunStore.getInstance();
     const repository = work.repository;
+    /**
+     * A lease that could not be renewed means this node may no longer exclude
+     * anyone from the repository. The run stops at the next safe point and its
+     * outcome is unknown, because the repository may have been mutated without
+     * exclusion.
+     */
+    let leaseLost = false;
+    let pruneStarted = false;
+    const settleLeaseLost = (): void => {
+      runs.update(operationId, { errorClass: 'interrupted' });
+      this.operations.finish(operationId, { state: 'completion_unknown' });
+    };
     // The run is locked out from new reads for its whole life; the worker ends
     // that in `finally`, whatever way it settles.
     const heartbeat = setInterval(() => {
+      if (leaseLost) return;
       for (const lock of [
         { scope: 'repository' as const, resourceKey: repository.id },
         ...[...new Set(work.expected.map((snapshot) => snapshot.storageKey))]
           .map((storageKey) => ({ scope: 'storage' as const, resourceKey: storageKey })),
       ]) {
         if (!this.operations.renewLockLease(lock.scope, lock.resourceKey, operationId)) {
-          // A lock that cannot be renewed is not reused: the run is about to be
-          // refused by restic or by its own admission, and the log says so.
+          // A lock that cannot be renewed may have been released or fenced.
+          // Continuing would mutate the repository without exclusion, so the
+          // controller is aborted and the run settles unknown.
+          leaseLost = true;
           console.warn(
-            '[Recovery] Retention run %s could not renew its %s lock on %s',
+            '[Recovery] Retention run %s lost its %s lock on %s; aborting because the repository is no longer exclusively held',
             operationId, lock.scope, lock.resourceKey,
           );
+          this.work.get(operationId)?.controller.abort();
+          return;
         }
       }
     }, LOCK_LEASE_TTL_MS / 4);
@@ -2154,6 +2171,12 @@ export class RecoveryEngineService {
         operationId,
         signal,
       };
+      if (leaseLost) {
+        settleLeaseLost();
+        return;
+      }
+      // A cancellation before the forget starts has not touched the repository,
+      // so it may settle `cancelled` without a listing.
       if (signal.aborted) {
         runs.update(operationId, { errorClass: 'interrupted' });
         this.operations.finish(operationId, { state: 'cancelled' });
@@ -2162,25 +2185,30 @@ export class RecoveryEngineService {
 
       // Forget every approved snapshot in one call. `--no-lock` means a killed
       // helper leaves no restic lock behind; Sencho's own repository lock is the
-      // exclusion.
-      const forget = await forgetSnapshots(ctx, work.expected.map((snapshot) => snapshot.snapshotId));
-      if (signal.aborted) {
-        runs.update(operationId, { errorClass: 'interrupted' });
-        this.operations.finish(operationId, { state: 'cancelled' });
-        return;
+      // exclusion. A thrown run is a failed attempt, not a reason to skip the
+      // listing that proves what was removed.
+      let forget: { ok: true } | { ok: false; errorClass: RecoveryErrorClass };
+      try {
+        forget = await forgetSnapshots(ctx, work.expected.map((snapshot) => snapshot.snapshotId));
+      } catch (err) {
+        forget = { ok: false, errorClass: classifyRecoveryError(err) };
       }
 
-      // The listing, not the command's exit code, is the durable truth: a
-      // snapshot already absent before this run counts as forgotten.
-      const listing = await listSnapshotIds(ctx);
+      // The listing, not the command's exit code, is the durable truth. It runs
+      // even after a cancellation, on a signal of its own: the forget may have
+      // removed snapshots before it stopped, and those points must be marked so
+      // they are never selected again.
+      let listing: Awaited<ReturnType<typeof listSnapshotIds>>;
+      try {
+        listing = await listSnapshotIds({ ...ctx, signal: undefined });
+      } catch (err) {
+        listing = { ok: false, errorClass: classifyRecoveryError(err) };
+      }
       if (!listing.ok) {
-        const errorClass = forget.ok ? 'node_error' : forget.errorClass;
-        runs.update(operationId, {
-          errorClass,
-          forgetState: 'pending',
-          remainingPointIds: work.expected.map((snapshot) => snapshot.pointId),
-        });
-        this.operations.finish(operationId, { state: 'failed', errorClass });
+        // The repository state is unproven. Never guess: the run stays unknown
+        // and its repository lock is left stale for a person to review.
+        runs.update(operationId, { errorClass: 'interrupted', forgetState: 'pending' });
+        this.operations.finish(operationId, { state: 'completion_unknown' });
         return;
       }
       const present = new Set(listing.snapshotIds);
@@ -2207,6 +2235,13 @@ export class RecoveryEngineService {
         errorClass: forget.ok ? null : forget.errorClass,
       });
 
+      // The repository may have changed without exclusion while the forget ran.
+      // The removals are recorded above; nothing else runs.
+      if (leaseLost) {
+        settleLeaseLost();
+        return;
+      }
+
       if (forgetState !== 'complete') {
         // Never prune what was not fully forgotten: the remaining packs are still
         // referenced by snapshots the administrator did not approve for removal.
@@ -2227,19 +2262,42 @@ export class RecoveryEngineService {
         return;
       }
 
+      pruneStarted = true;
       runs.update(operationId, { pruneState: 'pending', pruneStartedAt: Date.now() });
       const prune = await pruneRepository(ctx);
       if (!prune.ok) {
         // The forgotten points stay forgotten and already marked; only the
         // space reclaim failed.
         runs.update(operationId, { pruneState: 'failed', errorClass: prune.errorClass });
-        this.operations.finish(operationId, { state: 'failed', errorClass: prune.errorClass });
+        if (leaseLost) {
+          settleLeaseLost();
+          return;
+        }
+        // An interrupted prune is a cancellation: the approved removals are done
+        // and a prune is idempotent, so it can be run again later. A real error
+        // is still a failure.
+        this.operations.finish(
+          operationId,
+          prune.errorClass === 'interrupted'
+            ? { state: 'cancelled' }
+            : { state: 'failed', errorClass: prune.errorClass },
+        );
+        return;
+      }
+      if (leaseLost) {
+        settleLeaseLost();
         return;
       }
       runs.update(operationId, { pruneState: 'succeeded' });
       this.operations.finish(operationId, { state: 'succeeded' });
     } catch (err) {
+      if (leaseLost) {
+        if (pruneStarted) runs.update(operationId, { pruneState: 'failed', errorClass: 'interrupted' });
+        settleLeaseLost();
+        return;
+      }
       if (signal.aborted) {
+        if (pruneStarted) runs.update(operationId, { pruneState: 'failed', errorClass: 'interrupted' });
         runs.update(operationId, { errorClass: 'interrupted' });
         this.operations.finish(operationId, { state: 'cancelled' });
         return;

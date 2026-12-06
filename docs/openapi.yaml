@@ -7004,9 +7004,13 @@ paths:
         never removed.
 
         A forget that leaves some approved snapshots in place ends `partial` and
-        never prunes. A prune failure after a complete forget ends `failed`, and
-        the forgotten points stay forgotten. An interrupted run ends
-        `completion_unknown`; its repository lock stays stale until an
+        never prunes. A forget interrupted after it removed some snapshots still
+        lists the repository first, so those snapshots are marked forgotten. An
+        interrupted prune ends `cancelled`, because the approved removals are done
+        and a prune is idempotent; a real prune error after a complete forget ends
+        `failed`, and the forgotten points stay forgotten. A run whose repository
+        state cannot be proven, including a lost lock lease or a failed listing,
+        ends `completion_unknown`; its repository lock stays stale until an
         administrator reviews it and re-checks the repository.
 
         Requires permission to change system settings. A new request answers

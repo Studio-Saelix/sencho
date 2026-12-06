@@ -74,7 +74,10 @@ beforeEach(() => {
   db.prepare("DELETE FROM system_state WHERE key = 'recovery_active_repository_id'").run();
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 // --- Pure plan and digest ---------------------------------------------------
 
@@ -249,6 +252,10 @@ interface FakeRunner {
   forgetExit: number;
   pruneExit: number;
   listingFails: boolean;
+  /** Return an aborted forget, optionally after removing one snapshot first. */
+  forgetAborted: boolean;
+  /** Return an aborted prune. */
+  pruneAborted: boolean;
   /** A snapshot the fake forget removes even when the command then fails, for a partial case. */
   removeOnFailure: string | null;
   forgetGate: Promise<void> | null;
@@ -267,12 +274,18 @@ function fakeRunner(snapshotIds: string[]): FakeRunner {
     forgetExit: 0,
     pruneExit: 0,
     listingFails: false,
+    forgetAborted: false,
+    pruneAborted: false,
     removeOnFailure: null,
     forgetGate: null,
     async run(spec) {
       runner.calls.push(spec.profile);
       if (spec.profile === 'forget') {
         if (runner.forgetGate) await runner.forgetGate;
+        if (runner.forgetAborted || spec.signal?.aborted) {
+          if (runner.removeOnFailure) runner.present.delete(runner.removeOnFailure);
+          return { exitCode: null, stderrTail: '', aborted: true, killed: false };
+        }
         if (runner.forgetExit !== 0) {
           if (runner.removeOnFailure) runner.present.delete(runner.removeOnFailure);
           return { exitCode: runner.forgetExit, stderrTail: 'forget failed', aborted: false, killed: false };
@@ -283,6 +296,9 @@ function fakeRunner(snapshotIds: string[]): FakeRunner {
         return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
       }
       if (spec.profile === 'prune') {
+        if (runner.pruneAborted || spec.signal?.aborted) {
+          return { exitCode: null, stderrTail: '', aborted: true, killed: false };
+        }
         return runner.pruneExit === 0
           ? { exitCode: 0, stderrTail: '', aborted: false, killed: false }
           : { exitCode: runner.pruneExit, stderrTail: 'prune failed', aborted: false, killed: false };
@@ -507,6 +523,90 @@ describe('execution', () => {
     expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id)?.state).toBe('succeeded');
     expect(fake.calls).toEqual(['forget', 'read', 'prune']);
     expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
+  });
+
+  it('marks snapshots an interrupted forget removed before settling partial', async () => {
+    const { storageIdentity, repositoryId, oldPoint, fake } = seedPlan();
+    const secondOld = seedPoint({
+      storageId: storageIdentity.id, repositoryId, completedAt: Date.now() - 41 * DAY, snapshotId: 'snap-old-2',
+    });
+    fake.present.add(secondOld.snapshotId as string);
+    // The forget removes one snapshot and then is interrupted. The listing must
+    // still run so that removal is recorded, even though the operation was asked
+    // to stop.
+    fake.forgetAborted = true;
+    fake.removeOnFailure = 'snap-old';
+
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'partial', errorClass: 'interrupted' });
+    expect(fake.calls).toEqual(['forget', 'read']);
+    const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
+    expect(run).toMatchObject({ forgetState: 'partial', pruneState: 'pending' });
+    expect(run?.forgottenPointIds).toEqual([oldPoint.id]);
+    expect(run?.remainingPointIds).toEqual([secondOld.id]);
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(secondOld.id)).toBe(false);
+  });
+
+  it('settles completion_unknown when the listing after a forget cannot run', async () => {
+    const { repositoryId, oldPoint, fake } = seedPlan();
+    // The forget removes the snapshot but the listing that would prove it fails.
+    // The repository state is unproven, so the run stays unknown and its
+    // repository lock stays stale for review.
+    fake.listingFails = true;
+
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    expect(fake.calls).toEqual(['forget', 'read']);
+    const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
+    expect(run).toMatchObject({ errorClass: 'interrupted' });
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId))
+      .toMatchObject({ staleSince: expect.any(Number) });
+    // Nothing was marked from an unproven listing.
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(false);
+  });
+
+  it('ends an aborted prune cancelled after a complete forget', async () => {
+    const { oldPoint, fake } = seedPlan();
+    fake.pruneAborted = true;
+
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'cancelled', errorClass: null });
+    expect(fake.calls).toEqual(['forget', 'read', 'prune']);
+    const run = maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id);
+    expect(run).toMatchObject({ forgetState: 'complete', pruneState: 'failed', errorClass: 'interrupted' });
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
+  });
+
+  it('aborts and settles completion_unknown when a lock lease cannot be renewed', async () => {
+    const { repositoryId, fake } = seedPlan();
+    let open!: () => void;
+    fake.forgetGate = new Promise<void>((resolve) => { open = resolve; });
+    const store = operations.RecoveryOperationStore.getInstance();
+    vi.spyOn(store, 'renewLockLease').mockReturnValue(false);
+    vi.useFakeTimers({ now: Date.now() });
+
+    const result = await admit(currentDigest());
+    await vi.advanceTimersByTimeAsync(operations.LOCK_LEASE_TTL_MS / 4);
+    open();
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    expect(fake.calls).not.toContain('prune');
+    expect(maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id)?.errorClass)
+      .toBe('interrupted');
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId))
+      .toMatchObject({ staleSince: expect.any(Number) });
   });
 });
 
