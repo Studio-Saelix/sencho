@@ -181,6 +181,36 @@ describe('pruneSystem volumes', () => {
 });
 
 describe('pruneManagedOnly volumes', () => {
+  it('re-reads the live volume before each removal and keeps a foreign replacement', async () => {
+    const first = { Name: 'my-stack_first', Labels: { ...PROJECT }, ...LOCAL };
+    const second = { Name: 'my-stack_second', Labels: { ...PROJECT }, ...LOCAL };
+    let listed: Array<{ Name: string; CreatedAt?: string; Labels?: Record<string, string> }> = [first, second];
+    allStacksRef.current = ['my-stack', 'other'];
+    mockDocker.listVolumes.mockImplementation(async () => ({ Volumes: structuredClone(listed) }));
+    mockDocker.df.mockResolvedValue(unused(first.Name, second.Name));
+    const removed: string[] = [];
+    mockDocker.getVolume.mockImplementation((name: string) => ({
+      remove: vi.fn().mockImplementation(async () => {
+        removed.push(name);
+        // The daemon recreates the second name as a volume owned by another
+        // stack while the first removal completes.
+        if (name === first.Name) {
+          listed = [{
+            Name: second.Name,
+            CreatedAt: new Date().toISOString(),
+            Labels: { 'com.docker.compose.project': 'other' },
+          }];
+        } else {
+          listed = listed.filter((volume) => volume.Name !== name);
+        }
+      }),
+    }));
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['my-stack']);
+
+    expect(removed).toEqual([first.Name]);
+  });
+
   it('never removes a secret volume of a known stack', async () => {
     const all = [SECRET_LABELLED, SECRET_RESERVED, ORDINARY];
     mockDocker.listVolumes.mockResolvedValue({ Volumes: all });

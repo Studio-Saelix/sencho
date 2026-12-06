@@ -759,9 +759,17 @@ describe('DockerController.executePrunePlan', () => {
 
   function mockImageRemove(
     onRemove?: (name: string, opts?: { force?: boolean }) => void | Promise<void>,
+    resolveId: (name: string) => string | null = () => 'img-multi',
   ): Array<{ name: string; force?: boolean }> {
     const removes: Array<{ name: string; force?: boolean }> = [];
     mockDocker.getImage.mockImplementation((name: string) => ({
+      // Each planned reference is inspected immediately before removal, so a
+      // tag that moved to another image is refused instead of deleted.
+      inspect: vi.fn().mockImplementation(async () => {
+        const id = resolveId(name);
+        if (id === null) throw Object.assign(new Error('No such image'), { statusCode: 404 });
+        return { Id: id };
+      }),
       remove: vi.fn().mockImplementation(async (opts?: { force?: boolean }) => {
         removes.push({ name, force: opts?.force });
         await onRemove?.(name, opts);
@@ -1164,6 +1172,39 @@ describe('DockerController.executePrunePlan', () => {
     expect(result.success).toBe(true);
   });
 
+  it('refuses a planned reference that moved to a foreign image after an earlier tag removal', async () => {
+    const imageId = `sha256:${'1'.repeat(64)}`;
+    const foreignId = `sha256:${'2'.repeat(64)}`;
+    const img = {
+      Id: imageId,
+      RepoTags: ['app:one', 'app:two'],
+      Size: 50,
+      Containers: 0,
+    };
+    mockDocker.listImages.mockResolvedValue([img]);
+    // After the first tag is removed, the daemon retargets the second tag to an
+    // image that was never in the plan.
+    let appTwoId = imageId;
+    const removes = mockImageRemove(async (name) => {
+      if (name === 'app:one') appTwoId = foreignId;
+    }, (name) => (name === 'app:two' ? appTwoId : imageId));
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'all', [], 1);
+    vi.spyOn(dc, 'assertPlanFresh').mockResolvedValue(plan);
+    const result = await dc.executePrunePlan(plan, []);
+
+    expect(removes.map((entry) => entry.name)).toEqual(['app:one']);
+    expect(result.mutated).toBe(true);
+    expect(result.success).toBe(false);
+    expect(result.outcomes[0]).toEqual(expect.objectContaining({
+      id: imageId,
+      target: 'images',
+      status: 'failed',
+      error: expect.stringMatching(/moved to a different image/i),
+    }));
+  });
+
   it('treats a first-ref 404 as absent and still removes when a later reviewed tag succeeds', async () => {
     const removes = mockImageRemove(async (name) => {
       if (name === 'qa1769/app:v0') {
@@ -1282,7 +1323,7 @@ describe('DockerController.executePrunePlan', () => {
         new Error('(HTTP code 409) conflict - image sha256:abc404def is being used by running container'),
         { statusCode: 409 },
       );
-    });
+    }, () => 'sha256:abc404def');
     const result = await executeForcedFreshImagePlan([[img], [img], [img]]);
 
     expect(removes).toEqual([{ name: 'qa1769/app:v0', force: false }]);

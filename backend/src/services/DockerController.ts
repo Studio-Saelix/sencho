@@ -1152,36 +1152,52 @@ class DockerController {
     if (target === 'volumes') {
       const rawVolumeData = await this.docker.listVolumes();
       const rawVolumes: any[] = (this.validateApiData<any>(rawVolumeData)).Volumes || [];
-      const volumeUsage = await this.volumeUsageOrThrow();
-      // The usage read can take seconds. Read the live volumes again after it
-      // and re-resolve ownership immediately before each delete.
-      const currentVolumeData = await this.docker.listVolumes();
-      const currentVolumes: any[] = (this.validateApiData<any>(currentVolumeData)).Volumes || [];
+      // The first listing is only the reviewed name set. A name is not an
+      // incarnation: after an earlier removal, that name can resolve to a new,
+      // foreign volume. Every removal therefore re-reads its live volume, its
+      // usage (after the previous removal) and ownership, and refuses on any
+      // change or missing evidence instead of falling back to an earlier read.
       for (const listed of rawVolumes) {
+        // The reviewed listing and the ownership read at the start are enough
+        // to rule a name out; a name they never attributed to a known stack is
+        // skipped without paying for the live reads below. This can only shrink
+        // eligibility, never widen it.
+        const reviewedCandidate = DockerController.resolveContainerStack(
+          listed.Labels, ownership.projectToStack, knownSet, ownership.dirToStack, ownership.resolvedBase,
+        );
+        if (!reviewedCandidate) continue;
+        if (selfIdentity.isOwnVolume(listed.Name)) continue;
+        if (isSecretVolumeRef(listed.Name, listed.Labels)) continue;
+        if (DockerController.isRecoveryRepositoryLabel(listed.Labels)) continue;
+        const volumeUsage = await this.volumeUsageOrThrow();
         const usage = volumeUsage.get(listed.Name);
         // Missing from df: unknown usage; do not prune.
         if (!usage || usage.refCount !== 0) continue;
-        const vol = currentVolumes.find((entry: any) => entry.Name === listed.Name);
+        const currentVolumeData = await this.docker.listVolumes();
+        const vol = (this.validateApiData<any>(currentVolumeData)).Volumes
+          ?.find((entry: any) => entry.Name === listed.Name);
         if (!vol) continue;
-        // A name is not an incarnation. Docker has no volume ID and reports the
-        // creation time to the second, so only a real timestamp that is strictly
-        // before this removal can prove the volume existed before the call. A
-        // volume created this second could be a replacement.
+        // Docker has no volume ID and reports the creation time to the second,
+        // so only a real timestamp that is strictly before this removal can
+        // prove the volume existed before the call, and the reviewed timestamp
+        // must still match. A volume created this second could be a replacement.
+        const reviewedSeconds = volumeCreationSecond(listed.CreatedAt);
         const creationSeconds = volumeCreationSecond(vol.CreatedAt);
-        if (creationSeconds === null) continue;
+        if (reviewedSeconds === null || creationSeconds === null) continue;
+        if (creationSeconds !== reviewedSeconds) continue;
         if (!(creationSeconds < Math.floor(Date.now() / 1000))) continue;
-        // The first listing must carry the same timestamp. If it did not, the
-        // second one could describe a replacement.
-        if (volumeCreationSecond(listed.CreatedAt) === null) continue;
         if (vol.CreatedAt !== listed.CreatedAt) continue;
         if (selfIdentity.isOwnVolume(vol.Name)) continue;
         if (isSecretVolumeRef(vol.Name, vol.Labels)) continue;
         if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) continue;
         const liveOwnership = await this.destructiveOwnership();
+        const reviewedStack = DockerController.resolveContainerStack(
+          listed.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
+        );
         const stack = DockerController.resolveContainerStack(
           vol.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
         );
-        if (!stack) continue;
+        if (!stack || !reviewedStack || stack !== reviewedStack) continue;
         try {
           await this.docker.getVolume(vol.Name).remove({ force: true });
           reclaimedBytes += usage.size ?? 0;
@@ -2013,6 +2029,25 @@ class DockerController {
     return { outcome, mutated };
   }
 
+  /**
+   * The full image ID a mutable reference currently names, read live. An
+   * inspect answers directly; a daemon that cannot inspect the reference falls
+   * back to one listing, and a reference that is not found is null so the
+   * caller refuses rather than deleting by a name it cannot bind.
+   */
+  private async liveImageIdForReference(ref: string): Promise<string | null> {
+    const image = this.docker.getImage(ref) as { inspect?: () => Promise<{ Id?: string }> };
+    if (typeof image.inspect === 'function') {
+      const inspected = await image.inspect();
+      return typeof inspected?.Id === 'string' ? inspected.Id : null;
+    }
+    const images = await this.docker.listImages({ all: false }) as Array<{
+      Id: string;
+      RepoTags?: string[] | null;
+    }>;
+    return images.find((entry) => normalizePruneImageReferences(entry.RepoTags).includes(ref))?.Id ?? null;
+  }
+
   private async listedImageById(id: string): Promise<{
     Id: string;
     RepoTags?: string[] | null;
@@ -2112,6 +2147,34 @@ class DockerController {
 
     let mutated = false;
     for (const ref of plannedRefs) {
+      // A tag is a mutable name. Resolve it immediately before this removal and
+      // require it to still name the planned image; if it moved (or cannot be
+      // resolved), the daemon cannot guarantee the identity of the reference, so
+      // refuse rather than delete by a name that now points somewhere else.
+      let liveId: string | null;
+      try {
+        liveId = await this.liveImageIdForReference(ref);
+      } catch (error) {
+        liveId = null;
+      }
+      if (liveId === null) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: 'Could not confirm the image a reference names before removal; '
+            + 'refresh the plan and confirm again',
+        }, mutated);
+      }
+      if (liveId !== item.id) {
+        return DockerController.plannedImageResult({
+          id: item.id,
+          target: 'images',
+          status: 'failed',
+          error: `Image reference ${sanitizeForLog(ref)} moved to a different image since the plan was built; `
+            + 'refresh the plan and confirm again',
+        }, mutated);
+      }
       try {
         await this.docker.getImage(ref).remove({ force: false });
         mutated = true;

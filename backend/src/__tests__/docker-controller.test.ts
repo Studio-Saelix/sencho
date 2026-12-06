@@ -3119,6 +3119,21 @@ services:
     expect(map.get('pinnedproject')).toBe('my-stack');
   });
 
+  it('adds the project directory .env COMPOSE_FILE selects below the stack .env', async () => {
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file === '/test/compose/my-stack/.env') return 'COMPOSE_FILE=sub/compose.yaml\n';
+      if (file === '/test/compose/my-stack/sub/.env') return 'COMPOSE_PROJECT_NAME=sub-project\n';
+      if (file.endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return 'name: root-project\nservices:\n  web:\n    image: alpine\n';
+    });
+
+    const map = await DockerController.resolveProjectNameMap(['my-stack'], '/test/compose');
+
+    expect(map.get('sub-project')).toBe('my-stack');
+    expect(map.get('root-project')).toBeUndefined();
+  });
+
   it('normalizes a directory project name as Compose does', async () => {
     vi.spyOn(fs, 'readFile').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
 
@@ -3597,6 +3612,34 @@ describe('DockerController - prune eligibility follows the requested stack list'
     await DockerController.getInstance(1).pruneManagedOnly('volumes', ['alpha']);
 
     expect(removed).toEqual(['alpha-project_data']);
+  });
+
+  it('refuses a relocated project env that would claim the requested stack\'s project', async () => {
+    allStacksRef.current = ['requested', 'other'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file === '/test/compose/other/.env') return 'COMPOSE_FILE=sub/compose.yaml\n';
+      if (file === '/test/compose/other/sub/.env') return 'COMPOSE_PROJECT_NAME=shared-project\n';
+      if (file.endsWith('/.env')) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      if (file.startsWith('/test/compose/other/')) {
+        return 'name: fallback-other\nservices:\n  web:\n    image: alpine\n';
+      }
+      return 'name: shared-project\nservices:\n  web:\n    image: alpine\n';
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      {
+        Name: 'shared-project_data',
+        CreatedAt: '2026-01-01T00:00:00Z',
+        Labels: { 'com.docker.compose.project': 'shared-project' },
+      },
+    ] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'shared-project_data', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+
+    await DockerController.getInstance(1).pruneManagedOnly('volumes', ['requested']);
+
+    expect(removed).toEqual([]);
   });
 
   it('removes the requested stack\'s own volume when the cache was warmed from a different list', async () => {

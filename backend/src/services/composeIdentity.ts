@@ -119,9 +119,50 @@ async function discoverAuthoredFiles(projectDir: string): Promise<{ files: strin
   return { files: override ? [root, override] : [root], unknown: false };
 }
 
-function splitEnvFileList(value: string): string[] {
-  const separator = process.env.COMPOSE_PATH_SEPARATOR || path.delimiter;
-  return value.split(separator).map((entry) => entry.trim()).filter(Boolean);
+/**
+ * `COMPOSE_ENV_FILES` is a comma-separated list. Compose does not split it with
+ * `COMPOSE_PATH_SEPARATOR` or the OS path delimiter, and it keeps each entry
+ * verbatim, spaces included; only an empty entry is dropped.
+ */
+function splitComposeEnvFileList(value: string): string[] {
+  return value.split(',').filter((entry) => entry.length > 0);
+}
+
+/**
+ * `COMPOSE_FILE` is a chain whose separator is `COMPOSE_PATH_SEPARATOR` or the
+ * OS path delimiter, not a comma. It is read from the same environment the
+ * project name is, so a separator the stack `.env` supplies applies.
+ */
+function splitComposeFileList(value: string, separator: string | undefined): string[] {
+  return value
+    .split(separator === undefined || separator === '' ? path.delimiter : separator)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+/**
+ * True or false as Go's strconv.ParseBool reads it, which is the check Compose
+ * makes on `COMPOSE_DISABLE_ENV_FILE`; null for a value it refuses, so the
+ * identity is unknown rather than guessed.
+ */
+function parseComposeBoolean(raw: string): boolean | null {
+  switch (raw) {
+    case '1': case 't': case 'T': case 'TRUE': case 'true': case 'True':
+      return true;
+    case '0': case 'f': case 'F': case 'FALSE': case 'false': case 'False':
+      return false;
+    default:
+      return null;
+  }
+}
+
+interface ProjectEnvRead {
+  env: ComposeEnvFiles;
+  unknown: boolean;
+  /** True when `--env-file` or `COMPOSE_ENV_FILES` selected the files. */
+  explicitSelection: boolean;
+  /** True when Compose skips the project `.env` because the disable flag is set. */
+  disabled: boolean;
 }
 
 /**
@@ -132,14 +173,31 @@ function splitEnvFileList(value: string): string[] {
 async function readProjectEnv(
   projectDir: string,
   selectedEnvFiles: readonly string[],
-): Promise<{ env: ComposeEnvFiles; unknown: boolean }> {
+): Promise<ProjectEnvRead> {
   const env = new ComposeEnvFiles((name) => process.env[name]);
+  const unknownResult = (): ProjectEnvRead => ({ env, unknown: true, explicitSelection: false, disabled: false });
+
+  // The disable flag is a Compose boolean, not JavaScript truthiness: `false`
+  // and `0` leave the `.env` enabled. An empty value counts as unset, and a
+  // spelling Compose's parser refuses stops the run, so identity is unknown.
+  let disabled = false;
+  const rawDisabled = process.env.COMPOSE_DISABLE_ENV_FILE;
+  if (rawDisabled !== undefined && rawDisabled !== '') {
+    const parsed = parseComposeBoolean(rawDisabled);
+    if (parsed === null) return unknownResult();
+    disabled = parsed;
+  }
+
+  const listedEnvFiles = process.env.COMPOSE_ENV_FILES
+    ? splitComposeEnvFileList(process.env.COMPOSE_ENV_FILES)
+    : [];
+  const explicitSelection = selectedEnvFiles.length > 0 || listedEnvFiles.length > 0;
   const files = selectedEnvFiles.length > 0
     ? [...selectedEnvFiles]
-    : (process.env.COMPOSE_ENV_FILES
-      ? splitEnvFileList(process.env.COMPOSE_ENV_FILES)
-      : (process.env.COMPOSE_DISABLE_ENV_FILE ? [] : [path.join(projectDir, '.env')]));
-  const implicit = selectedEnvFiles.length === 0 && !process.env.COMPOSE_ENV_FILES;
+    : (listedEnvFiles.length > 0
+      ? listedEnvFiles
+      : (disabled ? [] : [path.join(projectDir, '.env')]));
+  const implicit = !explicitSelection && !disabled;
   for (const file of files) {
     const resolvedFile = path.isAbsolute(file) ? file : path.resolve(projectDir, file);
     let content: string;
@@ -147,16 +205,39 @@ async function readProjectEnv(
       content = await fs.readFile(resolvedFile, 'utf-8');
     } catch (error) {
       if (isMissing(error) && implicit) continue;
-      return { env, unknown: true };
+      return unknownResult();
     }
-    if (content.length > MAX_ENV_FILE_BYTES) return { env, unknown: true };
+    if (content.length > MAX_ENV_FILE_BYTES) return unknownResult();
     try {
       env.read(content);
     } catch {
-      return { env, unknown: true };
+      return unknownResult();
     }
   }
-  return { env, unknown: false };
+  return { env, unknown: false, explicitSelection, disabled };
+}
+
+/**
+ * Load the `.env` of a project directory `COMPOSE_FILE` (or `-f`) moved the
+ * project to, at lower precedence than the stack root's own environment. The
+ * earlier file wins; this one supplies only names still unset. A missing file
+ * is ordinary, but a read error or malformed content makes identity unknown.
+ */
+async function readRelocatedProjectEnv(env: ComposeEnvFiles, projectDir: string): Promise<boolean> {
+  const file = path.join(projectDir, '.env');
+  let content: string;
+  try {
+    content = await fs.readFile(file, 'utf-8');
+  } catch (error) {
+    return isMissing(error);
+  }
+  if (content.length > MAX_ENV_FILE_BYTES) return false;
+  try {
+    env.readLowerPrecedence(content);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -207,13 +288,15 @@ export async function readComposeProjectIdentity(
     return { project: null, unknown: true };
   }
 
-  const { env, unknown: envUnknown } = await readProjectEnv(projectDir, selectedEnvFiles);
-  if (envUnknown) return { project: null, unknown: true };
+  const projectEnv = await readProjectEnv(projectDir, selectedEnvFiles);
+  const { env } = projectEnv;
+  if (projectEnv.unknown) return { project: null, unknown: true };
 
   if (authoredFiles.length === 0) {
     const configuredComposeFiles = env.lookup('COMPOSE_FILE');
     if (configuredComposeFiles) {
-      authoredFiles = splitEnvFileList(configuredComposeFiles).map((file) => path.resolve(projectDir, file));
+      authoredFiles = splitComposeFileList(configuredComposeFiles, env.lookup('COMPOSE_PATH_SEPARATOR'))
+        .map((file) => path.resolve(projectDir, file));
     }
   }
   const explicitFiles = authoredFiles.length > 0;
@@ -223,7 +306,18 @@ export async function readComposeProjectIdentity(
     authoredFiles = discovered.files;
   }
   if (authoredFiles.length === 0) return { project: null, unknown: false };
-  if (!explicitProjectDir) projectDir = path.dirname(authoredFiles[0] as string);
+  if (!explicitProjectDir) {
+    const composedDir = path.dirname(authoredFiles[0] as string);
+    // Compose reads the project directory's own `.env` once the first compose
+    // file has moved the project away from the directory the earlier env was
+    // loaded from. It sits below the process environment and the stack `.env`,
+    // and is skipped when an explicit env file replaced that input or when the
+    // disable flag is set.
+    if (composedDir !== projectDir && !projectEnv.explicitSelection && !projectEnv.disabled) {
+      if (!(await readRelocatedProjectEnv(env, composedDir))) return { project: null, unknown: true };
+    }
+    projectDir = composedDir;
+  }
 
   let rawName: string | null = null;
   for (const file of authoredFiles) {
