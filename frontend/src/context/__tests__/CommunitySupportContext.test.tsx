@@ -1,22 +1,55 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
+const auth = vi.hoisted(() => ({ userId: 7 }));
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: { userId: auth.userId } }),
+}));
 
 import { apiFetch } from '@/lib/api';
 import { CommunitySupportProvider, useCommunitySupport } from '../CommunitySupportContext';
 import type { CommunitySupportState } from '@/lib/communitySupport';
 
 const mockedFetch = vi.mocked(apiFetch);
+const DAY = 24 * 60 * 60 * 1000;
+
+class FakeBroadcastChannel {
+  static instances: FakeBroadcastChannel[] = [];
+
+  readonly name: string;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+
+  constructor(name: string) {
+    this.name = name;
+    FakeBroadcastChannel.instances.push(this);
+  }
+
+  postMessage(data: unknown) {
+    for (const instance of FakeBroadcastChannel.instances) {
+      if (instance !== this && instance.name === this.name) {
+        instance.onmessage?.({ data } as MessageEvent);
+      }
+    }
+  }
+
+  close() {
+    FakeBroadcastChannel.instances = FakeBroadcastChannel.instances.filter((instance) => instance !== this);
+  }
+}
 
 function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
+  const now = Date.now();
   return {
     campaignId: 'community-support-2026',
     eligible: true,
-    eligibleAt: Date.now() - 1000,
+    eligibleAt: now - 1000,
     status: 'eligible',
     promptCount: 0,
+    displayCount: 0,
+    promptActive: false,
+    promptId: null,
     promptDue: true,
     lastPromptAt: null,
     nextPromptAt: null,
@@ -30,12 +63,55 @@ function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySup
   };
 }
 
+function activeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
+  return makeState({
+    status: 'active',
+    promptCount: 1,
+    displayCount: 1,
+    promptActive: true,
+    promptId: 'p1',
+    promptDue: true,
+    revision: 2,
+    ...overrides,
+  });
+}
+
+function suppressedState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
+  const now = Date.now();
+  return makeState({
+    status: 'suppressed',
+    promptDue: false,
+    promptCount: 1,
+    displayCount: 1,
+    promptActive: false,
+    promptId: null,
+    suppressionUntil: now + DAY,
+    nextPromptAt: now + DAY,
+    revision: 2,
+    ...overrides,
+  });
+}
+
+function optedOutState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
+  return makeState({
+    status: 'opted_out',
+    promptDue: false,
+    optedOutAt: Date.now(),
+    revision: 4,
+    ...overrides,
+  });
+}
+
 function json(body: unknown, status = 200): Promise<Response> {
-  return Promise.resolve({
+  return Promise.resolve(responseOf(body, status));
+}
+
+function responseOf(body: unknown, status = 200): Response {
+  return {
     ok: status >= 200 && status < 300,
     status,
     json: async () => body,
-  } as Response);
+  } as Response;
 }
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -44,10 +120,17 @@ function wrapper({ children }: { children: ReactNode }) {
 
 beforeEach(() => {
   mockedFetch.mockReset();
+  auth.userId = 7;
+  FakeBroadcastChannel.instances = [];
+  vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
 });
 
-describe('CommunitySupportProvider', () => {
-  it('loads once on mount and deduplicates concurrent refreshes', async () => {
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('CommunitySupportProvider account loading', () => {
+  it('loads once per account and deduplicates concurrent refreshes', async () => {
     mockedFetch.mockImplementation(() => json(makeState()));
     const { result } = renderHook(() => useCommunitySupport(), { wrapper });
 
@@ -68,7 +151,7 @@ describe('CommunitySupportProvider', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(2);
     expect(first).toBe(second);
 
-    release({ ok: true, status: 200, json: async () => makeState() } as Response);
+    release(responseOf(makeState()));
     await Promise.all([first, second]);
     expect(mockedFetch).toHaveBeenCalledTimes(2);
   });
@@ -96,5 +179,257 @@ describe('CommunitySupportProvider', () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(result.current.state).toBeNull();
     expect(result.current.error).toBe('state unavailable');
+  });
+});
+
+describe('CommunitySupportProvider display reservation', () => {
+  it('reserves a due display once and not again while the prompt is active', async () => {
+    let shownCalls = 0;
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint === '/community-support/state') return json(makeState());
+      if (method === 'POST' && endpoint === '/community-support/shown') {
+        shownCalls += 1;
+        return json({ ok: true, state: activeState({ revision: 2 }) });
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    await act(async () => {
+      await result.current.reserveDisplay();
+      await result.current.reserveDisplay();
+    });
+
+    expect(shownCalls).toBe(1);
+    expect(result.current.state?.promptActive).toBe(true);
+    expect(result.current.state?.promptId).toBe('p1');
+  });
+
+  it('does not reserve an already-active prompt after a reload', async () => {
+    let shownCalls = 0;
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint === '/community-support/state') return json(activeState());
+      if (method === 'POST' && endpoint === '/community-support/shown') shownCalls += 1;
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    const first = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(first.result.current.loading).toBe(false));
+    expect(first.result.current.state?.promptActive).toBe(true);
+
+    await act(async () => {
+      await first.result.current.reserveDisplay();
+    });
+    expect(shownCalls).toBe(0);
+
+    first.unmount();
+    const second = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(second.result.current.loading).toBe(false));
+    await act(async () => {
+      await second.result.current.reserveDisplay();
+    });
+    expect(shownCalls).toBe(0);
+  });
+});
+
+describe('CommunitySupportProvider mutations', () => {
+  it('sends the active promptId and ignores a stale deferral response', async () => {
+    let laterResolve: (response: Response) => void = () => {};
+    let getCalls = 0;
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint === '/community-support/state') {
+        getCalls += 1;
+        return json(getCalls === 1 ? activeState() : optedOutState());
+      }
+      if (method === 'POST' && endpoint === '/community-support/later') {
+        return new Promise<Response>((resolve) => {
+          laterResolve = resolve;
+        });
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.state?.promptActive).toBe(true));
+
+    let laterPromise: Promise<CommunitySupportState | null> = Promise.resolve(null);
+    act(() => {
+      laterPromise = result.current.later();
+    });
+
+    const laterCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/later');
+    expect(JSON.parse(String(laterCall?.[1]?.body))).toEqual({ expectedUserId: 7, promptId: 'p1' });
+
+    const otherTab = new FakeBroadcastChannel('community-support');
+    act(() => {
+      otherTab.postMessage({ accountId: 7, state: optedOutState({ revision: 4 }) });
+    });
+    await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
+
+    act(() => {
+      laterResolve(responseOf({ ok: true, state: suppressedState({ revision: 3 }) }));
+    });
+    await act(async () => {
+      await laterPromise;
+    });
+
+    expect(result.current.state?.status).toBe('opted_out');
+    expect(result.current.state?.revision).toBe(4);
+  });
+
+  it('switches accounts cleanly, ignores the old response and tags new mutations', async () => {
+    let oldResolve: (response: Response) => void = () => {};
+    let getCalls = 0;
+    const user8State = optedOutState({ revision: 9 });
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint === '/community-support/state') {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            oldResolve = resolve;
+          });
+        }
+        return json(user8State);
+      }
+      if (method === 'POST' && endpoint === '/community-support/opt-out') {
+        return json({ ok: true, state: user8State });
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    const { result, rerender } = renderHook(() => useCommunitySupport(), { wrapper });
+    expect(result.current.loading).toBe(true);
+
+    auth.userId = 8;
+    rerender();
+
+    expect(result.current.state).toBeNull();
+    await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
+    expect(result.current.state?.revision).toBe(9);
+    expect(getCalls).toBe(2);
+
+    act(() => {
+      oldResolve(responseOf(makeState({ status: 'eligible', revision: 1 })));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current.state?.status).toBe('opted_out');
+    expect(result.current.state?.revision).toBe(9);
+
+    await act(async () => {
+      await result.current.optOut();
+    });
+    const optOutCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/opt-out');
+    expect(JSON.parse(String(optOutCall?.[1]?.body))).toEqual({ expectedUserId: 8 });
+  });
+
+  it('refetches after a 409 identity change without writing the stale response', async () => {
+    let getCalls = 0;
+    mockedFetch.mockImplementation((endpoint: string, options?: { method?: string }) => {
+      const method = (options?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && endpoint === '/community-support/state') {
+        getCalls += 1;
+        return json(getCalls === 1 ? makeState() : optedOutState({ revision: 6 }));
+      }
+      if (method === 'POST' && endpoint === '/community-support/opt-out') {
+        return json({ error: 'IDENTITY_CHANGED', code: 'IDENTITY_CHANGED' }, 409);
+      }
+      return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
+    });
+
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    await act(async () => {
+      await result.current.optOut();
+    });
+
+    await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
+    expect(result.current.state?.revision).toBe(6);
+    expect(getCalls).toBe(2);
+  });
+});
+
+describe('CommunitySupportProvider cross-tab sync', () => {
+  it('applies an opt-out broadcast from another tab', async () => {
+    mockedFetch.mockImplementation(() => json(activeState()));
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.state?.promptActive).toBe(true));
+
+    const otherTab = new FakeBroadcastChannel('community-support');
+    act(() => {
+      otherTab.postMessage({ accountId: 7, state: optedOutState({ revision: 4 }) });
+    });
+
+    await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
+    expect(result.current.state?.revision).toBe(4);
+  });
+
+  it('ignores a broadcast for another account or an older revision', async () => {
+    mockedFetch.mockImplementation(() => json(activeState()));
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.state?.revision).toBe(2));
+
+    const otherTab = new FakeBroadcastChannel('community-support');
+    act(() => {
+      otherTab.postMessage({ accountId: 8, state: optedOutState({ revision: 9 }) });
+      otherTab.postMessage({ accountId: 7, state: suppressedState({ revision: 1 }) });
+    });
+
+    expect(result.current.state?.status).toBe('active');
+    expect(result.current.state?.revision).toBe(2);
+  });
+
+  it('refreshes once on window focus when the state may be stale', async () => {
+    let getCalls = 0;
+    mockedFetch.mockImplementation((endpoint: string) => {
+      if (endpoint === '/community-support/state') {
+        getCalls += 1;
+        return json(getCalls === 1 ? suppressedState() : optedOutState({ revision: 5 }));
+      }
+      return json({ error: `unexpected request: ${endpoint}` }, 500);
+    });
+
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.state?.status).toBe('suppressed'));
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
+    expect(getCalls).toBe(2);
+  });
+
+  it('refreshes once on visibilitychange to visible when the state may be stale', async () => {
+    let getCalls = 0;
+    mockedFetch.mockImplementation((endpoint: string) => {
+      if (endpoint === '/community-support/state') {
+        getCalls += 1;
+        return json(getCalls === 1 ? suppressedState() : optedOutState({ revision: 5 }));
+      }
+      return json({ error: `unexpected request: ${endpoint}` }, 500);
+    });
+
+    const { result } = renderHook(() => useCommunitySupport(), { wrapper });
+    await waitFor(() => expect(result.current.state?.status).toBe('suppressed'));
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    await waitFor(() => expect(result.current.state?.status).toBe('opted_out'));
+    expect(getCalls).toBe(2);
   });
 });

@@ -1,16 +1,51 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
+const auth = vi.hoisted(() => ({ userId: 7 }));
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: { userId: auth.userId } }),
+}));
+const deploy = vi.hoisted(() => ({
+  panelState: { isOpen: false, status: 'succeeded' } as { isOpen: boolean; status: string },
+}));
+vi.mock('@/context/DeployFeedbackContext', () => ({
+  useDeployFeedback: () => ({ panelState: deploy.panelState }),
+}));
 
 import { apiFetch } from '@/lib/api';
 import { CommunitySupportProvider, useCommunitySupport } from '@/context/CommunitySupportContext';
 import type { CommunitySupportState } from '@/lib/communitySupport';
 import { CommunitySupportCard } from './CommunitySupportCard';
+import { CommunitySupportSettings } from './CommunitySupportSettings';
 
 const mockedFetch = vi.mocked(apiFetch);
 const REPO_URL = 'https://github.com/Studio-Saelix/sencho';
 const DAY = 24 * 60 * 60 * 1000;
+
+class FakeBroadcastChannel {
+  static instances: FakeBroadcastChannel[] = [];
+
+  readonly name: string;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+
+  constructor(name: string) {
+    this.name = name;
+    FakeBroadcastChannel.instances.push(this);
+  }
+
+  postMessage(data: unknown) {
+    for (const instance of FakeBroadcastChannel.instances) {
+      if (instance !== this && instance.name === this.name) {
+        instance.onmessage?.({ data } as MessageEvent);
+      }
+    }
+  }
+
+  close() {
+    FakeBroadcastChannel.instances = FakeBroadcastChannel.instances.filter((instance) => instance !== this);
+  }
+}
 
 function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
   const now = Date.now();
@@ -20,6 +55,9 @@ function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySup
     eligibleAt: now - 1000,
     status: 'eligible',
     promptCount: 0,
+    displayCount: 0,
+    promptActive: false,
+    promptId: null,
     promptDue: true,
     lastPromptAt: null,
     nextPromptAt: now,
@@ -33,6 +71,45 @@ function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySup
   };
 }
 
+function activeState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
+  return makeState({
+    status: 'active',
+    promptCount: 1,
+    displayCount: 1,
+    promptActive: true,
+    promptId: 'p1',
+    promptDue: true,
+    revision: 2,
+    ...overrides,
+  });
+}
+
+function suppressedState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
+  const now = Date.now();
+  return makeState({
+    status: 'suppressed',
+    promptDue: false,
+    promptCount: 1,
+    displayCount: 1,
+    promptActive: false,
+    promptId: null,
+    suppressionUntil: now + DAY,
+    nextPromptAt: now + DAY,
+    revision: 3,
+    ...overrides,
+  });
+}
+
+function optedOutState(overrides: Partial<CommunitySupportState> = {}): CommunitySupportState {
+  return makeState({
+    status: 'opted_out',
+    promptDue: false,
+    optedOutAt: Date.now(),
+    revision: 4,
+    ...overrides,
+  });
+}
+
 function json(body: unknown, status = 200): Promise<Response> {
   return Promise.resolve({
     ok: status >= 200 && status < 300,
@@ -44,6 +121,7 @@ function json(body: unknown, status = 200): Promise<Response> {
 interface ApiPlan {
   initial: CommunitySupportState;
   initialStatus?: number;
+  shown?: CommunitySupportState;
   later?: CommunitySupportState;
   dismiss?: CommunitySupportState;
   optOut?: CommunitySupportState;
@@ -60,17 +138,16 @@ function installApi(plan: ApiPlan) {
       return json(plan.initial);
     }
     switch (`${method} ${endpoint}`) {
+      case 'POST /community-support/shown':
+        return json({ ok: true, state: plan.shown ?? activeState() });
       case 'POST /community-support/later':
-        return json({ ok: true, state: plan.later ?? makeState({ status: 'suppressed', promptDue: false }) });
+        return json({ ok: true, state: plan.later ?? suppressedState() });
       case 'POST /community-support/dismiss':
-        return json({ ok: true, state: plan.dismiss ?? makeState({ status: 'suppressed', promptDue: false }) });
+        return json({ ok: true, state: plan.dismiss ?? suppressedState() });
       case 'POST /community-support/opt-out':
-        return json({
-          ok: true,
-          state: plan.optOut ?? makeState({ status: 'opted_out', optedOutAt: Date.now(), promptDue: false }),
-        });
+        return json({ ok: true, state: plan.optOut ?? optedOutState() });
       case 'POST /community-support/open-repo':
-        return json({ ok: true, cooldownUntil: Date.now() + 60_000, state: plan.open ?? plan.initial });
+        return json({ ok: true, cooldownUntil: Date.now() + 60_000, state: plan.open ?? activeState() });
       default:
         return json({ error: `unexpected request: ${method} ${endpoint}` }, 500);
     }
@@ -83,36 +160,40 @@ function Probe() {
   return <span data-testid="probe">{label}</span>;
 }
 
-function renderCard(plan: ApiPlan) {
-  installApi(plan);
-  return render(
+function cardTree() {
+  return (
     <CommunitySupportProvider>
       <Probe />
       <CommunitySupportCard />
-    </CommunitySupportProvider>,
+    </CommunitySupportProvider>
   );
+}
+
+function renderCard(plan: ApiPlan) {
+  installApi(plan);
+  return render(cardTree());
 }
 
 const card = () => screen.queryByTestId('community-support-card');
 
-function suppressedState(overrides: Partial<CommunitySupportState> = {}) {
-  const now = Date.now();
-  return makeState({
-    status: 'suppressed',
-    promptDue: false,
-    promptCount: 1,
-    suppressionUntil: now + DAY,
-    nextPromptAt: now + DAY,
-    ...overrides,
-  });
+async function waitForActivePrompt() {
+  await waitFor(() => expect(screen.getByTestId('probe')).toHaveTextContent('active:1'));
 }
 
 beforeEach(() => {
   mockedFetch.mockReset();
+  auth.userId = 7;
+  deploy.panelState = { isOpen: false, status: 'succeeded' };
+  FakeBroadcastChannel.instances = [];
+  vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe('CommunitySupportCard visibility matrix', () => {
-  it('renders for an eligible, prompt-due person with a direct browser link', async () => {
+  it('renders for an eligible, prompt-due person and reserves the display once', async () => {
     renderCard({ initial: makeState() });
 
     const region = await screen.findByRole('region', { name: 'Support Sencho' });
@@ -121,19 +202,22 @@ describe('CommunitySupportCard visibility matrix', () => {
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
     expect(region).toHaveAttribute('aria-live', 'polite');
+
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/shown', {
+      method: 'POST',
+      localOnly: true,
+      body: JSON.stringify({ expectedUserId: 7 }),
+    }));
+    await waitForActivePrompt();
+    const shownCalls = mockedFetch.mock.calls.filter(([endpoint]) => endpoint === '/community-support/shown');
+    expect(shownCalls).toHaveLength(1);
   });
 
-  it('renders when a later prompt is due', async () => {
-    renderCard({
-      initial: makeState({
-        status: 'active',
-        promptCount: 1,
-        promptDue: true,
-        nextPromptAt: Date.now() - 1,
-      }),
-    });
+  it('stays visible while the reserved prompt is active', async () => {
+    renderCard({ initial: activeState() });
 
     expect(await screen.findByTestId('community-support-card')).toBeInTheDocument();
+    expect(mockedFetch.mock.calls.filter(([endpoint]) => endpoint === '/community-support/shown')).toHaveLength(0);
   });
 
   it('stays hidden while temporarily suppressed', async () => {
@@ -148,6 +232,7 @@ describe('CommunitySupportCard visibility matrix', () => {
       initial: makeState({
         status: 'suppressed',
         promptCount: 3,
+        displayCount: 3,
         promptDue: false,
         lastPromptAt: Date.now() - DAY,
         nextPromptAt: null,
@@ -160,13 +245,7 @@ describe('CommunitySupportCard visibility matrix', () => {
   });
 
   it('stays hidden after opt-out', async () => {
-    renderCard({
-      initial: makeState({
-        status: 'opted_out',
-        promptDue: false,
-        optedOutAt: Date.now(),
-      }),
-    });
+    renderCard({ initial: optedOutState() });
 
     await screen.findByText('opted_out:0');
     expect(card()).toBeNull();
@@ -177,59 +256,71 @@ describe('CommunitySupportCard visibility matrix', () => {
 
     await screen.findByText('error:state unavailable');
     expect(card()).toBeNull();
+    expect(mockedFetch.mock.calls.filter(([endpoint]) => endpoint === '/community-support/shown')).toHaveLength(0);
   });
 });
 
 describe('CommunitySupportCard dismiss actions', () => {
-  it('Maybe later calls later and updates local state', async () => {
-    renderCard({ initial: makeState(), later: suppressedState({ promptCount: 1 }) });
+  it('Maybe later sends the promptId and updates local state', async () => {
+    renderCard({ initial: makeState(), later: suppressedState({ promptCount: 1, revision: 3 }) });
     await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
 
     fireEvent.click(screen.getByRole('button', { name: 'Maybe later' }));
 
-    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/later', {
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/later', expect.objectContaining({
       method: 'POST',
       localOnly: true,
-    }));
+    })));
+    const laterCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/later');
+    expect(JSON.parse(String(laterCall?.[1]?.body))).toEqual({ expectedUserId: 7, promptId: 'p1' });
     await screen.findByText('suppressed:1');
     expect(card()).toBeNull();
   });
 
   it('Escape calls dismiss and updates local state', async () => {
-    renderCard({ initial: makeState(), dismiss: suppressedState({ promptCount: 1 }) });
+    renderCard({ initial: makeState(), dismiss: suppressedState({ promptCount: 1, revision: 3 }) });
     await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
 
     fireEvent.keyDown(window, { key: 'Escape' });
 
-    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/dismiss', {
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/dismiss', expect.objectContaining({
       method: 'POST',
       localOnly: true,
-    }));
+    })));
+    const dismissCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/dismiss');
+    expect(JSON.parse(String(dismissCall?.[1]?.body))).toEqual({ expectedUserId: 7, promptId: 'p1' });
     await screen.findByText('suppressed:1');
     expect(card()).toBeNull();
   });
 
   it('the close control calls dismiss', async () => {
-    renderCard({ initial: makeState(), dismiss: suppressedState({ promptCount: 1 }) });
+    renderCard({ initial: makeState(), dismiss: suppressedState({ promptCount: 1, revision: 3 }) });
     await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
 
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss support card' }));
 
-    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/dismiss', {
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/dismiss', expect.objectContaining({
       method: 'POST',
       localOnly: true,
-    }));
+    })));
+    const dismissCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/dismiss');
+    expect(JSON.parse(String(dismissCall?.[1]?.body))).toEqual({ expectedUserId: 7, promptId: 'p1' });
   });
 
   it("Don't show again calls opt-out and updates local state", async () => {
     renderCard({ initial: makeState() });
     await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
 
     fireEvent.click(screen.getByRole('button', { name: "Don't show again" }));
 
     await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/opt-out', {
       method: 'POST',
       localOnly: true,
+      body: JSON.stringify({ expectedUserId: 7 }),
     }));
     await screen.findByText('opted_out:0');
     expect(card()).toBeNull();
@@ -240,20 +331,91 @@ describe('CommunitySupportCard browser open', () => {
   it('records open-repo only and never claims a star or completion', async () => {
     renderCard({ initial: makeState() });
     const region = await screen.findByRole('region', { name: 'Support Sencho' });
+    await waitForActivePrompt();
 
     fireEvent.click(within(region).getByRole('link', { name: /Open on GitHub/i }));
 
     await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/open-repo', {
       method: 'POST',
       localOnly: true,
+      body: JSON.stringify({ expectedUserId: 7 }),
     }));
     expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/later', expect.anything());
     expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/opt-out', expect.anything());
     expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/self-report', expect.anything());
     expect(card()).toBeInTheDocument();
-    expect(screen.getByTestId('probe')).toHaveTextContent('eligible:0');
+    expect(screen.getByTestId('probe')).toHaveTextContent('active:1');
     expect(screen.queryByText(/starred|completed|confirmed star/i)).toBeNull();
     expect(screen.getByRole('status')).toHaveTextContent('Opened the Sencho repository on GitHub');
+  });
+});
+
+describe('CommunitySupportCard contextual suppression', () => {
+  it('hides throughout preparing, streaming and failed operations while Settings stays available', async () => {
+    installApi({ initial: makeState() });
+    const view = render(
+      <CommunitySupportProvider>
+        <Probe />
+        <CommunitySupportCard />
+        <CommunitySupportSettings />
+      </CommunitySupportProvider>,
+    );
+    await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
+
+    deploy.panelState = { isOpen: true, status: 'preparing' };
+    view.rerender(
+      <CommunitySupportProvider>
+        <Probe />
+        <CommunitySupportCard />
+        <CommunitySupportSettings />
+      </CommunitySupportProvider>,
+    );
+    expect(card()).toBeNull();
+    expect(screen.getByRole('link', { name: /Open Sencho on GitHub/i })).toBeInTheDocument();
+
+    deploy.panelState = { isOpen: true, status: 'streaming' };
+    view.rerender(
+      <CommunitySupportProvider>
+        <Probe />
+        <CommunitySupportCard />
+        <CommunitySupportSettings />
+      </CommunitySupportProvider>,
+    );
+    expect(card()).toBeNull();
+
+    deploy.panelState = { isOpen: true, status: 'failed' };
+    view.rerender(
+      <CommunitySupportProvider>
+        <Probe />
+        <CommunitySupportCard />
+        <CommunitySupportSettings />
+      </CommunitySupportProvider>,
+    );
+    expect(card()).toBeNull();
+    expect(screen.getByRole('link', { name: /Open Sencho on GitHub/i })).toBeInTheDocument();
+
+    deploy.panelState = { isOpen: false, status: 'failed' };
+    view.rerender(
+      <CommunitySupportProvider>
+        <Probe />
+        <CommunitySupportCard />
+        <CommunitySupportSettings />
+      </CommunitySupportProvider>,
+    );
+    expect(await screen.findByTestId('community-support-card')).toBeInTheDocument();
+  });
+});
+
+describe('CommunitySupportCard cross-tab suppression', () => {
+  it('hides promptly when another tab opts out', async () => {
+    renderCard({ initial: activeState() });
+    await screen.findByTestId('community-support-card');
+
+    const otherTab = new FakeBroadcastChannel('community-support');
+    otherTab.postMessage({ accountId: 7, state: optedOutState({ revision: 4 }) });
+
+    await waitFor(() => expect(card()).toBeNull());
   });
 });
 
@@ -264,7 +426,7 @@ describe('CommunitySupportCard accessibility', () => {
     document.body.appendChild(before);
     before.focus();
 
-    renderCard({ initial: makeState() });
+    renderCard({ initial: activeState() });
     const region = await screen.findByRole('region', { name: 'Support Sencho' });
 
     expect(document.activeElement).toBe(before);

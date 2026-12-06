@@ -2,6 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
+const auth = vi.hoisted(() => ({ userId: 7 }));
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: { userId: auth.userId } }),
+}));
 
 import { apiFetch } from '@/lib/api';
 import { CommunitySupportProvider, useCommunitySupport } from '@/context/CommunitySupportContext';
@@ -20,6 +24,9 @@ function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySup
     eligibleAt: now - 1000,
     status: 'eligible',
     promptCount: 0,
+    displayCount: 0,
+    promptActive: false,
+    promptId: null,
     promptDue: true,
     lastPromptAt: null,
     nextPromptAt: now,
@@ -84,6 +91,7 @@ function renderSettings(initial: CommunitySupportState, initialStatus = 200, sel
 
 beforeEach(() => {
   mockedFetch.mockReset();
+  auth.userId = 7;
 });
 
 describe('CommunitySupportSettings availability', () => {
@@ -158,10 +166,12 @@ describe('CommunitySupportSettings self-report', () => {
     const button = await screen.findByRole('button', { name: /I've starred Sencho/i });
     fireEvent.click(button);
 
-    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/self-report', {
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/self-report', expect.objectContaining({
       method: 'POST',
       localOnly: true,
-    }));
+    })));
+    const selfReportCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/self-report');
+    expect(JSON.parse(String(selfReportCall?.[1]?.body))).toEqual({ expectedUserId: 7 });
     await screen.findByText('suppressed:0');
     expect(await screen.findByText(/your note, not a verified star/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /I've starred Sencho/i })).toBeNull();
@@ -176,10 +186,12 @@ describe('CommunitySupportSettings browser link', () => {
 
     fireEvent.click(link);
 
-    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/open-repo', {
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/open-repo', expect.objectContaining({
       method: 'POST',
       localOnly: true,
-    }));
+    })));
+    const openCall = mockedFetch.mock.calls.find(([endpoint]) => endpoint === '/community-support/open-repo');
+    expect(JSON.parse(String(openCall?.[1]?.body))).toEqual({ expectedUserId: 7 });
     expect(link).not.toHaveTextContent(/starred|completed/i);
   });
 });

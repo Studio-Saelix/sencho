@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ExternalLink, Star, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { useDeployFeedback } from '@/context/DeployFeedbackContext';
 import { useCommunitySupport } from '@/context/CommunitySupportContext';
 import {
   COMMUNITY_SUPPORT_REPOSITORY_URL,
@@ -14,13 +15,32 @@ import {
  * never claims a confirmed star and never marks the campaign complete.
  */
 export function CommunitySupportCard() {
-  const { state, later, dismiss, optOut, recordOpen } = useCommunitySupport();
+  const { state, error, later, dismiss, optOut, recordOpen, reserveDisplay } = useCommunitySupport();
+  const { panelState } = useDeployFeedback();
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
+  const reserveRequestedRef = useRef<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
 
-  const visible = shouldShowCommunitySupportCard(state);
+  // Never interrupt a deploy, recovery or failed operation with a support card.
+  const operationSuppressed = panelState.isOpen
+    && (panelState.status === 'preparing'
+      || panelState.status === 'streaming'
+      || panelState.status === 'failed');
+
+  const visible = !operationSuppressed && error === null && shouldShowCommunitySupportCard(state);
   const repositoryUrl = state?.repositoryUrl ?? COMMUNITY_SUPPORT_REPOSITORY_URL;
+
+  useEffect(() => {
+    if (!visible || !state) return;
+    if (state.promptActive || state.promptId !== null) return;
+    const key = `${state.campaignId}:${state.eligibleAt ?? 'null'}:${state.promptCount}`;
+    if (reserveRequestedRef.current === key) return;
+    reserveRequestedRef.current = key;
+    // One reservation for this due display; the provider also guards repeated
+    // calls, and the backend keeps it atomic across mounts and tabs.
+    void reserveDisplay();
+  }, [visible, state, reserveDisplay]);
 
   const runAction = useCallback(async (action: () => Promise<unknown>) => {
     if (pendingRef.current) return;

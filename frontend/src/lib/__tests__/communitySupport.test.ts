@@ -5,12 +5,14 @@ vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
 import { apiFetch } from '@/lib/api';
 import {
   COMMUNITY_SUPPORT_REPOSITORY_URL,
+  CommunitySupportRequestError,
   deferCommunitySupportPrompt,
   dismissCommunitySupportPrompt,
   fetchCommunitySupportState,
   isCommunitySupportReminderPhaseFinished,
   optOutCommunitySupport,
   recordCommunitySupportRepoOpened,
+  reserveCommunitySupportPrompt,
   selfReportCommunitySupport,
   shouldShowCommunitySupportCard,
   type CommunitySupportState,
@@ -27,6 +29,9 @@ function makeState(overrides: Partial<CommunitySupportState> = {}): CommunitySup
     eligibleAt: now - 1000,
     status: 'eligible',
     promptCount: 0,
+    displayCount: 0,
+    promptActive: false,
+    promptId: null,
     promptDue: true,
     lastPromptAt: null,
     nextPromptAt: now,
@@ -48,6 +53,11 @@ function json(body: unknown, status = 200): Promise<Response> {
   } as Response);
 }
 
+function bodyOfLastCall(): unknown {
+  const [, options] = mockedFetch.mock.calls[mockedFetch.mock.calls.length - 1];
+  return JSON.parse(String(options?.body));
+}
+
 beforeEach(() => {
   mockedFetch.mockReset();
 });
@@ -63,44 +73,88 @@ describe('communitySupport client', () => {
     expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/state?manual=1', { localOnly: true });
   });
 
-  it('posts each transition to the right browser-only endpoint', async () => {
-    const state = makeState({ status: 'suppressed', promptDue: false });
+  it('reserves a display with the expected account', async () => {
+    const active = makeState({
+      status: 'active',
+      promptCount: 1,
+      displayCount: 1,
+      promptActive: true,
+      promptId: 'p1',
+      revision: 2,
+    });
+    mockedFetch.mockImplementation(() => json({ ok: true, state: active }));
+
+    const result = await reserveCommunitySupportPrompt(7);
+
+    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/shown', {
+      method: 'POST',
+      localOnly: true,
+      body: JSON.stringify({ expectedUserId: 7 }),
+    });
+    expect(result.promptId).toBe('p1');
+    expect(result.promptActive).toBe(true);
+  });
+
+  it('posts deferrals with the active prompt id and expected account', async () => {
+    const state = makeState({ status: 'suppressed', promptDue: false, revision: 3 });
     mockedFetch.mockImplementation(() => json({ ok: true, state }));
 
-    await deferCommunitySupportPrompt();
-    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/later', { method: 'POST', localOnly: true });
+    await deferCommunitySupportPrompt({ expectedUserId: 7, promptId: 'p1' });
+    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/later', expect.objectContaining({
+      method: 'POST',
+      localOnly: true,
+    }));
+    expect(bodyOfLastCall()).toEqual({ expectedUserId: 7, promptId: 'p1' });
 
-    await dismissCommunitySupportPrompt();
-    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/dismiss', { method: 'POST', localOnly: true });
-
-    await optOutCommunitySupport();
-    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/opt-out', { method: 'POST', localOnly: true });
-
-    await selfReportCommunitySupport();
-    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/self-report', { method: 'POST', localOnly: true });
+    await dismissCommunitySupportPrompt({ expectedUserId: 7, promptId: 'p1' });
+    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/dismiss', expect.objectContaining({
+      method: 'POST',
+      localOnly: true,
+    }));
+    expect(bodyOfLastCall()).toEqual({ expectedUserId: 7, promptId: 'p1' });
   });
 
-  it('records a repository open and returns the unchanged state and cooldown', async () => {
-    const state = makeState();
-    mockedFetch.mockImplementation(() => json({ ok: true, cooldownUntil: 12345, state }));
+  it('posts the remaining transitions with the expected account', async () => {
+    const state = makeState({ status: 'suppressed', promptDue: false, revision: 3 });
+    mockedFetch.mockImplementation(() => json({ ok: true, state }));
 
-    const result = await recordCommunitySupportRepoOpened();
+    await optOutCommunitySupport(7);
+    expect(bodyOfLastCall()).toEqual({ expectedUserId: 7 });
 
-    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/open-repo', { method: 'POST', localOnly: true });
-    expect(result.cooldownUntil).toBe(12345);
-    expect(result.state.promptCount).toBe(state.promptCount);
+    await selfReportCommunitySupport(7);
+    expect(bodyOfLastCall()).toEqual({ expectedUserId: 7 });
+
+    await recordCommunitySupportRepoOpened(7);
+    expect(mockedFetch).toHaveBeenLastCalledWith('/community-support/open-repo', expect.objectContaining({
+      method: 'POST',
+      localOnly: true,
+    }));
+    expect(bodyOfLastCall()).toEqual({ expectedUserId: 7 });
   });
 
-  it('throws the server message on a refused request', async () => {
-    mockedFetch.mockImplementation(() => json({ error: 'campaign refused' }, 403));
+  it('carries the HTTP status on a refused request', async () => {
+    mockedFetch.mockImplementation(() => json({ error: 'IDENTITY_CHANGED', code: 'IDENTITY_CHANGED' }, 409));
 
-    await expect(fetchCommunitySupportState()).rejects.toThrow('campaign refused');
+    await expect(optOutCommunitySupport(7)).rejects.toMatchObject({
+      name: 'CommunitySupportRequestError',
+      status: 409,
+      code: 'IDENTITY_CHANGED',
+    });
+    await expect(optOutCommunitySupport(7)).rejects.toBeInstanceOf(CommunitySupportRequestError);
   });
 });
 
 describe('communitySupport state helpers', () => {
-  it('shows the card only for a successful prompt-due eligible state', () => {
+  it('shows the card for an active or prompt-due eligible state', () => {
     expect(shouldShowCommunitySupportCard(makeState())).toBe(true);
+    expect(shouldShowCommunitySupportCard(makeState({
+      status: 'active',
+      promptActive: true,
+      promptId: 'p1',
+      promptCount: 1,
+      displayCount: 1,
+    }))).toBe(true);
+    expect(shouldShowCommunitySupportCard(makeState({ enabled: false }))).toBe(false);
     expect(shouldShowCommunitySupportCard(makeState({ eligible: false, promptDue: false }))).toBe(false);
     expect(shouldShowCommunitySupportCard(makeState({ status: 'opted_out', optedOutAt: 1, promptDue: false }))).toBe(false);
     expect(shouldShowCommunitySupportCard(makeState({ selfReportedAt: 1, promptDue: false }))).toBe(false);
@@ -116,6 +170,7 @@ describe('communitySupport state helpers', () => {
     expect(isCommunitySupportReminderPhaseFinished(makeState({
       status: 'suppressed',
       promptCount: 3,
+      displayCount: 3,
       promptDue: false,
       nextPromptAt: null,
       suppressionUntil: null,
@@ -125,6 +180,7 @@ describe('communitySupport state helpers', () => {
       status: 'opted_out',
       optedOutAt: 1,
       promptCount: 3,
+      displayCount: 3,
       promptDue: false,
       nextPromptAt: null,
     }))).toBe(false);
