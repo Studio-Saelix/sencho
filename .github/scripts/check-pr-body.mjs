@@ -65,9 +65,25 @@ for (let index = visualProofAt + 1; index < lines.length; index += 1) {
   if (lines[index].trimEnd().startsWith('## ')) break;
   visualProofLines.push(lines[index]);
 }
-const visualProof = visualProofLines
-  .join('\n')
-  .replace(/<!--[\s\S]*?-->/g, '');
+const visualProof = stripHtmlComments(visualProofLines.join('\n'));
+
+// Remove every complete comment and drop an orphan opener through the end of
+// the section. Removing only complete comments with a regex leaves a stray
+// `<!--` behind, which can hide or inject proof in the text that gets tested.
+function stripHtmlComments(text) {
+  const open = '<!--';
+  const close = '-->';
+  let stripped = '';
+  let index = 0;
+  for (;;) {
+    const openAt = text.indexOf(open, index);
+    if (openAt === -1) return stripped + text.slice(index);
+    stripped += text.slice(index, openAt);
+    const closeAt = text.indexOf(close, openAt + open.length);
+    if (closeAt === -1) return stripped;
+    index = closeAt + close.length;
+  }
+}
 
 const proofPatterns = [
   /!\[[^\]]*\]\([^)]*\)/,
