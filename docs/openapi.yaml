@@ -1903,7 +1903,9 @@ components:
             `400`), and `root_not_authorized` (no stack declares the directory now as a bind it
             may write). An overwrite confirm of a directory answers `nested_mount`,
             `root_not_authorized` and `path_mapping_unproven` with `409 precondition_failed`,
-            because each is a state that moved since the preview.
+            because each is a state that moved since the preview. Guarded retention
+            execution adds `plan_changed` (`409 precondition_failed`) when the plan digest
+            the caller reviewed no longer matches the plan evaluated under the lock.
 
     RecoveryOperation:
       type: object
@@ -1917,7 +1919,7 @@ components:
           description: Caller-supplied key. A replay of the same key answers the same operation.
         kind:
           type: string
-          enum: [create_point, verify_point, restore, repository_init]
+          enum: [create_point, verify_point, restore, repository_init, retention_prune]
         storageId: { type: ["string", "null"] }
         pointId: { type: ["string", "null"] }
         actor: { type: string }
@@ -2378,14 +2380,22 @@ components:
 
     RecoveryRetentionPlan:
       type: object
-      required: [dryRun, generatedAt, policy, activeRepositoryId, storages, summary, warnings]
-      description: A dry-run decision for every recorded point. Nothing is removed by reading it.
+      required: [dryRun, generatedAt, digest, policy, activeRepositoryId, storages, summary, warnings]
+      description: |
+        A decision for every recorded point. Reading it removes nothing. Its `digest`
+        is what a retention execution names: the run re-evaluates the plan under the
+        repository lock and refuses a digest that no longer matches.
       properties:
         dryRun:
           type: boolean
           enum: [true]
-          description: Always true. This release has no retention execution path.
+          description: Always true. This is a plan; `POST /api/recovery/retention/execute` is the run.
         generatedAt: { type: integer }
+        digest:
+          type: string
+          description: |
+            A stable SHA-256 of the exact decisions and the repository generation,
+            excluding the clock. Send it back to the execute route to run this plan.
         policy:
           type: object
           required: [version, pathPoints, rootPoints]
@@ -2411,7 +2421,7 @@ components:
             keep: { type: integer }
             remove:
               type: integer
-              description: Removal candidates. No route in this release removes them.
+              description: Removal candidates. An approved execution forgets these snapshots, then prunes.
             held: { type: integer }
             lastVerifiedGoodRoot: { type: integer }
         warnings:
@@ -2477,13 +2487,13 @@ components:
         decision:
           type: string
           enum: [keep, remove]
-          description: Whether retention keeps the point or marks it for removal. A `remove` value is a removal candidate; this route does not execute it.
+          description: Whether retention keeps the point or marks it for removal. An approved execution forgets a `remove` point's snapshot and then prunes.
         reasons:
           type: array
           description: Every fact that decided this point. A point can carry more than one.
           items:
             type: string
-            enum: [held, referenced, last_verified_good_root, pending_capture, partial_capture, failed_capture, completion_unknown, integrity_unverified, integrity_mismatch, evidence_inconsistent, inactive_repository, within_retention, over_age_limit, over_count_limit]
+            enum: [held, referenced, last_verified_good_root, already_forgotten, pending_capture, partial_capture, failed_capture, completion_unknown, integrity_unverified, integrity_mismatch, evidence_inconsistent, inactive_repository, within_retention, over_age_limit, over_count_limit]
         rank:
           type: ["integer", "null"]
           description: 1-based position among trusted points of this kind on that storage, newest first. Null when the point is not rank eligible.
@@ -2527,6 +2537,87 @@ components:
         warning:
           type: string
           description: States that the repository shares this node's failure domain and is not an off-host copy.
+
+    RecoveryExpectedSnapshot:
+      type: object
+      required: [pointId, snapshotId, storageKey, kind, repositoryId]
+      properties:
+        pointId: { type: string }
+        snapshotId: { type: string }
+        storageKey: { type: string }
+        kind:
+          type: string
+          enum: [root, path]
+        repositoryId: { type: string }
+
+    RecoveryMaintenance:
+      type: object
+      description: |
+        The evidence of one guarded retention run: the plan it was admitted
+        against, the snapshots it may forget, what it forgot and what remained,
+        and whether a prune ran. A partial forget never prunes.
+      required: [id, operationId, repositoryId, planDigest, planGeneratedAt, expectedSnapshots, forgottenPointIds, remainingPointIds, forgetState, pruneState, reclaimedBytes, errorClass, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        operationId: { type: string, format: uuid }
+        repositoryId: { type: string }
+        planDigest: { type: string }
+        planGeneratedAt: { type: integer }
+        expectedSnapshots:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoveryExpectedSnapshot"
+        forgottenPointIds:
+          type: array
+          items: { type: string }
+        remainingPointIds:
+          type: array
+          items: { type: string }
+        forgetState:
+          type: string
+          enum: [pending, partial, complete]
+        pruneState:
+          type: string
+          enum: [pending, succeeded, failed]
+        pruneStartedAt: { type: ["integer", "null"] }
+        reclaimedBytes: { type: ["integer", "null"] }
+        errorClass:
+          type: ["string", "null"]
+        createdAt: { type: integer }
+        updatedAt: { type: integer }
+
+    RecoveryMaintenanceAccepted:
+      type: object
+      required: [operation, maintenance]
+      properties:
+        operation:
+          $ref: "#/components/schemas/RecoveryOperation"
+        maintenance:
+          type: object
+          description: The run's plan digest, every storage it locks, and the snapshots it may forget.
+          required: [planDigest, storageKeys, expectedSnapshots]
+          properties:
+            planDigest: { type: string }
+            storageKeys:
+              type: array
+              items: { type: string }
+            expectedSnapshots:
+              type: array
+              items:
+                $ref: "#/components/schemas/RecoveryExpectedSnapshot"
+
+    RecoveryRetentionExecuteRequest:
+      type: object
+      required: [idempotencyKey, planDigest]
+      properties:
+        idempotencyKey:
+          type: string
+          minLength: 1
+          maxLength: 200
+        planDigest:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: The `digest` of the plan the administrator reviewed.
 
   responses:
     Unauthorized:
@@ -6894,6 +6985,61 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/RecoveryForbidden"
+        "503":
+          $ref: "#/components/responses/RecoveryUnavailable"
+        "500":
+          $ref: "#/components/responses/RecoveryInternalError"
+
+  /api/recovery/retention/execute:
+    post:
+      operationId: executeRecoveryRetention
+      tags: [Recovery]
+      summary: Forget the approved snapshots and prune, in one guarded run
+      description: |
+        Re-evaluates the plan under the repository lock and every touched storage
+        lock, refuses it when the plan digest no longer matches, forgets only the
+        approved snapshots with `restic forget`, then reclaims space with
+        `restic prune` in the same operation. The last verified good root, held
+        and referenced points, and every point outside the active repository are
+        never removed.
+
+        A forget that leaves some approved snapshots in place ends `partial` and
+        never prunes. A prune failure after a complete forget ends `failed`, and
+        the forgotten points stay forgotten. An interrupted run ends
+        `completion_unknown`; its repository lock stays stale until an
+        administrator reviews it and re-checks the repository.
+
+        Requires permission to change system settings. A new request answers
+        `202`; a replay of the same key answers `200` with the same operation.
+      parameters:
+        - $ref: "#/components/parameters/nodeId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecoveryRetentionExecuteRequest"
+      responses:
+        "202":
+          description: The retention run was admitted and is executing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryMaintenanceAccepted"
+        "200":
+          description: A replay of the same request returned the operation it already created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryMaintenanceAccepted"
+        "400":
+          $ref: "#/components/responses/RecoveryBadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/RecoveryForbidden"
+        "409":
+          $ref: "#/components/responses/RecoveryConflict"
         "503":
           $ref: "#/components/responses/RecoveryUnavailable"
         "500":

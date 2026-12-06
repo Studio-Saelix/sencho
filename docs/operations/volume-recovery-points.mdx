@@ -579,9 +579,27 @@ See [Docker socket proxy](/operations/self-hosting#docker-socket-proxy) for the 
 
 ## Growth and retention
 
-Nothing removes points, and nothing prunes the repository. Every point you create adds packs to the repository volume, and every restore leaves a new volume behind until you remove it. Plan disk for both:
+Retention is a two-step administrator action, and neither step runs on a schedule by itself.
 
-- Keep an eye on the repository volume's size. There is no automatic cleanup.
+1. `GET /api/recovery/retention/plan` answers a plan: for every point, whether retention would keep it or remove it, and why. The plan carries a `digest` that names exactly those decisions and the repository generation, not the clock. A plan generated a minute later for the same evidence has the same digest.
+2. `POST /api/recovery/retention/execute` sends that digest back. The node takes the repository lock and one lock for every storage with a removal, re-evaluates the plan under those locks, and refuses with `409 precondition_failed` and `reason: "plan_changed"` if any decision moved. Otherwise it forgets only the approved snapshots with `restic forget`, then reclaims space with `restic prune` in the same operation.
+
+What is never removed:
+
+- The last verified good root of a storage identity.
+- A held point. Only the holder subsystem clears a hold; there is no administrator break-glass.
+- A referenced point: a live restore intent still names it.
+- Every point outside the active repository. An inactive or replaced repository keeps its points as evidence.
+- A point that is pending, partial, failed or completion-unknown, lacks a verified check for a root, or has a mismatched or errored check.
+- A point a previous run already forgot. Its row stays for audit and is never selected again.
+
+A point is only a removal candidate when its capture is complete and finalized and it is past the age or count limit; a root also needs a latest check of `verified`, and a path point needs a latest check that is not `error` or `mismatch`.
+
+Forget and prune are reported apart. A forget that leaves approved snapshots in the repository ends `partial` and never prunes: the remaining packs are still referenced by snapshots nobody approved. A prune failure after a complete forget ends `failed`; the forgotten points stay marked forgotten. A run whose process was lost ends `completion_unknown`, and its repository lock stays stale so an administrator reviews it and re-checks the repository before any other write. Startup never releases a stale retention lock and never resumes a prune.
+
+Disk capacity is advisory. A run does not fail because free space is low; it fails closed only on a real `insufficient_space`. It also refuses while another point read is open on the repository, with `409 lock_held` and `reason: "read_capacity"`. Every run still adds packs to the repository volume until an execution prunes them, and every restore leaves a new volume behind until you remove it. Plan disk for both:
+
+- Keep an eye on the repository volume's size.
 - After you have checked a restored volume, remove it with `docker volume rm` like any other volume you no longer need.
 - A replacement repository starts empty but keeps the old volume, so a replace does not reclaim space by itself.
 
@@ -593,13 +611,13 @@ A recovery request for a remote node runs on that node. The control instance for
 
 A role assigned on the node itself covers every volume on that node, including a volume shared by several stacks and a volume no stack declares, whether the request runs on that node directly or is relayed by the control instance. A role assigned on a single stack covers only a volume that stack alone uses, and only when the request runs on that node directly: a stack-scoped grant is refused over a relay, so give the operator a node-wide grant to use recovery on a remote node.
 
-A node that predates host directory points or path restores is refused a directory capture or a path restore by the control instance, with `409 UPDATE_REQUIRED`, before the request reaches it, over the direct connection and over a Pilot tunnel alike. Every other call on a directory is addressed by a storage, point or restore id such a node cannot hold.
+A node that predates host directory points, path restores or guarded retention execution is refused a directory capture, a path restore or a retention execution by the control instance, with `409 UPDATE_REQUIRED`, before the request reaches it, over the direct connection and over a Pilot tunnel alike. Every other call on a directory is addressed by a storage, point or restore id such a node cannot hold.
 
 Reading points requires read access to the stacks that use the volume or directory. Capturing and restoring require edit access to those stacks. Provisioning or replacing the repository, and releasing the repository lock, are administrator actions.
 
 ## The HTTP surface
 
-Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview needs a Full Admin token because it reads system settings. The `POST` calls (repository, capture, verify, restore, overwrite, cancel, resolve, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, and repository calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
+Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview and the retention execution need a Full Admin token because they read system settings. The `POST` calls (repository, capture, verify, restore, overwrite, cancel, resolve, retention execution, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, repository, and retention execution calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
 
 ### Read this node's recovery status
 
@@ -742,11 +760,24 @@ curl https://your-sencho-instance:1852/api/recovery/retention/plan \
   -H "Authorization: Bearer $SENCHO_TOKEN"
 ```
 
-The plan answers whether retention would keep or remove each recorded point and why. It is a dry run: it removes no point, deletes no snapshot, starts no helper and runs no restic command. The same evaluator answers an administrator's preview and a future scheduled run, so the preview shows the decision the schedule would make for the same evidence.
+The plan answers whether retention would keep or remove each recorded point and why. It is a preview: it removes no point, deletes no snapshot, starts no helper and runs no restic command. The same evaluator answers an administrator's preview and the execution that follows, so the preview shows the decision the run will make for the same evidence.
 
-The route needs a Full Admin token because it requires system settings and the answer names every storage on the node. A `remove` value is a removal candidate, not an action this call takes. Nothing is forgotten or pruned in this release.
+The route needs a Full Admin token because it requires system settings and the answer names every storage on the node. A `remove` value is a removal candidate, not an action this call takes.
 
-The response has the policy, the active repository, one group per storage, a decision and at least one reason for every point, a summary and warnings. A point's `decision` is `keep` or `remove`. Reasons include `within_retention`, `held`, `referenced`, `last_verified_good_root`, and unknown evidence reasons such as `pending_capture`, `partial_capture`, `integrity_unverified`, `integrity_mismatch` and `evidence_inconsistent`. The last verified good root of a storage is always kept.
+The response has the policy, the active repository, the plan `digest`, one group per storage, a decision and at least one reason for every point, a summary and warnings. A point's `decision` is `keep` or `remove`. Reasons include `within_retention`, `held`, `referenced`, `last_verified_good_root`, `already_forgotten` (a previous run removed its snapshot), and unknown evidence reasons such as `pending_capture`, `partial_capture`, `integrity_unverified`, `integrity_mismatch` and `evidence_inconsistent`. The last verified good root of a storage is always kept.
+
+### Run retention
+
+```bash
+curl -X POST https://your-sencho-instance:1852/api/recovery/retention/execute \
+  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"idempotencyKey":"retention-2026-12-06","planDigest":"<the plan digest>"}'
+```
+
+The run takes the repository lock and one lock for every storage with a removal, re-evaluates the plan under them, and refuses with `409 precondition_failed` and `reason: "plan_changed"` when any decision moved since the preview. Otherwise it forgets only the approved snapshots, then prunes, and answers `202` with the operation and the run's evidence: `planDigest`, `storageKeys` and `expectedSnapshots`. Replaying the same key answers `200` with the same operation.
+
+A forget that leaves approved snapshots in place ends `partial` and does not prune. A prune failure after a complete forget ends `failed` and leaves the forgotten points marked forgotten. An interrupted run ends `completion_unknown` and keeps its repository lock stale for review. See [Growth and retention](#growth-and-retention).
 
 ### Browse a point's contents
 
@@ -854,7 +885,7 @@ The preview needs the access that restoring the volume's stacks requires, and th
 
 ### Error responses
 
-Every error from these routes has the same shape, except the `403 SCOPE_DENIED` that an API token of the wrong scope gets before the request reaches a route: that body carries `error` and `code` only, with no `errorClass`. `code` is the upper-cased error class, so a client can switch on one field. A refusal can also carry a `reason`, a stable token for the specific cause: `engine_starting`, `repository_not_initialized`, `repository_replaced`, `generation_changed`, `confirmation_mismatch`, `wrong_route`, `no_fence`, `fence_released`, `point_not_readable`, `path_not_found`, `not_a_directory`, `unsupported_entry_type`, `read_capacity`, `path_mapping_unproven`, `nested_mount`, `unsupported_target`, or `root_not_authorized`.
+Every error from these routes has the same shape, except the `403 SCOPE_DENIED` that an API token of the wrong scope gets before the request reaches a route: that body carries `error` and `code` only, with no `errorClass`. `code` is the upper-cased error class, so a client can switch on one field. A refusal can also carry a `reason`, a stable token for the specific cause: `engine_starting`, `repository_not_initialized`, `repository_replaced`, `generation_changed`, `confirmation_mismatch`, `wrong_route`, `no_fence`, `fence_released`, `point_not_readable`, `path_not_found`, `not_a_directory`, `unsupported_entry_type`, `read_capacity`, `path_mapping_unproven`, `nested_mount`, `unsupported_target`, `root_not_authorized`, or `plan_changed`.
 
 ```json
 {
