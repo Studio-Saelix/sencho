@@ -2140,7 +2140,20 @@ export class RecoveryEngineService {
       if (resticRan) {
         const lock = this.operations.getLock('repository', repository.id);
         if (lock?.ownerOperationId === operationId) {
-          await this.clearResticLocks(operationId, repository);
+          const cleared = await this.clearResticLocks(operationId, repository);
+          if (!cleared) {
+            // The restic lock may still be held. Releasing Sencho's lock would
+            // let the next run start against a repository restic still thinks is
+            // locked, so the outcome is unknown and the lock stays stale for a
+            // person to review, exactly as the capture path settles this.
+            console.warn(
+              '[Recovery] Retention run %s could not clear restic\'s lock; settling completion_unknown',
+              operationId,
+            );
+            runs.update(operationId, { errorClass: 'interrupted' });
+            this.operations.finish(operationId, { state: 'completion_unknown' });
+            return;
+          }
         } else {
           console.warn(
             '[Recovery] Retention run %s no longer owns the repository lock; skipping the restic unlock',

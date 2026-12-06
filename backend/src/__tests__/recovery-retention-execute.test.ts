@@ -261,6 +261,8 @@ interface FakeRunner {
   onRun: ((profile: string) => void) | null;
   /** Return an aborted prune. */
   pruneAborted: boolean;
+  /** Exit code of the unlock helper (restic unlock). */
+  unlockExit: number;
   /** A snapshot the fake forget removes even when the command then fails, for a partial case. */
   removeOnFailure: string | null;
   forgetGate: Promise<void> | null;
@@ -284,6 +286,7 @@ function fakeRunner(snapshotIds: string[]): FakeRunner {
     pruneKilled: false,
     onRun: null,
     pruneAborted: false,
+    unlockExit: 0,
     removeOnFailure: null,
     forgetGate: null,
     async run(spec) {
@@ -318,6 +321,11 @@ function fakeRunner(snapshotIds: string[]): FakeRunner {
         if (runner.listingFails) return { exitCode: 1, stderrTail: 'listing failed', aborted: false, killed: false };
         spec.onStdoutLine?.(JSON.stringify([...runner.present].map((id) => ({ id, short_id: id.slice(0, 8) }))));
         return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+      }
+      if (spec.profile === 'unlock') {
+        return runner.unlockExit === 0
+          ? { exitCode: 0, stderrTail: '', aborted: false, killed: false }
+          : { exitCode: runner.unlockExit, stderrTail: 'unlock failed', aborted: false, killed: false };
       }
       return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
     },
@@ -546,6 +554,28 @@ describe('execution', () => {
       .toMatchObject({ state: 'failed', errorClass: 'node_error' });
     // The Sencho lock is released only after the restic lock was cleared.
     expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId)).toBeNull();
+  });
+
+  it('settles completion_unknown when restic\'s lock cannot be cleared', async () => {
+    const { repositoryId, fake } = seedPlan();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    fake.forgetKilled = true;
+    // The Sencho lock is still ours, but the unlock helper fails: the restic
+    // lock may remain, so the intended failure would release the repository
+    // while restic still considers it locked.
+    fake.unlockExit = 1;
+
+    const result = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(fake.calls).toEqual(['forget', 'read', 'unlock']);
+    expect(operations.RecoveryOperationStore.getInstance().get(result.operation.id))
+      .toMatchObject({ state: 'completion_unknown', errorClass: 'interrupted' });
+    expect(maintenanceRuns.MaintenanceRunStore.getInstance().getByOperation(result.operation.id)?.errorClass)
+      .toBe('interrupted');
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId))
+      .toMatchObject({ staleSince: expect.any(Number) });
+    expect(warn.mock.calls.some(([format]) => String(format).includes('could not clear restic'))).toBe(true);
   });
 
   it('clears restic\'s lock after a killed prune', async () => {
