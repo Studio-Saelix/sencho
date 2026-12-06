@@ -77,6 +77,7 @@ function makeEvidence(
     holds: overrides.holds ?? [],
     verifications: overrides.verifications ?? [],
     references: overrides.references ?? [],
+    retired: false,
   };
 }
 

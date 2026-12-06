@@ -46,7 +46,7 @@ function context(): EngineExecutionContext {
     pointId: 'point-1',
     lock: {
       scope: 'repository', resourceKey: 'repo', ownerOperationId: 'op-1',
-      processEpoch: 'e', acquiredAt: 1, staleSince: null,
+      processEpoch: 'e', acquiredAt: 1, leaseExpiresAt: null, staleSince: null,
     },
     signal: new AbortController().signal,
     onProgress: () => undefined,

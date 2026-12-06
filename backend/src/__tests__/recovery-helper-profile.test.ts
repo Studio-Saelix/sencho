@@ -66,11 +66,13 @@ describe('recovery helper profiles', () => {
       // A logging driver would keep a copy of the output (the file itself, for a read).
       expect(hostConfig.LogConfig, profile).toEqual({ Type: 'none', Config: {} });
       expect(hostConfig.PidsLimit, profile).toBe(256);
-      // Only a capture stages restic's temporary packs, so only it gets the larger
-      // scratch and the memory a tmpfs is charged to.
-      expect(hostConfig.Memory, profile).toBe(profile === 'backup' ? 2 * 1024 * 1024 * 1024 : 1024 * 1024 * 1024);
+      // Only a capture and a prune stage restic's temporary packs, so only they
+      // get more scratch and the memory a tmpfs is charged to.
+      expect(hostConfig.Memory, profile).toBe(profile === 'backup' || profile === 'prune' ? 2 * 1024 * 1024 * 1024 : 1024 * 1024 * 1024);
       expect(hostConfig.Tmpfs, profile).toEqual({
-        '/tmp': profile === 'backup' ? 'size=512m,mode=1777' : 'size=64m,mode=1777',
+        '/tmp': profile === 'backup' ? 'size=512m,mode=1777'
+          : profile === 'prune' ? 'size=1g,mode=1777'
+            : 'size=64m,mode=1777',
       });
       // Given only volume names, no profile emits a bind, a socket or a host path.
       // A host directory reaches a helper only as a branded root (below).
@@ -173,6 +175,42 @@ describe('recovery helper profiles', () => {
     expect(hostConfig.Mounts).toEqual([
       { Type: 'volume', Source: 'repo-vol', Target: HELPER_REPOSITORY_MOUNT, ReadOnly: true, VolumeOptions: { NoCopy: true } },
     ]);
+  });
+
+  it('gives the forget and prune profiles a writable repository, no source or target, and their own scratch', () => {
+    expect(HELPER_PROFILES.forget).toEqual({
+      user: '0:0',
+      capAdd: [],
+      repositoryReadOnly: false,
+      needsRepository: true,
+      source: null,
+      target: null,
+      tmpfs: { '/tmp': 'size=64m,mode=1777' },
+      pidsLimit: 256,
+      memoryBytes: 1024 * 1024 * 1024,
+      timeoutMs: 300_000,
+    });
+    expect(HELPER_PROFILES.prune).toEqual({
+      user: '0:0',
+      capAdd: [],
+      repositoryReadOnly: false,
+      needsRepository: true,
+      source: null,
+      target: null,
+      tmpfs: { '/tmp': 'size=1g,mode=1777' },
+      pidsLimit: 256,
+      memoryBytes: 2 * 1024 * 1024 * 1024,
+      timeoutMs: null,
+    });
+    for (const profile of ['forget', 'prune'] as const) {
+      const { config, hostConfig } = specFor(profile, { repository: 'repo-vol' });
+      expect(hostConfig.CapDrop, profile).toEqual(['ALL']);
+      expect(hostConfig.CapAdd, profile).toBeUndefined();
+      expect(hostConfig.Mounts, profile).toEqual([
+        { Type: 'volume', Source: 'repo-vol', Target: HELPER_REPOSITORY_MOUNT, ReadOnly: false, VolumeOptions: { NoCopy: true } },
+      ]);
+      expect(config.Env, profile).toEqual(['RESTIC_PASSWORD_FILE=/dev/stdin', 'TMPDIR=/tmp']);
+    }
   });
 
   it('gives the swap profile exactly one writable mount and no repository', () => {

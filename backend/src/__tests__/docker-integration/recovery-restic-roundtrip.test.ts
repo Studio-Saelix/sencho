@@ -132,6 +132,7 @@ function context(operationId: string, signal = new AbortController().signal): En
       ownerOperationId: operationId,
       processEpoch: 'integration-epoch',
       acquiredAt: Date.now(),
+      leaseExpiresAt: null,
       staleSince: null,
     },
     signal,
