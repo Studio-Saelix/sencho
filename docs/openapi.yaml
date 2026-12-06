@@ -1919,7 +1919,7 @@ components:
           description: Caller-supplied key. A replay of the same key answers the same operation.
         kind:
           type: string
-          enum: [create_point, verify_point, restore, repository_init, retention_prune]
+          enum: [create_point, verify_point, restore, repository_init, retention_prune, repository_check]
         storageId: { type: ["string", "null"] }
         pointId: { type: ["string", "null"] }
         actor: { type: string }
