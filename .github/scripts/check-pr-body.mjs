@@ -54,3 +54,34 @@ if (problems.length > 0) {
   );
   process.exit(1);
 }
+
+// The Visual Proof section must carry an attachment or the explicit fallback.
+// A sentence describing a screenshot tells a reviewer nothing they can check.
+const visualProofAt = lines.findIndex(
+  (line) => line.trimEnd() === '## Visual Proof',
+);
+const visualProofLines = [];
+for (let index = visualProofAt + 1; index < lines.length; index += 1) {
+  if (lines[index].trimEnd().startsWith('## ')) break;
+  visualProofLines.push(lines[index]);
+}
+const visualProof = visualProofLines
+  .join('\n')
+  .replace(/<!--[\s\S]*?-->/g, '');
+
+const proofPatterns = [
+  /!\[[^\]]*\]\([^)]*\)/,
+  /<img/i,
+  /user-attachments|user-images\.githubusercontent\.com/i,
+  /https?:\/\/\S+\.(?:png|jpe?g|gif|webp|mp4|webm|mov)(?=[\s)]|$)/im,
+  /(?:youtube\.com|youtu\.be|loom\.com|vimeo\.com)/i,
+  /^No visual proof/im,
+];
+
+if (!proofPatterns.some((pattern) => pattern.test(visualProof))) {
+  console.error(
+    'Visual Proof must attach a screenshot or video, or say "No visual proof" ' +
+      'with a one-line reason. A description of an image is not proof.',
+  );
+  process.exit(1);
+}
