@@ -86,7 +86,7 @@ import {
   pointReadEligibility,
   skippedInDirectory,
 } from './pointContents';
-import { pointContentReadTargetFor, type PointContentReadTarget } from './authorization';
+import { existingDependents, pointContentReadTargetFor, type PointContentReadTarget, type StorageAuthorizationContext } from './authorization';
 import type {
   BackupEngine,
   ContentChunkSink,
@@ -697,7 +697,7 @@ export class RecoveryEngineService {
     idempotencyKey: string;
     requestDigest: string;
     transport: RecoveryOperation['transport'];
-    authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
+    authorize: (context: StorageAuthorizationContext) => boolean;
   }): Promise<AdmissionResult> {
     this.requireReady();
     // A retry after a lost answer returns the work already admitted, before the
@@ -742,7 +742,12 @@ export class RecoveryEngineService {
     // runs without a stack (the action globally, or a role on the node) rather
     // than against a narrower set.
     const storageKeyForCheck = resolution.kind === 'unrenderable' ? null : described.storageKey;
-    if (!input.authorize({ storageKey: storageKeyForCheck, dependents: resolution.dependents })) {
+    if (!input.authorize({
+      storageKey: storageKeyForCheck,
+      dependents: existingDependents(resolution.dependents, knownStackNames),
+      hasHistoricalPoints: this.hasHistoricalPoints(described.storageKey),
+      knownStackNames,
+    })) {
       throw new RecoveryError('permission_denied');
     }
     if (!described.eligible) throw new RecoveryError('invalid_request');
@@ -833,7 +838,7 @@ export class RecoveryEngineService {
     idempotencyKey: string;
     requestDigest: string;
     transport: RecoveryOperation['transport'];
-    authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
+    authorize: (context: StorageAuthorizationContext) => boolean;
     /** Whether the caller may protect the named stack, so it may be told the id names nothing. */
     authorizeStack: (stackName: string) => boolean;
   }): Promise<AdmissionResult> {
@@ -888,7 +893,12 @@ export class RecoveryEngineService {
     // A directory whose host path is unknown has no record yet; it is checked
     // against the stacks that declare it now, under a key no row can carry.
     const keyForCheck = requiresNodeWideCheck(resolution) ? null : (naturalKey ?? `unmapped:${candidate.senchoPath}`);
-    if (!input.authorize({ storageKey: keyForCheck, dependents: resolution.dependents })) {
+    if (!input.authorize({
+      storageKey: keyForCheck,
+      dependents: existingDependents(resolution.dependents, knownStackNames),
+      hasHistoricalPoints: this.hasHistoricalPoints(keyForCheck),
+      knownStackNames,
+    })) {
       throw new RecoveryError('permission_denied');
     }
     if (candidate.status === 'mapping_unreadable') {
@@ -942,7 +952,12 @@ export class RecoveryEngineService {
     }
     const locator = alias ? alias.locator : hostPath;
     if (alias && alias.locator !== hostPath) {
-      if (!input.authorize({ storageKey: keyForCheck === null ? null : alias.storageKey, dependents: resolution.dependents })) {
+      if (!input.authorize({
+        storageKey: keyForCheck === null ? null : alias.storageKey,
+        dependents: existingDependents(resolution.dependents, knownStackNames),
+        hasHistoricalPoints: this.hasHistoricalPoints(alias.storageKey),
+        knownStackNames,
+      })) {
         throw new RecoveryError('permission_denied');
       }
     }
@@ -1031,7 +1046,7 @@ export class RecoveryEngineService {
     transport: RecoveryOperation['transport'];
     method: IntegrityMethod;
     /** A null `storageKey` means the dependent set is unknown: check globally. */
-    authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
+    authorize: (context: StorageAuthorizationContext) => boolean;
   }): Promise<AdmissionResult> {
     this.requireReady();
     // A retry returns the already admitted check before the point is read again:
@@ -1238,7 +1253,7 @@ export class RecoveryEngineService {
     requestDigest: string;
     transport: RecoveryOperation['transport'];
     /** A null `storageKey` means the dependent set is unknown: check globally. */
-    authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean;
+    authorize: (context: StorageAuthorizationContext) => boolean;
     authorizeCrossStack: (stackName: string) => boolean;
     /**
      * Throws when the target volume cannot be restored into. It runs once the
@@ -1412,6 +1427,8 @@ export class RecoveryEngineService {
     hubNode?: { id: number; name: string };
     authorizeStack: (stackName: string) => boolean;
     authorizeGlobal: () => boolean;
+    /** Global `system:settings`, for a detached storage identity. */
+    authorizeDetached?: () => boolean;
   }): Promise<OverwritePreview> {
     // Access first: a caller who may not restore this volume is told so even
     // while the engine is still starting.
@@ -1440,6 +1457,8 @@ export class RecoveryEngineService {
     transport: RecoveryOperation['transport'];
     authorizeStack: (stackName: string) => boolean;
     authorizeGlobal: () => boolean;
+    /** Global `system:settings`, for a detached storage identity. */
+    authorizeDetached?: () => boolean;
   }): Promise<AdmissionResult> {
     this.requireReady();
     const repository = this.requireActiveRepository();
@@ -1553,6 +1572,8 @@ export class RecoveryEngineService {
     actor: string;
     authorizeStack: (stackName: string) => boolean;
     authorizeGlobal: () => boolean;
+    /** Global `system:settings`, for a detached storage identity. */
+    authorizeDetached?: () => boolean;
   }): Promise<{ outcome: string }> {
     const intent = this.intents.get(input.intentId);
     // An id that names nothing is answered the same way a record the caller may
@@ -1771,6 +1792,8 @@ export class RecoveryEngineService {
     authorize: {
       authorizeStack: (stackName: string) => boolean;
       authorizeGlobal: () => boolean;
+      /** Global `system:settings`, the rule a detached storage identity gets. */
+      authorizeDetached?: () => boolean;
     },
     recorded?: OverwriteIntentScope,
   ): Promise<void> {
@@ -1778,6 +1801,13 @@ export class RecoveryEngineService {
     const storage = point ? StorageIdentityStore.getInstance().getById(point.storageId) : null;
     await this.requireStorageAccess(storage, (context) => {
       if (context.storageKey === null) return authorize.authorizeGlobal();
+      // A storage identity that once held points and has no current dependent is
+      // detached: every access needs global `system:settings`, exactly as its
+      // point contents do. A live volume that never held a point keeps the
+      // node-wide stack rule.
+      if (context.dependents.length === 0 && context.hasHistoricalPoints) {
+        return authorize.authorizeDetached?.() ?? false;
+      }
       for (const dependent of context.dependents) {
         if (!authorize.authorizeStack(dependent.stackName)) return false;
       }
@@ -1813,6 +1843,33 @@ export class RecoveryEngineService {
     });
   }
 
+  /** Whether this storage key has any point, in any generation. */
+  private hasHistoricalPoints(storageKey: string | null): boolean {
+    return storageKey !== null && this.points.listForStorageKey(storageKey).length > 0;
+  }
+
+  /**
+   * The dependents an authorization must cover: the recorded rows whose stack
+   * still exists, plus the live set as the resolver found it. A deleted stack's
+   * leftover row cannot widen the check; an intent stack that no longer exists
+   * is added by the caller and stays checked.
+   */
+  private currentDependents(
+    storage: StorageIdentity,
+    liveDependents: readonly StorageDependent[],
+    knownStackNames: readonly string[],
+  ): StorageDependent[] {
+    const found = new Map<string, StorageDependent>();
+    const record = (dependent: StorageDependent): void => {
+      found.set(`${dependent.stackName}\u0000${dependent.serviceName ?? ''}`, dependent);
+    };
+    for (const dependent of StorageIdentityStore.getInstance().listDependents(storage.storageKey)) {
+      if (knownStackNames.includes(dependent.stackName)) record(dependent);
+    }
+    for (const dependent of existingDependents(liveDependents, knownStackNames)) record(dependent);
+    return [...found.values()];
+  }
+
   /**
    * Hold the caller to the access `authorize` encodes for a storage, before the
    * caller is told anything about a record. A storage that is missing (an unknown
@@ -1821,38 +1878,51 @@ export class RecoveryEngineService {
    */
   private async requireStorageAccess(
     storage: StorageIdentity | null,
-    authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean,
+    authorize: (context: StorageAuthorizationContext) => boolean,
   ): Promise<void> {
     if (!storage) {
       this.requireNodeWideAccess(authorize);
       return;
     }
-    const resolution = await this.resolveStorageDependents(storage);
+    const knownStackNames = await knownStacksFor(this.nodeId);
+    const resolution = await this.resolveStorageDependents(storage, knownStackNames);
     // An unrenderable model makes the full dependent set unknown, and so does a
     // container no stack owns that depends on a host directory; the check then
     // runs without a stack, which the caller does for a null storage key.
     const storageKeyForCheck = requiresNodeWideCheck(resolution) ? null : storage.storageKey;
-    if (!authorize({ storageKey: storageKeyForCheck, dependents: resolution.dependents })) {
-      throw new RecoveryError('permission_denied');
-    }
+    const context: StorageAuthorizationContext = {
+      storageKey: storageKeyForCheck,
+      dependents: this.currentDependents(storage, resolution.dependents, knownStackNames),
+      hasHistoricalPoints: this.hasHistoricalPoints(storage.storageKey),
+      knownStackNames,
+    };
+    if (!authorize(context)) throw new RecoveryError('permission_denied');
   }
 
   /** Every stack that depends on a stored storage, resolved now with a Compose render. */
-  private async resolveStorageDependents(storage: StorageIdentity): Promise<DependentResolution> {
+  private async resolveStorageDependents(
+    storage: StorageIdentity,
+    knownStackNames?: readonly string[],
+  ): Promise<DependentResolution> {
     const docker = this.docker();
     const adapter = storageAdapterFor(storage.kind, {
       nodeId: this.nodeId,
       docker,
       ownerNodeKey: await ownerNodeKeyFor(this.nodeId, docker),
-      knownStackNames: await knownStacksFor(this.nodeId),
+      knownStackNames: knownStackNames ?? await knownStacksFor(this.nodeId),
     });
     return adapter.dependents(storage, { render: true });
   }
 
   private requireNodeWideAccess(
-    authorize: (context: { storageKey: string | null; dependents: readonly StorageDependent[] }) => boolean,
+    authorize: (context: StorageAuthorizationContext) => boolean,
   ): void {
-    if (!authorize({ storageKey: null, dependents: [] })) throw new RecoveryError('permission_denied');
+    if (!authorize({
+      storageKey: null,
+      dependents: [],
+      hasHistoricalPoints: false,
+      knownStackNames: [],
+    })) throw new RecoveryError('permission_denied');
   }
 
   /** Provision, or replace, this node's repository. */

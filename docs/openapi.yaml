@@ -7065,6 +7065,11 @@ paths:
         not read appears as `{"access": "inaccessible"}` with its name withheld, and it
         still counts against the verdict. A volume recreated since its last capture reads
         `older_generation` at once, from Docker's creation time, without waiting for a new capture.
+        A volume that has recovery points but no stack depending on it now is detached
+        storage: reading, protecting, restoring, verifying or releasing its lock needs
+        global `system:settings`, exactly as browsing its point contents does. A live
+        volume no stack owns that never held a point keeps the node-wide
+        `stack:read`/`stack:edit` rule.
       parameters:
         - $ref: "#/components/parameters/nodeId"
         - name: stack
@@ -7432,6 +7437,8 @@ paths:
         every pack file back. The result is appended as a verification on every point in
         the repository and never rewrites an older one. A check that finds damage ends the
         operation `failed` with `integrity_mismatch`. The source volume need not exist any more.
+        A storage identity with historical points and no current dependent stack is detached
+        storage and needs global `system:settings`; node-scoped `stack:edit` does not satisfy it.
         Only a Full Admin API token may call it; any other scope is refused with `403 SCOPE_DENIED`.
       parameters:
         - name: pointId
@@ -7507,6 +7514,10 @@ paths:
         failures end `partial` with `errorClass: attributes_not_restored` and an
         `xattrWarnings` count, and the volume is kept. A point in a replaced repository
         answers `503 repository_unavailable` with reason `repository_replaced`.
+        A storage identity that has historical points and no current dependent stack is
+        detached storage: reading, protecting and restoring it needs global
+        `system:settings`. A live unowned volume that never held a point keeps the
+        node-wide `stack:edit` rule.
         Only a Full Admin API token may call it; any other scope is refused with `403 SCOPE_DENIED`.
       parameters:
         - name: pointId

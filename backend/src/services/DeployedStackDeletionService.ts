@@ -37,6 +37,7 @@ import {
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
 import { scrapeRollbackTagsLenient } from './recoveryServicesJson';
+import { StorageIdentityStore } from './recovery/storageIdentity';
 
 /**
  * Directory that may contain recovery override files for a tombstone sweep.
@@ -505,6 +506,15 @@ export class DeployedStackDeletionService {
     const db = DatabaseService.getInstance();
     return db.getDb().transaction(() => {
       if (!db.commitStackDeletionReadyTransaction(intentId, nodeId, stackName)) return false;
+      // The stack is gone from disk and Compose is down by now, so its recorded
+      // dependencies are stale. Forget only this stack's rows: a shared volume
+      // keeps every other stack's dependents. A failure rolls the whole ready
+      // transaction back, so the deletion is never half applied. A node whose
+      // recovery schema is not current has no readable dependent rows to clear,
+      // and every recovery store already refuses work there.
+      if (db.getRecoverySchemaOutcome().kind === 'current') {
+        StorageIdentityStore.getInstance().removeDependentsForStack(stackName);
+      }
       const app = GitOpsStore.getInstance().getLiveDirectApplication(stackName);
       if (!app) return true;
       const tx = GitOpsTransitions.getInstance();

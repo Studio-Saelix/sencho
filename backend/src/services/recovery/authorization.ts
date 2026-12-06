@@ -75,10 +75,44 @@ export function authorizeNodeWide(req: Request, access: RecoveryAccess): boolean
   return allowedWithoutStack(req, access, RECOVERY_ACCESS_ACTION[access]);
 }
 
+export interface StorageAccessTarget {
+  storageKey: string;
+  liveDependents: readonly StorageDependent[];
+  /** Any point ever recorded for this storage key, any generation. */
+  hasHistoricalPoints?: boolean;
+  /** Stack names that currently exist on this node; a recorded row for any other name is stale. */
+  knownStackNames?: readonly string[];
+}
+
+/** What an admission hands its authorizer: the resolved target plus its own node view. */
+export interface StorageAuthorizationContext {
+  storageKey: string | null;
+  dependents: readonly StorageDependent[];
+  hasHistoricalPoints: boolean;
+  knownStackNames: readonly string[];
+}
+
+/** A dependent name only counts while its stack still exists on this node. */
+function isCurrentDependent(dependent: StorageDependent, knownStackNames: readonly string[] | undefined): boolean {
+  return knownStackNames === undefined || knownStackNames.includes(dependent.stackName);
+}
+
+/**
+ * The dependents of a resolved storage that still name a stack on this node. A
+ * resolver merges the recorded rows into its answer, so filtering the result
+ * here keeps a deleted stack's leftover row from re-entering as a live one.
+ */
+export function existingDependents(
+  dependents: readonly StorageDependent[],
+  knownStackNames: readonly string[],
+): StorageDependent[] {
+  return dependents.filter((dependent) => knownStackNames.includes(dependent.stackName));
+}
+
 export function authorizeStorageAccess(
   req: Request,
   access: RecoveryAccess,
-  target: { storageKey: string; liveDependents: readonly StorageDependent[] } | null,
+  target: StorageAccessTarget | null,
 ): RecoveryAuthorization {
   const action = RECOVERY_ACCESS_ACTION[access];
   if (access === 'configure' || target === null) {
@@ -87,12 +121,22 @@ export function authorizeStorageAccess(
   }
 
   const stacks = new Set<string>();
-  for (const d of StorageIdentityStore.getInstance().listDependents(target.storageKey)) stacks.add(d.stackName);
+  // A recorded row only counts while its stack still exists on this node. The
+  // live set is the caller's own current resolution and is checked as given.
+  for (const d of StorageIdentityStore.getInstance().listDependents(target.storageKey)) {
+    if (isCurrentDependent(d, target.knownStackNames)) stacks.add(d.stackName);
+  }
   for (const d of target.liveDependents) stacks.add(d.stackName);
   const checkedStacks = [...stacks].sort();
 
   if (checkedStacks.length === 0) {
-    const allowed = allowedWithoutStack(req, access, action);
+    // A storage that once held points is detached storage even when nothing
+    // depends on it now: its content is readable only with global
+    // `system:settings`, and the same holds for every access to that identity.
+    // A live volume that never had a point keeps the node-wide rule below.
+    const allowed = target.hasHistoricalPoints === true
+      ? authorizeNodeWide(req, 'configure')
+      : allowedWithoutStack(req, access, action);
     return { allowed, action, checkedStacks, deniedStacks: [] };
   }
   const deniedStacks = checkedStacks.filter((stack) => !checkPermission(req, action, 'stack', stack));
@@ -174,7 +218,7 @@ export function requireStorageAccess(
   req: Request,
   res: Response,
   access: RecoveryAccess,
-  target: { storageKey: string; liveDependents: readonly StorageDependent[] } | null,
+  target: StorageAccessTarget | null,
 ): boolean {
   if (authorizeStorageAccess(req, access, target).allowed) return true;
   res.status(403).json({ error: errorDetailFor('permission_denied'), code: 'PERMISSION_DENIED' });
