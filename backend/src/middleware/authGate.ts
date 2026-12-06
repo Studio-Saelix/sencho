@@ -4,6 +4,11 @@ import { isDebugEnabled } from '../utils/debug';
 import { getAuditSummary } from '../utils/audit-summaries';
 import { sanitizeForLog } from '../utils/safeLog';
 import { GITOPS_HOOK_INGEST_RE, WEBHOOK_TRIGGER_RE } from '../helpers/routePatterns';
+import {
+  isPotentialCommunitySupportActionPath,
+  readCommunitySupportMilestone,
+} from '../helpers/communitySupportMilestone';
+import { CommunitySupportService } from '../services/CommunitySupportService';
 import { authMiddleware } from './auth';
 
 /**
@@ -43,6 +48,61 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
   const ip = req.ip || xff || '';
   const apiPath = req.path;
 
+  // Campaign actions are attributed only to the signed-in person. API tokens
+  // and machine credentials never qualify. The in-flight mark starts before
+  // the action runs, so the card is hidden while a deploy, recovery or other
+  // value action is still in progress.
+  const campaignUserId = req.method === 'POST'
+    && req.user
+    && req.user.userId > 0
+    && !req.user.apiToken
+    && !req.machineAuthScope
+    ? req.user.userId
+    : null;
+  const campaignCandidate = campaignUserId !== null
+    && isPotentialCommunitySupportActionPath(req.method, `/api${apiPath}`);
+  const tracksCampaign = campaignUserId !== null && campaignCandidate;
+  if (tracksCampaign) {
+    CommunitySupportService.getInstance().beginAction(campaignUserId);
+  }
+
+  // The in-flight mark is owned by operation completion, not by the socket
+  // lifecycle. `finish` fires only when the response was fully flushed, so a
+  // client that disconnects before that would otherwise leave the mark set
+  // forever. `res.end` is the point where the handler itself finishes the
+  // response, whether or not the connection survived to flush it. A raw
+  // socket `close` is deliberately NOT a release trigger: it can arrive while
+  // the handler is still doing work.
+  let settled = false;
+  const settle = (): void => {
+    if (settled) return;
+    settled = true;
+    if (!tracksCampaign) return;
+    const campaign = CommunitySupportService.getInstance();
+    try {
+      campaign.endAction(campaignUserId);
+      // Eligibility follows only an explicit route marker set after a genuine
+      // value action completed, and only on a 2xx response. A failed request
+      // writes no marker; a disconnected one may still have completed and
+      // marked, in which case its success stands.
+      const milestone = readCommunitySupportMilestone(res);
+      if (milestone && res.statusCode >= 200 && res.statusCode < 300) {
+        campaign.recordMilestone(campaignUserId, milestone, req.method, `/api${apiPath}`);
+      }
+    } catch (campaignErr) {
+      console.error('[CommunitySupport] Audit hook failed:', campaignErr);
+    }
+  };
+
+  if (tracksCampaign) {
+    const originalEnd = res.end.bind(res) as Response['end'];
+    res.end = ((...args: Parameters<Response['end']>) => {
+      const result = originalEnd(...args);
+      settle();
+      return result;
+    }) as Response['end'];
+  }
+
   res.on('finish', () => {
     try {
       if (isDebugEnabled()) {
@@ -61,6 +121,8 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
     } catch (err) {
       console.error('[Audit] Failed to write audit log:', err);
     }
+
+    settle();
   });
 
   next();

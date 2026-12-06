@@ -6,7 +6,12 @@ import request from 'supertest';
 import axios from 'axios';
 import fs from 'fs';
 import path from 'path';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import {
+    setupTestDb,
+    cleanupTestDb,
+    loginAsTestAdmin,
+    TEST_USERNAME,
+} from './helpers/setupTestDb';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -808,5 +813,109 @@ describe('preview projection status precedence', () => {
         // the "deploy again to restore" note would only add a second, competing
         // instruction for the same node.
         expect(rows[0]?.action).toBe('in_flight_withdraw');
+    });
+});
+
+describe('POST /api/blueprints/:id/apply campaign attribution', () => {
+    let CommunitySupportService: typeof import('../services/CommunitySupportService').CommunitySupportService;
+    let service: import('../services/CommunitySupportService').CommunitySupportService;
+    let campaignUserId: number;
+
+    beforeAll(async () => {
+        ({ CommunitySupportService } = await import('../services/CommunitySupportService'));
+        service = CommunitySupportService.getInstance();
+        campaignUserId = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!.id;
+    });
+
+    beforeEach(() => {
+        const db = DatabaseService.getInstance().getDb();
+        db.prepare('DELETE FROM community_support_actions').run();
+        db.prepare('DELETE FROM community_support_state').run();
+        // A previously deployed person is one action away from eligibility, so
+        // a wrongly attributed apply would make them eligible immediately.
+        service.recordMilestone(campaignUserId, 'deploy', 'POST', '/api/stacks/web/deploy');
+        expect(service.getState(campaignUserId, { evaluate: false }).eligible).toBe(false);
+    });
+
+    async function applyWithOutcomes(statuses: string[]): Promise<{
+        response: request.Response;
+        eligible: boolean;
+    }> {
+        const node = seedNode();
+        counter += 1;
+        const created = await request(app)
+            .post('/api/blueprints')
+            .set('Cookie', adminCookie)
+            .send(validBlueprintBody(node.id));
+        expect(created.status).toBe(201);
+
+        // No live GitOps application keeps this route on the legacy approval
+        // path, whose effective approval is what used to (wrongly) mark.
+        DatabaseService.getInstance().getDb().prepare(
+            `UPDATE gitops_applications SET lifecycle_status = 'deleted' WHERE blueprint_id = ?`,
+        ).run(created.body.id);
+
+        const preview = await request(app)
+            .get(`/api/blueprints/${created.body.id}/preview`)
+            .set('Cookie', adminCookie);
+        expect(preview.status).toBe(200);
+        expect(preview.body.gitopsFingerprint).toBeNull();
+
+        vi.mocked(BlueprintReconciler.getInstance().reconcileConfirmedPlan).mockResolvedValue({
+            outcomes: statuses.map((status) => ({
+                nodeId: node.id,
+                nodeName: node.name,
+                action: 'create' as const,
+                status: status as 'ok' | 'failed' | 'pending' | 'skipped' | 'name_conflict',
+                error: status === 'failed' ? 'injected failure' : null,
+            })),
+        });
+
+        const response = await request(app)
+            .post(`/api/blueprints/${created.body.id}/apply`)
+            .set('Cookie', adminCookie)
+            .send({
+                planFingerprint: preview.body.planFingerprint,
+                gitopsFingerprint: null,
+                actions: preview.body.confirmableActions,
+            });
+        return {
+            response,
+            eligible: service.getState(campaignUserId, { evaluate: false }).eligible,
+        };
+    }
+
+    it('records nothing for an approved apply with no completed action', async () => {
+        const { response, eligible } = await applyWithOutcomes([]);
+        expect(response.status).toBe(200);
+        expect(response.body.effectiveApproval).toBe('approved');
+        expect(response.body.outcomeSummary).toMatchObject({ total: 0, ok: 0 });
+        expect(eligible).toBe(false);
+    });
+
+    for (const outcome of ['failed', 'pending', 'skipped'] as const) {
+        it(`records nothing when every outcome is ${outcome}`, async () => {
+            const { response, eligible } = await applyWithOutcomes([outcome, outcome]);
+            expect(response.status).toBe(200);
+            expect(response.body.effectiveApproval).toBe('approved');
+            expect(response.body.outcomeSummary).toMatchObject({ ok: 0 });
+            expect(eligible).toBe(false);
+        });
+    }
+
+    it('records a genuine completed outcome', async () => {
+        const { response, eligible } = await applyWithOutcomes(['ok']);
+        expect(response.status).toBe(200);
+        expect(response.body.effectiveApproval).toBe('approved');
+        expect(response.body.outcomeSummary).toMatchObject({ ok: 1 });
+        expect(eligible).toBe(true);
+        expect(DatabaseService.getInstance().getCommunitySupportActionSummary(campaignUserId).total).toBe(2);
+    });
+
+    it('records a partial success when at least one outcome completed', async () => {
+        const { response, eligible } = await applyWithOutcomes(['ok', 'failed']);
+        expect(response.status).toBe(200);
+        expect(response.body.outcomeSummary).toMatchObject({ total: 2, ok: 1, failed: 1 });
+        expect(eligible).toBe(true);
     });
 });

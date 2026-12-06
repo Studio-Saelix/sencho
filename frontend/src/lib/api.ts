@@ -19,6 +19,23 @@ export interface ApiFetchOptions extends RequestInit {
  *  Must stay in sync with `DEPLOY_SESSION_HEADER` in `backend/src/websocket/generic.ts`. */
 export const DEPLOY_SESSION_HEADER = 'x-deploy-session-id';
 
+/** Successful actions that are meaningful milestones for the local Community
+ *  Support campaign. The backend records the same paths through the audit
+ *  middleware; this signal only lets the client refresh its local state. */
+const VALUE_ACTION_PATTERNS: RegExp[] = [
+  /^\/stacks\/[^/]+\/(?:deploy|update|rollback|backup)(?:\/|$)/,
+  /^\/stacks\/[^/]+\/services\/[^/]+\/update(?:\/|$)/,
+  /^\/blueprints\/[^/]+\/apply(?:\/|$)/,
+  /^\/blueprints\/apply-local(?:\/|$)/,
+  /^\/auto-update\/execute(?:-checked)?(?:\/|$)/,
+  /^\/gitops\/applications\/[^/]+\/rollout\/authorize(?:\/|$)/,
+];
+
+function isValueActionEndpoint(endpoint: string): boolean {
+  if (endpoint === '/nodes') return true;
+  return VALUE_ACTION_PATTERNS.some((pattern) => pattern.test(endpoint));
+}
+
 /** Tag a deploy/update/down POST with its progress-stream session id, preserving
  *  any caller-supplied options and headers. */
 export function withDeploySession(
@@ -103,6 +120,11 @@ export async function apiFetch(
     } catch {
       // Ignore JSON parse errors, caller handles standard 404s
     }
+  }
+
+  const method = String(fetchOptions.method ?? 'GET').toUpperCase();
+  if (response.ok && method === 'POST' && isValueActionEndpoint(endpoint)) {
+    window.dispatchEvent(new Event('sencho:value-action'));
   }
 
   return response;

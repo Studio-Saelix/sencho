@@ -11,6 +11,7 @@ import {
 import { BlueprintService, BlueprintNameConflictError, BlueprintOwnershipProbeError } from '../services/BlueprintService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { refuseIfSelfStack } from '../helpers/selfStackGuard';
+import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import { sendIfDockerEndpointProtected } from '../helpers/dockerEndpointRoute';
 import { sendIfSecretVolumeProtected } from '../helpers/secretVolume';
 import {
@@ -622,6 +623,7 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
             });
             return;
         }
+        markCommunitySupportMilestone(res, 'gitops');
         res.json({ deployed: true, ...(outcome.policyEvidence ? { policyEvidence: outcome.policyEvidence } : {}) });
     } catch (error) {
         if (error instanceof DigestPinsMismatchError) {
@@ -877,6 +879,11 @@ blueprintsRouter.post('/:id/apply', async (req: Request, res: Response): Promise
         const message = effectiveApproval === 'approved'
             ? messageForConfirmedOutcomes(outcomeSummary)
             : messageForSnapshotFinishedWithStaleApproval(outcomeSummary);
+        // Eligibility follows a genuine completed action, not the approval
+        // gate: an all-failed, all-pending, skipped or zero-action apply is
+        // approved but did not deploy anything. Partial success (ok > 0) still
+        // counts.
+        if (outcomeSummary.ok > 0) markCommunitySupportMilestone(res, 'gitops');
         res.json({
             message,
             blueprintId: id,

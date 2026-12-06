@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider, useAuth } from './AuthContext';
 
 const authenticated = { user: { username: 'operator', role: 'admin' } };
@@ -49,5 +49,39 @@ describe('AuthContext permission metadata', () => {
 
     expect(result.current.permissionsStatus).toBe('ready');
     expect(result.current.can('stack:read')).toBe(true);
+  });
+});
+
+describe('AuthContext session reconciliation', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('re-reads the account when a feature asks to reconcile an identity conflict', async () => {
+    let account = { username: 'first', userId: 7, role: 'admin' };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/status')) {
+        return new Response(JSON.stringify({ needsSetup: false }), { status: 200 });
+      }
+      if (url.endsWith('/api/auth/check')) {
+        return new Response(JSON.stringify({ user: account }), { status: 200 });
+      }
+      if (url.endsWith('/api/permissions/me')) {
+        return new Response(JSON.stringify(permissionData), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    const { result } = renderHook(() => useAuth(), { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.user?.userId).toBe(7));
+
+    account = { username: 'second', userId: 8, role: 'viewer' };
+    act(() => {
+      window.dispatchEvent(new Event('sencho:session-reconcile'));
+    });
+
+    await waitFor(() => expect(result.current.user?.userId).toBe(8));
+    expect(result.current.user?.username).toBe('second');
   });
 });

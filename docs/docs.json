@@ -204,6 +204,12 @@
                   "features/api-tokens",
                   "features/mcp"
                 ]
+              },
+              {
+                "group": "Support Sencho",
+                "pages": [
+                  "features/community-support"
+                ]
               }
             ]
           },

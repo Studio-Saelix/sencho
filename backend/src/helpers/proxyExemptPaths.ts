@@ -105,6 +105,7 @@ export const HUB_ONLY_PREFIXES: readonly string[] = [
   '/api/sso/',
   '/api/api-tokens/',
   '/api/user-preferences/',
+  '/api/community-support/',
   '/api/cloud-backup/',
   '/api/nodes/bootstrap/',
   '/api/public-exposure/',

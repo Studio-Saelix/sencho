@@ -1,6 +1,7 @@
 import { useLicense } from '@/context/LicenseContext';
 import { TierBadge } from '@/components/TierBadge';
 import { Book, Bug, Mail, ExternalLink } from 'lucide-react';
+import { CommunitySupportSettings } from '@/components/community-support/CommunitySupportSettings';
 import { SettingsSection } from './SettingsSection';
 
 function DiscordIcon({ className }: { className?: string }) {
@@ -44,6 +45,8 @@ export function SupportSection() {
 
     return (
         <div className="flex flex-col gap-10">
+            <CommunitySupportSettings />
+
             <SettingsSection title="Self-serve">
                 <div className="pt-3 grid gap-3">
                     <ResourceLink

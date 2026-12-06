@@ -10,6 +10,8 @@ import { toast } from './components/ui/toast-store';
 import { NodeProvider } from './context/NodeContext';
 import { LicenseProvider } from './context/LicenseContext';
 import { BuildInfoProvider } from './context/BuildInfoProvider';
+import { CommunitySupportProvider } from './context/CommunitySupportContext';
+import { CommunitySupportCard } from './components/community-support/CommunitySupportCard';
 import { Login } from './components/Login';
 import { Setup } from './components/Setup';
 import EditorLayout from './components/EditorLayout';
@@ -105,7 +107,14 @@ function AppContent() {
             </div>
           )}
           <BuildInfoProvider>
-            <EditorLayout />
+            <CommunitySupportProvider>
+              <EditorLayout />
+              {/* One global campaign card, mounted with the other overlays.
+                  It only exists on the authenticated app shell, never on the
+                  login or setup screens, and renders only from a successful,
+                  prompt-due state. */}
+              <CommunitySupportCard />
+            </CommunitySupportProvider>
             {/* Portal lives inside LicenseProvider so the editor surface and its
                 portalled overlays can read license state via useLicense().
                 Outer DeployFeedbackProvider is still an ancestor through App. */}

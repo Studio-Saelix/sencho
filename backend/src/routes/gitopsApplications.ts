@@ -24,6 +24,7 @@ import { projectApplication } from '../services/gitops/derive';
 import { latestTransitionByApplication } from '../services/gitops/history';
 import { classifySourceRow, satisfiesGitOpsRead } from '../services/gitops/readAuth';
 import { healthGateDisabled, NOT_APPLICABLE_REVISION, projectStackRevision, stackResourceSet } from '../helpers/gitopsResponse';
+import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import { buildBlueprintPreview, type BlueprintPreviewResult } from '../services/blueprintPreviewProjection';
 import {
   confirmableActionsEqual,
@@ -1164,6 +1165,7 @@ gitopsApplicationsRouter.post('/:id/rollout/authorize', async (req: Request, res
     );
     note = 'The rollout was authorized but could not start; the authorization stands and the rollout remains queued.';
   }
+  if (dispatched) markCommunitySupportMilestone(res, 'gitops');
   res.json({ ok: true, dispatched, note });
 });
 

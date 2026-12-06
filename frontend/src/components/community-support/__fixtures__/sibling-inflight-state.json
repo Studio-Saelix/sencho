@@ -1,0 +1,21 @@
+{
+  "userId": 7,
+  "campaignId": "community-support-2026",
+  "enabled": true,
+  "eligible": true,
+  "eligibleAt": 1796543295811,
+  "status": "active",
+  "promptCount": 1,
+  "displayCount": 1,
+  "promptActive": true,
+  "promptId": "community-support-2026:1796543295811:1",
+  "promptDue": false,
+  "lastPromptAt": 1796543295811,
+  "nextPromptAt": null,
+  "suppressionUntil": null,
+  "optedOutAt": null,
+  "selfReportedAt": null,
+  "revision": 2,
+  "repositoryUrl": "https://github.com/Studio-Saelix/sencho",
+  "manual": false
+}

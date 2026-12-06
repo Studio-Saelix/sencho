@@ -20,6 +20,7 @@ import { FleetSyncService } from '../services/FleetSyncService';
 import { isValidRemoteUrl } from '../utils/validation';
 import { getErrorMessage } from '../utils/errors';
 import { toPublicNode } from '../helpers/publicNode';
+import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
 import { isDebugEnabled } from '../utils/debug';
 import { sanitizeForLog } from '../utils/safeLog';
 import { logDebugTiming } from '../utils/requestTiming';
@@ -250,6 +251,7 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
     }
 
     const isPlainHttp = resolvedMode === 'proxy' && type === 'remote' && api_url && api_url.startsWith('http://');
+    markCommunitySupportMilestone(res, 'fleet');
     res.json({
       success: true,
       id,

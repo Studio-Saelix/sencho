@@ -77,6 +77,16 @@ export const AUDIT_ROUTE_SUMMARIES: Record<string, string> = {
   'PUT /user-preferences': 'Updated interface preferences',
   'DELETE /user-preferences': 'Reset interface preferences',
 
+  // Community Support campaign (per-user, browser-first). Summaries never
+  // claim a confirmed star.
+  'POST /community-support/shown': 'Displayed the Community Support prompt',
+  'POST /community-support/later': 'Deferred the Community Support prompt',
+  'POST /community-support/dismiss': 'Dismissed the Community Support prompt',
+  'POST /community-support/opt-out': 'Opted out of the Community Support campaign',
+  'POST /community-support/self-report': 'Self-reported a Community Support star',
+  'POST /community-support/open': 'Opened the Community Support campaign manually',
+  'POST /community-support/open-repo': 'Opened the Community Support repository',
+
   // Auth
   'PUT /auth/password': 'Changed password',
   'POST /auth/generate-node-token': 'Generated node token',
@@ -296,6 +306,10 @@ export function getAuditSummary(method: string, apiPath: string, statusCode?: nu
       else if (method === 'GET') kind = 'Read';
       else if (method === 'DELETE') kind = 'Reset';
       return `${kind} of interface preferences failed (${statusCode})`;
+    }
+    if (normalized.startsWith('community-support/')) {
+      const outcome = statusCode >= 500 ? 'failed' : 'refused';
+      return `Community Support action ${outcome} (${statusCode})`;
     }
     if (method === 'POST' && normalized.startsWith('system/prune/system')) {
       if (statusCode === 409) return 'Prune blocked: plan stale';
