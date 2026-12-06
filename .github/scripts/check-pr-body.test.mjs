@@ -10,17 +10,16 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-const script = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  'check-pr-body.mjs',
-);
+const here = dirname(fileURLToPath(import.meta.url));
+const script = resolve(here, 'check-pr-body.mjs');
+const template = resolve(here, '..', 'PULL_REQUEST_TEMPLATE.md');
 const directory = mkdtempSync(join(tmpdir(), 'check-pr-body-'));
 let counter = 0;
 
@@ -64,11 +63,15 @@ function body(visualProof) {
   ].join('\n');
 }
 
-function run(visualProof) {
+function runBody(bodyText) {
   const path = join(directory, `body-${counter}.md`);
   counter += 1;
-  writeFileSync(path, body(visualProof));
+  writeFileSync(path, bodyText);
   return spawnSync(process.execPath, [script, path], { encoding: 'utf8' });
+}
+
+function run(visualProof) {
+  return runBody(body(visualProof));
 }
 
 describe('Visual Proof comments', () => {
@@ -127,5 +130,96 @@ describe('Visual Proof comments', () => {
     const result = run('No visual proof: docs only\n<!-- trailing opener');
 
     assert.equal(result.status, 0, result.stderr);
+  });
+});
+
+describe('Visual Proof proof shapes', () => {
+  it('rejects prose that names the attachment host', () => {
+    const result = run('Screenshots will be uploaded to user-attachments later.');
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('rejects prose that names a video host', () => {
+    const result = run('See youtube.com for a demo.');
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('rejects a bare user-images host word', () => {
+    const result = run('user-images.githubusercontent.com');
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('rejects a sentence that names the loom host', () => {
+    const result = run('The loom.com recording is not attached yet.');
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('rejects a markdown image whose target is prose', () => {
+    const result = run('![Card](the screenshot will be attached later)');
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('accepts a real image URL', () => {
+    const result = run(
+      '![Card](https://private-user-images.githubusercontent.com/1/card.png)',
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it('accepts a real GitHub attachment link', () => {
+    const result = run(
+      'https://github.com/user-attachments/assets/1ac5c0d7-fdd0-4304-9805-a602e4589854',
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it('accepts an HTML image with a source', () => {
+    const result = run(
+      '<img src="https://example.com/card.png" alt="Card" width="384">',
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it('accepts a video link with a real path', () => {
+    const result = run('https://www.youtube.com/watch?v=abc123');
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it('accepts the fallback line', () => {
+    const result = run('No visual proof: backend-only change');
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it('rejects the raw template with comments and no content', () => {
+    const result = runBody(readFileSync(template, 'utf8'));
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
+  });
+
+  it('rejects a descriptive paragraph body', () => {
+    const result = run(
+      'Independent visual check passed at this head. The card renders at ' +
+        'desktop and mobile with labelled controls. Screenshots are held in ' +
+        'the private delivery record: card desktop and mobile.',
+    );
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, FAILURE);
   });
 });

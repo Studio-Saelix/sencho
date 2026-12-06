@@ -85,16 +85,74 @@ function stripHtmlComments(text) {
   }
 }
 
+// Every pattern must recognize a link or an attachment, not a word that
+// happens to appear in prose. A bare host name is not evidence.
 const proofPatterns = [
-  /!\[[^\]]*\]\([^)]*\)/,
-  /<img/i,
-  /user-attachments|user-images\.githubusercontent\.com/i,
-  /https?:\/\/\S+\.(?:png|jpe?g|gif|webp|mp4|webm|mov)(?=[\s)]|$)/im,
-  /(?:youtube\.com|youtu\.be|loom\.com|vimeo\.com)/i,
-  /^No visual proof/im,
+  // Markdown image with a URL or path target, not a sentence.
+  /!\[[^\]]*\]\(\s*<?(?:https?:\/\/|\/|\.{1,2}\/)[^)\s>]+/,
+  // HTML image with a URL, root-relative path, or inline image source.
+  /<img\b[^>]*\bsrc\s*=\s*["']?(?:https?:\/\/|\/|data:image\/)/i,
+  // GitHub attachment links, which carry the uploaded file.
+  /https?:\/\/(?:www\.)?github\.com\/user-attachments\/[^\s)>\]]+/i,
+  /https?:\/\/user-images\.githubusercontent\.com\/[^\s)>\]]+/i,
+  // A media URL whose path ends in a recognized extension.
+  /https?:\/\/[^\s)>\]]+\.(?:png|jpe?g|gif|webp|mp4|webm|mov)(?:[?#][^\s)>\]]*)?/i,
+  /^[ \t]*No visual proof\b/im,
 ];
 
-if (!proofPatterns.some((pattern) => pattern.test(visualProof))) {
+// Video links are parsed as URLs so a host name in prose cannot match. A
+// bare `youtube.com` has no path, and a host inside a query string belongs to
+// whatever host actually precedes it.
+function hasVideoLink(text) {
+  for (const token of text.split(/\s+/)) {
+    const lower = token.toLowerCase();
+    const httpsAt = lower.indexOf('https://');
+    const httpAt = lower.indexOf('http://');
+    const at =
+      httpsAt === -1
+        ? httpAt
+        : httpAt === -1
+          ? httpsAt
+          : Math.min(httpsAt, httpAt);
+    if (at === -1) continue;
+    const candidate = token.slice(at).replace(/[)>"'\],.;!?}]+$/, '');
+    let url;
+    try {
+      url = new URL(candidate);
+    } catch {
+      continue;
+    }
+    const host = url.hostname.toLowerCase();
+    const path = url.pathname;
+    if (host === 'youtube.com' || host === 'www.youtube.com') {
+      if (path === '/watch' && (url.searchParams.get('v') ?? '') !== '') {
+        return true;
+      }
+      if (path.startsWith('/shorts/') && path.length > '/shorts/'.length) {
+        return true;
+      }
+    }
+    if (host === 'youtu.be' && path.length > 1) return true;
+    if (host === 'loom.com' || host === 'www.loom.com') {
+      if (
+        (path.startsWith('/share/') || path.startsWith('/embed/')) &&
+        path.length > '/share/'.length
+      ) {
+        return true;
+      }
+    }
+    if (host === 'vimeo.com' || host === 'www.vimeo.com') {
+      if (/^\/\d+\/?$/.test(path)) return true;
+    }
+  }
+  return false;
+}
+
+const hasProof =
+  proofPatterns.some((pattern) => pattern.test(visualProof)) ||
+  hasVideoLink(visualProof);
+
+if (!hasProof) {
   console.error(
     'Visual Proof must attach a screenshot or video, or say "No visual proof" ' +
       'with a one-line reason. A description of an image is not proof.',
