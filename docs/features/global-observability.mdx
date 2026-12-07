@@ -11,7 +11,7 @@ The **Logs** tab aggregates output from the containers Sencho manages into a sin
 </Note>
 
 <Frame>
-  <img src="/images/global-observability/global-observability-overview.png" alt="Global Observability page with the 'Streaming' masthead, four-tile signal rail, filter strip, and a feed body showing a mix of info, warning, and error rows from several containers." />
+  <img src="/images/global-observability/global-observability-overview.png" alt="Global Observability page with the 'Streaming' masthead, four-tile signal rail, filter strip, and a feed from four containers. Scheduler heartbeat lines are info rows in regular text, two warning rows are amber, and three traceback lines are rose." />
 </Frame>
 
 ## Status masthead
@@ -71,7 +71,7 @@ Filters AND together and run in the browser, so there is no per-keystroke round-
 The body of the page is a chronological list of every log line in the buffer that passes the current filter.
 
 <Frame>
-  <img src="/images/global-observability/feed-bands.png" alt="Feed body showing the '1H AGO' band header between groups of rows, all from the radarr container. Info rows show a green dot and no row tint; one row shows a warning-amber dot with the row's whole background tinted amber." />
+  <img src="/images/global-observability/feed-bands.png" alt="Feed body with a 'NOW' band header between groups of rows from several containers. Info rows show a green dot and regular text, warning rows have amber text on an amber tint, and error rows have rose text on a rose tint." />
 </Frame>
 
 Each row carries:
@@ -79,9 +79,9 @@ Each row carries:
 - A small **severity dot** tinted by detected level: success green for `INFO`, warning amber for `WARN`, destructive rose with a soft glow for `ERROR`.
 - A **timestamp** in 24-hour local time (`HH:MM:SS`), set in tabular nums so columns line up across rows.
 - A **container name** in brand cyan. Hover to see the full `<stack>/<container>` path in a tooltip; the displayed name is the compose service name with the project prefix stripped, and the `-1` / `_1` replica suffix removed for a service's first replica. A service scaled beyond one replica keeps its numeric suffix (`worker-2`, `worker-3`) so you can tell the copies apart.
-- A **message** containing the raw log output. `STDERR`-source lines render in destructive rose; `STDOUT`-source lines render in stat-value white.
+- A **message** containing the raw log output. Its color follows the detected level: rose for `ERROR`, amber for `WARN`, and the regular text color for `INFO`. The stream the line came from does not change its color.
 
-A row's whole-row tint follows its detected level. Error rows pick up a subtle destructive wash, warning rows pick up an amber wash, info rows have no tint and gain a subtle accent on hover. The detected level is independent of the source, so an `STDOUT` line that contains the word `ERROR:` still gets the rose row tint.
+A row's whole-row tint follows the detected level too. Error rows pick up a subtle rose wash, warning rows pick up an amber wash, and info rows have no tint and gain a subtle accent on hover. See [how the level is detected](#how-the-level-is-detected) for the rules.
 
 When consecutive rows span more than a minute, a tracked-mono **band header** is inserted between them. Bands roll up over time: `NOW` for the last sixty seconds, then `2M AGO`, `12M AGO`, `1H AGO`, and eventually the calendar date.
 
@@ -110,10 +110,35 @@ A floating control strip is anchored to the bottom-right of the feed.
 The **Level** segmented control drops the feed to a single severity. Pairing it with **Stacks** is a fast way to investigate a misbehaving stack.
 
 <Frame>
-  <img src="/images/global-observability/error-only-filter.png" alt="Logs page with Stacks narrowed to radarr and the Level filter set to Error. The feed shows only the two matching error-tinted rows, under a '3H AGO' band header." />
+  <img src="/images/global-observability/error-only-filter.png" alt="Logs page with Stacks narrowed to one stack and the Level filter set to Error. The feed shows the three error lines of a Python traceback in rose, under a 'NOW' band header." />
 </Frame>
 
-The level on each row is detected from the message body, not the stream source. Sencho's parser checks three tiers in order and stops at the first match: first `info` / `debug` / `trace` keywords or structured fields (`level=info`, `[INFO]`), then `warn` / `warning`, then `error` / `fatal` / `crit` / `critical` / `panic` or a leading `Exception:`. Only when none of those match does it fall back to a source-based default of `STDERR → ERROR`, `STDOUT → INFO`. The INFO tier is checked first, so it wins even on an `STDERR` line: an `STDERR` line containing `info` classifies as `INFO` (and gets the green dot), while an `STDOUT` line containing `ERROR:` falls through every tier to the ERROR match (and gets the rose tint).
+### How the level is detected
+
+The level comes from what the line says. Writing to `STDERR` does not make a line an error, because many tools send routine output there. A scheduler heartbeat on `STDERR` is an `INFO` row, and you can still isolate it with the **Stream** control.
+
+Sencho checks each line in this order and stops at the first match:
+
+| Order | Level | What matches |
+|-------|-------|--------------|
+| 1 | `INFO` | `info`, `inf`, `debug`, or `trace` as a marker (`level=info`, `[DEBUG]`, `INFO:`, or the word on its own). `[dbg]` also matches in brackets. |
+| 2 | `WARN` | `warn` or `warning` as a marker (`level=warn`, `[WARNING]`, `WARN:`, or the word on its own). |
+| 3 | `ERROR` | `error`, `err`, `fatal`, `crit`, `critical`, or `panic` as a marker, `Exception:` anywhere in the line, or one of the runtime failures below. |
+| 4 | `INFO` | Everything else, on either stream. |
+
+Many crashes print no level marker, so these also count as `ERROR`:
+
+| Failure | Line that matches |
+|---------|-------------------|
+| Python traceback | Starts with `Traceback (most recent call last):`, or with a `File "...", line N` frame |
+| Runtime error or exception | Starts with a name such as `Error:`, `TypeError:`, or `ValueError:`, with or without a leading `Uncaught` |
+| Unhandled Node.js failure | Contains `UnhandledPromiseRejection`, `Unhandled promise rejection`, or `Unhandled 'error' event` |
+| npm failure | Contains `npm ERR!` |
+| Crash signal | Contains `Segmentation fault` or `SIGSEGV` |
+
+The runtime error name has to open the line. A sentence that only mentions one, such as `retrying after TypeError: timeout`, stays `INFO`.
+
+Each line is classified on its own. In a multi-line stack trace, the line that names the error is marked `ERROR`, while `at ...` frames and quoted source lines usually stay `INFO`. To read the whole trace, set **Level** back to `All`.
 
 ## How streaming works
 
@@ -166,8 +191,11 @@ The page is built from several independent loops so the masthead and the sparkli
   <Accordion title="The masthead rail is gray and the state reads 'Idle' even though logs are appearing further down the page">
     `Idle` only checks whether an event has arrived in the last ten seconds. If your fleet is genuinely quiet (a maintenance window, a single low-traffic container), the rail rests gray and the band headers in the feed roll up to `2M AGO`, `5M AGO`, and so on. The next event flips the rail back to a shimmering brand cyan and the state word back to `Streaming` on the next one-second tick.
   </Accordion>
-  <Accordion title="A line that says 'ERROR' renders without the rose row tint">
-    Severity is detected once per line by scanning the message body. Some loggers print `ERROR` as part of a stack trace header on a line that does not itself match the parser's keyword set, in which case the line is classified by its source: `STDOUT` falls back to `INFO`. To force the row to your preferred level, change the application's log format to something the parser recognises (`level=error`, `[ERROR]`, or a leading `Error:` / `Exception:`). The behavior is intentional: it keeps a noisy `STDOUT` line that quotes the word `ERROR` from polluting the error count.
+  <Accordion title="A line that says 'ERROR' shows as INFO or WARN">
+    The level is detected once per line, in the [order above](#how-the-level-is-detected), so an `info`, `debug`, `trace`, or warning marker anywhere on the line wins over `error`. The word also has to stand as a marker: `ERROR:`, `[ERROR]`, `level=error`, or `ERROR` between spaces all match, while `ERROR,` does not. Compact JSON such as `{"level":"error"}` and level words wrapped in terminal color codes are not recognized either. If the application lets you choose, use a plain-text format with `level=error` or `[ERROR]` and turn colors off.
+  </Accordion>
+  <Accordion title="STDERR lines show as INFO">
+    Many tools write routine output to `STDERR`, so a line there needs a level marker or a recognizable failure to be marked `WARN` or `ERROR`. To review everything a container wrote to `STDERR`, set **Stream** to `Err`.
   </Accordion>
   <Accordion title="The Resume pill keeps growing while I read a paused feed">
     The buffer caps at two thousand entries even while paused. Once you cross the cap, the oldest queued events drop, and the pill's count reflects the size of the queue the next flush will deliver, not the total number of events that arrived during the pause. Resume to flush, then re-pause if you need to keep reading; the page will not lose its place because autoscroll only re-engages when you scroll back to the bottom.
@@ -176,7 +204,7 @@ The page is built from several independent loops so the masthead and the sparkli
     **Clear** records the click time and hides every row whose timestamp is earlier than that moment, but the SSE stream keeps delivering events whose timestamps were generated by Docker before the click. A line emitted at `16:51:43.987` that arrives at the browser at `16:51:44.020` will still pass the filter even if you clicked **Clear** at `16:51:44.000`. The lag is normally a few hundred milliseconds; click **Clear** again to hide them.
   </Accordion>
   <Accordion title="A line shows stray fragments like [36m or [0m in the message">
-    Some applications color their console output with ANSI escape sequences. Sencho strips the non-printable escape character so it cannot corrupt the terminal-style rendering, but the printable characters that followed it (the color code and the closing reset, e.g. `[36m` or `[0m`) are left in the message text. This is cosmetic only; it does not affect level detection or search. If the noise bothers you, disable colored logging in the source application (most loggers respect `NO_COLOR` or a `--no-color` flag) or configure it to log JSON instead.
+    Some applications color their console output with ANSI escape sequences. The Logs feed does not interpret them, so the printable characters of each sequence (the color code and the closing reset, such as `[36m` or `[0m`) show in the message text. The codes can also hide a level word from detection when they sit right against it, and they can split a phrase you search for. Disable colored logging in the source application (most loggers respect `NO_COLOR` or a `--no-color` flag).
   </Accordion>
   <Accordion title="A scaled service's container name still shows a number, like worker-2">
     The replica-suffix strip only removes a trailing `-1` or `_1`, the suffix Docker Compose assigns to a service's first replica. Additional replicas (`-2`, `-3`, and so on) keep their numeric suffix so you can tell the copies apart in the feed and in the Stacks filter.
