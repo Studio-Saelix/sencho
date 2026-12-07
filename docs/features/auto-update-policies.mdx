@@ -48,7 +48,7 @@ Detection is separate from applying updates:
 
 The interval is node-scoped: each node runs its own scanner on its own cadence, and across a fleet Sencho staggers the runs slightly so the nodes do not all poll at the same instant. Setting the interval requires an admin account.
 
-The readiness hero shows this instance's cadence at a glance: when it last checked, when the next check is due, and, right after a manual **Recheck**, how long the 2-minute cooldown has left.
+The readiness hero shows this instance's cadence at a glance: when it last checked, when the next check is due, and, right after a manual **Recheck**, how long the 2-minute cooldown has left. While a scan runs, the strip reads **Next check checking now**. If a manual **Recheck** never reports a result, the strip reads **Next check status unknown** instead; see [When a Recheck does not finish](#when-a-recheck-does-not-finish).
 
 ## When a check cannot complete
 
@@ -69,6 +69,16 @@ Common causes and how to clear them:
 
 Once the cause is resolved, the next check (on the interval, or via **Recheck**) clears the failed state.
 
+### Render failures name the missing variable
+
+If Sencho cannot render a stack's effective Compose model, the check for that stack is incomplete and the reason says so. When the cause is a required variable with no value (a `${DB_PASSWORD:?}` reference, for example), the reason names the variable: "Required variable DB_PASSWORD has no value." Define it in the stack's `.env` file or environment, then use **Recheck**. When the render fails for another reason, the reason keeps the actionable part of the message instead of a generic line.
+
+### Remote node messages are cleaned at the hub
+
+A remote node can answer a check, a stack update, or a bulk action with a refusal that quotes a path or a credential from its own host. Sencho cleans every such reply once, where it reaches the hub, before it appears in the Updates view, a notification, a Fleet refusal, or a scheduled run's history. Paths under common system, home, and data directories, UNC shares, `file://` URLs, Windows paths, and `../` escapes become `[path]`, and recognizable credentials are redacted. The rest of the sentence is kept, so the reason still tells you what to fix. Long messages are kept whole.
+
+For the routes whose replies carry reason text (the image update recheck and detail, a stack update, and bulk stack actions), the hub reads the whole reply before it forwards anything. If the node's reply is not JSON, is malformed or compressed in a way Sencho cannot decode, is larger than 1 MiB, or has a body that takes longer than 30 seconds to arrive, the hub answers `502` with "The remote response could not be read safely. Try again." instead of passing the text through. See [the troubleshooting entry](/operations/troubleshooting#remote-response-could-not-be-read-safely).
+
 ## Workflow
 
 1. Open **Update** from the top nav strip.
@@ -78,9 +88,13 @@ Once the cause is resolved, the next check (on the interval, or via **Recheck**)
 5. For a major bump, review the upstream release notes (the row's **Changelog** link, when the service declares one) before changing the pin and deploying. The row's **Open stack editor** takes you to the stack to make that change.
 
 On multi-service stacks, the Updates view can also apply a single service when that service has a confirmed same-tag digest update. Scheduled auto-update, webhook pull, and bulk update always refresh the full stack, subject to each service's update policy.
-6. Use **Recheck** in the hero to force an immediate registry poll across every reachable node. A 2-minute per-node cooldown applies, and the toast tells you how many nodes were triggered, rate-limited, or failed.
+6. Use **Recheck** in the hero to force an immediate registry poll across every reachable node. A 2-minute per-node cooldown applies, and the toast tells you how many nodes were triggered, rate-limited, or failed. The hero then waits up to 5 minutes for the scan to finish.
 
 **Apply now** runs the same update path as other Compose-pull triggers on a stack: Sencho takes an atomic backup of the compose and env files first, pulls the updated registry images for the tags already written in Compose (or rebuilds from source for services that declare `build:`, then pulls the rest), and recreates the containers. See [Controlling a running stack](/features/stack-management#controlling-a-running-stack) for exactly how a build-aware update differs from a plain pull. Once the containers are up, the [post-update health gate](/features/health-gated-updates#the-post-update-health-gate) observes them for a configurable window and records a passed, failed, or unknown verdict on the stack's timeline, the same as a manual update from the editor toolbar or sidebar. After Apply finishes, Sencho rechecks the stack's update status and keeps the readiness card when an image update is still detected or verification cannot confirm clearance.
+
+### When a Recheck does not finish
+
+After **Recheck**, the hero shows **Next check checking now** while a scan runs and reloads the rows when it ends. If the scan does not finish within 5 minutes, if the list of nodes changes while Sencho is waiting, or if Sencho cannot read the scan status, the strip changes to **Next check status unknown** and the unresolved-checks area shows: "The last image update check did not report a result, so its status is unknown. Recheck again to confirm." The rows still show the last saved results, so treat them as possibly stale until a **Recheck** completes. Starting another **Recheck** clears the unknown state and begins a fresh wait.
 
 ## Risk badges
 
@@ -181,6 +195,9 @@ When the registry publishes something newer than what you skipped, it reports ag
   </Accordion>
   <Accordion title='Card stays stuck on "Checking registry..."'>
     The registry call is either still pending or it failed. Click **Recheck** in the hero to retry. If the stack uses private-registry credentials, confirm they are still valid in **Settings > Registries**.
+  </Accordion>
+  <Accordion title='The hero says "status unknown" after a Recheck'>
+    The scan did not report a result within 5 minutes, the node list changed while Sencho was waiting, or the scan status could not be read. Click **Recheck** again; the 2-minute cooldown applies per node. If it keeps ending unknown, check that every node is online on the Fleet view and that the registries are reachable from each node. See [When a Recheck does not finish](#when-a-recheck-does-not-finish).
   </Accordion>
   <Accordion title='"Nothing to update" but I see an update on another view'>
     Image update detection runs on the configured interval (every 2 hours by default) on each node, and the readiness board uses the same cached status. Trigger **Recheck** to force a fresh check across every reachable node, or shorten the interval under **Settings > Automation > Image update checks**.

@@ -256,6 +256,8 @@ An auto-update run also leaves a stack alone when its only pending update is one
 
 The CSV export includes every run in the history with columns: Timestamp, Source, Status, Duration (s), Details.
 
+When a task targets a remote node and the node refuses it, the node's reason is cleaned before it is stored here or sent in a failure notification: host paths appear as `[path]` and recognizable credentials are redacted. See [Remote replies are cleaned at the hub](/features/multi-node#remote-replies-are-cleaned-at-the-hub).
+
 ## How it works
 
 A background Scheduler Service evaluates due tasks every 60 seconds. When a task's next run time has passed:

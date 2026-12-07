@@ -89,6 +89,7 @@ This binding requires the remote node to understand the confirmed-target contrac
 - The endpoint always returns `200` with a `results` array. Partial failures live inside that array; the HTTP status is not the place to look.
 - Each remote node call carries a 60-second timeout. A slow remote with many stacks can produce a clean per-stack list or a timeout row, depending on whether the remote streamed a response before the timeout fired.
 - Every node, local or remote, runs the stop under a per-node bulk-action lock shared with the per-label action endpoint (`POST /api/labels/:id/action`), so a stop here and a per-label stop aimed at the same node serialize cleanly instead of double-stopping the same containers.
+- Error text a remote node returns is cleaned before it appears in a result row: host paths show as `[path]` and recognizable credentials are redacted. The rest of the message is unchanged. See [Remote replies are cleaned at the hub](/features/multi-node#remote-replies-are-cleaned-at-the-hub).
 
 ## Label stacks
 
