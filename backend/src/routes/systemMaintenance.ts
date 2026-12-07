@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import DockerController, {
+  PruneOwnershipUnknownError,
   PrunePlanStaleError,
   type CreateNetworkOptions,
   type NetworkDriver,
@@ -47,6 +48,26 @@ function respondDfSlow(res: Response): Response {
     error: 'Docker daemon is busy. Please try again in a moment.',
     code: 'docker_df_slow',
   });
+}
+
+/**
+ * The refusal to build a prune plan because a stack could not be read. The
+ * message names every stack, so the operator sees the cause instead of a
+ * generic failure. Returns false when the error is something else.
+ */
+function respondPruneOwnershipFailure(res: Response, error: unknown): boolean {
+  if (error instanceof PruneOwnershipUnknownError) {
+    console.warn('Prune refused; unreadable stack ownership:', error.stacks.map(sanitizeForLog).join(', '));
+    res.status(409).json({ error: error.message, code: error.code, stacks: error.stacks });
+    return true;
+  }
+  // The strict stack roster throws this when one directory cannot be read.
+  if (error instanceof Error && (error as { code?: unknown }).code === 'STACK_UNREADABLE') {
+    console.warn('Prune refused; unreadable stack directory:', sanitizeForLog(error.message));
+    res.status(409).json({ error: error.message, code: 'STACK_UNREADABLE' });
+    return true;
+  }
+  return false;
 }
 
 export const systemMaintenanceRouter = Router();
@@ -167,6 +188,7 @@ systemMaintenanceRouter.post('/prune/plan', async (req: Request, res: Response) 
       console.warn('Prune plan: docker enumeration timed out');
       return respondDfSlow(res);
     }
+    if (respondPruneOwnershipFailure(res, error)) return;
     console.error('Prune plan error:', error);
     res.status(500).json({ error: 'Failed to build prune plan' });
   }
@@ -372,6 +394,7 @@ systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response
     if (error instanceof PrunePlanStaleError) {
       return res.status(409).json({ error: error.message, code: error.code });
     }
+    if (respondPruneOwnershipFailure(res, error)) return;
     console.error('System prune error:', error);
     res.status(500).json({ error: 'System prune failed' });
   } finally {
@@ -419,6 +442,7 @@ systemMaintenanceRouter.post('/prune/estimate', async (req: Request, res: Respon
       console.warn('Prune estimate: docker disk usage timed out');
       return respondDfSlow(res);
     }
+    if (respondPruneOwnershipFailure(res, error)) return;
     console.error('Prune estimate error:', error);
     res.status(500).json({ error: 'Failed to estimate reclaimable bytes' });
   }

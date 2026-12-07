@@ -89,6 +89,27 @@ export interface PruneResult {
   reclaimedBytesEstimated?: boolean;
   failures?: string[];
 }
+
+/**
+ * A managed-scope destructive operation could not read every stack's identity,
+ * so it refuses instead of narrowing its evidence. The message names every stack
+ * the operator has to fix. The all-scope prune does not raise this: it deletes
+ * by the reviewed target's own eligibility, not by stack ownership.
+ */
+export class PruneOwnershipUnknownError extends Error {
+  readonly code = 'PRUNE_OWNERSHIP_UNKNOWN' as const;
+  readonly stacks: string[];
+
+  constructor(stacks: string[]) {
+    super(
+      `Stack ownership cannot be established for: ${stacks.join(', ')}. `
+      + 'A managed-scope prune needs every stack readable; fix or remove those stacks, '
+      + 'or use the all scope.',
+    );
+    this.name = 'PruneOwnershipUnknownError';
+    this.stacks = [...stacks];
+  }
+}
 import {
   classifyManagedImageCandidate,
   managedImagePlanReason,
@@ -1609,7 +1630,11 @@ class DockerController {
     const ordered = normalizePruneTargets(targets);
     const knownSet = new Set(knownStackNames);
     const planCreatedAt = Date.now();
-    const { projectToStack, dirToStack: absDirToStack, resolvedBase } = await this.destructiveOwnership();
+    // A managed-scope plan needs every stack readable because ownership decides
+    // eligibility. The all scope deletes by the target's own state instead, so
+    // one unreadable stack must not block the whole node.
+    const { projectToStack, dirToStack: absDirToStack, resolvedBase } =
+      await this.destructiveOwnership({ requireComplete: scope === 'managed' });
     const selfIdentity = SelfIdentityService.getInstance();
 
     // `size: true` makes the daemon compute every container's writable layer,
@@ -2135,7 +2160,7 @@ class DockerController {
         imageId,
       };
     }
-    const liveOwnership = await this.destructiveOwnership();
+    const liveOwnership = await this.destructiveOwnership({ requireComplete: scope === 'managed' });
     const currentStack = DockerController.resolveContainerStack(
       inspected.Config?.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
     );
@@ -2210,7 +2235,7 @@ class DockerController {
     if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) {
       return { id: item.id, target: 'volumes', status: 'skipped', reason: 'Volume holds recovery points' };
     }
-    const liveOwnership = await this.destructiveOwnership();
+    const liveOwnership = await this.destructiveOwnership({ requireComplete: scope === 'managed' });
     const currentStack = DockerController.resolveContainerStack(
       vol.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
     );
@@ -2259,7 +2284,7 @@ class DockerController {
     if (inspected.Containers && Object.keys(inspected.Containers).length > 0) {
       return { id: item.id, target: 'networks', status: 'skipped', reason: 'Network is in use' };
     }
-    const liveOwnership = await this.destructiveOwnership();
+    const liveOwnership = await this.destructiveOwnership({ requireComplete: scope === 'managed' });
     const currentStack = DockerController.resolveContainerStack(
       inspected.Labels, liveOwnership.projectToStack, knownSet, liveOwnership.dirToStack, liveOwnership.resolvedBase,
     );
@@ -2349,7 +2374,7 @@ class DockerController {
       eligible: (fresh) => fresh.Id === item.id,
       verify: scope === 'managed'
         ? async (fresh) => {
-          const liveOwnership = await this.destructiveOwnership();
+          const liveOwnership = await this.destructiveOwnership({ requireComplete: scope === 'managed' });
           const liveOwner = DockerController.resolveContainerStack(
             fresh.Labels ?? undefined,
             liveOwnership.projectToStack,
@@ -3326,21 +3351,29 @@ class DockerController {
   }
 
   /**
-   * The node-wide ownership evidence. A destructive caller reads it fresh and
-   * refuses when any stack's identity is unknown, because an unknown stack could
-   * claim the same project name as a resource about to be deleted.
+   * The node-wide ownership evidence. A destructive caller reads it fresh.
+   *
+   * A managed-scope operation needs a complete roster: an unreadable stack
+   * could claim the same project name as a resource it is about to delete, so
+   * it refuses and names every stack whose identity could not be read. The
+   * all-scope prune deletes by the target's own eligibility rather than by
+   * stack ownership, so a stack it cannot read must not block the whole node;
+   * that scope builds its evidence from the readable stacks and leaves an
+   * unreadable stack unattributed.
    */
-  private async destructiveOwnership(): Promise<OwnershipIndex> {
+  private async destructiveOwnership(
+    options: { requireComplete: boolean } = { requireComplete: true },
+  ): Promise<OwnershipIndex> {
     const baseDir = this.composeBaseDir();
+    const files = FileSystemService.getInstance(this.nodeId);
     // A strict roster has no silent omission: if a stack cannot be observed,
-    // the destructive operation refuses rather than narrowing its evidence.
-    const allStackNames = await FileSystemService.getInstance(this.nodeId).getStacksStrict();
+    // a managed-scope operation refuses rather than narrowing its evidence.
+    const allStackNames = options.requireComplete
+      ? await files.getStacksStrict()
+      : await files.getStacks();
     const index = await DockerController.buildOwnershipIndex(allStackNames, baseDir, this.nodeId);
-    if (index.unknownStacks.length > 0) {
-      throw new Error(
-        'Stack ownership cannot be established for: ' +
-        index.unknownStacks.map(sanitizeForLog).join(', '),
-      );
+    if (options.requireComplete && index.unknownStacks.length > 0) {
+      throw new PruneOwnershipUnknownError(index.unknownStacks);
     }
     return index;
   }
