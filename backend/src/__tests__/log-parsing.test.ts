@@ -148,14 +148,55 @@ describe('detectLogLevel', () => {
     expect(detectLogLevel('Exception: java.lang.NullPointerException', 'STDOUT')).toBe('ERROR');
   });
 
-  // STDERR default
-  it('defaults to ERROR for plain message from STDERR', () => {
-    expect(detectLogLevel('some generic output', 'STDERR')).toBe('ERROR');
+  // Stream default: stderr alone is not evidence of failure.
+  it('defaults to INFO for a plain message from STDERR', () => {
+    expect(detectLogLevel('some generic output', 'STDERR')).toBe('INFO');
+  });
+
+  it('classifies PruneMate-style un-prefixed heartbeat on STDERR as INFO', () => {
+    expect(detectLogLevel('[2026-12-06T21:00:00+01:00] Heartbeat: scheduler is alive.', 'STDERR')).toBe('INFO');
+    expect(detectLogLevel('Heartbeat: scheduler is alive.', 'STDERR')).toBe('INFO');
+  });
+
+  it('classifies un-prefixed progress output on STDERR as INFO', () => {
+    expect(detectLogLevel('Connected to upstream registry', 'STDERR')).toBe('INFO');
+    expect(detectLogLevel('Processed 42 of 42 entries', 'STDERR')).toBe('INFO');
   });
 
   // STDOUT default
   it('defaults to INFO for plain message from STDOUT', () => {
     expect(detectLogLevel('some generic output', 'STDOUT')).toBe('INFO');
+  });
+
+  // Un-prefixed real errors still classify as ERROR.
+  it('detects an un-prefixed Python traceback on STDERR', () => {
+    expect(detectLogLevel('Traceback (most recent call last):', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('  File "/app/prunemate.py", line 88, in run', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('ValueError: unable to parse schedule', 'STDERR')).toBe('ERROR');
+  });
+
+  it('detects un-prefixed Node/JS runtime errors on STDERR', () => {
+    expect(detectLogLevel('TypeError: Cannot read properties of undefined', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('ReferenceError: foo is not defined', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('SyntaxError: Unexpected token <', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('Error: connect ECONNREFUSED 127.0.0.1:5432', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('Uncaught TypeError: boom', 'STDERR')).toBe('ERROR');
+  });
+
+  it('detects stack frames, package-manager errors and fatal signals on STDERR', () => {
+    expect(detectLogLevel('    at Object.<anonymous> (/app/index.js:10:15)', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('    at com.example.App.main(App.java:12)', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('npm ERR! code ELIFECYCLE', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('Segmentation fault (core dumped)', 'STDERR')).toBe('ERROR');
+    expect(detectLogLevel('UnhandledPromiseRejectionWarning: timeouts are not supported', 'STDERR')).toBe('ERROR');
+  });
+
+  it('does not promote an informational mention of an error type to ERROR', () => {
+    // Anchored heuristics: a sentence that merely names an error type, without
+    // actually starting as one, stays informational.
+    expect(detectLogLevel('Retrying after TypeError: connection reset', 'STDERR')).toBe('INFO');
+    expect(detectLogLevel('Recovered from a previous ValidationError: nothing to do', 'STDERR')).toBe('INFO');
+    expect(detectLogLevel('Traceback logging is enabled', 'STDERR')).toBe('INFO');
   });
 
   // Override: explicit INFO on STDERR

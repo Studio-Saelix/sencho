@@ -67,6 +67,14 @@ const levelRowTint: Record<LogEntry['level'], string> = {
     INFO: '',
 };
 
+// Message text follows the parsed level, not the stream: informational lines
+// written to stderr (PruneMate's heartbeat, for example) are not failures.
+const levelMessageClass: Record<LogEntry['level'], string> = {
+    ERROR: 'text-destructive/90',
+    WARN: 'text-warning',
+    INFO: 'text-stat-value/90',
+};
+
 const STREAM_OPTIONS: SegmentedControlOption<StreamFilter>[] = [
     { value: 'ALL', label: 'All' },
     { value: 'STDOUT', label: 'Out' },
@@ -680,7 +688,7 @@ const LogRow = memo(function LogRow({ log }: { log: LogEntry }) {
             <span className="shrink-0 truncate text-brand" title={`${log.stackName}/${log.containerName}`}>
                 {log.containerName}
             </span>
-            <span className={cn('min-w-0 flex-1 whitespace-pre-wrap break-all', log.source === 'STDERR' ? 'text-destructive/90' : 'text-stat-value/90')}>
+            <span className={cn('min-w-0 flex-1 whitespace-pre-wrap break-all', levelMessageClass[log.level])}>
                 {log.message}
             </span>
         </div>
