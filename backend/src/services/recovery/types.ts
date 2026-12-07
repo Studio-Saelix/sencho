@@ -424,6 +424,13 @@ export interface RecoveryNodeDescriptor {
    * refuses the request with `update_required` instead of a bare `404`.
    */
   repositoryCheck: boolean;
+  /**
+   * Whether this node serves the maintenance status and the retention settings
+   * routes. A node that predates the field is read as `false`, so the hub refuses
+   * `GET /api/recovery/maintenance`, `GET /api/recovery/settings` and
+   * `PUT /api/recovery/settings` with `update_required` instead of a bare `404`.
+   */
+  maintenanceApi: boolean;
 }
 
 /** A read of a saved point's contents: one directory page, or one file body. */

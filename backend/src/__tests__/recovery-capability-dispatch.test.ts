@@ -75,6 +75,7 @@ const descriptor = (state = 'unavailable', reason = 'engine_not_installed', cont
   restoreScopes: ['root', 'path'] as string[],
   retentionExecute: true,
   repositoryCheck: true,
+  maintenanceApi: true,
 });
 
 /** The same answer from a node that predates the restore-mode and point-read fields. */
@@ -180,6 +181,9 @@ describe('resolveRemoteVolumeProtection', () => {
       // The same for the on-demand repository check.
       { ...descriptor(), repositoryCheck: 'yes' },
       { ...descriptor(), repositoryCheck: 0 },
+      // And for the maintenance/settings routes.
+      { ...descriptor(), maintenanceApi: 'yes' },
+      { ...descriptor(), maintenanceApi: 1 },
     ]) {
       expect(resolve({ kind: 'ok', data })).toMatchObject({ state: 'unknown', reason: 'descriptor_invalid' });
     }
@@ -198,6 +202,7 @@ describe('resolveRemoteVolumeProtection', () => {
         restoreScopes: ['root'],
         retentionExecute: false,
         repositoryCheck: false,
+        maintenanceApi: false,
       });
   });
 
@@ -716,6 +721,63 @@ describe('an on-demand repository check on a remote node', () => {
       .set('Authorization', authHeader)
       .set('x-node-id', String(closedNodeId))
       .send({ idempotencyKey: 'k-repository-check' });
+    expect(res.body.code).not.toBe('UPDATE_REQUIRED');
+    expect(res.status).not.toBe(409);
+  });
+});
+
+describe('the maintenance and retention settings routes on a remote node', () => {
+  let closedNodeId: number;
+  beforeAll(() => {
+    closedNodeId = DatabaseService.getInstance().addNode({
+      name: 'recovery-settings-closed-port', type: 'remote', api_url: 'http://127.0.0.1:9', api_token: 't', compose_dir: '/srv', is_default: false,
+    });
+  });
+
+  it('advertises the maintenance API, so the field is not dead code', async () => {
+    const res = await request(app).get('/api/recovery/node').set('Authorization', authHeader);
+    expect(res.body.maintenanceApi).toBe(true);
+  });
+
+  it('maps the maintenance read and both settings routes to the maintenance requirement', async () => {
+    const { requiredRecoveryScopeFor } = await import('../proxy/remoteNodeProxy');
+    for (const path of ['/recovery/maintenance', '/recovery/maintenance/', '/RECOVERY/MAINTENANCE']) {
+      expect(requiredRecoveryScopeFor('GET', path), path).toEqual({ maintenanceApi: true });
+      for (const method of ['POST', 'HEAD', 'PUT', 'PATCH', 'DELETE']) {
+        expect(requiredRecoveryScopeFor(method, path), `${method} ${path}`).toEqual({});
+      }
+    }
+    for (const path of ['/recovery/settings', '/recovery/settings/', '/RECOVERY/SETTINGS']) {
+      expect(requiredRecoveryScopeFor('GET', path), path).toEqual({ maintenanceApi: true });
+      expect(requiredRecoveryScopeFor('PUT', path), path).toEqual({ maintenanceApi: true });
+      for (const method of ['POST', 'HEAD', 'PATCH', 'DELETE']) {
+        expect(requiredRecoveryScopeFor(method, path), `${method} ${path}`).toEqual({});
+      }
+    }
+    expect(requiredRecoveryScopeFor('GET', '/recovery/settings/extra')).toEqual({});
+  });
+
+  it.each([
+    ['GET', '/api/recovery/maintenance'],
+    ['GET', '/api/recovery/settings'],
+    ['PUT', '/api/recovery/settings'],
+  ])('answers 409 UPDATE_REQUIRED for %s %s on a node that does not advertise it', async (method, path) => {
+    mockRead.mockImplementation(echoing(legacyDescriptor('available', 'engine_registered')) as never);
+    const req = method === 'PUT'
+      ? request(app).put(path).set('Authorization', authHeader).set('x-node-id', String(closedNodeId)).send({ enabled: true })
+      : request(app).get(path).set('Authorization', authHeader).set('x-node-id', String(closedNodeId));
+    const res = await req;
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'UPDATE_REQUIRED', errorClass: 'update_required' });
+    expect(mockRead.mock.calls.map(([args]) => args.path)).toEqual(['/api/recovery/node']);
+  });
+
+  it('lets the request through to a node that advertises it', async () => {
+    mockRead.mockImplementation(echoing(descriptor('available', 'engine_registered')) as never);
+    const res = await request(app)
+      .get('/api/recovery/settings')
+      .set('Authorization', authHeader)
+      .set('x-node-id', String(closedNodeId));
     expect(res.body.code).not.toBe('UPDATE_REQUIRED');
     expect(res.status).not.toBe(409);
   });

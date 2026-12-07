@@ -1677,8 +1677,20 @@ export function requiredPointReadFor(method: string, path: string): PointReadKin
 export function requiredRecoveryScopeFor(
   method: string,
   path: string,
-): { storageKind?: StorageKind; restoreScope?: RestoreScope; retentionExecute?: boolean; repositoryCheck?: boolean } {
-  if (method.toUpperCase() !== 'POST') return {};
+): {
+  storageKind?: StorageKind;
+  restoreScope?: RestoreScope;
+  retentionExecute?: boolean;
+  repositoryCheck?: boolean;
+  maintenanceApi?: boolean;
+} {
+  const verb = method.toUpperCase();
+  // The maintenance status and the retention settings store are newer routes an
+  // older node answers with a bare 404. Both reads and the settings write are
+  // gated, so the hub says "update this node" instead.
+  if (verb === 'GET' && /^\/recovery\/maintenance\/?(?:\?|$)/i.test(path)) return { maintenanceApi: true };
+  if ((verb === 'GET' || verb === 'PUT') && /^\/recovery\/settings\/?(?:\?|$)/i.test(path)) return { maintenanceApi: true };
+  if (verb !== 'POST') return {};
   if (/^\/recovery\/retention\/execute\/?(?:\?|$)/i.test(path)) return { retentionExecute: true };
   if (/^\/recovery\/repository\/check\/?(?:\?|$)/i.test(path)) return { repositoryCheck: true };
   if (/^\/recovery\/storage\/roots\/points\/?(?:\?|$)/i.test(path)) return { storageKind: 'bind_root' };

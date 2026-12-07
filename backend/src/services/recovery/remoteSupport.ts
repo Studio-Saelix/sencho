@@ -50,6 +50,8 @@ interface CacheEntry {
   retentionExecute: boolean | null;
   /** Whether the node advertised an on-demand repository check, or null when the read did not say. */
   repositoryCheck: boolean | null;
+  /** Whether the node advertised the maintenance status and retention settings routes, or null when the read did not say. */
+  maintenanceApi: boolean | null;
 }
 
 const cache = new Map<number, CacheEntry>();
@@ -87,6 +89,8 @@ export interface RecoverySupportRead {
   retentionExecute: boolean | null;
   /** Whether the node advertised an on-demand repository check, or null when the read did not say. */
   repositoryCheck: boolean | null;
+  /** Whether the node advertised the maintenance status and retention settings routes, or null when the read did not say. */
+  maintenanceApi: boolean | null;
   fetchedAt: number;
 }
 
@@ -111,6 +115,7 @@ export async function resolveRemoteRecoverySupport(
       restoreScopes: cached.restoreScopes,
       retentionExecute: cached.retentionExecute,
       repositoryCheck: cached.repositoryCheck,
+      maintenanceApi: cached.maintenanceApi,
       fetchedAt: at,
     };
   }
@@ -132,6 +137,7 @@ export async function resolveRemoteRecoverySupport(
   let restoreScopes: RestoreScope[] | null;
   let retentionExecute: boolean | null;
   let repositoryCheck: boolean | null;
+  let maintenanceApi: boolean | null;
   if (read.kind === 'ok' && echoed !== operationId) {
     // An answer to some other dispatch, or from a hop that drops the header, is
     // not evidence about this one.
@@ -146,6 +152,7 @@ export async function resolveRemoteRecoverySupport(
     restoreScopes = null;
     retentionExecute = null;
     repositoryCheck = null;
+    maintenanceApi = null;
   } else {
     const resolved = resolveRemoteRecoveryRead(read);
     status = normalizeRemoteStatus(resolved.status);
@@ -156,13 +163,14 @@ export async function resolveRemoteRecoverySupport(
     restoreScopes = status === resolved.status ? resolved.restoreScopes : null;
     retentionExecute = status === resolved.status ? resolved.retentionExecute : null;
     repositoryCheck = status === resolved.status ? resolved.repositoryCheck : null;
+    maintenanceApi = status === resolved.status ? resolved.maintenanceApi : null;
   }
   cache.set(nodeId, {
     expiresAt: at + RECOVERY_SUPPORT_CACHE_TTL_MS, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute,
-    repositoryCheck,
+    repositoryCheck, maintenanceApi,
   });
   return {
-    operationId, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, repositoryCheck, fetchedAt: at,
+    operationId, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, repositoryCheck, maintenanceApi, fetchedAt: at,
   };
 }
 
@@ -192,9 +200,24 @@ export async function preflightRecoveryRequest(
   nodeId: number,
   requiredMode?: RestoreMode,
   requiredRead?: PointReadKind,
-  requirements: { storageKind?: StorageKind; restoreScope?: RestoreScope; retentionExecute?: boolean; repositoryCheck?: boolean } = {},
+  requirements: {
+    storageKind?: StorageKind;
+    restoreScope?: RestoreScope;
+    retentionExecute?: boolean;
+    repositoryCheck?: boolean;
+    maintenanceApi?: boolean;
+  } = {},
 ): Promise<RecoveryPreflight> {
-  const { status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, repositoryCheck } = await resolveRemoteRecoverySupport(nodeId);
+  const { status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, repositoryCheck, maintenanceApi } = await resolveRemoteRecoverySupport(nodeId);
+  if (requirements.maintenanceApi === true && maintenanceApi !== true && status.state !== 'unknown') {
+    return {
+      ok: false,
+      httpStatus: 409,
+      code: 'UPDATE_REQUIRED',
+      errorClass: 'update_required',
+      message: 'This node needs an update before it can read or change retention maintenance settings.',
+    };
+  }
   if (requirements.retentionExecute === true && retentionExecute !== true && status.state !== 'unknown') {
     return {
       ok: false,
