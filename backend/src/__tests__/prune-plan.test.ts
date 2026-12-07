@@ -193,7 +193,7 @@ describe('DockerController.buildPrunePlan', () => {
   it('does not list a multi-reference image as reclaimable and never fails its confirm', async () => {
     const multiTag = {
       Id: 'img-multi-tag',
-      RepoTags: ['app:1', 'app:2'],
+      RepoTags: ['repo-a:1', 'repo-b:2'],
       Labels: { 'com.docker.compose.project': 'my-stack' },
       Size: 100,
       SharedSize: 0,
@@ -229,6 +229,47 @@ describe('DockerController.buildPrunePlan', () => {
     expect(result.outcomes).toEqual([
       expect.objectContaining({ id: 'img-single-tag', status: 'removed' }),
     ]);
+  });
+
+  it('excludes cross-repository digests from the plan and the managed estimate', async () => {
+    const digestOnly = {
+      Id: 'img-digest-cross',
+      RepoTags: [],
+      RepoDigests: ['repo-a@sha256:aaa', 'repo-b@sha256:bbb'],
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+      Size: 100,
+      SharedSize: 0,
+      Containers: 0,
+    };
+    const sameRepository = {
+      Id: 'img-digest-same',
+      RepoTags: ['repo-c:1'],
+      RepoDigests: ['repo-c@sha256:ccc'],
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+      Size: 30,
+      SharedSize: 0,
+      Containers: 0,
+    };
+    const crossRepository = {
+      Id: 'img-digest-tag-cross',
+      RepoTags: ['repo-d:1'],
+      RepoDigests: ['repo-e@sha256:eee'],
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+      Size: 40,
+      SharedSize: 0,
+      Containers: 0,
+    };
+    mockDocker.listImages.mockResolvedValue([digestOnly, sameRepository, crossRepository]);
+    mockDocker.listContainers.mockResolvedValue([]);
+
+    const dc = DockerController.getInstance(1);
+    const plan = await dc.buildPrunePlan(['images'], 'managed', ['my-stack'], 1);
+    const estimate = await dc.estimateManagedReclaim('images', ['my-stack']);
+
+    // A same-repository tag plus digest is one identity and remains eligible.
+    expect(plan.items.map((item) => item.id)).toEqual(['img-digest-same']);
+    expect(plan.reclaimableBytes).toBe(30);
+    expect(estimate.reclaimableBytes).toBe(30);
   });
 
   it('projects target metadata and only safe ownership labels in all scope', async () => {
@@ -793,8 +834,8 @@ describe('DockerController.executePrunePlan', () => {
   function mockImageRemove(
     onRemove?: (name: string, opts?: { force?: boolean }) => void | Promise<void>,
     resolveId: (name: string) => string | null = () => 'img-multi',
-  ): Array<{ name: string; force?: boolean }> {
-    const removes: Array<{ name: string; force?: boolean }> = [];
+  ): Array<{ name: string; force?: boolean; noprune?: boolean }> {
+    const removes: Array<{ name: string; force?: boolean; noprune?: boolean }> = [];
     mockDocker.getImage.mockImplementation((name: string) => ({
       // Each planned reference is inspected immediately before removal, so a
       // tag that moved to another image is refused instead of deleted.
@@ -803,8 +844,8 @@ describe('DockerController.executePrunePlan', () => {
         if (id === null) throw Object.assign(new Error('No such image'), { statusCode: 404 });
         return { Id: id };
       }),
-      remove: vi.fn().mockImplementation(async (opts?: { force?: boolean }) => {
-        removes.push({ name, force: opts?.force });
+      remove: vi.fn().mockImplementation(async (opts?: { force?: boolean; noprune?: boolean }) => {
+        removes.push({ name, force: opts?.force, noprune: opts?.noprune });
         await onRemove?.(name, opts);
       }),
     }));
@@ -1257,12 +1298,12 @@ describe('DockerController.executePrunePlan', () => {
     const removes = mockImageRemove();
     const result = await executeForcedFreshImagePlan([[img], [img], [img]]);
 
-    expect(removes).toEqual([{ name: 'img-dang', force: false }]);
+    expect(removes).toEqual([{ name: 'img-dang', force: false, noprune: true }]);
     expect(result.outcomes[0]).toEqual(expect.objectContaining({
       status: 'removed',
       sizeBytes: 20,
       sizeBytesSource: 'evidenced',
-      sizeBytesEstimated: false,
+      sizeBytesEstimated: true,
     }));
     expect(result.reclaimedBytes).toBe(20);
     expect(result.plannedBytes).toBe(0);
@@ -1286,7 +1327,7 @@ describe('DockerController.executePrunePlan', () => {
     }, () => 'sha256:abc404def');
     const result = await executeForcedFreshImagePlan([[img], [img], [img]]);
 
-    expect(removes).toEqual([{ name: 'sha256:abc404def', force: false }]);
+    expect(removes).toEqual([{ name: 'sha256:abc404def', force: false, noprune: true }]);
     expect(result.outcomes[0]).toEqual(expect.objectContaining({
       status: 'failed',
       error: expect.stringMatching(/removal of image .* was refused/i),

@@ -59,13 +59,14 @@ export { PrunePlanStaleError } from './prunePlan';
 
 /**
  * Result of an image prune that verifies every removal against a reviewed
- * listing. `reclaimedBytes` is the attributable bytes this run removed
- * (`Size - SharedSize` per image); `reclaimedBytesEstimated` marks it as a
- * lower bound when shared layers make an exact figure unavailable.
- * `reclaimedBytesUnknown` is set when a removed image had no reported
- * attributable size, so callers must say "unknown" instead of presenting that
- * total as complete. `failures` is empty only when every reviewed removal was
- * verified or the image was already absent.
+ * listing. `reclaimedBytes` is an estimate computed from the attributable
+ * image size (`Size - SharedSize` per image); `reclaimedBytesEstimated` is
+ * always true for a computed image figure because the actual freed storage is
+ * unknown without an independent probe. `reclaimedBytesUnknown` is set when a
+ * removed image had no reported attributable size, so callers must say
+ * "unknown" instead of presenting that total as complete. `failures` is empty
+ * only when every reviewed removal was verified or the image was already
+ * absent.
  */
 export interface ImagePruneResult {
   success: boolean;
@@ -719,6 +720,40 @@ class DockerController {
     return Boolean(img.Labels?.[RECOVERY_HELPER_IMAGE_LABEL]);
   }
 
+  /**
+   * The distinct repository names an image is referenced by, across tags and
+   * digests. Docker refuses a non-forced ID removal when more than one
+   * repository references the image, so the plan cannot promise it.
+   */
+  private static imageRepositoryIdentities(img: {
+    RepoTags?: string[] | null;
+    RepoDigests?: string[] | null;
+  }): Set<string> {
+    const repositories = new Set<string>();
+    const repositoryOf = (ref: string): string | null => {
+      if (!ref || ref === '<none>:<none>') return null;
+      const at = ref.indexOf('@');
+      const withoutDigest = at === -1 ? ref : ref.slice(0, at);
+      if (!withoutDigest) return null;
+      const lastSlash = withoutDigest.lastIndexOf('/');
+      const lastColon = withoutDigest.lastIndexOf(':');
+      return lastColon > lastSlash ? withoutDigest.slice(0, lastColon) : withoutDigest;
+    };
+    for (const ref of [...(img.RepoTags ?? []), ...(img.RepoDigests ?? [])]) {
+      const repository = repositoryOf(ref);
+      if (repository) repositories.add(repository);
+    }
+    return repositories;
+  }
+
+  /** True when a non-forced full-ID removal must be refused for multiple repositories. */
+  private static hasMultipleRepositoryIdentities(img: {
+    RepoTags?: string[] | null;
+    RepoDigests?: string[] | null;
+  }): boolean {
+    return DockerController.imageRepositoryIdentities(img).size > 1;
+  }
+
   /** True when an image is unused and has no meaningful tag (dangling / untagged). */
   private static isDanglingImage(img: { RepoTags?: string[] | null; Containers?: number }): boolean {
     if ((img.Containers ?? 0) !== 0) return false;
@@ -748,10 +783,11 @@ class DockerController {
   /**
    * The bytes attributable to one removed image. `Size - SharedSize` excludes
    * layers another image still references, so it cannot over-count retained
-   * layers. It is a lower bound because a layer shared only among removed
-   * images is freed once but is subtracted from each of them. When the daemon
-   * does not report SharedSize the attributable figure is unknown rather than
-   * the full image Size.
+   * layers. It is still only an estimate: a layer shared only among removed
+   * images is freed once but subtracted from each, and a BuildKit cache can
+   * retain the payload after the image metadata is gone. Without storage proof
+   * the actual freed bytes are unknown. When the daemon does not report
+   * SharedSize the attributable figure is unknown rather than the full Size.
    */
   private static attributableImageBytes(img: {
     Size?: number;
@@ -767,7 +803,7 @@ class DockerController {
     if (typeof img.SharedSize !== 'number' || !Number.isFinite(img.SharedSize) || img.SharedSize < 0) {
       return { bytes: null, estimated: false };
     }
-    return { bytes: Math.max(0, size - img.SharedSize), estimated: img.SharedSize > 0 };
+    return { bytes: Math.max(0, size - img.SharedSize), estimated: true };
   }
 
   /**
@@ -856,7 +892,7 @@ class DockerController {
       // a hold, or a container create in flight that has not registered its
       // container yet can still slip through the final window after the list;
       // Docker has no conditional delete that could close that residual.
-      await this.docker.getImage(fresh.Id).remove({ force: false });
+      await this.docker.getImage(fresh.Id).remove({ force: false, noprune: true });
       const attributable = DockerController.attributableImageBytes(fresh);
       return { status: 'removed', bytes: attributable.bytes, estimated: attributable.estimated };
     } catch (error) {
@@ -888,10 +924,11 @@ class DockerController {
    * An image that was not in the reviewed listing is never a candidate, so a
    * newly dangling image is left alone. Any rejected or unverified removal
    * makes the whole result a failure; an image that disappeared before its turn
-   * counts as already absent. Reclaimed bytes are the attributable bytes of the
-   * images this run removed, excluding layers another image still shares. That
-   * figure is marked estimated when shared layers exist and unknown when the
-   * daemon does not report a shared size.
+   * counts as already absent. Reclaimed bytes are an estimate of the
+   * attributable bytes of the images this run removed, excluding layers
+   * another image still shares. Every computed image figure is marked
+   * estimated; actual freed storage is unknown without an independent proof.
+   * The figure is unknown when the daemon does not report a shared size.
    */
   private async pruneImagesVerified(options: {
     context: string;
@@ -1508,6 +1545,7 @@ class DockerController {
       const rawImages = await this.docker.listImages({ all: false }) as Array<{
         Id: string;
         RepoTags?: string[] | null;
+        RepoDigests?: string[] | null;
         Labels?: Record<string, string>;
         Size?: number;
         Containers?: number;
@@ -1519,9 +1557,9 @@ class DockerController {
       const isImageHeld = buildUnifiedHeldImagePredicate(this.nodeId);
       const prunable = rawImages.filter((img) => {
         if (img.Containers !== 0 || selfIdentity.isOwnImage(img.Id) || isImageHeld(img.Id)) return false;
-        // A multi-reference image cannot be removed by the plan's non-forced
-        // full-ID delete, so never count it as reclaimable there.
-        if ((img.RepoTags ?? []).filter((ref) => ref && ref !== '<none>:<none>').length > 1) return false;
+        // An image referenced by more than one repository, whether by tag or
+        // digest, cannot be removed by the plan's non-forced full-ID delete.
+        if (DockerController.hasMultipleRepositoryIdentities(img)) return false;
         // Only the image's own project label proves ownership. Repository-name
         // sharing and prior container use are not evidence for a dry run either.
         return resolveStack(img.Labels) !== null;
@@ -1769,10 +1807,11 @@ class DockerController {
         if (isImageHeld?.(img.Id)) continue;
         if (isFullySyntheticHoldImage(img.RepoTags ?? [])) continue;
         // The plan removes an image by full ID with force off. Docker refuses
-        // that for an image with two or more references, so it is not
-        // reclaimable by the plan and must be untagged outside it first.
+        // that when more than one repository references the image, including
+        // through RepoDigests, so it is not reclaimable by the plan and must
+        // be untagged outside it first.
+        if (DockerController.hasMultipleRepositoryIdentities(img)) continue;
         const references = (img.RepoTags ?? []).filter((ref) => ref && ref !== '<none>:<none>');
-        if (references.length > 1) continue;
         const refs = imageToContainerIds.get(img.Id) ?? [];
         const becomesFree = freeingImages
           && refs.length > 0

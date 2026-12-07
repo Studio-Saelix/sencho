@@ -853,7 +853,7 @@ describe('DockerController - pruneSystem', () => {
 
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
-    expect(removeFn).toHaveBeenCalledWith({ force: false });
+    expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
     expect(result).toMatchObject({ success: true, reclaimedBytes: 2048, reclaimedBytesUnknown: false });
   });
 
@@ -914,12 +914,12 @@ describe('DockerController - pruneDanglingImages', () => {
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-dangling');
     // A candidate that gained a tag after the listing must not lose it.
-    expect(removeFn).toHaveBeenCalledWith({ force: false });
+    expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
     expect(result).toEqual({
       success: true,
       reclaimedBytes: 2000,
       reclaimedBytesUnknown: false,
-      reclaimedBytesEstimated: false,
+      reclaimedBytesEstimated: true,
       failures: [],
     });
   });
@@ -974,7 +974,7 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
-    expect(removeFn).toHaveBeenCalledWith({ force: false });
+    expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
     expect(result).toMatchObject({ success: true, reclaimedBytes: 2000 });
   });
 
@@ -993,8 +993,66 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     expect(mockDocker.pruneImages).not.toHaveBeenCalled();
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
-    expect(removeFn).toHaveBeenCalledWith({ force: false });
+    expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
     expect(result).toMatchObject({ success: true, reclaimedBytes: 1000 });
+  });
+
+  it('passes noprune so a held untagged parent survives a child removal', async () => {
+    holdStackImages(['sha256:parent']);
+    let images = [
+      { Id: 'sha256:parent', RepoTags: [], Containers: 0, Size: 1000, SharedSize: 0 },
+      { Id: 'sha256:child', RepoTags: [], Containers: 0, Size: 500, SharedSize: 0 },
+    ];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removed: string[] = [];
+    mockDocker.getImage.mockImplementation((id: string) => ({
+      remove: vi.fn().mockImplementation(async (opts?: { force?: boolean; noprune?: boolean }) => {
+        removed.push(id);
+        // A real daemon can implicitly delete an untagged parent. noprune is
+        // what keeps a held parent outside the reviewed set alive.
+        images = opts?.noprune
+          ? images.filter((img) => img.Id !== id)
+          : images.filter((img) => img.Id === 'sha256:parent');
+      }),
+    }));
+
+    const result = await DockerController.getInstance(1).pruneDanglingImages();
+
+    expect(removed).toEqual(['sha256:child']);
+    expect(images.map((img) => img.Id)).toEqual(['sha256:parent']);
+    expect(result.success).toBe(true);
+  });
+
+  it('holds the old provider image while an endpoint replacement is unresolved', async () => {
+    const previousDataDir = process.env.DATA_DIR;
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-provider-prune-'));
+    process.env.DATA_DIR = dataDir;
+    try {
+      const operationDir = path.join(dataDir, 'endpoint-provider', 'op-1');
+      await fs.mkdir(operationDir, { recursive: true });
+      await fs.writeFile(
+        path.join(operationDir, 'rollback.json'),
+        JSON.stringify({ Image: 'sha256:old-provider' }),
+        { mode: 0o600 },
+      );
+      mockDocker.listImages.mockResolvedValue([
+        { Id: 'sha256:old-provider', RepoTags: [], Containers: 0, Size: 100, SharedSize: 0 },
+        { Id: 'img-free', RepoTags: [], Containers: 0, Size: 200, SharedSize: 0 },
+      ]);
+      const removed: string[] = [];
+      mockDocker.getImage.mockImplementation((id: string) => ({
+        remove: vi.fn().mockImplementation(async () => { removed.push(id); }),
+      }));
+
+      const result = await DockerController.getInstance(1).pruneDanglingImages();
+
+      expect(removed).toEqual(['img-free']);
+      expect(result.success).toBe(true);
+    } finally {
+      if (previousDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = previousDataDir;
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('pruneManagedOnly("images") re-checks isImageHeld immediately before each delete', async () => {
@@ -1011,7 +1069,7 @@ describe('DockerController - prune holds (isImageHeld)', () => {
 
     expect(removeFn).toHaveBeenCalledTimes(1);
     expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
-    expect(removeFn).toHaveBeenCalledWith({ force: false });
+    expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
     expect(result.success).toBe(true);
   });
 
@@ -1661,7 +1719,7 @@ describe('DockerController - managed image prune accounting', () => {
       success: true,
       reclaimedBytes: 1600,
       reclaimedBytesUnknown: false,
-      reclaimedBytesEstimated: false,
+      reclaimedBytesEstimated: true,
       failures: [],
     });
     expect(removeFn).toHaveBeenCalledTimes(2);
@@ -1893,10 +1951,10 @@ describe('DockerController - managed image execution ownership refresh', () => {
   it('removes the reviewed image by full ID and reports evidenced bytes', async () => {
     let images = [managedImage()];
     mockDocker.listImages.mockImplementation(async () => structuredClone(images));
-    const removes: Array<{ name: string; force?: boolean }> = [];
+    const removes: Array<{ name: string; force?: boolean; noprune?: boolean }> = [];
     mockDocker.getImage.mockImplementation((id: string) => ({
-      remove: vi.fn().mockImplementation(async (opts?: { force?: boolean }) => {
-        removes.push({ name: id, force: opts?.force });
+      remove: vi.fn().mockImplementation(async (opts?: { force?: boolean; noprune?: boolean }) => {
+        removes.push({ name: id, force: opts?.force, noprune: opts?.noprune });
         images = [];
       }),
     }));
@@ -1906,14 +1964,14 @@ describe('DockerController - managed image execution ownership refresh', () => {
 
     // No tag is ever deleted. A multi-reference image is left for the daemon's
     // non-forced ID removal to refuse.
-    expect(removes).toEqual([{ name: imageId, force: false }]);
+    expect(removes).toEqual([{ name: imageId, force: false, noprune: true }]);
     expect(result.outcomes[0]).toMatchObject({
       id: imageId,
       target: 'images',
       status: 'removed',
       sizeBytes: 50,
       sizeBytesSource: 'evidenced',
-      sizeBytesEstimated: false,
+      sizeBytesEstimated: true,
     });
     expect(result.reclaimedBytes).toBe(50);
     expect(result.plannedBytes).toBe(0);

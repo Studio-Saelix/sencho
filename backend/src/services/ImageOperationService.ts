@@ -1008,6 +1008,15 @@ export class ImageOperationService {
     current.rollback = rollback?.attempted
       ? { attempted: true, restored, error: rollback.error }
       : { attempted: false };
+    // The provider snapshot is the durable hold on the old image. Release it
+    // only when the previous provider is running again, or when the helper
+    // never touched it. A failed rollback or an unknown outcome keeps the hold
+    // so a later prune cannot remove the only rollback image.
+    const holdStillNeeded = !outcome || (rollbackAttempted && !restored);
+    if (!holdStillNeeded) {
+      await fs.rm(helperFiles.snapshot(this.dataDir(), current.operationId), { force: true })
+        .catch(error => console.error('[ImageOperation] Failed to release the provider image hold:', error));
+    }
     SelfUpdateService.getInstance().recordUpdateFailure(detail, failureCode);
     console.error('[ImageOperation] Docker endpoint replacement failed:', detail);
     await this.fail(current, failureCode, detail);
