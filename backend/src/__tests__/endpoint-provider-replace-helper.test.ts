@@ -10,6 +10,7 @@ import {
   type HelperDeps,
   type ProviderReplacePlan,
 } from '../helpers/endpointProviderReplace';
+import { postUpdatePruneFiles } from '../helpers/postUpdatePrune';
 
 const OP = '3f2b8c1e-5a4d-4e7f-9b2a-1c3d5e7f9a0b';
 
@@ -63,7 +64,6 @@ interface Fake {
   removed: string[];
   removedFiles: string[];
   connected: Array<[string, string]>;
-  pruned: string[];
   log: string[];
 }
 
@@ -81,7 +81,7 @@ function fake(options: {
 } = {}): Fake {
   let now = 0;
   const files = new Map<string, unknown>();
-  const state: Omit<Fake, 'deps'> = { files, composeCalls: [], created: [], removed: [], removedFiles: [], connected: [], pruned: [], log: [] };
+  const state: Omit<Fake, 'deps'> = { files, composeCalls: [], created: [], removed: [], removedFiles: [], connected: [], log: [] };
   const deps: HelperDeps = {
     docker: {
       ping: options.ping ?? (async () => undefined),
@@ -96,7 +96,6 @@ function fake(options: {
       },
       connect: async (network, id) => { state.connected.push([network, id]); },
       start: async () => undefined,
-      pruneDanglingImages: async () => { state.pruned.push('dangling'); },
     },
     compose: async (args) => {
       state.composeCalls.push(args);
@@ -209,6 +208,48 @@ describe('replaceProvider', () => {
     expect(f.created).toEqual([]);
   });
 
+  it('requests the verified prune only after the acknowledgement is durable', async () => {
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
+    let requestedBeforeAck: boolean | null = null;
+    const f = staged(fake({
+      onSleep: (files, now) => {
+        if (now >= 20_000 && !files.has(ackPath)) {
+          requestedBeforeAck = files.has(markers.requested);
+          files.set(ackPath, { operationId: OP, ok: true, detail: null });
+        }
+      },
+    }));
+
+    await replaceProvider(plan({ pruneOnUpdate: true }), f.deps);
+
+    expect(requestedBeforeAck).toBe(false);
+    // The new process consumes these and runs the verified prune itself only
+    // once the helper's success verdict is durable.
+    expect(f.files.get(markers.pending)).toMatchObject({ operationId: OP });
+    expect(f.files.get(markers.requested)).toMatchObject({ operationId: OP });
+  });
+
+  it('does not write a prune marker when only the provider is replaced', async () => {
+    const f = staged(fake({ onSleep: ackAt(20_000) }));
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
+
+    await replaceProvider(plan({ scope: 'provider', pruneOnUpdate: true }), f.deps);
+
+    expect(f.files.has(markers.pending)).toBe(false);
+    expect(f.files.has(markers.requested)).toBe(false);
+  });
+
+  it('removes prune markers when the replacement fails before the ack', async () => {
+    const f = staged(fake());
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
+
+    const outcome = await replaceProvider(plan({ pruneOnUpdate: true }), f.deps);
+
+    expect(outcome.ok).toBe(false);
+    expect(f.files.has(markers.pending)).toBe(false);
+    expect(f.files.has(markers.requested)).toBe(false);
+  });
+
   it('recreates only the provider when the plan is provider-scoped, and still waits for the ack', async () => {
     const f = staged(fake({ onSleep: ackAt(20_000) }));
     const outcome = await replaceProvider(plan({ scope: 'provider' }), f.deps);
@@ -241,15 +282,6 @@ describe('replaceProvider', () => {
   it('accepts an ack that arrives late but inside the deadline', async () => {
     const f = staged(fake({ onSleep: ackAt(170_000) }));
     expect((await replaceProvider(plan(), f.deps)).ok).toBe(true);
-  });
-
-  it('prunes dangling images only after a verified success, and only when enabled', async () => {
-    const enabled = staged(fake({ onSleep: ackAt(10_000) }));
-    await replaceProvider(plan({ pruneOnUpdate: true }), enabled.deps);
-    expect(enabled.pruned).toEqual(['dangling']);
-    const failed = staged(fake());
-    await replaceProvider(plan({ pruneOnUpdate: true }), failed.deps);
-    expect(failed.pruned).toEqual([]);
   });
 
   it('restores the previous provider when its recreate fails (unhealthy or bad config) and never touches Sencho', async () => {
@@ -407,28 +439,15 @@ describe('replaceProvider', () => {
     expect(f.log).toContainEqual(expect.stringContaining('could not write the outcome file'));
   });
 
-  it('does not prune the rollback image before the success outcome is durable', async () => {
+  it('recovers when a verified success cannot publish its outcome, without requesting a prune', async () => {
+    const markers = postUpdatePruneFiles(HELPER_DATA_DIR);
     const f = staged(fake({ onSleep: ackAt(10_000) }));
     const writeJson = f.deps.writeJson;
     f.deps.writeJson = async (path, value) => {
       if (path === outcomePath) throw new Error('ENOSPC: no space left on device');
       await writeJson(path, value);
     };
-    const outcome = await replaceProvider(plan({ scope: 'provider', pruneOnUpdate: true }), f.deps);
-    expect(outcome).toMatchObject({ ok: false, rollback: { restored: true } });
-    // The snapshot's old image ID is the rollback target. Pruning before the
-    // verdict is durable would delete it and make that rollback impossible.
-    expect(f.pruned).toEqual([]);
-  });
-
-  it('recovers when a verified success cannot publish its outcome', async () => {
-    const f = staged(fake({ onSleep: ackAt(10_000) }));
-    const writeJson = f.deps.writeJson;
-    f.deps.writeJson = async (path, value) => {
-      if (path === outcomePath) throw new Error('ENOSPC: no space left on device');
-      await writeJson(path, value);
-    };
-    const outcome = await replaceProvider(plan({ scope: 'provider' }), f.deps);
+    const outcome = await replaceProvider(plan({ pruneOnUpdate: true }), f.deps);
     expect(outcome).toMatchObject({
       ok: false,
       phase: 'verify',
@@ -437,6 +456,10 @@ describe('replaceProvider', () => {
     });
     expect(f.removed).toEqual(['new-proxy-id']);
     expect(f.created).toHaveLength(1);
+    // The actionable request is never published when the verdict is not
+    // durable, and the pending marker is cleared by the failure path.
+    expect(f.files.has(markers.requested)).toBe(false);
+    expect(f.files.has(markers.pending)).toBe(false);
   });
 
   it('restores the snapshot when reading the ack throws after the replacement', async () => {

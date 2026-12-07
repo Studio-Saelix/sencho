@@ -605,17 +605,25 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
             }
             const scopeLabel = confirmPrune.scope === 'managed' ? 'Sencho-managed' : 'all';
             const reclaimed = typeof data?.reclaimedBytes === 'number' ? data.reclaimedBytes : undefined;
+            const estimated = data?.reclaimedBytesEstimated === true;
+            const unknown = data?.reclaimedBytesUnknown === true;
+            const planned = typeof data?.plannedBytes === 'number' ? data.plannedBytes : 0;
             const outcomes = Array.isArray(data?.outcomes) ? data.outcomes : [];
             const failed = outcomes.filter((o: { status?: string }) => o.status === 'failed');
-            const reclaimedLabel = reclaimed !== undefined
-                ? ` Reclaimed ${formatBytes(reclaimed)}.`
+            const reclaimedLabel = unknown
+                ? ' Reclaimed bytes unknown.'
+                : reclaimed !== undefined
+                    ? ` ${estimated ? 'Estimated reclaimed' : 'Reclaimed'} ${formatBytes(reclaimed)}.`
+                    : '';
+            const plannedLabel = planned > 0
+                ? ` Planned estimate ${formatBytes(planned)} not counted as reclaimed.`
                 : '';
             if (failed.length > 0 && failed.length === outcomes.length) {
                 toast.error(`Failed to prune ${confirmPrune.target}.`);
             } else if (failed.length > 0) {
-                toast.warning(`Some ${confirmPrune.target} could not be pruned.${reclaimedLabel}`);
+                toast.warning(`Some ${confirmPrune.target} could not be pruned.${reclaimedLabel}${plannedLabel}`);
             } else {
-                toast.success(`Pruned ${scopeLabel} ${confirmPrune.target}.${reclaimedLabel}`);
+                toast.success(`Pruned ${scopeLabel} ${confirmPrune.target}.${reclaimedLabel}${plannedLabel}`);
             }
             await refreshAll();
             setConfirmPrune(null);
@@ -830,15 +838,25 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                 throw new Error(data?.error || 'Failed to reclaim disk space');
             }
             const reclaimed = typeof data?.reclaimedBytes === 'number' ? data.reclaimedBytes : 0;
-            const reclaimedLabel = reclaimed > 0 ? ` Freed ${formatBytes(reclaimed)}.` : '';
+            const estimated = data?.reclaimedBytesEstimated === true;
+            const unknown = data?.reclaimedBytesUnknown === true;
+            const planned = typeof data?.plannedBytes === 'number' ? data.plannedBytes : 0;
+            const reclaimedLabel = unknown
+                ? ' Freed bytes unknown.'
+                : reclaimed > 0
+                    ? ` ${estimated ? 'Estimated freed' : 'Freed'} ${formatBytes(reclaimed)}.`
+                    : '';
+            const plannedLabel = planned > 0
+                ? ` Planned estimate ${formatBytes(planned)} not counted as freed.`
+                : '';
             const outcomes = Array.isArray(data?.outcomes) ? data.outcomes : [];
             const failed = outcomes.filter((o: { status?: string }) => o.status === 'failed');
             if (failed.length > 0 && failed.length === outcomes.length) {
                 toast.error('Failed to reclaim disk space.');
             } else if (failed.length > 0) {
-                toast.warning(`Some items could not be pruned.${reclaimedLabel}`);
+                toast.warning(`Some items could not be pruned.${reclaimedLabel}${plannedLabel}`);
             } else {
-                toast.success(`Reclaimed unused images, stopped containers, and dangling volumes.${reclaimedLabel}`);
+                toast.success(`Reclaimed unused images, stopped containers, and dangling volumes.${reclaimedLabel}${plannedLabel}`);
             }
             await refreshAll();
             setConfirmReclaim(false);

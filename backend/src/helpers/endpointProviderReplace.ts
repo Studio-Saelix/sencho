@@ -20,6 +20,8 @@
  * unit-tested without Docker; `endpointProviderHelper.ts` wires the real ones.
  */
 
+import { postUpdatePruneFiles } from './postUpdatePrune';
+
 export const ENDPOINT_PROVIDER_DIR = 'endpoint-provider';
 /** The data directory as the helper container sees it. */
 export const HELPER_DATA_DIR = '/app/data';
@@ -83,6 +85,7 @@ export interface ProviderReplacePlan {
   providerContainerId: string;
   /** A rewritten Compose file (Sencho repin) to copy onto the host before recreating. */
   composeCopy: { stagedPath: string; targetPath: string } | null;
+  /** Request a verified image prune in the new Sencho process after the recreation. */
   pruneOnUpdate: boolean;
   providerReadySeconds: number;
   ackSeconds: number;
@@ -141,7 +144,6 @@ export interface HelperDocker {
   create(options: Record<string, unknown>): Promise<string>;
   connect(network: string, containerId: string, endpoint: Record<string, unknown>): Promise<void>;
   start(containerId: string): Promise<void>;
-  pruneDanglingImages(): Promise<void>;
 }
 
 export interface HelperDeps {
@@ -324,6 +326,7 @@ async function readAck(plan: ProviderReplacePlan, deps: HelperDeps): Promise<Pro
  */
 export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDeps): Promise<ProviderOutcome> {
   const dataDir = handoffBase(deps);
+  const pruneFiles = postUpdatePruneFiles(dataDir);
   /** The helper log is diagnostic. A broken stderr stream must never skip recovery. */
   const log = (message: string): void => {
     try {
@@ -354,6 +357,16 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
       await deps.removeFile(helperFiles.recreated(dataDir, plan.operationId));
     } catch (removeError) {
       log(`could not remove the recreation marker: ${errorText(removeError)}`);
+    }
+    if (plan.pruneOnUpdate) {
+      // A failed replacement must not leave a prune request for a later boot.
+      for (const file of [pruneFiles.requested, pruneFiles.pending]) {
+        try {
+          await deps.removeFile(file);
+        } catch (removeError) {
+          log(`could not remove the post-update prune marker: ${errorText(removeError)}`);
+        }
+      }
     }
     const outcome: ProviderOutcome = {
       operationId: plan.operationId,
@@ -411,6 +424,21 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
     if (plan.scope === 'provider') {
       log('Sencho stays running; waiting for it to reconnect through the new Docker endpoint');
     } else {
+      if (plan.pruneOnUpdate) {
+        // Written before Sencho starts so the new process waits for the
+        // success request instead of racing its own startup.
+        try {
+          await deps.writeJson(pruneFiles.pending, {
+            operationId: plan.operationId,
+            at: deps.now(),
+            // The background consumer may wait through the ack and outcome
+            // window without blocking this process's acknowledgement.
+            waitMs: (plan.ackSeconds + 60) * 1000,
+          });
+        } catch (error) {
+          log(`could not record the post-update prune request: ${errorText(error)}`);
+        }
+      }
       log(`recreating ${plan.senchoService}`);
       const sencho = await deps.compose(['up', '-d', '--no-deps', '--force-recreate', plan.senchoService]);
       if (!sencho.ok) return await fail('sencho', `Recreating "${plan.senchoService}" failed: ${trimOutput(sencho.output)}`);
@@ -437,12 +465,16 @@ export async function replaceProvider(plan: ProviderReplacePlan, deps: HelperDep
       // unpublishable success as a verification failure so recovery runs.
       return await fail('verify', `The replacement was verified but its outcome could not be recorded: ${errorText(error)}`);
     }
-    // Prune only after the success verdict is durable. The previous provider's
-    // image ID is the rollback target, and a mutable tag update can leave that
-    // image dangling; pruning before the outcome write would delete the very
-    // image a recovery needs if publishing the outcome then fails.
-    if (plan.pruneOnUpdate) {
-      await deps.docker.pruneDanglingImages().catch(error => log(`dangling image prune failed: ${errorText(error)}`));
+    // Only after the verdict is durable may the new Sencho process prune. The
+    // old provider image is still the rollback target until this point. The
+    // request is consumed after reconciliation, so acknowledgement is never
+    // blocked by it.
+    if (plan.pruneOnUpdate && plan.scope !== 'provider') {
+      try {
+        await deps.writeJson(pruneFiles.requested, { operationId: plan.operationId, at: deps.now() });
+      } catch (error) {
+        log(`could not publish the post-update prune request: ${errorText(error)}`);
+      }
     }
     log('replacement verified');
     return outcome;

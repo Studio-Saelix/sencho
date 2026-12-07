@@ -79,7 +79,20 @@ export type FingerprintPlanItem = {
 };
 
 export type PruneItemOutcome =
-  | { id: string; target: PruneTarget; status: 'removed'; sizeBytes?: number }
+  | {
+    id: string;
+    target: PruneTarget;
+    status: 'removed';
+    sizeBytes?: number;
+    /**
+     * Where the size came from. The plan path reports the reviewed plan's
+     * size as `planned`; paths that measure the daemon's own removal report
+     * `evidenced`.
+     */
+    sizeBytesSource?: 'planned' | 'evidenced';
+    /** Set with `evidenced` when shared layers make the byte count a lower bound. */
+    sizeBytesEstimated?: boolean;
+  }
   | { id: string; target: PruneTarget; status: 'skipped'; reason: string }
   | { id: string; target: PruneTarget; status: 'failed'; error: string };
 

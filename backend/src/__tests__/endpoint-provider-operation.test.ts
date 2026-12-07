@@ -89,6 +89,15 @@ async function writeOutcome(operationId: string, outcome: Record<string, unknown
   await fs.writeFile(handoff(operationId, 'outcome'), JSON.stringify({ operationId, ...outcome }));
 }
 
+function snapshotFile(operationId: string): string {
+  return path.join(tmpDir, 'endpoint-provider', operationId, 'rollback.json');
+}
+
+async function writeSnapshot(operationId: string, image = 'sha256:old-provider'): Promise<void> {
+  await fs.mkdir(path.dirname(snapshotFile(operationId)), { recursive: true });
+  await fs.writeFile(snapshotFile(operationId), JSON.stringify({ Image: image }), { mode: 0o600 });
+}
+
 /**
  * Publishes a verdict from inside a helper-list probe. The real helper renames
  * its outcome into place before its container exits, so a probe that answers
@@ -486,6 +495,50 @@ describe('execute (the process that spawns the helper)', () => {
     expect(docker.listContainers).not.toHaveBeenCalled();
     expect(selfUpdate.getLastErrorCode()).toBe('update_failed');
     expect(FleetUpdateTrackerService.getInstance().get(localNodeId())).toMatchObject({ status: 'failed' });
+  });
+
+  it('releases the provider image hold after a completed restore', async () => {
+    const selfUpdate = mockAvailableProvider();
+    const service = fastTimings();
+    mockDocker();
+    await service.claimComposeReapply({ replace: true });
+    const operationId = (await service.getCurrentOperation())!.operationId;
+    await writeSnapshot(operationId);
+    await writeOutcome(operationId, {
+      ok: false,
+      phase: 'verify',
+      error: 'the new proxy is unhealthy',
+      rollback: { attempted: true, restored: true, error: null },
+    });
+    vi.spyOn(selfUpdate, 'triggerComposeReapply').mockResolvedValue(undefined);
+
+    await service.executeClaimedComposeReapply();
+    await waitForSettled(service, 'failed');
+
+    await expect(fs.access(snapshotFile(operationId))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps the provider image hold when recovery could not restore the old provider', async () => {
+    const selfUpdate = mockAvailableProvider();
+    const service = fastTimings();
+    mockDocker();
+    await service.claimComposeReapply({ replace: true });
+    const operationId = (await service.getCurrentOperation())!.operationId;
+    await writeSnapshot(operationId);
+    await writeOutcome(operationId, {
+      ok: false,
+      phase: 'verify',
+      error: 'the new proxy is unhealthy',
+      rollback: { attempted: true, restored: false, error: 'docker create failed' },
+    });
+    vi.spyOn(selfUpdate, 'triggerComposeReapply').mockResolvedValue(undefined);
+
+    await service.executeClaimedComposeReapply();
+    await waitForSettled(service, 'failed');
+
+    // The old image may be the only way to restore the provider manually, so
+    // the snapshot hold must survive a failed rollback.
+    await expect(fs.access(snapshotFile(operationId))).resolves.toBeUndefined();
   });
 
   it('does not claim a stack-scope restore reaches Docker when this process still cannot', async () => {

@@ -16,6 +16,8 @@ const {
   mockGetTier, mockGetProxyHeaders,
   mockGetContainersByStack, mockRestartContainer, mockAssertNoEndpointContainers, mockFindContainerByName,
   mockStartContainer, mockStopContainer, mockPruneSystem,
+  mockGetDocker,
+  mockStackHeldImageIds,
   mockUpdateStack,
   mockGetStacks, mockGetStackContent, mockGetEnvContent, mockRefuseIfComposeFenced,
   mockCheckImage, mockRecheckStack,
@@ -60,6 +62,8 @@ const {
   mockStartContainer: vi.fn().mockResolvedValue(undefined),
   mockStopContainer: vi.fn().mockResolvedValue(undefined),
   mockPruneSystem: vi.fn().mockResolvedValue({ success: true, reclaimedBytes: 0 }),
+  mockGetDocker: vi.fn(),
+  mockStackHeldImageIds: vi.fn().mockReturnValue(new Set()),
   mockUpdateStack: vi.fn().mockResolvedValue({ recoveryId: null, deployedGenerationId: null, gitopsOperationId: null }),
   mockGetStacks: vi.fn().mockResolvedValue([]),
   mockGetStackContent: vi.fn().mockResolvedValue(''),
@@ -198,6 +202,7 @@ vi.mock('../services/StackUpdateRecoveryService', () => ({
   StackUpdateRecoveryService: {
     getInstance: () => ({
       captureCurrentBackup: mockCaptureCurrentBackup,
+      getHeldImageIds: mockStackHeldImageIds,
     }),
   },
 }));
@@ -240,6 +245,7 @@ vi.mock('../services/NodeRegistry', () => ({
       getDefaultNodeId: () => 1,
       getNode: mockGetNode,
       getProxyTarget: mockGetProxyTarget,
+      getDocker: mockGetDocker,
       probeRemoteMeta: mockProbeRemoteMeta,
     }),
   },
@@ -304,6 +310,8 @@ beforeEach(() => {
   mockGetTier.mockReturnValue('paid');
   mockGetNode.mockReturnValue({ id: 1, name: 'local', type: 'local', status: 'online' });
   mockGetProxyTarget.mockReturnValue(null);
+  mockGetDocker.mockReset();
+  mockStackHeldImageIds.mockReturnValue(new Set());
   // Documentation capture is opt-in and off by default; reset so a test that
   // enables it does not leak into later snapshot tests.
   mockGetGlobalSettings.mockReturnValue({});
@@ -906,6 +914,104 @@ describe('SchedulerService - executePrune', () => {
     );
     expect(mockUpdateScheduledTask).toHaveBeenCalledWith(
       74,
+      expect.objectContaining({ last_status: 'failure' }),
+    );
+  });
+
+  it('marks scheduled prune runs as failed when a target reports an unverified prune', async () => {
+    mockGetScheduledTask.mockReturnValue({
+      id: 75,
+      name: 'prune-unverified',
+      action: 'prune',
+      cron_expression: '0 3 * * *',
+      enabled: true,
+      node_id: 1,
+      prune_targets: JSON.stringify(['images']),
+      created_by: 'admin',
+      last_status: null,
+    });
+    mockPruneSystem.mockResolvedValueOnce({
+      success: false,
+      reclaimedBytes: 0,
+      reclaimedBytesUnknown: false,
+      failures: ['Image img-1 became protected or held before removal'],
+    });
+
+    const svc = SchedulerService.getInstance();
+    await svc.triggerTask(75, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        status: 'failure',
+        error: expect.stringMatching(/images: failed \(Image img-1 (?:is|became) protected or held/),
+      }),
+    );
+    expect(mockUpdateScheduledTask).toHaveBeenCalledWith(
+      75,
+      expect.objectContaining({ last_status: 'failure' }),
+    );
+  });
+
+  it('fails a scheduled prune when two labelled images were reviewed and a hold appears before removal', async () => {
+    mockGetScheduledTask.mockReturnValue({
+      id: 76,
+      name: 'prune-label-hold',
+      action: 'prune',
+      cron_expression: '0 3 * * *',
+      enabled: true,
+      node_id: 1,
+      prune_targets: JSON.stringify(['images']),
+      prune_label_filter: 'env=staging',
+      created_by: 'admin',
+      last_status: null,
+    });
+
+    const { ServiceUpdateRecoveryService } = await import('../services/ServiceUpdateRecoveryService');
+    vi.spyOn(ServiceUpdateRecoveryService.getInstance(), 'getHeldImageIds')
+      .mockReturnValue(new Set());
+
+    // Hold reads in order: initial review, one per reviewed image, then the
+    // read immediately before the first removal. Taking the hold on that
+    // fourth read models a generation captured after review.
+    let holdReads = 0;
+    mockStackHeldImageIds.mockImplementation(() => {
+      holdReads += 1;
+      return holdReads >= 4 ? new Set(['img-1']) : new Set();
+    });
+
+    const images = [
+      { Id: 'img-1', RepoTags: ['app:1'], Labels: { env: 'staging' }, Containers: 0, Size: 100 },
+      { Id: 'img-2', RepoTags: ['app:2'], Labels: { env: 'staging' }, Containers: 0, Size: 200 },
+    ];
+    const removed: string[] = [];
+    const fakeDocker = {
+      listImages: vi.fn(async () => images),
+      getImage: vi.fn((id: string) => ({
+        remove: vi.fn(async () => { removed.push(id); }),
+      })),
+    };
+    mockGetDocker.mockReturnValue(fakeDocker);
+
+    const actual = await vi.importActual<typeof import('../services/DockerController')>('../services/DockerController');
+    const controller = actual.default.getInstance(1);
+    mockPruneSystem.mockImplementation(
+      (target: 'containers' | 'images' | 'networks' | 'volumes', label?: string, held?: (id: string) => boolean) =>
+        controller.pruneSystem(target, label, held),
+    );
+
+    await SchedulerService.getInstance().triggerTask(76, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(removed).toEqual(['img-2']);
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        status: 'failure',
+        error: expect.stringMatching(/images: failed \(Image img-1 (?:is|became) protected or held/),
+      }),
+    );
+    expect(mockUpdateScheduledTask).toHaveBeenCalledWith(
+      76,
       expect.objectContaining({ last_status: 'failure' }),
     );
   });

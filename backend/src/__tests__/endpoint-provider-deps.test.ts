@@ -2,11 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ProviderReplacePlan } from '../helpers/endpointProviderReplace';
 import type { HandoffFileSystem } from '../helpers/handoffFile';
 
-const { dockerOptions, pruneImages } = vi.hoisted(() => ({ dockerOptions: vi.fn(), pruneImages: vi.fn() }));
+const { dockerOptions } = vi.hoisted(() => ({ dockerOptions: vi.fn() }));
 
 vi.mock('dockerode', () => ({
   default: class {
-    pruneImages = pruneImages;
     constructor(options: unknown) {
       dockerOptions(options);
     }
@@ -49,11 +48,10 @@ describe('helper Docker client', () => {
     });
   });
 
-  it('keeps the digest-pulled recovery helper through a provider-replacement prune', async () => {
+  it('exposes no image prune to the provider helper', () => {
     const deps = buildDeps(plan, null, handoffFs, 1000);
-    await deps.docker.pruneDanglingImages();
-    expect(pruneImages).toHaveBeenCalledWith({
-      filters: { dangling: ['true'], 'label!': ['dev.sencho.recovery.helper'] },
-    });
+    // The helper cannot read Sencho's rollback holds, so it has no prune path
+    // at all; a later verified prune in the Sencho process is the only one.
+    expect((deps.docker as unknown as { pruneDanglingImages?: unknown }).pruneDanglingImages).toBeUndefined();
   });
 });

@@ -85,7 +85,6 @@ import {
   WITHHELD_DECRYPTED_COMPOSE_STREAM,
   WITHHELD_DECRYPTED_REQUIRED_ENV_OUTPUT,
 } from '../helpers/decryptedComposeOutput';
-import { buildUnifiedHeldImagePredicate } from './recoveryHeldImages';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
 import {
   DockerEndpointProtectedError,
@@ -3792,18 +3791,23 @@ export class ComposeService {
 
       sendOutput('=== Stack updated successfully ===\n');
 
-      // Defer prune until gate retention / gate link: only prune when no active holds
-      // would be violated. Still honor prune_on_update, but use unified holds so
-      // candidate/current rollback images are retained.
+      // Defer prune until gate retention / gate link. The verified primitive
+      // re-reads rollback holds immediately before each removal, so a hold
+      // created after this check still protects its image.
       try {
         const pruneOnUpdate = DatabaseService.getInstance().getGlobalSettings()['prune_on_update'] === '1';
         if (pruneOnUpdate) {
-          const isImageHeld = buildUnifiedHeldImagePredicate(this.nodeId);
-          const result = await DockerController.getInstance(this.nodeId).pruneDanglingImages(isImageHeld);
-          const reclaimed = result.reclaimedBytes > 0
-            ? ` · reclaimed ${(result.reclaimedBytes / (1024 * 1024)).toFixed(1)} MB`
-            : '';
-          sendOutput(`=== Pruned dangling images${reclaimed} ===\n`);
+          const result = await DockerController.getInstance(this.nodeId).pruneDanglingImages();
+          if (!result.success) {
+            sendOutput(`=== Image prune did not complete: ${sanitizeForLog(result.failures.join('; '))} ===\n`);
+          } else {
+            const reclaimed = result.reclaimedBytesUnknown
+              ? ' · reclaimed unknown'
+              : result.reclaimedBytes > 0
+                ? ` · ${result.reclaimedBytesEstimated ? 'estimated ' : ''}reclaimed ${(result.reclaimedBytes / (1024 * 1024)).toFixed(1)} MB`
+                : '';
+            sendOutput(`=== Pruned dangling images${reclaimed} ===\n`);
+          }
         }
       } catch (pruneError) {
         console.warn(
