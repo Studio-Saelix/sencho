@@ -4759,6 +4759,10 @@ describe('DockerController - prune eligibility follows the requested stack list'
 });
 
 describe('DockerController - prune plan with an unreadable stack', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   function stubStackFiles() {
     allStacksRef.current = [...allStacksRef.current, 'broken'];
     vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
@@ -4879,7 +4883,7 @@ describe('DockerController - relative and symlinked Compose paths', () => {
     expect(plan.items).toEqual([]);
   });
 
-  it('refuses a file inside one stack that symlinks into another, whichever path is longer', async () => {
+  it('keeps a file inside one stack that symlinks into another with that stack', async () => {
     const longDir = path.join(root, 'long-stack-name');
     const shortDir = path.join(root, 'a');
     await fs.mkdir(longDir, { recursive: true });
@@ -4890,8 +4894,9 @@ describe('DockerController - relative and symlinked Compose paths', () => {
     allStacksRef.current = ['long-stack-name', 'a'];
     CacheService.getInstance().flush();
 
-    // The lexical path lives in the longer stack name and the real file in the
-    // shorter one. Before the fix the longer stack won and the collision was lost.
+    // The lexical path is inside the stack's own folder, so the file belongs to
+    // that stack even when its target is a shared file in another stack. A stack
+    // whose own compose file is a symlink must still be manageable.
     const longLink = path.join(longDir, 'link.yaml');
     await fs.symlink(path.join(shortDir, 'compose.yaml'), longLink);
     mockDocker.listContainers.mockResolvedValue([
@@ -4899,7 +4904,9 @@ describe('DockerController - relative and symlinked Compose paths', () => {
     ]);
     const first = await DockerController.getInstance(1)
       .buildPrunePlan(['containers'], 'managed', ['long-stack-name', 'a'], 1);
-    expect(first.items).toEqual([]);
+    expect(first.items).toEqual([
+      expect.objectContaining({ id: 'long-links-short', stackName: 'long-stack-name' }),
+    ]);
 
     // The reverse direction: a file in the shorter stack name symlinks into the
     // longer one.
@@ -4910,7 +4917,9 @@ describe('DockerController - relative and symlinked Compose paths', () => {
     ]);
     const second = await DockerController.getInstance(1)
       .buildPrunePlan(['containers'], 'managed', ['long-stack-name', 'a'], 1);
-    expect(second.items).toEqual([]);
+    expect(second.items).toEqual([
+      expect.objectContaining({ id: 'short-links-long', stackName: 'a' }),
+    ]);
   });
 
   it('accepts a symlinked config file that resolves inside the stack', async () => {
@@ -4996,5 +5005,202 @@ describe('DockerController - Stack Detail follows ownership', () => {
         Ports: [{ PrivatePort: 80, PublicPort: 18080, Type: 'tcp' }],
       }),
     ]);
+  });
+});
+
+describe('DockerController - Stack Detail with unestablished project identity', () => {
+  let root = '';
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-unknown-identity-'));
+    vi.spyOn(fs, 'stat').mockResolvedValue({ isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>);
+    composeDirRef.current = root;
+    CacheService.getInstance().flush();
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  async function stack(name: string, projectName?: string) {
+    const dir = path.join(root, name);
+    await fs.mkdir(dir, { recursive: true });
+    const header = projectName === undefined ? '' : `name: ${projectName}\n`;
+    await fs.writeFile(path.join(dir, 'compose.yaml'), `${header}services:\n  web:\n    image: alpine\n`, 'utf8');
+    return dir;
+  }
+
+  const labelsFor = (project: string, dir: string) => ({
+    ...(project ? { 'com.docker.compose.project': project } : {}),
+    'com.docker.compose.project.working_dir': dir,
+    'com.docker.compose.project.config_files': path.join(dir, 'compose.yaml'),
+    'com.docker.compose.service': 'web',
+  });
+
+  const psRow = (id: string) => ({
+    ID: id,
+    Name: `${id}-web-1`,
+    Service: 'web',
+    State: 'running',
+    Status: 'Up',
+    Publishers: [],
+  });
+
+  it('lists and acts on a stack whose project name collides with another stack', async () => {
+    const alpha = await stack('shop-a', 'shop');
+    await stack('shop-b', 'shop');
+    allStacksRef.current = ['shop-a', 'shop-b'];
+    CacheService.getInstance().flush();
+
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([psRow('shop-a')]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'shop-a',
+      Names: ['/shop-a-web-1'],
+      State: 'running',
+      Status: 'Up',
+      Labels: labelsFor('shop', alpha),
+    }]);
+
+    await expect(dc.getContainersByStack('shop-a')).resolves.toEqual([
+      expect.objectContaining({ Id: 'shop-a', Service: 'web', State: 'running' }),
+    ]);
+    await expect(dc.getContainersByStack('shop-b')).resolves.toEqual([]);
+  });
+
+  it('lists and acts on a stack whose project label is empty', async () => {
+    const dir = await stack('empty-env');
+    await fs.writeFile(path.join(dir, '.env'), 'COMPOSE_PROJECT_NAME=\n', 'utf8');
+    allStacksRef.current = ['empty-env'];
+    CacheService.getInstance().flush();
+
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([psRow('empty')]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'empty',
+      Names: ['/empty-env-web-1'],
+      State: 'running',
+      Status: 'Up',
+      Labels: labelsFor('', dir),
+    }]);
+
+    await expect(dc.getContainersByStack('empty-env')).resolves.toEqual([
+      expect.objectContaining({ Id: 'empty', Service: 'web' }),
+    ]);
+  });
+
+  it('does not list a container whose project label names another stack', async () => {
+    await stack('alpha');
+    const beta = await stack('beta');
+    allStacksRef.current = ['alpha', 'beta'];
+    CacheService.getInstance().flush();
+
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([psRow('cross')]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'cross',
+      Names: ['/alpha-web-1'],
+      State: 'running',
+      Status: 'Up',
+      Labels: labelsFor('alpha', beta),
+    }]);
+
+    await expect(dc.getContainersByStack('beta')).resolves.toEqual([]);
+    await expect(dc.getContainersByStack('alpha')).resolves.toEqual([]);
+  });
+
+  it('does not reach a container started under another project from this stack folder', async () => {
+    const eta = await stack('eta', 'eta');
+    allStacksRef.current = ['eta'];
+    CacheService.getInstance().flush();
+
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([{
+      ID: 'etaweb123456',
+      Name: 'eta-web-1',
+      Service: 'web',
+      State: 'running',
+      Status: 'Up',
+      Publishers: [],
+    }]);
+    mockDocker.listContainers.mockResolvedValue([
+      {
+        Id: 'etaweb1234567890abcdef',
+        Names: ['/eta-web-1'],
+        State: 'running',
+        Status: 'Up',
+        Labels: labelsFor('eta', eta),
+      },
+      {
+        Id: 'etastaging1234567890',
+        Names: ['/eta-staging-web-1'],
+        State: 'running',
+        Status: 'Up',
+        Labels: labelsFor('eta-staging', eta),
+      },
+    ]);
+
+    const result = await dc.getContainersByStack('eta');
+
+    expect(result.map((c) => c.Id)).toEqual(['etaweb1234567890abcdef']);
+  });
+
+  it('matches a 12-character compose ps ID to the full engine ID', async () => {
+    const eta = await stack('eta', 'eta');
+    allStacksRef.current = ['eta'];
+    CacheService.getInstance().flush();
+
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([{
+      ID: 'etaweb123456',
+      Name: 'eta-web-1',
+      Service: 'service-from-compose-ps',
+      State: 'running',
+      Status: 'Up',
+      Publishers: [],
+    }]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'etaweb1234567890abcdef',
+      Names: ['/eta-web-1'],
+      State: 'running',
+      Status: 'Up',
+      Labels: labelsFor('eta', eta),
+    }]);
+
+    const result = await dc.getContainersByStack('eta');
+
+    expect(result).toEqual([
+      expect.objectContaining({ Id: 'etaweb1234567890abcdef', Service: 'service-from-compose-ps' }),
+    ]);
+  });
+
+  it('lists a stack whose own compose file is a symlink to a shared file', async () => {
+    const src = await stack('src');
+    const linked = await stack('linked');
+    await fs.rm(path.join(linked, 'compose.yaml'));
+    await fs.symlink(path.join(src, 'compose.yaml'), path.join(linked, 'compose.yaml'));
+    allStacksRef.current = ['src', 'linked'];
+    CacheService.getInstance().flush();
+
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([{
+      ID: 'linked123456',
+      Name: 'linked-web-1',
+      Service: 'web',
+      State: 'running',
+      Status: 'Up',
+      Publishers: [],
+    }]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'linked1234567890abcdef',
+      Names: ['/linked-web-1'],
+      State: 'running',
+      Status: 'Up',
+      Labels: labelsFor('linked', linked),
+    }]);
+
+    const result = await dc.getContainersByStack('linked');
+
+    expect(result.map((c) => c.Id)).toEqual(['linked1234567890abcdef']);
   });
 });

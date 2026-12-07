@@ -3608,13 +3608,14 @@ class DockerController {
   }
 
   /**
-   * The stack a lifecycle path label names. Null means the path is inside no
-   * stack directory, which is neutral evidence. Undefined means the lexical
-   * path and its real location name different stacks, which is a contradiction
-   * and must fail closed: a file inside one stack that symlinks into another
-   * is not a file of either.
+   * The stack a lifecycle path label names, or null when the path is inside no
+   * stack directory. The lexical location decides when it is inside a stack,
+   * because a stack's own compose file may be a symlink to a shared file and
+   * still belongs to that stack. A path outside every stack directory is
+   * followed to its real location, so a symlink from outside the catalog into
+   * a stack is attributed to the stack it really lives in.
    */
-  private static stackForPath(rawPath: string, dirToStack: Map<string, string>): string | null | undefined {
+  private static stackForPath(rawPath: string, dirToStack: Map<string, string>): string | null {
     if (!path.isAbsolute(rawPath)) return null;
     const ownerOf = (candidate: string): string | null => {
       let owner: string | null = null;
@@ -3630,12 +3631,9 @@ class DockerController {
     };
     const lexical = path.resolve(rawPath);
     const lexicalOwner = ownerOf(lexical);
+    if (lexicalOwner !== null) return lexicalOwner;
     const real = DockerController.realPathOrNull(lexical);
-    const realOwner = real && real !== lexical ? ownerOf(real) : null;
-    if (lexicalOwner !== null && realOwner !== null && lexicalOwner !== realOwner) {
-      return undefined;
-    }
-    return realOwner ?? lexicalOwner;
+    return real && real !== lexical ? ownerOf(real) : null;
   }
 
   /**
@@ -3654,19 +3652,20 @@ class DockerController {
    * a project label is not owned, so a path-only legacy resource is not
    * eligible.
    */
-  private static resolveContainerStack(
-    containerLabels: Record<string, string> | undefined,
-    projectToStack: Map<string, string>,
-    knownStackSet: Set<string>,
+  /**
+   * The stack a resource's lifecycle path labels name, without consulting the
+   * project label. Contradiction means the labels disagree with each other or
+   * with their own real location. This is the directory evidence Stack Detail
+   * and its actions use when the project identity cannot be established.
+   */
+  private static stackForPathLabels(
+    labels: Record<string, string>,
     absDirToStack: Map<string, string>,
-    _resolvedBase: string,
-  ): string | null {
-    if (!containerLabels) return null;
-
+  ): { stack: string | null; contradiction: boolean } {
+    const workingDir = labels['com.docker.compose.project.working_dir'];
     const pathLabels: string[] = [];
-    const workingDir = containerLabels['com.docker.compose.project.working_dir'];
     if (workingDir) pathLabels.push(workingDir);
-    const configFiles = containerLabels['com.docker.compose.project.config_files'];
+    const configFiles = labels['com.docker.compose.project.config_files'];
     if (configFiles) {
       for (const file of configFiles.split(',')) {
         const trimmed = file.trim();
@@ -3680,24 +3679,36 @@ class DockerController {
       // relative path with no absolute working_dir proves nothing, so it is
       // treated like any other unreadable path evidence and fails closed.
       const resolved = DockerController.resolvePathLabel(label, workingDir);
-      if (resolved === null) return null;
+      if (resolved === null) return { stack: null, contradiction: true };
       const owner = DockerController.stackForPath(resolved, absDirToStack);
-      // The lexical path and its real location name different stacks.
-      if (owner === undefined) return null;
       // A path outside every known stack directory names no stack, so it cannot
       // contradict the project label: the Compose invocation legitimately used
       // a file the stack folder does not hold (mesh override, digest-pin or
       // decrypt overlay, or a host path the stack was first started from).
       if (!owner) continue;
-      if (pathStack !== null && pathStack !== owner) return null;
+      if (pathStack !== null && pathStack !== owner) return { stack: null, contradiction: true };
       pathStack = owner;
     }
+    return { stack: pathStack, contradiction: false };
+  }
+
+  private static resolveContainerStack(
+    containerLabels: Record<string, string> | undefined,
+    projectToStack: Map<string, string>,
+    knownStackSet: Set<string>,
+    absDirToStack: Map<string, string>,
+    _resolvedBase: string,
+  ): string | null {
+    if (!containerLabels) return null;
+
+    const paths = DockerController.stackForPathLabels(containerLabels, absDirToStack);
+    if (paths.contradiction) return null;
 
     const project = containerLabels['com.docker.compose.project'];
     if (!project) return null;
     const stack = projectToStack.get(project);
     if (!stack || !knownStackSet.has(stack)) return null;
-    if (pathStack !== null && pathStack !== stack) return null;
+    if (paths.stack !== null && paths.stack !== stack) return null;
     return stack;
   }
 
@@ -4193,6 +4204,10 @@ class DockerController {
       if (!stackNames.includes(stackName)) return [];
       const baseDir = this.composeBaseDir();
       const projectToStack = await DockerController.resolveProjectNameMap(stackNames, baseDir, { nodeId: this.nodeId });
+      // The directory fallback is only for a stack whose own project name is
+      // not established. A deployed stack with a known name must never reach a
+      // container started under another project from its folder.
+      const stackHasEstablishedProject = [...projectToStack.values()].includes(stackName);
       const knownSet = new Set(stackNames);
       const absDirToStack = DockerController.buildAbsDirMap(stackNames, baseDir);
       const resolvedBase = path.resolve(baseDir);
@@ -4204,10 +4219,26 @@ class DockerController {
         Labels?: Record<string, string>;
         Ports?: Array<{ PrivatePort?: number; PublicPort?: number; Type?: string }>;
       }>;
+      // A container belongs here when ownership resolves to this stack, or
+      // when the project identity is merely unestablished (colliding claim,
+      // empty project name, unreadable Compose identity) and the directory
+      // labels name only this stack. A label that names another stack, or a
+      // path contradiction, still excludes it.
+      const owns = (labels: Record<string, string> | undefined): boolean => {
+        const ownership = DockerController.resolveContainerStack(
+          labels, projectToStack, knownSet, absDirToStack, resolvedBase,
+        );
+        if (ownership === stackName) return true;
+        if (ownership !== null) return false;
+        if (stackHasEstablishedProject) return false;
+        const claimed = labels?.['com.docker.compose.project'];
+        const claimedStack = claimed ? projectToStack.get(claimed) ?? null : null;
+        if (claimedStack !== null) return false;
+        const byDir = DockerController.stackForPathLabels(labels ?? {}, absDirToStack);
+        return !byDir.contradiction && byDir.stack === stackName;
+      };
       return all
-        .filter((c) => DockerController.resolveContainerStack(
-          c.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
-        ) === stackName)
+        .filter((c) => owns(c.Labels))
         .map((c) => ({
           Id: c.Id,
           Names: c.Names ?? [],
@@ -4252,12 +4283,20 @@ class DockerController {
         // Map to frontend's expected interface
         // Note: docker compose ps returns Name (singular), but frontend expects Names (array)
         // Dockerode returns Names with leading slash, so we add it for compatibility
-        const ownedIds = owned === null ? null : new Set(owned.map((c) => c.Id));
+        const ownedIds = owned === null ? null : owned.map((c) => c.Id);
+        // Compose ps reports 12-character IDs while the Engine reports 64, so
+        // match by prefix in either direction and return the full Engine ID.
+        const ownedFullId = (id: string): string | null => {
+          if (!owned) return null;
+          const match = owned.find((c) => c.Id === id || c.Id.startsWith(id) || id.startsWith(c.Id));
+          return match?.Id ?? null;
+        };
+        const matchesOwned = (id: string): boolean => ownedIds === null || ownedFullId(id) !== null;
         const mapped = containers
           // Compose ps answers by project label alone. A container whose paths
           // contradict that label is not this stack's container to any other
           // surface, so Stack Detail must not show it either.
-          .filter((c) => ownedIds === null || ownedIds.has(c.ID ?? ''))
+          .filter((c) => matchesOwned(c.ID ?? ''))
           .map((c) => {
             let Ports: { PrivatePort: number, PublicPort: number, Type?: string }[] = [];
             if (c.Publishers && Array.isArray(c.Publishers)) {
@@ -4266,7 +4305,7 @@ class DockerController {
                 .map(p => ({ PrivatePort: (p.TargetPort || 0) as number, PublicPort: p.PublishedPort as number, Type: p.Protocol?.toLowerCase() }));
             }
             return {
-              Id: c.ID || '',
+              Id: ownedFullId(c.ID ?? '') ?? c.ID ?? '',
               Names: ['/' + (c.Name || '')],  // Add leading slash to match Dockerode format
               Service: c.Service || '',
               State: c.State || 'unknown',
