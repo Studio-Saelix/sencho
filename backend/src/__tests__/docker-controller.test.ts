@@ -4372,16 +4372,20 @@ describe('DockerController - prune eligibility follows the requested stack list'
     expect(removed).toEqual([]);
   });
 
-  it('does not attribute a container whose explicit paths name no known stack', async () => {
+  it('attributes a container whose extra Compose file is outside the stack catalog', async () => {
+    // Sencho itself starts stacks with overlays the stack folder does not hold:
+    // a mesh override under the data directory, or a digest-pin or decrypt
+    // overlay in a temporary directory. The project label still names the stack.
     mockDocker.listContainers.mockResolvedValue([{
-      Id: 'foreign-c1',
-      Names: ['/foreign'],
+      Id: 'mesh-c1',
+      Names: ['/requested-web-1'],
       State: 'exited',
-      ImageID: 'img-foreign',
+      ImageID: 'img-mesh',
       Labels: {
         'com.docker.compose.project': 'requested',
-        'com.docker.compose.project.working_dir': '/srv/foreign',
-        'com.docker.compose.project.config_files': '/srv/foreign/compose.yaml',
+        'com.docker.compose.project.working_dir': '/test/compose/requested',
+        'com.docker.compose.project.config_files':
+          '/test/compose/requested/compose.yaml,/var/lib/sencho/mesh/overrides/requested.yaml',
       },
     }]);
 
@@ -4389,7 +4393,57 @@ describe('DockerController - prune eligibility follows the requested stack list'
       ['containers'], 'managed', ['requested'], 1,
     );
 
-    expect(plan.items).toEqual([]);
+    expect(plan.items).toEqual([
+      expect.objectContaining({ id: 'mesh-c1', stackName: 'requested' }),
+    ]);
+  });
+
+  it('attributes a container first started from a host path outside the compose root', async () => {
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'host-c1',
+      Names: ['/host-c1'],
+      State: 'exited',
+      ImageID: 'img-host',
+      Labels: {
+        'com.docker.compose.project': 'requested',
+        'com.docker.compose.project.working_dir': '/srv/host/requested',
+        'com.docker.compose.project.config_files': '/srv/host/requested/docker-compose.yml',
+      },
+    }]);
+
+    const plan = await DockerController.getInstance(1).buildPrunePlan(
+      ['containers'], 'managed', ['requested'], 1,
+    );
+
+    expect(plan.items).toEqual([
+      expect.objectContaining({ id: 'host-c1', stackName: 'requested' }),
+    ]);
+  });
+
+  it('reports a running stack with an external override as running, not unknown', async () => {
+    CacheService.getInstance().flush();
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'mesh-live',
+      Names: ['/requested-web-1'],
+      State: 'running',
+      Status: 'Up 2 days',
+      Image: 'nginx',
+      Created: 1000,
+      Labels: {
+        'com.docker.compose.project': 'requested',
+        'com.docker.compose.project.working_dir': '/test/compose/requested',
+        'com.docker.compose.project.config_files':
+          '/test/compose/requested/compose.yaml,/var/lib/sencho/mesh/overrides/requested.yaml',
+      },
+    }]);
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }),
+    });
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['requested']);
+
+    expect(result['requested'].status).toBe('running');
+    expect(result['requested'].running).toBe(1);
   });
 
   it('does not attribute a container whose paths name another stack', async () => {
@@ -4747,5 +4801,200 @@ describe('DockerController - prune plan with an unreadable stack', () => {
       .buildPrunePlan(['volumes'], 'all', ['requested', 'broken'], 1);
 
     expect(plan.items.map((item) => item.id)).toEqual(['requested_data']);
+  });
+});
+
+describe('DockerController - relative and symlinked Compose paths', () => {
+  let root = '';
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-relative-paths-'));
+    for (const stack of ['relative-stack', 'victim-stack', 'symlink-stack']) {
+      await fs.mkdir(path.join(root, stack), { recursive: true });
+      await fs.writeFile(
+        path.join(root, stack, 'compose.yaml'),
+        'services:\n  web:\n    image: alpine\n',
+        'utf8',
+      );
+    }
+    composeDirRef.current = root;
+    allStacksRef.current = ['relative-stack', 'victim-stack', 'symlink-stack'];
+    CacheService.getInstance().flush();
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const container = (id: string, project: string, configFiles: string) => ({
+    Id: id,
+    Names: [`/${id}`],
+    State: 'exited',
+    ImageID: `img-${id}`,
+    Labels: {
+      'com.docker.compose.project': project,
+      'com.docker.compose.project.working_dir': path.join(root, project),
+      'com.docker.compose.project.config_files': configFiles,
+    },
+  });
+
+  it('resolves a relative config file against working_dir and refuses another stack', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      container('collide', 'relative-stack', 'compose.yaml,../victim-stack/compose.yaml'),
+    ]);
+
+    const plan = await DockerController.getInstance(1)
+      .buildPrunePlan(['containers'], 'managed', ['relative-stack', 'victim-stack', 'symlink-stack'], 1);
+
+    expect(plan.items).toEqual([]);
+  });
+
+  it('accepts a relative config file that stays inside the stack', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      container('inside', 'relative-stack', 'compose.yaml'),
+    ]);
+
+    const plan = await DockerController.getInstance(1)
+      .buildPrunePlan(['containers'], 'managed', ['relative-stack', 'victim-stack', 'symlink-stack'], 1);
+
+    expect(plan.items).toEqual([
+      expect.objectContaining({ id: 'inside', stackName: 'relative-stack' }),
+    ]);
+  });
+
+  it('refuses a symlinked config file that resolves into another stack', async () => {
+    await fs.mkdir(path.join(root, 'link-dir'), { recursive: true });
+    await fs.symlink(path.join(root, 'victim-stack'), path.join(root, 'link-dir', 'victim-link'));
+    mockDocker.listContainers.mockResolvedValue([
+      container(
+        'symlink',
+        'symlink-stack',
+        `${path.join(root, 'symlink-stack', 'compose.yaml')},${path.join(root, 'link-dir', 'victim-link', 'compose.yaml')}`,
+      ),
+    ]);
+
+    const plan = await DockerController.getInstance(1)
+      .buildPrunePlan(['containers'], 'managed', ['relative-stack', 'victim-stack', 'symlink-stack'], 1);
+
+    expect(plan.items).toEqual([]);
+  });
+
+  it('refuses a file inside one stack that symlinks into another, whichever path is longer', async () => {
+    const longDir = path.join(root, 'long-stack-name');
+    const shortDir = path.join(root, 'a');
+    await fs.mkdir(longDir, { recursive: true });
+    await fs.mkdir(shortDir, { recursive: true });
+    for (const dir of [longDir, shortDir]) {
+      await fs.writeFile(path.join(dir, 'compose.yaml'), 'services:\n  web:\n    image: alpine\n', 'utf8');
+    }
+    allStacksRef.current = ['long-stack-name', 'a'];
+    CacheService.getInstance().flush();
+
+    // The lexical path lives in the longer stack name and the real file in the
+    // shorter one. Before the fix the longer stack won and the collision was lost.
+    const longLink = path.join(longDir, 'link.yaml');
+    await fs.symlink(path.join(shortDir, 'compose.yaml'), longLink);
+    mockDocker.listContainers.mockResolvedValue([
+      container('long-links-short', 'long-stack-name', `${path.join(longDir, 'compose.yaml')},${longLink}`),
+    ]);
+    const first = await DockerController.getInstance(1)
+      .buildPrunePlan(['containers'], 'managed', ['long-stack-name', 'a'], 1);
+    expect(first.items).toEqual([]);
+
+    // The reverse direction: a file in the shorter stack name symlinks into the
+    // longer one.
+    const shortLink = path.join(shortDir, 'link.yaml');
+    await fs.symlink(path.join(longDir, 'compose.yaml'), shortLink);
+    mockDocker.listContainers.mockResolvedValue([
+      container('short-links-long', 'a', `${path.join(shortDir, 'compose.yaml')},${shortLink}`),
+    ]);
+    const second = await DockerController.getInstance(1)
+      .buildPrunePlan(['containers'], 'managed', ['long-stack-name', 'a'], 1);
+    expect(second.items).toEqual([]);
+  });
+
+  it('accepts a symlinked config file that resolves inside the stack', async () => {
+    await fs.mkdir(path.join(root, 'link-dir'), { recursive: true });
+    await fs.symlink(path.join(root, 'symlink-stack'), path.join(root, 'link-dir', 'self-link'));
+    mockDocker.listContainers.mockResolvedValue([
+      container(
+        'self-symlink',
+        'symlink-stack',
+        `${path.join(root, 'symlink-stack', 'compose.yaml')},${path.join(root, 'link-dir', 'self-link', 'compose.yaml')}`,
+      ),
+    ]);
+
+    const plan = await DockerController.getInstance(1)
+      .buildPrunePlan(['containers'], 'managed', ['relative-stack', 'victim-stack', 'symlink-stack'], 1);
+
+    expect(plan.items).toEqual([
+      expect.objectContaining({ id: 'self-symlink', stackName: 'symlink-stack' }),
+    ]);
+  });
+});
+
+describe('DockerController - Stack Detail follows ownership', () => {
+  beforeEach(() => {
+    vi.spyOn(fs, 'stat').mockResolvedValue({ isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>);
+    CacheService.getInstance().flush();
+  });
+
+  it('drops a compose-ps container whose paths name another stack', async () => {
+    allStacksRef.current = ['collide', 'victim'];
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([{
+      ID: 'collide-c1',
+      Name: 'collide-web-1',
+      Service: 'web',
+      State: 'running',
+      Status: 'Up',
+      Publishers: [],
+    }]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'collide-c1',
+      Names: ['/collide-web-1'],
+      State: 'running',
+      Status: 'Up',
+      Labels: {
+        'com.docker.compose.project': 'collide',
+        'com.docker.compose.project.working_dir': '/test/compose/collide',
+        'com.docker.compose.project.config_files':
+          '/test/compose/collide/compose.yaml,/test/compose/victim/compose.yaml',
+      },
+    }]);
+
+    await expect(dc.getContainersByStack('collide')).resolves.toEqual([]);
+  });
+
+  it('lists an owned container Compose ps missed', async () => {
+    allStacksRef.current = ['mesh'];
+    const dc = DockerController.getInstance(1);
+    spyOrphanDc(dc, 'fetchComposePsContainers').mockResolvedValue([]);
+    mockDocker.listContainers.mockResolvedValue([{
+      Id: 'mesh-c1',
+      Names: ['/mesh-web-1'],
+      State: 'running',
+      Status: 'Up 2 hours',
+      Ports: [{ PrivatePort: 80, PublicPort: 18080, Type: 'tcp' }],
+      Labels: {
+        'com.docker.compose.project': 'mesh',
+        'com.docker.compose.project.working_dir': '/test/compose/mesh',
+        'com.docker.compose.project.config_files':
+          '/test/compose/mesh/compose.yaml,/tmp/mesh-override.yaml',
+        'com.docker.compose.service': 'web',
+      },
+    }]);
+
+    const result = await dc.getContainersByStack('mesh');
+
+    expect(result).toEqual([
+      expect.objectContaining({
+        Id: 'mesh-c1',
+        Names: ['/mesh-web-1'],
+        Service: 'web',
+        State: 'running',
+        Ports: [{ PrivatePort: 80, PublicPort: 18080, Type: 'tcp' }],
+      }),
+    ]);
   });
 });
