@@ -3932,6 +3932,11 @@ class DockerController {
     const absDirToStack = DockerController.buildAbsDirMap(stackNames, baseDir);
     const knownStackSet = new Set(stackNames);
     const resolvedBase = path.resolve(baseDir);
+    // A stack whose own Compose project is not established (colliding name,
+    // empty name, unreadable Compose) has no project claim to resolve. Its
+    // running containers still belong to it by directory evidence, and the
+    // sidebar needs the real status to offer Stop, Restart and Take down.
+    const stacksWithEstablishedProject = new Set(projectToStack.values());
 
     const result: Record<string, BulkStackInfo> = {};
     for (const name of stackNames) {
@@ -3953,9 +3958,27 @@ class DockerController {
     }
 
     for (const container of allContainers as any[]) {
-      const stackDir = DockerController.resolveContainerStack(
+      let stackDir = DockerController.resolveContainerStack(
         container.Labels, projectToStack, knownStackSet, absDirToStack, resolvedBase,
       );
+      if (!stackDir) {
+        // Only a container whose project label maps to no single stack can be
+        // attributed by its folder. A label naming another known stack stays
+        // excluded, matching Stack Detail and what Stop/Restart can act on.
+        const claimed = container.Labels?.['com.docker.compose.project'];
+        const claimedStack = claimed ? projectToStack.get(claimed) ?? null : null;
+        if (claimedStack === null) {
+          for (const name of stackNames) {
+            if (stacksWithEstablishedProject.has(name)) continue;
+            if (DockerController.containerHasStackDirEvidence(
+              container.Labels, path.join(baseDir, name),
+            )) {
+              stackDir = name;
+              break;
+            }
+          }
+        }
+      }
 
       if (!stackDir || !result[stackDir]) continue;
 
