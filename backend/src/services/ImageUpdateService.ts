@@ -14,6 +14,7 @@ import { detectImageUpdate, type ImageUpdateDetectResult, type PreviewImageCheck
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
+import { sanitizeReasonText } from '../helpers/remoteReply';
 import { readEffectiveStackFacts, type EffectiveStackFacts } from './effectiveServiceModel';
 import {
     applyIgnoreToCheck,
@@ -378,16 +379,54 @@ function hasAppliedMultiFileSpec(stackName: string): boolean {
  * is incomplete even if the root file still parses, and the reason must say so
  * instead of looking like a clean stack.
  *
- * The reason is selected from the model's failure code. The detail can quote a
- * resolved host path or a Compose input label, so it is kept in the server log
- * and never appended to a row or response a viewer can read.
+ * The detail is kept in the server log, and the reason carries only what is safe
+ * and actionable: the structured required-variable names when the render
+ * reported them, otherwise the detail with host paths and credentials stripped.
+ * A long but safe diagnosis is never replaced by a generic line.
  */
-function composeRenderFailedError(where: string, code: string, detail: string | undefined): string {
+const COMPOSE_RENDER_FAILED_PREFIX =
+    "Sencho could not render the stack's effective Compose model, so the image update check is incomplete.";
+
+function renderFailureVariables(detail: string | undefined): string[] {
+    if (!detail) return [];
+    const names = new Set<string>();
+    const listed = /required variables?\s+(.+?)\s+(?:has|have)\s+no value/i.exec(detail);
+    if (listed) {
+        for (const raw of listed[1].split(/\s*,\s*|\s+and\s+/)) {
+            const name = raw.replace(/["'`]/g, '').trim();
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) names.add(name);
+        }
+    }
+    for (const match of detail.matchAll(/required variable\s+\\?"?([A-Za-z_][A-Za-z0-9_]*)\\?"?\s+is missing/gi)) {
+        names.add(match[1]);
+    }
+    return [...names];
+}
+
+function composeRenderFailedError(
+    where: string,
+    code: string,
+    detail: string | undefined,
+    variables?: string[],
+): string {
     if (detail) {
         console.warn(
             '[ImageUpdateService] Effective render failed for %s (%s): %s',
             sanitizeForLog(where), sanitizeForLog(code), sanitizeForLog(detail),
         );
+    }
+    const names = variables && variables.length > 0
+        ? [...new Set(variables.filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)))]
+        : renderFailureVariables(detail);
+    if (names.length > 0) {
+        const list = names.length > 1 ? `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}` : names[0];
+        return `${COMPOSE_RENDER_FAILED_PREFIX} Required variable${names.length > 1 ? 's' : ''} ${list} ${names.length > 1 ? 'have' : 'has'} no value. Check the Compose files and env values, then re-run the check.`;
+    }
+    const safeDetail = detail ? sanitizeReasonText(detail) : '';
+    if (safeDetail) {
+        return safeDetail.startsWith(COMPOSE_RENDER_FAILED_PREFIX)
+            ? safeDetail
+            : `${COMPOSE_RENDER_FAILED_PREFIX} ${safeDetail}`;
     }
     return EFFECTIVE_RENDER_FAILURE_REASONS[code] ?? COMPOSE_RENDER_FAILED_ERROR;
 }
@@ -1187,7 +1226,9 @@ export class ImageUpdateService {
                 this.addDeclaredModelImages(stackName, facts.model.services, stackImages);
                 continue;
             }
-            const renderError = composeRenderFailedError(stackName, facts.model.code, facts.model.error);
+            const renderError = composeRenderFailedError(
+                stackName, facts.model.code, facts.model.error, facts.model.variables,
+            );
             if (hasAppliedMultiFileSpec(stackName)) {
                 // A stored multi-file spec has no safe root-file fallback:
                 // the render failure is the only evidence this check has.
@@ -1432,7 +1473,7 @@ export class ImageUpdateService {
             });
             return {
                 outcome: 'verification_failed',
-                warning: composeRenderFailedError(stackName, model.code, model.error),
+                warning: composeRenderFailedError(stackName, model.code, model.error, model.variables),
             };
         }
 
@@ -1651,9 +1692,10 @@ export class ImageUpdateService {
             // untrustworthy. Record the failure through the same generation
             // chain a normal commit uses, then report verification failure.
             // The target's refusal detail can name a host path on that node, so
-            // only a fixed reason selected from the failure code is stored.
+            // sanitize it at this boundary and keep only the safe, actionable
+            // part (including a missing variable name).
             const reason = composeRenderFailedError(
-                `remote node ${nodeId} stack ${facts.name}`, model.code, model.error,
+                `remote node ${nodeId} stack ${facts.name}`, model.code, model.error, model.variables,
             );
             const committed = await this.withStackWriteLock(nodeId, facts.name, generation, gen => {
                 db.recordStackCheckFailure(

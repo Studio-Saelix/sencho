@@ -20,6 +20,7 @@ import {
 } from '../helpers/notificationSchedule';
 import { readSnapshotFileRow, type SnapshotFileReadResult, type SnapshotFileRow } from '../helpers/snapshotFileDecrypt';
 import { sanitizeForLog } from '../utils/safeLog';
+import { sanitizeReasonText } from '../helpers/remoteReply';
 import type { GitSourceManifestState } from '../types/gitProjectManifest';
 import type { RollbackOperationKind } from '../types/rollbackGeneration';
 import { collectImageIds, parseServicesJsonStrict } from './recoveryServicesJson';
@@ -238,28 +239,15 @@ export function parseUnattendedPolicyJson(raw: string | null | undefined): Stack
 
 /**
  * A stored reason written by an earlier build can still quote a resolved host
- * path from a Compose input refusal. Readers of the detail projection must not
- * serve that text to a viewer, so an unsafe or overlong value is replaced with
- * a fixed reason. New writes already select a fixed reason from a failure code.
+ * path or a credential from a Compose input refusal. Readers of the detail
+ * projection must not serve that text to a viewer, so strip only those tokens
+ * and keep the rest of the actionable sentence. New writes already sanitize at
+ * the remote boundary; this is the backstop for rows written before it.
  */
-const MAX_CLIENT_LAST_ERROR_LENGTH = 400;
-const CLIENT_SAFE_LAST_ERROR =
-    'The image update check did not finish. Check the Compose files and node logs, then re-run the check.';
-/** An absolute POSIX path token, but not the slashes in a URL or protocol. */
-const ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])\/(?!\/)[^\s"'()<>]+/;
-/** A Windows drive path token. */
-const WINDOWS_ABSOLUTE_PATH_TOKEN = /(^|[\s"'(=,;:])[A-Za-z]:\\/;
-
 function clientSafeLastError(value: string | null | undefined): string | null {
     if (value == null) return null;
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (trimmed.length > MAX_CLIENT_LAST_ERROR_LENGTH
-        || ABSOLUTE_PATH_TOKEN.test(trimmed)
-        || WINDOWS_ABSOLUTE_PATH_TOKEN.test(trimmed)) {
-        return CLIENT_SAFE_LAST_ERROR;
-    }
-    return trimmed;
+    const safe = sanitizeReasonText(value);
+    return safe || null;
 }
 
 /** Parses stack_update_status.services_json safely; a missing, corrupt, or version-mismatched value yields an empty list rather than throwing. */

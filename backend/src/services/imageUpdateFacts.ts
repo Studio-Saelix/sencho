@@ -37,6 +37,12 @@ export type ImageUpdateFactsModel = { renderable: true }
          */
         code: 'effective_model_render_failed' | 'stack_input_refused';
         error: string;
+        /**
+         * Names of required variables that had no value when the render failed.
+         * Additive: an older hub never asked for it and its strict parser must
+         * accept a model without it.
+         */
+        variables?: string[];
     };
 
 export interface ImageUpdateServiceFacts {
@@ -118,6 +124,7 @@ export interface ImageUpdateFactsResponse {
 export function hashImageUpdateFacts(facts: ImageUpdateBoundFacts): string {
     const model = facts.model.renderable ? { renderable: true } : {
         renderable: false, code: facts.model.code, error: facts.model.error,
+        ...(facts.model.variables && facts.model.variables.length > 0 ? { variables: [...facts.model.variables] } : {}),
     };
     const services = facts.services.map(service => ({
         name: service.name,

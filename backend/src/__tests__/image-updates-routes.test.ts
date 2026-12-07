@@ -138,18 +138,28 @@ describe('stored update reasons served to a viewer', () => {
     DatabaseService.getInstance().upsertStackUpdateStatus(nodeId, 'legacy-path', false, 2000, 'partial', raw, services);
 
     const stored = DatabaseService.getInstance().getStackUpdateDetail(nodeId)['legacy-path'];
-    expect(stored.lastError).toContain('did not finish');
+    expect(stored.lastError).toContain('could not render');
+    expect(stored.lastError).toContain('[path]');
     expect(JSON.stringify(stored)).not.toContain(privatePath);
 
     const detail = await request(app).get('/api/image-updates/detail').set('Cookie', viewerCookie);
     expect(detail.status).toBe(200);
-    expect(detail.body['legacy-path'].lastError).toContain('did not finish');
+    expect(detail.body['legacy-path'].lastError).toContain('could not render');
     expect(JSON.stringify(detail.body)).not.toContain(privatePath);
 
     const fleet = await request(app).get('/api/image-updates/fleet/detail').set('Cookie', viewerCookie);
     expect(fleet.status).toBe(200);
-    expect(fleet.body[String(nodeId)]['legacy-path'].lastError).toContain('did not finish');
+    expect(fleet.body[String(nodeId)]['legacy-path'].lastError).toContain('could not render');
     expect(JSON.stringify(fleet.body)).not.toContain(privatePath);
+  });
+
+  it('keeps a long safe stored reason instead of replacing it', () => {
+    const nodeId = DatabaseService.getInstance().getDefaultNode()!.id!;
+    const long = `Compose refused to start the stack: ${'the requested container name is already in use. '.repeat(12)}`.trim();
+    DatabaseService.getInstance().upsertStackUpdateStatus(nodeId, 'legacy-long', false, 2000, 'failed', long);
+
+    const stored = DatabaseService.getInstance().getStackUpdateDetail(nodeId)['legacy-long'];
+    expect(stored.lastError).toBe(long);
   });
 });
 

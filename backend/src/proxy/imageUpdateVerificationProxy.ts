@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import { createBrotliDecompress, createGunzip, createInflate } from 'zlib';
 import { awaitHubPostUpdateVerification, decorateUpdateResponse } from '../services/hubPostUpdateVerification';
 import { RemoteImageUpdateService } from '../services/RemoteImageUpdateService';
+import { sanitizeRemoteReply } from '../helpers/remoteReply';
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const RESPONSE_TIMEOUT_MS = 30_000;
@@ -48,7 +49,9 @@ export async function handleImageUpdateResponse(upstream: IncomingMessage, req: 
   res.once('close', abort);
   try {
     const status = upstream.statusCode ?? 502;
-    const body = await readResponse(upstream);
+    // Sanitize at the boundary before verification decorates or any viewer
+    // reads the warning the target returned.
+    const body = sanitizeRemoteReply(await readResponse(upstream));
     if (res.destroyed) return;
     const stack = req.proxyNamedStackRoute?.stackName;
     if (!stack) throw new Error('Remote update response has no authorized stack identity');

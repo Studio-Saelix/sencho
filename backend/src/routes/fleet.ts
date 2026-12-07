@@ -77,6 +77,7 @@ const FLEET_DF_TIMEOUT_MS = 12_000;
 import { POLICY_SEVERITIES } from '../utils/severity';
 import { isNoOpBlockingPolicy } from '../utils/policy-risk';
 import { errorMessageForLog, sanitizeForLog, redactSensitiveText } from '../utils/safeLog';
+import { sanitizeReasonText, sanitizeRemoteReply } from '../helpers/remoteReply';
 import { formatNoTargetError } from '../utils/remoteTarget';
 import {
   applyFleetSnapshotFiles,
@@ -851,7 +852,7 @@ async function readNodeGraph(node: Node): Promise<FleetNodeGraphResult> {
   );
   if (!resp.ok) {
     const errBody = await resp.json().catch(() => null) as { error?: string } | null;
-    return { nodeId: node.id, nodeName: node.name, status: 'error', graph: null, error: errBody?.error ?? `Remote returned ${resp.status}` };
+    return { nodeId: node.id, nodeName: node.name, status: 'error', graph: null, error: errBody?.error ? sanitizeReasonText(errBody.error) : `Remote returned ${resp.status}` };
   }
   let graph: unknown;
   try {
@@ -1037,7 +1038,7 @@ fleetRouter.get('/container-labels', authMiddleware, async (req: Request, res: R
         );
         if (!resp.ok) {
           const errBody = await resp.json().catch(() => null) as { error?: string } | null;
-          return { nodeId: node.id, nodeName: node.name, status: 'error', inventory: null, error: errBody?.error ?? `Remote returned ${resp.status}` };
+          return { nodeId: node.id, nodeName: node.name, status: 'error', inventory: null, error: errBody?.error ? sanitizeReasonText(errBody.error) : `Remote returned ${resp.status}` };
         }
         let inventory: unknown;
         try {
@@ -1270,7 +1271,10 @@ fleetRouter.get('/node/:nodeId/stacks/:stackName/containers', authMiddleware, as
         // The node refused the stack's inputs: carry its reason, not a bare 502.
         const body = await response.json().catch(() => null) as { error?: unknown; code?: unknown } | null;
         if (body?.code === COMPOSE_INPUTS_REFUSED_CODE && typeof body.error === 'string') {
-          res.status(409).json({ error: body.error, code: COMPOSE_INPUTS_REFUSED_CODE });
+          // A target can quote a host path in its Compose refusal. Sanitize the
+          // reply where it enters the hub so the Fleet containers view never
+          // receives one.
+          res.status(409).json({ error: sanitizeReasonText(body.error), code: COMPOSE_INPUTS_REFUSED_CODE });
           return;
         }
       }
@@ -1841,7 +1845,7 @@ function parseRemoteUpdateFailure(payload: unknown): { error: string; code?: str
   const response = payload as Record<string, unknown>;
   return {
     error: typeof response.error === 'string' && response.error
-      ? response.error
+      ? sanitizeReasonText(response.error)
       : 'Remote node rejected update request.',
     ...(typeof response.code === 'string' && response.code ? { code: response.code } : {}),
   };
@@ -2613,7 +2617,10 @@ fleetRouter.post('/labels/fleet-stop', authMiddleware, async (req: Request, res:
         }, target.trustedLoopback);
         if (!response.ok) {
           const err = (await response.json().catch(() => ({}))) as { error?: string };
-          return { nodeId: node.id, nodeName: node.name, reachable: false, matched: false, stackResults: [], error: err.error || `Remote returned ${response.status}` };
+          const message = typeof err.error === 'string' && err.error.trim() !== ''
+            ? sanitizeReasonText(err.error)
+            : `Remote returned ${response.status}`;
+          return { nodeId: node.id, nodeName: node.name, reachable: false, matched: false, stackResults: [], error: message };
         }
         // A 200 with a body that isn't the local-stop contract is a remote
         // failure, not an empty stop. Fail the node (matching the non-ok and
@@ -2624,6 +2631,10 @@ fleetRouter.post('/labels/fleet-stop', authMiddleware, async (req: Request, res:
         if (!isLabelLocalStopResponse(remote)) {
           return { nodeId: node.id, nodeName: node.name, reachable: false, matched: false, stackResults: [], error: 'Remote returned a malformed response' };
         }
+        // Per-stack stop failures can carry the target's Compose refusal text,
+        // including a host path. Sanitize the reply once here; every caller of
+        // the fleet-stop result reads the same clean values.
+        sanitizeRemoteReply(remote);
         // Defense in depth behind the capability gate: if a confirmed allowlist
         // was sent, the remote must report exactly the confirmed set: one result
         // per confirmed stack, no extras, no duplicates. Extras mean the remote
@@ -2788,7 +2799,9 @@ fleetRouter.post('/labels/bulk-assign', authMiddleware, async (req: Request, res
         }, proxyTarget.trustedLoopback);
         if (!response.ok) {
           const err = (await response.json().catch(() => ({}))) as { error?: string };
-          const message = err.error || `Remote returned ${response.status}`;
+          const message = typeof err.error === 'string' && err.error.trim() !== ''
+            ? sanitizeReasonText(err.error)
+            : `Remote returned ${response.status}`;
           return { nodeId: node.id, nodeName: node.name, reachable: false, created: false, error: message, stackResults: failAllAssign(target.stackNames, message) };
         }
         // A 200 whose body is not the expected { created, results } shape, or
@@ -2801,6 +2814,8 @@ fleetRouter.post('/labels/bulk-assign', authMiddleware, async (req: Request, res
           const message = 'Remote returned a malformed response';
           return { nodeId: node.id, nodeName: node.name, reachable: false, created: false, error: message, stackResults: failAllAssign(target.stackNames, message) };
         }
+        // Per-stack assign failures can echo the target's Compose refusal text.
+        sanitizeRemoteReply(remote.results);
         return {
           nodeId: node.id, nodeName: node.name, reachable: true,
           created: remote.created,
@@ -3022,7 +3037,7 @@ fleetRouter.post('/prune/estimate', authMiddleware, async (req: Request, res: Re
           }, proxyTarget.trustedLoopback);
           if (!response.ok) {
             const errBody = (await response.json().catch(() => ({}))) as { error?: string };
-            return { bytes: 0, error: errBody.error || `Remote returned ${response.status}` };
+            return { bytes: 0, error: typeof errBody.error === 'string' && errBody.error.trim() !== '' ? sanitizeReasonText(errBody.error) : `Remote returned ${response.status}` };
           }
           const remote = (await response.json().catch(() => null)) as { reclaimableBytes?: number } | null;
           // Remote nodes are an untrusted boundary: reject non-finite or

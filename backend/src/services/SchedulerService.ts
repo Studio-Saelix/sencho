@@ -35,6 +35,7 @@ import { getErrorMessage } from '../utils/errors';
 import { safeRemoteFetch } from '../utils/outboundTarget';
 import { formatNoTargetError } from '../utils/remoteTarget';
 import { sanitizeForLog } from '../utils/safeLog';
+import { sanitizeReasonText } from '../helpers/remoteReply';
 import { captureLocalNodeFiles, captureRemoteNodeFiles, buildSnapshotDocumentation, type SnapshotNodeData } from '../utils/snapshot-capture';
 import { NodeRegistry, type ProxyTarget } from './NodeRegistry';
 import { NotificationService } from './NotificationService';
@@ -1215,7 +1216,14 @@ export class SchedulerService {
     private async remoteResponseDetail(response: Response): Promise<string> {
         try {
             const body = await response.json() as { error?: string };
-            return body.error || `Remote node returned ${response.status}`;
+            if (typeof body.error === 'string' && body.error.trim() !== '') {
+                // The node's reason can quote a resolved host path from a Compose
+                // refusal. This string is stored in the run history and may be
+                // dispatched in a notification, so sanitize it where the reply
+                // enters the hub, not at either consumer.
+                return sanitizeReasonText(body.error);
+            }
+            return `Remote node returned ${response.status}`;
         } catch {
             return `HTTP ${response.status}`;
         }

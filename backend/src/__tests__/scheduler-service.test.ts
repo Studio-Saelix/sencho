@@ -2625,6 +2625,29 @@ describe('SchedulerService - lifecycle remote proxy', () => {
     );
   });
 
+  it('keeps a host path out of the stored run history while preserving the remote reason', async () => {
+    mockGetNode.mockReturnValue({ id: 2, name: 'remote', type: 'remote', status: 'online' });
+    mockGetProxyTarget.mockReturnValue({ apiUrl: 'http://remote:1852', apiToken: 'tkn' });
+    const privatePath = '/srv/private/compose/scheduled/.env';
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        error: `Stack "web" was refused by Compose: the env file "${privatePath}" could not be read.`,
+        code: 'compose_inputs_refused',
+      }),
+    }));
+    mockGetScheduledTask.mockReturnValue(makeLifecycleTask('auto_stop', { node_id: 2 }));
+    await SchedulerService.getInstance().triggerTask(300, { userId: 1, username: 'admin', role: 'admin' } as const);
+    const recorded = vi.mocked(mockUpdateScheduledTaskRun).mock.calls.at(-1)?.[1] as { error?: string } | undefined;
+    expect(recorded?.error).toContain('was refused by Compose');
+    expect(recorded?.error).toContain('[path]');
+    expect(recorded?.error).not.toContain(privatePath);
+    const notified = vi.mocked(mockDispatchAlert).mock.calls.at(-1)?.[2] as string | undefined;
+    expect(notified).toContain('was refused by Compose');
+    expect(notified).not.toContain(privatePath);
+  });
+
   it('falls back to the HTTP status when the remote error body is not JSON', async () => {
     mockGetNode.mockReturnValue({ id: 2, name: 'remote', type: 'remote', status: 'online' });
     mockGetProxyTarget.mockReturnValue({ apiUrl: 'http://remote:1852', apiToken: 'tkn' });

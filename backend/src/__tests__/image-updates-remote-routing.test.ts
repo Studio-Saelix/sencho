@@ -20,6 +20,8 @@ let scanner: import('../services/ImageUpdateService').ImageUpdateService;
 let remoteScanner: import('../services/RemoteImageUpdateService').RemoteImageUpdateService;
 const hops: { method: string; path: string; body: string }[] = [];
 let inspectSupported = true;
+type ReplyOverride = { status?: number; body: string; headers?: Record<string, string> };
+const replyOverrides: Record<string, ReplyOverride> = {};
 const targetStatus = {
   enabled: true, checking: false, lastCheckedAt: 1234, nextCheckAt: 5678,
   mode: 'cron', cronExpression: '0 3 * * *', intervalMinutes: 60,
@@ -39,9 +41,16 @@ beforeAll(async () => {
     // whole budget.
     if (path.startsWith('/hung/')) return;
     if (path.endsWith('/api/meta')) {
-      const capabilities = ['cross-node-rbac', 'scoped-stack-auth-evidence'];
+      const capabilities = ['cross-node-rbac', 'scoped-stack-auth-evidence', 'sencho-label-policy-v1'];
       if (path.startsWith('/capable/') && inspectSupported) capabilities.push('remote-image-inspect-v1');
       res.end(JSON.stringify({ version: '1.0.0', capabilities }));
+      return;
+    }
+    const override = replyOverrides[path];
+    if (override) {
+      res.statusCode = override.status ?? 200;
+      for (const [name, value] of Object.entries(override.headers ?? {})) res.setHeader(name, value);
+      res.end(override.body);
       return;
     }
     const chunks: Buffer[] = [];
@@ -76,6 +85,7 @@ beforeAll(async () => {
 afterEach(async () => {
   hops.length = 0;
   inspectSupported = true;
+  for (const key of Object.keys(replyOverrides)) delete replyOverrides[key];
   vi.restoreAllMocks();
   scanner.resetStackRecheckCooldowns();
   db.clearStackUpdateStatus(capableNode, 'preview-clear');
@@ -140,6 +150,106 @@ describe('hub-owned remote image update routing', () => {
     expect(result.status).toBe(200);
     expect(result.body).toEqual({ success: true, healthGateId: 'target-health', recheckWarning: 'Target-local warning' });
     expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('sanitizes a legacy detail and single-stack recheck at the proxy boundary', async () => {
+    const privatePath = '/srv/private/compose/target-owned/.env';
+    const raw = `Sencho could not read the env file "${privatePath}" the way Docker Compose does.`;
+    replyOverrides['/legacy/api/image-updates/detail'] = {
+      body: JSON.stringify({
+        web: {
+          hasUpdate: true, checkStatus: 'partial', lastError: raw, checkedAt: 123,
+          services: [{ service: 'app', image: 'nginx:latest', hasUpdate: true, checkStatus: 'partial', lastError: raw }],
+        },
+      }),
+    };
+    replyOverrides['/legacy/api/image-updates/refresh/web'] = {
+      body: JSON.stringify({ outcome: 'verification_failed', warning: raw }),
+    };
+
+    const detail = await remoteGet('/detail', legacyNode, viewer);
+    expect(detail.status).toBe(200);
+    expect(detail.body.web.lastError).toContain('could not read the env file');
+    expect(detail.body.web.services[0].lastError).toContain('[path]');
+    expect(JSON.stringify(detail.body)).not.toContain(privatePath);
+
+    const refresh = await remotePost('/refresh/web', legacyNode).set('Content-Type', 'application/json').send({});
+    expect(refresh.status).toBe(200);
+    expect(refresh.body.outcome).toBe('verification_failed');
+    expect(refresh.body.warning).toContain('could not read the env file');
+    expect(JSON.stringify(refresh.body)).not.toContain(privatePath);
+  });
+
+  it('keeps a legitimate refused-start message through the detail route', async () => {
+    const refused = 'Stack "web" was refused by Compose: service "api" could not start because its port is already allocated.';
+    replyOverrides['/legacy/api/image-updates/detail'] = {
+      body: JSON.stringify({ web: { hasUpdate: false, checkStatus: 'failed', lastError: refused, checkedAt: 1 } }),
+    };
+    const detail = await remoteGet('/detail', legacyNode, viewer);
+    expect(detail.status).toBe(200);
+    expect(detail.body.web.lastError).toBe(refused);
+    expect(detail.body.web.lastError).not.toContain('image update check');
+  });
+
+  it('sanitizes a legacy stack update warning wherever the reply carries it', async () => {
+    const privatePath = '/srv/private/compose/update/.env';
+    const raw = `Stack "web" was refused by Compose: the env file "${privatePath}" could not be read.`;
+    replyOverrides['/legacy/api/stacks/web/update'] = {
+      body: JSON.stringify({
+        success: true,
+        healthGateId: 'target-health',
+        recheckWarning: raw,
+        message: `Update finished. ${raw}`,
+        detail: { warning: raw },
+      }),
+    };
+
+    const result = await request(app).post('/api/stacks/web/update')
+      .set('Authorization', admin).set('x-node-id', String(legacyNode)).send({});
+
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ success: true, healthGateId: 'target-health' });
+    expect(result.body.recheckWarning).toContain('was refused by Compose');
+    expect(result.body.message).toContain('was refused by Compose');
+    expect(result.body.detail.warning).toContain('[path]');
+    expect(JSON.stringify(result.body)).not.toContain(privatePath);
+  });
+
+  it('sanitizes a legacy bulk stack action reply at the proxy boundary', async () => {
+    const privatePath = '/srv/private/compose/bulk/.env';
+    const raw = `Stack "web" could not start: the env file "${privatePath}" could not be read.`;
+    replyOverrides['/legacy/api/stacks/bulk'] = {
+      body: JSON.stringify({ action: 'start', results: [{ stackName: 'web', ok: false, error: raw, code: 'op_failed' }] }),
+    };
+
+    const result = await request(app).post('/api/stacks/bulk')
+      .set('Authorization', admin).set('x-node-id', String(legacyNode))
+      .send({ action: 'start', stackNames: ['web'] });
+
+    expect(result.status).toBe(200);
+    expect(result.body.results[0].ok).toBe(false);
+    expect(result.body.results[0].error).toContain('could not start');
+    expect(result.body.results[0].error).toContain('[path]');
+    expect(JSON.stringify(result.body)).not.toContain(privatePath);
+  });
+
+  it('sanitizes a fleet containers Compose refusal before it reaches the view', async () => {
+    const privatePath = '/srv/private/compose/containers/.env';
+    const raw = `Stack "web" was refused by Compose: the env file "${privatePath}" could not be read.`;
+    replyOverrides['/legacy/api/stacks/web/containers'] = {
+      status: 409,
+      body: JSON.stringify({ error: raw, code: 'compose_inputs_refused' }),
+    };
+
+    const result = await request(app)
+      .get(`/api/fleet/node/${legacyNode}/stacks/web/containers`)
+      .set('Authorization', admin);
+
+    expect(result.status).toBe(409);
+    expect(result.body.code).toBe('compose_inputs_refused');
+    expect(result.body.error).toContain('was refused by Compose');
+    expect(result.body.error).toContain('[path]');
+    expect(JSON.stringify(result.body)).not.toContain(privatePath);
   });
 
   it('reconciles a capable remote preview against hub rows without forwarding the preview', async () => {
