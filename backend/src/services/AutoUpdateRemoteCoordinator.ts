@@ -13,6 +13,7 @@ import type { RemoteImageUpdateFactsOptions } from './remoteImageUpdateClient';
 import { awaitHubPostUpdateVerification, type HubVerificationTransport } from './hubPostUpdateVerification';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
+import { sanitizeRemoteReply } from '../helpers/remoteReply';
 import {
   SENCHO_CHECKED_CANDIDATE_DIGEST_CAPABILITY,
   SENCHO_LABEL_DETECTION_CAPABILITY,
@@ -220,7 +221,7 @@ export class AutoUpdateRemoteCoordinator {
         },
         body: JSON.stringify(prepared.body), signal: AbortSignal.timeout(300_000),
       }, target.trustedLoopback);
-      const raw: unknown = await response.json();
+      const raw: unknown = sanitizeRemoteReply(await response.json());
       const result = checkedResult(raw, stack);
       if (!result) throw new Error('Unconfirmed remote automatic update outcome');
       if (response.status === 409 && result.result === 'stale_observation' && !result.applied) {

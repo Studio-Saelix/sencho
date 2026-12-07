@@ -23,6 +23,7 @@ import {
 } from './gitopsIdentityProxy';
 import { satisfiesGitOpsRead } from '../services/gitops/readAuth';
 import { handleImageUpdateResponse } from './imageUpdateVerificationProxy';
+import { handleRemoteReplyResponse } from './remoteReplyProxy';
 import { NodeRegistry, type ProxyTarget } from '../services/NodeRegistry';
 import { serializeSocketNodeIdentity } from '../services/socket/SocketInventoryService';
 import {
@@ -651,6 +652,28 @@ export function createRemoteProxyMiddleware(): RequestHandler {
   const updateProxy = createUpdateProxy();
   const safeHttpUpdateProxy = createUpdateProxy(safeHttpAgent);
   const safeHttpsUpdateProxy = createUpdateProxy(safeHttpsAgent);
+
+  /**
+   * The reason hop buffers a reply whose contract carries operator-facing text
+   * from an older target (image update detail, single-stack recheck, stack
+   * update warning, bulk stack actions), sanitizes every string once, and
+   * forwards the same status and fields. The streaming hop stays for everything
+   * else, so large reads and downloads are never buffered.
+   */
+  const createReasonProxy = (agent?: typeof safeHttpAgent | typeof safeHttpsAgent) =>
+    createHop({
+      ...baseOptions, ...(agent ? { agent } : {}), selfHandleResponse: true,
+      on: {
+        ...sharedOn,
+        proxyRes: (upstream, req, res) => {
+          sharedOn.proxyRes?.(upstream, req, res);
+          void handleRemoteReplyResponse(upstream, req, res);
+        },
+      },
+    });
+  const reasonProxy = createReasonProxy();
+  const safeHttpReasonProxy = createReasonProxy(safeHttpAgent);
+  const safeHttpsReasonProxy = createReasonProxy(safeHttpsAgent);
 
   /**
    * The identity hop: buffers the response so node ids inside it can be
@@ -1422,6 +1445,20 @@ export function createRemoteProxyMiddleware(): RequestHandler {
           ? updateProxy
           : target.apiUrl.startsWith('https:') ? safeHttpsUpdateProxy : safeHttpUpdateProxy;
         selectedUpdateProxy(req, res, next);
+        return;
+      }
+      // A mixed-version target answers these routes itself, so its reply is the
+      // boundary where host paths in a Compose refusal enter the hub.
+      const isSingleStackRecheck = req.method === 'POST'
+        && /^\/image-updates\/refresh(?:\/[^/]+)?\/?$/i.test(req.path);
+      const isImageUpdateDetail = req.method === 'GET' && /^\/image-updates\/detail\/?$/i.test(req.path);
+      const isStackUpdate = req.method === 'POST' && /^\/stacks\/[^/]+\/update\/?$/i.test(req.path);
+      const isBulkStackAction = req.method === 'POST' && /^\/stacks\/bulk\/?$/i.test(req.path);
+      if (isSingleStackRecheck || isImageUpdateDetail || isStackUpdate || isBulkStackAction) {
+        const selectedReasonProxy = node.mode === 'pilot_agent'
+          ? reasonProxy
+          : target.apiUrl.startsWith('https:') ? safeHttpsReasonProxy : safeHttpReasonProxy;
+        selectedReasonProxy(req, res, next);
         return;
       }
       const selectedProxy = node.mode === 'pilot_agent'

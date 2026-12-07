@@ -113,7 +113,12 @@ interface FleetUpdateResponse {
  * readiness card: when the last registry check ran, when the next is due, and
  * how long the manual-recheck cooldown has left (ticking once a second).
  */
-export function CadenceStrip({ cadence, className }: { cadence: ImageUpdateStatus | null; className?: string }) {
+export function CadenceStrip({ cadence, className, settleUnknown = false }: {
+  cadence: ImageUpdateStatus | null;
+  className?: string;
+  /** A manual Recheck ended without a usable answer; do not keep reading it as running. */
+  settleUnknown?: boolean;
+}) {
   const [remainingMs, setRemainingMs] = useState(0);
   useEffect(() => {
     setRemainingMs(cadence?.manualCooldownRemainingMs ?? 0);
@@ -135,11 +140,13 @@ export function CadenceStrip({ cadence, className }: { cadence: ImageUpdateStatu
     : 'recently';
   const nextCheck = checksOff
     ? 'disabled'
-    : cadence.checking
-      ? 'checking now'
-      : cadence.nextCheckAt != null
-        ? formatRelative(cadence.nextCheckAt)
-        : 'not scheduled';
+    : settleUnknown
+      ? 'status unknown'
+      : cadence.checking
+        ? 'checking now'
+        : cadence.nextCheckAt != null
+          ? formatRelative(cadence.nextCheckAt)
+          : 'not scheduled';
   const cooldown = checksOff
     ? 'Detection off'
     : cooling
@@ -1386,6 +1393,10 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
   const [hasAnswered, setHasAnswered] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [cadence, setCadence] = useState<ImageUpdateStatus | null>(null);
+  // A manual Recheck that timed out, lost its node list, or was cancelled by an
+  // unmount has no answer. Keep that unknown apart from a real "checking now",
+  // which would otherwise stay on screen forever.
+  const [settleUnknown, setSettleUnknown] = useState(false);
   // Local-node stacks whose latest check could not determine status. The fleet
   // list only shows stacks with a confirmed update, so without this a stack
   // whose checks all fail would silently vanish from this view.
@@ -1394,6 +1405,12 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
   // Deadline for reading a manual Recheck through settlement. It bounds the
   // status polling if a scan never reports a settled state.
   const settleDeadlineRef = useRef(0);
+  // A poll is alive from the Recheck request until it settles, times out, the
+  // node list changes, or the view unmounts. Every wait checks this token so a
+  // late reply cannot write state or start a load on behalf of a dead poll.
+  const settleTokenRef = useRef(0);
+  const pollActiveRef = useRef(false);
+  const mountedRef = useRef(true);
   // Monotonic token guards against stale setGroups from older fetches.
   const loadTokenRef = useRef(0);
   // Separate token for the cadence fetch: a slow initial /status must not
@@ -1686,40 +1703,72 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
     }
   }, []);
 
+  const cancelSettlementPoll = useCallback(() => {
+    settleTokenRef.current++;
+    pollActiveRef.current = false;
+    settleDeadlineRef.current = 0;
+    if (refreshTimerRef.current) {
+      clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+  }, []);
+
   /**
    * Read the scanner status until the manual Recheck settles, then reload the
    * rows. Rows alone cannot show an aborted scan: a discovery failure leaves
    * them unchanged, so a view that reloaded only rows would keep the previous
    * verdict (and the running indicator) indefinitely.
+   *
+   * Every exit is explicit. A status that never stops checking before the
+   * deadline, or one that cannot be read, becomes the unknown state rather than
+   * leaving "checking now" on screen. A late answer after the token changed (a
+   * node list change or unmount) writes nothing and starts no load.
    */
-  const pollScanSettlement = useCallback(async () => {
+  const pollScanSettlement = useCallback(async function poll(): Promise<void> {
     refreshTimerRef.current = null;
+    const token = settleTokenRef.current;
+    if (!mountedRef.current) return;
     const status = await loadCadence();
-    if (status?.checking && Date.now() < settleDeadlineRef.current) {
+    if (!mountedRef.current || token !== settleTokenRef.current) return;
+    const stillChecking = status?.checking === true;
+    if (stillChecking && Date.now() < settleDeadlineRef.current) {
       refreshTimerRef.current = setTimeout(() => {
-        void pollScanSettlement();
+        void poll();
       }, RECHECK_SETTLE_POLL_INTERVAL_MS);
       return;
     }
     settleDeadlineRef.current = 0;
+    pollActiveRef.current = false;
+    setSettleUnknown(status === null || stillChecking);
+    if (!mountedRef.current) return;
     await loadReadiness();
   }, [loadCadence, loadReadiness]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (nodesSignature === '') return;
     loadReadiness();
     void loadCadence();
     return () => {
-      // Invalidate any in-flight fetch and cancel pending refresh timers on unmount.
+      const wasPolling = pollActiveRef.current;
+      // Invalidate any in-flight fetch and cancel pending refresh timers on
+      // unmount or when the node list changes.
       loadTokenRef.current++;
       cadenceTokenRef.current++;
-      settleDeadlineRef.current = 0;
-      if (refreshTimerRef.current) {
-        clearTimeout(refreshTimerRef.current);
-        refreshTimerRef.current = null;
-      }
+      cancelSettlementPoll();
+      // A node list change ends the poll that was reading the old list. The
+      // status it was following may belong to a node that is no longer shown,
+      // so record unknown instead of leaving "checking now" behind. An unmount
+      // is handled by mountedRef and must not set state.
+      if (wasPolling && mountedRef.current) setSettleUnknown(true);
     };
-  }, [loadReadiness, loadCadence, nodesSignature]);
+  }, [loadReadiness, loadCadence, nodesSignature, cancelSettlementPoll]);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -1750,6 +1799,12 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         return;
       }
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      // A new Recheck supersedes any poll still reading the previous one. Start
+      // from a clean known-checking state, then move to unknown only if the
+      // status cannot settle before the deadline.
+      settleTokenRef.current++;
+      setSettleUnknown(false);
+      pollActiveRef.current = true;
       settleDeadlineRef.current = Date.now() + RECHECK_SETTLE_LIMIT_MS;
       refreshTimerRef.current = setTimeout(() => {
         void pollScanSettlement();
@@ -1961,11 +2016,18 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
 
   // A node-level scan abort leaves the saved rows untouched, so it is not a
   // stack failure. Surface it beside them so the board cannot read as freshly
-  // and successfully checked.
+  // and successfully checked. A Recheck that timed out or lost its poll has no
+  // answer at all: say so instead of leaving the running indicator up.
+  const settleUnknownFailure = settleUnknown
+    ? {
+      reason: 'The last image update check did not report a result, so its status is unknown. Recheck again to confirm.',
+      at: null,
+    }
+    : null;
   const scanFailure = cadence?.lastCheckError
     ? { reason: cadence.lastCheckError, at: cadence.lastCheckErrorAt ?? null }
-    : null;
-  const unresolvedChecks = checkFailures.length > 0 || scanFailure !== null;
+    : settleUnknownFailure;
+  const unresolvedChecks = checkFailures.length > 0 || scanFailure !== null || settleUnknown;
 
   const showPartialBanner = reachableNodeCount != null
     && onlineNodeCount > 0
@@ -2008,7 +2070,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
               <RecheckButton compact refreshing={refreshing} onClick={handleRefresh} disabled={cadence?.enabled === false} />
             )}
           </div>
-          <CadenceStrip cadence={cadence} />
+          <CadenceStrip cadence={cadence} settleUnknown={settleUnknown} />
 
           {showPartialBanner && (
             <div className="font-mono text-[11px] text-stat-subtitle">
@@ -2057,7 +2119,7 @@ function AutoUpdateReadinessContent({ headerActions }: AutoUpdateReadinessProps)
         unanswered={unanswered}
       />
 
-      <CadenceStrip cadence={cadence} className="-mt-3 pl-7" />
+      <CadenceStrip cadence={cadence} className="-mt-3 pl-7" settleUnknown={settleUnknown} />
 
       {showPartialBanner && (
         <div className="font-mono text-[11px] text-stat-subtitle/90 -mt-3 pl-7">

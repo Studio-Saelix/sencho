@@ -978,7 +978,7 @@ services:
     expect(call.slice(0, 6)).toEqual([
       1, 'stackA', true, expect.any(Number), 'partial', expect.stringContaining('could not render'),
     ]);
-    expect(call[5]).not.toContain('missing.env');
+    expect(call[5]).toContain('missing.env');
     expect(call[5]).toContain('Registry unreachable');
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
@@ -1150,7 +1150,7 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
       undefined,
       expect.any(Number),
     );
-    expect(JSON.stringify(mockUpsertStackUpdateStatus.mock.calls[0])).not.toContain('DATABASE_URL');
+    expect(String(mockUpsertStackUpdateStatus.mock.calls[0][5])).toContain('DATABASE_URL');
     expect(mockRecordStackCheckFailure).not.toHaveBeenCalled();
   });
 
@@ -1182,7 +1182,8 @@ describe('ImageUpdateService - unreadable Compose evidence', () => {
       undefined,
       expect.any(Number),
     );
-    expect(JSON.stringify(mockUpsertStackUpdateStatus.mock.calls[0])).not.toContain('missing.env');
+    // The relative env filename is actionable here; no host path is present.
+    expect(String(mockUpsertStackUpdateStatus.mock.calls[0][5])).toContain('missing.env');
     expect(mockDispatchAlert).not.toHaveBeenCalled();
   });
 

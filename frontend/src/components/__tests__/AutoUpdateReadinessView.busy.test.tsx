@@ -279,6 +279,130 @@ describe('AutoUpdateReadinessView loading and recheck feedback', () => {
     expect(screen.getByText(/image update scan did not finish/i)).toBeInTheDocument();
   });
 
+  it('shows an explicit unknown state when a manual recheck never settles', async () => {
+    const baseStatus = {
+      checking: true,
+      intervalMinutes: 120,
+      lastCheckedAt: Date.now() - 60 * 60 * 1000,
+      nextCheckAt: Date.now() + 55 * 60 * 1000,
+      manualCooldownMinutes: 2,
+      manualCooldownRemainingMs: 0,
+      mode: 'interval',
+      cronExpression: null,
+      enabled: true,
+      sidebarIndicators: false,
+    };
+    let statusCalls = 0;
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve(json({}));
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve(json([]));
+      if (url === '/image-updates/status') {
+        statusCalls++;
+        return Promise.resolve(json(baseStatus));
+      }
+      if (url === '/image-updates/fleet/refresh') {
+        return Promise.resolve(json({ triggered: [1], rateLimited: [], failed: [] }));
+      }
+      return Promise.resolve(json({}));
+    });
+
+    render(<AutoUpdateReadinessView />);
+    await settle();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Recheck registries' })); });
+    await settle(RELOAD_AFTER_RECHECK_MS);
+    expect(screen.getByText(/checking now/i)).toBeInTheDocument();
+
+    // Five minutes is the settlement bound. Crossing it must say the status is
+    // unknown, not keep the view on "Checking now" forever.
+    await settle(5 * 60 * 1000);
+    expect(screen.queryByText(/checking now/i)).toBeNull();
+    expect(screen.getByText(/status unknown/i)).toBeInTheDocument();
+    expect(screen.getByText(/did not report a result/i)).toBeInTheDocument();
+    const callsAtTimeout = statusCalls;
+    await settle(10_000);
+    expect(statusCalls).toBe(callsAtTimeout);
+  });
+
+  it('records unknown and clears the poll when the node list changes', async () => {
+    const checkingStatus = {
+      checking: true,
+      intervalMinutes: 120,
+      lastCheckedAt: Date.now() - 60 * 60 * 1000,
+      nextCheckAt: Date.now() + 55 * 60 * 1000,
+      manualCooldownMinutes: 2,
+      manualCooldownRemainingMs: 0,
+      mode: 'interval',
+      cronExpression: null,
+      enabled: true,
+      sidebarIndicators: false,
+    };
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve(json({}));
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve(json([]));
+      if (url === '/image-updates/status') return Promise.resolve(json(checkingStatus));
+      if (url === '/image-updates/fleet/refresh') {
+        return Promise.resolve(json({ triggered: [1], rateLimited: [], failed: [] }));
+      }
+      return Promise.resolve(json({}));
+    });
+
+    const { rerender } = render(<AutoUpdateReadinessView />);
+    await settle();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Recheck registries' })); });
+    await settle(RELOAD_AFTER_RECHECK_MS);
+    expect(screen.getByText(/checking now/i)).toBeInTheDocument();
+
+    nodeState.list = [...LOCAL_ONLY, { id: 2, name: 'Second', type: 'remote', status: 'online' }];
+    rerender(<AutoUpdateReadinessView />);
+    await settle(RELOAD_AFTER_RECHECK_MS);
+    expect(screen.queryByText(/checking now/i)).toBeNull();
+    expect(screen.getByText(/status unknown/i)).toBeInTheDocument();
+  });
+
+  it('does not start an orphan load when a recheck reply lands after unmount', async () => {
+    const baseStatus = {
+      checking: false,
+      intervalMinutes: 120,
+      lastCheckedAt: Date.now() - 60 * 60 * 1000,
+      nextCheckAt: Date.now() + 55 * 60 * 1000,
+      manualCooldownMinutes: 2,
+      manualCooldownRemainingMs: 0,
+      mode: 'interval',
+      cronExpression: null,
+      enabled: true,
+      sidebarIndicators: false,
+    };
+    let statusCalls = 0;
+    let resolvePoll!: (value: JsonResponse) => void;
+    const pollReply = new Promise<JsonResponse>(resolve => { resolvePoll = resolve; });
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/image-updates/fleet') return Promise.resolve(json({}));
+      if (url.startsWith('/scheduled-tasks')) return Promise.resolve(json([]));
+      if (url === '/image-updates/status') {
+        statusCalls++;
+        if (statusCalls >= 3) return pollReply;
+        return Promise.resolve(json({ ...baseStatus, checking: statusCalls > 1 }));
+      }
+      if (url === '/image-updates/fleet/refresh') {
+        return Promise.resolve(json({ triggered: [1], rateLimited: [], failed: [] }));
+      }
+      return Promise.resolve(json({}));
+    });
+
+    const { unmount } = render(<AutoUpdateReadinessView />);
+    await settle();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Recheck registries' })); });
+    await settle(RELOAD_AFTER_RECHECK_MS);
+    const fleetCallsBeforeUnmount = fleetCalls();
+
+    unmount();
+    await act(async () => { resolvePoll(json({ ...baseStatus, lastCheckedAt: Date.now() })); });
+    await settle(10_000);
+
+    // The late status must not trigger the reload the poll would have done.
+    expect(fleetCalls()).toBe(fleetCallsBeforeUnmount);
+  });
+
   it('shows no skeleton on a slow reload after the first load settled empty', async () => {
     const reload = deferred();
     const refresh = deferred();

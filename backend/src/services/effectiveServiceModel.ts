@@ -63,7 +63,7 @@ export type EffectiveServiceModelResult =
        */
       projectName?: string | null;
     }
-  | { renderable: false; code: 'effective_model_render_failed'; error: string };
+  | { renderable: false; code: 'effective_model_render_failed'; error: string; variables?: string[] };
 
 function asString(v: unknown): string | undefined {
   if (typeof v === 'string') return v;
@@ -217,7 +217,15 @@ export async function readEffectiveStackFacts(nodeId: number, stackName: string)
     const error = missing.length
       ? `Required variable${missing.length > 1 ? 's' : ''} ${missing.join(', ')} ${missing.length > 1 ? 'have' : 'has'} no value, so the effective model cannot be rendered.`
       : 'Sencho could not render the effective Compose model. Check the compose and env files for a YAML syntax error, an unresolved include or merge, or a required variable with no value.';
-    return { model: { renderable: false, code: 'effective_model_render_failed', error }, labels: null };
+    return {
+      model: {
+        renderable: false,
+        code: 'effective_model_render_failed',
+        error,
+        ...(missing.length > 0 ? { variables: missing } : {}),
+      },
+      labels: null,
+    };
   } catch (err) {
     // Spawn failure (docker unavailable), or an unexpected throw before/inside the
     // render. Leave a sanitized breadcrumb so a non-spawn bug is not invisible, then

@@ -276,7 +276,7 @@ describe('remote automatic update coordinator', () => {
     const result = await new AutoUpdateRemoteCoordinator().execute(input());
     expect(result).toEqual({
       handled: true,
-      result: 'Stack "web" failed: This location overlaps the directory "/srv/web/data", which a data restore is overwriting.',
+      result: 'Stack "web" failed: This location overlaps the directory "[path]", which a data restore is overwriting.',
     });
     expect(mocks.recheck).not.toHaveBeenCalled();
   });

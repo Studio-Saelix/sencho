@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { isValidStackName } from '../utils/validation';
 import { MAX_UPDATE_IGNORE_ENTRIES, parseSenchoUrl, parseUpdateIgnoreEntry } from '../helpers/senchoLabels';
+import { sanitizeReasonText } from '../helpers/remoteReply';
 import {
     IMAGE_UPDATE_FACTS_IMAGE_LIMIT, IMAGE_UPDATE_FACTS_STACK_LIMIT, IMAGE_UPDATE_OBSERVATION_TOKEN_LIMIT,
     type ImageUpdateFactsResponse,
@@ -38,6 +39,7 @@ const model = z.discriminatedUnion('renderable', [
         renderable: z.literal(false),
         code: z.union([z.literal('effective_model_render_failed'), z.literal('stack_input_refused')]),
         error: z.string().max(8192),
+        variables: z.array(text).max(64).optional(),
     }).strict(),
 ]);
 const service = z.object({
@@ -126,6 +128,16 @@ export function parseRemoteImageUpdateFacts(
         || new Set(parsed.data.stacks.map(entry => entry.name)).size !== parsed.data.stacks.length
         || (expectedStack !== undefined && (parsed.data.stacks.length !== 1 || parsed.data.stacks[0].name !== expectedStack))) {
         throw new Error('Invalid remote image facts');
+    }
+    // The render refusal is the one reason this contract carries. An older
+    // target can quote a host path there; strip it at the boundary that builds
+    // the facts, while leaving tokens, image refs and digests alone.
+    for (const stack of parsed.data.stacks) {
+        if (stack.model.renderable) continue;
+        stack.model.error = sanitizeReasonText(stack.model.error);
+        if (stack.model.variables) {
+            stack.model.variables = stack.model.variables.map(name => sanitizeReasonText(name));
+        }
     }
     return parsed.data;
 }

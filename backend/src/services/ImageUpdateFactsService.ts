@@ -131,7 +131,16 @@ export class ImageUpdateFactsService {
             // the response shape its strict parser already accepts.
             const code = stackInputRefusal && options.refusal ? 'stack_input_refused' as const : model.code;
             return {
-                bound: { model: { renderable: false, code, error: model.error }, services: [], images: [] },
+                bound: {
+                    model: {
+                        renderable: false,
+                        code,
+                        error: model.error,
+                        ...(model.variables && model.variables.length > 0 ? { variables: model.variables } : {}),
+                    },
+                    services: [],
+                    images: [],
+                },
                 labels: null,
                 directives: NO_DETECTION_DIRECTIVES,
             };
