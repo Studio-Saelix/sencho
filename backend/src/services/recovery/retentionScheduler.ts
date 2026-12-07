@@ -26,6 +26,8 @@ import { TERMINAL_OPERATION_STATES, type RecoveryOperation } from './types';
 
 /** How often the scheduler looks at the cron. Missed windows are reported, not replayed. */
 export const RETENTION_SCHEDULER_TICK_MS = 60_000;
+/** A slot observed later than this is skipped and reported, not run late. */
+export const RETENTION_SCHEDULER_LATE_GRACE_MS = 5 * 60_000;
 /** A real run is awaited to a terminal state, but never forever. */
 export const RETENTION_SCHEDULER_RUN_TIMEOUT_MS = 60 * 60 * 1000;
 const TERMINAL_POLL_MS = 1_000;
@@ -147,17 +149,20 @@ export class RecoveryRetentionScheduler {
     if (latest <= state.lastSlot) return;
 
     const previous = previousRetentionOccurrence(settings.cron, latest);
-    // More than one occurrence separates the stored slot from this one: the
-    // process was not there for at least one window. Report it once and move on;
-    // a missed prune is never replayed as a catch-up run.
-    if (previous === null || previous > state.lastSlot) {
+    const skippedWindow = previous === null || previous > state.lastSlot;
+    // A slot observed later than the grace period is a missed window even when
+    // it is the only one: the process was not there when it should have run, and
+    // a late catch-up is exactly what the schedule must not do. Keep the
+    // multi-window check above that shape so a longer outage still reports once.
+    const outsideGrace = now - latest > RETENTION_SCHEDULER_LATE_GRACE_MS;
+    if (skippedWindow || outsideGrace) {
       stateStore.record({
         lastSlot: latest,
         lastRunAt: now,
         lastOutcome: 'missed_window',
-        lastMessage: 'The scheduler was not running for a scheduled retention window; it was skipped, not replayed.',
+        lastMessage: 'The most recent scheduled retention window was missed or observed outside the allowed grace period; it was skipped, not replayed.',
       }, now);
-      this.alert('warning', 'A scheduled retention window was missed while the scheduler was not running. It was skipped, not replayed.', nodeId);
+      this.alert('warning', 'A scheduled retention window was missed or observed outside the allowed grace period. It was skipped, not replayed.', nodeId);
       return;
     }
 

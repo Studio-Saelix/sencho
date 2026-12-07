@@ -2470,8 +2470,10 @@ components:
           required: [enabled, cron, nextRun, lastSlot, lastRunAt, lastOutcome, lastMessage, policyVersion]
           description: |
             The retention schedule. Off by default; the cron is read in UTC. A missed
-            window is reported once and skipped, never replayed. `lastSlot` is the most
-            recent occurrence the scheduler handled, so a restart does not run it again.
+            window is reported once and skipped, never replayed. A slot observed more
+            than five minutes after its occurrence is treated the same way: reported
+            and skipped, not caught up. `lastSlot` is the most recent occurrence the
+            scheduler handled, so a restart does not run it again.
           properties:
             enabled: { type: boolean }
             cron: { type: string }

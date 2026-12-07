@@ -619,6 +619,7 @@ When enabled, the node runs at most one retention execution per cron occurrence,
 - A plan with no removals records `nothing_to_do` and creates no operation.
 - The slot is recorded before the run starts, so a restart never re-runs it.
 - If the process was down across a window, the node records `missed_window` once, moves the slot forward, and does not replay the missed run or start a catch-up run.
+- A slot observed later than a five-minute grace period is treated the same way, even when it is the only window: the node records `missed_window`, alerts once, moves the slot forward and starts no run. A tick within five minutes of the slot still runs normally.
 
 Administrators are alerted through the notification system on a failed run, a partial run, a stale recovery lock that needs review, and a missed window. A successful run and a `nothing_to_do` slot are not alerted. A stale-lock alert is sent once per lock, not on every tick. The maintenance status carries the schedule: whether it is enabled, the cron, the next run in UTC, the last slot and run time, the last outcome and a short message, and the effective policy version.
 

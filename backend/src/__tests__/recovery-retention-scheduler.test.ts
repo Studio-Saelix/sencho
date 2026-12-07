@@ -1,8 +1,9 @@
 /**
  * The retention scheduler, deterministically: off by default, one run per slot,
  * single-flight, a no-op plan that creates no operation, a missed window
- * reported once, a restart that does not re-run the claimed slot, alerts on the
- * outcomes that need a person, and a slot-derived idempotency key.
+ * reported once (including a single slot observed after the late grace), a
+ * restart that does not re-run the claimed slot, alerts on the outcomes that
+ * need a person, and a slot-derived idempotency key.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
@@ -277,6 +278,70 @@ describe('RecoveryRetentionScheduler', () => {
     await scheduler.tick(SLOT3 + 10 * 60 * 1000);
     expect(alerts).toHaveLength(1);
     expect(engine.admitRetentionExecute).not.toHaveBeenCalled();
+  });
+
+  it('skips one slot observed after the late grace and starts no operation', async () => {
+    seedRemovablePoint();
+    enableSchedule('0 3 * * *');
+    claim(SLOT3 - 24 * HOUR);
+    const engine = makeEngine();
+    useEngine(engine);
+    const alerts = collectAlerts();
+
+    // The 03:00 slot is observed at noon, with no second window in between.
+    await scheduler.tick(NOW);
+
+    expect(engine.admitRetentionExecute).not.toHaveBeenCalled();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ level: 'warning' });
+    expect(alerts[0].message).toMatch(/missed/i);
+    expect(stateModule.SchedulerStateStore.getInstance().read()).toMatchObject({
+      lastSlot: SLOT3,
+      lastOutcome: 'missed_window',
+    });
+  });
+
+  it('runs the same slot when observed within the late grace', async () => {
+    seedRemovablePoint();
+    enableSchedule('0 3 * * *');
+    claim(SLOT3 - 24 * HOUR);
+    const engine = makeEngine();
+    useEngine(engine);
+    const alerts = collectAlerts();
+
+    await scheduler.tick(SLOT3 + 2 * 60 * 1000);
+
+    expect(engine.admitRetentionExecute).toHaveBeenCalledTimes(1);
+    expect(alerts).toEqual([]);
+    expect(stateModule.SchedulerStateStore.getInstance().read()).toMatchObject({
+      lastSlot: SLOT3,
+      lastOutcome: 'succeeded',
+    });
+  });
+
+  it('does not replay a slot skipped after the late grace when the process restarts', async () => {
+    seedRemovablePoint();
+    enableSchedule('0 3 * * *');
+    claim(SLOT3 - 24 * HOUR);
+    const engine = makeEngine();
+    useEngine(engine);
+    collectAlerts();
+
+    await scheduler.tick(NOW);
+    expect(engine.admitRetentionExecute).not.toHaveBeenCalled();
+
+    // A restart loses in-memory state but keeps the durable slot.
+    scheduler.resetForTests();
+    useEngine(engine);
+    const afterRestart = collectAlerts();
+    await scheduler.tick(NOW + 5 * 60 * 1000);
+
+    expect(engine.admitRetentionExecute).not.toHaveBeenCalled();
+    expect(afterRestart).toEqual([]);
+    expect(stateModule.SchedulerStateStore.getInstance().read()).toMatchObject({
+      lastSlot: SLOT3,
+      lastOutcome: 'missed_window',
+    });
   });
 
   it('does not re-run a slot a previous process claimed', async () => {
