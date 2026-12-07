@@ -857,6 +857,66 @@ describe('DockerController - pruneSystem', () => {
     expect(result).toMatchObject({ success: true, reclaimedBytes: 2048, reclaimedBytesUnknown: false });
   });
 
+  it('prunes images when the engine reports Containers: -1 as unavailable', async () => {
+    // Engine 28.2 and older cannot prove a container count in the image list.
+    // The unforced removal is what keeps a container-referenced image safe.
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-free', RepoTags: ['app:1'], Containers: -1, SharedSize: 0, Size: 2048 },
+    ]);
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.pruneSystem('images');
+
+    expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 2048 });
+  });
+
+  it('excludes a container-referenced image when the count is unavailable', async () => {
+    // Engine 28.2 cannot report a count. A two-tag image held by a stopped
+    // container must never reach the delete, which would otherwise fail as a
+    // multi-reference conflict on every scheduled run.
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-used', RepoTags: ['app:1', 'app:latest'], Containers: -1, SharedSize: 0, Size: 4096 },
+      { Id: 'img-free', RepoTags: ['app:3'], Containers: -1, SharedSize: 0, Size: 2048 },
+    ]);
+    mockDocker.listContainers.mockResolvedValue([{ ImageID: 'img-used' }]);
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+
+    const result = await DockerController.getInstance(1).pruneSystem('images');
+
+    expect(mockDocker.getImage).not.toHaveBeenCalledWith('img-used');
+    expect(mockDocker.getImage).toHaveBeenCalledWith('img-free');
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 2048 });
+    expect(result.failures ?? []).toEqual([]);
+  });
+
+  it('skips an image the daemon proves in use when the count was unavailable', async () => {
+    // With no count, an unforced delete is the only container check. A conflict
+    // that names a container is the daemon's proof of use, not a prune failure.
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-free', RepoTags: ['app:1'], Containers: -1, SharedSize: 0, Size: 2048 },
+      { Id: 'img-used', RepoTags: ['app:2'], Containers: -1, SharedSize: 0, Size: 4096 },
+    ]);
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      remove: vi.fn().mockImplementation(async () => {
+        if (ref === 'img-used') {
+          throw Object.assign(
+            new Error('conflict: image is being used by running container abc'),
+            { statusCode: 409 },
+          );
+        }
+      }),
+    }));
+
+    const result = await DockerController.getInstance(1).pruneSystem('images');
+
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 2048 });
+    expect(result.failures ?? []).toEqual([]);
+  });
+
   it('includes label filter when provided', async () => {
     mockDocker.pruneContainers.mockResolvedValue({ SpaceReclaimed: 0 });
 
@@ -897,6 +957,21 @@ describe('DockerController - pruneSystem', () => {
 // ── pruneDanglingImages ────────────────────────────────────────────────
 
 describe('DockerController - pruneDanglingImages', () => {
+  it('prunes dangling images when the engine reports Containers: -1', async () => {
+    // The post-self-update cleanup runs through this path. On Engine 28.2 and
+    // older it used to remove nothing and log success.
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-dangling', RepoTags: [], Containers: -1, SharedSize: 0, Size: 2000 },
+    ]);
+    const removeFn = vi.fn().mockResolvedValue(undefined);
+    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+
+    const result = await DockerController.getInstance(1).pruneDanglingImages();
+
+    expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 2000 });
+  });
+
   it('enumerates only dangling images and returns evidenced reclaimed bytes', async () => {
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img-dangling', RepoTags: [], Containers: 0, SharedSize: 0, Size: 2000 },
@@ -1227,6 +1302,27 @@ describe('DockerController - getClassifiedResources', () => {
     expect(unused!.usedByStacks).toEqual([]);
   });
 
+  it('uses the container list when the image count is unavailable', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-used', RepoTags: ['app:1', 'app:latest'], Size: 100, Containers: -1 },
+      { Id: 'img-free', RepoTags: ['old:v1'], Size: 50, Containers: -1 },
+    ]);
+    mockDocker.listContainers.mockResolvedValue([
+      { ImageID: 'img-used', Labels: { 'com.docker.compose.project': 'my-stack' } },
+    ]);
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
+    mockDocker.listNetworks.mockResolvedValue([]);
+
+    const result = await DockerController.getInstance(1).getClassifiedResources(['my-stack']);
+
+    const used = result.images.find(i => i.Id === 'img-used');
+    expect(used!.managedStatus).toBe('managed');
+    expect(used!.Containers).toBe(1);
+    const free = result.images.find(i => i.Id === 'img-free');
+    expect(free!.managedStatus).toBe('unused');
+    expect(free!.Containers).toBe(0);
+  });
+
   it('aggregates multi-stack usedByStacks with stable sort and managedBy first entry', async () => {
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img-shared', RepoTags: ['postgres:16'], Size: 100, Containers: 2 },
@@ -1434,13 +1530,34 @@ describe('DockerController - getClassifiedResources', () => {
       { Id: 'old-b', RepoTags: ['app:2'], Size: 1_000, SharedSize: 800, Containers: 0 },
       { Id: 'current', RepoTags: ['app:3'], Size: 1_000, SharedSize: 900, Containers: 1 },
     ]);
-    mockDfSections({});
+    // The container section is authoritative; the summary count is not read.
+    mockDfSections({ container: { Containers: [{ Id: 'c1', ImageID: 'current' }] } });
 
     const dc = DockerController.getInstance(1);
     const result = await dc.getDiskUsageClassified(['my-stack']);
 
     expect(result.reclaimableImages).toBe(100 + 200);
     expect(result.reclaimableImageCount).toBe(2);
+  });
+
+  it('getDiskUsageClassified uses the container section when the image count is unavailable', async () => {
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-used', RepoTags: ['app:1'], Size: 1_000, SharedSize: 0, Containers: -1 },
+      { Id: 'img-free', RepoTags: ['app:2'], Size: 500, SharedSize: 0, Containers: -1 },
+    ]);
+    mockDfSections({
+      container: { Containers: [{
+        ImageID: 'img-used',
+        Labels: { 'com.docker.compose.project': 'my-stack' },
+      }] },
+    });
+
+    const result = await DockerController.getInstance(1).getDiskUsageClassified(['my-stack']);
+
+    expect(result.reclaimableImages).toBe(500);
+    expect(result.reclaimableImageCount).toBe(1);
+    expect(result.managedImageBytes).toBe(1_000);
+    expect(result.unmanagedImageBytes).toBe(0);
   });
 
   it('getDiskUsageClassified never reads the slow image section of docker df', async () => {
@@ -1653,6 +1770,31 @@ describe('DockerController - managed image prune accounting', () => {
     { Id: 'img-b', Containers: 0, SharedSize: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
     { Id: 'img-c', Containers: 1, SharedSize: 0, Size: 800 },  // in-use; filtered by Containers===0
   ];
+
+  it('estimateManagedReclaim counts an unavailable Containers count as unused', async () => {
+    mockDocker.df.mockResolvedValue({ Images: [{ Id: 'img-a', SharedSize: 0 }] });
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-a', Containers: -1, SharedSize: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
+    ]);
+    mockDocker.listContainers.mockResolvedValue([]);
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.estimateManagedReclaim('images', ['any-stack']);
+
+    expect(result.reclaimableBytes).toBe(1000);
+  });
+
+  it('estimateManagedReclaim excludes an image a container references when the count is unavailable', async () => {
+    mockDocker.df.mockResolvedValue({ Images: [{ Id: 'img-a', SharedSize: 0 }] });
+    mockDocker.listImages.mockResolvedValue([
+      { Id: 'img-a', Containers: -1, SharedSize: 0, Size: 1000, Labels: { 'com.docker.compose.project': 'any-stack' } },
+    ]);
+    mockDocker.listContainers.mockResolvedValue([{ ImageID: 'img-a' }]);
+
+    const result = await DockerController.getInstance(1).estimateManagedReclaim('images', ['any-stack']);
+
+    expect(result.reclaimableBytes).toBe(0);
+  });
 
   it('estimateManagedReclaim subtracts SharedSize per prunable image', async () => {
     mockDocker.df.mockResolvedValue(sharedLayerDfMock);
