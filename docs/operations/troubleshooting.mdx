@@ -316,6 +316,25 @@ To re-test connectivity after making changes, open **Settings · Infrastructure 
 
 **Fix:** Find which stack cannot render on the Networking page (the Overview tab lists how many stacks failed), then open that stack and check its Anatomy panels: the Networking panel and the deploy preflight check show the Compose error itself. Fix the YAML (an unresolved variable or a broken include produces the same failure) until the model renders again, then retry the deletion. This is a deliberate safety stop, not a malfunction.
 
+## A managed prune is refused because a stack cannot be read
+
+**Symptom:** A prune preview with the **Sencho-managed** scope shows "Stack ownership cannot be established for:" followed by stack names, or "Could not read the compose files of" followed by one stack. Under **Fleet → Actions → Reclaim disk space**, the **Managed only** scope reads **Plan unavailable**.
+
+**Cause:** A managed prune removes only what your stacks own, so it has to read every stack on the node first. One unreadable stack stops it, even when that stack has nothing to clean up. Common causes:
+
+- A Compose file with a YAML error
+- A Compose or env file that Sencho has no permission to read
+- A Compose or env file that the stack names explicitly and that is missing
+- A project name (`name:` or `COMPOSE_PROJECT_NAME`) that resolves to nothing
+
+**Fix:** Open each named stack and correct its Compose or env file. For file permissions, see the **"Permission denied" when editing or deleting a stack** entry on this page. Then reopen the preview. The "Could not read" message names one stack at a time, so another may appear after you fix the first.
+
+To free space before the stack is fixed, use **All Docker** in the Resources preview, **Reclaim**, or **All unused** in Fleet Actions. These choose what to remove by whether it is in use, not by which stack owns it. If the unreadable stack is down, its volumes and images can be in the list, so review it before you confirm. A prune has no undo.
+
+A script that calls the single-node prune API with `"scope": "managed"` receives HTTP `409`. The `code` is `PRUNE_OWNERSHIP_UNKNOWN`, with the stack names in `stacks`, or `STACK_UNREADABLE`.
+
+---
+
 ## Cannot delete a system network (bridge, host, none)
 
 **Symptom:** The delete button is missing or disabled for certain networks.
