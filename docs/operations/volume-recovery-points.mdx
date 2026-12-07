@@ -238,6 +238,11 @@ The admission is the volume's, in the same order: the stacks that depend on the 
 
 Verification runs a restic check over the whole repository, so its result covers every point in it, not just the one you name. The default method checks metadata; `engine_check_read_data` also reads every pack file back, which takes much longer and costs real disk reads.
 
+- `engine_check_metadata` is `restic check`: it proves the repository's structure, indexes and pack references are consistent without reading the stored data. It catches a missing or truncated index, a broken reference and a repository that another restic version cannot open.
+- `engine_check_read_data` is `restic check --read-data`: it does everything the metadata check does and then reads every pack file and verifies its hash against the index. It is the only check that proves the stored bytes are still the bytes that were written, so it detects bit rot and damaged disks. Run it after storage changes, after a restore looks wrong, and periodically if the host's disks are not proven.
+
+A check that finds damage records a `mismatch`; one that cannot run records an `error`. Either way the result is kept as evidence and a root point is never treated as verified by it. The repository-wide check `POST /api/recovery/repository/check` runs the same two methods without naming a point, including on a repository with no points yet.
+
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/verify \
   -H "Authorization: Bearer $SENCHO_TOKEN" \
@@ -511,9 +516,13 @@ curl -X POST https://your-sencho-instance:1852/api/recovery/repository \
 
 The repository password is generated once, encrypted with the instance key in `DATA_DIR`, and never shown by any response. Sencho reads it only for the duration of one helper run.
 
+The password is not stored in the repository and is not recoverable from it. Back it up separately from the repository volume: a copy of the volume alone cannot be opened without the encrypted secret, and losing `sencho.db` or `encryption.key` makes every point unreadable even though the bytes still exist. Keep the database and the encryption key together in one backup, and keep the repository volume in another that is not on this host.
+
 <Warning>
-  Losing `sencho.db` or `encryption.key` makes the repository unreadable. There is no recovery path for a point whose key is gone. The points still exist in the repository volume, and nothing can open them. Back up both files together; see [Backup & Restore](/operations/backup).
+  Losing `sencho.db` or `encryption.key` makes the repository unreadable. There is no recovery path for a point whose key is gone. The points still exist in the repository volume, and nothing can open them. Back up both files together and separately from the repository volume; see [Backup & Restore](/operations/backup).
 </Warning>
+
+The repository itself lives in a Docker volume on this host, beside the data it protects. That is one failure domain: losing the host loses the original data and the recovery points together. It is not an off-host copy. Keep a separate copy outside this host if you need to recover from losing the host itself.
 
 Repeating the request on a node whose repository was already made (it has a fingerprint) opens that repository and compares it with the one on record, pulling the helper image first if it is missing. The operation ends `succeeded` only when the repository opens. If the repository volume is gone or empty, or the volume opens with this key but holds a different repository, the operation ends `failed` with `errorClass: "repository_unavailable"` and repairs nothing, so sending it again without `replace` gives the same answer until the volume is restored. A key that no longer opens the repository ends `failed` with `repository_key_unavailable`, and a helper image that cannot be pulled ends `failed` with `capability_unavailable`. The check only reads, so it runs while a capture is running. If a replacement is moving the active repository at the same moment, the request answers `lock_held` as an operation; send it again. Start a fresh repository when the old one cannot be opened:
 
@@ -580,10 +589,38 @@ See [Docker socket proxy](/operations/self-hosting#docker-socket-proxy) for the 
 
 ## Growth and retention
 
-Retention is a two-step administrator action, and neither step runs on a schedule by itself.
+Retention keeps the repository bounded. A plan can be previewed and run by hand, or a schedule can do it, and both use the same evaluator, the same stored policy and the same guarded execution. The schedule is off until an administrator enables it.
 
 1. `GET /api/recovery/retention/plan` answers a plan: for every point, whether retention would keep it or remove it, and why. The plan carries a `digest` that names exactly those decisions and the repository generation, not the clock. A plan generated a minute later for the same evidence has the same digest.
 2. `POST /api/recovery/retention/execute` sends that digest back. The node takes the repository lock and one lock for every storage with a removal, re-evaluates the plan under those locks, and refuses with `409 precondition_failed` and `reason: "plan_changed"` if any decision moved. Otherwise it forgets only the approved snapshots with `restic forget`, then reclaims space with `restic prune` in the same operation.
+
+### The retention settings store
+
+The policy and the schedule are one persisted record, read and written through `GET` and `PUT /api/recovery/settings`. They are separate from the Compose rollback settings `recovery_retention_days` and `recovery_max_generations`: those describe how many rollback generations a Compose update keeps, while this record describes how long recovery points stay in the restic repository. Neither reads or writes the other.
+
+The defaults are locked:
+
+- The schedule is off.
+- The cron is `0 3 * * *`, interpreted in UTC.
+- The capacity warning threshold is 85% of the Docker root filesystem.
+- Path points are kept 14 days and capped at 100 per storage identity.
+- Root points are kept 30 days and capped at 10 per storage identity.
+- The policy version is 1.
+
+`PUT` takes a partial object. The cron must be a five-field expression the scheduler can parse, the warn percent is an integer from 1 to 100, ages are integers from 1 to 3650 days, and counts are integers from 1 to 10000. Unknown fields and out-of-bounds values answer `400 invalid_request`. Repeating an identical PUT changes nothing. A first read returns the defaults without writing a row.
+
+Changing the policy changes the plan digest, so an execution confirmed against the previous policy is refused with `reason: "plan_changed"` and must be previewed again.
+
+### The retention schedule
+
+When enabled, the node runs at most one retention execution per cron occurrence, using the same plan and the same guarded admission as a manual run. The idempotency key is derived from the slot, so a retry of that slot cannot create a second run.
+
+- A tick that finds a run still in flight records `already_running` and starts nothing.
+- A plan with no removals records `nothing_to_do` and creates no operation.
+- The slot is recorded before the run starts, so a restart never re-runs it.
+- If the process was down across a window, the node records `missed_window` once, moves the slot forward, and does not replay the missed run or start a catch-up run.
+
+Administrators are alerted through the notification system on a failed run, a partial run, a stale recovery lock that needs review, and a missed window. A successful run and a `nothing_to_do` slot are not alerted. A stale-lock alert is sent once per lock, not on every tick. The maintenance status carries the schedule: whether it is enabled, the cron, the next run in UTC, the last slot and run time, the last outcome and a short message, and the effective policy version.
 
 What is never removed:
 
@@ -612,13 +649,13 @@ A recovery request for a remote node runs on that node. The control instance for
 
 A role assigned on the node itself covers every volume on that node, including a volume shared by several stacks and a volume no stack declares, whether the request runs on that node directly or is relayed by the control instance. A role assigned on a single stack covers only a volume that stack alone uses, and only when the request runs on that node directly: a stack-scoped grant is refused over a relay, so give the operator a node-wide grant to use recovery on a remote node.
 
-A node that predates host directory points, path restores, guarded retention execution or an on-demand repository check is refused a directory capture, a path restore, a retention execution or a repository check by the control instance, with `409 UPDATE_REQUIRED`, before the request reaches it, over the direct connection and over a Pilot tunnel alike. Every other call on a directory is addressed by a storage, point or restore id such a node cannot hold.
+A node that predates host directory points, path restores, guarded retention execution, an on-demand repository check or the maintenance/settings routes is refused a directory capture, a path restore, a retention execution, a repository check, `GET /api/recovery/maintenance`, `GET /api/recovery/settings` or `PUT /api/recovery/settings` by the control instance, with `409 UPDATE_REQUIRED`, before the request reaches it, over the direct connection and over a Pilot tunnel alike. Every other call on a directory is addressed by a storage, point or restore id such a node cannot hold.
 
 Reading points requires read access to the stacks that use the volume or directory. Capturing and restoring require edit access to those stacks. Provisioning or replacing the repository, and releasing the repository lock, are administrator actions.
 
 ## The HTTP surface
 
-Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview, the maintenance status, and the retention execution need a Full Admin token because they read system settings. The `POST` calls (repository, repository check, capture, verify, restore, overwrite, cancel, resolve, retention execution, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, repository, repository check, and retention execution calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
+Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview, the maintenance status, the retention settings read and the retention settings change, and the retention execution need a Full Admin token because they read or write system settings. The `POST` calls (repository, repository check, capture, verify, restore, overwrite, cancel, resolve, retention execution, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, repository, repository check, and retention execution calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
 
 ### Read this node's recovery status
 
@@ -640,7 +677,7 @@ curl https://your-sencho-instance:1852/api/recovery/node \
 }
 ```
 
-The descriptor also lists `restoreModes`, `pointReads`, `storageKinds` (`named_volume`, and `bind_root` for a node that protects directories), `restoreScopes` (`root`, and `path` for a node that restores one path), `retentionExecute` and `repositoryCheck`. A node that predates a list is read as what it can do: `["named_volume"]` and `["root"]`; a node that predates either boolean is read as `false` for it.
+The descriptor also lists `restoreModes`, `pointReads`, `storageKinds` (`named_volume`, and `bind_root` for a node that protects directories), `restoreScopes` (`root`, and `path` for a node that restores one path), `retentionExecute`, `repositoryCheck` and `maintenanceApi`. A node that predates a list is read as what it can do: `["named_volume"]` and `["root"]`; a node that predates a boolean is read as `false` for it.
 
 `state` is `available`, `unavailable`, `update_required`, or `unknown`. An `unavailable` node names why: `engine_not_installed`, `schema_newer_than_build`, `recovery_store_unavailable`, `engine_starting`, `helper_unavailable`, `repository_not_initialized`, `repository_unavailable`, or `repository_key_unavailable`. `operationId` echoes the dispatch id when a control instance relays the read, and is null for a direct call.
 
@@ -790,9 +827,37 @@ The answer is a read of the recovery machinery, not of a point, and it starts no
 - `repository`: id, locator, generation, fingerprint, secret state, health and reason, failure domain with the same-host warning, the latest repository-wide check, and a missing-secondary-copy warning while every repository is a same-host Docker volume.
 - `maintenanceRuns`: the ten most recent guarded retention runs, with forget and prune states, forgotten and remaining counts, error class and timestamps.
 - `locks`: every storage and repository lock with its scope, resource key, owning operation and kind, `leaseExpiresAt` and `staleSince`. A lock whose lease expired while its process is still alive is flagged `needsReview` with `reviewReason: "lease_expired"`; a stale lock is flagged with `"stale"`.
-- `capacity`: the Docker root filesystem's measured used, total and percent, and the repository volume's size from `docker system df`. It is cached for a minute so repeated reads do not call the daemon each time. A daemon call that fails reports `status: "unknown"` with a warning rather than failing the whole answer. At or above 85% used the Docker root carries a warning. This read never prunes and never blocks a capture; only a real `insufficient_space` elsewhere fails closed.
+- `capacity`: the Docker root filesystem's measured used, total and percent, and the repository volume's size from `docker system df`. It is cached for a minute so repeated reads do not call the daemon each time. A daemon call that fails reports `status: "unknown"` with a warning rather than failing the whole answer. At or above the configured `capacityWarnPercent` (85% by default) the Docker root carries a warning. This read never prunes and never blocks a capture; only a real `insufficient_space` elsewhere fails closed.
+- `schedule`: whether retention is enabled, the cron and the next run in UTC, the last slot and run time, the last outcome and a short message, and the effective policy version. It is read from the persisted scheduler state; reading it starts nothing.
 
 The route needs a Full Admin token because it names the repository locator and host paths. It answers the same over a direct connection, a remote node and a Pilot tunnel.
+
+### Read and change the retention settings
+
+```bash
+curl https://your-sencho-instance:1852/api/recovery/settings \
+  -H "Authorization: Bearer $SENCHO_TOKEN"
+```
+
+A first read answers the locked defaults without writing a row: retention off, cron `0 3 * * *` in UTC, an 85% capacity warning threshold, path points kept 14 days and capped at 100, root points 30 days and capped at 10, policy version 1. The response also carries the bounds and the row version.
+
+```bash
+curl -X PUT https://your-sencho-instance:1852/api/recovery/settings \
+  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "enabled": true,
+    "cron": "0 3 * * *",
+    "capacityWarnPercent": 85,
+    "policy": { "pathPoints": { "maxAgeDays": 14, "maxCount": 100 } }
+  }'
+```
+
+The body is a partial object. The cron must have five fields; the warn percent is an integer from 1 to 100; ages are integers from 1 to 3650 days; counts are integers from 1 to 10000. Unknown fields and out-of-bounds values answer `400 invalid_request`. An identical PUT leaves the row and its version unchanged. Changing the policy changes the plan digest, so a run confirmed against the old plan is refused with `reason: "plan_changed"`.
+
+This store is separate from the Compose rollback settings `recovery_retention_days` and `recovery_max_generations`: it neither reads nor writes them.
+
+Schema v7 adds `recovery_retention_settings` and `recovery_scheduler_state`. The migration only creates them, so it is additive and idempotent. A node that predates the routes does not advertise `maintenanceApi`, so a control instance answers them `409 UPDATE_REQUIRED` instead of a bare `404`.
 
 ### Check the repository on demand
 
