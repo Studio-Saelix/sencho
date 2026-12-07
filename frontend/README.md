@@ -1,6 +1,6 @@
 # Sencho frontend
 
-The browser client for Sencho: a React 19 + TypeScript single-page app built with Vite. It talks to the Express API in `../backend` for stacks, nodes, GitOps, security, recovery and fleet operations. In production the backend serves the built assets from this directory's `dist/`.
+The browser client for Sencho: a React 19 + TypeScript single-page app built with Vite. It talks to the Express API in `../backend` for stacks, nodes, GitOps, security, recovery and fleet operations. In production the backend serves the built assets from its `public` directory, which the container image fills from this directory's `dist/`.
 
 ## Run it
 

@@ -956,7 +956,7 @@ describe('MonitorService - host alert suppression (F-11)', () => {
   });
 
   it('post-restart recovery clears persisted timestamp so re-breach inside the window fires fresh', async () => {
-    // Codex audit scenario:
+    // Audit scenario:
     //   T0: breach fires → system_state['last_host_ram_alert_ts'] = T0
     //   T1: process restart (in-memory state cleared, persisted T0 survives)
     //   T2: metric drops below threshold → clearHostMetricSuppression() runs

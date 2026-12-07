@@ -796,7 +796,7 @@ describe('POST /api/auto-update/execute', () => {
   });
 
   it('reports a reason-aware block message when the policy gate blocks auto-update', async () => {
-    // The Codex QA flagged this surface: a KEV- or fixable-driven block must
+    // A QA review flagged this surface: a KEV- or fixable-driven block must
     // name the matched input, never "exceed <max_severity>" (a ceiling the
     // policy did not enforce). Force the gate to block on KEV and assert the
     // per-stack result string names the reason and skips the update.
