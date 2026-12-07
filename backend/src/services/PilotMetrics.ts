@@ -1,8 +1,8 @@
 /**
  * PilotMetrics: process-local counters for the pilot-agent reverse-tunnel
  * subsystem and the proxy-mode mesh dialer. Strictly process-local. Sencho
- * does not export metrics to any external sink (privacy posture, see
- * CLAUDE.md). Their purpose is operator support and debug, surfaced via
+ * does not export metrics to any external sink, by privacy posture. Their
+ * purpose is operator support and debug, surfaced via
  * GET /api/system/pilot-tunnels (admin only).
  *
  * Counters are hydrated from SQLite on startup via load() and persisted via

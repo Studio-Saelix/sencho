@@ -6,8 +6,6 @@
  *
  * If a future build needs a second implementation (e.g. a SaaS
  * entitlement source) re-introduce an explicit interface and adapter.
- * See `docs/internal/adrs/2026-05-02-collapse-entitlement-provider.md`
- * for the trigger conditions.
  */
 
 export type LicenseTier = 'community' | 'paid';

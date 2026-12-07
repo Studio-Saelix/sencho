@@ -107,9 +107,8 @@ const PROXY_HEADERS_CACHE_TTL_MS = 30_000;
 
 /**
  * Single in-tree license service. Owns Lemon Squeezy validation and
- * exposes the tier API consumed across the backend. See
- * `docs/internal/adrs/2026-05-02-collapse-entitlement-provider.md`
- * for the conditions that would justify reintroducing an interface seam.
+ * exposes the tier API consumed across the backend. A second entitlement
+ * source would be the reason to reintroduce an explicit interface seam.
  */
 export class LicenseService {
     private static instance: LicenseService;

@@ -14,8 +14,9 @@ import './types/express';
 /**
  * Build an Express app with the full middleware pipeline installed.
  *
- * Canonical middleware order (20 steps). Do not reorder without re-running the
- * regression checklist in `docs/internal/architecture/middleware-order.md`.
+ * Canonical middleware order (20 steps). Do not reorder: each step depends on
+ * the ones before it (limiting before parsing, auth before scoped routes, and
+ * the error handler last).
  *
  *   1.  trust proxy + trusted-proxy policy log
  *   2.  trustedProxyWarning

@@ -41,7 +41,7 @@ export async function setupTestDb(): Promise<string> {
 
   // Initialise the DB singleton against the copied baseline. The constructor
   // re-runs initSchema() (CREATE TABLE IF NOT EXISTS no-ops) and every
-  // migrate*() (idempotent per CLAUDE.md), so opening an already-migrated
+  // migrate*() (idempotent), so opening an already-migrated
   // copy is fast.
   const { DatabaseService } = await import('../../services/DatabaseService');
   const db = DatabaseService.getInstance();

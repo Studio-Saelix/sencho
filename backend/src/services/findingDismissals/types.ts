@@ -5,7 +5,6 @@
  * (Compose Doctor acknowledgements, CVE triage, and misconfiguration
  * acknowledgements keep theirs). They never feed a verdict, a gate, or a stored
  * count: they only move a row from the active list to the dismissed list.
- * See docs/internal/adrs/2026-10-08-finding-dismissals.md.
  */
 
 /** The surfaces that keep dismissals in this store. Validated in code, not by a CHECK, so adding one needs no table rebuild. */

@@ -68,8 +68,8 @@ export function isEnvelopeShapedPayload(payload: string): boolean {
 
 /**
  * Non-envelope legacy plaintext that happens to start with enc:.
- * Any non-empty payload that is not encryption-shaped is preserved verbatim
- * (SEN-213). Envelope-shaped damage never qualifies, even with = or whitespace.
+ * Any non-empty payload that is not encryption-shaped is preserved verbatim.
+ * Envelope-shaped damage never qualifies, even with = or whitespace.
  */
 export function isClearlyLegacyEncProse(value: string): boolean {
     if (!value.startsWith(ENCRYPTED_PREFIX)) return false;

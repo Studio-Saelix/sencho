@@ -110,7 +110,7 @@ function TargetList({ targets, nodeName, targetExtra }: {
  *
  * The same state is stated once: the Answer carries the verb and the one toned
  * block, the Path names each stage, and the Evidence holds everything behind
- * them. See DESIGN.md section 1.1.
+ * them.
  *
  * `row` is the portfolio row for the same application when the caller has it;
  * it makes the Answer the application's canonical posture rather than the

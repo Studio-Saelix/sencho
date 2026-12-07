@@ -13,8 +13,8 @@ import {
  * temp dir instead of paying the schema-init + migrate*() + bcrypt.hash +
  * seed-insert cost N times. DatabaseService.getInstance() in the worker
  * opens the existing baseline; the constructor's CREATE TABLE IF NOT
- * EXISTS and idempotent migrate*() methods (per CLAUDE.md guarantee)
- * collapse to no-ops.
+ * EXISTS and idempotent migrate*() methods (each migration is idempotent
+ * by contract) collapse to no-ops.
  */
 export default async function setup(): Promise<void> {
   if (fs.existsSync(BASELINE_DIR)) {

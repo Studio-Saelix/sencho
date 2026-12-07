@@ -2,11 +2,11 @@
 # with `evidence.kind: live`.
 #
 # This is the reproducibility artifact for every non-automated claim: a
-# future engineer (or SEN-362's GA verification) can re-run the exact
-# procedure in scripts/git-attestation/README.md and compare against what is
-# recorded here. Never record raw credential-bearing output, tokens, deploy
-# keys, hostnames or URLs beyond generic fixture identities, or fleet
-# credentials: only structured pass/fail metadata and scrubbed commands.
+# future engineer can repeat the same request against the named host and
+# compare against what is recorded here. Never record raw credential-bearing
+# output, tokens, deploy keys, hostnames or URLs beyond generic fixture
+# identities, or fleet credentials: only structured pass/fail metadata and
+# scrubbed commands.
 #
 # Schema (schema: attestation-v1):
 #   id: referenced by a claim's evidence.attestation.

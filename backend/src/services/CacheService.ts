@@ -1,7 +1,7 @@
 /**
  * CacheService: a single in-process cache for the entire backend.
  *
- * Design goals (see plans/caching-strategy-audit.md for full context):
+ * Design goals:
  *   - TTL-based entries. Entries expire after a configured ms window.
  *   - Inflight deduplication: concurrent getOrFetch() calls for the same key
  *     share one in-flight Promise, preventing thundering-herd on cache miss.

@@ -2,9 +2,9 @@
  * Regression guard for the pilot-agent dispatch path in the remote-node HTTP
  * proxy.
  *
- * `docs/internal/architecture/pilot-agent.md` describes the intended routing:
- * `PilotTunnelBridge` opens a loopback HTTP server and `NodeRegistry.getProxyTarget`
- * returns that loopback URL for pilot-agent nodes. The proxy middleware must
+ * The intended routing is: `PilotTunnelBridge` opens a loopback HTTP server and
+ * `NodeRegistry.getProxyTarget` returns that loopback URL for pilot-agent
+ * nodes. The proxy middleware must
  * resolve targets via `getProxyTarget` rather than reading `node.api_url`
  * directly, otherwise pilot-agent nodes can never accept HTTP API calls
  * regardless of tunnel state.

@@ -1,8 +1,9 @@
 /**
  * Docker-backed acceptance journey for the Docker endpoint replacement, using
- * the shared Compose project from GitHub #2142 / SEN-1015: a Sencho service and
- * a LinuxServer socket proxy in one project, with the proxy carrying the host
- * Docker socket. The real helper sequence (stage, detached replace, rollback)
+ * the shared Compose project used by the Docker endpoint replacement: a
+ * Sencho service and a LinuxServer socket proxy in one project, with the proxy
+ * carrying the host Docker socket. The real helper sequence (stage, detached
+ * replace, rollback)
  * runs against a real engine, so container identities, the durable outcome and
  * a restored provider are observed rather than mocked.
  *

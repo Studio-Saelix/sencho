@@ -499,7 +499,7 @@ describe('MobileFleet bootstrap hint', () => {
 // last_successful_contact and pilot_last_seen in Unix SECONDS. The detail row
 // and the footer kicker must convert to milliseconds before subtracting them
 // from `now`; subtracting the raw seconds rendered an age in the hundreds of
-// thousands of hours (SEN-1060).
+// thousands of hours.
 describe('MobileFleet node last seen', () => {
   const recent = () => Math.floor(Date.now() / 1000) - 30;
 

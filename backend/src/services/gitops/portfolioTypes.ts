@@ -195,7 +195,7 @@ export type GitOpsPortfolioDetailResponse = {
   schemaVersion: 1;
   generatedAt: number;
   application: GitOpsPortfolioRow;
-  /** The full canonical projection for the application (the SEN-510 read shape). */
+  /** The full canonical projection for the application. */
   projection: GitOpsRevisionProjection;
   /** For a Git-managed Blueprint: the prior generations its rollback can select. */
   rollbackCandidates?: GitOpsRollbackCandidate[];
