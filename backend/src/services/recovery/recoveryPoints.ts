@@ -472,6 +472,9 @@ export class RecoveryPointStore {
       const points = db.prepare(`
         SELECT id FROM recovery_points
         WHERE repository_id = ? AND status IN ('succeeded','partial') AND snapshot_id IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM recovery_forgotten_points f WHERE f.point_id = recovery_points.id
+          )
       `).all(repositoryId) as Array<{ id: string }>;
       const insert = db.prepare(`
         INSERT INTO recovery_point_verifications (id, point_id, method, result, verified_at, operation_id)

@@ -21,6 +21,7 @@ import {
 import { pointRestoreEligibility } from '../services/recovery/pointEligibility';
 import { pointReadEligibility } from '../services/recovery/pointContents';
 import { evaluateRootCoverage } from '../services/recovery/coverage';
+import { recordRepositoryCheck } from '../services/recovery/localRepository';
 import type { IntegrityVerification, RecoveryPoint, RecoveryPointHold } from '../services/recovery/types';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -842,6 +843,18 @@ describe('verification of a retired point', () => {
     } as never);
   }
 
+  function fakeVerificationEngine(): void {
+    runnerModule.RecoveryEngineService.setEngineFactoryForTests(() => ({
+      engineId: 'fake',
+      contractVersion: 1 as const,
+      storageKinds: ['named_volume'] as const,
+      probe: async () => ({ engineId: 'fake', build: 'test', usable: true }),
+      createPoint: async () => ({ ok: false as const, errorClass: 'internal' as const }),
+      verifyPoint: async () => ({ ok: true as const, evidence: { result: 'verified' as const } }),
+      restore: async () => ({ ok: false as const, errorClass: 'internal' as const }),
+    }) as never);
+  }
+
   it('refuses a fresh verify for a point whose snapshot was forgotten', async () => {
     const { oldPoint, repositoryId, storageKey } = seedPlan();
     retire(oldPoint, repositoryId, storageKey);
@@ -871,6 +884,47 @@ describe('verification of a retired point', () => {
     const result = await verify(oldPoint.id, key);
     expect(result.replayed).toBe(true);
     expect(result.operation.id).toBe(replay.id);
+  });
+
+  it('does not append evidence to a retired point when a surviving point is verified', async () => {
+    const { oldPoint, recentPoint, repositoryId } = seedPlan();
+    const retention = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+    expect(operations.RecoveryOperationStore.getInstance().get(retention.operation.id)?.state).toBe('succeeded');
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
+
+    const store = pointsModule.RecoveryPointStore.getInstance();
+    const retiredBefore = store.listVerifications(oldPoint.id).length;
+    const survivorBefore = store.listVerifications(recentPoint.id).length;
+    await fakeDockerForDependents();
+    fakeVerificationEngine();
+
+    const verified = await verify(recentPoint.id, 'verify-survivor');
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+
+    expect(operations.RecoveryOperationStore.getInstance().get(verified.operation.id)?.state).toBe('succeeded');
+    expect(store.listVerifications(oldPoint.id)).toHaveLength(retiredBefore);
+    expect(store.listVerifications(recentPoint.id)).toHaveLength(survivorBefore + 1);
+    expect(store.latestRepositoryCheck(repositoryId)).not.toBeNull();
+  });
+
+  it('does not append evidence to a retired point on a repository check', async () => {
+    const { oldPoint, recentPoint, repositoryId } = seedPlan();
+    const retention = await admit(currentDigest());
+    await runnerModule.RecoveryEngineService.getInstance(1).whenIdleForTests();
+    expect(operations.RecoveryOperationStore.getInstance().get(retention.operation.id)?.state).toBe('succeeded');
+    expect(pointsModule.RecoveryPointStore.getInstance().isRetired(oldPoint.id)).toBe(true);
+
+    const store = pointsModule.RecoveryPointStore.getInstance();
+    const retiredBefore = store.listVerifications(oldPoint.id).length;
+    const survivorBefore = store.listVerifications(recentPoint.id).length;
+
+    const inserted = recordRepositoryCheck(repositoryId, 'engine_check_metadata', 'verified', 'op-repo-check');
+
+    expect(inserted).toBe(1);
+    expect(store.latestRepositoryCheck(repositoryId)).toMatchObject({ result: 'verified', method: 'engine_check_metadata' });
+    expect(store.listVerifications(oldPoint.id)).toHaveLength(retiredBefore);
+    expect(store.listVerifications(recentPoint.id)).toHaveLength(survivorBefore + 1);
   });
 });
 
