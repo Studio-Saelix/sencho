@@ -1,4 +1,5 @@
 import { recoveryDb } from './recoveryDb';
+import { LATEST_VERIFICATION_ALL_SQL } from './latestVerifications';
 import { pointFromRow, type RecoveryPointRow } from './recoveryPoints';
 import { RecoveryRepositoryStore } from './repositories';
 import {
@@ -100,21 +101,7 @@ function readEvidence(): EvidenceSnapshot {
     // point. The ordering matches latestVerificationFor: newest first, a
     // non-verified result wins a timestamp tie, then the lower id for a stable
     // order between two results of the same kind.
-    const verificationRows = db.prepare(`
-      SELECT id, point_id, method, result, verified_at, operation_id
-      FROM (
-        SELECT id, point_id, method, result, verified_at, operation_id,
-          ROW_NUMBER() OVER (
-            PARTITION BY point_id
-            ORDER BY verified_at DESC,
-              CASE WHEN result = 'verified' THEN 1 ELSE 0 END,
-              id
-          ) AS row_number
-        FROM recovery_point_verifications
-      )
-      WHERE row_number = 1
-      ORDER BY point_id
-    `).all() as VerificationRow[];
+    const verificationRows = db.prepare(LATEST_VERIFICATION_ALL_SQL).all() as VerificationRow[];
     // A restore intent references the point it restores and the point it takes
     // first, before the work starts. The hold rows are the canonical reference,
     // but an intent that outlived its hold is still a reference that must not be

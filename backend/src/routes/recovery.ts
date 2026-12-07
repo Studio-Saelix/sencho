@@ -28,6 +28,7 @@ import { RecoveryOperationStore } from '../services/recovery/operations';
 import { RecoveryPointStore } from '../services/recovery/recoveryPoints';
 import { RecoveryRepositoryStore } from '../services/recovery/repositories';
 import { buildRetentionPlan } from '../services/recovery/retentionPlan';
+import { getRecoveryMaintenanceStatus } from '../services/recovery/maintenanceStatus';
 import { MaintenanceRunStore } from '../services/recovery/maintenanceRuns';
 import { RestoreIntentStore } from '../services/recovery/restoreIntents';
 import { RestoreFenceStore } from '../services/recovery/restoreFence';
@@ -246,6 +247,11 @@ const verifyBody = idempotencyBody.extend({
   method: z.enum(['engine_check_metadata', 'engine_check_read_data']).optional(),
 });
 
+/** An on-demand repository-wide check, with no point to name. */
+const repositoryCheckBody = idempotencyBody.extend({
+  method: z.enum(['engine_check_metadata', 'engine_check_read_data']).optional(),
+});
+
 const restoreBody = idempotencyBody.extend({
   targetVolumeName: volumeNameField,
   /**
@@ -410,7 +416,52 @@ recoveryRouter.post('/repository', handle(async (req, res) => {
   });
 }));
 
+/**
+ * Run an on-demand check of the whole active repository, without naming a point.
+ *
+ * A repository with no points still needs to be proven before anything is
+ * captured, and a recovery point is not the subject of a repository-wide check.
+ * The check takes the repository lock, so it answers `409` while a capture,
+ * verification, restore or retention run holds it. The result is written against
+ * every point in the repository, exactly as the verify route writes it. A new
+ * request answers `202`; a replay of the same key answers `200`.
+ */
+recoveryRouter.post('/repository/check', handle(async (req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  const body = parseBody(repositoryCheckBody, req.body);
+  const method = body.method ?? 'engine_check_metadata';
+  const result = await engineService(req).admitRepositoryCheck({
+    actor: actorOf(req),
+    idempotencyKey: body.idempotencyKey,
+    requestDigest: sha256Digest(['repository_check', method]),
+    transport: req.machineAuthScope ?? 'local',
+    method,
+  });
+  res.status(result.replayed ? 200 : 202).json({ operation: result.operation });
+}));
+
 // --- Retention --------------------------------------------------------------
+
+/**
+ * The maintenance status. A read of the recovery machinery itself, so an
+ * operator can decide what to do without taking a point first: the active
+ * repository and its latest check, recent maintenance runs, every lock, and
+ * measured disk capacity.
+ *
+ * It starts no helper and runs no restic command. Capacity is cached for a
+ * minute so repeated reads do not call the daemon each time, and a failed
+ * daemon call reports `unknown` with a warning rather than failing the answer.
+ * It never prunes and never blocks a capture: a full disk is a warning here,
+ * and only a real `insufficient_space` elsewhere fails closed.
+ *
+ * `system:settings` because the answer names the repository locator and host
+ * paths.
+ */
+recoveryRouter.get('/maintenance', handle(async (req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(await getRecoveryMaintenanceStatus(req.nodeId));
+}));
 
 /**
  * The retention plan. A dry run: it reads stored point evidence, holds and
@@ -557,7 +608,7 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
       ? RecoveryPointStore.getInstance().listForStorageKey(storageKey)
         .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !retired.has(point.id))
       : [];
-    const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
+    const latestVerifications = RecoveryPointStore.getInstance().latestVerificationsForPoints(points.map((p) => p.id));
     // The listing never starts a helper, so it cannot re-read the volume's inode;
     // Docker's creation time is enough to see a volume that was deleted and
     // recreated, and its old points stop covering it at once instead of at the
@@ -566,7 +617,7 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
       storage: current,
       access: 'supported',
       points,
-      verifications,
+      verifications: latestVerifications,
       liveGenerationChanged: current !== null && !generationTokenMatchesVolume(current.generationToken, source.createdAt),
     };
     const evaluated = evaluateRootCoverage(input, now, ROOT_COVERAGE_FRESHNESS_MS);
@@ -700,13 +751,13 @@ async function listFsRootEntries(req: Request, input: {
       ? RecoveryPointStore.getInstance().listForStorageKey(identity.storageKey)
         .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !input.retired.has(point.id))
       : [];
-    const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
+    const latestVerifications = RecoveryPointStore.getInstance().latestVerificationsForPoints(points.map((p) => p.id));
     const senchoPath = entry.location?.senchoPath ?? null;
     const coverageInput: RootCoverageInput = {
       storage: identity,
       access: 'supported',
       points,
-      verifications,
+      verifications: latestVerifications,
       liveGenerationChanged: identity !== null
         && (senchoPath === null || await fsGenerationChanged(identity.generationToken, senchoPath)),
     };
@@ -840,7 +891,7 @@ recoveryRouter.get('/storage/:storageId/points', handle(async (req, res) => {
     // A point whose snapshot was forgotten is kept for audit but is no longer a
     // point anyone can restore, verify or read, so it is not listed as one.
     .filter((point) => !retired.has(point.id));
-  const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
+  const latestVerifications = RecoveryPointStore.getInstance().latestVerificationsForPoints(points.map((p) => p.id));
   res.json({
     storage: {
       id: storage.id,
@@ -851,7 +902,9 @@ recoveryRouter.get('/storage/:storageId/points', handle(async (req, res) => {
     },
     points: points.map((point) => ({
       point,
-      verifications: verifications.get(point.id) ?? [],
+      // The latest check only: the history is not needed to decide coverage, and
+      // a repository check appends a row per point on every run.
+      latestVerification: latestVerifications.get(point.id)?.[0] ?? null,
     })),
   });
 }));
@@ -1417,6 +1470,19 @@ function operationResult(operation: RecoveryOperation): unknown {
           : null,
       };
     }
+    case 'repository_check': {
+      const active = RecoveryRepositoryStore.getInstance().getActive();
+      return {
+        repository: active
+          ? {
+              id: active.id,
+              locator: active.locator,
+              fingerprint: active.repositoryFingerprint,
+              lastCheck: RecoveryPointStore.getInstance().latestRepositoryCheck(active.id),
+            }
+          : null,
+      };
+    }
     case 'retention_prune': {
       // The run's evidence lives beside the operation, so a client describes the
       // forgotten and remaining points without reading internal columns.
@@ -1437,10 +1503,11 @@ function restoreTargetOf(intent: { targetVolume: string | null; targetPaths: { h
 
 /** The access an operation's kind requires, checked against its storage. */
 async function authorizeOperation(req: Request, operation: RecoveryOperation, access: RecoveryAccess): Promise<boolean> {
-  // Repository provisioning and retention are repository-administration work:
-  // their evidence and cancellation are held to global `system:settings`, never
-  // to a stack grant or a node-scoped role.
-  if (operation.kind === 'repository_init' || operation.kind === 'retention_prune') {
+  // Repository provisioning, retention and an on-demand repository check are
+  // repository-administration work: their evidence and cancellation are held to
+  // global `system:settings`, never to a stack grant or a node-scoped role.
+  if (operation.kind === 'repository_init' || operation.kind === 'retention_prune'
+    || operation.kind === 'repository_check') {
     return authorizeStorageAccess(req, 'configure', null).allowed;
   }
   if (!operation.storageId) return authorizeStorageAccess(req, access, null).allowed;

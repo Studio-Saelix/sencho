@@ -96,6 +96,7 @@ export function buildLocalRecoveryNodeDescriptor(): RecoveryNodeDescriptor {
     storageKinds: localStorageKinds(),
     restoreScopes: ['root', 'path'],
     retentionExecute: true,
+    repositoryCheck: true,
   };
 }
 
@@ -159,7 +160,7 @@ const RESTORE_MODES: readonly RestoreMode[] = ['new_volume', 'staged_overwrite']
  */
 export function parseRecoveryNodeDescriptor(data: unknown): RecoveryNodeDescriptor | null {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
-  const { contractVersion, volumeProtection, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute } = data as Record<string, unknown>;
+  const { contractVersion, volumeProtection, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, repositoryCheck } = data as Record<string, unknown>;
   if (typeof contractVersion !== 'number' || !Number.isInteger(contractVersion) || contractVersion < 1) return null;
   if (!volumeProtection || typeof volumeProtection !== 'object') return null;
   const vp = volumeProtection as Record<string, unknown>;
@@ -179,6 +180,9 @@ export function parseRecoveryNodeDescriptor(data: unknown): RecoveryNodeDescript
   // is not a boolean is not a descriptor this build reads, rather than a
   // permissive default.
   if (retentionExecute !== undefined && typeof retentionExecute !== 'boolean') return null;
+  // Likewise an on-demand repository check. A missing field is an older node,
+  // not a node that can answer the route.
+  if (repositoryCheck !== undefined && typeof repositoryCheck !== 'boolean') return null;
   return {
     contractVersion,
     volumeProtection: reported,
@@ -187,6 +191,7 @@ export function parseRecoveryNodeDescriptor(data: unknown): RecoveryNodeDescript
     storageKinds: kinds,
     restoreScopes: scopes,
     retentionExecute: retentionExecute === true,
+    repositoryCheck: repositoryCheck === true,
   };
 }
 
@@ -261,11 +266,14 @@ export interface RemoteRecoveryRead {
   restoreScopes: RestoreScope[] | null;
   /** Whether the node advertised guarded retention execution; null when the read did not say. */
   retentionExecute: boolean | null;
+  /** Whether the node advertised an on-demand repository check; null when the read did not say. */
+  repositoryCheck: boolean | null;
 }
 
 export function resolveRemoteRecoveryRead(read: NodeProxyJsonRead): RemoteRecoveryRead {
   const unread = (status: VolumeProtectionStatus): RemoteRecoveryRead => ({
     status, restoreModes: null, pointReads: null, storageKinds: null, restoreScopes: null, retentionExecute: null,
+    repositoryCheck: null,
   });
   switch (read.kind) {
     case 'route_missing':
@@ -306,6 +314,7 @@ export function resolveRemoteRecoveryRead(read: NodeProxyJsonRead): RemoteRecove
     storageKinds: descriptor.storageKinds,
     restoreScopes: descriptor.restoreScopes,
     retentionExecute: descriptor.retentionExecute,
+    repositoryCheck: descriptor.repositoryCheck,
   };
 }
 

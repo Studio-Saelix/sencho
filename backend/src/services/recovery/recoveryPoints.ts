@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import path from 'path';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
+import { readLatestVerifications } from './latestVerifications';
 import { recoveryDb } from './recoveryDb';
 import { assertMetadataOnly, isRecoveryErrorClass, RecoveryError, redactRecoveryLogText } from './redaction';
 import { RECOVERY_POINT_SCHEMA_VERSION, VOLUME_PROTECTION_CAPABILITY_VERSION } from './types';
@@ -423,28 +424,14 @@ export class RecoveryPointStore {
     }));
   }
 
-  /** Verifications grouped by point, for a coverage read over a set of points. */
-  verificationsForPoints(pointIds: readonly string[]): Map<string, IntegrityVerification[]> {
-    const out = new Map<string, IntegrityVerification[]>();
-    if (pointIds.length === 0) return out;
-    const placeholders = pointIds.map(() => '?').join(',');
-    const rows = recoveryDb().prepare(`
-      SELECT id, point_id, method, result, verified_at, operation_id
-      FROM recovery_point_verifications WHERE point_id IN (${placeholders})
-      ORDER BY verified_at, id
-    `).all(...pointIds) as Array<{
-      id: string; point_id: string; method: IntegrityMethod; result: IntegrityResult;
-      verified_at: number; operation_id: string | null;
-    }>;
-    for (const row of rows) {
-      const list = out.get(row.point_id) ?? [];
-      list.push({
-        id: row.id, pointId: row.point_id, method: row.method, result: row.result,
-        verifiedAt: row.verified_at, operationId: row.operation_id,
-      });
-      out.set(row.point_id, list);
-    }
-    return out;
+  /**
+   * The newest verification of each point, grouped by point id. A value holds
+   * at most one row, so the coverage rule reads it exactly as it read the full
+   * history, without loading every historical row. Chunked at 500 ids for
+   * SQLite's bind limit. A point with no verification is absent.
+   */
+  latestVerificationsForPoints(pointIds: readonly string[]): Map<string, IntegrityVerification[]> {
+    return readLatestVerifications(recoveryDb(), pointIds);
   }
 
   /**

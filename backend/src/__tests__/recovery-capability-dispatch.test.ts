@@ -74,6 +74,7 @@ const descriptor = (state = 'unavailable', reason = 'engine_not_installed', cont
   storageKinds: ['named_volume'] as string[],
   restoreScopes: ['root', 'path'] as string[],
   retentionExecute: true,
+  repositoryCheck: true,
 });
 
 /** The same answer from a node that predates the restore-mode and point-read fields. */
@@ -176,6 +177,9 @@ describe('resolveRemoteVolumeProtection', () => {
       // A retention capability that is not a boolean is not a descriptor this build reads.
       { ...descriptor(), retentionExecute: 'yes' },
       { ...descriptor(), retentionExecute: 1 },
+      // The same for the on-demand repository check.
+      { ...descriptor(), repositoryCheck: 'yes' },
+      { ...descriptor(), repositoryCheck: 0 },
     ]) {
       expect(resolve({ kind: 'ok', data })).toMatchObject({ state: 'unknown', reason: 'descriptor_invalid' });
     }
@@ -189,10 +193,11 @@ describe('resolveRemoteVolumeProtection', () => {
         restoreModes: ['new_volume'],
         pointReads: [],
         // A node that predates the fields captures named volumes, restores whole points
-        // and cannot run a retention execution.
+        // and cannot run a retention execution or an on-demand repository check.
         storageKinds: ['named_volume'],
         restoreScopes: ['root'],
         retentionExecute: false,
+        repositoryCheck: false,
       });
   });
 
@@ -661,6 +666,56 @@ describe('guarded retention execution on a remote node', () => {
       .set('Authorization', authHeader)
       .set('x-node-id', String(closedNodeId))
       .send({ idempotencyKey: 'k-retention', planDigest: 'a'.repeat(64) });
+    expect(res.body.code).not.toBe('UPDATE_REQUIRED');
+    expect(res.status).not.toBe(409);
+  });
+});
+
+describe('an on-demand repository check on a remote node', () => {
+  let closedNodeId: number;
+  beforeAll(() => {
+    closedNodeId = DatabaseService.getInstance().addNode({
+      name: 'recovery-check-closed-port', type: 'remote', api_url: 'http://127.0.0.1:9', api_token: 't', compose_dir: '/srv', is_default: false,
+    });
+  });
+
+  it('advertises the check, so the field is not dead code', async () => {
+    const res = await request(app).get('/api/recovery/node').set('Authorization', authHeader);
+    expect(res.body.repositoryCheck).toBe(true);
+  });
+
+  it('maps only POST /recovery/repository/check to the repository-check requirement', async () => {
+    const { requiredRecoveryScopeFor } = await import('../proxy/remoteNodeProxy');
+    for (const path of ['/recovery/repository/check', '/recovery/repository/check/', '/RECOVERY/REPOSITORY/CHECK']) {
+      expect(requiredRecoveryScopeFor('POST', path), path).toEqual({ repositoryCheck: true });
+      for (const method of ['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE']) {
+        expect(requiredRecoveryScopeFor(method, path), `${method} ${path}`).toEqual({});
+      }
+    }
+    expect(requiredRecoveryScopeFor('POST', '/recovery/repository')).toEqual({});
+    expect(requiredRecoveryScopeFor('POST', '/recovery/repository/check/extra')).toEqual({});
+  });
+
+  it('answers 409 UPDATE_REQUIRED before forwarding to a node that does not advertise it', async () => {
+    mockRead.mockImplementation(echoing(legacyDescriptor('available', 'engine_registered')) as never);
+    const res = await request(app)
+      .post('/api/recovery/repository/check')
+      .set('Authorization', authHeader)
+      .set('x-node-id', String(closedNodeId))
+      .send({ idempotencyKey: 'k-repository-check' });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'UPDATE_REQUIRED', errorClass: 'update_required' });
+    expect(res.body.error).toMatch(/repository check/);
+    expect(mockRead.mock.calls.map(([args]) => args.path)).toEqual(['/api/recovery/node']);
+  });
+
+  it('lets the request through to a node that advertises it', async () => {
+    mockRead.mockImplementation(echoing(descriptor('available', 'engine_registered')) as never);
+    const res = await request(app)
+      .post('/api/recovery/repository/check')
+      .set('Authorization', authHeader)
+      .set('x-node-id', String(closedNodeId))
+      .send({ idempotencyKey: 'k-repository-check' });
     expect(res.body.code).not.toBe('UPDATE_REQUIRED');
     expect(res.status).not.toBe(409);
   });

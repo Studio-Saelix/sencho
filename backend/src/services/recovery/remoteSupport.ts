@@ -48,6 +48,8 @@ interface CacheEntry {
   restoreScopes: RestoreScope[] | null;
   /** Whether the node advertised guarded retention execution, or null when the read did not say. */
   retentionExecute: boolean | null;
+  /** Whether the node advertised an on-demand repository check, or null when the read did not say. */
+  repositoryCheck: boolean | null;
 }
 
 const cache = new Map<number, CacheEntry>();
@@ -83,6 +85,8 @@ export interface RecoverySupportRead {
   restoreScopes: RestoreScope[] | null;
   /** Whether the node advertised guarded retention execution, or null when the read did not say. */
   retentionExecute: boolean | null;
+  /** Whether the node advertised an on-demand repository check, or null when the read did not say. */
+  repositoryCheck: boolean | null;
   fetchedAt: number;
 }
 
@@ -106,6 +110,7 @@ export async function resolveRemoteRecoverySupport(
       storageKinds: cached.storageKinds,
       restoreScopes: cached.restoreScopes,
       retentionExecute: cached.retentionExecute,
+      repositoryCheck: cached.repositoryCheck,
       fetchedAt: at,
     };
   }
@@ -126,6 +131,7 @@ export async function resolveRemoteRecoverySupport(
   let storageKinds: StorageKind[] | null;
   let restoreScopes: RestoreScope[] | null;
   let retentionExecute: boolean | null;
+  let repositoryCheck: boolean | null;
   if (read.kind === 'ok' && echoed !== operationId) {
     // An answer to some other dispatch, or from a hop that drops the header, is
     // not evidence about this one.
@@ -139,6 +145,7 @@ export async function resolveRemoteRecoverySupport(
     storageKinds = null;
     restoreScopes = null;
     retentionExecute = null;
+    repositoryCheck = null;
   } else {
     const resolved = resolveRemoteRecoveryRead(read);
     status = normalizeRemoteStatus(resolved.status);
@@ -148,12 +155,14 @@ export async function resolveRemoteRecoverySupport(
     storageKinds = status === resolved.status ? resolved.storageKinds : null;
     restoreScopes = status === resolved.status ? resolved.restoreScopes : null;
     retentionExecute = status === resolved.status ? resolved.retentionExecute : null;
+    repositoryCheck = status === resolved.status ? resolved.repositoryCheck : null;
   }
   cache.set(nodeId, {
     expiresAt: at + RECOVERY_SUPPORT_CACHE_TTL_MS, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute,
+    repositoryCheck,
   });
   return {
-    operationId, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, fetchedAt: at,
+    operationId, status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, repositoryCheck, fetchedAt: at,
   };
 }
 
@@ -183,9 +192,9 @@ export async function preflightRecoveryRequest(
   nodeId: number,
   requiredMode?: RestoreMode,
   requiredRead?: PointReadKind,
-  requirements: { storageKind?: StorageKind; restoreScope?: RestoreScope; retentionExecute?: boolean } = {},
+  requirements: { storageKind?: StorageKind; restoreScope?: RestoreScope; retentionExecute?: boolean; repositoryCheck?: boolean } = {},
 ): Promise<RecoveryPreflight> {
-  const { status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute } = await resolveRemoteRecoverySupport(nodeId);
+  const { status, restoreModes, pointReads, storageKinds, restoreScopes, retentionExecute, repositoryCheck } = await resolveRemoteRecoverySupport(nodeId);
   if (requirements.retentionExecute === true && retentionExecute !== true && status.state !== 'unknown') {
     return {
       ok: false,
@@ -193,6 +202,15 @@ export async function preflightRecoveryRequest(
       code: 'UPDATE_REQUIRED',
       errorClass: 'update_required',
       message: 'This node needs an update before it can run a retention execution.',
+    };
+  }
+  if (requirements.repositoryCheck === true && repositoryCheck !== true && status.state !== 'unknown') {
+    return {
+      ok: false,
+      httpStatus: 409,
+      code: 'UPDATE_REQUIRED',
+      errorClass: 'update_required',
+      message: 'This node needs an update before it can run an on-demand repository check.',
     };
   }
   if (requirements.storageKind !== undefined && storageKinds !== null && !storageKinds.includes(requirements.storageKind)) {

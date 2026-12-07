@@ -18,7 +18,7 @@ import type Database from 'better-sqlite3';
  *   - a point with a hold (deploy checkpoint, policy, mobility, drain, last
  *     known good, operator, restore intent) cannot be deleted.
  */
-export const RECOVERY_SCHEMA_VERSION = 5;
+export const RECOVERY_SCHEMA_VERSION = 6;
 export const RECOVERY_SCHEMA_STATE_KEY = 'recovery_schema_version';
 /** Stable authority id for every storage and repository record this instance owns. */
 export const RECOVERY_AUTHORITY_STATE_KEY = 'recovery_authority_id';
@@ -110,15 +110,16 @@ export const OPERATION_CARRIED_COLUMNS = [
 ] as const;
 
 /**
- * The live operation row. v5 adds `retention_prune`, and a CHECK cannot be
- * altered, so the kind list is the one field the rebuild exists for.
+ * The live operation row. v5 adds `retention_prune` and v6 adds
+ * `repository_check`; a CHECK cannot be altered, so the kind list is the one
+ * field each rebuild exists for.
  */
 function operationsSql(table: string): string {
   return `
 CREATE TABLE IF NOT EXISTS ${table} (
   id TEXT PRIMARY KEY,
   idempotency_key TEXT NOT NULL UNIQUE,
-  kind TEXT NOT NULL CHECK (kind IN ('create_point','verify_point','restore','repository_init','retention_prune')),
+  kind TEXT NOT NULL CHECK (kind IN ('create_point','verify_point','restore','repository_init','retention_prune','repository_check')),
   storage_id TEXT NULL,
   point_id TEXT NULL,
   actor TEXT NOT NULL,
@@ -501,6 +502,22 @@ export function applyRecoverySchema(db: Database.Database): RecoverySchemaOutcom
           createSql: maintenanceRunsSql('recovery_maintenance_runs_v5b'),
           carriedColumns: MAINTENANCE_RUN_CARRIED_COLUMNS,
           after: '',
+        });
+        db.exec('PRAGMA legacy_alter_table = OFF');
+      }
+
+      // v6: the operation kind list gains `repository_check`, the on-demand
+      // repository-wide check. It follows the merged v5 steps above; a table
+      // rebuilt by v5 already accepts it, and a v5 table is rebuilt here. Every
+      // column is carried, `completed_at` included.
+      if (!definitionHas(db, 'recovery_operations', 'repository_check')) {
+        db.exec('PRAGMA legacy_alter_table = ON');
+        rebuildTable(db, {
+          table: 'recovery_operations',
+          newTable: 'recovery_operations_v6',
+          createSql: operationsSql('recovery_operations_v6'),
+          carriedColumns: OPERATION_CARRIED_COLUMNS,
+          after: OPERATION_INDEXES,
         });
         db.exec('PRAGMA legacy_alter_table = OFF');
       }

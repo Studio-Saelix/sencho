@@ -611,13 +611,13 @@ A recovery request for a remote node runs on that node. The control instance for
 
 A role assigned on the node itself covers every volume on that node, including a volume shared by several stacks and a volume no stack declares, whether the request runs on that node directly or is relayed by the control instance. A role assigned on a single stack covers only a volume that stack alone uses, and only when the request runs on that node directly: a stack-scoped grant is refused over a relay, so give the operator a node-wide grant to use recovery on a remote node.
 
-A node that predates host directory points, path restores or guarded retention execution is refused a directory capture, a path restore or a retention execution by the control instance, with `409 UPDATE_REQUIRED`, before the request reaches it, over the direct connection and over a Pilot tunnel alike. Every other call on a directory is addressed by a storage, point or restore id such a node cannot hold.
+A node that predates host directory points, path restores, guarded retention execution or an on-demand repository check is refused a directory capture, a path restore, a retention execution or a repository check by the control instance, with `409 UPDATE_REQUIRED`, before the request reaches it, over the direct connection and over a Pilot tunnel alike. Every other call on a directory is addressed by a storage, point or restore id such a node cannot hold.
 
 Reading points requires read access to the stacks that use the volume or directory. Capturing and restoring require edit access to those stacks. Provisioning or replacing the repository, and releasing the repository lock, are administrator actions.
 
 ## The HTTP surface
 
-Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview and the retention execution need a Full Admin token because they read system settings. The `POST` calls (repository, capture, verify, restore, overwrite, cancel, resolve, retention execution, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, repository, and retention execution calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
+Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview, the maintenance status, and the retention execution need a Full Admin token because they read system settings. The `POST` calls (repository, repository check, capture, verify, restore, overwrite, cancel, resolve, retention execution, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, repository, repository check, and retention execution calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
 
 ### Read this node's recovery status
 
@@ -639,7 +639,7 @@ curl https://your-sencho-instance:1852/api/recovery/node \
 }
 ```
 
-The descriptor also lists `restoreModes`, `pointReads`, `storageKinds` (`named_volume`, and `bind_root` for a node that protects directories) and `restoreScopes` (`root`, and `path` for a node that restores one path). A node that predates a list is read as what it can do: `["named_volume"]` and `["root"]`.
+The descriptor also lists `restoreModes`, `pointReads`, `storageKinds` (`named_volume`, and `bind_root` for a node that protects directories), `restoreScopes` (`root`, and `path` for a node that restores one path), `retentionExecute` and `repositoryCheck`. A node that predates a list is read as what it can do: `["named_volume"]` and `["root"]`; a node that predates either boolean is read as `false` for it.
 
 `state` is `available`, `unavailable`, `update_required`, or `unknown`. An `unavailable` node names why: `engine_not_installed`, `schema_newer_than_build`, `recovery_store_unavailable`, `engine_starting`, `helper_unavailable`, `repository_not_initialized`, `repository_unavailable`, or `repository_key_unavailable`. `operationId` echoes the dispatch id when a control instance relays the read, and is null for a direct call.
 
@@ -736,22 +736,20 @@ curl https://your-sencho-instance:1852/api/recovery/storage/d0b4e4c2-6a2e-4d31-9
         "startedAt": 1761900000000,
         "completedAt": 1761900004821
       },
-      "verifications": [
-        {
-          "id": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
-          "pointId": "5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44",
-          "method": "engine_check_metadata",
-          "result": "verified",
-          "verifiedAt": 1761900005120,
-          "operationId": "8f5f0a52-3a3e-4d78-9d55-5db0fbf0f0c7"
-        }
-      ]
+      "latestVerification": {
+        "id": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "pointId": "5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44",
+        "method": "engine_check_metadata",
+        "result": "verified",
+        "verifiedAt": 1761900005120,
+        "operationId": "8f5f0a52-3a3e-4d78-9d55-5db0fbf0f0c7"
+      }
     }
   ]
 }
 ```
 
-`storage.generation` changes when the volume is recreated. Points keep the generation they captured, which is how an older point stops counting against newer bytes.
+`storage.generation` changes when the volume is recreated. Points keep the generation they captured, which is how an older point stops counting against newer bytes. Each point carries `latestVerification`, the newest check or `null` when it has none, chosen by newest time, then a non-verified result, then the lower id. The full history is not returned: a repository-wide check appends a row for every point, so a list of a thousand points would otherwise grow with every check. A point created after the repository's last check has no row and stays unverified.
 
 ### Preview the retention plan
 
@@ -778,6 +776,55 @@ curl -X POST https://your-sencho-instance:1852/api/recovery/retention/execute \
 The run takes the repository lock and one lock for every storage with a removal, re-evaluates the plan under them, and refuses with `409 precondition_failed` and `reason: "plan_changed"` when any decision moved since the preview. Otherwise it forgets only the approved snapshots, then prunes, and answers `202` with the operation and the run's evidence: `planDigest`, `storageKeys` and `expectedSnapshots`. Replaying the same key answers `200` with the same operation.
 
 A forget that leaves approved snapshots in place ends `partial` and does not prune. A forget interrupted after it removed some snapshots still lists the repository first, so those points are marked forgotten. An interrupted prune ends `cancelled`, because the approved removals are done and a prune is idempotent; a real prune error after a complete forget ends `failed` and leaves the forgotten points marked forgotten. An interrupted run whose repository state cannot be proven ends `completion_unknown` and keeps its repository lock stale for review. See [Growth and retention](#growth-and-retention).
+
+### Read the maintenance status
+
+```bash
+curl https://your-sencho-instance:1852/api/recovery/maintenance \
+  -H "Authorization: Bearer $SENCHO_TOKEN"
+```
+
+The answer is a read of the recovery machinery, not of a point, and it starts no helper and runs no restic command. It carries:
+
+- `repository`: id, locator, generation, fingerprint, secret state, health and reason, failure domain with the same-host warning, the latest repository-wide check, and a missing-secondary-copy warning while every repository is a same-host Docker volume.
+- `maintenanceRuns`: the ten most recent guarded retention runs, with forget and prune states, forgotten and remaining counts, error class and timestamps.
+- `locks`: every storage and repository lock with its scope, resource key, owning operation and kind, `leaseExpiresAt` and `staleSince`. A lock whose lease expired while its process is still alive is flagged `needsReview` with `reviewReason: "lease_expired"`; a stale lock is flagged with `"stale"`.
+- `capacity`: the Docker root filesystem's measured used, total and percent, and the repository volume's size from `docker system df`. It is cached for a minute so repeated reads do not call the daemon each time. A daemon call that fails reports `status: "unknown"` with a warning rather than failing the whole answer. At or above 85% used the Docker root carries a warning. This read never prunes and never blocks a capture; only a real `insufficient_space` elsewhere fails closed.
+
+The route needs a Full Admin token because it names the repository locator and host paths. It answers the same over a direct connection, a remote node and a Pilot tunnel.
+
+### Check the repository on demand
+
+A verification checks the repository but names a point. An empty repository still needs to be proven before anything is captured, so the repository can be checked directly:
+
+```bash
+curl -X POST https://your-sencho-instance:1852/api/recovery/repository/check \
+  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"idempotencyKey":"check-repository-2026-12-06","method":"engine_check_metadata"}'
+```
+
+`method` is `engine_check_metadata` (the default) or `engine_check_read_data`, which also reads every pack file back. The check takes the repository lock, so it answers `409 lock_held` while a capture, verification, restore or retention run holds it, and an idempotency key refused that way can be sent again once the lock is gone. It works on a repository with no points. Its result is recorded against every point in the repository, exactly as a verification is; a check that finds damage ends the operation `failed` with `integrity_mismatch`, and a check that cannot run ends `failed` with its class. A new request answers `202`; a replay of the same key answers `200`.
+
+Schema v6 adds `repository_check` to the operation kinds. The migration rebuilds the operations table the same way v5 added `retention_prune`, keeping every row. A node that predates the route does not advertise `repositoryCheck`, so a control instance answers it `409 UPDATE_REQUIRED` instead of a bare `404`.
+
+### Run the recovery benchmark
+
+A reproducible script measures the repository read paths at 10, 100 and 1,000 points. It creates a temporary SQLite database through the real recovery schema, seeds several storages with 120 verifications per point (one per repository check), holds and a last-good root, and prints JSON with the query plans, database and WAL sizes, latest-evidence read times against the old unbounded read, transaction p50/p95 and the retention plan build time.
+
+It also reports the bound directly: the latest read returns one row per point, while the old path returns one row per point per check. Beside that it prints the serialized `GET /api/recovery/storage/{storageId}/points` payload bytes for the `latestVerification` shape and the old `verifications` shape, and a heap delta for each read. Run with `--expose-gc` for a forced collection; without it the heap figure is labeled rough.
+
+```bash
+cd backend
+node --expose-gc -r ts-node/register/transpile-only scripts/recovery-benchmark.ts
+# With the helper image available:
+SENCHO_RECOVERY_HELPER_IMAGE=localhost/sencho-recovery-helper:sen-i1 \
+  node --expose-gc -r ts-node/register/transpile-only scripts/recovery-benchmark.ts
+```
+
+With Docker and a pinned `SENCHO_RECOVERY_HELPER_IMAGE`, it runs a real forget/prune in the helper image and samples its peak CPU and memory. The helper image is distroless and has no shell, `df` or `du`, and the host user cannot read its `/proc/<pid>/root`, so the peak tmpfs figure is reported as `null` with that reason; peak memory includes the tmpfs charge. Without Docker or the image it says so and skips that part, naming the reason. It is for a person and for review evidence, not a CI gate.
+
+The benchmark's `newRouteTransportParity` section records both new routes over a direct call, a direct proxy and a Pilot tunnel; the maintenance and repository-check route suites exercise the same three transports. `GET /api/recovery/maintenance` has no capability field yet, so an older node answers a bare `404` over a proxy; adding a maintenance-status gate is left to the next remote-parity slice. The repository check is already gated by `repositoryCheck`.
 
 ### Browse a point's contents
 

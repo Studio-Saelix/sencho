@@ -451,6 +451,14 @@ export class RecoveryOperationStore {
     return row ? toLock(row) : null;
   }
 
+  /** Every held lock, for a maintenance read that reports them all. */
+  listLocks(): RecoveryLock[] {
+    const rows = recoveryDb().prepare(
+      'SELECT * FROM recovery_locks ORDER BY scope, resource_key',
+    ).all() as LockRow[];
+    return rows.map(toLock);
+  }
+
   /**
    * Release a stale lock after someone has reviewed the interrupted operation.
    * A live lock is never released here: its owner releases it by finishing.
@@ -494,7 +502,7 @@ export class RecoveryOperationStore {
           SELECT id FROM recovery_operations
           WHERE kind = 'repository_init'
              OR (? IS NOT NULL AND recovery_locks.resource_key = ?
-                 AND kind IN ('create_point','verify_point','restore'))
+                 AND kind IN ('create_point','verify_point','restore','repository_check'))
         )
     `).run(activeId, activeId).changes;
   }

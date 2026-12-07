@@ -1677,9 +1677,10 @@ export function requiredPointReadFor(method: string, path: string): PointReadKin
 export function requiredRecoveryScopeFor(
   method: string,
   path: string,
-): { storageKind?: StorageKind; restoreScope?: RestoreScope; retentionExecute?: boolean } {
+): { storageKind?: StorageKind; restoreScope?: RestoreScope; retentionExecute?: boolean; repositoryCheck?: boolean } {
   if (method.toUpperCase() !== 'POST') return {};
   if (/^\/recovery\/retention\/execute\/?(?:\?|$)/i.test(path)) return { retentionExecute: true };
+  if (/^\/recovery\/repository\/check\/?(?:\?|$)/i.test(path)) return { repositoryCheck: true };
   if (/^\/recovery\/storage\/roots\/points\/?(?:\?|$)/i.test(path)) return { storageKind: 'bind_root' };
   if (/^\/recovery\/points\/[^/]+\/restore\/path\/?(?:\?|$)/i.test(path)) return { restoreScope: 'path' };
   return {};
