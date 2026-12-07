@@ -3,13 +3,13 @@ import { LATEST_VERIFICATION_ALL_SQL } from './latestVerifications';
 import { pointFromRow, type RecoveryPointRow } from './recoveryPoints';
 import { RecoveryRepositoryStore } from './repositories';
 import {
-  DEFAULT_RETENTION_POLICY,
   evaluateRetentionPlan,
   type RetentionStorageEvidence,
   type RetentionPlan,
   type RetentionPointEvidence,
   type RetentionPolicy,
 } from './retention';
+import { RetentionSettingsStore } from './retentionSettings';
 import type {
   IntegrityMethod,
   IntegrityResult,
@@ -198,10 +198,12 @@ export function buildRetentionPlan(input: {
   policy?: Readonly<RetentionPolicy>;
 } = {}): RetentionPlan {
   const { activeRepositoryId, storages } = readEvidence();
+  // The stored policy is the one source of truth: a preview, a manual run and
+  // the scheduler all build their plan through here, so they cannot disagree.
   return evaluateRetentionPlan({
     now: input.now ?? Date.now(),
     activeRepositoryId,
     storages,
-    policy: input.policy ?? DEFAULT_RETENTION_POLICY,
+    policy: input.policy ?? RetentionSettingsStore.getInstance().policy(),
   });
 }

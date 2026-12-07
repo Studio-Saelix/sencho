@@ -2380,7 +2380,7 @@ components:
 
     RecoveryMaintenanceStatus:
       type: object
-      required: [repository, missingSecondaryCopy, maintenanceRuns, locks, capacity, warnings]
+      required: [repository, missingSecondaryCopy, maintenanceRuns, locks, capacity, schedule, warnings]
       description: |
         The recovery machinery's own state. Reading it starts no helper and runs no
         restic command. Capacity is cached for a minute; a failed daemon call reports
@@ -2465,9 +2465,141 @@ components:
                 sizeBytes: { type: ["integer", "null"] }
                 warning: { type: ["string", "null"] }
             warning: { type: ["string", "null"] }
+        schedule:
+          type: object
+          required: [enabled, cron, nextRun, lastSlot, lastRunAt, lastOutcome, lastMessage, policyVersion]
+          description: |
+            The retention schedule. Off by default; the cron is read in UTC. A missed
+            window is reported once and skipped, never replayed. `lastSlot` is the most
+            recent occurrence the scheduler handled, so a restart does not run it again.
+          properties:
+            enabled: { type: boolean }
+            cron: { type: string }
+            nextRun:
+              type: ["integer", "null"]
+              description: The next occurrence strictly after this read, in epoch milliseconds (UTC).
+            lastSlot:
+              type: ["integer", "null"]
+              description: The most recent occurrence the scheduler handled, in epoch milliseconds (UTC).
+            lastRunAt: { type: ["integer", "null"] }
+            lastOutcome:
+              type: ["string", "null"]
+              enum: [succeeded, partial, failed, cancelled, completion_unknown, nothing_to_do, already_running, missed_window, null]
+            lastMessage: { type: ["string", "null"] }
+            policyVersion:
+              type: integer
+              description: The effective retention policy version the stored settings carry.
         warnings:
           type: array
           items: { type: string }
+
+    RecoveryRetentionSettings:
+      type: object
+      description: |
+        The effective retention policy and schedule. This store is separate from the
+        Compose rollback settings `recovery_retention_days` and
+        `recovery_max_generations`: it neither reads nor writes them. The schedule is
+        off by default and its cron is read in UTC.
+      required: [enabled, cron, capacityWarnPercent, policy, updatedAt, updatedBy, bounds, version]
+      properties:
+        enabled: { type: boolean }
+        cron: { type: string, example: "0 3 * * *" }
+        capacityWarnPercent: { type: integer, minimum: 1, maximum: 100 }
+        policy:
+          $ref: "#/components/schemas/RecoveryRetentionPolicySettings"
+        updatedAt:
+          type: ["integer", "null"]
+          description: Null when no row has ever been written; the defaults are in force.
+        updatedBy: { type: ["string", "null"] }
+        bounds:
+          $ref: "#/components/schemas/RecoveryRetentionSettingsBounds"
+        version:
+          type: integer
+          description: The row version (its updated time), or 0 when no row exists.
+
+    RecoveryRetentionPolicySettings:
+      type: object
+      required: [version, pathPoints, rootPoints]
+      properties:
+        version: { type: integer, enum: [1] }
+        pathPoints:
+          $ref: "#/components/schemas/RecoveryRetentionRuleSettings"
+        rootPoints:
+          $ref: "#/components/schemas/RecoveryRetentionRuleSettings"
+
+    RecoveryRetentionRuleSettings:
+      type: object
+      required: [maxAgeDays, maxCount]
+      properties:
+        maxAgeDays: { type: integer, minimum: 1, maximum: 3650 }
+        maxCount: { type: integer, minimum: 1, maximum: 10000 }
+
+    RecoveryRetentionSettingsBounds:
+      type: object
+      required: [capacityWarnPercent, cron, pathPoints, rootPoints]
+      properties:
+        capacityWarnPercent:
+          type: object
+          required: [min, max]
+          properties:
+            min: { type: integer, enum: [1] }
+            max: { type: integer, enum: [100] }
+        cron:
+          type: object
+          required: [fields, timezone]
+          properties:
+            fields: { type: integer, enum: [5] }
+            timezone: { type: string, enum: [UTC] }
+        pathPoints:
+          $ref: "#/components/schemas/RecoveryRetentionRuleBounds"
+        rootPoints:
+          $ref: "#/components/schemas/RecoveryRetentionRuleBounds"
+
+    RecoveryRetentionRuleBounds:
+      type: object
+      required: [maxAgeDays, maxCount]
+      properties:
+        maxAgeDays:
+          type: object
+          required: [min, max]
+          properties:
+            min: { type: integer, enum: [1] }
+            max: { type: integer, enum: [3650] }
+        maxCount:
+          type: object
+          required: [min, max]
+          properties:
+            min: { type: integer, enum: [1] }
+            max: { type: integer, enum: [10000] }
+
+    RecoveryRetentionSettingsUpdate:
+      type: object
+      description: |
+        A partial update. Only the named fields move; unknown fields are refused with
+        `400 invalid_request`. The nested policy may be partial too.
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean }
+        cron:
+          type: string
+          description: A five-field cron expression, read in UTC.
+        capacityWarnPercent: { type: integer, minimum: 1, maximum: 100 }
+        policy:
+          type: object
+          additionalProperties: false
+          properties:
+            version: { type: integer, enum: [1] }
+            pathPoints:
+              $ref: "#/components/schemas/RecoveryRetentionRuleUpdate"
+            rootPoints:
+              $ref: "#/components/schemas/RecoveryRetentionRuleUpdate"
+
+    RecoveryRetentionRuleUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        maxAgeDays: { type: integer, minimum: 1, maximum: 3650 }
+        maxCount: { type: integer, minimum: 1, maximum: 10000 }
 
     RecoveryMaintenanceRun:
       type: object
@@ -6993,6 +7125,14 @@ paths:
                       omits the field is read as `false`, and a control instance answers
                       `POST /api/recovery/repository/check` for it with `409 update_required`
                       instead of a bare `404`.
+                  maintenanceApi:
+                    type: boolean
+                    description: |
+                      Whether this node serves the maintenance status and the retention
+                      settings store. A node that omits the field is read as `false`, and a
+                      control instance answers `GET /api/recovery/maintenance`,
+                      `GET /api/recovery/settings` and `PUT /api/recovery/settings` for it
+                      with `409 update_required` instead of a bare `404`.
                   restoreScopes:
                     type: array
                     description: |
@@ -7205,6 +7345,78 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/RecoveryForbidden"
+        "500":
+          $ref: "#/components/responses/RecoveryInternalError"
+
+  /api/recovery/settings:
+    get:
+      operationId: getRecoveryRetentionSettings
+      tags: [Recovery]
+      summary: Read the retention policy and schedule
+      description: |
+        Returns the effective retention policy and schedule, their bounds and the row
+        version. This store is separate from the Compose rollback settings
+        `recovery_retention_days` and `recovery_max_generations`: it neither reads nor
+        writes them. A first read returns the locked defaults without writing a row:
+        retention is off, the cron is `0 3 * * *` read in UTC, the capacity warning
+        threshold is 85%, path points are kept 14 days and capped at 100, and root
+        points 30 days and capped at 10. Requires permission to change system settings.
+      parameters:
+        - $ref: "#/components/parameters/nodeId"
+      responses:
+        "200":
+          description: The effective settings, their bounds and the row version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryRetentionSettings"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/RecoveryForbidden"
+        "409":
+          $ref: "#/components/responses/RecoveryConflict"
+        "500":
+          $ref: "#/components/responses/RecoveryInternalError"
+    put:
+      operationId: putRecoveryRetentionSettings
+      tags: [Recovery]
+      summary: Change the retention policy or schedule
+      description: |
+        Applies a partial update to the effective retention policy and schedule,
+        validates the merged values, writes one row with the caller and the update time,
+        and returns the new effective settings, their bounds and the row version. The
+        cron must have five fields and parse; the warn percent is an integer 1-100; ages
+        are integers 1-3650 days; counts are integers 1-10000. Unknown fields and
+        out-of-bounds values answer `400`. Repeating an identical PUT leaves the row and
+        its version unchanged. The schedule stays off until `enabled` is true.
+
+        This store is separate from the Compose rollback settings
+        `recovery_retention_days` and `recovery_max_generations`: it neither reads nor
+        writes them. Requires permission to change system settings.
+      parameters:
+        - $ref: "#/components/parameters/nodeId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecoveryRetentionSettingsUpdate"
+      responses:
+        "200":
+          description: The effective settings after the update.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryRetentionSettings"
+        "400":
+          $ref: "#/components/responses/RecoveryBadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/RecoveryForbidden"
+        "409":
+          $ref: "#/components/responses/RecoveryConflict"
         "500":
           $ref: "#/components/responses/RecoveryInternalError"
 

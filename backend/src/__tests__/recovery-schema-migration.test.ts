@@ -20,7 +20,8 @@ const RECOVERY_TABLES = [
   'recovery_locks', 'recovery_operations', 'recovery_point_verifications', 'recovery_point_holds',
   'recovery_points', 'recovery_repositories', 'recovery_storage_dependents', 'recovery_storage_identities',
   'recovery_restore_intents', 'recovery_repository_checks', 'recovery_restore_fence_members',
-  'recovery_maintenance_runs', 'recovery_forgotten_points',
+  'recovery_maintenance_runs', 'recovery_forgotten_points', 'recovery_retention_settings',
+  'recovery_scheduler_state',
 ];
 
 let tmpDir: string;
@@ -372,6 +373,39 @@ describe('applyRecoverySchema', () => {
         (id, idempotency_key, kind, actor, transport, state, process_epoch, created_at, updated_at)
       VALUES ('op2', 'k2', 'repository_check', 'admin', 'local', 'queued', 'e', 1, 1)
     `).run()).not.toThrow();
+    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: RECOVERY_SCHEMA_VERSION });
+  });
+
+  it('upgrades a v6 database in place: the settings and scheduler tables, every row kept', () => {
+    const db = freshDb();
+    applyRecoverySchema(db);
+    // Recreate v6's shape: it has neither of the v7 tables.
+    db.exec('DROP TABLE recovery_retention_settings');
+    db.exec('DROP TABLE recovery_scheduler_state');
+    db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)').run(RECOVERY_SCHEMA_STATE_KEY, '6');
+    db.exec(`
+      INSERT INTO recovery_storage_identities
+        (id, authority_id, owner_node_key, kind, locator, storage_key, generation, generation_token, state, first_seen_at, last_seen_at)
+        VALUES ('s1', 'a', 'docker-engine:a', 'named_volume', 'data', 'k', 1, 't', 'current', 1, 1);
+      INSERT INTO recovery_repositories (id, authority_id, owner_node_key, kind, locator, failure_domain, created_at)
+        VALUES ('r1', 'a', 'docker-engine:a', 'local_volume', 'repo', 'same_failure_domain', 1);
+      INSERT INTO recovery_operations
+        (id, idempotency_key, kind, actor, transport, state, process_epoch, created_at, updated_at)
+        VALUES ('op1', 'k1', 'repository_check', 'admin', 'local', 'succeeded', 'e', 1, 2);
+    `);
+
+    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: RECOVERY_SCHEMA_VERSION });
+    expect(tables(db)).toEqual(expect.arrayContaining(['recovery_retention_settings', 'recovery_scheduler_state']));
+    expect(db.prepare("SELECT id, kind FROM recovery_operations WHERE id = 'op1'").get())
+      .toEqual({ id: 'op1', kind: 'repository_check' });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM recovery_retention_settings').get()).toEqual({ n: 0 });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM recovery_scheduler_state').get()).toEqual({ n: 0 });
+    // One row only.
+    expect(() => db.prepare(`
+      INSERT INTO recovery_retention_settings
+        (id, enabled, cron, capacity_warn_percent, policy_json, updated_at, updated_by)
+      VALUES (2, 0, '0 3 * * *', 85, '{}', 1, 'admin')
+    `).run()).toThrow();
     expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: RECOVERY_SCHEMA_VERSION });
   });
 
