@@ -568,6 +568,26 @@ If a triggered update never resolves once the underlying cause above is fixed, c
 
 ---
 
+## Remote response could not be read safely
+
+**Symptom:** An image update recheck or detail view, a single-stack update, or a bulk stack action on a remote node fails with `502` and "The remote response could not be read safely. Try again."
+
+**Cause:** Sencho reads these replies in full and strips host paths and credentials before showing them. It refuses a reply it cannot do that to: one that is not JSON, is malformed, uses an encoding Sencho cannot decode, is larger than 1 MiB, or has a body that does not finish arriving within 30 seconds. For example, a proxy or load balancer in front of the remote node can replace the JSON body with an HTML error page.
+
+**Fix:** The `502` means the hub could not read the answer. A stack update or bulk action may already have run on the remote node, so check the stack's state there before running it again. A recheck or detail view is safe to retry. If it repeats, open the remote node's Sencho API URL through the same path the hub uses and confirm it returns JSON, then check any reverse proxy in front of it for timeouts and error pages.
+
+---
+
+## The Updates hero says "status unknown"
+
+**Symptom:** After **Recheck**, the readiness hero shows **Next check status unknown** and the board says "The last image update check did not report a result, so its status is unknown. Recheck again to confirm."
+
+**Cause:** The scan did not settle within 5 minutes, the node list changed while Sencho was waiting, or the scan status could not be read.
+
+**Fix:** Click **Recheck** again. If it repeats, confirm every node is online and its registries are reachable. See [When a Recheck does not finish](/features/auto-update-policies#when-a-recheck-does-not-finish).
+
+---
+
 ## "Check for updates" shows rate-limit error
 
 **Symptom:** Clicking "Check for updates" shows a toast error about waiting before checking again.

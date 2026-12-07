@@ -258,6 +258,10 @@ Bearer tokens grant full control over the remote Sencho instance. Treat them lik
 - Tokens are **encrypted at rest** in the local SQLite database.
 - Tokens cannot be used to open interactive terminals (Host Console or container exec). Interactive shell access requires a signed-in browser session. From the control plane you can open Host Console on a compatible Distributed API Proxy remote; Pilot Agent remotes do not offer Host Console.
 
+### Remote replies are cleaned at the hub
+
+Reasons a remote node reports (a refused update, a failed check, a container refusal, a scheduled run's error) can quote a path or credential from that node's host. The control instance cleans these once, where the reply arrives: paths under common system, home, and data directories, UNC shares, `file://` URLs, Windows paths, and `../` escapes become `[path]`, and recognizable credentials are redacted before the reason reaches the Updates view, Fleet, notifications, or run history. For image update checks, stack updates, and bulk stack actions, the control instance answers `502` when it cannot read the reply safely. See [Remote node messages are cleaned at the hub](/features/auto-update-policies#remote-node-messages-are-cleaned-at-the-hub).
+
 ### Transport encryption
 
 Sencho delegates transport encryption to your infrastructure rather than implementing TLS at the application layer. This is the same approach used by other self-hosted tools; it avoids certificate management burden while letting you use the encryption layer that best fits your environment.
