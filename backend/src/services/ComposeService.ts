@@ -164,6 +164,15 @@ export class ComposeDownFailedError extends Error {
   }
 }
 
+/** A teardown refused because its Compose project is claimed by another stack. */
+export class ComposeProjectClaimError extends Error {
+  readonly code = 'project_claim_conflict' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ComposeProjectClaimError';
+  }
+}
+
 export interface DownStackOptions {
   removeVolumes?: boolean;
   /**
@@ -4295,6 +4304,15 @@ export class ComposeService {
         throw this.teardownSnapshotRefusal(stackName, 'The model could not be rendered.');
       }
       const project = this.verifiedTeardownProject(stackName, result.rendered);
+      // A project name claimed twice would make Compose stop the project's
+      // containers wherever they run, including a copied stack's live original.
+      // Refuse before anything is stopped.
+      const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(stackName, project);
+      if (!claim.safe) {
+        throw new ComposeProjectClaimError(
+          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; fix the cause and try again.`,
+        );
+      }
       const snapshot = await this.materializeTeardownSnapshot(result.rendered);
       try {
         const args = ['compose', '-f', snapshot.file, '-p', project, 'down'];

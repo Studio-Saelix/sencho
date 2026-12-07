@@ -101,10 +101,10 @@ describe('DELETE /api/stacks/:name?pruneVolumes=true', () => {
     vi.restoreAllMocks();
   });
 
-  function render(volumeNames: string[]) {
+  function render(stackName: string, volumeNames: string[]) {
     vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
       rendered: JSON.stringify({
-        name: 'repomount',
+        name: stackName,
         services: { web: { image: 'alpine:3.20' } },
         volumes: Object.fromEntries(volumeNames.map((name, i) => [`v${i}`, { name }])),
       }),
@@ -116,7 +116,7 @@ describe('DELETE /api/stacks/:name?pruneVolumes=true', () => {
 
   it('refuses with 423 and removes neither the stack nor its volumes when it declares the repository volume', async () => {
     const dir = writeStack('repomount');
-    render([REPOSITORY_VOLUME]);
+    render('repomount', [REPOSITORY_VOLUME]);
 
     const res = await request(app).delete('/api/stacks/repomount?pruneVolumes=true').set('Cookie', cookie);
 
@@ -128,7 +128,7 @@ describe('DELETE /api/stacks/:name?pruneVolumes=true', () => {
 
   it('deletes the same stack when volumes are not pruned', async () => {
     const dir = writeStack('repomount-noprune');
-    render([REPOSITORY_VOLUME]);
+    render('repomount-noprune', [REPOSITORY_VOLUME]);
 
     const res = await request(app).delete('/api/stacks/repomount-noprune').set('Cookie', cookie);
 
@@ -166,7 +166,7 @@ describe('DELETE /api/stacks/:name?pruneVolumes=true', () => {
 
   it('still prunes the volumes of an ordinary stack', async () => {
     const dir = writeStack('ordinary');
-    render(['ordinary_data']);
+    render('ordinary', ['ordinary_data']);
 
     const res = await request(app).delete('/api/stacks/ordinary?pruneVolumes=true').set('Cookie', cookie);
 

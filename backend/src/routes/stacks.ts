@@ -1675,6 +1675,10 @@ stacksRouter.delete('/:stackName', async (req: Request, res: Response) => {
       res.status(423).json({ error: result.error, code: SECRET_VOLUME_PROTECTED_CODE });
       return;
     }
+    if (result.code === 'project_claim_conflict') {
+      res.status(409).json({ error: result.error, code: 'project_claim_conflict' });
+      return;
+    }
     if (result.code === 'compose_inputs_refused') {
       res.status(409).json({ error: result.error, code: COMPOSE_INPUTS_REFUSED_CODE });
       return;

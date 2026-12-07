@@ -230,6 +230,29 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     down.mockRestore();
   });
 
+  it('refuses a delete when the Compose project is claimed by another stack', async () => {
+    const { ComposeService, ComposeProjectClaimError } = await import('../services/ComposeService');
+    const stackName = 'copied-stack';
+    const dir = path.join(process.env.COMPOSE_DIR!, stackName);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'compose.yaml'), 'name: shared\nservices:\n  web:\n    image: nginx\n');
+    vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(
+      new ComposeProjectClaimError('Sencho cannot take "copied-stack" down because the Compose project is claimed by more than one stack. Nothing was stopped.'),
+    );
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE,
+      stackName,
+      pruneVolumes: true,
+      actor: 'tester',
+    });
+
+    expect(result).toMatchObject({ ok: false, code: 'project_claim_conflict' });
+    expect((result as { error: string }).error).toContain('Nothing was stopped');
+    expect(fs.existsSync(path.join(dir, 'compose.yaml'))).toBe(true);
+    expect(db().hasBlockingDeletionIntent(NODE, stackName)).toBe(false);
+  });
+
   it('keeps the stack when the node refuses to remove a recovery repository volume with it', async () => {
     const { ComposeService } = await import('../services/ComposeService');
     const { RecoveryVolumeProtectedError } = await import('../helpers/recoveryVolumeGuard');

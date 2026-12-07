@@ -13,7 +13,7 @@ import {
   DatabaseService,
   type StackUpdateCleanupPendingRow,
 } from './DatabaseService';
-import { ComposeDownFailedError, ComposeService } from './ComposeService';
+import { ComposeDownFailedError, ComposeProjectClaimError, ComposeService } from './ComposeService';
 import DockerController from './DockerController';
 import { FileSystemService } from './FileSystemService';
 import { GitProjectManifestService } from './GitProjectManifestService';
@@ -71,7 +71,7 @@ export type DeleteDeployedStackResult =
   | { ok: true; status: 'deleted' | 'already_absent' }
   | {
       ok: false;
-      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'volume_cleanup_failed' | 'data_restore' | 'failed';
+      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'volume_cleanup_failed' | 'project_claim_conflict' | 'data_restore' | 'failed';
       error: string;
       existingAction?: string;
     };
@@ -356,6 +356,10 @@ export class DeployedStackDeletionService {
         // Compose ran and did not finish. Containers or volumes may still be in
         // place, so volume pruning and file removal must not continue as if the
         // teardown succeeded. The prepared intent stays retryable.
+        if (downErr instanceof ComposeProjectClaimError) {
+          db.updateCleanupPendingStatus(intentId, 'cancelled');
+          return { ok: false, code: 'project_claim_conflict', error: downErr.message };
+        }
         if (downErr instanceof ComposeDownFailedError) {
           // This attempt is over and nothing was removed. A tombstone left
           // prepared would block every later create; the stack's files also
