@@ -96,7 +96,12 @@ vi.mock('util', () => ({
 }));
 
 import Docker from 'dockerode';
-import DockerController, { selectMainWebPort, parseExitCode, isContainerFailed } from '../services/DockerController';
+import DockerController, {
+  PruneOwnershipUnknownError,
+  selectMainWebPort,
+  parseExitCode,
+  isContainerFailed,
+} from '../services/DockerController';
 import { PrunePlanStaleError } from '../services/prunePlan';
 import { errorMessageForLog } from '../utils/safeLog';
 import { CacheService } from '../services/CacheService';
@@ -4515,5 +4520,51 @@ describe('DockerController - prune eligibility follows the requested stack list'
       expect.objectContaining({ status: 'skipped', reason: 'No longer a managed volume' }),
     ]);
     expect(removed).toEqual([]);
+  });
+});
+
+describe('DockerController - prune plan with an unreadable stack', () => {
+  function stubStackFiles() {
+    allStacksRef.current = [...allStacksRef.current, 'broken'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/requested/')) {
+        return 'name: requested\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/')) {
+        // Invalid YAML: the stack's Compose identity cannot be read.
+        return 'services: [';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+  }
+
+  it('refuses a managed-scope plan and names the unreadable stack', async () => {
+    stubStackFiles();
+
+    const error = await DockerController.getInstance(1)
+      .buildPrunePlan(['volumes'], 'managed', ['requested', 'broken'], 1)
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(PruneOwnershipUnknownError);
+    expect((error as PruneOwnershipUnknownError).stacks).toEqual(['broken']);
+    expect((error as Error).message).toContain('broken');
+  });
+
+  it('builds the all-scope plan even when another stack cannot be read', async () => {
+    stubStackFiles();
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [{
+      Name: 'requested_data',
+      CreatedAt: '2026-01-01T00:00:00Z',
+      Labels: { 'com.docker.compose.project': 'requested' },
+    }] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'requested_data', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+
+    const plan = await DockerController.getInstance(1)
+      .buildPrunePlan(['volumes'], 'all', ['requested', 'broken'], 1);
+
+    expect(plan.items.map((item) => item.id)).toEqual(['requested_data']);
   });
 });

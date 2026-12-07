@@ -176,6 +176,25 @@ describe('Prune plan routes', () => {
     expect(res.body.reclaimableBytes).toBe(42);
   });
 
+  it('names the unreadable stack instead of returning a generic failure', async () => {
+    stubFsStacks();
+    const { PruneOwnershipUnknownError } = await import('../services/DockerController');
+    vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+      buildPrunePlan: vi.fn().mockRejectedValue(new PruneOwnershipUnknownError(['broken-stack'])),
+    } as unknown as ReturnType<typeof DockerController.getInstance>);
+
+    const res = await request(app)
+      .post('/api/system/prune/plan')
+      .set('Authorization', authHeader)
+      .send({ target: 'volumes', scope: 'managed' });
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('PRUNE_OWNERSHIP_UNKNOWN');
+    expect(res.body.stacks).toEqual(['broken-stack']);
+    expect(res.body.error).toContain('broken-stack');
+    expect(res.body.error).not.toBe('Failed to build prune plan');
+  });
+
   it('POST /api/system/prune/system with a matching fingerprint executes the plan', async () => {
     stubFsStacks();
     const plan = samplePlan('fp-ok');
