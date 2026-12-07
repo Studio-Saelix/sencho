@@ -211,8 +211,7 @@ describe('a stack deletion racing a guarded retention run', () => {
     expect(store.getLock('storage', staleStorage.storageKey)?.staleSince).not.toBeNull();
   });
 
-  it('keeps the rows when a ready commit crashes, and a retry clears them without touching the locks', async () => {
-    const repositoryId = seedRepository();
+  it('keeps the rows when a ready commit crashes, and a retry clears them without touching the locks', async () => {    const repositoryId = seedRepository();
     const shared = seedStorage('race_retry', [
       { stackName: 'race-retry-a', serviceName: null },
       { stackName: 'race-retry-b', serviceName: null },
@@ -245,6 +244,39 @@ describe('a stack deletion racing a guarded retention run', () => {
     expect(storageIdentity.StorageIdentityStore.getInstance().listDependents(shared.storageKey)).toEqual([
       { stackName: 'race-retry-b', serviceName: null },
     ]);
+    expect(recoveryPoints.RecoveryPointStore.getInstance().listForStorageKey(shared.storageKey).map((point) => point.id).sort())
+      .toEqual([seeded.held, seeded.lastGood, seeded.ordinary].sort());
+    expect(lockRows()).toEqual(locksBefore);
+    expect(operations.RecoveryOperationStore.getInstance().getLock('repository', repositoryId))
+      .toMatchObject({ ownerOperationId: retentionOperationId, staleSince: null });
+  });
+
+  it('returns db_failed when the dependent-row delete throws, rolling the transaction back', async () => {
+    const repositoryId = seedRepository();
+    const shared = seedStorage('race_throwing', [
+      { stackName: 'race-throwing-a', serviceName: null },
+      { stackName: 'race-throwing-b', serviceName: null },
+    ]);
+    const seeded = seedPoints(shared.id, repositoryId, Date.now());
+    const retentionOperationId = lockForRetention(repositoryId, shared.storageKey);
+    const locksBefore = lockRows();
+    const identities = storageIdentity.StorageIdentityStore.getInstance();
+    const dependentsBefore = identities.listDependents(shared.storageKey);
+
+    seedStackDir('race-throwing-a');
+    await stubDeletion();
+    const remove = vi.spyOn(identities, 'removeDependentsForStack').mockImplementation(() => {
+      throw new Error('dependent store unavailable');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE, stackName: 'race-throwing-a', pruneVolumes: false, actor: 'tester',
+    });
+
+    expect(result).toMatchObject({ ok: false, code: 'db_failed' });
+    expect(remove).toHaveBeenCalledWith('race-throwing-a');
+    expect(identities.listDependents(shared.storageKey)).toEqual(dependentsBefore);
     expect(recoveryPoints.RecoveryPointStore.getInstance().listForStorageKey(shared.storageKey).map((point) => point.id).sort())
       .toEqual([seeded.held, seeded.lastGood, seeded.ordinary].sort());
     expect(lockRows()).toEqual(locksBefore);

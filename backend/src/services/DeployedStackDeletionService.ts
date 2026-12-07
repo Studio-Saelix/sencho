@@ -504,50 +504,62 @@ export class DeployedStackDeletionService {
    */
   private commitDeletionReady(intentId: string, nodeId: number, stackName: string): boolean {
     const db = DatabaseService.getInstance();
-    return db.getDb().transaction(() => {
-      if (!db.commitStackDeletionReadyTransaction(intentId, nodeId, stackName)) return false;
-      // The stack is gone from disk and Compose is down by now, so its recorded
-      // dependencies are stale. Forget only this stack's rows: a shared volume
-      // keeps every other stack's dependents. A failure rolls the whole ready
-      // transaction back, so the deletion is never half applied. A node whose
-      // recovery schema is not current has no readable dependent rows to clear,
-      // and every recovery store already refuses work there.
-      if (db.getRecoverySchemaOutcome().kind === 'current') {
-        StorageIdentityStore.getInstance().removeDependentsForStack(stackName);
-      }
-      const app = GitOpsStore.getInstance().getLiveDirectApplication(stackName);
-      if (!app) return true;
-      const tx = GitOpsTransitions.getInstance();
-      const envelope = {
-        operationId: intentId,
-        actor: 'system:stack-deletion',
-        trigger: 'delete',
-        at: Date.now(),
-      };
-      // The files are already gone by the time this runs, and the startup
-      // reconciler loops over every prepared intent. A rejected tombstone must
-      // fail this one deletion, not throw an opaque driver error out of a
-      // deletion that already succeeded on disk, and not abandon the intents
-      // that follow it.
-      try {
-        for (const target of GitOpsStore.getInstance().listTargets(app.id)) {
-          if (target.target_status !== 'active') continue;
-          tx.targetTombstoned(app.id, target.node_id, envelope);
+    try {
+      return db.getDb().transaction(() => {
+        if (!db.commitStackDeletionReadyTransaction(intentId, nodeId, stackName)) return false;
+        // The stack is gone from disk and Compose is down by now, so its recorded
+        // dependencies are stale. Forget only this stack's rows: a shared volume
+        // keeps every other stack's dependents. A failure rolls the whole ready
+        // transaction back, so the deletion is never half applied. A node whose
+        // recovery schema is not current has no readable dependent rows to clear,
+        // and every recovery store already refuses work there.
+        if (db.getRecoverySchemaOutcome().kind === 'current') {
+          StorageIdentityStore.getInstance().removeDependentsForStack(stackName);
         }
-        tx.applicationTombstoned(app.id, 'deleted', envelope);
-      } catch (error) {
-        console.error(
-          '[GitOps] Could not retire the application for deleted stack %s (application %s):',
-          sanitizeForLog(stackName), app.id,
-          error instanceof Error ? error.stack ?? error.message : String(error),
-        );
-        return false;
-      }
-      // A create that never settled leaves a checkpoint whose application is
-      // now gone; drop it so boot recovery does not retry it for ever.
-      GitOpsStore.getInstance().deleteCreateCheckpoint(app.id);
-      return true;
-    })();
+        const app = GitOpsStore.getInstance().getLiveDirectApplication(stackName);
+        if (!app) return true;
+        const tx = GitOpsTransitions.getInstance();
+        const envelope = {
+          operationId: intentId,
+          actor: 'system:stack-deletion',
+          trigger: 'delete',
+          at: Date.now(),
+        };
+        // The files are already gone by the time this runs, and the startup
+        // reconciler loops over every prepared intent. A rejected tombstone must
+        // fail this one deletion, not throw an opaque driver error out of a
+        // deletion that already succeeded on disk, and not abandon the intents
+        // that follow it.
+        try {
+          for (const target of GitOpsStore.getInstance().listTargets(app.id)) {
+            if (target.target_status !== 'active') continue;
+            tx.targetTombstoned(app.id, target.node_id, envelope);
+          }
+          tx.applicationTombstoned(app.id, 'deleted', envelope);
+        } catch (error) {
+          console.error(
+            '[GitOps] Could not retire the application for deleted stack %s (application %s):',
+            sanitizeForLog(stackName), app.id,
+            error instanceof Error ? error.stack ?? error.message : String(error),
+          );
+          return false;
+        }
+        // A create that never settled leaves a checkpoint whose application is
+        // now gone; drop it so boot recovery does not retry it for ever.
+        GitOpsStore.getInstance().deleteCreateCheckpoint(app.id);
+        return true;
+      })();
+    } catch (error) {
+      // A driver or store failure rolls the transaction back. Report the
+      // structured deletion result rather than letting the rejection escape the
+      // route, which awaits this call without a local catch.
+      console.error(
+        '[DeployedStackDeletion] Ready transaction failed for %s:',
+        sanitizeForLog(stackName),
+        errorMessageForLog(error),
+      );
+      return false;
+    }
   }
 
   private async finalizeLogicalDeletion(
