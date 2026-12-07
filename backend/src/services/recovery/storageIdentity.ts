@@ -232,6 +232,18 @@ export class StorageIdentityStore {
     return rows.map((r) => ({ stackName: r.stack_name, serviceName: r.service_name === '' ? null : r.service_name }));
   }
 
+  /**
+   * Forget every recorded dependency of a stack that no longer exists. A shared
+   * storage keeps its other stacks' rows: only `stack_name = ?` is deleted. The
+   * points, holds, identities and restore intents are evidence and stay.
+   */
+  removeDependentsForStack(stackName: string): number {
+    const result = recoveryDb()
+      .prepare('DELETE FROM recovery_storage_dependents WHERE stack_name = ?')
+      .run(stackName);
+    return Number(result.changes);
+  }
+
   private replaceDependents(storageKey: string, dependents: readonly StorageDependent[], now: number): void {
     const db = recoveryDb();
     db.prepare('DELETE FROM recovery_storage_dependents WHERE storage_key = ?').run(storageKey);

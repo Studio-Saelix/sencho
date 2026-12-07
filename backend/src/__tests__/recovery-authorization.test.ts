@@ -361,3 +361,68 @@ describe('authorizePointContentRead', () => {
     });
   }
 });
+
+describe('detached storage that once held points', () => {
+  let detachedKey: string;
+  let staleDependentKey: string;
+  let deletedOnlyUserId: number;
+
+  beforeAll(async () => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const db = DatabaseService.getInstance();
+    const store = identities.StorageIdentityStore.getInstance();
+    detachedKey = store.observe({
+      ownerNodeKey: ENGINE, kind: 'named_volume', locator: 'detached_with_points', generationToken: 't',
+      dependents: [],
+    }).storageKey;
+    staleDependentKey = store.observe({
+      ownerNodeKey: ENGINE, kind: 'named_volume', locator: 'stale_dependent', generationToken: 't',
+      dependents: [{ stackName: 'deleted-stack', serviceName: 'app' }],
+    }).storageKey;
+    deletedOnlyUserId = db.addUser({ username: 'deleted-stack-operator', password_hash: 'x', role: 'viewer' });
+    db.addRoleAssignment({
+      user_id: deletedOnlyUserId, role: 'node-admin', resource_type: 'stack', resource_id: 'deleted-stack', node_id: nodeId,
+    });
+  });
+
+  it('requires global system:settings for read, protect and restore', () => {
+    for (const access of ['read', 'protect', 'restore'] as const) {
+      const target = { storageKey: detachedKey, liveDependents: [], hasHistoricalPoints: true };
+      expect(auth.authorizeStorageAccess(req({ role: 'viewer', userId: 994 }), access, target).allowed, access).toBe(false);
+      expect(auth.authorizeStorageAccess(req({ role: 'viewer', userId: nodeOperatorId }), access, target).allowed, access).toBe(false);
+      expect(auth.authorizeStorageAccess(req({ role: 'viewer', userId: nodeAdminId }), access, target).allowed, access).toBe(false);
+      expect(auth.authorizeStorageAccess(req({ role: 'admin', userId: 995 }), access, target).allowed, access).toBe(true);
+    }
+  });
+
+  it('does not let a recorded row for a stack that no longer exists widen the check', () => {
+    const verdict = auth.authorizeStorageAccess(
+      req({ role: 'viewer', userId: deletedOnlyUserId }), 'protect',
+      {
+        storageKey: staleDependentKey,
+        liveDependents: [],
+        knownStackNames: ['photos'],
+      },
+    );
+    expect(verdict).toMatchObject({ allowed: false, checkedStacks: [], deniedStacks: [] });
+  });
+
+  it('keeps node-wide stack access for a live unowned volume that never held a point', () => {
+    for (const access of ['read', 'protect', 'restore'] as const) {
+      const target = { storageKey: orphanKey, liveDependents: [], hasHistoricalPoints: false };
+      expect(auth.authorizeStorageAccess(
+        req({ role: 'viewer', userId: nodeOperatorId }), access, target,
+      ).allowed, access).toBe(true);
+    }
+  });
+
+  for (const machine of [undefined, 'node_proxy', 'pilot_tunnel'] as const) {
+    it(`holds detached storage with points to global settings over ${machine ?? 'local'}`, () => {
+      const target = { storageKey: detachedKey, liveDependents: [], hasHistoricalPoints: true };
+      const evidence = { stackName: 'photos', actions: new Set<PermissionAction>(['stack:read', 'stack:edit']) };
+      const relayed = req({ role: 'viewer', machine, evidence });
+      expect(auth.authorizeStorageAccess(relayed, 'restore', target).allowed).toBe(false);
+      expect(auth.authorizeStorageAccess(req({ role: 'admin', machine }), 'restore', target).allowed).toBe(true);
+    });
+  }
+});
