@@ -46,6 +46,33 @@ const ERROR_BRACKET_RE = /\[\s*(error|err|fatal|crit|critical|panic)\s*\]/i;
 const ERROR_KEYWORD_RE = /(?:\s|^)(error|err|fatal|crit|critical|panic)(?:\s|:|\(|\[|$)/i;
 const EXCEPTION_RE = /Exception:/i;
 
+// Un-prefixed error shapes frequently written to stderr by runtimes and
+// package managers. These run after the explicit keyword tiers so a line that
+// announces its own level still wins, and they stay anchored to the start of
+// the message so an informational sentence that merely mentions an error type
+// ("retrying after TypeError: ...") is not promoted to ERROR.
+const PYTHON_TRACEBACK_RE = /^\s*Traceback \(most recent call last\):/;
+const PYTHON_FRAME_RE = /^\s*File ".+", line \d+/;
+const RUNTIME_ERROR_RE = /^\s*(?:Uncaught\s+)?(?:[A-Z][A-Za-z0-9_.]*(?:Error|Exception)|Error):\s/;
+const STACK_FRAME_RE = /^\s+at\s+.+:\d+(?::\d+)?\)?\s*$/;
+const UNHANDLED_REJECTION_RE = /UnhandledPromiseRejection|Unhandled promise rejection|Unhandled 'error' event/i;
+const NPM_ERROR_RE = /\bnpm ERR!/;
+const SEGFAULT_RE = /Segmentation fault|\bSIGSEGV\b/;
+const FATAL_ERRNO_RE = /^\s*fatal(?:\s+error)?:.*\berrno\b/i;
+
+function matchesUnprefixedError(message: string): boolean {
+  return (
+    PYTHON_TRACEBACK_RE.test(message) ||
+    PYTHON_FRAME_RE.test(message) ||
+    RUNTIME_ERROR_RE.test(message) ||
+    STACK_FRAME_RE.test(message) ||
+    UNHANDLED_REJECTION_RE.test(message) ||
+    NPM_ERROR_RE.test(message) ||
+    SEGFAULT_RE.test(message) ||
+    FATAL_ERRNO_RE.test(message)
+  );
+}
+
 /**
  * Strip the Docker Compose stack prefix and trailing replica suffix from a
  * container name so the UI shows the clean service name.
@@ -82,15 +109,20 @@ export function parseLogTimestamp(line: string): { timestampMs: number; cleanMes
 }
 
 /**
- * Three-tier regex classification to detect the log level from a message.
+ * Tiered regex classification to detect the log level from a message.
  *
  * Priority order:
- *   1. Explicit INFO/DEBUG/TRACE keywords (overrides the STDERR default)
+ *   1. Explicit INFO/DEBUG/TRACE keywords (overrides any stream default)
  *   2. WARN keywords
- *   3. ERROR/FATAL/CRIT/PANIC keywords or `Exception:` pattern
- *   4. Fallback: STDERR -> ERROR, STDOUT -> INFO
+ *   3. ERROR/FATAL/CRIT/PANIC keywords, `Exception:`, and un-prefixed runtime
+ *      error shapes (Python/Node tracebacks, `npm ERR!`, segfaults)
+ *   4. Fallback: INFO for both streams
+ *
+ * STDERR is not treated as an error by default: plenty of tools write
+ * informational output to stderr (PruneMate's per-minute heartbeat is one),
+ * so only recognizable error content should raise the level.
  */
-export function detectLogLevel(message: string, source: LogStreamSource): 'INFO' | 'WARN' | 'ERROR' {
+export function detectLogLevel(message: string, _source: LogStreamSource): 'INFO' | 'WARN' | 'ERROR' {
   // Tier 1: INFO/DEBUG/TRACE (overrides STDERR default)
   if (INFO_STRUCTURED_RE.test(message) || INFO_BRACKET_RE.test(message) || INFO_KEYWORD_RE.test(message)) {
     return 'INFO';
@@ -100,11 +132,18 @@ export function detectLogLevel(message: string, source: LogStreamSource): 'INFO'
     return 'WARN';
   }
   // Tier 3: ERROR
-  if (ERROR_STRUCTURED_RE.test(message) || ERROR_BRACKET_RE.test(message) || ERROR_KEYWORD_RE.test(message) || EXCEPTION_RE.test(message)) {
+  if (
+    ERROR_STRUCTURED_RE.test(message) ||
+    ERROR_BRACKET_RE.test(message) ||
+    ERROR_KEYWORD_RE.test(message) ||
+    EXCEPTION_RE.test(message) ||
+    matchesUnprefixedError(message)
+  ) {
     return 'ERROR';
   }
-  // Tier 4: Fallback based on stream source
-  return source === 'STDERR' ? 'ERROR' : 'INFO';
+  // Tier 4: INFO for both streams. The residue after the explicit tiers above
+  // is informational; the stream alone is not evidence of a failure.
+  return 'INFO';
 }
 
 /** Strip non-printable control characters from TTY container log output. */
