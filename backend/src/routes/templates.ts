@@ -301,7 +301,11 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
             // volumes.
             if (!isRecoveryVolumeProtectedError(volumeErr) && !isSecretVolumeProtectedError(volumeErr)) throw volumeErr;
             console.error('[Templates] Rollback of %s keeps its volumes: %s', sanitizeForLog(stackName), sanitizeForLog(volumeErr.message));
-            await compose.downStack(stackName);
+            // This request just created the stack and Compose may reject the
+            // file the deploy failed on. Nothing was started, so the rollback
+            // may take it down from the authored invocation when no model can
+            // be rendered. Stack deletion always requires the verified snapshot.
+            await compose.downStack(stackName, { allowUnverifiedRender: true });
           }
         } catch (downErr) {
           if (downErr instanceof ComposeExpansionRefusal) {

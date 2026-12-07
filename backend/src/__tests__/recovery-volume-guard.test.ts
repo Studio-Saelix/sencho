@@ -142,7 +142,7 @@ describe('DELETE /api/stacks/:name?pruneVolumes=true', () => {
   ] as const;
 
   for (const [label, result] of unreadable) {
-    it(`refuses the prune when ${label}, and deletes the same stack without it`, async () => {
+    it(`refuses the prune when ${label}, and refuses the same stack without it too`, async () => {
       const dir = writeStack('unreadable');
       vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({ ...result });
 
@@ -152,9 +152,13 @@ describe('DELETE /api/stacks/:name?pruneVolumes=true', () => {
       expect(dockerSpawn).not.toHaveBeenCalled();
       expect(fs.existsSync(path.join(dir, 'compose.yaml'))).toBe(true);
 
+      // Without a rendered model there is no project or volume set to verify,
+      // so the teardown refuses before stopping anything, with or without prune.
       const deleted = await request(app).delete('/api/stacks/unreadable').set('Cookie', cookie);
-      expect(deleted.status).toBe(200);
-      expect(fs.existsSync(dir)).toBe(false);
+      expect(deleted.status).toBe(500);
+      expect(deleted.body.error).toMatch(/could not verify the Compose model/i);
+      expect(dockerSpawn).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(dir, 'compose.yaml'))).toBe(true);
     });
   }
 

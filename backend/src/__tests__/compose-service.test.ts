@@ -3345,6 +3345,7 @@ describe('ComposeService - a volume removal that would delete the recovery repos
     ['the render is not JSON', { rendered: 'not json', stderr: '', code: 0, timedOut: false }],
     ['the render is JSON that is not a model (null)', { rendered: 'null', stderr: '', code: 0, timedOut: false }],
     ['the render is JSON that is not a model (an array)', { rendered: '[]', stderr: '', code: 0, timedOut: false }],
+    ['the render states a volume set that is not a map', { rendered: '{"name":"my-stack","services":{},"volumes":[]}', stderr: '', code: 0, timedOut: false }],
   ] as const;
 
   for (const [label, result] of unfinished) {
@@ -3363,16 +3364,17 @@ describe('ComposeService - a volume removal that would delete the recovery repos
     });
   }
 
-  it('still takes a stack that cannot be rendered down, without removing volumes', async () => {
+  it('still takes a stack that cannot be rendered down without volumes through runDown, while downStack refuses before stopping anything', async () => {
     setupAutoCloseSpawn();
     const svc = ComposeService.getInstance(1);
     vi.spyOn(svc, 'renderConfig').mockResolvedValue({ rendered: null, stderr: 'required variable is missing', code: 15, timedOut: false });
 
-    await svc.downStack('my-stack');
     await svc.runDown('my-stack');
+    await expect(svc.downStack('my-stack')).rejects.toBeInstanceOf(ComposeDownFailedError);
 
-    expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down', '--remove-orphans'], expect.any(Object));
     expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down'], expect.any(Object));
+    // The refused down ran no Compose process at all.
+    expect(mockSpawn.mock.calls.filter(([, args]) => (args as string[]).includes('down'))).toHaveLength(1);
   });
 
   it('does not swallow a data restore fence refusal of a teardown, and starts no down', async () => {
@@ -3394,7 +3396,15 @@ describe('ComposeService - a volume removal that would delete the recovery repos
     await svc.downStack('my-stack', { removeVolumes: false });
 
     expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down'], expect.any(Object));
-    expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'down', '--remove-orphans'], expect.any(Object));
+    const downSnapshotCalls = mockSpawn.mock.calls
+      .map((call) => call[1] as string[])
+      .filter((args) => args[0] === 'compose' && args.includes('-f') && args.includes('down'));
+    expect(downSnapshotCalls).toHaveLength(2);
+    for (const args of downSnapshotCalls) {
+      expect(args).not.toContain('--volumes');
+      expect(args).toContain('--remove-orphans');
+      expect(args[args.indexOf('-p') + 1]).toBe('my-stack');
+    }
   });
 
   it('runs the authored down invocation instead of a normalised snapshot', async () => {
@@ -3420,11 +3430,13 @@ describe('ComposeService - a volume removal that would delete the recovery repos
 
     await svc.downStack('my-stack', { removeVolumes: true });
 
-    expect(mockSpawn).toHaveBeenCalledWith(
-      'docker',
-      ['compose', 'down', '--volumes', '--remove-orphans'],
-      expect.any(Object),
-    );
+    const args = mockSpawn.mock.calls.at(-1)?.[1] as string[];
+    expect(args.slice(0, 2)).toEqual(['compose', '-f']);
+    expect(args).toContain('--volumes');
+    expect(args).toContain('--remove-orphans');
+    expect(args[args.indexOf('-p') + 1]).toBe('my-stack');
+    // The snapshot lives outside the stack directory it verifies.
+    expect(args[args.indexOf('-f') + 1].startsWith('/test/compose/my-stack/')).toBe(false);
   });
 });
 
@@ -3476,6 +3488,8 @@ describe('ComposeService - runDown', () => {
 // ── downStack ──────────────────────────────────────────────────────────
 
 describe('ComposeService - downStack', () => {
+  const snapshotDownArgs = (): string[] => mockSpawn.mock.calls.at(-1)?.[1] as string[];
+
   it('runs docker compose down with volumes and remove-orphans when removeVolumes is true', async () => {
     setupAutoCloseSpawn();
 
@@ -3483,37 +3497,87 @@ describe('ComposeService - downStack', () => {
     stubRenderedVolumes(svc, ['my-stack_data']);
     await svc.downStack('my-stack', { removeVolumes: true });
 
-    expect(mockSpawn).toHaveBeenCalledWith(
-      'docker',
-      ['compose', 'down', '--volumes', '--remove-orphans'],
-      expect.any(Object)
-    );
+    const args = snapshotDownArgs();
+    expect(args.slice(0, 2)).toEqual(['compose', '-f']);
+    expect(args).toContain('--volumes');
+    expect(args).toContain('--remove-orphans');
+    expect(args[args.indexOf('-p') + 1]).toBe('my-stack');
   });
 
   it('runs docker compose down without --volumes when removeVolumes is false', async () => {
     setupAutoCloseSpawn();
 
     const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
     await svc.downStack('my-stack', { removeVolumes: false });
 
-    expect(mockSpawn).toHaveBeenCalledWith(
-      'docker',
-      ['compose', 'down', '--remove-orphans'],
-      expect.any(Object)
-    );
+    const args = snapshotDownArgs();
+    expect(args.slice(0, 2)).toEqual(['compose', '-f']);
+    expect(args).not.toContain('--volumes');
+    expect(args).toContain('--remove-orphans');
+    expect(args[args.indexOf('-p') + 1]).toBe('my-stack');
   });
 
   it('defaults to no --volumes when options are omitted (safe default)', async () => {
     setupAutoCloseSpawn();
 
     const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
     await svc.downStack('my-stack');
 
-    expect(mockSpawn).toHaveBeenCalledWith(
-      'docker',
-      ['compose', 'down', '--remove-orphans'],
-      expect.any(Object)
+    const args = snapshotDownArgs();
+    expect(args.slice(0, 2)).toEqual(['compose', '-f']);
+    expect(args).not.toContain('--volumes');
+    expect(args).toContain('--remove-orphans');
+  });
+
+  it('writes the snapshot under Sencho data with owner-only permissions and removes it after the down', async () => {
+    setupAutoCloseSpawn();
+
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+    await svc.downStack('my-stack', { removeVolumes: true });
+
+    expect(mockPromisesMkdtemp).toHaveBeenCalledWith(expect.stringMatching(/sencho-teardown-$/));
+    expect(mockPromisesWriteFile).toHaveBeenCalledWith(
+      expect.stringMatching(/compose\.snapshot\.yaml$/),
+      expect.any(String),
+      expect.objectContaining({ mode: 0o600, flag: 'wx' }),
     );
+    expect(mockPromisesRm).toHaveBeenCalledWith(
+      expect.stringMatching(/sencho-digest-pins-XXXX$/),
+      expect.objectContaining({ recursive: true, force: true }),
+    );
+  });
+
+  it('pins the normalized project name and writes the rendered model into the snapshot', async () => {
+    setupAutoCloseSpawn();
+    const svc = ComposeService.getInstance(1);
+    const rendered = JSON.stringify({
+      name: 'My.Stack',
+      services: { web: { image: 'alpine:3.20' } },
+      volumes: { data: { name: 'my-stack_data' } },
+    });
+    vi.spyOn(svc, 'renderConfig').mockResolvedValue({ rendered, stderr: '', code: 0, timedOut: false });
+
+    await svc.downStack('my-stack', { removeVolumes: true });
+
+    const args = snapshotDownArgs();
+    expect(args[args.indexOf('-p') + 1]).toBe('mystack');
+    expect(mockPromisesWriteFile).toHaveBeenCalledWith(expect.any(String), rendered, expect.any(Object));
+  });
+
+  it('removes the snapshot even when the down fails', async () => {
+    mockSpawn.mockImplementation(() => {
+      const proc = createMockProcess();
+      Promise.resolve().then(() => proc.emit('close', 1));
+      return proc;
+    });
+
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+    await expect(svc.downStack('my-stack')).rejects.toBeInstanceOf(ComposeDownFailedError);
+    expect(mockPromisesRm).toHaveBeenCalled();
   });
 
   it('reports a failed teardown instead of swallowing it', async () => {
@@ -3524,7 +3588,22 @@ describe('ComposeService - downStack', () => {
     });
 
     const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
     await expect(svc.downStack('my-stack')).rejects.toBeInstanceOf(ComposeDownFailedError);
+  });
+
+  it('refuses before stopping anything when the model names no usable project', async () => {
+    setupAutoCloseSpawn();
+    const svc = ComposeService.getInstance(1);
+    vi.spyOn(svc, 'renderConfig').mockResolvedValue({
+      rendered: JSON.stringify({ name: '---', services: {} }),
+      stderr: '',
+      code: 0,
+      timedOut: false,
+    });
+
+    await expect(svc.downStack('my-stack', { removeVolumes: true })).rejects.toBeInstanceOf(ComposeDownFailedError);
+    expect(mockSpawn).not.toHaveBeenCalled();
   });
 });
 
@@ -4230,10 +4309,12 @@ describe('ComposeService - a refused stack is never reported as torn down or sto
   });
 
   it('downStack reports an ordinary teardown failure instead of swallowing it', async () => {
-    mockSpawn.mockImplementationOnce(() => { throw new Error('spawn docker ENOENT'); });
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+    mockSpawn.mockImplementation(() => { throw new Error('spawn docker ENOENT'); });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    await expect(ComposeService.getInstance(1).downStack('my-stack')).rejects.toBeInstanceOf(ComposeDownFailedError);
+    await expect(svc.downStack('my-stack')).rejects.toBeInstanceOf(ComposeDownFailedError);
     expect(warn.mock.calls.some((call) => call.map(String).join(' ').includes('Some containers or volumes may still be in place'))).toBe(true);
     warn.mockRestore();
   });
