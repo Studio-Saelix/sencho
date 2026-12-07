@@ -8,8 +8,11 @@ import {
   RepositoryProvisioner,
   type RepositoryOpenResult,
   checkRepository,
+  forgetSnapshots,
   generationOfLocator,
+  listSnapshotIds,
   ownerNodeKeyFor,
+  pruneRepository,
   readRepositoryConfig,
   recordRepositoryCheck,
   unlockRepository,
@@ -19,9 +22,15 @@ import {
   helperImageCanBePulled, inspectHelperImage, pullHelperImage, resolveHelperImageRef, type HelperImageState,
 } from './restic/helperImage';
 import { RESTIC_ENGINE_ID, ResticEngine } from './restic/ResticEngine';
-import { RecoveryOperationStore } from './operations';
+import { RecoveryOperationStore, LOCK_LEASE_TTL_MS } from './operations';
 import { RecoveryPointStore } from './recoveryPoints';
 import { pointRestoreEligibility } from './pointEligibility';
+import { buildRetentionPlan } from './retentionPlan';
+import type { RetentionPlan } from './retention';
+import {
+  MaintenanceRunStore,
+  type ExpectedSnapshot,
+} from './maintenanceRuns';
 import { RecoveryRepositoryStore } from './repositories';
 import { classifyRecoveryError, RecoveryError } from './redaction';
 import { getRecoveryAuthorityId } from './recoveryDb';
@@ -70,7 +79,10 @@ import {
   POINT_BROWSE_PAGE_SIZE,
   POINT_READ_CONCURRENCY,
   acquirePointReadSlot,
+  activeReadCount,
+  beginRepositoryMaintenance,
   describePointReadEvidence,
+  endRepositoryMaintenance,
   pointReadEligibility,
   skippedInDirectory,
 } from './pointContents';
@@ -158,6 +170,19 @@ export interface AdmissionResult {
   replayed: boolean;
   /** The restore intent an overwrite created, so a client can resolve it later. */
   intentId?: string;
+}
+
+/** What a retention execution answer reports about the run it admitted or replayed. */
+export interface RetentionMaintenanceSummary {
+  planDigest: string;
+  storageKeys: string[];
+  expectedSnapshots: ExpectedSnapshot[];
+}
+
+export interface RetentionAdmissionResult {
+  operation: RecoveryOperation;
+  replayed: boolean;
+  maintenance: RetentionMaintenanceSummary;
 }
 
 /** A regular file with a known size: the only entry a download serves. */
@@ -1029,6 +1054,11 @@ export class RecoveryEngineService {
     await this.requireStorageAccess(storage, input.authorize);
     if (!point) throw new RecoveryError('invalid_request');
     if (point.status !== 'succeeded' && point.status !== 'partial') throw new RecoveryError('invalid_request');
+    if (this.points.isRetired(point.id)) {
+      // The snapshot a retention run removed cannot be verified: a check would
+      // record evidence for bytes that no longer exist.
+      throw new RecoveryError('invalid_request', { reason: 'point_not_readable' });
+    }
     if (!storage) throw new RecoveryError('identity_unknown');
     const repository = this.repositories.get(point.repositoryId);
     if (!repository) throw new RecoveryError('repository_unavailable');
@@ -1050,6 +1080,152 @@ export class RecoveryEngineService {
     const operationId = started.operation.id;
     this.schedule(operationId, () => this.runVerify(operationId, point.id, repository, input.method));
     return { operation: this.operations.get(operationId) ?? started.operation, replayed: false };
+  }
+
+  /**
+   * Admit one guarded repository-wide retention run.
+   *
+   * The plan is re-evaluated here, under admission, and again in the worker once
+   * the repository and every touched storage are locked. The digest the caller
+   * reviewed must match, so a plan that changed between the preview and the run
+   * is refused rather than forgetting a different set.
+   */
+  async admitRetentionExecute(input: {
+    actor: string;
+    idempotencyKey: string;
+    requestDigest: string;
+    transport: RecoveryOperation['transport'];
+    planDigest: string;
+  }): Promise<RetentionAdmissionResult> {
+    this.requireReady();
+    // A retry returns the operation it already created, before re-evaluating a
+    // plan that work may have changed.
+    const replay = this.operations.findReplay({
+      idempotencyKey: input.idempotencyKey,
+      kind: 'retention_prune',
+      actor: input.actor,
+      transport: input.transport,
+      requestDigest: input.requestDigest,
+    });
+    if (replay) {
+      return { operation: replay, replayed: true, maintenance: this.retentionMaintenanceSummary(replay.id) };
+    }
+
+    const plan = buildRetentionPlan();
+    const repositoryId = plan.activeRepositoryId;
+    if (repositoryId === null) throw new RecoveryError('repository_unavailable');
+    if (!/^[0-9a-f]{64}$/.test(input.planDigest) || input.planDigest !== plan.digest) {
+      throw new RecoveryError('precondition_failed', {
+        reason: 'plan_changed',
+        detail: 'The retention plan changed since it was previewed. Request a new plan and confirm it again.',
+      });
+    }
+    // A read that is already open would be cut off by the prune. Refusing the run
+    // is honest: the administrator retries when the node is idle.
+    if (activeReadCount(repositoryId) > 0) {
+      throw new RecoveryError('lock_held', { reason: 'read_capacity' });
+    }
+
+    const expected = this.expectedSnapshots(plan);
+    const storageKeys = [...new Set(expected.map((snapshot) => snapshot.storageKey))].sort();
+    const locks: Array<{ scope: 'storage' | 'repository'; resourceKey: string }> = [
+      { scope: 'repository', resourceKey: repositoryId },
+      ...storageKeys.map((storageKey) => ({ scope: 'storage' as const, resourceKey: storageKey })),
+    ];
+    const repository = this.repositories.get(repositoryId);
+    if (!repository) throw new RecoveryError('repository_unavailable');
+
+    // Establish the read fence only after a synchronous successful admission.
+    // A rejected contender must never begin one: ending it in an error path
+    // would delete the running owner's fence and let a reader in just before the
+    // prune. There is no await between the plan read and this admission.
+    const started = this.operations.admit(
+      {
+        idempotencyKey: input.idempotencyKey,
+        kind: 'retention_prune',
+        storageId: null,
+        pointId: null,
+        actor: input.actor,
+        transport: input.transport,
+        requestDigest: input.requestDigest,
+      },
+      locks,
+      (operation) => MaintenanceRunStore.getInstance().create({
+        operationId: operation.id,
+        repositoryId,
+        planDigest: plan.digest,
+        planGeneratedAt: plan.generatedAt,
+        policy: plan.policy,
+        expectedSnapshots: expected,
+      }),
+    );
+
+    if (started.replayed || !started.setup) {
+      // A concurrent identical request admitted the run between the lookup and
+      // here. Its admission owns the fence; this caller must not touch it.
+      return {
+        operation: started.operation,
+        replayed: true,
+        maintenance: this.retentionMaintenanceSummary(started.operation.id),
+      };
+    }
+
+    beginRepositoryMaintenance(repositoryId);
+    const operationId = started.operation.id;
+    this.schedule(operationId, () => this.runRetentionExecute(operationId, {
+      repository,
+      reviewedDigest: plan.digest,
+      reviewedDecisions: retentionDecisionMap(plan),
+      expected,
+    }));
+    return {
+      operation: this.operations.get(operationId) ?? started.operation,
+      replayed: false,
+      maintenance: this.retentionMaintenanceSummary(operationId),
+    };
+  }
+
+  /**
+   * The snapshots a plan would forget: every removal candidate of the active
+   * repository, in a deterministic storage-then-point order.
+   */
+  private expectedSnapshots(plan: RetentionPlan): ExpectedSnapshot[] {
+    const expected: ExpectedSnapshot[] = [];
+    for (const storage of plan.storages) {
+      for (const point of storage.points) {
+        if (point.decision !== 'remove') continue;
+        const stored = this.points.get(point.pointId);
+        // The plan only removes a finished capture, which always has a snapshot.
+        // If a row disagrees, the plan changed under the reviewer.
+        if (!stored || !stored.snapshotId) {
+          throw new RecoveryError('precondition_failed', {
+            reason: 'plan_changed',
+            detail: 'The retention plan changed since it was previewed. Request a new plan and confirm it again.',
+          });
+        }
+        expected.push({
+          pointId: point.pointId,
+          snapshotId: stored.snapshotId,
+          storageKey: storage.storageKey,
+          kind: point.kind,
+          repositoryId: point.repositoryId,
+        });
+      }
+    }
+    return expected.sort((a, b) => a.storageKey.localeCompare(b.storageKey) || a.pointId.localeCompare(b.pointId));
+  }
+
+  /** The run row's evidence, as the route answers it on admission and replay. */
+  private retentionMaintenanceSummary(operationId: string): RetentionMaintenanceSummary {
+    const run = MaintenanceRunStore.getInstance().getByOperation(operationId);
+    if (!run) {
+      return { planDigest: '', storageKeys: [], expectedSnapshots: [] };
+    }
+    return {
+      planDigest: run.planDigest,
+      storageKeys: [...new Set(run.expectedSnapshots.map((snapshot) => snapshot.storageKey))].sort(),
+      expectedSnapshots: run.expectedSnapshots,
+    };
   }
 
   /** Restore one point into a volume Sencho creates for it. */
@@ -1088,6 +1264,7 @@ export class RecoveryEngineService {
       repository: repository
         ? { ...repository, active: this.repositories.getActive()?.id === repository.id }
         : null,
+      retired: this.points.isRetired(point.id),
     });
     if (!eligibility.usable) {
       if (eligibility.reason === 'storage_missing') throw new RecoveryError('identity_unknown');
@@ -1097,6 +1274,9 @@ export class RecoveryEngineService {
           reason: 'repository_replaced',
           detail: 'This point is in a recovery repository that has been replaced, and it can no longer be restored here.',
         });
+      }
+      if (eligibility.reason === 'forgotten') {
+        throw new RecoveryError('invalid_request', { reason: 'point_not_readable' });
       }
       throw new RecoveryError('invalid_request');
     }
@@ -1501,7 +1681,7 @@ export class RecoveryEngineService {
     const eligibility = pointReadEligibility(point, storage, {
       id: point.repositoryId,
       active: this.repositories.getActive()?.id === point.repositoryId,
-    });
+    }, this.points.isRetired(point.id));
     if (!eligibility.readable) {
       if (eligibility.reason === 'repository_replaced') {
         throw new RecoveryError('repository_unavailable', {
@@ -1927,6 +2107,266 @@ export class RecoveryEngineService {
     await this.refreshHealthDeep(operationId);
   }
 
+  private async runRetentionExecute(
+    operationId: string,
+    work: {
+      repository: RepositoryDescriptor;
+      reviewedDigest: string;
+      reviewedDecisions: ReadonlyMap<string, 'keep' | 'remove'>;
+      expected: ExpectedSnapshot[];
+    },
+  ): Promise<void> {
+    const signal = this.work.get(operationId)?.controller.signal ?? new AbortController().signal;
+    const runs = MaintenanceRunStore.getInstance();
+    const repository = work.repository;
+    /**
+     * A lease that could not be renewed means this node may no longer exclude
+     * anyone from the repository. The run stops at the next safe point and its
+     * outcome is unknown, because the repository may have been mutated without
+     * exclusion.
+     */
+    let leaseLost = false;
+    let pruneStarted = false;
+    /** True once a restic helper may have taken the repository's own lock. */
+    let resticRan = false;
+    const finishWithRestic = async (outcome: OperationFinish): Promise<void> => {
+      // restic now takes its own lock. Any non-success ending after a helper ran
+      // clears it while Sencho still holds the repository lock, so the next run
+      // is not blocked by a dead helper's lock. A run that lost the lock no
+      // longer owns the repository: another process and its helper may own it
+      // now, and `unlock --remove-all` would remove that helper's lock.
+      if (resticRan) {
+        const lock = this.operations.getLock('repository', repository.id);
+        if (lock?.ownerOperationId === operationId) {
+          const cleared = await this.clearResticLocks(operationId, repository);
+          if (!cleared) {
+            // The restic lock may still be held. Releasing Sencho's lock would
+            // let the next run start against a repository restic still thinks is
+            // locked, so the outcome is unknown and the lock stays stale for a
+            // person to review, exactly as the capture path settles this.
+            console.warn(
+              '[Recovery] Retention run %s could not clear restic\'s lock; settling completion_unknown',
+              operationId,
+            );
+            runs.update(operationId, { errorClass: 'interrupted' });
+            this.operations.finish(operationId, { state: 'completion_unknown' });
+            return;
+          }
+        } else {
+          console.warn(
+            '[Recovery] Retention run %s no longer owns the repository lock; skipping the restic unlock',
+            operationId,
+          );
+        }
+      }
+      this.operations.finish(operationId, outcome);
+    };
+    const settleLeaseLost = async (): Promise<void> => {
+      runs.update(operationId, { errorClass: 'interrupted' });
+      await finishWithRestic({ state: 'completion_unknown' });
+    };
+    // The run is locked out from new reads for its whole life; the worker ends
+    // that in `finally`, whatever way it settles.
+    const heartbeat = setInterval(() => {
+      if (leaseLost) return;
+      for (const lock of [
+        { scope: 'repository' as const, resourceKey: repository.id },
+        ...[...new Set(work.expected.map((snapshot) => snapshot.storageKey))]
+          .map((storageKey) => ({ scope: 'storage' as const, resourceKey: storageKey })),
+      ]) {
+        if (!this.operations.renewLockLease(lock.scope, lock.resourceKey, operationId)) {
+          // A lock that cannot be renewed may have been released or fenced.
+          // Continuing would mutate the repository without exclusion, so the
+          // controller is aborted and the run settles unknown.
+          leaseLost = true;
+          console.warn(
+            '[Recovery] Retention run %s lost its %s lock on %s; aborting because the repository is no longer exclusively held',
+            operationId, lock.scope, lock.resourceKey,
+          );
+          this.work.get(operationId)?.controller.abort();
+          return;
+        }
+      }
+    }, LOCK_LEASE_TTL_MS / 4);
+    heartbeat.unref?.();
+    try {
+      // Re-evaluate only now that the repository and every touched storage are
+      // locked. A hold or a new point added after the preview changes the plan.
+      const fresh = buildRetentionPlan();
+      if (fresh.activeRepositoryId !== repository.id
+        || fresh.digest !== work.reviewedDigest
+        || !sameRetentionDecisions(fresh, work.reviewedDecisions)) {
+        runs.update(operationId, { errorClass: 'precondition_failed' });
+        this.operations.finish(operationId, { state: 'failed', errorClass: 'precondition_failed' });
+        return;
+      }
+
+      const secret = this.repositories.readSecret(repository.id);
+      const ctx = {
+        runner: this.helperRunner(),
+        repositoryVolume: repository.locator,
+        secret,
+        operationId,
+        signal,
+      };
+      if (leaseLost) {
+        await settleLeaseLost();
+        return;
+      }
+      // A cancellation before the forget starts has not touched the repository,
+      // so it may settle `cancelled` without a listing.
+      if (signal.aborted) {
+        runs.update(operationId, { errorClass: 'interrupted' });
+        this.operations.finish(operationId, { state: 'cancelled' });
+        return;
+      }
+
+      // A plan with nothing approved is a no-op, not a standalone prune. Make
+      // no restic or helper call: a scheduled run with an empty set succeeds
+      // without touching the repository.
+      if (work.expected.length === 0) {
+        runs.update(operationId, { forgetState: 'complete', pruneState: 'skipped', errorClass: null });
+        this.operations.finish(operationId, { state: 'succeeded' });
+        return;
+      }
+
+      // Forget every approved snapshot in one call. restic takes its own lock
+      // (only `--dry-run` accepts `--no-lock`), and Sencho's repository lock is
+      // the outer exclusion. A thrown run is a failed attempt, not a reason to
+      // skip the listing that proves what was removed.
+      let forget: { ok: true } | { ok: false; errorClass: RecoveryErrorClass };
+      resticRan = true;
+      try {
+        forget = await forgetSnapshots(ctx, work.expected.map((snapshot) => snapshot.snapshotId));
+      } catch (err) {
+        forget = { ok: false, errorClass: classifyRecoveryError(err) };
+      }
+
+      // The listing, not the command's exit code, is the durable truth. It runs
+      // even after a cancellation, on a signal of its own: the forget may have
+      // removed snapshots before it stopped, and those points must be marked so
+      // they are never selected again.
+      let listing: Awaited<ReturnType<typeof listSnapshotIds>>;
+      try {
+        listing = await listSnapshotIds({ ...ctx, signal: undefined });
+      } catch (err) {
+        listing = { ok: false, errorClass: classifyRecoveryError(err) };
+      }
+      if (!listing.ok) {
+        // The repository state is unproven. Never guess: the run stays unknown
+        // and its repository lock is left stale for a person to review.
+        runs.update(operationId, { errorClass: 'interrupted', forgetState: 'pending' });
+        await finishWithRestic({ state: 'completion_unknown' });
+        return;
+      }
+      const present = new Set(listing.snapshotIds);
+      const forgotten = work.expected.filter((snapshot) => !present.has(snapshot.snapshotId));
+      const remaining = work.expected.filter((snapshot) => present.has(snapshot.snapshotId));
+      if (forgotten.length > 0) {
+        this.points.markForgotten(
+          forgotten.map((snapshot) => ({
+            pointId: snapshot.pointId,
+            snapshotId: snapshot.snapshotId,
+            repositoryId: snapshot.repositoryId,
+            storageKey: snapshot.storageKey,
+          })),
+          operationId,
+        );
+      }
+      const forgetState = remaining.length === 0
+        ? 'complete'
+        : forgotten.length > 0 ? 'partial' : 'pending';
+      runs.update(operationId, {
+        forgottenPointIds: forgotten.map((snapshot) => snapshot.pointId),
+        remainingPointIds: remaining.map((snapshot) => snapshot.pointId),
+        forgetState,
+        errorClass: forget.ok ? null : forget.errorClass,
+      });
+
+      // The repository may have changed without exclusion while the forget ran.
+      // The removals are recorded above; nothing else runs.
+      if (leaseLost) {
+        await settleLeaseLost();
+        return;
+      }
+
+      if (forgetState !== 'complete') {
+        // Never prune what was not fully forgotten: the remaining packs are still
+        // referenced by snapshots the administrator did not approve for removal.
+        const errorClass = forget.ok ? 'node_error' : forget.errorClass;
+        await finishWithRestic(
+          forgetState === 'partial'
+            ? { state: 'partial', errorClass }
+            : { state: 'failed', errorClass },
+        );
+        return;
+      }
+
+      if (signal.aborted) {
+        // The snapshots are already forgotten and marked; stopping before the
+        // prune is a clean cancellation, not an unknown outcome.
+        await finishWithRestic({ state: 'cancelled' });
+        return;
+      }
+
+      pruneStarted = true;
+      runs.update(operationId, { pruneState: 'pending', pruneStartedAt: Date.now() });
+      const prune = await pruneRepository(ctx);
+      if (!prune.ok) {
+        // The forgotten points stay forgotten and already marked; only the
+        // space reclaim failed.
+        runs.update(operationId, { pruneState: 'failed', errorClass: prune.errorClass });
+        if (leaseLost) {
+          await settleLeaseLost();
+          return;
+        }
+        // An interrupted prune is a cancellation: the approved removals are done
+        // and a prune is idempotent, so it can be run again later. A real error
+        // is still a failure.
+        await finishWithRestic(
+          prune.errorClass === 'interrupted'
+            ? { state: 'cancelled' }
+            : { state: 'failed', errorClass: prune.errorClass },
+        );
+        return;
+      }
+      if (leaseLost) {
+        await settleLeaseLost();
+        return;
+      }
+      runs.update(operationId, { pruneState: 'succeeded' });
+      // restic released its own lock on success, so there is nothing to clear.
+      this.operations.finish(operationId, { state: 'succeeded' });
+    } catch (err) {
+      if (leaseLost) {
+        if (pruneStarted) runs.update(operationId, { pruneState: 'failed', errorClass: 'interrupted' });
+        await settleLeaseLost();
+        return;
+      }
+      if (signal.aborted) {
+        if (pruneStarted) runs.update(operationId, { pruneState: 'failed', errorClass: 'interrupted' });
+        runs.update(operationId, { errorClass: 'interrupted' });
+        await finishWithRestic({ state: 'cancelled' });
+        return;
+      }
+      const errorClass = classifyRecoveryError(err);
+      if (errorClass === 'internal') {
+        // An unexpected failure may have been mid-forget or mid-prune. The run
+        // row and the operation say the outcome is unknown, and the repository
+        // lock stays stale for review.
+        console.error('[Recovery] Retention run %s failed unexpectedly:', operationId, errorMessageForLog(err));
+        runs.update(operationId, { errorClass: 'interrupted' });
+        await finishWithRestic({ state: 'completion_unknown' });
+        return;
+      }
+      runs.update(operationId, { errorClass });
+      await finishWithRestic({ state: 'failed', errorClass });
+    } finally {
+      clearInterval(heartbeat);
+      endRepositoryMaintenance(repository.id);
+    }
+  }
+
   private async runRestore(
     operationId: string,
     intentId: string,
@@ -2332,6 +2772,25 @@ export class RecoveryEngineService {
         );
         return outcome;
       },
+      runForget: async (repositoryVolume, snapshotIds, ctx) => {
+        const secret = this.repositories.readSecret(repository.id);
+        return forgetSnapshots(
+          { runner: this.helperRunner(), repositoryVolume, secret, operationId: ctx.operationId, signal: ctx.signal },
+          snapshotIds,
+        );
+      },
+      runPrune: async (repositoryVolume, ctx) => {
+        const secret = this.repositories.readSecret(repository.id);
+        return pruneRepository(
+          { runner: this.helperRunner(), repositoryVolume, secret, operationId: ctx.operationId, signal: ctx.signal },
+        );
+      },
+      listSnapshots: async (repositoryVolume, ctx) => {
+        const secret = this.repositories.readSecret(repository.id);
+        return listSnapshotIds(
+          { runner: this.helperRunner(), repositoryVolume, secret, operationId: ctx.operationId, signal: ctx.signal },
+        );
+      },
     });
   }
 
@@ -2426,6 +2885,23 @@ function healthReasonFor(errorClass: RecoveryErrorClass): Extract<LocalVolumePro
     default:
       return 'repository_unavailable';
   }
+}
+
+/** The point-to-decision map a retention plan reviewed. */
+function retentionDecisionMap(plan: RetentionPlan): Map<string, 'keep' | 'remove'> {
+  return new Map(plan.storages.flatMap((storage) => storage.points.map((point) => [point.pointId, point.decision] as const)));
+}
+
+/** Whether a freshly evaluated plan decides exactly the same set, point for point. */
+function sameRetentionDecisions(plan: RetentionPlan, reviewed: ReadonlyMap<string, 'keep' | 'remove'>): boolean {
+  let count = 0;
+  for (const storage of plan.storages) {
+    for (const point of storage.points) {
+      if (reviewed.get(point.pointId) !== point.decision) return false;
+      count += 1;
+    }
+  }
+  return count === reviewed.size;
 }
 
 /** A stable digest of a canonical request, so a replayed key cannot answer a different one. */

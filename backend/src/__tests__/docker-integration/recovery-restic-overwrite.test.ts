@@ -150,6 +150,7 @@ function context(operationId: string): EngineExecutionContext {
       ownerOperationId: operationId,
       processEpoch: 'integration-epoch',
       acquiredAt: Date.now(),
+      leaseExpiresAt: null,
       staleSince: null,
     },
     signal: new AbortController().signal,

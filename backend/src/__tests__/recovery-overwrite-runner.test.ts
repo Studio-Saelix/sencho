@@ -195,6 +195,7 @@ async function run(input: {
         ownerOperationId: input.seeded.operationId,
         processEpoch: 'e',
         acquiredAt: Date.now(),
+        leaseExpiresAt: null,
         staleSince: null,
       },
       signal: input.signal ?? new AbortController().signal,

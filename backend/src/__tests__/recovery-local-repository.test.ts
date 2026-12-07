@@ -40,7 +40,9 @@ function scriptedRunner(script: ScriptedResult[]) {
         calls.push(spec);
         const next = script.shift();
         if (!next) throw new Error('helper was run more times than the script allows');
-        if (next.stdout && spec.onStdoutLine) {
+        if (next.stdout && spec.onStdoutChunk) {
+          spec.onStdoutChunk(Buffer.from(next.stdout), { pause: () => undefined, resume: () => undefined });
+        } else if (next.stdout && spec.onStdoutLine) {
           for (const line of next.stdout.split('\n')) if (line !== '') spec.onStdoutLine(line);
         }
         const result: HelperRunResult = {
@@ -288,5 +290,38 @@ describe('recovery repository provisioning', () => {
     // The old row and its volume are kept: evidence is never destroyed by a replace.
     expect(repositories.RecoveryRepositoryStore.getInstance().get(first.repository.id)).not.toBeNull();
     expect(docker.volumes.has(first.repository.locator)).toBe(true);
+  });
+});
+
+describe('maintenance commands', () => {
+  const context = (scripted: ReturnType<typeof scriptedRunner>) => ({
+    runner: scripted.runner as never,
+    repositoryVolume: 'sencho-recovery-maintenance',
+    secret: 'secret',
+    operationId: 'op-maintenance',
+  });
+
+  it('runs forget and prune under restic\'s own lock, and keeps --no-lock only on the listing', async () => {
+    const scripted = scriptedRunner([
+      { exitCode: 0 },
+      { exitCode: 0 },
+      { exitCode: 0, stdout: '[{"id":"snap-keep"}]' },
+    ]);
+    const ctx = context(scripted);
+
+    await expect(localRepository.forgetSnapshots(ctx, ['snap-a', 'snap-b'])).resolves.toEqual({ ok: true });
+    await expect(localRepository.pruneRepository(ctx)).resolves.toEqual({ ok: true });
+    await expect(localRepository.listSnapshotIds(ctx)).resolves.toEqual({ ok: true, snapshotIds: ['snap-keep'] });
+
+    // `--no-lock` is only valid with `--dry-run` for forget and prune: adding it
+    // made every real run fail with exit 1, so the exact argv is pinned here.
+    expect(scripted.calls.map((call) => call.cmd)).toEqual([
+      ['/restic', '--repo', '/repo', '--no-cache', 'forget', 'snap-a', 'snap-b'],
+      ['/restic', '--repo', '/repo', '--no-cache', 'prune'],
+      ['/restic', '--repo', '/repo', '--no-cache', 'snapshots', '--json', '--no-lock'],
+    ]);
+    expect(scripted.calls[0].cmd).not.toContain('--no-lock');
+    expect(scripted.calls[1].cmd).not.toContain('--no-lock');
+    expect(scripted.calls[2].cmd).toContain('--no-lock');
   });
 });

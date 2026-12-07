@@ -73,6 +73,7 @@ const descriptor = (state = 'unavailable', reason = 'engine_not_installed', cont
   // field is read as.
   storageKinds: ['named_volume'] as string[],
   restoreScopes: ['root', 'path'] as string[],
+  retentionExecute: true,
 });
 
 /** The same answer from a node that predates the restore-mode and point-read fields. */
@@ -172,6 +173,9 @@ describe('resolveRemoteVolumeProtection', () => {
       { ...descriptor(), restoreModes: ['new_volume', 'rewrite_in_place'] },
       { ...descriptor(), restoreModes: 'staged_overwrite' },
       { ...descriptor(), restoreModes: [7] },
+      // A retention capability that is not a boolean is not a descriptor this build reads.
+      { ...descriptor(), retentionExecute: 'yes' },
+      { ...descriptor(), retentionExecute: 1 },
     ]) {
       expect(resolve({ kind: 'ok', data })).toMatchObject({ state: 'unknown', reason: 'descriptor_invalid' });
     }
@@ -184,9 +188,11 @@ describe('resolveRemoteVolumeProtection', () => {
         status: { capability: 'volume-protection-v1', version: 1, state: 'available', reason: 'engine_registered' },
         restoreModes: ['new_volume'],
         pointReads: [],
-        // A node that predates the fields captures named volumes and restores whole points.
+        // A node that predates the fields captures named volumes, restores whole points
+        // and cannot run a retention execution.
         storageKinds: ['named_volume'],
         restoreScopes: ['root'],
+        retentionExecute: false,
       });
   });
 
@@ -612,6 +618,51 @@ describe('the hub preflight and a node without the overwrite surface', () => {
     vi.spyOn(original, 'readNodeProxyJson').mockImplementation(echoing(legacyDescriptor()) as never);
     support.resetRemoteRecoverySupportCacheForTests();
     expect(await support.preflightRecoveryRequest(1)).toMatchObject({ ok: true });
+  });
+});
+
+describe('guarded retention execution on a remote node', () => {
+  let closedNodeId: number;
+  beforeAll(() => {
+    closedNodeId = DatabaseService.getInstance().addNode({
+      name: 'recovery-retention-closed-port', type: 'remote', api_url: 'http://127.0.0.1:9', api_token: 't', compose_dir: '/srv', is_default: false,
+    });
+  });
+
+  it('maps only POST /recovery/retention/execute to the retention requirement', async () => {
+    const { requiredRecoveryScopeFor } = await import('../proxy/remoteNodeProxy');
+    for (const path of ['/recovery/retention/execute', '/recovery/retention/execute/', '/RECOVERY/RETENTION/EXECUTE']) {
+      expect(requiredRecoveryScopeFor('POST', path), path).toEqual({ retentionExecute: true });
+      for (const method of ['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE']) {
+        expect(requiredRecoveryScopeFor(method, path), `${method} ${path}`).toEqual({});
+      }
+    }
+    expect(requiredRecoveryScopeFor('POST', '/recovery/retention/plan')).toEqual({});
+    expect(requiredRecoveryScopeFor('POST', '/recovery/retention/execute/extra')).toEqual({});
+  });
+
+  it('answers 409 UPDATE_REQUIRED before forwarding to a node that does not advertise it', async () => {
+    mockRead.mockImplementation(echoing(legacyDescriptor('available', 'engine_registered')) as never);
+    const res = await request(app)
+      .post('/api/recovery/retention/execute')
+      .set('Authorization', authHeader)
+      .set('x-node-id', String(closedNodeId))
+      .send({ idempotencyKey: 'k-retention', planDigest: 'a'.repeat(64) });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'UPDATE_REQUIRED', errorClass: 'update_required' });
+    expect(res.body.error).toMatch(/retention execution/);
+    expect(mockRead.mock.calls.map(([args]) => args.path)).toEqual(['/api/recovery/node']);
+  });
+
+  it('lets the request through to a node that advertises it', async () => {
+    mockRead.mockImplementation(echoing(descriptor('available', 'engine_registered')) as never);
+    const res = await request(app)
+      .post('/api/recovery/retention/execute')
+      .set('Authorization', authHeader)
+      .set('x-node-id', String(closedNodeId))
+      .send({ idempotencyKey: 'k-retention', planDigest: 'a'.repeat(64) });
+    expect(res.body.code).not.toBe('UPDATE_REQUIRED');
+    expect(res.status).not.toBe(409);
   });
 });
 

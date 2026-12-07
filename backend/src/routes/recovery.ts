@@ -28,6 +28,7 @@ import { RecoveryOperationStore } from '../services/recovery/operations';
 import { RecoveryPointStore } from '../services/recovery/recoveryPoints';
 import { RecoveryRepositoryStore } from '../services/recovery/repositories';
 import { buildRetentionPlan } from '../services/recovery/retentionPlan';
+import { MaintenanceRunStore } from '../services/recovery/maintenanceRuns';
 import { RestoreIntentStore } from '../services/recovery/restoreIntents';
 import { RestoreFenceStore } from '../services/recovery/restoreFence';
 import { overwriteIntentScope } from '../services/recovery/overwriteRestore';
@@ -260,6 +261,15 @@ const repositoryBody = idempotencyBody.extend({
 });
 
 /**
+ * A retention execution names the plan digest the administrator reviewed. The
+ * digest grammar is checked here too, but the engine compares it with the plan it
+ * evaluates, so a well-formed but stale digest is refused as `plan_changed`.
+ */
+const retentionExecuteBody = idempotencyBody.extend({
+  planDigest: z.string().trim().regex(/^[0-9a-f]{64}$/),
+});
+
+/**
  * The overwrite confirmation: the token the preview answered with, and exactly
  * one of the volume name or the directory's host path typed back. The volume
  * name is bounded at the 255 characters Docker accepts and the host path at 4096,
@@ -408,14 +418,39 @@ recoveryRouter.post('/repository', handle(async (req, res) => {
  * and why. It removes nothing, starts no helper and runs no restic command.
  *
  * `system:settings` because the answer names every storage location on the node
- * and is the preview of a repository-wide operation. The same evaluator is the
- * one a scheduled run will use, so an administrator previews exactly the
- * decision the schedule would make.
+ * and is the preview of a repository-wide operation. The execution route uses
+ * the same evaluator, so an administrator previews exactly the decision the run
+ * will make for the same evidence.
  */
 recoveryRouter.get('/retention/plan', handle((req, res) => {
   if (!requireRecoveryPermission(req, res, 'system:settings')) return;
   res.setHeader('Cache-Control', 'no-store');
   res.json(buildRetentionPlan());
+}));
+
+/**
+ * Execute one guarded repository-wide retention run.
+ *
+ * The administrator sends the digest of the plan they reviewed. The engine
+ * re-evaluates the plan under the repository lock and every touched storage lock,
+ * forgets only the approved snapshots, then prunes, in one operation. A new
+ * request answers `202`; a replay of the same key answers `200` with the same
+ * operation and the run's evidence.
+ */
+recoveryRouter.post('/retention/execute', handle(async (req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  const body = parseBody(retentionExecuteBody, req.body);
+  const result = await engineService(req).admitRetentionExecute({
+    actor: actorOf(req),
+    idempotencyKey: body.idempotencyKey,
+    requestDigest: sha256Digest(['retention_execute', body.planDigest]),
+    transport: req.machineAuthScope ?? 'local',
+    planDigest: body.planDigest,
+  });
+  res.status(result.replayed ? 200 : 202).json({
+    operation: result.operation,
+    maintenance: result.maintenance,
+  });
 }));
 
 // --- Storage ----------------------------------------------------------------
@@ -460,6 +495,9 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
   const roots: unknown[] = [];
   const coverageInputs: RootCoverageInput[] = [];
   const now = Date.now();
+  // One read per request, shared by the volume loop and the directory listing: a
+  // root must not scan the forgotten-point table once per root.
+  const retired = RecoveryPointStore.getInstance().retiredPointIds();
 
   for (const name of names) {
     let source: Awaited<ReturnType<typeof inspectVolumeSource>>;
@@ -513,10 +551,11 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
     const current = StorageIdentityStore.getInstance().getCurrent(storageKey);
     const activeRepositoryId = RecoveryRepositoryStore.getInstance().getActive()?.id ?? null;
     // Only the active repository counts: a replaced repository keeps its points
-    // as evidence, and they stop describing what this node can restore.
+    // as evidence, and they stop describing what this node can restore. A point
+    // whose snapshot retention forgot no longer covers anything either.
     const points = current
       ? RecoveryPointStore.getInstance().listForStorageKey(storageKey)
-        .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId)
+        .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !retired.has(point.id))
       : [];
     const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
     // The listing never starts a helper, so it cannot re-read the volume's inode;
@@ -553,6 +592,7 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
     ownerNodeKey,
     knownStackNames,
     now,
+    retired,
   });
   roots.push(...fs.roots);
   coverageInputs.push(...fs.coverageInputs);
@@ -575,6 +615,8 @@ async function listFsRootEntries(req: Request, input: {
   ownerNodeKey: string;
   knownStackNames: string[];
   now: number;
+  /** Points a retention run already forgot, loaded once by the request. */
+  retired: ReadonlySet<string>;
 }): Promise<{ roots: unknown[]; coverageInputs: RootCoverageInput[] }> {
   const roots: unknown[] = [];
   const coverageInputs: RootCoverageInput[] = [];
@@ -652,9 +694,11 @@ async function listFsRootEntries(req: Request, input: {
       return;
     }
     const identity = entry.identity;
+    // A forgotten point has no bytes to cover a root with, so it is filtered
+    // before coverage sees it.
     const points = identity
       ? RecoveryPointStore.getInstance().listForStorageKey(identity.storageKey)
-        .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId)
+        .filter((point) => activeRepositoryId !== null && point.repositoryId === activeRepositoryId && !input.retired.has(point.id))
       : [];
     const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
     const senchoPath = entry.location?.senchoPath ?? null;
@@ -791,7 +835,11 @@ recoveryRouter.get('/storage/:storageId/points', handle(async (req, res) => {
     sendRecoveryError(res, 'permission_denied');
     return;
   }
-  const points = RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey);
+  const retired = RecoveryPointStore.getInstance().retiredPointIds();
+  const points = RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey)
+    // A point whose snapshot was forgotten is kept for audit but is no longer a
+    // point anyone can restore, verify or read, so it is not listed as one.
+    .filter((point) => !retired.has(point.id));
   const verifications = RecoveryPointStore.getInstance().verificationsForPoints(points.map((p) => p.id));
   res.json({
     storage: {
@@ -1369,6 +1417,11 @@ function operationResult(operation: RecoveryOperation): unknown {
           : null,
       };
     }
+    case 'retention_prune': {
+      // The run's evidence lives beside the operation, so a client describes the
+      // forgotten and remaining points without reading internal columns.
+      return { maintenance: MaintenanceRunStore.getInstance().getByOperation(operation.id) };
+    }
   }
 }
 
@@ -1384,7 +1437,12 @@ function restoreTargetOf(intent: { targetVolume: string | null; targetPaths: { h
 
 /** The access an operation's kind requires, checked against its storage. */
 async function authorizeOperation(req: Request, operation: RecoveryOperation, access: RecoveryAccess): Promise<boolean> {
-  if (operation.kind === 'repository_init') return authorizeStorageAccess(req, 'configure', null).allowed;
+  // Repository provisioning and retention are repository-administration work:
+  // their evidence and cancellation are held to global `system:settings`, never
+  // to a stack grant or a node-scoped role.
+  if (operation.kind === 'repository_init' || operation.kind === 'retention_prune') {
+    return authorizeStorageAccess(req, 'configure', null).allowed;
+  }
   if (!operation.storageId) return authorizeStorageAccess(req, access, null).allowed;
   const storage = StorageIdentityStore.getInstance().getById(operation.storageId);
   if (!storage) return authorizeStorageAccess(req, access, null).allowed;

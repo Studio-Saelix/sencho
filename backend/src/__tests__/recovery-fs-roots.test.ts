@@ -450,7 +450,7 @@ describe('the engine pins the directory admission authorized', () => {
     };
     const ctx = {
       operationId: 'op', pointId: 'p', signal: new AbortController().signal, onProgress: () => undefined,
-      lock: { scope: 'repository' as const, resourceKey: 'r', ownerOperationId: 'op', processEpoch: 'e', acquiredAt: 1, staleSince: null },
+      lock: { scope: 'repository' as const, resourceKey: 'r', ownerOperationId: 'op', processEpoch: 'e', acquiredAt: 1, leaseExpiresAt: null, staleSince: null },
     };
     const helperRun = fakeHelper();
     const deps = hostRootEngineDeps({ docker: {} as never, runner: () => helperRun.runner });

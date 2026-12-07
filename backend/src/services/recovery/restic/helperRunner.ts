@@ -40,7 +40,7 @@ export const HELPER_SOURCE_MOUNT = '/data';
 /** Where the restore target is mounted. */
 export const HELPER_RESTORE_MOUNT = '/restore';
 
-export type HelperProfile = 'probe' | 'config' | 'init' | 'backup' | 'check' | 'read' | 'restore' | 'unlock' | 'materialize' | 'swap';
+export type HelperProfile = 'probe' | 'config' | 'init' | 'backup' | 'check' | 'read' | 'restore' | 'unlock' | 'materialize' | 'swap' | 'forget' | 'prune';
 
 /**
  * What a profile allows. `source`/`target` name the extra mount a profile
@@ -147,6 +147,38 @@ export const HELPER_PROFILES: Readonly<Record<HelperProfile, HelperProfileSpec>>
     tmpfs: { '/tmp': 'size=64m,mode=1777' },
     pidsLimit: 256,
     memoryBytes: GIB,
+    timeoutMs: null,
+  },
+  // `restic forget <ids>`: remove the approved snapshots. The repository is
+  // writable, no source or target is mounted, and restic takes its own lock:
+  // Sencho's repository lock is the outer exclusion, and a non-success ending
+  // clears restic's lock before Sencho releases it.
+  forget: {
+    user: '0:0',
+    capAdd: [],
+    repositoryReadOnly: false,
+    needsRepository: true,
+    source: null,
+    target: null,
+    tmpfs: { '/tmp': 'size=64m,mode=1777' },
+    pidsLimit: 256,
+    memoryBytes: GIB,
+    timeoutMs: 300_000,
+  },
+  // `restic prune`: repack the repository and delete unreferenced packs. It
+  // writes scratch under `/tmp` while repacking, so it gets a 1 GiB tmpfs
+  // (charged to its 2 GiB memory limit), and no deadline: a long prune ends on
+  // cancellation or when restic exits, like a capture or a check.
+  prune: {
+    user: '0:0',
+    capAdd: [],
+    repositoryReadOnly: false,
+    needsRepository: true,
+    source: null,
+    target: null,
+    tmpfs: { '/tmp': 'size=1g,mode=1777' },
+    pidsLimit: 256,
+    memoryBytes: 2 * GIB,
     timeoutMs: null,
   },
   // `restic ls` and `restic dump`: read one saved point's contents. Only the

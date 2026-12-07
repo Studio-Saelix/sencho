@@ -20,6 +20,7 @@ const RECOVERY_TABLES = [
   'recovery_locks', 'recovery_operations', 'recovery_point_verifications', 'recovery_point_holds',
   'recovery_points', 'recovery_repositories', 'recovery_storage_dependents', 'recovery_storage_identities',
   'recovery_restore_intents', 'recovery_repository_checks', 'recovery_restore_fence_members',
+  'recovery_maintenance_runs', 'recovery_forgotten_points',
 ];
 
 let tmpDir: string;
@@ -232,12 +233,95 @@ describe('applyRecoverySchema', () => {
         (id, operation_id, point_id, target_mode, target_volume, phase, staging_volume, fence_state, actor, process_epoch, created_at, updated_at)
         VALUES ('i1', 'op1', 'p1', 'staged_overwrite', 'data', 'fenced', 'sencho-recovery-stage-i1', 'held', 'admin', 'e', 1, 2);
     `);
-    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 4 });
-    expect(state(db, RECOVERY_SCHEMA_STATE_KEY)).toBe('4');
+    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 5 });
+    expect(state(db, RECOVERY_SCHEMA_STATE_KEY)).toBe('5');
     expect(db.prepare("SELECT phase, fence_state, staging_volume, target_paths_json FROM recovery_restore_intents WHERE id = 'i1'").get())
       .toEqual({ phase: 'fenced', fence_state: 'held', staging_volume: 'sencho-recovery-stage-i1', target_paths_json: null });
     // A second boot changes nothing.
-    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 4 });
+    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 5 });
+  });
+
+  it('upgrades a v4 database in place: the retention kind, lock lease and maintenance tables, every row kept', () => {
+    const db = freshDb();
+    applyRecoverySchema(db);
+    // Recreate v4's shape: operation kinds without retention_prune, no lock lease,
+    // and no maintenance tables.
+    db.exec('DROP TABLE recovery_maintenance_runs');
+    db.exec('DROP TABLE recovery_forgotten_points');
+    db.exec('DROP TABLE recovery_operations');
+    db.exec(`
+      CREATE TABLE recovery_operations (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('create_point','verify_point','restore','repository_init')),
+        storage_id TEXT NULL,
+        point_id TEXT NULL,
+        actor TEXT NOT NULL,
+        transport TEXT NOT NULL CHECK (transport IN ('local','node_proxy','pilot_tunnel')),
+        state TEXT NOT NULL CHECK (state IN (
+          'queued','running','succeeded','partial','failed','cancelled','completion_unknown'
+        )),
+        error_class TEXT NULL,
+        process_epoch TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        completed_at INTEGER NULL,
+        request_digest TEXT NULL
+      );
+      CREATE INDEX idx_recovery_operations_state ON recovery_operations(state);
+    `);
+    db.exec('ALTER TABLE recovery_locks DROP COLUMN lease_expires_at');
+    db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)').run(RECOVERY_SCHEMA_STATE_KEY, '4');
+    db.exec(`
+      INSERT INTO recovery_storage_identities
+        (id, authority_id, owner_node_key, kind, locator, storage_key, generation, generation_token, state, first_seen_at, last_seen_at)
+        VALUES ('s1', 'a', 'docker-engine:a', 'named_volume', 'data', 'k', 1, 't', 'current', 1, 1);
+      INSERT INTO recovery_repositories (id, authority_id, owner_node_key, kind, locator, failure_domain, created_at)
+        VALUES ('r1', 'a', 'docker-engine:a', 'local_volume', 'repo', 'same_failure_domain', 1);
+      INSERT INTO recovery_operations
+        (id, idempotency_key, kind, storage_id, point_id, actor, transport, state, error_class,
+         process_epoch, created_at, updated_at, completed_at, request_digest)
+        VALUES ('op1', 'k1', 'create_point', 's1', 'p1', 'admin', 'local', 'succeeded', NULL,
+         'e', 1, 2, 123456, '${'a'.repeat(64)}');
+      INSERT INTO recovery_points
+        (id, schema_version, storage_id, storage_generation, kind, path_scope, repository_id, snapshot_id,
+         status, consistency, capture_json, exclusions_json, trigger_kind, actor, source_operation_id,
+         source_node_key, engine_id, capability_version, started_at, completed_at)
+        VALUES ('p1', 4, 's1', 1, 'root', NULL, 'r1', 'snap', 'succeeded', 'crash_consistent_live',
+         '{"fileCount":1,"byteCount":1,"skippedCount":0}', '[]', 'manual', 'admin', 'op-src',
+         'docker-engine:a', 'restic', 1, 3, 4);
+      INSERT INTO recovery_locks (scope, resource_key, owner_operation_id, process_epoch, acquired_at)
+        VALUES ('repository', 'r1', 'op1', 'e', 1);
+    `);
+
+    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 5 });
+    // Every operation column survives the rebuild, including completed_at.
+    const operationRow = {
+      id: 'op1', idempotency_key: 'k1', kind: 'create_point', storage_id: 's1', point_id: 'p1',
+      actor: 'admin', transport: 'local', state: 'succeeded', error_class: null,
+      process_epoch: 'e', created_at: 1, updated_at: 2, completed_at: 123456,
+      request_digest: 'a'.repeat(64),
+    };
+    expect(db.prepare("SELECT * FROM recovery_operations WHERE id = 'op1'").get()).toEqual(operationRow);
+    // The seeded point, repository and lock survive too.
+    expect(db.prepare("SELECT * FROM recovery_points WHERE id = 'p1'").get()).toMatchObject({
+      id: 'p1', storage_id: 's1', repository_id: 'r1', snapshot_id: 'snap', status: 'succeeded', completed_at: 4,
+    });
+    expect(db.prepare("SELECT id FROM recovery_repositories WHERE id = 'r1'").get()).toEqual({ id: 'r1' });
+    // The rebuilt CHECK accepts the new kind.
+    expect(() => db.prepare(`
+      INSERT INTO recovery_operations
+        (id, idempotency_key, kind, actor, transport, state, process_epoch, created_at, updated_at)
+      VALUES ('op2', 'k2', 'retention_prune', 'admin', 'local', 'queued', 'e', 1, 1)
+    `).run()).not.toThrow();
+    // The lock keeps its row and gains a null lease.
+    expect(db.prepare("SELECT resource_key, lease_expires_at FROM recovery_locks").get())
+      .toEqual({ resource_key: 'r1', lease_expires_at: null });
+    // Both new tables exist at v5.
+    expect(tables(db)).toEqual(expect.arrayContaining(['recovery_maintenance_runs', 'recovery_forgotten_points']));
+    // A second boot changes nothing, including the operation row.
+    expect(applyRecoverySchema(db)).toEqual({ kind: 'current', version: 5 });
+    expect(db.prepare("SELECT * FROM recovery_operations WHERE id = 'op1'").get()).toEqual(operationRow);
   });
 
   it('creates the host-directory paths column on a fresh install', () => {

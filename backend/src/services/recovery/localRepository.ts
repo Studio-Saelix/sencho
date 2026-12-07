@@ -246,6 +246,132 @@ export async function checkRepository(
   return outcome;
 }
 
+/**
+ * The class a maintenance command failed with. An abort is `interrupted`; every
+ * other non-zero exit is `node_error`. restic's stderr is never returned to a
+ * client, only a redacted tail is logged.
+ */
+function maintenanceFailure(
+  result: HelperRunResult,
+  secret: string,
+  what: 'forget' | 'prune' | 'snapshots',
+): { ok: false; errorClass: RecoveryErrorClass } {
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.exitCode !== 0 || result.killed) {
+    console.warn(
+      '[Recovery] Repository %s exited %s%s: %s',
+      what,
+      String(result.exitCode),
+      result.killed ? ' (killed)' : '',
+      stderrNote(result, secret),
+    );
+    return { ok: false, errorClass: 'node_error' };
+  }
+  return { ok: false, errorClass: 'node_error' };
+}
+
+/**
+ * Remove the given snapshots from the repository. restic takes its own lock here
+ * (`--no-lock` is only accepted with `--dry-run`); Sencho's repository lock is
+ * the outer exclusion, and a non-success ending clears restic's lock before
+ * Sencho releases it.
+ */
+export async function forgetSnapshots(
+  ctx: RepositoryRunContext,
+  snapshotIds: readonly string[],
+): Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }> {
+  if (snapshotIds.length === 0) return { ok: true };
+  const result = await ctx.runner.run({
+    profile: 'forget',
+    operationId: ctx.operationId,
+    cmd: resticCommand('/repo', ['forget', ...snapshotIds]),
+    mounts: { repository: ctx.repositoryVolume },
+    stdinSecret: ctx.secret,
+    signal: ctx.signal,
+  });
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.killed || result.exitCode !== 0) return maintenanceFailure(result, ctx.secret, 'forget');
+  return { ok: true };
+}
+
+/** Reclaim the space unreferenced by any remaining snapshot. */
+export async function pruneRepository(
+  ctx: RepositoryRunContext,
+): Promise<{ ok: true } | { ok: false; errorClass: RecoveryErrorClass }> {
+  const result = await ctx.runner.run({
+    profile: 'prune',
+    operationId: ctx.operationId,
+    cmd: resticCommand('/repo', ['prune']),
+    mounts: { repository: ctx.repositoryVolume },
+    stdinSecret: ctx.secret,
+    signal: ctx.signal,
+  });
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.killed || result.exitCode !== 0) return maintenanceFailure(result, ctx.secret, 'prune');
+  return { ok: true };
+}
+
+/**
+ * The listing is JSON written to stdout. A line reader caps a line at 64 KiB and
+ * would silently drop the rest of a large but valid listing, so it is read as raw
+ * chunks. This bound leaves room for tens of thousands of snapshots while still
+ * failing closed on a runaway response.
+ */
+export const MAX_SNAPSHOT_LISTING_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The snapshot ids the repository actually holds now. After a forget, this
+ * listing is the durable truth: an approved snapshot missing from it was
+ * removed, whether the forget command reported success or not.
+ */
+export async function listSnapshotIds(
+  ctx: RepositoryRunContext,
+): Promise<{ ok: true; snapshotIds: string[] } | { ok: false; errorClass: RecoveryErrorClass }> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  let oversized = false;
+  const result = await ctx.runner.run({
+    profile: 'read',
+    operationId: ctx.operationId,
+    cmd: resticCommand('/repo', ['snapshots', '--json', '--no-lock']),
+    mounts: { repository: ctx.repositoryVolume },
+    stdinSecret: ctx.secret,
+    signal: ctx.signal,
+    onStdoutChunk: (chunk) => {
+      bytes += chunk.length;
+      if (bytes > MAX_SNAPSHOT_LISTING_BYTES) {
+        // Stop buffering but keep draining the stream, so the helper still ends
+        // and the run does not hang on a response this build will refuse.
+        oversized = true;
+        return;
+      }
+      chunks.push(chunk);
+    },
+  });
+  if (result.aborted) return { ok: false, errorClass: 'interrupted' };
+  if (result.killed || result.exitCode !== 0) return maintenanceFailure(result, ctx.secret, 'snapshots');
+  if (oversized) {
+    console.error('[Recovery] Snapshot listing exceeded %d bytes and was refused', MAX_SNAPSHOT_LISTING_BYTES);
+    return { ok: false, errorClass: 'node_error' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    console.error('[Recovery] Snapshot listing could not be parsed: %s', stderrNote(result, ctx.secret));
+    return { ok: false, errorClass: 'node_error' };
+  }
+  if (!Array.isArray(parsed)) return { ok: false, errorClass: 'node_error' };
+  const snapshotIds: string[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const id = typeof record.id === 'string' ? record.id : typeof record.short_id === 'string' ? record.short_id : null;
+    if (id) snapshotIds.push(id);
+  }
+  return { ok: true, snapshotIds };
+}
+
 export interface ProvisionDeps {
   nodeId: number;
   docker: Docker;

@@ -120,7 +120,7 @@ function context(operationId: string, repositoryId: string): EngineExecutionCont
     pointId: 'browse-point',
     lock: {
       scope: 'repository', resourceKey: repositoryId, ownerOperationId: operationId,
-      processEpoch: EPOCH, acquiredAt: Date.now(), staleSince: null,
+      processEpoch: EPOCH, acquiredAt: Date.now(), leaseExpiresAt: null, staleSince: null,
     },
     signal: new AbortController().signal,
     onProgress: () => undefined,

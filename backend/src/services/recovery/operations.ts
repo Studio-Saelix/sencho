@@ -63,6 +63,7 @@ interface LockRow {
   owner_operation_id: string;
   process_epoch: string;
   acquired_at: number;
+  lease_expires_at: number | null;
   stale_since: number | null;
 }
 
@@ -92,11 +93,19 @@ function toLock(row: LockRow): RecoveryLock {
     ownerOperationId: row.owner_operation_id,
     processEpoch: row.process_epoch,
     acquiredAt: row.acquired_at,
+    leaseExpiresAt: row.lease_expires_at,
     staleSince: row.stale_since,
   };
 }
 
 const isTerminal = (state: RecoveryOperationState): boolean => TERMINAL_OPERATION_STATES.some((t) => t === state);
+
+/**
+ * How long a held lock's lease lasts before its owner must renew it. This is
+ * liveness bookkeeping for a long run (a retention prune can outlast a request),
+ * never a staleness rule: an expired lease does not let anyone take the lock.
+ */
+export const LOCK_LEASE_TTL_MS = 120_000;
 
 export interface StartOperationInput {
   idempotencyKey: string;
@@ -415,11 +424,26 @@ export class RecoveryOperationStore {
       // A dead process's operation can never take a lock here, even if boot reconciliation failed.
       if (op.processEpoch !== this.processEpoch) this.refuseOtherProcess('take a lock for', op);
       db.prepare(`
-        INSERT INTO recovery_locks (scope, resource_key, owner_operation_id, process_epoch, acquired_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(scope, resourceKey, operationId, this.processEpoch, now);
+        INSERT INTO recovery_locks (scope, resource_key, owner_operation_id, process_epoch, acquired_at, lease_expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(scope, resourceKey, operationId, this.processEpoch, now, now + LOCK_LEASE_TTL_MS);
       return toLock(this.findLockRow(scope, resourceKey) as LockRow);
     }).immediate();
+  }
+
+  /**
+   * Extend a held lock's lease. Only a row owned by this operation, this process
+   * epoch, and not stale is renewed: a deleted, stale or foreign lock is left
+   * exactly as it is, never resurrected. The answer says whether the owner still
+   * holds the lock, so a heartbeat can log one that it does not.
+   */
+  renewLockLease(scope: RecoveryLockScope, resourceKey: string, operationId: string, now = Date.now()): boolean {
+    const result = recoveryDb().prepare(`
+      UPDATE recovery_locks SET lease_expires_at = ?
+      WHERE scope = ? AND resource_key = ? AND owner_operation_id = ?
+        AND process_epoch = ? AND stale_since IS NULL
+    `).run(now + LOCK_LEASE_TTL_MS, scope, resourceKey, operationId, this.processEpoch);
+    return result.changes > 0;
   }
 
   getLock(scope: RecoveryLockScope, resourceKey: string): RecoveryLock | null {
@@ -460,6 +484,12 @@ export class RecoveryOperationStore {
     return recoveryDb().prepare(`
       DELETE FROM recovery_locks
       WHERE scope = 'repository' AND stale_since IS NOT NULL
+        -- A retention run may have been mid-repack when the process died. Prune
+        -- rewrites the repository on disk, so this lock stays for an
+        -- administrator to review and re-check before anything else writes.
+        AND owner_operation_id NOT IN (
+          SELECT id FROM recovery_operations WHERE kind = 'retention_prune'
+        )
         AND owner_operation_id IN (
           SELECT id FROM recovery_operations
           WHERE kind = 'repository_init'
@@ -485,6 +515,18 @@ export class RecoveryOperationStore {
     if (this.reconciled) return { interruptedOperations: 0, unknownPoints: 0, staleLocks: 0 };
     const db = recoveryDb();
     const settled = db.transaction((): StartupReconciliation => {
+      // A retention run a dead process left behind may have been mid-prune. The
+      // operation is parked below; this marks its run row too, before the
+      // operation update makes the join find nothing. It is never resumed or
+      // re-pruned here; a person reviews the stale repository lock first.
+      db.prepare(`
+        UPDATE recovery_maintenance_runs
+        SET updated_at = ?, error_class = 'interrupted'
+        WHERE error_class IS NULL AND operation_id IN (
+          SELECT id FROM recovery_operations
+          WHERE state IN ('queued','running') AND process_epoch <> ?
+        )
+      `).run(now, this.processEpoch);
       // One conditional statement, so an operation that already reached a
       // terminal state is never rewritten.
       const interruptedOperations = db.prepare(`

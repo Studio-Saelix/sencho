@@ -114,7 +114,7 @@ function context(operationId: string): EngineExecutionContext {
     pointId: `point-${operationId}`,
     lock: {
       scope: 'repository', resourceKey: repository.id, ownerOperationId: operationId,
-      processEpoch: 'integration-epoch', acquiredAt: Date.now(), staleSince: null,
+      processEpoch: 'integration-epoch', acquiredAt: Date.now(), leaseExpiresAt: null, staleSince: null,
     },
     signal: new AbortController().signal,
     onProgress: () => undefined,

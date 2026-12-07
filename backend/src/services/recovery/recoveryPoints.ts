@@ -355,6 +355,42 @@ export class RecoveryPointStore {
     return rows.map(pointFromRow);
   }
 
+  /** Every point whose snapshot was removed by a retention run. */
+  retiredPointIds(): Set<string> {
+    const rows = recoveryDb().prepare('SELECT point_id FROM recovery_forgotten_points').all() as Array<{ point_id: string }>;
+    return new Set(rows.map((row) => row.point_id));
+  }
+
+  /** Whether this point's snapshot was removed by a retention run. */
+  isRetired(pointId: string): boolean {
+    return recoveryDb().prepare('SELECT 1 FROM recovery_forgotten_points WHERE point_id = ? LIMIT 1').get(pointId) !== undefined;
+  }
+
+  /**
+   * Record that a point's snapshot is gone from the repository. Append-only and
+   * idempotent: a point already marked stays marked, and the earliest record (the
+   * run that removed it) is kept. Called once per forgotten point inside the
+   * retention run's own transaction.
+   */
+  markForgotten(
+    rows: ReadonlyArray<{ pointId: string; snapshotId: string; repositoryId: string; storageKey: string }>,
+    operationId: string,
+    now = Date.now(),
+  ): void {
+    const db = recoveryDb();
+    db.transaction(() => {
+      const insert = db.prepare(`
+        INSERT INTO recovery_forgotten_points
+          (point_id, snapshot_id, repository_id, storage_key, operation_id, forgotten_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (point_id) DO NOTHING
+      `);
+      for (const row of rows) {
+        insert.run(row.pointId, row.snapshotId, row.repositoryId, row.storageKey, operationId, now);
+      }
+    })();
+  }
+
   /** Append a verification. Only a finished point with a snapshot can be verified. */
   recordVerification(
     pointId: string,
@@ -436,6 +472,9 @@ export class RecoveryPointStore {
       const points = db.prepare(`
         SELECT id FROM recovery_points
         WHERE repository_id = ? AND status IN ('succeeded','partial') AND snapshot_id IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM recovery_forgotten_points f WHERE f.point_id = recovery_points.id
+          )
       `).all(repositoryId) as Array<{ id: string }>;
       const insert = db.prepare(`
         INSERT INTO recovery_point_verifications (id, point_id, method, result, verified_at, operation_id)
