@@ -16,6 +16,7 @@ import { DeployedStackDeletionService } from '../services/DeployedStackDeletionS
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 import { RecoveryOperationStore } from '../services/recovery/operations';
 import { RecoveryEngineService } from '../services/recovery/operationRunner';
+import { RecoveryRetentionScheduler } from '../services/recovery/retentionScheduler';
 import { registerResticEngine } from '../services/recovery/restic/engineRegistration';
 import { FleetSyncRetryService } from '../services/FleetSyncRetryService';
 import { SuppressionRetractionRetryService } from '../services/SuppressionRetractionRetryService';
@@ -209,6 +210,22 @@ export function startRecoveryEngine(): void {
 }
 
 /**
+ * Start the retention schedule on this node. It is off until an administrator
+ * enables it; the service is started regardless so a change takes effect without
+ * a restart, and a node whose recovery schema this build cannot use starts
+ * nothing. It is a singleton beside the other background services and starts no
+ * helper by itself.
+ */
+export function startRecoveryScheduler(): void {
+  if (DatabaseService.getInstance().getRecoverySchemaOutcome().kind !== 'current') return;
+  try {
+    RecoveryRetentionScheduler.getInstance().start();
+  } catch (err) {
+    console.error('[Startup] Recovery retention scheduler failed to start:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
  * Run the startup sequence: stack-directory migration, service initialization,
  * background watchdogs, then bind the HTTP server. The caller passes the
  * already-constructed server so tests can import the module without binding a
@@ -311,6 +328,7 @@ export async function startServer(server: Server): Promise<void> {
   // The engine's own boot (helper cleanup, restic locks, restore intents, first
   // health read) starts here and gates the mutating recovery routes until it ends.
   startRecoveryEngine();
+  startRecoveryScheduler();
 
   // Interrupted creates are settled here, ahead of the background mutators and
   // the HTTP bind below, because a scheduler or webhook that fired first could

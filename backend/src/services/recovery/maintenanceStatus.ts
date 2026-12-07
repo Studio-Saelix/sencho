@@ -8,6 +8,9 @@ import { SAME_FAILURE_DOMAIN_WARNING } from './operationRunner';
 import { RecoveryOperationStore } from './operations';
 import { RecoveryPointStore } from './recoveryPoints';
 import { RecoveryRepositoryStore } from './repositories';
+import { nextRetentionOccurrence } from './retentionCron';
+import { RetentionSettingsStore } from './retentionSettings';
+import { SchedulerStateStore, type SchedulerOutcome } from './schedulerState';
 import type { RecoveryLock } from './types';
 
 /**
@@ -53,6 +56,20 @@ export interface MaintenanceCapacity {
   warning: string | null;
 }
 
+export interface MaintenanceSchedule {
+  enabled: boolean;
+  cron: string;
+  /** The next occurrence strictly after this read, in UTC. Null when the cron is unreadable. */
+  nextRun: number | null;
+  /** The most recent occurrence the scheduler handled. */
+  lastSlot: number | null;
+  lastRunAt: number | null;
+  lastOutcome: SchedulerOutcome | null;
+  lastMessage: string | null;
+  /** The retention policy version the stored settings carry. */
+  policyVersion: number;
+}
+
 export type MaintenanceLockView = RecoveryLock & {
   /** The operation kind that owns the lock, when its row still exists. */
   ownerOperationKind: string | null;
@@ -78,6 +95,7 @@ export interface RecoveryMaintenanceStatus {
   maintenanceRuns: MaintenanceRun[];
   locks: MaintenanceLockView[];
   capacity: MaintenanceCapacity;
+  schedule: MaintenanceSchedule;
   warnings: string[];
 }
 
@@ -97,8 +115,8 @@ interface RawCapacity {
 
 const capacityCache = new Map<string, { expiresAt: number; value: RawCapacity }>();
 
-function capacityCacheKey(nodeId: number, repositoryLocator: string | null): string {
-  return `${nodeId}:${repositoryLocator ?? ''}`;
+function capacityCacheKey(nodeId: number, repositoryLocator: string | null, warnPercent: number): string {
+  return `${nodeId}:${repositoryLocator ?? ''}:${warnPercent}`;
 }
 
 /** Test seam: forget every cached capacity reading. */
@@ -106,9 +124,9 @@ export function resetMaintenanceStatusCacheForTests(): void {
   capacityCache.clear();
 }
 
-function warningForPercent(percent: number | null): string | null {
-  if (percent === null || percent < DEFAULT_CAPACITY_WARN_PERCENT) return null;
-  return `The Docker root filesystem is ${percent.toFixed(1)}% full, at or above the ${DEFAULT_CAPACITY_WARN_PERCENT}% warning threshold.`;
+function warningForPercent(percent: number | null, warnPercent: number): string | null {
+  if (percent === null || percent < warnPercent) return null;
+  return `The Docker root filesystem is ${percent.toFixed(1)}% full, at or above the ${warnPercent}% warning threshold.`;
 }
 
 /**
@@ -142,7 +160,12 @@ function unknownRepositoryVolume(name: string | null, warning: string): Reposito
   return { status: 'unknown', name, sizeBytes: null, warning };
 }
 
-async function measureCapacity(nodeId: number, repositoryLocator: string | null, now: number): Promise<RawCapacity> {
+async function measureCapacity(
+  nodeId: number,
+  repositoryLocator: string | null,
+  now: number,
+  warnPercent: number,
+): Promise<RawCapacity> {
   const docker = DockerController.getInstance(nodeId).getDocker();
   let dockerRootPath: string | null = null;
   let infoWarning: string | null = null;
@@ -170,7 +193,7 @@ async function measureCapacity(nodeId: number, repositoryLocator: string | null,
             usedBytes: mount.used,
             totalBytes: mount.size,
             percent: mount.use,
-            warning: warningForPercent(mount.use),
+            warning: warningForPercent(mount.use, warnPercent),
           }
         : unknownDockerRoot('No filesystem reported the Docker root path.');
     } catch (err) {
@@ -201,11 +224,12 @@ async function capacityFor(
   nodeId: number,
   repositoryLocator: string | null,
   now: number,
+  warnPercent: number,
 ): Promise<RawCapacity> {
-  const key = capacityCacheKey(nodeId, repositoryLocator);
+  const key = capacityCacheKey(nodeId, repositoryLocator, warnPercent);
   const cached = capacityCache.get(key);
   if (cached && cached.expiresAt > now) return cached.value;
-  const value = await measureCapacity(nodeId, repositoryLocator, now);
+  const value = await measureCapacity(nodeId, repositoryLocator, now, warnPercent);
   capacityCache.set(key, { expiresAt: now + CAPACITY_CACHE_TTL_MS, value });
   return value;
 }
@@ -228,7 +252,9 @@ export async function getRecoveryMaintenanceStatus(
   const active = RecoveryRepositoryStore.getInstance().getActive();
   const lastCheck = active ? RecoveryPointStore.getInstance().latestRepositoryCheck(active.id) : null;
   const maintenanceRuns = active ? MaintenanceRunStore.getInstance().listRecent(MAINTENANCE_RUNS_SHOWN, active.id) : [];
-  const capacity = await capacityFor(nodeId, active?.locator ?? null, now);
+  const settings = RetentionSettingsStore.getInstance().read();
+  const capacity = await capacityFor(nodeId, active?.locator ?? null, now, settings.settings.capacityWarnPercent);
+  const schedulerState = SchedulerStateStore.getInstance().read();
 
   const locks: MaintenanceLockView[] = operationStore.listLocks().map((lock) => {
     const operation = operationStore.get(lock.ownerOperationId);
@@ -276,6 +302,16 @@ export async function getRecoveryMaintenanceStatus(
       dockerRoot: capacity.dockerRoot,
       repositoryVolume: capacity.repositoryVolume,
       warning: capacity.dockerRoot.warning ?? capacity.repositoryVolume.warning,
+    },
+    schedule: {
+      enabled: settings.settings.enabled,
+      cron: settings.settings.cron,
+      nextRun: nextRetentionOccurrence(settings.settings.cron, now),
+      lastSlot: schedulerState.lastSlot,
+      lastRunAt: schedulerState.lastRunAt,
+      lastOutcome: schedulerState.lastOutcome,
+      lastMessage: schedulerState.lastMessage,
+      policyVersion: settings.settings.policy.version,
     },
     warnings,
   };

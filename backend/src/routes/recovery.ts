@@ -30,6 +30,11 @@ import { RecoveryPointStore } from '../services/recovery/recoveryPoints';
 import { RecoveryRepositoryStore } from '../services/recovery/repositories';
 import { buildRetentionPlan } from '../services/recovery/retentionPlan';
 import { getRecoveryMaintenanceStatus } from '../services/recovery/maintenanceStatus';
+import {
+  RetentionSettingsError,
+  RetentionSettingsStore,
+  type RetentionSettingsRead,
+} from '../services/recovery/retentionSettings';
 import { MaintenanceRunStore } from '../services/recovery/maintenanceRuns';
 import { RestoreIntentStore } from '../services/recovery/restoreIntents';
 import { RestoreFenceStore } from '../services/recovery/restoreFence';
@@ -277,6 +282,29 @@ const retentionExecuteBody = idempotencyBody.extend({
 });
 
 /**
+ * A retention settings update. Every field is optional, unknown fields are
+ * refused, and the nested policy may be partial. The ranges are mirrored in the
+ * store, which owns the final validation of the merged values; the cron grammar
+ * is checked there because it needs the parser.
+ */
+const retentionSettingsRuleBody = z.object({
+  maxAgeDays: z.number().int().min(1).max(3650).optional(),
+  maxCount: z.number().int().min(1).max(10000).optional(),
+}).strict();
+
+const retentionSettingsBody = z.object({
+  enabled: z.boolean().optional(),
+  cron: z.string().trim().min(1).max(120).optional(),
+  capacityWarnPercent: z.number().int().min(1).max(100).optional(),
+  policy: z.object({
+    // The policy version is locked; a client may echo it but cannot move it.
+    version: z.literal(1).optional(),
+    pathPoints: retentionSettingsRuleBody.optional(),
+    rootPoints: retentionSettingsRuleBody.optional(),
+  }).strict().optional(),
+}).strict();
+
+/**
  * The overwrite confirmation: the token the preview answered with, and exactly
  * one of the volume name or the directory's host path typed back. The volume
  * name is bounded at the 255 characters Docker accepts and the host path at 4096,
@@ -472,6 +500,49 @@ recoveryRouter.get('/maintenance', handle(async (req, res) => {
   if (!requireRecoveryPermission(req, res, 'system:settings')) return;
   res.setHeader('Cache-Control', 'no-store');
   res.json(await getRecoveryMaintenanceStatus(req.nodeId));
+}));
+
+/** Flatten the store's answer into the documented settings response. */
+function retentionSettingsResponse(read: RetentionSettingsRead): Record<string, unknown> {
+  return {
+    ...read.settings,
+    bounds: read.bounds,
+    version: read.version,
+  };
+}
+
+/**
+ * The retention policy and schedule.
+ *
+ * `system:settings` because the answer is the policy a repository-wide operation
+ * removes points under. This store is separate from the Compose rollback settings
+ * `recovery_retention_days` and `recovery_max_generations`: it neither reads nor
+ * writes them. A first read answers the locked defaults without writing a row.
+ */
+recoveryRouter.get('/settings', handle((req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(retentionSettingsResponse(RetentionSettingsStore.getInstance().read()));
+}));
+
+/**
+ * Change the retention policy or schedule.
+ *
+ * A partial object: only the named fields move. The merged values are validated
+ * as a whole, invalid or unknown fields answer `400 invalid_request`, and an
+ * identical PUT leaves the row and its version untouched. The schedule stays off
+ * until `enabled` is true, and its cron is read in UTC.
+ */
+recoveryRouter.put('/settings', handle((req, res) => {
+  if (!requireRecoveryPermission(req, res, 'system:settings')) return;
+  const body = parseBody(retentionSettingsBody, req.body);
+  try {
+    const updated = RetentionSettingsStore.getInstance().update(body, actorOf(req));
+    res.json(retentionSettingsResponse(updated));
+  } catch (err) {
+    if (err instanceof RetentionSettingsError) throw new RecoveryError('invalid_request');
+    throw err;
+  }
 }));
 
 /**

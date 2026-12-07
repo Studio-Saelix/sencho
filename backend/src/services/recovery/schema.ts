@@ -18,7 +18,7 @@ import type Database from 'better-sqlite3';
  *   - a point with a hold (deploy checkpoint, policy, mobility, drain, last
  *     known good, operator, restore intent) cannot be deleted.
  */
-export const RECOVERY_SCHEMA_VERSION = 6;
+export const RECOVERY_SCHEMA_VERSION = 7;
 export const RECOVERY_SCHEMA_STATE_KEY = 'recovery_schema_version';
 /** Stable authority id for every storage and repository record this instance owns. */
 export const RECOVERY_AUTHORITY_STATE_KEY = 'recovery_authority_id';
@@ -355,6 +355,32 @@ CREATE INDEX IF NOT EXISTS idx_recovery_repository_checks
 
 ${maintenanceRunsSql('recovery_maintenance_runs')}
 ${FORGOTTEN_POINTS_SQL}
+
+-- The retention policy and schedule, one row. This is deliberately separate from
+-- the Compose rollback settings recovery_retention_days and
+-- recovery_max_generations: those describe rollback generations, while this
+-- row describes repository points. Off by default, so adding it never starts a
+-- scheduled run on an existing node.
+CREATE TABLE IF NOT EXISTS recovery_retention_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  cron TEXT NOT NULL,
+  capacity_warn_percent INTEGER NOT NULL,
+  policy_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL
+);
+
+-- What the scheduler last handled, so a restart never re-runs a slot and a missed
+-- window is reported once. One row, written only when a slot or an outcome moves.
+CREATE TABLE IF NOT EXISTS recovery_scheduler_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_slot INTEGER NULL,
+  last_run_at INTEGER NULL,
+  last_outcome TEXT NULL,
+  last_message TEXT NULL,
+  updated_at INTEGER NOT NULL
+);
 `;
 
 export type RecoverySchemaOutcome =

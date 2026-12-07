@@ -31,6 +31,8 @@ let operations: typeof import('../services/recovery/operations');
 let maintenanceRuns: typeof import('../services/recovery/maintenanceRuns');
 let statusModule: typeof import('../services/recovery/maintenanceStatus');
 let recoveryDbModule: typeof import('../services/recovery/recoveryDb');
+let settingsModule: typeof import('../services/recovery/retentionSettings');
+let schedulerStateModule: typeof import('../services/recovery/schedulerState');
 
 const ENGINE = 'docker-engine:maintenance';
 const LOCATOR = 'sencho-recovery-maintenance-g1';
@@ -44,6 +46,8 @@ beforeAll(async () => {
   maintenanceRuns = await import('../services/recovery/maintenanceRuns');
   statusModule = await import('../services/recovery/maintenanceStatus');
   recoveryDbModule = await import('../services/recovery/recoveryDb');
+  settingsModule = await import('../services/recovery/retentionSettings');
+  schedulerStateModule = await import('../services/recovery/schedulerState');
   const { DatabaseService } = await import('../services/DatabaseService');
   nodeId = DatabaseService.getInstance().getDefaultNode()?.id ?? 1;
   adminCookie = await loginAsTestAdmin(app);
@@ -70,6 +74,7 @@ beforeEach(async () => {
     'recovery_restore_fence_members', 'recovery_restore_intents', 'recovery_repository_checks',
     'recovery_locks', 'recovery_operations', 'recovery_point_verifications', 'recovery_points',
     'recovery_repositories', 'recovery_storage_dependents', 'recovery_storage_identities',
+    'recovery_retention_settings', 'recovery_scheduler_state',
   ]) {
     db.prepare(`DELETE FROM ${table}`).run();
   }
@@ -122,6 +127,62 @@ describe('GET /api/recovery/maintenance', () => {
     expect(res.body.capacity.repositoryVolume).toMatchObject({
       status: 'measured', name: LOCATOR, sizeBytes: 123_456,
     });
+  });
+
+  it('reports the default schedule without writing a settings row', async () => {
+    seedRepository();
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.schedule).toMatchObject({
+      enabled: false,
+      cron: '0 3 * * *',
+      lastSlot: null,
+      lastRunAt: null,
+      lastOutcome: null,
+      lastMessage: null,
+      policyVersion: 1,
+    });
+    expect(res.body.schedule.nextRun).toBeGreaterThan(Date.now() - 60_000);
+    const rows = recoveryDbModule.recoveryDb()
+      .prepare('SELECT COUNT(*) AS n FROM recovery_retention_settings').get() as { n: number };
+    expect(rows.n).toBe(0);
+  });
+
+  it('reports the persisted schedule state and policy version', async () => {
+    seedRepository();
+    settingsModule.RetentionSettingsStore.getInstance().update({ enabled: true, cron: '30 2 * * *' }, 'admin');
+    schedulerStateModule.SchedulerStateStore.getInstance().record({
+      lastSlot: Date.UTC(2026, 11, 6, 2, 30, 0),
+      lastRunAt: Date.UTC(2026, 11, 6, 2, 31, 0),
+      lastOutcome: 'nothing_to_do',
+      lastMessage: 'Nothing to remove at this scheduled slot; no operation was created.',
+    });
+
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.schedule).toMatchObject({
+      enabled: true,
+      cron: '30 2 * * *',
+      lastSlot: Date.UTC(2026, 11, 6, 2, 30, 0),
+      lastRunAt: Date.UTC(2026, 11, 6, 2, 31, 0),
+      lastOutcome: 'nothing_to_do',
+      lastMessage: 'Nothing to remove at this scheduled slot; no operation was created.',
+      policyVersion: 1,
+    });
+  });
+
+  it('uses the configured capacity warning threshold instead of the fixed default', async () => {
+    seedRepository();
+    mockFsSize.mockResolvedValue([{ mount: '/', size: 1_000, used: 900, use: 90 }]);
+
+    settingsModule.RetentionSettingsStore.getInstance().update({ capacityWarnPercent: 95 }, 'admin');
+    const quiet = await get();
+    expect(quiet.body.capacity.dockerRoot.warning).toBeNull();
+
+    settingsModule.RetentionSettingsStore.getInstance().update({ capacityWarnPercent: 80 }, 'admin');
+    const warned = await get();
+    expect(warned.body.capacity.dockerRoot.warning).toContain('80%');
+    expect(warned.body.warnings).toEqual(expect.arrayContaining([expect.stringContaining('80%')]));
   });
 
   it('serves a second read from the capacity cache without a second daemon call', async () => {
@@ -203,7 +264,7 @@ describe('GET /api/recovery/maintenance', () => {
     const res = await req;
     expect(res.status).toBe(200);
     expect(Object.keys(res.body).sort()).toEqual(
-      ['capacity', 'locks', 'maintenanceRuns', 'missingSecondaryCopy', 'repository', 'warnings'],
+      ['capacity', 'locks', 'maintenanceRuns', 'missingSecondaryCopy', 'repository', 'schedule', 'warnings'],
     );
   });
 
