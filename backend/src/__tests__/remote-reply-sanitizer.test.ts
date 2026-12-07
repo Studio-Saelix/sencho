@@ -25,6 +25,17 @@ describe('remote reply sanitizer', () => {
     expect(safe).not.toContain('/srv/private');
   });
 
+  it.each([
+    ['open /home/alice/stacks/web/.env: no such file', 'alice/stacks/web/.env'],
+    ['open /Users/alice/stacks/web/.env: no such file', 'alice/stacks/web/.env'],
+    ['open C:\\Users\\alice\\stacks\\web\\.env: no such file', 'alice\\stacks\\web\\.env'],
+    ['open file:///home/alice/stacks/web/.env: no such file', 'alice/stacks/web/.env'],
+  ])('replaces the whole unquoted host path and keeps the tail: %s', (raw, privateTail) => {
+    const safe = sanitizeReasonText(raw);
+    expect(safe).toBe('open [path]: no such file');
+    expect(safe).not.toContain(privateTail);
+  });
+
   it('keeps a legitimate refused-start message instead of rewriting it', () => {
     const raw = 'Stack "web" was refused by Compose: service "api" could not start because its port is already allocated.';
     expect(sanitizeReasonText(raw)).toBe(raw);

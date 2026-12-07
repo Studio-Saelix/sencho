@@ -13,7 +13,7 @@ import { redactSensitiveText } from '../utils/safeLog';
 const HOST_PATH_ROOTS =
   'home|root|srv|var|etc|opt|mnt|media|tmp|usr|run|data|compose|app|proc|dev|sys|Users|Library|private';
 const POSIX_PATH_ROOTS = new RegExp(
-  `(^|[\\s"'(=,;:\`])\\/(?:${HOST_PATH_ROOTS})(?:\\/[^\\s"'()<>]*)?`,
+  `(^|[\\s"'(=,;:\`])\\/(?:${HOST_PATH_ROOTS})(?:\\/[^\\s"'()<>:,;]*)?`,
   'g',
 );
 const QUOTED_POSIX_PATH = new RegExp(
@@ -23,19 +23,22 @@ const QUOTED_POSIX_PATH = new RegExp(
 /** A quoted absolute file path under a root this list does not name. */
 const QUOTED_POSIX_FILE = /(["'`])\/(?:[^"'`\r\n]*\/)[^"'`\r\n]*\.[A-Za-z0-9]{1,8}\1/g;
 /** A relative path that walks out of the stack, such as ../secrets/.env. */
-const RELATIVE_ESCAPE_PATH = /(^|[\s"'(=,;:`])(?:\.\.\/)+[^\s"'`()<>]+/g;
+const RELATIVE_ESCAPE_PATH = /(^|[\s"'(=,;:`])(?:\.\.\/)+[^\s"'`()<>:,;]+/g;
 const QUOTED_UNC_PATH = /(["'`])\\\\[^"'`\r\n]*\\[^"'`\r\n]*\1/g;
-const UNC_PATH = /(^|[\s"'(=,;:`])\\\\[^\s"'`()<>]+/g;
-const FILE_URL = /\bfile:\/\/[^\s"'`()<>]+/gi;
+const UNC_PATH = /(^|[\s"'(=,;:`])\\\\[^\s"'`()<>:,;]+/g;
+const FILE_URL = /\bfile:\/\/[^\s"'`()<>:,;]+/gi;
 const QUOTED_WINDOWS_PATH = /(["'`])[A-Za-z]:[\\/][^"'`\r\n]*\1/g;
-const WINDOWS_PATH = /(^|[\s"'(=,;:`])[A-Za-z]:[\\/][^\s"'`()<>]*/g;
+const WINDOWS_PATH = /(^|[\s"'(=,;:`])[A-Za-z]:[\\/][^\s"'`()<>:,;]*/g;
 
 const PATH_PLACEHOLDER = '[path]';
 /** A standalone JWT is data a later hop may need, not a sentence to redact. */
 const STANDALONE_JWT = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
 
 export function sanitizeReasonText(value: string): string {
-  return redactSensitiveText(value)
+  // The path pass runs first. The credential pass rewrites /home/alice to
+  // /home/<user>; running it first would make the path rule stop at the `<`
+  // marker and leave the rest of the host path in the message.
+  const pathSafe = value
     .replace(QUOTED_POSIX_PATH, `$1${PATH_PLACEHOLDER}$1`)
     .replace(QUOTED_POSIX_FILE, `$1${PATH_PLACEHOLDER}$1`)
     .replace(QUOTED_UNC_PATH, `$1${PATH_PLACEHOLDER}$1`)
@@ -44,8 +47,8 @@ export function sanitizeReasonText(value: string): string {
     .replace(RELATIVE_ESCAPE_PATH, `$1${PATH_PLACEHOLDER}`)
     .replace(UNC_PATH, `$1${PATH_PLACEHOLDER}`)
     .replace(FILE_URL, PATH_PLACEHOLDER)
-    .replace(WINDOWS_PATH, `$1${PATH_PLACEHOLDER}`)
-    .trim();
+    .replace(WINDOWS_PATH, `$1${PATH_PLACEHOLDER}`);
+  return redactSensitiveText(pathSafe).trim();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
