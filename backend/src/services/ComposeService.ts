@@ -30,6 +30,7 @@ import {
 import { deriveStackExposure } from './preflight/exposure';
 import { assertPolicyAllows, type UpdatePolicyResult } from './updatePolicy';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
+import { normalizeComposeProjectName } from './composeIdentity';
 
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
@@ -161,6 +162,10 @@ export class ComposeDownFailedError extends Error {
     super(message, cause === undefined ? undefined : { cause });
     this.name = 'ComposeDownFailedError';
   }
+}
+
+export interface DownStackOptions {
+  removeVolumes?: boolean;
 }
 
 export class ComposeRollbackError extends Error {
@@ -869,13 +874,18 @@ export class ComposeService {
         const parsed: unknown = JSON.parse(result.rendered);
         // The model parser tolerates anything and returns an empty model, which
         // would read as "declares nothing"; only an object is a model.
-        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const volumesField = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>).volumes
+          : null;
+        const volumesReadable = volumesField === undefined
+          || (volumesField !== null && typeof volumesField === 'object' && !Array.isArray(volumesField));
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && volumesReadable) {
           const model = parseEffectiveModel(parsed, stackName);
           declaredVolumes = Object.values(model.volumes);
           projectName = model.projectName;
           services = new Set(model.services.map((service) => service.name));
         } else {
-          console.warn('[ComposeService] The render of %s was not a model, so its volumes cannot be checked for the recovery repository.', sanitizeForLog(stackName));
+          console.warn('[ComposeService] The render of %s was not a model, or its volume set was unreadable, so its volumes cannot be checked for the recovery repository.', sanitizeForLog(stackName));
         }
       } else {
         console.warn(
@@ -4053,7 +4063,118 @@ export class ComposeService {
     }, sendOutput);
   }
 
-  public async downStack(stackName: string, options?: { removeVolumes?: boolean }): Promise<void> {
+  /**
+   * A private directory under the Sencho data directory. A teardown snapshot is
+   * owner-only and never written inside the stack directory: the stack tree is
+   * the mutable input the snapshot exists to replace.
+   */
+  private teardownSnapshotRoot(): string {
+    return process.env.DATA_DIR || path.join(process.cwd(), 'data');
+  }
+
+  /**
+   * Write the canonical rendered model to a private staging file. `mkdtemp`
+   * publishes the directory owner-only in one step, and the file is created
+   * exclusively with owner-only permissions, so no other local user can read or
+   * replace it.
+   */
+  private async materializeTeardownSnapshot(rendered: string): Promise<{ dir: string; file: string }> {
+    const dir = await fs.promises.mkdtemp(path.join(this.teardownSnapshotRoot(), 'sencho-teardown-'));
+    try {
+      const file = path.join(dir, 'compose.snapshot.yaml');
+      await fs.promises.writeFile(file, rendered, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      return { dir, file };
+    } catch (error) {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** The normalized project name a rendered model pins, or a refusal when it has none. */
+  private verifiedTeardownProject(stackName: string, rendered: string): string {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rendered);
+    } catch {
+      throw this.teardownSnapshotRefusal(stackName, 'The rendered model is not valid JSON.');
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw this.teardownSnapshotRefusal(stackName, 'The rendered configuration is not a model.');
+    }
+    const project = normalizeComposeProjectName(parseEffectiveModel(parsed, stackName).projectName);
+    if (!project) {
+      throw this.teardownSnapshotRefusal(stackName, 'The rendered model names no usable project.');
+    }
+    return project;
+  }
+
+  private teardownSnapshotRefusal(stackName: string, detail: string): ComposeDownFailedError {
+    return new ComposeDownFailedError(
+      `Sencho could not verify the Compose model of "${stackName}", so nothing was stopped. ${detail}`,
+    );
+  }
+
+  /**
+   * The environment for the snapshot teardown. The rendered model already holds
+   * every resolved value, so the process-level Compose selectors that name live
+   * stack files or a project are removed: letting any of them apply would
+   * reintroduce the second input the snapshot removes. `COMPOSE_PROFILES` stays,
+   * because the render loaded the model with it and dropping it would remove
+   * the profile-enabled services the guard verified. The explicit `--remove-orphans`
+   * flag likewise owns the orphan policy.
+   */
+  private teardownSnapshotEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const name of [
+      'COMPOSE_FILE',
+      'COMPOSE_PATH_SEPARATOR',
+      'COMPOSE_PROJECT_NAME',
+      'COMPOSE_ENV_FILES',
+      'COMPOSE_DISABLE_ENV_FILE',
+      'COMPOSE_REMOVE_ORPHANS',
+    ]) {
+      delete env[name];
+    }
+    env.PATH = env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+    return env;
+  }
+
+  /**
+   * Whether a teardown whose volumes are not being removed has a usable model to
+   * snapshot. A stack Compose cannot render keeps the older authored-invocation
+   * path: no volume can be removed there, so there is no verified volume set the
+   * snapshot would protect, and a stack that failed to deploy must still be
+   * removable. A volume-removing teardown below refuses instead.
+   */
+  private async hasTeardownModel(stackName: string, render: SharedRender): Promise<boolean> {
+    let result: Awaited<ReturnType<SharedRender>>;
+    try {
+      result = await render();
+    } catch (error) {
+      // The fence's answer and Sencho's own input refusal are not "no model".
+      if (isDataRestoreFenceError(error)) throw error;
+      if (error instanceof ComposeExpansionRefusal) throw error;
+      return false;
+    }
+    if (result.refusal) throw new ComposeExpansionRefusal(result.refusal);
+    if (result.rendered === null) return false;
+    try {
+      this.verifiedTeardownProject(stackName, result.rendered);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Take a stack down. The guard, the protected-name checks, and the command all
+   * read one rendered model: the canonical model is written to a private staging
+   * file under Sencho data and Compose runs `-f` that file with the project name
+   * pinned from the render. The stack directory is not read again between the
+   * guard and the down, so an edit, an import move, or a shared input changed in
+   * that window cannot change what the teardown acts on.
+   */
+  public async downStack(stackName: string, options?: DownStackOptions): Promise<void> {
     await withStackComposeLock(this.nodeId, stackName, async () => {
       // Outside the try: the catch below turns only an executed failure into
       // ComposeDownFailedError, and a refusal must not be one.
@@ -4061,31 +4182,63 @@ export class ComposeService {
       await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
       // `--remove-orphans` lists one-off `run` containers too: a one-off of a declared
       // service is removed with its volumes, an orphan without them.
-      if (options?.removeVolumes) await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: true }, render);
+      if (options?.removeVolumes) {
+        await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: true }, render);
+      }
       // Compose sweeps retained hook containers with their volumes whatever
-      // `--volumes` says.
+      // `--volumes` says. It runs before the model requirement so a hook that
+      // exists on the node keeps its own specific refusal when the model cannot
+      // be read; no down follows either way.
       await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
-      const stackPath = path.join(this.baseDir, stackName);
+
+      if (!options?.removeVolumes && !(await this.hasTeardownModel(stackName, render))) {
+        // A stack Compose cannot render keeps the authored invocation when no
+        // volume is removed: there is no verified volume set to protect, and a
+        // half-created stack must still be removable.
+        const stackPath = path.join(this.baseDir, stackName);
+        try {
+          const composeArgs = await this.authoredComposeArgs(stackName, ['down', '--remove-orphans']);
+          await this.supersedeGatesForContainerOp(stackName, 'the stack was torn down during the observation');
+          await this.execute('docker', composeArgs, stackPath, undefined, true);
+        } catch (error) {
+          if (error instanceof ComposeExpansionRefusal || isDataRestoreFenceError(error)) throw error;
+          const message = `Docker Compose down failed for "${stackName}". Some containers or volumes may still be in place.`;
+          console.warn('[Teardown] %s', sanitizeForLog(message));
+          throw new ComposeDownFailedError(message, error);
+        }
+        return;
+      }
+
+      const result = await render();
+      if (result.refusal) throw new ComposeExpansionRefusal(result.refusal);
+      if (result.rendered === null) {
+        throw this.teardownSnapshotRefusal(stackName, 'The model could not be rendered.');
+      }
+      const project = this.verifiedTeardownProject(stackName, result.rendered);
+      const snapshot = await this.materializeTeardownSnapshot(result.rendered);
       try {
-        const args = options?.removeVolumes
-          ? ['down', '--volumes', '--remove-orphans']
-          : ['down', '--remove-orphans'];
-        // Resolve the arguments first, as runDown does: a refused stack costs no
-        // live gate, and stack deletion keeps a stack that still runs.
-        const composeArgs = await this.authoredComposeArgs(stackName, args);
+        const args = ['compose', '-f', snapshot.file, '-p', project, 'down'];
+        if (options?.removeVolumes) args.push('--volumes');
+        args.push('--remove-orphans');
         // Teardown removes the containers a gate would be observing (stack deletion,
         // and the rollback down of a failed template deploy), so it ends the gates
         // first, for the same reason runDown does.
         await this.supersedeGatesForContainerOp(stackName, 'the stack was torn down during the observation');
-        await this.execute('docker', composeArgs, stackPath, undefined, true);
-      } catch (error) {
-        // Sencho's refusal to run Compose is not "nothing to clean up": the stack
-        // may be running, and the caller decides what is left (stack deletion
-        // keeps the files, a template rollback has nothing started to remove).
-        if (error instanceof ComposeExpansionRefusal || isDataRestoreFenceError(error)) throw error;
-        const message = `Docker Compose down failed for "${stackName}". Some containers or volumes may still be in place.`;
-        console.warn('[Teardown] %s', sanitizeForLog(message));
-        throw new ComposeDownFailedError(message, error);
+        try {
+          await this.execute('docker', args, snapshot.dir, undefined, true, this.teardownSnapshotEnv());
+        } catch (error) {
+          // Sencho's refusal to run Compose is not "nothing to clean up": the stack
+          // may be running, and the caller decides what is left (stack deletion
+          // keeps the files, a template rollback has nothing started to remove).
+          if (error instanceof ComposeExpansionRefusal || isDataRestoreFenceError(error)) throw error;
+          const message = `Docker Compose down failed for "${stackName}". Some containers or volumes may still be in place.`;
+          console.warn('[Teardown] %s', sanitizeForLog(message));
+          throw new ComposeDownFailedError(message, error);
+        }
+      } finally {
+        // Every outcome, including a refused or failed down, removes the one
+        // staging file the snapshot lives in.
+        await fs.promises.rm(snapshot.dir, { recursive: true, force: true }).catch(() => undefined);
       }
     });
   }
