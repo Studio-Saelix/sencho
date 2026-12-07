@@ -18,6 +18,7 @@ import SelfIdentityService from './SelfIdentityService';
 import { readComposeProjectIdentity, normalizeComposeProjectName } from './composeIdentity';
 import {
   fingerprintPrunePlan,
+  normalizePruneImageReferences,
   normalizePruneTargets,
   projectPruneOwnershipLabels,
   pruneImageReferencesEqual,
@@ -775,9 +776,22 @@ class DockerController {
     return DockerController.imageRepositoryIdentities(img).size > 1;
   }
 
+  /**
+   * Whether the image listing proves that no container uses this image.
+   *
+   * Docker Engine 28.2 and older report `Containers: -1` in the image list:
+   * the count is unavailable there, not zero. Treating that sentinel as "in
+   * use" made every image unprunable on those engines. An unavailable count
+   * cannot prove a container either, so the removal stays unforced: the daemon
+   * still refuses to delete an image a container references.
+   */
+  private static imageHasNoKnownContainerRef(img: { Containers?: number | null }): boolean {
+    return typeof img.Containers !== 'number' || img.Containers <= 0;
+  }
+
   /** True when an image is unused and has no meaningful tag (dangling / untagged). */
   private static isDanglingImage(img: { RepoTags?: string[] | null; Containers?: number }): boolean {
-    if ((img.Containers ?? 0) !== 0) return false;
+    if (!DockerController.imageHasNoKnownContainerRef(img)) return false;
     const tags = img.RepoTags ?? [];
     if (tags.length === 0) return true;
     return tags.every((t) => t === '<none>:<none>');
@@ -844,6 +858,7 @@ class DockerController {
   ): Promise<
     | { status: 'removed'; bytes: number | null; estimated: boolean }
     | { status: 'absent' }
+    | { status: 'in-use' }
     | { status: 'failed'; error: string }
   > {
     const holds = await this.readImageHoldState();
@@ -879,11 +894,24 @@ class DockerController {
     if (isProtected(fresh)) {
       return { status: 'failed', error: `Image ${sanitizeForLog(fresh.Id)} became protected or held before removal` };
     }
-    if ((fresh.Containers ?? 0) !== 0) {
+    if (!DockerController.imageHasNoKnownContainerRef(fresh)) {
       return { status: 'failed', error: `Image ${sanitizeForLog(fresh.Id)} gained a container before removal` };
     }
     if (!pruneImageReferencesEqual(planned.RepoTags, fresh.RepoTags)) {
       return { status: 'failed', error: `Image references changed before removal: ${sanitizeForLog(fresh.Id)}` };
+    }
+    // Tag clearing must never touch an image a container references. The
+    // image summary cannot prove that on Engine 28.2 and older, where its
+    // count is unavailable, so the authoritative container list decides.
+    const containerImageIds = await this.liveContainerImageIds();
+    if (containerImageIds === null) {
+      return {
+        status: 'failed',
+        error: `Container image references are unreadable, so image ${sanitizeForLog(fresh.Id)} was not removed`,
+      };
+    }
+    if (containerImageIds.has(fresh.Id)) {
+      return { status: 'in-use' };
     }
     if (!options.eligible(fresh)) {
       return { status: 'failed', error: `Image ${sanitizeForLog(fresh.Id)} is no longer eligible for this prune` };
@@ -907,23 +935,148 @@ class DockerController {
       }
     }
 
+    // A non-forced full-ID delete is refused while the image carries two or
+    // more references, even two tags in one repository. Clear every reviewed
+    // tag but the last, so the final reference is still removed by full ID.
+    // The delete stays unforced, so a container that references the image
+    // still refuses it.
+    const reviewedTags = normalizePruneImageReferences(fresh.RepoTags);
+    const tagsToClear = reviewedTags.slice(0, -1);
+    const cleared = await this.clearReviewedImageTags(fresh.Id, tagsToClear);
+    if (cleared.status === 'failed') return cleared;
+
+    if (tagsToClear.length > 0) {
+      // A reference added after the review must not be removed with the image.
+      let after: PruneImageSummary | undefined;
+      try {
+        after = (await this.docker.listImages(LIST_IMAGES_WITH_SHARED_SIZE) as PruneImageSummary[])
+          .find((img) => img.Id === fresh.Id);
+      } catch (error) {
+        return {
+          status: 'failed',
+          error: `Could not confirm the references of image ${sanitizeForLog(fresh.Id)} after untagging: `
+            + sanitizeForLog(getErrorMessage(error, String(error))),
+        };
+      }
+      const reviewed = new Set(reviewedTags);
+      const unexpected = normalizePruneImageReferences(after?.RepoTags)
+        .filter((ref) => !reviewed.has(ref));
+      if (unexpected.length > 0) {
+        return {
+          status: 'failed',
+          error: `Image ${sanitizeForLog(fresh.Id)} gained a repository tag before removal: `
+            + sanitizeForLog(unexpected.join(', ')),
+        };
+      }
+    }
+
     try {
       // Not forced. The daemon refuses this when a registered container now
-      // references the image or it has two or more references. A single tag,
-      // a hold, or a container create in flight that has not registered its
-      // container yet can still slip through the final window after the list;
-      // Docker has no conditional delete that could close that residual.
+      // references the image. A container create in flight that has not
+      // registered its container yet can still slip through the final window
+      // after the list; Docker has no conditional delete that could close that
+      // residual.
       await this.docker.getImage(fresh.Id).remove({ force: false, noprune: true });
       const attributable = DockerController.attributableImageBytes(fresh);
       return { status: 'removed', bytes: attributable.bytes, estimated: attributable.estimated };
     } catch (error) {
-      if (DockerController.dockerIsNotFound(error)) return { status: 'absent' };
+      if (DockerController.dockerIsNotFound(error)) {
+        // The last reviewed tag was already the image's final reference.
+        const attributable = DockerController.attributableImageBytes(fresh);
+        return { status: 'removed', bytes: attributable.bytes, estimated: attributable.estimated };
+      }
+      // When the engine could not report a container count, a refusal that
+      // names a container is the daemon proving the image is in use. Docker's
+      // own prune skips that image; report it as skipped, not as a failure.
+      const containersUnknown = typeof fresh.Containers !== 'number' || fresh.Containers < 0;
+      if (containersUnknown && DockerController.dockerReportsImageInUse(error)) {
+        return { status: 'in-use' };
+      }
       return {
         status: 'failed',
         error: `Removal of image ${sanitizeForLog(fresh.Id)} was refused: `
           + sanitizeForLog(getErrorMessage(error, String(error))),
       };
     }
+  }
+
+  /**
+   * The full image IDs referenced by any container, from the authoritative
+   * container list. The image summary's `Containers` count is unavailable on
+   * Engine 28.2 and older, so it cannot decide whether an image is unused
+   * there. A null result means the list could not be read and the caller must
+   * fail closed rather than treat every image as free.
+   */
+  private async liveContainerImageIds(): Promise<Set<string> | null> {
+    try {
+      const containers = await this.docker.listContainers({ all: true }) as Array<{ ImageID?: string }>;
+      const ids = new Set<string>();
+      for (const container of containers) {
+        if (typeof container.ImageID === 'string' && container.ImageID.length > 0) {
+          ids.add(container.ImageID);
+        }
+      }
+      return ids;
+    } catch (error) {
+      console.error(
+        '[DockerController] Could not read container image references:',
+        sanitizeForLog(getErrorMessage(error, String(error))),
+      );
+      return null;
+    }
+  }
+
+  /** True when a daemon conflict says a container references the image. */
+  private static dockerReportsImageInUse(error: unknown): boolean {
+    const statusCode = (error as { statusCode?: number }).statusCode;
+    if (statusCode !== 409) return false;
+    const message = error instanceof Error ? error.message : String(error);
+    return /is being used by|is using its referenced image/i.test(message);
+  }
+
+  /**
+   * Untag the reviewed references of one image before its unforced full-ID
+   * delete. Each tag is inspected immediately before it is cleared: when the
+   * tag now names a different image the removal stops instead of taking that
+   * image's tag. A tag that disappeared meanwhile is skipped; the caller's
+   * final re-list notices a tag added after the review.
+   */
+  private async clearReviewedImageTags(
+    imageId: string,
+    reviewedTags: readonly string[],
+  ): Promise<{ status: 'cleared' } | { status: 'failed'; error: string }> {
+    for (const ref of reviewedTags) {
+      let currentId: string | undefined;
+      try {
+        const inspected = await this.docker.getImage(ref).inspect() as { Id?: string };
+        currentId = inspected?.Id;
+      } catch (error) {
+        if (DockerController.dockerIsNotFound(error)) continue;
+        return {
+          status: 'failed',
+          error: `Could not re-read tag ${sanitizeForLog(ref)} of image ${sanitizeForLog(imageId)}: `
+            + sanitizeForLog(getErrorMessage(error, String(error))),
+        };
+      }
+      if (currentId !== imageId) {
+        return {
+          status: 'failed',
+          error: `Tag ${sanitizeForLog(ref)} now names a different image, so image `
+            + `${sanitizeForLog(imageId)} was not removed`,
+        };
+      }
+      try {
+        await this.docker.getImage(ref).remove({ force: false, noprune: true });
+      } catch (error) {
+        if (DockerController.dockerIsNotFound(error)) continue;
+        return {
+          status: 'failed',
+          error: `Untagging ${sanitizeForLog(ref)} of image ${sanitizeForLog(imageId)} was refused: `
+            + sanitizeForLog(getErrorMessage(error, String(error))),
+        };
+      }
+    }
+    return { status: 'cleared' };
   }
 
   /**
@@ -971,6 +1124,20 @@ class DockerController {
       };
     }
 
+    // The image summary's container count is unavailable on Engine 28.2 and
+    // older. The container list is authoritative on every engine, so it
+    // decides whether an image is free; an unreadable list removes nothing.
+    const containerImageIds = await this.liveContainerImageIds();
+    if (containerImageIds === null) {
+      return {
+        success: false,
+        reclaimedBytes: 0,
+        reclaimedBytesUnknown: true,
+        reclaimedBytesEstimated: false,
+        failures: ['Container image references are unreadable, so no image was removed'],
+      };
+    }
+
     const selfIdentity = SelfIdentityService.getInstance();
     const isProtected = (img: PruneImageSummary): boolean =>
       DockerController.isRecoveryHelperImage(img)
@@ -982,7 +1149,7 @@ class DockerController {
     // The reviewed listing is the only source of candidates. An image that
     // becomes dangling after this point is not on it and is left alone.
     const reviewed = (await this.docker.listImages(LIST_IMAGES_WITH_SHARED_SIZE) as PruneImageSummary[])
-      .filter((img) => options.eligible(img) && !isProtected(img));
+      .filter((img) => !containerImageIds.has(img.Id) && options.eligible(img) && !isProtected(img));
 
     let reclaimedBytes = 0;
     let reclaimedBytesUnknown = false;
@@ -1035,7 +1202,7 @@ class DockerController {
       // reviews unused images and re-reads holds before each removal.
       return this.pruneImagesVerified({
         context: 'pruneSystem(images)',
-        eligible: (img) => (img.Containers ?? 0) === 0
+        eligible: (img) => DockerController.imageHasNoKnownContainerRef(img)
           && (!labelFilter || DockerController.matchesLabelFilter(img.Labels, labelFilter)),
         isImageHeld,
       });
@@ -1170,10 +1337,15 @@ class DockerController {
     const absDirToStack = DockerController.buildAbsDirMap(knownStackNames, baseDir);
     const resolvedBase = path.resolve(baseDir);
 
-    // Build imageId → set of Sencho stacks (multi-stack reverse index).
+    // Build imageId → set of Sencho stacks (multi-stack reverse index) and
+    // imageId → container count. The count comes from the container list
+    // because Engine 28.2 and older report `Containers: -1` in the image
+    // summary, which cannot tell a used image from a free one.
     const imageToStacks = new Map<string, Set<string>>();
+    const imageContainerCounts = new Map<string, number>();
     for (const c of allContainers as any[]) {
       if (!c.ImageID) continue;
+      imageContainerCounts.set(c.ImageID, (imageContainerCounts.get(c.ImageID) ?? 0) + 1);
       const stack = DockerController.resolveContainerStack(
         c.Labels, projectToStack, knownSet, absDirToStack, resolvedBase,
       );
@@ -1209,15 +1381,16 @@ class DockerController {
       .map((img: any) => {
         const usedByStacks = [...(imageToStacks.get(img.Id) ?? [])].sort((a, b) => a.localeCompare(b));
         const managedBy = usedByStacks[0] ?? null;
+        const containerCount = imageContainerCounts.get(img.Id) ?? 0;
         const managedStatus: ClassifiedImage['managedStatus'] =
-          img.Containers === 0 ? 'unused' :
+          containerCount === 0 ? 'unused' :
           managedBy ? 'managed' : 'unmanaged';
         const rollbackProtectionKind = rollbackKind(img.Id);
         return {
           Id: img.Id,
           RepoTags: img.RepoTags ?? [],
           Size: img.Size ?? 0,
-          Containers: img.Containers ?? 0,
+          Containers: containerCount,
           usedByStacks,
           managedBy,
           managedStatus,
@@ -1503,7 +1676,8 @@ class DockerController {
       );
       return this.pruneImagesVerified({
         context: 'pruneManagedOnly(images)',
-        eligible: (img) => (img.Containers ?? 0) === 0 && resolveStack(img.Labels ?? undefined, ownership) !== null,
+        eligible: (img) => DockerController.imageHasNoKnownContainerRef(img)
+          && resolveStack(img.Labels ?? undefined, ownership) !== null,
         verify: async (fresh, planned) => {
           const reviewedStack = resolveStack(planned.Labels ?? undefined, ownership);
           if (reviewedStack === null) return false;
@@ -1559,6 +1733,10 @@ class DockerController {
       // Networks have no on-disk size; the dry-run still reports 0 so the
       // shape matches the destructive path.
     } else if (target === 'images') {
+      // The image summary's container count is unavailable on Engine 28.2 and
+      // older, so the authoritative container list decides what is free.
+      const containerImageIds = await this.liveContainerImageIds();
+      if (containerImageIds === null) return { reclaimableBytes: 0 };
       const resolveStack = (labels: Record<string, string> | undefined) =>
         DockerController.resolveContainerStack(
           labels, projectToStack, knownSet, absDirToStack, resolvedBase,
@@ -1577,7 +1755,8 @@ class DockerController {
       const { buildUnifiedHeldImagePredicate } = await import('./recoveryHeldImages');
       const isImageHeld = buildUnifiedHeldImagePredicate(this.nodeId);
       const prunable = rawImages.filter((img) => {
-        if (img.Containers !== 0 || selfIdentity.isOwnImage(img.Id) || isImageHeld(img.Id)) return false;
+        if (containerImageIds.has(img.Id) || !DockerController.imageHasNoKnownContainerRef(img)
+          || selfIdentity.isOwnImage(img.Id) || isImageHeld(img.Id)) return false;
         // An image referenced by more than one repository, whether by tag or
         // digest, cannot be removed by the plan's non-forced full-ID delete.
         if (DockerController.hasMultipleRepositoryIdentities(img)) return false;
@@ -2401,6 +2580,11 @@ class DockerController {
         id: item.id, target: 'images', status: 'skipped', reason: 'Image no longer exists',
       });
     }
+    if (removal.status === 'in-use') {
+      return DockerController.plannedImageResult({
+        id: item.id, target: 'images', status: 'skipped', reason: 'Image has container references',
+      });
+    }
     return DockerController.plannedImageResult({
       id: item.id,
       target: 'images',
@@ -2419,6 +2603,7 @@ class DockerController {
    */
   private async reclaimableImagesFromListing(
     images: Array<{ Id: string; Size?: number; SharedSize?: number; Containers?: number }>,
+    containerImageIds: Set<string>,
   ): Promise<{ bytes: number; count: number }> {
     const { readHeldImageLookup } = await import('./recoveryHeldImages');
     const held = readHeldImageLookup(this.nodeId);
@@ -2426,7 +2611,7 @@ class DockerController {
       console.warn('[DockerController] Held image state unreadable; reporting no reclaimable images');
       return { bytes: 0, count: 0 };
     }
-    const unused = images.filter((img) => (img.Containers ?? 0) === 0 && !held.isHeld(img.Id));
+    const unused = images.filter((img) => !containerImageIds.has(img.Id) && !held.isHeld(img.Id));
     if (DockerController.sharedSizesFromListing(unused) !== null) {
       return {
         bytes: unused.reduce((acc, img) => acc + Math.max(0, (img.Size ?? 0) - (img.SharedSize ?? 0)), 0),
@@ -2478,7 +2663,14 @@ class DockerController {
       { Containers: dfContainers.Containers, Volumes: dfVolumes.Volumes },
     );
 
-    const reclaimableImages = await this.reclaimableImagesFromListing(images);
+    // The container section of `docker system df` reports the live container
+    // list on every engine, unlike the image summary's container count.
+    const containerImageIds = new Set<string>();
+    for (const c of dfContainers.Containers ?? []) {
+      if (c.ImageID) containerImageIds.add(c.ImageID);
+    }
+
+    const reclaimableImages = await this.reclaimableImagesFromListing(images, containerImageIds);
 
     const knownSet = new Set(knownStackNames);
     const absDirToStack = DockerController.buildAbsDirMap(knownStackNames, baseDir);
@@ -2497,7 +2689,7 @@ class DockerController {
     let managedImageBytes = 0;
     let unmanagedImageBytes = 0;
     for (const img of images) {
-      if (img.Containers === 0 || isFullySyntheticHoldImage(img.RepoTags ?? [])) continue;
+      if (!containerImageIds.has(img.Id) || isFullySyntheticHoldImage(img.RepoTags ?? [])) continue;
       const size = img.Size ?? 0;
       if (managedImageIds.has(img.Id)) managedImageBytes += size;
       else unmanagedImageBytes += size;

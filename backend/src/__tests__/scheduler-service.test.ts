@@ -987,6 +987,7 @@ describe('SchedulerService - executePrune', () => {
     const removed: string[] = [];
     const fakeDocker = {
       listImages: vi.fn(async () => images),
+      listContainers: vi.fn(async () => []),
       getImage: vi.fn((id: string) => ({
         remove: vi.fn(async () => { removed.push(id); }),
       })),
