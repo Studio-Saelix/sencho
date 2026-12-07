@@ -1649,15 +1649,24 @@ describe('ComposeService secret volume guard', () => {
       expect(mutations()).toEqual([]);
     });
 
-    it.each(['runDown', 'downStack'] as const)('%s still takes the stack down when Compose cannot be spawned and no hook exists', async (method) => {
+    it('runDown still takes the stack down when Compose cannot be spawned and no hook exists', async () => {
       // A render rejection means the docker CLI cannot be spawned. With no
       // hook container on the node there is nothing Compose can clean up.
       h.endpointReadsRender = false;
       vi.spyOn(ComposeService.prototype, 'renderConfig').mockRejectedValue(new Error('Docker CLI unavailable on this node'));
 
-      await svc()[method](stack);
+      await svc().runDown(stack);
 
       expect(mutations()).toHaveLength(1);
+      expect(events).not.toContain('inspect:c-hook');
+    });
+
+    it('downStack refuses when Compose cannot be spawned, because no teardown snapshot can be verified', async () => {
+      h.endpointReadsRender = false;
+      vi.spyOn(ComposeService.prototype, 'renderConfig').mockRejectedValue(new Error('Docker CLI unavailable on this node'));
+
+      await expect(svc().downStack(stack)).rejects.toMatchObject({ name: 'ComposeDownFailedError' });
+      expect(mutations()).toEqual([]);
       expect(events).not.toContain('inspect:c-hook');
     });
 

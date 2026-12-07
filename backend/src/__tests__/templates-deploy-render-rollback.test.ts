@@ -224,7 +224,7 @@ describe('POST /api/templates/deploy when the volume removal of the rollback is 
     expect(res.body.rolledBack).toBe(true);
     expect(downStack.mock.calls).toEqual([
       ['repo-volume-rollback', { removeVolumes: true }],
-      ['repo-volume-rollback'],
+      ['repo-volume-rollback', { allowUnverifiedRender: true }],
     ]);
     const { FileSystemService } = await import('../services/FileSystemService');
     expect(await FileSystemService.getInstance().getStacks()).not.toContain('repo-volume-rollback');
@@ -427,7 +427,7 @@ describe('POST /api/templates/deploy when the template reaches a reserved secret
     expect(res.body).toMatchObject({ code: 'secret_volume_protected', rolledBack: true });
     expect(downStack.mock.calls).toEqual([
       ['secret-template', { removeVolumes: true }],
-      ['secret-template'],
+      ['secret-template', { allowUnverifiedRender: true }],
     ]);
     const { FileSystemService } = await import('../services/FileSystemService');
     expect(await FileSystemService.getInstance().getStacks()).not.toContain('secret-template');
