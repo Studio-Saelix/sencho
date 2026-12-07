@@ -18,6 +18,7 @@ import SelfIdentityService from './SelfIdentityService';
 import { readComposeProjectIdentity, normalizeComposeProjectName } from './composeIdentity';
 import {
   fingerprintPrunePlan,
+  normalizePruneImageReferences,
   normalizePruneTargets,
   projectPruneOwnershipLabels,
   pruneImageReferencesEqual,
@@ -878,6 +879,19 @@ class DockerController {
     if (!pruneImageReferencesEqual(planned.RepoTags, fresh.RepoTags)) {
       return { status: 'failed', error: `Image references changed before removal: ${sanitizeForLog(fresh.Id)}` };
     }
+    // Tag clearing must never touch an image a container references. The
+    // image summary cannot prove that on Engine 28.2 and older, where its
+    // count is unavailable, so the authoritative container list decides.
+    const containerImageIds = await this.liveContainerImageIds();
+    if (containerImageIds === null) {
+      return {
+        status: 'failed',
+        error: `Container image references are unreadable, so image ${sanitizeForLog(fresh.Id)} was not removed`,
+      };
+    }
+    if (containerImageIds.has(fresh.Id)) {
+      return { status: 'in-use' };
+    }
     if (!options.eligible(fresh)) {
       return { status: 'failed', error: `Image ${sanitizeForLog(fresh.Id)} is no longer eligible for this prune` };
     }
@@ -900,17 +914,56 @@ class DockerController {
       }
     }
 
+    // A non-forced full-ID delete is refused while the image carries two or
+    // more references, even two tags in one repository. Clear every reviewed
+    // tag but the last, so the final reference is still removed by full ID.
+    // The delete stays unforced, so a container that references the image
+    // still refuses it.
+    const reviewedTags = normalizePruneImageReferences(fresh.RepoTags);
+    const tagsToClear = reviewedTags.slice(0, -1);
+    const cleared = await this.clearReviewedImageTags(fresh.Id, tagsToClear);
+    if (cleared.status === 'failed') return cleared;
+
+    if (tagsToClear.length > 0) {
+      // A reference added after the review must not be removed with the image.
+      let after: PruneImageSummary | undefined;
+      try {
+        after = (await this.docker.listImages(LIST_IMAGES_WITH_SHARED_SIZE) as PruneImageSummary[])
+          .find((img) => img.Id === fresh.Id);
+      } catch (error) {
+        return {
+          status: 'failed',
+          error: `Could not confirm the references of image ${sanitizeForLog(fresh.Id)} after untagging: `
+            + sanitizeForLog(getErrorMessage(error, String(error))),
+        };
+      }
+      const reviewed = new Set(reviewedTags);
+      const unexpected = normalizePruneImageReferences(after?.RepoTags)
+        .filter((ref) => !reviewed.has(ref));
+      if (unexpected.length > 0) {
+        return {
+          status: 'failed',
+          error: `Image ${sanitizeForLog(fresh.Id)} gained a repository tag before removal: `
+            + sanitizeForLog(unexpected.join(', ')),
+        };
+      }
+    }
+
     try {
       // Not forced. The daemon refuses this when a registered container now
-      // references the image or it has two or more references. A single tag,
-      // a hold, or a container create in flight that has not registered its
-      // container yet can still slip through the final window after the list;
-      // Docker has no conditional delete that could close that residual.
+      // references the image. A container create in flight that has not
+      // registered its container yet can still slip through the final window
+      // after the list; Docker has no conditional delete that could close that
+      // residual.
       await this.docker.getImage(fresh.Id).remove({ force: false, noprune: true });
       const attributable = DockerController.attributableImageBytes(fresh);
       return { status: 'removed', bytes: attributable.bytes, estimated: attributable.estimated };
     } catch (error) {
-      if (DockerController.dockerIsNotFound(error)) return { status: 'absent' };
+      if (DockerController.dockerIsNotFound(error)) {
+        // The last reviewed tag was already the image's final reference.
+        const attributable = DockerController.attributableImageBytes(fresh);
+        return { status: 'removed', bytes: attributable.bytes, estimated: attributable.estimated };
+      }
       // When the engine could not report a container count, a refusal that
       // names a container is the daemon proving the image is in use. Docker's
       // own prune skips that image; report it as skipped, not as a failure.
@@ -958,6 +1011,51 @@ class DockerController {
     if (statusCode !== 409) return false;
     const message = error instanceof Error ? error.message : String(error);
     return /is being used by|is using its referenced image/i.test(message);
+  }
+
+  /**
+   * Untag the reviewed references of one image before its unforced full-ID
+   * delete. Each tag is inspected immediately before it is cleared: when the
+   * tag now names a different image the removal stops instead of taking that
+   * image's tag. A tag that disappeared meanwhile is skipped; the caller's
+   * final re-list notices a tag added after the review.
+   */
+  private async clearReviewedImageTags(
+    imageId: string,
+    reviewedTags: readonly string[],
+  ): Promise<{ status: 'cleared' } | { status: 'failed'; error: string }> {
+    for (const ref of reviewedTags) {
+      let currentId: string | undefined;
+      try {
+        const inspected = await this.docker.getImage(ref).inspect() as { Id?: string };
+        currentId = inspected?.Id;
+      } catch (error) {
+        if (DockerController.dockerIsNotFound(error)) continue;
+        return {
+          status: 'failed',
+          error: `Could not re-read tag ${sanitizeForLog(ref)} of image ${sanitizeForLog(imageId)}: `
+            + sanitizeForLog(getErrorMessage(error, String(error))),
+        };
+      }
+      if (currentId !== imageId) {
+        return {
+          status: 'failed',
+          error: `Tag ${sanitizeForLog(ref)} now names a different image, so image `
+            + `${sanitizeForLog(imageId)} was not removed`,
+        };
+      }
+      try {
+        await this.docker.getImage(ref).remove({ force: false, noprune: true });
+      } catch (error) {
+        if (DockerController.dockerIsNotFound(error)) continue;
+        return {
+          status: 'failed',
+          error: `Untagging ${sanitizeForLog(ref)} of image ${sanitizeForLog(imageId)} was refused: `
+            + sanitizeForLog(getErrorMessage(error, String(error))),
+        };
+      }
+    }
+    return { status: 'cleared' };
   }
 
   /**

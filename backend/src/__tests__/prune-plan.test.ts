@@ -1293,6 +1293,61 @@ describe('DockerController.executePrunePlan', () => {
     }));
   });
 
+  it('plans and removes an unused image with two tags in one repository', async () => {
+    // The daemon refuses a non-forced ID delete while two tags reference the
+    // image. The plan offers it, so the confirm must clear the reviewed tags
+    // but the last before deleting by full ID instead of failing every time.
+    const planned = {
+      Id: 'img-same-repo',
+      RepoTags: ['app:1', 'app:latest'],
+      Labels: { 'com.docker.compose.project': 'my-stack' },
+      Size: 100,
+      SharedSize: 0,
+      Containers: 0,
+    };
+    const afterClear = { ...planned, RepoTags: ['app:latest'] };
+    const removes = mockImageRemove(undefined, () => 'img-same-repo');
+
+    const result = await executeForcedFreshImagePlan([
+      [planned], [planned], [planned], [afterClear],
+    ]);
+
+    expect(removes).toEqual([
+      { name: 'app:1', force: false, noprune: true },
+      { name: 'img-same-repo', force: false, noprune: true },
+    ]);
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ id: 'img-same-repo', status: 'removed' }),
+    ]);
+    expect(result.success).toBe(true);
+  });
+
+  it('never clears tags on an image a container references', async () => {
+    // The composition that matters: an engine without a container count makes
+    // the image eligible, but tag clearing must still refuse a live container
+    // reference. The plan was reviewed before the container appeared.
+    const img = {
+      Id: 'img-in-use',
+      RepoTags: ['app:1', 'app:latest'],
+      Size: 100,
+      SharedSize: 0,
+      Containers: -1,
+    };
+    mockDocker.listContainers
+      .mockResolvedValueOnce([]) // plan review saw no container
+      .mockResolvedValue([{ ImageID: 'img-in-use' }]); // live check sees it
+    const removes = mockImageRemove(undefined, () => 'img-in-use');
+
+    const result = await executeForcedFreshImagePlan([[img], [img], [img]]);
+
+    expect(removes).toEqual([]);
+    expect(result.outcomes[0]).toEqual(expect.objectContaining({
+      status: 'skipped',
+      reason: 'Image has container references',
+    }));
+    expect(result.success).toBe(true);
+  });
+
   it('removes a dangling planned image by id and reports evidenced bytes', async () => {
     const img = { Id: 'img-dang', RepoTags: ['<none>:<none>'], Size: 20, SharedSize: 0, Containers: 0 };
     const removes = mockImageRemove();

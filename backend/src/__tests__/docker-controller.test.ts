@@ -846,7 +846,10 @@ describe('DockerController - pruneSystem', () => {
       { Id: 'img-used', RepoTags: ['app:2'], Containers: 1, SharedSize: 0, Size: 4096 },
     ]);
     const removeFn = vi.fn().mockResolvedValue(undefined);
-    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+    mockDocker.getImage.mockImplementation((_ref: string) => ({
+      inspect: vi.fn().mockResolvedValue({ Id: 'img-free' }),
+      remove: removeFn,
+    }));
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneSystem('images');
@@ -870,6 +873,31 @@ describe('DockerController - pruneSystem', () => {
     const result = await dc.pruneSystem('images');
 
     expect(removeFn).toHaveBeenCalledWith({ force: false, noprune: true });
+    expect(result).toMatchObject({ success: true, reclaimedBytes: 2048 });
+  });
+
+  it('prunes an unused image that carries two tags in one repository', async () => {
+    // Docker refuses a non-forced ID delete while two tags reference the image,
+    // even two tags in one repository. The reviewed tags but the last are
+    // cleared first, then the image is deleted by its full ID.
+    let images = [{
+      Id: 'img-two', RepoTags: ['app:latest', 'app:1'], Containers: 0, SharedSize: 0, Size: 2048,
+    }];
+    mockDocker.listImages.mockImplementation(async () => structuredClone(images));
+    const removes: string[] = [];
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockResolvedValue({ Id: 'img-two' }),
+      remove: vi.fn().mockImplementation(async () => {
+        removes.push(ref);
+        if (ref === 'app:1') images[0] = { ...images[0], RepoTags: ['app:latest'] };
+        else images = [];
+      }),
+    }));
+
+    const dc = DockerController.getInstance(1);
+    const result = await dc.pruneSystem('images');
+
+    expect(removes).toEqual(['app:1', 'img-two']);
     expect(result).toMatchObject({ success: true, reclaimedBytes: 2048 });
   });
 
@@ -1041,7 +1069,10 @@ describe('DockerController - prune holds (isImageHeld)', () => {
       { Id: 'img-free', RepoTags: ['app:2'], Containers: 0, SharedSize: 0, Size: 2000 },
     ]);
     const removeFn = vi.fn().mockResolvedValue(undefined);
-    mockDocker.getImage.mockReturnValue({ remove: removeFn });
+    mockDocker.getImage.mockImplementation(() => ({
+      inspect: vi.fn().mockResolvedValue({ Id: 'img-free' }),
+      remove: removeFn,
+    }));
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneSystem('images', undefined, (id: string) => id === 'img-held');
@@ -1152,7 +1183,10 @@ describe('DockerController - prune holds (isImageHeld)', () => {
     mockDocker.listImages.mockResolvedValue([
       { Id: 'img-free', RepoTags: ['app:1'], Containers: 0, SharedSize: 0, Size: 999 },
     ]);
-    mockDocker.getImage.mockReturnValue({ remove: vi.fn().mockResolvedValue(undefined) });
+    mockDocker.getImage.mockImplementation(() => ({
+      inspect: vi.fn().mockResolvedValue({ Id: 'img-free' }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }));
 
     const dc = DockerController.getInstance(1);
     const result = await dc.pruneSystem('images');
@@ -2030,7 +2064,10 @@ describe('DockerController - managed image prune accounting', () => {
         Images: listImages.map((img) => ({ Id: img.Id, SharedSize: 0, Size: img.Size })),
         LayersSize: 500,
       });
-    mockDocker.getImage.mockReturnValue({ remove: vi.fn().mockResolvedValue(undefined) });
+    mockDocker.getImage.mockImplementation((ref: string) => ({
+      inspect: vi.fn().mockResolvedValue({ Id: ref === 'svc:1' ? 'img-label' : ref }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }));
 
     const dc = DockerController.getInstance(1);
     const plan = await dc.buildPrunePlan(['images'], 'managed', ['any-stack'], 1);
@@ -2042,6 +2079,8 @@ describe('DockerController - managed image prune accounting', () => {
     // match and a path-only label are not ownership evidence.
     expect(planIds).toEqual(['img-label']);
     expect(estimate.reclaimableBytes).toBe(100);
+    // The one owned image is deleted by ID; no other image is touched. A single
+    // tag is left for the ID delete instead of being untagged.
     const removeCalls = mockDocker.getImage.mock.calls.map((c: unknown[]) => c[0]).sort();
     expect(removeCalls).toEqual(planIds);
   });
