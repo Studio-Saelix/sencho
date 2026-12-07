@@ -18,6 +18,7 @@ import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
 const {
   mockSpawn,
   mockGetContainersByStack, mockGetLegacyOrphanContainersByStack, mockRemoveContainers, mockListContainers,
+  mockNoEnvTeardownProjectIsSafe,
   mockContainerInspect, mockContainerLogs, mockImageInspect,
   mockGetRegistries, mockResolveDockerConfig,
   mockBackupStackFiles, mockRestoreStackFiles,
@@ -65,6 +66,7 @@ const {
   MockComposeExpansionRefusal,
   mockSpawn: vi.fn(),
   mockGetContainersByStack: vi.fn().mockResolvedValue([]),
+  mockNoEnvTeardownProjectIsSafe: vi.fn().mockResolvedValue({ safe: true }),
   mockGetLegacyOrphanContainersByStack: vi.fn().mockResolvedValue([]),
   mockRemoveContainers: vi.fn().mockResolvedValue([]),
   mockListContainers: vi.fn().mockResolvedValue([]),
@@ -204,6 +206,7 @@ vi.mock('../services/DockerController', () => ({
   default: {
     getInstance: () => ({
       getContainersByStack: mockGetContainersByStack,
+      noEnvTeardownProjectIsSafe: mockNoEnvTeardownProjectIsSafe,
       getLegacyOrphanContainersByStack: mockGetLegacyOrphanContainersByStack,
       classifyLegacyOrphansForUpdate: mockClassifyLegacyOrphansForUpdate,
       removeContainers: mockRemoveContainers,
@@ -3504,6 +3507,31 @@ describe('ComposeService - downStack', () => {
     expect(args[args.indexOf('-p') + 1]).toBe('my-stack');
   });
 
+  it('retries the render without env-file resolution when a service env_file is missing', async () => {
+    setupAutoCloseSpawn();
+    const svc = ComposeService.getInstance(1);
+    const rendered = JSON.stringify({
+      name: 'my-stack',
+      services: { web: { image: 'alpine:3.20' } },
+      volumes: {},
+    });
+    const renderSpy = vi.spyOn(svc, 'renderConfig')
+      .mockResolvedValueOnce({
+        rendered: null,
+        stderr: 'env file /tmp/x/app.env not found: stat /tmp/x/app.env: no such file or directory',
+        code: 1,
+        timedOut: false,
+      })
+      .mockResolvedValueOnce({ rendered, stderr: '', code: 0, timedOut: false });
+
+    await svc.downStack('my-stack');
+
+    expect(renderSpy).toHaveBeenCalledTimes(2);
+    expect(renderSpy.mock.calls[1]?.[1]).toMatchObject({ noEnvResolution: true });
+    const args = snapshotDownArgs();
+    expect(args[args.indexOf('-p') + 1]).toBe('my-stack');
+  });
+
   it('runs docker compose down without --volumes when removeVolumes is false', async () => {
     setupAutoCloseSpawn();
 
@@ -3529,6 +3557,21 @@ describe('ComposeService - downStack', () => {
     expect(args.slice(0, 2)).toEqual(['compose', '-f']);
     expect(args).not.toContain('--volumes');
     expect(args).toContain('--remove-orphans');
+  });
+
+  it('does not retry without env files for a teardown that removes volumes', async () => {
+    setupAutoCloseSpawn();
+    const svc = ComposeService.getInstance(1);
+    const renderSpy = vi.spyOn(svc, 'renderConfig').mockResolvedValue({
+      rendered: null,
+      stderr: 'env file /tmp/x/app.env not found: stat /tmp/x/app.env: no such file or directory',
+      code: 1,
+      timedOut: false,
+    });
+
+    await expect(svc.downStack('my-stack', { removeVolumes: true })).rejects.toBeTruthy();
+
+    expect(renderSpy.mock.calls.every((call) => call[1]?.noEnvResolution !== true)).toBe(true);
   });
 
   it('writes the snapshot under Sencho data with owner-only permissions and removes it after the down', async () => {

@@ -1579,6 +1579,124 @@ class DockerController {
     return Math.max(0, virt - (sharedSizes.get(img.Id) ?? 0));
   }
 
+  /**
+   * Remove the unused volumes that belong to one stack being deleted. This is
+   * the cleanup after `down --volumes`, so a volume the stack no longer
+   * declares is still removable by the stack's own project label.
+   *
+   * Unlike a node-wide managed prune, another stack whose Compose identity is
+   * unreadable must not block it: only volumes labelled with this stack's
+   * project are eligible, and the project must not be claimed by another
+   * stack. The stack's own identity must be readable, because guessing would
+   * risk another project's volumes.
+   */
+  public async pruneVolumesForDeletedStack(stackName: string): Promise<{
+    removed: number;
+    remaining: string[];
+    reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'daemon-refused';
+  }> {
+    const baseDir = this.composeBaseDir();
+    const identity = await readComposeProjectIdentity(stackName, this.nodeId, baseDir);
+    const project = identity.project ?? normalizeComposeProjectName(stackName);
+    if (!project) {
+      throw new Error(`Could not establish the Compose project of "${stackName}".`);
+    }
+
+    const allStackNames = await FileSystemService.getInstance(this.nodeId).getStacks();
+    const index = await DockerController.buildOwnershipIndex(allStackNames, baseDir, this.nodeId);
+    const listed = await this.docker.listVolumes();
+    const volumes = (this.validateApiData<{ Volumes?: Array<{
+      Name: string;
+      Labels?: Record<string, string> | null;
+    }> }>(listed)).Volumes ?? [];
+    const forProject = volumes.filter((vol): vol is { Name: string; Labels?: Record<string, string> | null } =>
+      Boolean(vol.Name) && vol.Labels?.['com.docker.compose.project'] === project);
+
+    const ambiguous = index.ambiguousProjects.has(project);
+    const owner = index.projectToStack.get(project);
+    const foreign = owner !== undefined && owner !== stackName;
+    let reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | null =
+      ambiguous ? 'ambiguous-project' : foreign ? 'other-stack' : identity.unknown ? 'identity-unreadable' : null;
+    if (reason === null && index.unknownStacks.some((s) => s !== stackName)) {
+      // Fail closed: another stack's identity cannot be read, so its authored
+      // text is not consulted and no form of claim has to be recognised. The
+      // deleted stack's leftover volumes stay and are reported, and a retry
+      // finishes once every stack on the node is readable.
+      reason = 'unreadable-stack';
+    }
+    if (reason !== null) {
+      // Nothing needs removal when `down --volumes` already cleared every
+      // volume for this project; only report a failure when some remain.
+      if (forProject.length === 0) return { removed: 0, remaining: [] };
+      return { removed: 0, remaining: forProject.map((vol) => vol.Name), reason };
+    }
+
+    const usage = await this.volumeUsageOrThrow();
+    const selfIdentity = SelfIdentityService.getInstance();
+    const remaining: string[] = [];
+    let removed = 0;
+    for (const vol of forProject) {
+      if (selfIdentity.isOwnVolume(vol.Name)) continue;
+      if (isSecretVolumeRef(vol.Name, vol.Labels)) continue;
+      if (DockerController.isRecoveryRepositoryLabel(vol.Labels)) continue;
+      const volumeUsage = usage.get(vol.Name);
+      // In use or missing usage is kept; that is not a cleanup failure.
+      if (!volumeUsage || volumeUsage.refCount !== 0) continue;
+      try {
+        await this.docker.getVolume(vol.Name).remove({ force: false });
+        removed += 1;
+      } catch {
+        remaining.push(vol.Name);
+      }
+    }
+    return { removed, remaining, ...(remaining.length > 0 ? { reason: 'daemon-refused' as const } : {}) };
+  }
+
+  /**
+   * Whether a teardown model rendered without service env files names a project
+   * that is safe to act on. A lost env file can also feed the project name or an
+   * interpolation, so the rendered name must be this stack's unclaimed project,
+   * and every container carrying that project must have been started from this
+   * stack folder. The second half stops a default project name from stopping a
+   * project that runs outside the stacks directory.
+   */
+  public async noEnvTeardownProjectIsSafe(
+    stackName: string,
+    project: string,
+  ): Promise<{ safe: boolean; reason?: string }> {
+    const baseDir = this.composeBaseDir();
+    const allStackNames = await FileSystemService.getInstance(this.nodeId).getStacks();
+    const index = await DockerController.buildOwnershipIndex(allStackNames, baseDir, this.nodeId);
+    if (index.ambiguousProjects.has(project)) {
+      return { safe: false, reason: 'the project is claimed by more than one stack' };
+    }
+    const owner = index.projectToStack.get(project);
+    if (owner && owner !== stackName) {
+      return { safe: false, reason: 'the project belongs to another stack' };
+    }
+    const stackDir = path.join(baseDir, stackName);
+    const all = await this.docker.listContainers({ all: true }) as Array<{
+      Labels?: Record<string, string>;
+    }>;
+    for (const container of all) {
+      const labels = container.Labels ?? {};
+      const inFolder = DockerController.containerHasStackDirEvidence(labels, stackDir);
+      const claimed = labels['com.docker.compose.project'];
+      if (inFolder) {
+        if (claimed && normalizeComposeProjectName(claimed) !== project) {
+          return { safe: false, reason: 'the containers started from this folder use a different project' };
+        }
+        continue;
+      }
+      // A container carrying the resolved project but started elsewhere is not
+      // this stack's: a missing env file may have supplied that project name.
+      if (claimed && normalizeComposeProjectName(claimed) === project) {
+        return { safe: false, reason: 'the project has containers started outside this stack folder' };
+      }
+    }
+    return { safe: true };
+  }
+
   public async pruneManagedOnly(
     target: 'images' | 'volumes' | 'networks',
     knownStackNames: string[],

@@ -71,7 +71,7 @@ export type DeleteDeployedStackResult =
   | { ok: true; status: 'deleted' | 'already_absent' }
   | {
       ok: false;
-      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'data_restore' | 'failed';
+      code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'volume_cleanup_failed' | 'data_restore' | 'failed';
       error: string;
       existingAction?: string;
     };
@@ -399,15 +399,44 @@ export class DeployedStackDeletionService {
         }
       }
 
-      if (intent.prune_volumes_requested === 1) {
+      // The folder was already gone, so there is no stack identity to attribute
+      // a volume to; the cleanup would guess the folder name and could remove a
+      // differently started project's volume.
+      if (intent.prune_volumes_requested === 1 && !stackDirAbsent) {
+        const cleanupCause = (reason: string | undefined): string => {
+          switch (reason) {
+            case 'identity-unreadable': return 'its Compose identity could not be read';
+            case 'ambiguous-project': return 'more than one stack claims its Compose project';
+            case 'other-stack': return 'its Compose project belongs to another stack';
+            case 'unreadable-stack': return 'another unreadable stack may claim its Compose project';
+            case 'daemon-refused': return 'the daemon refused a volume removal';
+            default: return 'the volume list or its usage could not be read';
+          }
+        };
+        let remaining: string[] = [];
+        let reason: string | undefined;
         try {
-          await DockerController.getInstance(nodeId).pruneManagedOnly('volumes', [stackName]);
+          const cleanup = await DockerController.getInstance(nodeId).pruneVolumesForDeletedStack(stackName);
+          remaining = cleanup.remaining;
+          reason = cleanup.reason;
         } catch (pruneErr) {
+          remaining = ['unknown'];
+          reason = undefined;
           console.warn(
-            '[DeployedStackDeletion] Volume prune failed for %s, continuing delete:',
+            '[DeployedStackDeletion] Volume cleanup could not complete for %s, keeping the stack files:',
             sanitizeForLog(stackName),
-            pruneErr,
+            errorMessageForLog(pruneErr),
           );
+        }
+        if (remaining.length > 0) {
+          // Deleting the files now would make a later managed prune unable to
+          // attribute the remaining volume, so keep the stack and say why.
+          db.updateCleanupPendingStatus(intentId, 'cancelled');
+          return {
+            ok: false,
+            code: 'volume_cleanup_failed',
+            error: `The stack "${stackName}" has volumes that could not be removed because ${cleanupCause(reason)}. Its files were kept so the volumes stay attributable; delete it again after fixing the cause.`,
+          };
         }
       }
 

@@ -9,6 +9,7 @@ import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import DockerController from '../services/DockerController';
 import {
   recoveryVolumeNamesIn,
   RecoveryVolumeProtectedError,
@@ -90,7 +91,8 @@ describe('DELETE /api/stacks/:name?pruneVolumes=true', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     // The endpoint guard is not what is under test; the Compose run is observed instead.
     vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
-    dockerSpawn = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack').mockResolvedValue({ removed: 0, remaining: [] });
+    dockerSpawn = vi.fn().mockResolvedValue(undefined);    dockerSpawn = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(ComposeService.prototype as unknown as { execute: () => Promise<void> }, 'execute')
       .mockImplementation(dockerSpawn as unknown as () => Promise<void>);
   });

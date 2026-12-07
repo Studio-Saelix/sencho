@@ -240,7 +240,7 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     const down = vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(
       new RecoveryVolumeProtectedError('declares a recovery repository volume'),
     );
-    const prune = vi.spyOn((await import('../services/DockerController')).default.prototype, 'pruneManagedOnly');
+    const prune = vi.spyOn((await import('../services/DockerController')).default.prototype, 'pruneVolumesForDeletedStack');
 
     const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
       nodeId: NODE,
@@ -268,7 +268,7 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     const down = vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(
       new DataRestoreFenceError('/srv/data', 'browse', 'directory'),
     );
-    const prune = vi.spyOn((await import('../services/DockerController')).default.prototype, 'pruneManagedOnly');
+    const prune = vi.spyOn((await import('../services/DockerController')).default.prototype, 'pruneVolumesForDeletedStack');
 
     const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
       nodeId: NODE,
@@ -335,7 +335,7 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     const down = vi.spyOn(ComposeService.prototype, 'downStack').mockRejectedValue(
       new ComposeDownFailedError('Docker Compose down failed for "plain-stack".'),
     );
-    const prune = vi.spyOn((await import('../services/DockerController')).default.prototype, 'pruneManagedOnly');
+    const prune = vi.spyOn((await import('../services/DockerController')).default.prototype, 'pruneVolumesForDeletedStack');
 
     const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
       nodeId: NODE,
@@ -350,6 +350,52 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     // The failed attempt leaves no blocking tombstone; the files remain, so a
     // later create still answers that the stack exists.
     expect(db().hasBlockingDeletionIntent(NODE, stackName)).toBe(false);
+    down.mockRestore();
+    prune.mockRestore();
+  });
+
+  it('does not remove a volume by folder name when the stack directory is already gone', async () => {
+    const DockerController = (await import('../services/DockerController')).default;
+    const stackName = 'media-absent';
+    const prune = vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack')
+      .mockResolvedValue({ removed: 0, remaining: [] });
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE,
+      stackName,
+      pruneVolumes: true,
+      actor: 'tester',
+    });
+
+    expect(result).toMatchObject({ ok: true, status: 'deleted' });
+    expect(prune).not.toHaveBeenCalled();
+    prune.mockRestore();
+  });
+
+  it('keeps the stack and reports failure when the deleted stack volumes cannot be removed', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const stackName = 'volume-fail-stack';
+    const dir = path.join(process.env.COMPOSE_DIR!, stackName);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    const down = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    const prune = vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack')
+      .mockRejectedValue(new Error('the daemon refused the removal'));
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE,
+      stackName,
+      pruneVolumes: true,
+      actor: 'tester',
+    });
+
+    expect(result).toMatchObject({ ok: false, code: 'volume_cleanup_failed' });
+    expect((result as { error: string }).error).toContain('because');
+    expect(fs.existsSync(path.join(dir, 'compose.yaml'))).toBe(true);
+    expect(db().hasBlockingDeletionIntent(NODE, stackName)).toBe(false);
+    expect(prune).toHaveBeenCalledWith(stackName);
     down.mockRestore();
     prune.mockRestore();
   });

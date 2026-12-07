@@ -108,7 +108,7 @@ describe('DELETE /api/stacks/:stackName wires pruneVolumes to downStack', () => 
     vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
     vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
     vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([]);
-    vi.spyOn(DockerController.prototype, 'pruneManagedOnly').mockResolvedValue({ success: true, reclaimedBytes: 0 });
+    vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack').mockResolvedValue({ removed: 0, remaining: [] });
     downStackSpy = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
     // The wiring test needs a stack that exists, or the deletion skips Compose.
     fs.mkdirSync(path.join(process.env.COMPOSE_DIR!, 'web'), { recursive: true });
@@ -140,7 +140,7 @@ describe('DeployedStackDeletionService continuation', () => {
     vi.spyOn(FileSystemService.prototype, 'deleteStack').mockResolvedValue(undefined);
     vi.spyOn(MeshService.getInstance(), 'optOutStack').mockResolvedValue(undefined);
     vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([]);
-    vi.spyOn(DockerController.prototype, 'pruneManagedOnly').mockResolvedValue({ success: true, reclaimedBytes: 0 });
+    vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack').mockResolvedValue({ removed: 0, remaining: [] });
 
     const db = DatabaseService.getInstance();
     const nodeId = db.getNodes()[0].id;
