@@ -68,7 +68,7 @@ export interface StatusPathProps {
 
 /**
  * Layered status for a multi-stage system: one Answer, a quiet Path, collapsed
- * Proof. See DESIGN.md section 1.1 (Principle 2).
+ * Proof.
  *
  * The Answer is the only toned block, so the eye lands on one thing. The Path
  * is a single row of dots and words; only a stage the caller gave a `line`

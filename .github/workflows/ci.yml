@@ -18,7 +18,7 @@ permissions:
 # ---------------------------------------------------------------------------
 jobs:
   # Decides whether the PR touches anything the build/test jobs exercise.
-  # PRs that only touch docs/, .claude/, .opencode/ or markdown anywhere
+  # PRs that only touch docs/ or markdown anywhere
   # skip them; a skipped job satisfies a required check, so merging is not
   # blocked. The release-please PR is treated as no-code (it only touches
   # version metadata).
@@ -48,7 +48,7 @@ jobs:
             -q '.[] | .filename, (.previous_filename // empty)')
           # An empty file list is suspicious, not proof of a docs-only PR. The
           # here-string (not a pipe) keeps grep -q safe under pipefail.
-          if [ -z "$files" ] || grep -Evq '^(docs/|\.claude/|\.opencode/)|\.mdx?$' <<<"$files"; then
+          if [ -z "$files" ] || grep -Evq '^(docs/)|\.mdx?$' <<<"$files"; then
             code=true
           else
             code=false

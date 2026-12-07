@@ -1,6 +1,6 @@
 # Canonical feature catalog — Sencho tier reconciliation
-# Source of truth. No internal Linear IDs stored here.
-# Internal planning provenance lives in Linear, not in committed files.
+# Source of truth for public tier and availability.
+# This file carries only public-safe fields and public identifiers.
 # Schema: id, name, tier (community|admiral|internal), availability (shipped|planned|internal),
 #         category, publicName, publicRoadmapKey, summary, description, limitation,
 #         featured (bool), homepageOrder (int when featured=true)

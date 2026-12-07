@@ -77,7 +77,7 @@ const TYPE_SECRET_HINT: Record<RegistryType, string> = {
     custom: 'Password or token',
 };
 
-/** Defensive toast chain per CLAUDE.md Directive 6. */
+/** Show the most specific message the API supplied, falling back to the caller's text. */
 function toastError(e: unknown, fallback: string): void {
     const err = e as ApiError | undefined;
     toast.error(err?.message || err?.error || err?.data?.error || fallback);

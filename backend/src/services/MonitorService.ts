@@ -1196,7 +1196,7 @@ export class MonitorService {
      * before another evaluate cycle re-seeds in-memory state, an early-return
      * on the in-memory check alone would leave the persisted row alive, and
      * the next re-breach within the original window would be silently
-     * suppressed instead of firing fresh (Codex audit on PR #1175).
+     * suppressed instead of firing fresh (audit on PR #1175).
      */
     private clearHostMetricSuppression(key: HostMetricKey): void {
         const stateKey = HOST_ALERT_KEYS[key];

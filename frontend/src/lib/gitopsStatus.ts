@@ -7,8 +7,6 @@
  * here renders, and nothing is inferred beyond the statuses and lookups the
  * rest of the GitOps UI already shares, so a status this build does not know
  * still gets an explicit "unrecognized" word instead of disappearing.
- *
- * See DESIGN.md section 1.1 (Principle 2, answer, path, proof).
  */
 import { FileCheck2, FileQuestion, RefreshCw, TriangleAlert, type LucideIcon } from 'lucide-react';
 

@@ -31,9 +31,9 @@ const TRIGGER_CLASS: Record<NonNullable<DisclosureProps['variant']>, string> = {
  * A disclosure that starts collapsed: a button with a chevron, `aria-expanded`
  * and `aria-controls` wired, the height sprung through AutoHeight on the shared
  * reduced-motion transition. `defaultOpen` is read once, so a caller that needs
- * it to follow later state should remount it with a key. Use it for evidence behind a status block (the
- * Proof layer, DESIGN.md section 1.1) and for any other one-level reveal; never
- * a raw `<details>`.
+ * it to follow later state should remount it with a key. Use it for evidence
+ * behind a status block (the Proof layer) and for any other one-level reveal;
+ * never a raw `<details>`.
  */
 export function Disclosure({
   label, meta, variant = 'quiet', defaultOpen = false, children, className,

@@ -5,8 +5,6 @@
  * Pure: it reads the deployment rows and the approval state and decides what to
  * say. The GitOps projection is a different source of truth (placement and
  * rollout authority); the sheet shows whichever of the two is louder.
- *
- * See DESIGN.md section 1.1 (Principle 2, answer, path, proof).
  */
 import type { BlueprintDeployment, BlueprintDeploymentStatus, EffectiveApproval } from './blueprintsApi';
 import type { StatusTone } from './statusTone';

@@ -6,8 +6,8 @@
 # shell, no package manager and no network client.
 #
 # Sencho publishes this digest and bakes it into the paired Sencho image; the
-# runtime only ever starts a helper by digest. See docs/operations/
-# volume-recovery-points.mdx and docs/internal/architecture/recovery-engine.md.
+# runtime only ever starts a helper by digest. Operator-facing setup and
+# recovery behavior are described in docs/operations/volume-recovery-points.mdx.
 
 # The 1.27.4 toolchain carries the stdlib fix for CVE-2026-97054 (HTTP/1
 # MaxBytesReader header race, HIGH) that 1.27.3 shipped.

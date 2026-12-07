@@ -269,7 +269,7 @@ export function main(argv = process.argv.slice(2)) {
         console.error(`      via ${failure.dependencies.join(', ')}`)
       }
     }
-    console.error(`Triage the advisory and add a not_affected statement to ${vexPath} (see docs/internal/runbooks/supply-chain-vex.md).`)
+    console.error(`Triage the advisory and add a not_affected statement to the VEX document at ${vexPath}.`)
     return 1
   }
 

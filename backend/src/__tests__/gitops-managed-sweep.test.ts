@@ -5,7 +5,7 @@
  * difference between "missing" and "corrupt" is the whole rule: nothing ever
  * claimed a missing-marker area, so it is an ordinary orphan and is reaped,
  * while a corrupt marker is evidence of a claim we cannot read, so the area is
- * preserved. See docs/internal/adrs/2026-08-16-managed-area-orphan-reaping.md.
+ * preserved.
  */
 import fs from 'fs';
 import path from 'path';

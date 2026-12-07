@@ -74,7 +74,7 @@ Two kinds of evidence back the rows above:
 - **Automated.** A real `git` client, talking to a real local test server over HTTPS or SSH, drives the exact same code path Sencho uses in production. These tests run on every change, so a regression here fails the build before it reaches a release.
 - **Live.** A dated pass against a real instance of the named host (a public GitHub, GitLab, Gitea, Forgejo, or Bitbucket repository, or a self-hosted instance under Sencho's control). This is repeated periodically, not on every change, so its date tells you how current the result is.
 
-A host that is not listed, or a combination marked "Not yet verified," is not a known failure. Git Sources speaks the standard Git smart-HTTP and SSH protocols, not anything host-specific, but only the rows above have been exercised, so only they are claimed. The procedure behind the live passes is in `scripts/git-attestation/README.md` in the Sencho repository.
+A host that is not listed, or a combination marked "Not yet verified," is not a known failure. Git Sources speaks the standard Git smart-HTTP and SSH protocols, not anything host-specific, but only the rows above have been exercised, so only they are claimed. Each live result is one request against the named host, repeated periodically and recorded with its date, so that date tells you when the combination was last exercised.
 
 <Card title="Git Sources" icon="code-branch" href="/features/git-sources">
   Configure a repository, review pull previews, and read the field-by-field reference for every setting mentioned above.
