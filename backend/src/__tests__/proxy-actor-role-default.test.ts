@@ -268,15 +268,15 @@ describe.each(['proxy', 'pilot'] as const)('a %s hop for a request sent with Exp
     expect(res.status).toBe(403);
   });
 
-  it('serves an admin route to an admin', async () => {
+  it('requires a user session on account administration even for a forwarded admin', async () => {
     const res = await send(hub, 'GET', ADMIN_ONLY, {
       ...EXPECT, authorization: seedUser('admin').authorization, 'x-node-id': String(realNode(transport)),
     });
     expect(received).toHaveLength(1);
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
   });
 
-  it('delivers a body the gateway had to read first', async () => {
+  it('refuses machine credentials on settings administration after the gateway reads the body', async () => {
     const user = seedUser('viewer');
     const nodeId = realNode(transport);
     DatabaseService.getInstance().addRoleAssignment({
@@ -288,9 +288,9 @@ describe.each(['proxy', 'pilot'] as const)('a %s hop for a request sent with Exp
       ...EXPECT, authorization: user.authorization, 'x-node-id': String(nodeId),
     }, JSON.stringify({ host_cpu_limit: value }));
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
     expect(received.at(-1)?.headers[PROXY_ROLE_HEADER]).toBe('node-admin');
-    expect(DatabaseService.getInstance().getGlobalSettings().host_cpu_limit).toBe(value);
+    expect(DatabaseService.getInstance().getGlobalSettings().host_cpu_limit).not.toBe(value);
   });
 
   it('asks an identity read for a full answer', async () => {
@@ -402,12 +402,12 @@ describe('the receiving node', () => {
     expect(received).toHaveLength(1);
   });
 
-  it.each(['proxy', 'pilot'] as const)('serves an admin route to a %s admin', async (transport) => {
-    expect((await throughGateway(realNode(transport), ADMIN_ONLY, { role: 'admin' })).status).toBe(200);
+  it.each(['proxy', 'pilot'] as const)('requires a session for a %s admin on account administration', async (transport) => {
+    expect((await throughGateway(realNode(transport), ADMIN_ONLY, { role: 'admin' })).status).toBe(403);
   });
 
-  it.each(['node_proxy', 'pilot_tunnel'])('still runs a direct %s call without a role as this instance', async (scope) => {
+  it.each(['node_proxy', 'pilot_tunnel'])('refuses a direct %s credential on account administration', async (scope) => {
     const token = jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' });
-    expect((await send(receiver, 'GET', ADMIN_ONLY, { authorization: `Bearer ${token}` })).status).toBe(200);
+    expect((await send(receiver, 'GET', ADMIN_ONLY, { authorization: `Bearer ${token}` })).status).toBe(scope === 'pilot_tunnel' ? 401 : 403);
   });
 });

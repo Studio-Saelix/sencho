@@ -77,9 +77,9 @@ describe('image update facts roster', () => {
     expect(roster).not.toHaveBeenCalled();
   });
 
-  it.each(['node_proxy', 'pilot_tunnel'])('accepts named facts with %s machine authentication', async scope => {
+  it('accepts named facts with node_proxy machine authentication', async () => {
     const { collect } = await mockFacts();
-    const response = await factsRequest({ ...envelope, stack: 'web' }, scope);
+    const response = await factsRequest({ ...envelope, stack: 'web' }, 'node_proxy');
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ ...envelope, stacks: [stackFacts] });
     expect(collect).toHaveBeenCalledExactlyOnceWith(nodeId, 'web', requestNonce, { includePolicy: false, detection: false, probeAll: false });
@@ -99,9 +99,9 @@ describe('image update facts roster', () => {
     expect(collect).toHaveBeenNthCalledWith(2, nodeId, 'database', requestNonce, { includePolicy: true, detection: false, probeAll: false });
   });
 
-  it.each(['node_proxy', 'pilot_tunnel'])('passes the detection request through over %s', async scope => {
+  it('passes the detection request through over node_proxy', async () => {
     const { collect } = await mockFacts();
-    const response = await factsRequest({ ...envelope, stack: 'web', detection: true }, scope);
+    const response = await factsRequest({ ...envelope, stack: 'web', detection: true }, 'node_proxy');
     expect(response.status).toBe(200);
     expect(collect).toHaveBeenCalledExactlyOnceWith(nodeId, 'web', requestNonce, { includePolicy: false, detection: true, probeAll: false });
   });

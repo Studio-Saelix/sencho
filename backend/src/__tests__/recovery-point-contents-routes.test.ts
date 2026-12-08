@@ -198,8 +198,8 @@ function contentEngine(overrides: {
 }
 
 /** A bearer for a hub hop, as the control instance forwards one. */
-function hop(scope: 'node_proxy' | 'pilot_tunnel', role: 'viewer' | 'admin' = 'viewer') {
-  const token = jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '5m' });
+function hop(role: 'viewer' | 'admin' = 'viewer') {
+  const token = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '5m' });
   return { Authorization: `Bearer ${token}`, [PROXY_ROLE_HEADER]: role } as Record<string, string>;
 }
 
@@ -436,9 +436,9 @@ describe('GET /api/recovery/points/:pointId/browse', () => {
       const refusals = [
         await request(app).get(browse(pointId)).set('Cookie', viewerCookie),
         await request(app).get(download(pointId, '/notes.md')).set('Cookie', viewerCookie),
-        await request(app).get(browse(pointId)).set(hop('node_proxy')),
-        await request(app).get(browse(pointId)).set(hop('pilot_tunnel')),
-        await request(app).get(download(pointId, '/notes.md')).set(hop('pilot_tunnel')),
+        await request(app).get(browse(pointId)).set(hop()),
+        await request(app).get(browse(pointId)).set(hop()),
+        await request(app).get(download(pointId, '/notes.md')).set(hop()),
       ];
       for (const res of refusals) {
         expect(res.status).toBe(503);
@@ -475,7 +475,7 @@ describe('who may read a point', () => {
     expect(download.status).toBe(403);
   });
 
-  it('holds a point no stack uses now to an administrator, on both routes and every transport', async () => {
+  it('holds a point no stack uses now to an administrator, on both routes and a hub hop', async () => {
     // The recorded rows still name `app`, but no container mounts the volume and
     // no model declares it: the stack is gone.
     const pointId = seedPoint();
@@ -486,9 +486,9 @@ describe('who may read a point', () => {
     const denials = [
       await request(app).get(browse(pointId)).set('Cookie', viewerCookie),
       await request(app).get(download(pointId, '/notes.md')).set('Cookie', viewerCookie),
-      await request(app).get(browse(pointId)).set(hop('node_proxy')),
-      await request(app).get(browse(pointId)).set(hop('pilot_tunnel')),
-      await request(app).get(download(pointId, '/notes.md')).set(hop('pilot_tunnel')),
+      await request(app).get(browse(pointId)).set(hop()),
+      await request(app).get(browse(pointId)).set(hop()),
+      await request(app).get(download(pointId, '/notes.md')).set(hop()),
     ];
     for (const res of denials) {
       expect(res.status).toBe(403);
@@ -499,7 +499,7 @@ describe('who may read a point', () => {
     expect(calls.reads).toEqual([]);
 
     expect((await request(app).get(browse(pointId)).set('Cookie', adminCookie)).status).toBe(200);
-    expect((await request(app).get(browse(pointId)).set(hop('node_proxy', 'admin'))).status).toBe(200);
+    expect((await request(app).get(browse(pointId)).set(hop('admin'))).status).toBe(200);
   });
 
   it('checks access before it reads anything, even while the engine is starting', async () => {
@@ -897,7 +897,7 @@ describe('a point\'s contents over the node proxy and the Pilot tunnel', () => {
     expect(requiredPointReadFor('GET', '/recovery/storage/s1/points')).toBeUndefined();
   });
 
-  it('answers the same for a local session and for a hop over either transport', async () => {
+  it('answers the same for a local session and for a hub hop', async () => {
     const pointId = seedPoint();
     await stubDocker();
     service().markReadyForTests();
@@ -909,16 +909,16 @@ describe('a point\'s contents over the node proxy and the Pilot tunnel', () => {
     const localBody = await binary(request(app).get(download(pointId, '/notes.md')).set('Cookie', viewerCookie));
     const localMissing = await request(app).get(browse(pointId, '?path=/nope')).set('Cookie', viewerCookie);
 
-    for (const scope of ['node_proxy', 'pilot_tunnel'] as const) {
-      const relayed = await request(app).get(listing).set(hop(scope));
+    for (const scope of ['node_proxy'] as const) {
+      const relayed = await request(app).get(listing).set(hop());
       expect(relayed.status, scope).toBe(200);
       expect(relayed.body, scope).toEqual(local.body);
-      const relayedBody = await binary(request(app).get(download(pointId, '/notes.md')).set(hop(scope)));
+      const relayedBody = await binary(request(app).get(download(pointId, '/notes.md')).set(hop()));
       expect(relayedBody.status, scope).toBe(200);
       expect((relayedBody.body as Buffer).equals(localBody.body as Buffer), scope).toBe(true);
       expect(relayedBody.headers['content-length'], scope).toBe(localBody.headers['content-length']);
       expect(relayedBody.headers['content-disposition'], scope).toBe(localBody.headers['content-disposition']);
-      const relayedMissing = await request(app).get(browse(pointId, '?path=/nope')).set(hop(scope));
+      const relayedMissing = await request(app).get(browse(pointId, '?path=/nope')).set(hop());
       expect(relayedMissing.status, scope).toBe(localMissing.status);
       expect(relayedMissing.body, scope).toEqual(localMissing.body);
     }

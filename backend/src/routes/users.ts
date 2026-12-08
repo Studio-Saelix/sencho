@@ -1,3 +1,4 @@
+import { requireUserSession } from '../middleware/tierGates';
 import { Router, type Request, type Response } from 'express';
 import bcrypt from 'bcrypt';
 import { DatabaseService, type UserRole, type ResourceType } from '../services/DatabaseService';
@@ -22,6 +23,7 @@ export const usersRouter = Router();
 
 usersRouter.get('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const db = DatabaseService.getInstance();
@@ -40,6 +42,7 @@ usersRouter.get('/', authMiddleware, async (req: Request, res: Response): Promis
 
 usersRouter.post('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const { username, password, role } = req.body;
@@ -81,6 +84,7 @@ usersRouter.post('/', authMiddleware, async (req: Request, res: Response): Promi
 
 usersRouter.put('/:id', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const id = parseInt(req.params.id as string, 10);
@@ -155,6 +159,7 @@ usersRouter.put('/:id', authMiddleware, async (req: Request, res: Response): Pro
 
 usersRouter.delete('/:id', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const id = parseInt(req.params.id as string, 10);
@@ -191,6 +196,7 @@ usersRouter.delete('/:id', authMiddleware, async (req: Request, res: Response): 
  */
 usersRouter.post('/:id/mfa/reset', authMiddleware, (req: Request, res: Response): void => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const id = parseIntParam(req, res, 'id', 'user id');
@@ -221,6 +227,7 @@ usersRouter.post('/:id/mfa/reset', authMiddleware, (req: Request, res: Response)
 
 usersRouter.get('/:id/roles', authMiddleware, (req: Request, res: Response): void => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const userId = parseInt(req.params.id as string, 10);
@@ -239,6 +246,7 @@ usersRouter.get('/:id/roles', authMiddleware, (req: Request, res: Response): voi
 
 usersRouter.post('/:id/roles', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const userId = parseInt(req.params.id as string, 10);
@@ -344,6 +352,7 @@ usersRouter.post('/:id/roles', authMiddleware, async (req: Request, res: Respons
 
 usersRouter.delete('/:id/roles/:assignId', authMiddleware, (req: Request, res: Response): void => {
   if (rejectApiTokenScope(req, res, USERS_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:users')) return;
   try {
     const userId = parseInt(req.params.id as string, 10);

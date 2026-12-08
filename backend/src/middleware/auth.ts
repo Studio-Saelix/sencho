@@ -21,6 +21,7 @@ import {
   hasRelayedCallMarker,
   splitProxyRoleHeader,
 } from '../services/license-headers';
+import { isHubBackgroundRoute } from '../helpers/hubBackgroundRoutes';
 import type { DeployInvocationContext } from '../services/network/missingExternalNetworksError';
 import { isLicenseTier, normalizeTier } from '../services/license-normalize';
 import { isDebugEnabled } from '../utils/debug';
@@ -48,10 +49,11 @@ function isServedLocally(nodeId: number): boolean {
 /**
  * Authenticate a request via cookie session or Bearer token.
  *
- * Handles five auth modes: opaque sen_sk_ API tokens (routed before any JWT
- * work) plus the JWT-backed user-session, mfa_pending, node_proxy, and
- * pilot_tunnel scopes. Bearer token is preferred over cookie so node-to-node
- * proxy calls aren't shadowed by a stale cross-instance cookie.
+ * Handles four auth modes: opaque sen_sk_ API tokens (routed before any JWT
+ * work) plus the JWT-backed user-session, mfa_pending, and node_proxy scopes.
+ * A Pilot tunnel credential is deliberately not an HTTP credential. Bearer
+ * token is preferred over cookie so node-to-node proxy calls aren't shadowed
+ * by a stale cross-instance cookie.
  */
 export const authMiddleware: RequestHandler = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const cookieToken = req.cookies[COOKIE_NAME];
@@ -68,7 +70,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
   try {
     // Opaque sen_sk_ API tokens: scope-based programmatic access. Routed
     // before jwt.verify so the JWT path stays focused on session, mfa_pending,
-    // node_proxy, and pilot_tunnel. validateApiToken rejects malformed/typoed
+    // node_proxy. validateApiToken rejects malformed/typoed
     // keys (prefix, length, checksum) without touching SQLite.
     if (looksLikeApiToken(token)) {
       // The rate limiter's key generator runs before this middleware and, for
@@ -103,7 +105,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     const settings = DatabaseService.getInstance().getGlobalSettings();
     const jwtSecret = settings.auth_jwt_secret;
     if (!jwtSecret) throw new Error('No JWT secret');
-    const decoded = jwt.verify(token, jwtSecret) as { username?: string; role?: string; scope?: string; tv?: number; user_id?: number; sso?: boolean; remember?: boolean; exp?: number };
+    const decoded = jwt.verify(token, jwtSecret) as { username?: string; role?: string; scope?: string; aud?: unknown; tv?: number; user_id?: number; sso?: boolean; remember?: boolean; exp?: number };
 
     if (isDebugEnabled()) console.log('[Auth:diag] Token type:', bearerToken ? 'bearer' : 'cookie', 'scope:', decoded.scope || 'user-session');
 
@@ -124,34 +126,23 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       return;
     }
 
-    // Node proxy tokens: Sencho-to-Sencho communication, not user sessions.
-    // Handle before user resolution since proxy tokens have no username.
-    // pilot_tunnel scope is the equivalent credential for pilot-agent-mode
-    // nodes; it arrives on requests the primary forwarded through a tunnel
-    // after the primary itself re-signed/trusted them. Same tier-header trust
-    // rules apply.
-    if (decoded.scope === 'node_proxy' || decoded.scope === 'pilot_tunnel') {
-      // Preserve the originating user's RBAC across the proxy. The forwarding
-      // primary asserts the signed-in user's role on PROXY_ROLE_HEADER, trusted
-      // under the same rule as the tier header (only a valid node_proxy /
-      // pilot_tunnel bearer reaches this branch). Honor that role so a non-admin
-      // proxied here is bound to their own permissions instead of inheriting
-      // blanket admin. An absent header is a direct instance-to-instance or
-      // background service call (fleet orchestration, sync, monitor) that
-      // legitimately runs as admin; a present-but-unrecognized role fails closed
-      // to read-only rather than admin.
+    // Tunnel credentials have exactly one consumer, the Pilot upgrade handler.
+    // Reject legacy tunnel tokens too, even if they also name a real user.
+    if (decoded.scope === 'pilot_tunnel' || decoded.scope === 'pilot_enroll' || decoded.aud === 'pilot-tunnel') {
+      res.status(401).json({ error: 'Invalid token purpose' });
+      return;
+    }
+
+    if (decoded.scope === 'node_proxy') {
       const { role: forwardedRole, carriesNodeEvidence } =
         splitProxyRoleHeader(req.headers[PROXY_ROLE_HEADER] as string | undefined);
-      let role: UserRole = 'admin';
-      if (forwardedRole !== undefined) {
-        role = isUserRole(forwardedRole) ? forwardedRole : 'viewer';
-      }
+      const background = forwardedRole === undefined && isHubBackgroundRoute(req);
+      const role: UserRole = forwardedRole === undefined
+        ? (background ? 'admin' : 'viewer')
+        : (isUserRole(forwardedRole) ? forwardedRole : 'viewer');
       req.user = { username: 'node-proxy', role, userId: 0 };
-      req.machineAuthScope = decoded.scope;
-      // The hub's own background call: a machine bearer the gateway did not
-      // forward for a signed-in user (the gateway always sets the role header).
-      // Routes that must never serve a user request on the node check this.
-      req.hubBackgroundCall = forwardedRole === undefined;
+      req.machineAuthScope = 'node_proxy';
+      req.hubBackgroundCall = background;
       // How the forwarding hub knows this node, for responses that name it.
       const hubNode = parseHubNodeHeaders(req.headers[PROXY_HUB_NODE_ID_HEADER], req.headers[PROXY_HUB_NODE_NAME_HEADER]);
       if (hubNode) req.hubNode = hubNode;

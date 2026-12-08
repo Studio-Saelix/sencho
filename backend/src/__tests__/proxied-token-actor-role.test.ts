@@ -331,11 +331,12 @@ describe('a node-level role assignment of the user', () => {
     relayed('patch', '/api/settings', session, nodeId).send({ host_cpu_limit: value });
   const setting = () => DatabaseService.getInstance().getGlobalSettings().host_cpu_limit;
 
-  it('is relayed as the role for that request and applied by the node', async () => {
+  it('is relayed as the role and still refused without a local user session', async () => {
     const res = await writeSetting(nodeAdminOn(tokenNode.id), tokenNode.id, '71');
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('SESSION_REQUIRED');
     expect(hops.at(-1)?.[PROXY_ROLE_HEADER]).toBe('node-admin');
-    expect(setting()).toBe('71');
+    expect(setting()).not.toBe('71');
   });
 
   it('never takes the token beyond its scope', async () => {
@@ -346,7 +347,7 @@ describe('a node-level role assignment of the user', () => {
     expect(setting()).not.toBe('72');
   });
 
-  it('never takes the token beyond its owner role', async () => {
+  it('refuses a relayed settings write before the owner role is considered', async () => {
     const credential = token('full-admin', 'deployer');
     const nodeId = DatabaseService.getInstance().addNode({
       name: 'relay-capped-node', type: 'remote', mode: 'proxy', compose_dir: '/tmp', is_default: false,
@@ -354,7 +355,7 @@ describe('a node-level role assignment of the user', () => {
     });
     const res = await writeSetting(nodeAdminOn(nodeId), nodeId, '73');
     expect(res.status).toBe(403);
-    expect(res.body.code).toBe('PERMISSION_DENIED');
+    expect(res.body.code).toBe('SESSION_REQUIRED');
     expect(setting()).not.toBe('73');
   });
 });

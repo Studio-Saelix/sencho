@@ -86,17 +86,24 @@ describe('who may call the routes', () => {
     }
   });
 
-  it('refuses a full-admin API token and node_proxy and pilot_tunnel credentials with SESSION_REQUIRED', async () => {
+  it('refuses a full-admin API token and a node_proxy credential with SESSION_REQUIRED', async () => {
     const created = await call('post', '/api/api-tokens', adminToken(), { name: `pe-${Date.now()}`, scope: 'full-admin' });
     const apiToken = created.body.token as string;
     const machine = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
-    const tunnel = jwt.sign({ scope: 'pilot_tunnel' }, TEST_JWT_SECRET, { expiresIn: '1m' });
-    for (const credential of [apiToken, machine, tunnel]) {
+    for (const credential of [apiToken, machine]) {
       for (const [method, path, body] of ADMIN_ROUTES) {
         const res = await call(method, path, credential, body);
         expect(res.status, `${method} ${path}`).toBe(403);
         expect(res.body.code).toBe('SESSION_REQUIRED');
       }
+    }
+  });
+
+  it('refuses a pilot_tunnel credential on every administration route', async () => {
+    const tunnel = jwt.sign({ scope: 'pilot_tunnel' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    for (const [method, path, body] of ADMIN_ROUTES) {
+      const res = await call(method, path, tunnel, body);
+      expect(res.status, `${method} ${path}`).toBe(401);
     }
   });
 

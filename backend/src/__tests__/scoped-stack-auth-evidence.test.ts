@@ -77,18 +77,16 @@ describe('scoped stack evidence under machine auth', () => {
     expect(checkPermission(req, 'stack:edit', 'stack', 'web')).toBe(true);
   });
 
-  it('attaches evidence for pilot_tunnel the same way', async () => {
+  it('rejects a pilot_tunnel credential instead of trusting its headers', async () => {
     const token = jwt.sign({ scope: 'pilot_tunnel' }, TEST_JWT_SECRET, { expiresIn: '1m' });
-    const req = await runAuth({
+    await expect(runAuth({
       headers: {
         authorization: `Bearer ${token}`,
         [PROXY_ROLE_HEADER]: 'viewer',
         [PROXY_SCOPED_STACK_NAME_HEADER]: 'api',
         [PROXY_SCOPED_STACK_ACTIONS_HEADER]: 'stack:read',
       },
-    });
-    expect(req.scopedStackEvidence?.stackName).toBe('api');
-    expect(checkPermission(req, 'stack:read', 'stack', 'api')).toBe(true);
+    })).rejects.toThrow(/Invalid token purpose/);
   });
 
   it('treats malformed actions as absent evidence', async () => {

@@ -11,7 +11,7 @@ import {
   reissueSessionAfterTokenBump,
 } from '../middleware/auth';
 import { authRateLimiter } from '../middleware/rateLimiters';
-import { requireAdmin } from '../middleware/tierGates';
+import { requireUserSession, requireAdmin } from '../middleware/tierGates';
 import { rejectApiTokenScope, rejectObserveOnlyTokenScope } from '../middleware/apiTokenScope';
 import { sanitizeForLog } from '../utils/safeLog';
 import {
@@ -231,6 +231,7 @@ authRouter.get('/check', authMiddleware, (req: Request, res: Response): void => 
 authRouter.post('/generate-node-token', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (!requireAdmin(req, res)) return;
   if (rejectApiTokenScope(req, res, 'API tokens cannot generate node tokens.')) return;
+  if (!requireUserSession(req, res)) return;
   try {
     const settings = DatabaseService.getInstance().getGlobalSettings();
     const jwtSecret = settings.auth_jwt_secret;

@@ -1,3 +1,4 @@
+import { requireHubBackgroundCall } from '../middleware/hubBackgroundCall';
 import { Router, type Request, type Response } from 'express';
 import DockerController, {
   PruneOwnershipUnknownError,
@@ -14,7 +15,7 @@ import { StackUpdateRecoveryService, shortGenerationId } from '../services/Stack
 import { buildUnifiedHeldImagePredicate } from '../services/recoveryHeldImages';
 import { DatabaseService } from '../services/DatabaseService';
 import SelfIdentityService from '../services/SelfIdentityService';
-import { requireAdmin } from '../middleware/tierGates';
+import { requireAdmin, requireUserSession } from '../middleware/tierGates';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
 import { sendIfSecretVolumeProtected } from '../helpers/secretVolume';
 import { activeBulkActions } from '../helpers/bulkActionLocks';
@@ -71,6 +72,16 @@ function respondPruneOwnershipFailure(res: Response, error: unknown): boolean {
 }
 
 export const systemMaintenanceRouter = Router();
+
+systemMaintenanceRouter.use((req, res, next) => {
+  if (req.path.startsWith('/internal/')) {
+    if (!requireHubBackgroundCall(req, res)) return;
+  } else if (!['GET', 'HEAD'].includes(req.method)
+    && req.path !== '/prune/estimate' && req.path !== '/prune/plan') {
+    if (!requireUserSession(req, res)) return;
+  }
+  next();
+});
 
 // 423 Locked is sent when the operator targets the running Sencho container's
 // own image / volume / network. The frontend surfaces the `error` string as a
@@ -158,7 +169,7 @@ function parsePruneScope(scope: unknown): PruneScope {
 
 // Preview an itemized prune plan (no deletes). Resources confirm dialogs call
 // this before enabling the destructive confirm button.
-systemMaintenanceRouter.post('/prune/plan', async (req: Request, res: Response) => {
+systemMaintenanceRouter.post(['/prune/plan', '/internal/prune/plan'], async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   try {
     const targets = parsePruneTargets(req.body as { target?: unknown; targets?: unknown });
@@ -194,7 +205,7 @@ systemMaintenanceRouter.post('/prune/plan', async (req: Request, res: Response) 
   }
 });
 
-systemMaintenanceRouter.post('/prune/system', async (req: Request, res: Response) => {
+systemMaintenanceRouter.post(['/prune/system', '/internal/prune/system'], async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   let pruneLockHeld = false;
   try {

@@ -83,7 +83,7 @@ export async function handlePilotTunnel(
   const jwtSecret = db.getGlobalSettings().auth_jwt_secret;
   if (!jwtSecret) return rejectPilot(socket, 500, 'Internal Server Error', 'server_error');
 
-  let decoded: { scope?: string; nodeId?: number; enrollNonce?: string };
+  let decoded: { scope?: string; nodeId?: number; enrollNonce?: string; aud?: unknown; enrollmentGeneration?: string };
   try {
     decoded = jwt.verify(token, jwtSecret) as typeof decoded;
   } catch (error) {
@@ -102,6 +102,16 @@ export async function handlePilotTunnel(
     return rejectPilot(socket, 404, 'Not Found', 'unknown_node');
   }
 
+  // The enrollment hash is a random, per-enrollment generation already stored
+  // for this node. Replacing or deleting that row revokes reconnect tokens.
+  if (decoded.scope === 'pilot_tunnel') {
+    const enrollment = db.getPilotEnrollment(decoded.nodeId);
+    if (decoded.aud !== 'pilot-tunnel' || !enrollment?.used_at
+      || decoded.enrollmentGeneration !== enrollment.token_hash) {
+      return rejectPilot(socket, 401, 'Unauthorized', 'invalid_token');
+    }
+  }
+
   let mintedTunnelToken: string | null = null;
   if (decoded.scope === 'pilot_enroll') {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -111,9 +121,9 @@ export async function handlePilotTunnel(
       return rejectPilot(socket, 401, 'Unauthorized', 'enrollment_used');
     }
     mintedTunnelToken = jwt.sign(
-      { scope: 'pilot_tunnel', nodeId: decoded.nodeId },
+      { scope: 'pilot_tunnel', nodeId: decoded.nodeId, enrollmentGeneration: row.token_hash },
       jwtSecret,
-      { expiresIn: '365d' },
+      { expiresIn: '365d', audience: 'pilot-tunnel' },
     );
     PilotMetrics.increment('enroll_acks');
   }

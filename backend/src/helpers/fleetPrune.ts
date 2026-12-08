@@ -345,7 +345,7 @@ async function fetchRemotePlan(node: Node, targets: FleetPruneTarget[], scope: P
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (proxyTarget.apiToken) headers.Authorization = `Bearer ${proxyTarget.apiToken}`;
   try {
-    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/prune/plan`, {
+    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/internal/prune/plan`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ targets, scope }),
@@ -473,7 +473,7 @@ async function executeRemote(entry: Preflight, targets: FleetPruneTarget[], scop
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (proxyTarget.apiToken) headers.Authorization = `Bearer ${proxyTarget.apiToken}`;
   try {
-    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/prune/system`, {
+    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/internal/prune/system`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ targets, scope, planFingerprint: plan.fingerprint }),

@@ -157,14 +157,13 @@ describe('user-preferences auth chain', () => {
     expect(rows.c).toBe(0);
   });
 
-  it('rejects pilot_tunnel machine credentials with 403', async () => {
+  it('rejects a pilot_tunnel credential with 401 because it is not an HTTP credential', async () => {
     const token = jwt.sign({ scope: 'pilot_tunnel' }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const res = await request(app)
       .get('/api/user-preferences')
       .set('Authorization', `Bearer ${token}`)
       .set(HEADER, '0');
-    expect(res.status).toBe(403);
-    expect(res.body.code).toBe('SCOPE_DENIED');
+    expect(res.status).toBe(401);
   });
 
   it('rejects API tokens with 403 SCOPE_DENIED on all operations', async () => {

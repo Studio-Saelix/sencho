@@ -3,7 +3,7 @@ import path from 'path';
 import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { rejectApiTokenScope } from '../middleware/apiTokenScope';
-import { requireAdmin } from '../middleware/tierGates';
+import { requireAdmin, requireUserSession } from '../middleware/tierGates';
 import { enrollmentLimiter } from '../middleware/rateLimiters';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { DatabaseService } from '../services/DatabaseService';
@@ -178,6 +178,7 @@ nodesRouter.get('/:id', async (req: Request, res: Response) => {
 
 nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'node:manage')) return;
   try {
     const { name, type, compose_dir, is_default, api_url, api_token, mode } = req.body;
@@ -275,6 +276,7 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
 
 nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdStr = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdStr)) return;
   try {
@@ -299,6 +301,7 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
 
 nodesRouter.put('/:id', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeId = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeId)) return;
   try {
@@ -430,6 +433,7 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
 
 nodesRouter.delete('/:id', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   try {
@@ -475,6 +479,7 @@ nodesRouter.delete('/:id', async (req: Request, res: Response) => {
 
 nodesRouter.post('/:id/cordon', (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   if (!/^[1-9]\d*$/.test(nodeIdParam)) {
@@ -521,6 +526,7 @@ nodesRouter.post('/:id/cordon', (req: Request, res: Response) => {
 
 nodesRouter.post('/:id/uncordon', (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   if (!/^[1-9]\d*$/.test(nodeIdParam)) {
@@ -587,6 +593,7 @@ function sealingKeyView(report: SealingKeyReport) {
  */
 nodesRouter.get('/:id/sealing-key', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   const id = parseNodeIdParam(nodeIdParam, res);
@@ -617,6 +624,7 @@ nodesRouter.get('/:id/sealing-key', async (req: Request, res: Response) => {
  */
 nodesRouter.post('/:id/sealing-key/confirm', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   if (req.machineAuthScope) {
     res.status(403).json({ error: 'Only a signed-in Admin can confirm a sealing key.' });
     return;
@@ -653,6 +661,7 @@ nodesRouter.post('/:id/sealing-key/confirm', async (req: Request, res: Response)
  */
 nodesRouter.delete('/:id/sealing-key', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   try {
@@ -698,6 +707,7 @@ nodesRouter.delete('/:id/sealing-key', async (req: Request, res: Response) => {
  */
 nodesRouter.post('/:id/fleet-sync/reset-anchor', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   // Also requireAdmin so reset stays symmetric with GET /api/fleet/sync-status.
@@ -769,6 +779,7 @@ nodesRouter.post('/:id/fleet-sync/reset-anchor', async (req: Request, res: Respo
 
 nodesRouter.post('/:id/test', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   try {

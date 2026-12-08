@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 
 let tmpDir: string;
@@ -40,6 +41,7 @@ describe('authMiddleware - distributed license headers', () => {
     const res = await request(app)
       .get(PAID_ROUTE)
       .set('Authorization', `Bearer ${token}`)
+      .set(PROXY_ROLE_HEADER, 'admin')
       .set('x-sencho-tier', 'paid');
 
     // Should NOT get 403 PAID_REQUIRED; the proxy tier assertion grants access
@@ -91,6 +93,7 @@ describe('requirePaid - distributed license', () => {
     const res = await request(app)
       .get(PAID_ROUTE)
       .set('Authorization', `Bearer ${token}`)
+      .set(PROXY_ROLE_HEADER, 'admin')
       .set('x-sencho-tier', 'paid');
 
     expect(res.status).not.toBe(403);

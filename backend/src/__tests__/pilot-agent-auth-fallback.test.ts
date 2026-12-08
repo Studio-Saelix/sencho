@@ -274,14 +274,16 @@ describe('PilotAgent reconnect recovery (real hub)', () => {
         stopAgent(agent);
     });
 
-    it('does not consume enrollment or swap on a post-handshake capacity close (1013)', async () => {
+    it('does not swap on a post-handshake capacity close (1013)', async () => {
+        const enroll = mintFreshEnrollForNode();
+        const generation = DatabaseService.getInstance().getPilotEnrollment(nodeId)!.token_hash;
+        DatabaseService.getInstance().consumePilotEnrollment(generation);
         const goodTunnel = jwt.sign(
-            { scope: 'pilot_tunnel', nodeId },
+            { scope: 'pilot_tunnel', nodeId, enrollmentGeneration: generation },
             TEST_JWT_SECRET,
-            { expiresIn: '365d' },
+            { expiresIn: '365d', audience: 'pilot-tunnel' },
         );
         persistToken(goodTunnel);
-        const enroll = mintFreshEnrollForNode();
 
         const agent = new PilotAgent({
             primaryUrl: `http://127.0.0.1:${port}`,
@@ -303,7 +305,7 @@ describe('PilotAgent reconnect recovery (real hub)', () => {
 
         expect((agent as unknown as { token: string }).token).toBe(goodTunnel);
         expect(readPersistedToken()).toBe(goodTunnel);
-        expect(enrollmentRowUsed()).toBe(false);
+        expect(enrollmentRowUsed()).toBe(true);
 
         stopAgent(agent);
     });
