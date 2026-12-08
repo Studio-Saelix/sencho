@@ -70,7 +70,11 @@ async function registerEngine(): Promise<void> {
 }
 
 /** A Docker controller with the named volumes and no containers. */
-async function stubDocker(volumeNames: string[] = [], labels: Record<string, Record<string, string>> = {}): Promise<void> {
+async function stubDocker(
+  volumeNames: string[] = [],
+  labels: Record<string, Record<string, string>> = {},
+  containers: Array<Record<string, unknown>> = [],
+): Promise<void> {
   const DockerController = (await import('../services/DockerController')).default;
   const createdAt = new Date().toISOString();
   vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
@@ -78,7 +82,7 @@ async function stubDocker(volumeNames: string[] = [], labels: Record<string, Rec
     listVolumes: async () => ({
       Volumes: volumeNames.map((Name) => ({ Name, Driver: 'local', Labels: labels[Name] ?? {}, CreatedAt: createdAt })),
     }),
-    listContainers: async () => [],
+    listContainers: async () => containers,
     getVolume: (name: string) => ({
       inspect: async () => {
         if (!volumeNames.includes(name)) {
@@ -679,7 +683,12 @@ describe('an id or state is not reported to a caller who may not act on it', () 
     fs.mkdirSync(stackDir, { recursive: true });
     fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
     const ineligible = 'sencho-recovery-alpha-scoped-g1';
-    await stubDocker([ineligible], { [ineligible]: { 'com.docker.compose.project': 'alpha' } });
+    // A running container mounts the ineligible volume, so the stack is a
+    // current dependent and a caller who may protect it gets the specific 400.
+    await stubDocker([ineligible], { [ineligible]: { 'com.docker.compose.project': 'alpha' } }, [{
+      Labels: { 'com.docker.compose.project': 'alpha', 'com.docker.compose.service': 'web' },
+      Mounts: [{ Type: 'volume', Name: ineligible }],
+    }]);
     const scoped = await loginNewUser('scoped-alpha', 'viewer');
     DatabaseService.getInstance().addRoleAssignment({
       user_id: scoped.userId, role: 'node-admin', resource_type: 'stack', resource_id: 'alpha', node_id: nodeId,
@@ -690,6 +699,30 @@ describe('an id or state is not reported to a caller who may not act on it', () 
     const scopedRes = await send(scoped.cookie);
     expect(scopedRes.status).toBe(400);
     expect(scopedRes.body.errorClass).toBe('invalid_request');
+    expect((await send(viewerCookie)).status).toBe(403);
+  });
+
+  it('refuses a stack-scoped caller when only the volume label names the stack', async () => {
+    // A removed stack left this volume and its project label behind. A stack
+    // that reuses the name must not learn whether the volume exists, so the
+    // answer is the generic refusal, not the specific ineligible-volume 400.
+    service().markReadyForTests();
+    seedRepository();
+    const stackDir = path.join(process.env.COMPOSE_DIR!, 'beta');
+    fs.mkdirSync(stackDir, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    const ineligible = 'sencho-recovery-beta-scoped-g2';
+    await stubDocker([ineligible], { [ineligible]: { 'com.docker.compose.project': 'beta' } });
+    const scoped = await loginNewUser('scoped-beta', 'viewer');
+    DatabaseService.getInstance().addRoleAssignment({
+      user_id: scoped.userId, role: 'node-admin', resource_type: 'stack', resource_id: 'beta', node_id: nodeId,
+    });
+    const send = (cookie: string) => request(app).post('/api/recovery/storage/points')
+      .set('Cookie', cookie).send({ volumeName: ineligible, idempotencyKey: randomUUID() });
+
+    const scopedRes = await send(scoped.cookie);
+    expect(scopedRes.status).toBe(403);
+    expect(scopedRes.body.errorClass).not.toBe('invalid_request');
     expect((await send(viewerCookie)).status).toBe(403);
   });
 

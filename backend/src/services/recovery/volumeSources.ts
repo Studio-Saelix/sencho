@@ -25,11 +25,13 @@ import type { StorageDependent } from './types';
  * than quietly skipped, because "not listed" and "listed as refused" mean
  * different things to an operator.
  *
- * Dependents are resolved from three sources, because any one of them can miss:
- * containers that are running now, the volume's own Compose project label, and
- * every stack on this node whose rendered model names the volume. A stack that
- * cannot be rendered makes the answer unknowable, and an unknowable answer never
- * narrows an authorization decision: the caller is held to a global check.
+ * Dependents are resolved from two sources: containers that mount the volume
+ * now, and every stack on this node whose rendered model names the volume. The
+ * volume's own Compose project label is not a dependent: it names a project,
+ * and a stack that reuses a deleted stack's name would otherwise inherit access
+ * to points that stack left behind. A stack that cannot be rendered makes the
+ * answer unknowable, and an unknowable answer never narrows an authorization
+ * decision: the caller is held to a global check.
  */
 
 export type IneligibleReason =
@@ -407,6 +409,7 @@ export async function resolveVolumeDependents(input: {
   ownerNodeKey: string;
   knownStackNames: readonly string[];
   volumeName: string;
+  /** Inspected labels. Deliberately not evidence of a dependent (see below). */
   volumeLabels: Record<string, string>;
   render: boolean;
   docker: Pick<Docker, 'listContainers'>;
@@ -447,13 +450,10 @@ export async function resolveVolumeDependents(input: {
     if (stack) add(stack, container.Labels?.['com.docker.compose.service'] ?? null);
   }
 
-  // The volume's own Compose project label.
-  const volumeProject = input.volumeLabels['com.docker.compose.project'];
-  if (volumeProject) {
-    const stack = projectToStack.get(volumeProject) ?? null;
-    if (stack) add(stack, null);
-  }
-
+  // The volume's own Compose project label is deliberately not read here. It
+  // names a project, and a stack that reuses a deleted stack's name would
+  // otherwise become a dependent of a volume it never declared, widening access
+  // to the recovery points that stack left behind.
   if (input.render) {
     const rendered = await mapLimited([...input.knownStackNames], RENDER_CONCURRENCY, async (stackName) => {
       const model = await renderStackModel(input.nodeId, stackName);
