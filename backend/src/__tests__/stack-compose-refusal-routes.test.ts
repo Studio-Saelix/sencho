@@ -38,6 +38,7 @@ const mocks = {
   stopContainer: vi.fn(),
   restartContainer: vi.fn(),
   pruneManagedOnly: vi.fn(),
+  pruneVolumesForDeletedStack: vi.fn(),
 };
 
 let dispatchAlert: ReturnType<typeof vi.spyOn>;
@@ -79,6 +80,7 @@ beforeEach(async () => {
   mocks.downStack.mockRejectedValue(new ComposeExpansionRefusal(REFUSAL));
   mocks.listBound.mockResolvedValue([]);
   mocks.pruneManagedOnly.mockResolvedValue(undefined);
+  mocks.pruneVolumesForDeletedStack.mockResolvedValue({ removed: 0, remaining: [] });
   vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
   vi.spyOn(ComposeService.prototype, 'runDown').mockImplementation(mocks.runDown);
   vi.spyOn(ComposeService.prototype, 'downStack').mockImplementation(mocks.downStack);
@@ -91,6 +93,7 @@ beforeEach(async () => {
   vi.spyOn(DockerController.prototype, 'restartContainer').mockImplementation(mocks.restartContainer);
   vi.spyOn(DockerController.prototype, 'assertNoDockerEndpointContainers').mockResolvedValue(undefined);
   vi.spyOn(DockerController.prototype, 'pruneManagedOnly').mockImplementation(mocks.pruneManagedOnly);
+  vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack').mockImplementation(mocks.pruneVolumesForDeletedStack);
   const { NotificationService } = await import('../services/NotificationService');
   dispatchAlert = vi.spyOn(NotificationService.getInstance(), 'dispatchAlert').mockResolvedValue({ persisted: true });
   const { MeshService } = await import('../services/MeshService');
@@ -205,7 +208,7 @@ describe('refused stack: Delete never orphans running containers', () => {
     const res = await request(app).delete('/api/stacks/refused?pruneVolumes=true').set('Cookie', authCookie);
 
     expect(res.status).toBe(200);
-    expect(mocks.pruneManagedOnly).toHaveBeenCalledWith('volumes', ['refused']);
+    expect(mocks.pruneVolumesForDeletedStack).toHaveBeenCalledWith('refused');
   });
 
   it('cancels the deletion intent of a refused delete, so a retry is not blocked and boot does not replay it', async () => {

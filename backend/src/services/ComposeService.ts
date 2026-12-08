@@ -279,6 +279,16 @@ type RenderOutcome = {
  */
 export type SharedRender = () => Promise<RenderOutcome>;
 
+/**
+ * True when the only reason a render failed is a service `env_file` that is not
+ * on disk. A teardown can still enumerate the services and volumes from a
+ * render that skips env-file resolution, and Compose itself runs `down` without
+ * the file. Every other render failure stays a refusal.
+ */
+function isMissingEnvFileRender(stderr: string): boolean {
+  return /env file .*not found/i.test(stderr) || /env file .*no such file or directory/i.test(stderr);
+}
+
 /** Why a render produced no model, in words safe to show (Compose diagnostics of an overlay are withheld). */
 function renderFailureReason(result: RenderOutcome): string {
   return result.refusal ? result.refusal
@@ -567,12 +577,23 @@ export class ComposeService {
    * A memoized render for one operation: the stack's authored model, its
    * overlay, or the exact global flags of a rebuilt invocation (`composePrefix`).
    */
-  private sharedRender(stackName: string, stackDirOverride?: string, composePrefix?: string[]): SharedRender {
+  private sharedRender(
+    stackName: string,
+    stackDirOverride?: string,
+    composePrefix?: string[],
+    noEnvResolution = false,
+  ): SharedRender {
     let pending: Promise<RenderOutcome> | null = null;
-    const opts = composePrefix
-      ? { stackDirOverride, composePrefix }
-      : stackDirOverride ? { stackDirOverride } : undefined;
-    return () => (pending ??= this.renderConfig(stackName, opts));
+    const opts: {
+      stackDirOverride?: string;
+      composePrefix?: string[];
+      noEnvResolution?: boolean;
+    } = {};
+    if (stackDirOverride) opts.stackDirOverride = stackDirOverride;
+    if (composePrefix) opts.composePrefix = composePrefix;
+    if (noEnvResolution) opts.noEnvResolution = true;
+    const configured = Object.keys(opts).length > 0 ? opts : undefined;
+    return () => (pending ??= this.renderConfig(stackName, configured));
   }
 
   /**
@@ -4194,20 +4215,64 @@ export class ComposeService {
       // Outside the try: the catch below turns only an executed failure into
       // ComposeDownFailedError, and a refusal must not be one.
       const render = this.sharedRender(stackName);
-      await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, render);
+      // A service env_file that is missing makes the authored render fail even
+      // though Compose can run `down` without it. Retry the render without
+      // env-file resolution, which still names every service and volume, so a
+      // teardown remains pinned to a model. Any other failure is unchanged.
+      const renderWithoutEnvFiles = this.sharedRender(stackName, undefined, undefined, true);
+      const teardownRender: SharedRender = async () => {
+        const first = await render();
+        // A render without service env files may resolve a different project or
+        // volume name when the lost file also fed interpolation. That model is
+        // safe for a teardown that keeps volumes, never for one that removes
+        // them, so a volume-removing teardown still refuses.
+        if (options?.removeVolumes) return first;
+        if (first.rendered !== null || first.refusal !== undefined || !isMissingEnvFileRender(first.stderr)) {
+          return first;
+        }
+        const retry = await renderWithoutEnvFiles();
+        if (retry.rendered === null) return retry;
+        try {
+          const parsed: unknown = JSON.parse(retry.rendered);
+          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { ...retry, rendered: null, refusal: 'The model rendered without service env files is not a model.' };
+          }
+          const project = normalizeComposeProjectName(parseEffectiveModel(parsed, stackName).projectName);
+          if (!project) {
+            return { ...retry, rendered: null, refusal: 'The model rendered without service env files names no usable project.' };
+          }
+          const check = await DockerController.getInstance(this.nodeId)
+            .noEnvTeardownProjectIsSafe(stackName, project);
+          if (!check.safe) {
+            return {
+              ...retry,
+              rendered: null,
+              refusal: `Sencho could not verify that the model rendered without service env files belongs to this stack: ${check.reason ?? 'the project is not established'}.`,
+            };
+          }
+        } catch {
+          return {
+            ...retry,
+            rendered: null,
+            refusal: 'Sencho could not verify the project of the model rendered without service env files.',
+          };
+        }
+        return retry;
+      };
+      await this.assertDockerEndpointSafe(stackName, { kind: 'stop' }, undefined, teardownRender);
       // `--remove-orphans` lists one-off `run` containers too: a one-off of a declared
       // service is removed with its volumes, an orphan without them.
       if (options?.removeVolumes) {
-        await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: true }, render);
+        await this.assertNoRecoveryVolumeRemoval(stackName, { removesOneOffs: true }, teardownRender);
       }
       // Compose sweeps retained hook containers with their volumes whatever
       // `--volumes` says. It runs before the model requirement so a hook that
       // exists on the node keeps its own specific refusal when the model cannot
       // be read; no down follows either way.
-      await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, render);
+      await this.assertNoHookVolumeCleanup(stackName, { kind: 'teardown' }, teardownRender);
 
       if (!options?.removeVolumes
-        && !(await this.requireTeardownModel(stackName, render, options?.allowUnverifiedRender === true))) {
+        && !(await this.requireTeardownModel(stackName, teardownRender, options?.allowUnverifiedRender === true))) {
         // The template rollback's explicit opt-out: a stack this request just
         // created and Compose rejects has no runtime to snapshot.
         const stackPath = path.join(this.baseDir, stackName);
@@ -4224,7 +4289,7 @@ export class ComposeService {
         return;
       }
 
-      const result = await render();
+      const result = await teardownRender();
       if (result.refusal) throw new ComposeExpansionRefusal(result.refusal);
       if (result.rendered === null) {
         throw this.teardownSnapshotRefusal(stackName, 'The model could not be rendered.');
@@ -4517,7 +4582,15 @@ export class ComposeService {
    */
   public async renderConfig(
     stackName: string,
-    opts?: { stackDirOverride?: string; composePrefix?: string[]; allProfiles?: boolean },
+    opts?: {
+      stackDirOverride?: string;
+      composePrefix?: string[];
+      allProfiles?: boolean;
+      /** Render the model without reading service env files. Used only when a
+       * missing env_file makes the authored render impossible and the caller
+       * only needs the teardown model. */
+      noEnvResolution?: boolean;
+    },
   ): Promise<{ rendered: string | null; stderr: string; code: number | null; timedOut: boolean; withheld?: boolean; refusal?: string }> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
@@ -4577,7 +4650,9 @@ export class ComposeService {
       const composeIndex = composeArgs.indexOf('compose');
       composeArgs.splice(composeIndex >= 0 ? composeIndex + 1 : 0, 0, '--profile', '*');
     }
-    composeArgs.push('config', '--format', 'json');
+    composeArgs.push('config');
+    if (opts?.noEnvResolution) composeArgs.push('--no-env-resolution');
+    composeArgs.push('--format', 'json');
     const withholdDiagnostics = overlayDir !== null;
     // Canonical inline js/path-injection barrier immediately above the spawn
     // sink: the checks above are scoped to the branch that assigned stackDir,

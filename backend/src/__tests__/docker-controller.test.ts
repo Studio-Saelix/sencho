@@ -5204,3 +5204,199 @@ describe('DockerController - Stack Detail with unestablished project identity', 
     expect(result.map((c) => c.Id)).toEqual(['linked1234567890abcdef']);
   });
 });
+
+describe('DockerController - deleted stack volume cleanup', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('removes the deleted stack own volumes when every stack is readable', async () => {
+    allStacksRef.current = ['healthy', 'other'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/healthy/')) return 'name: healthy\nservices:\n  web:\n    image: alpine\n';
+      if (file.includes('/other/')) return 'name: other\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'healthy_old', Labels: { 'com.docker.compose.project': 'healthy' } },
+      { Name: 'other_data', Labels: { 'com.docker.compose.project': 'other' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'healthy_old', UsageData: { RefCount: 0, Size: 10 } },
+      { Name: 'other_data', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+    const removed: string[] = [];
+    mockDocker.getVolume.mockImplementation((name: string) => ({
+      remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
+    }));
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('healthy');
+
+    expect(result).toEqual({ removed: 1, remaining: [] });
+    expect(removed).toEqual(['healthy_old']);
+  });
+
+  it('keeps the deleted stack volumes while another stack is unreadable, whatever its text says', async () => {
+    allStacksRef.current = ['healthy', 'badyaml'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/healthy/')) return 'name: healthy\nservices:\n  web:\n    image: alpine\n';
+      // The broken file even names the project in several forms; none is read.
+      if (file.includes('/badyaml/')) return '"name": healthy\nservices: [\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'healthy_old', Labels: { 'com.docker.compose.project': 'healthy' } },
+      { Name: 'badyaml_vol', Labels: { 'com.docker.compose.project': 'badyaml' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'healthy_old', UsageData: { RefCount: 0, Size: 10 } },
+      { Name: 'badyaml_vol', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+    const removed: string[] = [];
+    mockDocker.getVolume.mockImplementation((name: string) => ({
+      remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
+    }));
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('healthy');
+
+    expect(result).toEqual({
+      removed: 0,
+      remaining: ['healthy_old'],
+      reason: 'unreadable-stack',
+    });
+    expect(removed).toEqual([]);
+  });
+
+  it('reports no remaining volume when the identity is unknown but down already cleared it', async () => {
+    allStacksRef.current = ['empty-env'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.endsWith('/empty-env/.env')) return 'COMPOSE_PROJECT_NAME=\n';
+      if (file.includes('/empty-env/compose.yaml')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('empty-env');
+
+    expect(result).toEqual({ removed: 0, remaining: [] });
+  });
+
+  it('refuses to remove a volume when the deleted stack project is ambiguous', async () => {
+    allStacksRef.current = ['shop-a', 'shop-b'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop-a/') || file.includes('/shop-b/')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'shop_data', Labels: { 'com.docker.compose.project': 'shop' } },
+    ] });
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop-a');
+
+    expect(result).toEqual({
+      removed: 0,
+      remaining: ['shop_data'],
+      reason: 'ambiguous-project',
+    });
+  });
+});
+
+describe('DockerController - no-env teardown project safety', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('refuses a project another stack claims', async () => {
+    allStacksRef.current = ['app', 'other'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
+      if (file.includes('/other/')) return 'name: app\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([]);
+
+    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'app');
+
+    expect(result.safe).toBe(false);
+    expect(result.reason).toMatch(/claimed|belongs/);
+  });
+
+  it('refuses a project that has containers started outside the stack folder', async () => {
+    allStacksRef.current = ['app'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'external-proj',
+        'com.docker.compose.project.working_dir': '/srv/host/external-proj',
+        'com.docker.compose.project.config_files': '/srv/host/external-proj/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'external-proj');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the project has containers started outside this stack folder',
+    });
+  });
+
+  it('refuses when containers started from the folder use a different project', async () => {
+    allStacksRef.current = ['app'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'app-prod',
+        'com.docker.compose.project.working_dir': '/test/compose/app',
+        'com.docker.compose.project.config_files': '/test/compose/app/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'app');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the containers started from this folder use a different project',
+    });
+  });
+
+  it('allows the plain unclaimed project', async () => {
+    allStacksRef.current = ['app'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'app',
+        'com.docker.compose.project.working_dir': '/test/compose/app',
+        'com.docker.compose.project.config_files': '/test/compose/app/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'app');
+
+    expect(result).toEqual({ safe: true });
+  });
+});
