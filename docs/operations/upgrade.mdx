@@ -49,9 +49,11 @@ The token works again if the owner's role changes back. Role assignments the own
 
 A user session token is no longer accepted as a node credential. A node saved with one before this release keeps serving the control instance's unattended work, such as scheduled runs, webhook updates, blueprints, and automatic updates, because those calls carry no user role. Interactive actions from a non-admin user are refused on the control instance. Once the node runs this release, it also refuses a relayed request that carries a forwarded role, so admin actions over that saved credential stop as well. Replace the saved credential with a node token or an API token in **Settings → Nodes**. See [Node compatibility · Node credentials](/features/node-compatibility#node-credentials).
 
-### Roles assigned on a node need both sides on this release
+### Roles assigned on a node
 
-A role assigned on a node applies to actions on that node only when both the control instance and the node run 0.98.5. Until the node runs this release, the control instance refuses an action that depends on the assignment and names the node in the message. A control instance that predates this release cannot send the assignment, so the role does not apply there either. See [Scoped permissions on remote nodes](/features/rbac#scoped-permissions-on-remote-nodes) and the [capability list](/features/node-compatibility#capability-list).
+A role assigned on a node applies to stack actions on that node as soon as the control instance has the assignment. On a node connected with a node token, deploy, update, restart, stop and start keep working on a node that predates 0.98.5, and through a control instance that predates it. A node added with an API token needs to run 0.98.5 as well: until then it cannot limit that credential to your role, so it refuses these stack actions through the assignment. See [API tokens as node credentials](/features/api-tokens#api-tokens-as-node-credentials).
+
+Node-wide actions wait for both sides. Running a security scan, managing notification channels, and removing an alert rule are refused until the control instance and the node both run 0.98.5; a control instance on this release names the node in that message. See [Scoped permissions on remote nodes](/features/rbac#scoped-permissions-on-remote-nodes) and the [capability list](/features/node-compatibility#capability-list).
 
 ### Upgrade a control instance older than 0.97.0 first
 
