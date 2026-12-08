@@ -6,6 +6,7 @@ import { useDeployFeedback } from '@/context/DeployFeedbackContext';
 import { useCommunitySupport } from '@/context/CommunitySupportContext';
 import {
   COMMUNITY_SUPPORT_REPOSITORY_URL,
+  isCommunitySupportCardVisible,
   shouldShowCommunitySupportCard,
 } from '@/lib/communitySupport';
 
@@ -19,6 +20,7 @@ export function CommunitySupportCard() {
   const { panelState } = useDeployFeedback();
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const [announcement, setAnnouncement] = useState('');
 
   // Never interrupt a deploy, recovery or failed operation with a support card.
@@ -31,11 +33,7 @@ export function CommunitySupportCard() {
   // only actionable once the reservation returned an id, so it stays hidden
   // until then and there are no dismissal controls to lose an intent on.
   const due = shouldShowCommunitySupportCard(state);
-  const visible = !operationSuppressed
-    && error === null
-    && due
-    && state?.promptId !== null
-    && state?.promptId !== undefined;
+  const visible = isCommunitySupportCardVisible({ state, error, operationSuppressed });
   const repositoryUrl = state?.repositoryUrl ?? COMMUNITY_SUPPORT_REPOSITORY_URL;
 
   useEffect(() => {
@@ -75,10 +73,15 @@ export function CommunitySupportCard() {
     void recordOpen();
   }, [recordOpen]);
 
+  // Escape dismisses only while focus is inside the card. A global listener
+  // used to close it when Escape closed another surface, losing the prompt the
+  // operator never answered.
   useEffect(() => {
     if (!visible) return;
+    const card = cardRef.current;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || pendingRef.current) return;
+      if (!card || !(event.target instanceof Node) || !card.contains(event.target)) return;
       event.preventDefault();
       handleDismiss();
     };
@@ -92,6 +95,7 @@ export function CommunitySupportCard() {
 
   return (
     <Card
+      ref={cardRef}
       role="region"
       aria-labelledby={titleId}
       aria-live="polite"

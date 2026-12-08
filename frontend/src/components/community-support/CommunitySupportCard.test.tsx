@@ -320,12 +320,12 @@ describe('CommunitySupportCard dismiss actions', () => {
     expect(card()).toBeNull();
   });
 
-  it('Escape calls dismiss and updates local state', async () => {
+  it('Escape inside the card calls dismiss and updates local state', async () => {
     renderCard({ initial: makeState(), dismiss: suppressedState({ promptCount: 1, revision: 3 }) });
     await screen.findByTestId('community-support-card');
     await waitForActivePrompt();
 
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Maybe later' }), { key: 'Escape' });
 
     await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/dismiss', expect.objectContaining({
       method: 'POST',
@@ -335,6 +335,18 @@ describe('CommunitySupportCard dismiss actions', () => {
     expect(JSON.parse(String(dismissCall?.[1]?.body))).toEqual({ expectedUserId: 7, promptId: 'p1' });
     await screen.findByText('suppressed:1');
     expect(card()).toBeNull();
+  });
+
+  it('Escape outside the card does not dismiss it', async () => {
+    renderCard({ initial: makeState() });
+    await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
+
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    expect(mockedFetch).not.toHaveBeenCalledWith('/community-support/dismiss', expect.anything());
+    expect(card()).not.toBeNull();
   });
 
   it('the close control calls dismiss', async () => {

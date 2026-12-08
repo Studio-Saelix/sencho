@@ -13,6 +13,7 @@ import type { SectionId } from '@/components/settings';
 import { SettingsSectionContent } from '@/components/settings/SettingsSectionContent';
 import { useSettingsVisibility } from '@/components/settings/useSettingsVisibility';
 import { BackChip, Kicker, Masthead } from './mobile-ui';
+import { useSupportCardVisibleForLayout } from '../community-support/useSupportCardVisibleForLayout';
 import type { NavDestination } from '@/lib/navigation/appNavRegistry';
 import type { ActiveView } from '@/lib/router/routeTypes';
 
@@ -36,6 +37,9 @@ export function MobileSettings({
   const { activeNode } = useNodes();
   const nodeName = activeNode?.name ?? 'local';
   const visibility = useSettingsVisibility();
+  // The support card sits over the bottom of this surface too; reserve its
+  // height so the last setting's Save stays reachable.
+  const supportCardVisible = useSupportCardVisibleForLayout();
 
   const visibleItems = SETTINGS_ITEMS.filter(
     item => isItemVisible(item, visibility) && !isItemLocked(item, visibility),
@@ -61,7 +65,10 @@ export function MobileSettings({
           <div className="mb-1"><Kicker>{`settings · ${group?.label ?? ''} · ${item.label}`}</Kicker></div>
           <span className="font-heading text-[30px] leading-[34px] text-stat-value">{item.label}</span>
         </div>
-        <div className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-4 pb-8 pt-4 flex flex-col gap-6">
+        <div
+          className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-4 pb-8 pt-4 flex flex-col gap-6"
+          style={supportCardVisible ? { paddingBottom: 'calc(1rem + 17rem)' } : undefined}
+        >
           <SettingsSectionContent
             sectionId={activeSection}
             onDirtyChange={NOOP}
@@ -83,7 +90,10 @@ export function MobileSettings({
         live={false}
         right={headerActions}
       />
-      <div className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-[14px] [&>*+*]:mt-[14px]">
+      <div
+        className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-[14px] [&>*+*]:mt-[14px]"
+        style={supportCardVisible ? { paddingBottom: 'calc(1rem + 17rem)' } : undefined}
+      >
         {groups.map(group => (
           <div
             key={group.id}
