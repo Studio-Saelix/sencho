@@ -9,6 +9,7 @@ import {
   deferCommunitySupportPrompt,
   dismissCommunitySupportPrompt,
   fetchCommunitySupportState,
+  isCommunitySupportCardVisible,
   isCommunitySupportReminderPhaseFinished,
   optOutCommunitySupport,
   recordCommunitySupportRepoOpened,
@@ -152,6 +153,15 @@ describe('communitySupport client', () => {
 });
 
 describe('communitySupport state helpers', () => {
+  it('reserves no room for the card when it is hidden', () => {
+    const due = makeState({ promptId: 'p1', promptActive: true, promptCount: 1 });
+    expect(isCommunitySupportCardVisible({ state: due, error: null, operationSuppressed: false })).toBe(true);
+    expect(isCommunitySupportCardVisible({ state: due, error: null, operationSuppressed: true })).toBe(false);
+    expect(isCommunitySupportCardVisible({ state: due, error: 'boom', operationSuppressed: false })).toBe(false);
+    expect(isCommunitySupportCardVisible({ state: { ...due, promptId: null }, error: null, operationSuppressed: false })).toBe(false);
+    expect(isCommunitySupportCardVisible({ state: null, error: null, operationSuppressed: false })).toBe(false);
+  });
+
   it('shows the card for an active or prompt-due eligible state', () => {
     expect(shouldShowCommunitySupportCard(makeState())).toBe(true);
     expect(shouldShowCommunitySupportCard(makeState({

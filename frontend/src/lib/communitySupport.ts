@@ -201,6 +201,20 @@ export function shouldShowCommunitySupportCard(
   return state.promptDue;
 }
 
+/** Whether the global card should be on screen now, for the card and the layout that makes room for it. */
+export function isCommunitySupportCardVisible(input: {
+  state: CommunitySupportState | null;
+  error: string | null;
+  /** A deploy or recovery panel is preparing, streaming or failed. */
+  operationSuppressed: boolean;
+}): boolean {
+  return !input.operationSuppressed
+    && input.error === null
+    && shouldShowCommunitySupportCard(input.state)
+    && input.state?.promptId !== null
+    && input.state?.promptId !== undefined;
+}
+
 /** The reminder phase has run out without a self-report or opt-out. */
 export function isCommunitySupportReminderPhaseFinished(
   state: CommunitySupportState,

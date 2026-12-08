@@ -425,3 +425,10 @@ export function useCommunitySupport(): CommunitySupportContextValue {
   }
   return context;
 }
+
+/** The campaign state when a provider is mounted, otherwise undefined. A layout
+ *  that only reserves room for the card uses this instead of requiring one. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function useCommunitySupportOptional(): CommunitySupportContextValue | undefined {
+  return useContext(CommunitySupportContext);
+}
