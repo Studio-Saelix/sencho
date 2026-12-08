@@ -1697,6 +1697,225 @@ class DockerController {
     return { safe: true };
   }
 
+
+  /**
+   * Whether a teardown of this stack can act on its rendered Compose project
+   * without touching another stack. A project claimed by more than one stack,
+   * or by a different stack, is ambiguous: Compose would stop the project's
+   * containers wherever they were started from. The strict roster is used so an
+   * unreadable directory, which could hide a claim, refuses rather than
+   * narrowing the evidence.
+   */
+  public async teardownProjectClaim(
+    stackName: string,
+    project: string,
+  ): Promise<{ safe: boolean; reason?: string }> {
+    let roster: { stacks: string[]; unreadable: string[] };
+    try {
+      roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
+    } catch {
+      return { safe: false, reason: 'the stack directory could not be listed' };
+    }
+    const allStackNames = roster.stacks;
+    const baseDirForProject = this.composeBaseDir();
+    const index = await DockerController.buildOwnershipIndex(allStackNames, baseDirForProject, this.nodeId);
+    if (index.ambiguousProjects.has(project)) {
+      return { safe: false, reason: 'the Compose project is claimed by more than one stack' };
+    }
+    const owner = index.projectToStack.get(project);
+    if (owner && owner !== stackName) {
+      return { safe: false, reason: 'the Compose project belongs to another stack' };
+    }
+    // A container carrying this project but owned by another known stack is
+    // the strongest evidence that the project is in use elsewhere. It covers
+    // broken or unreadable Compose text, where parsing can miss a form. A path
+    // that no longer names any stack (a moved or renamed folder, or a symlink)
+    // is not another stack and must not block a lone claimant's own delete.
+    const absDirToStack = DockerController.buildAbsDirMap(allStackNames, baseDirForProject);
+    const allContainers = await this.docker.listContainers({ all: true }) as Array<{
+      Labels?: Record<string, string>;
+    }>;
+    // A container started from this stack folder under a different project
+    // stays behind when the project renders differently, for example after its
+    // .env project name was removed. Deleting the folder would orphan that
+    // container, and a later delete of a copy that claims its project would
+    // stop it and remove its volume. Refuse while it is still bound here.
+    const ownStackDir = path.join(baseDirForProject, stackName);
+    for (const container of allContainers) {
+      const labels = container.Labels ?? {};
+      const boundProject = labels['com.docker.compose.project'];
+      if (!boundProject || normalizeComposeProjectName(boundProject) === project) continue;
+      if (DockerController.containerHasStackDirEvidence(labels, ownStackDir)) {
+        return {
+          safe: false,
+          reason: `the stack folder still holds a container of Compose project "${boundProject}", which this delete would orphan`,
+        };
+      }
+    }
+    for (const container of allContainers) {
+      const labels = container.Labels ?? {};
+      const claimed = labels['com.docker.compose.project'];
+      if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
+      const directory = DockerController.stackForPathLabels(labels, absDirToStack);
+      if (directory.contradiction) continue;
+      if (directory.stack !== null && directory.stack !== stackName) {
+        return {
+          safe: false,
+          reason: `the Compose project has containers in another stack folder (${directory.stack})`,
+        };
+      }
+      for (const folder of roster.unreadable) {
+        if (DockerController.containerHasStackDirEvidence(labels, path.join(baseDirForProject, folder))) {
+          return {
+            safe: false,
+            reason: `the stack folder "${folder}" cannot be read and may own this project's containers`,
+          };
+        }
+      }
+      // A recorded working folder that still exists on disk but is not this
+      // stack folder is another live copy of the project, even when no stack
+      // folder holds its Compose file any more (the file was deleted or
+      // renamed while its container kept running). Refusing keeps that
+      // container and its volumes. A folder that no longer exists is a moved
+      // or renamed stack, which must not block this delete.
+      const foreignWorkingDir = await DockerController.existingForeignWorkingDir(
+        labels,
+        path.join(baseDirForProject, stackName),
+      );
+      if (foreignWorkingDir !== null) {
+        return {
+          safe: false,
+          reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
+        };
+      }
+    }
+    // An unreadable entry whose own name is the project may be the original.
+    for (const folder of roster.unreadable) {
+      if (normalizeComposeProjectName(folder) === project) {
+        return {
+          safe: false,
+          reason: `the stack folder "${folder}" cannot be read and may claim the Compose project`,
+        };
+      }
+    }
+    // A stack whose Compose identity cannot be read contributes no claim to the
+    // index. Its authored text may still declare this project (a broken file
+    // with the same name: line, a folder name, or .env), so read it and refuse,
+    // naming the stack. An unresolved interpolation is not evidence, so it does
+    // not block every stack on the node.
+    const blocker = await this.unreadableStackClaimingProject(index.unknownStacks, stackName, project);
+    if (blocker) {
+      return { safe: false, reason: `an unreadable stack (${blocker}) may claim the Compose project` };
+    }
+    return { safe: true };
+  }
+
+  /**
+   * The first unreadable stack whose text resolves to this project, or null.
+   * A folder name, a top-level `name:`, and `COMPOSE_PROJECT_NAME` in its
+   * `.env` are resolved with that stack's `.env` and the process environment.
+   * An unresolved variable is not evidence of a claim.
+   */
+  private async unreadableStackClaimingProject(
+    unknownStacks: readonly string[],
+    exclude: string,
+    project: string,
+  ): Promise<string | null> {
+    const baseDir = this.composeBaseDir();
+    const names = ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
+    for (const stack of unknownStacks) {
+      if (stack === exclude) continue;
+      const dir = path.join(baseDir, stack);
+      const folder = normalizeComposeProjectName(stack);
+      if (folder && folder === project) return stack;
+
+      const dotenv = new Map<string, string>();
+      try {
+        const env = await fs.readFile(path.join(dir, '.env'), 'utf8');
+        for (const line of env.split('\n')) {
+          const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*(.*)$/.exec(line);
+          if (!match) continue;
+          let value = match[2].trim();
+          if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+            value = value.slice(1, -1);
+          } else {
+            value = value.replace(/\s+#.*$/, '').trim();
+          }
+          dotenv.set(match[1], value);
+        }
+      } catch {
+        // An unreadable `.env` hides variables but must not hide the compose
+        // file's own `name:` line. Read the compose file with no env values.
+      }
+
+      const lookup = (name: string): string | undefined => dotenv.get(name) ?? process.env[name];
+      /**
+       * Compose's `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:?err}`
+       * and `${VAR?err}` forms, including nested defaults. Innermost first, so
+       * a default may itself interpolate. Unresolved means no evidence.
+       */
+      const expand = (raw: string): string | null => {
+        let out = raw;
+        let unresolved = false;
+        for (let i = 0; i < 20; i += 1) {
+          const start = out.lastIndexOf('${');
+          if (start === -1) break;
+          const end = out.indexOf('}', start);
+          if (end === -1) { unresolved = true; break; }
+          const expr = out.slice(start + 2, end);
+          const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?])([\s\S]*))?$/.exec(expr);
+          if (!match) { unresolved = true; break; }
+          const name = match[1];
+          const op = match[2];
+          const fallback = match[3] ?? '';
+          const value = lookup(name);
+          let replacement: string | null;
+          if (op === undefined) replacement = value ?? null;
+          else if (op === ':-') replacement = value !== undefined && value !== '' ? value : fallback;
+          else if (op === '-') replacement = value !== undefined ? value : fallback;
+          else if (op === ':?') replacement = value !== undefined && value !== '' ? value : null;
+          else replacement = value !== undefined ? value : null;
+          if (replacement === null) { unresolved = true; break; }
+          out = out.slice(0, start) + replacement + out.slice(end + 1);
+        }
+        if (unresolved) return null;
+        let bareUnresolved = false;
+        out = out.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_whole, name: string) => {
+          const value = lookup(name);
+          if (value === undefined) { bareUnresolved = true; return ''; }
+          return value;
+        });
+        return bareUnresolved ? null : out;
+      };
+
+      for (const name of names) {
+        let text: string;
+        try {
+          text = await fs.readFile(path.join(dir, name), 'utf8');
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+          continue;
+        }
+        // YAML allows a quoted key and whitespace before the colon, and an
+        // editor may save a UTF-8 byte order mark at the start of the file.
+        const match = /^(?:\uFEFF)?["']?name["']?\s*:\s*["']?([^"'\s#]+)/m.exec(text);
+        if (!match) continue;
+        const declared = match[1];
+        const expanded = declared.includes('$') ? expand(declared) : declared;
+        if (expanded !== null && normalizeComposeProjectName(expanded) === project) return stack;
+      }
+
+      const fromEnv = dotenv.get('COMPOSE_PROJECT_NAME');
+      if (fromEnv !== undefined) {
+        const expanded = fromEnv.includes('$') ? expand(fromEnv) : fromEnv;
+        if (expanded !== null && normalizeComposeProjectName(expanded) === project) return stack;
+      }
+    }
+    return null;
+  }
+
+
   public async pruneManagedOnly(
     target: 'images' | 'volumes' | 'networks',
     knownStackNames: string[],
@@ -4527,23 +4746,75 @@ class DockerController {
    * True when container labels bind this runtime to `stackDir` (working_dir or
    * config_files). Name match alone is not enough for orphan removal.
    */
+  /**
+   * The container's recorded Compose working folder when it still exists on
+   * disk and is not this stack folder, or null. Compose writes `working_dir`
+   * as the absolute project directory, so a path that is still present is a
+   * live project somewhere else, even when that folder holds no Compose file
+   * any more (the file was renamed or deleted, or the project was started
+   * outside the compose root). A path that no longer exists names a moved or
+   * renamed folder, which is not a competitor for the project name.
+   */
+  private static async existingForeignWorkingDir(
+    labels: Record<string, string>,
+    stackDir: string,
+  ): Promise<string | null> {
+    const workingDir = labels['com.docker.compose.project.working_dir'];
+    if (!workingDir || !path.isAbsolute(workingDir)) return null;
+    const own = path.resolve(stackDir);
+    const ownDirs = [own];
+    const ownReal = DockerController.realPathOrNull(own);
+    if (ownReal !== null && ownReal !== own) ownDirs.push(ownReal);
+    const keyOf = (value: string) =>
+      process.platform === 'win32' ? value.toLowerCase() : value;
+    const isOwn = (candidate: string): boolean => {
+      const key = keyOf(candidate);
+      return ownDirs.some((dir) => {
+        const base = keyOf(dir);
+        return key === base || key.startsWith(base + path.sep);
+      });
+    };
+    const lexical = path.resolve(workingDir);
+    if (isOwn(lexical)) return null;
+    const real = DockerController.realPathOrNull(lexical);
+    if (real !== null && isOwn(real)) return null;
+    const target = real ?? lexical;
+    try {
+      const stat = await fs.stat(target);
+      if (stat.isDirectory()) return target;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   private static containerHasStackDirEvidence(
     labels: Record<string, string> | undefined,
     stackDir: string,
   ): boolean {
     if (!labels) return false;
-    const resolvedStackDir = path.resolve(stackDir);
     const pathKey = (p: string) =>
       process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
-    const stackKey = pathKey(resolvedStackDir);
+    // COMPOSE_DIR may be a symlink while Compose records the resolved path in
+    // the labels, so both the lexical and the real location are evidence.
+    const stackKeys = new Set<string>([pathKey(stackDir)]);
+    const stackReal = DockerController.realPathOrNull(stackDir);
+    if (stackReal !== null) stackKeys.add(pathKey(stackReal));
+
+    const underStack = (raw: string): boolean => {
+      const keys = [pathKey(raw)];
+      const real = DockerController.realPathOrNull(raw);
+      if (real !== null && real !== raw) keys.push(pathKey(real));
+      return keys.some((key) =>
+        [...stackKeys].some((base) => key === base || key.startsWith(base + path.sep)),
+      );
+    };
 
     const workingDir = labels['com.docker.compose.project.working_dir'];
-    if (workingDir && pathKey(workingDir) === stackKey) return true;
+    if (workingDir && underStack(workingDir)) return true;
 
     const firstFile = labels['com.docker.compose.project.config_files']?.split(',')[0]?.trim();
-    if (!firstFile) return false;
-    const fileKey = pathKey(firstFile);
-    return fileKey === stackKey || fileKey.startsWith(stackKey + path.sep);
+    return firstFile ? underStack(firstFile) : false;
   }
 
   /**

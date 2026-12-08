@@ -211,6 +211,33 @@ describe('refused stack: Delete never orphans running containers', () => {
     expect(mocks.pruneVolumesForDeletedStack).toHaveBeenCalledWith('refused');
   });
 
+  it('returns 409 project_claim_conflict when the teardown project is claimed twice', async () => {
+    const { DeployedStackDeletionService } = await import('../services/DeployedStackDeletionService');
+    const spy = vi.spyOn(DeployedStackDeletionService.getInstance(), 'deleteDeployedStack')
+      .mockResolvedValue({ ok: false, code: 'project_claim_conflict', error: 'The Compose project is claimed by more than one stack.' });
+
+    const res = await request(app).delete('/api/stacks/refused?pruneVolumes=true').set('Cookie', authCookie);
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'project_claim_conflict' });
+    spy.mockRestore();
+  });
+
+  it('answers a refused Blueprint withdraw with 409 project_claim_conflict', async () => {
+    const { DeployedStackDeletionService } = await import('../services/DeployedStackDeletionService');
+    const spy = vi.spyOn(DeployedStackDeletionService.getInstance(), 'deleteDeployedStack')
+      .mockResolvedValue({ ok: false, code: 'project_claim_conflict', error: 'The Compose project is claimed by more than one stack.' });
+
+    const res = await request(app)
+      .post('/api/blueprints/withdraw-local')
+      .set('Cookie', authCookie)
+      .send({ stackName: 'refused', blueprintId: 1 });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'project_claim_conflict' });
+    spy.mockRestore();
+  });
+
   it('cancels the deletion intent of a refused delete, so a retry is not blocked and boot does not replay it', async () => {
     const { DatabaseService } = await import('../services/DatabaseService');
     const status = () => (DatabaseService.getInstance().getDb()

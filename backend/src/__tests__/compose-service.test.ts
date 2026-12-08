@@ -19,6 +19,7 @@ const {
   mockSpawn,
   mockGetContainersByStack, mockGetLegacyOrphanContainersByStack, mockRemoveContainers, mockListContainers,
   mockNoEnvTeardownProjectIsSafe,
+  mockTeardownProjectClaim,
   mockContainerInspect, mockContainerLogs, mockImageInspect,
   mockGetRegistries, mockResolveDockerConfig,
   mockBackupStackFiles, mockRestoreStackFiles,
@@ -67,6 +68,7 @@ const {
   mockSpawn: vi.fn(),
   mockGetContainersByStack: vi.fn().mockResolvedValue([]),
   mockNoEnvTeardownProjectIsSafe: vi.fn().mockResolvedValue({ safe: true }),
+  mockTeardownProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
   mockGetLegacyOrphanContainersByStack: vi.fn().mockResolvedValue([]),
   mockRemoveContainers: vi.fn().mockResolvedValue([]),
   mockListContainers: vi.fn().mockResolvedValue([]),
@@ -207,6 +209,7 @@ vi.mock('../services/DockerController', () => ({
     getInstance: () => ({
       getContainersByStack: mockGetContainersByStack,
       noEnvTeardownProjectIsSafe: mockNoEnvTeardownProjectIsSafe,
+      teardownProjectClaim: mockTeardownProjectClaim,
       getLegacyOrphanContainersByStack: mockGetLegacyOrphanContainersByStack,
       classifyLegacyOrphansForUpdate: mockClassifyLegacyOrphansForUpdate,
       removeContainers: mockRemoveContainers,
@@ -3572,6 +3575,22 @@ describe('ComposeService - downStack', () => {
     await expect(svc.downStack('my-stack', { removeVolumes: true })).rejects.toBeTruthy();
 
     expect(renderSpy.mock.calls.every((call) => call[1]?.noEnvResolution !== true)).toBe(true);
+  });
+
+  it('refuses a teardown when the Compose project is claimed by another stack', async () => {
+    setupAutoCloseSpawn();
+    mockTeardownProjectClaim.mockResolvedValueOnce({
+      safe: false,
+      reason: 'the Compose project is claimed by more than one stack',
+    });
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+
+    await expect(svc.downStack('my-stack')).rejects.toMatchObject({
+      name: 'ComposeProjectClaimError',
+      code: 'project_claim_conflict',
+    });
+    expect(mockSpawn).not.toHaveBeenCalled();
   });
 
   it('writes the snapshot under Sencho data with owner-only permissions and removes it after the down', async () => {

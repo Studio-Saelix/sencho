@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ── Hoisted mocks ──────────────────────────────────────────────────────
 
-const { mockDocker, composeDirRef, allStacksRef, mockExecFileAsync, mockAssertComposeInputs, mockAuthoredFileArgs, mockAuthoredEnvArgs, MockComposeExpansionRefusal } = vi.hoisted(() => {
+const { mockDocker, composeDirRef, allStacksRef, unreadableRef, mockExecFileAsync, mockAssertComposeInputs, mockAuthoredFileArgs, mockAuthoredEnvArgs, MockComposeExpansionRefusal } = vi.hoisted(() => {
   class MockComposeExpansionRefusal extends Error {
     constructor(message: string) {
       super(message);
@@ -34,6 +34,7 @@ const { mockDocker, composeDirRef, allStacksRef, mockExecFileAsync, mockAssertCo
     mockDocker,
     composeDirRef: { current: '/test/compose' },
     allStacksRef: { current: [] as string[] },
+    unreadableRef: { current: [] as string[] },
     mockExecFileAsync: vi.fn(),
     mockAssertComposeInputs: vi.fn<(opts: unknown) => Promise<void>>().mockResolvedValue(undefined),
     mockAuthoredFileArgs: vi.fn<() => string[]>(() => []),
@@ -47,6 +48,7 @@ vi.mock('../services/FileSystemService', () => ({
     getInstance: () => ({
       getStacks: async () => allStacksRef.current,
       getStacksStrict: async () => allStacksRef.current,
+      listStacksForTeardown: async () => ({ stacks: allStacksRef.current, unreadable: unreadableRef.current }),
       getBaseDir: () => composeDirRef.current,
     }),
   },
@@ -118,6 +120,7 @@ beforeEach(async () => {
   const guard = await import('../helpers/dockerEndpointGuard');
   vi.spyOn(guard, 'evaluateDockerEndpointContainer').mockResolvedValue(null);
   composeDirRef.current = '/test/compose';
+  unreadableRef.current = [];
   allStacksRef.current = [
     'my-stack', 'any-stack', 'alpha', 'beta', 'MyApp', 'stack-a', 'stack-b',
     'requested', 'other', 'app', 'effective-stack', 'declared-stack',
@@ -5312,91 +5315,485 @@ describe('DockerController - deleted stack volume cleanup', () => {
   });
 });
 
-describe('DockerController - no-env teardown project safety', () => {
+describe('DockerController - teardown project claim', () => {
+  beforeEach(() => {
+    mockDocker.listContainers.mockReset();
+    mockDocker.listContainers.mockResolvedValue([]);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('refuses a project another stack claims', async () => {
-    allStacksRef.current = ['app', 'other'];
+  it('refuses a project claimed by more than one stack', async () => {
+    allStacksRef.current = ['shop-a', 'shop-b'];
     CacheService.getInstance().flush();
     vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
       const file = String(filePath);
-      if (file.includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
-      if (file.includes('/other/')) return 'name: app\nservices:\n  web:\n    image: alpine\n';
+      if (file.includes('/shop-a/') || file.includes('/shop-b/')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
       throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     });
-    mockDocker.listContainers.mockResolvedValue([]);
 
-    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'app');
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop-a', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project is claimed by more than one stack',
+    });
+  });
+
+  it('refuses a project a broken stack declares', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) {
+        return 'name: shop\nservices: [\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'an unreadable stack (broken) may claim the Compose project',
+    });
+  });
+
+  for (const [shape, text] of [
+    ['a quoted key', '"name": shop\nservices: [\n'],
+    ['a space before the colon', 'name : shop\nservices: [\n'],
+    ['a UTF-8 byte order mark', '\uFEFFname: shop\nservices: [\n'],
+  ] as const) {
+    it(`refuses a project a broken stack declares with ${shape}`, async () => {
+      allStacksRef.current = ['shop', 'broken'];
+      CacheService.getInstance().flush();
+      vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+        const file = String(filePath);
+        if (file.includes('/shop/compose.yaml')) {
+          return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+        }
+        if (file.includes('/broken/compose.yaml')) return text;
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+
+      const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+      expect(result).toEqual({
+        safe: false,
+        reason: 'an unreadable stack (broken) may claim the Compose project',
+      });
+    });
+  }
+
+  it('still reads the compose name when the broken stack .env is unreadable', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) {
+        return 'name: shop\nservices: [\n';
+      }
+      if (file.endsWith('/broken/.env')) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'an unreadable stack (broken) may claim the Compose project',
+    });
+  });
+
+  it('resolves the no-colon default form in a broken stack name', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) {
+        return 'name: ${P-shop}\nservices: [\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'an unreadable stack (broken) may claim the Compose project',
+    });
+  });
+
+  it('applies a colon default when the variable is set but empty', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) {
+        return 'name: ${P:-shop}\nservices: [\n';
+      }
+      if (file.includes('/broken/.env')) return 'P=\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'an unreadable stack (broken) may claim the Compose project',
+    });
+  });
+
+  it('keeps an empty value for the no-colon default form', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) {
+        return 'name: ${P-shop}\nservices: [\n';
+      }
+      if (file.includes('/broken/.env')) return 'P=\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('resolves the required and nested interpolation forms', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    const cases = [
+      { compose: 'name: ${P:?required}', env: 'P=shop' },
+      { compose: 'name: ${P?msg}', env: 'P=shop' },
+      { compose: 'name: ${P:-${Q:-shop}}', env: '' },
+    ];
+    for (const shape of cases) {
+      vi.restoreAllMocks();
+      vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+        const file = String(filePath);
+        if (file.includes('/shop/compose.yaml')) {
+          return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+        }
+        if (file.includes('/broken/compose.yaml')) {
+          return `${shape.compose}\nservices: [\n`;
+        }
+        if (file.includes('/broken/.env')) return `${shape.env}\n`;
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+
+      const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+      expect(result).toEqual({
+        safe: false,
+        reason: 'an unreadable stack (broken) may claim the Compose project',
+      });
+    }
+  });
+
+  it('refuses when a container of the project runs in another stack folder', async () => {
+    allStacksRef.current = ['shop', 'broken', 'original'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) return 'services: [\n';
+      if (file.includes('/original/compose.yaml')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': '/test/compose/original',
+        'com.docker.compose.project.config_files': '/test/compose/original/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has containers in another stack folder (original)',
+    });
+  });
+
+  it('sees a stack folder through a symlinked compose root', async () => {
+    // COMPOSE_DIR is a symlink; Compose records the resolved path in the labels.
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-symlink-claim-'));
+    const realRoot = path.join(root, 'real');
+    await fs.mkdir(path.join(realRoot, 'orig'), { recursive: true });
+    const linkRoot = path.join(root, 'link');
+    await fs.symlink(realRoot, linkRoot);
+    composeDirRef.current = linkRoot;
+    allStacksRef.current = ['orig', 'copy'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/orig/compose.yaml')) return 'services:\n  web:\n    image: alpine\n';
+      if (file.includes('/copy/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    // The original's container still runs under the old project, bound to the
+    // resolved folder. Deleting orig must see it through the symlink.
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': path.join(realRoot, 'orig'),
+        'com.docker.compose.project.config_files': path.join(realRoot, 'orig', 'compose.yaml'),
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('orig', 'orig');
+
+    await fs.rm(root, { recursive: true, force: true });
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the stack folder still holds a container of Compose project "shop", which this delete would orphan',
+    });
+  });
+
+  it('refuses a stack folder that still holds a container of another project', async () => {
+    allStacksRef.current = ['shop', 'orig'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      if (file.includes('/orig/')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    // The original had its project name removed, so its own delete would
+    // render another project and leave this shop container behind.
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': '/test/compose/orig',
+        'com.docker.compose.project.config_files': '/test/compose/orig/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('orig', 'orig');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the stack folder still holds a container of Compose project "shop", which this delete would orphan',
+    });
+  });
+
+  it('allows a lone claimant whose container folder no longer exists', async () => {
+    allStacksRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': '/srv/old/shop',
+        'com.docker.compose.project.config_files': '/srv/old/shop/compose.yaml',
+      },
+    }]);
+    // The old folder is gone: this is a moved or renamed stack, not a project
+    // that is still live somewhere else.
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('refuses a container whose recorded folder still exists and is not this stack', async () => {
+    allStacksRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    // An original whose Compose file was renamed or deleted keeps its folder
+    // and its running container; a project started outside the compose root
+    // also keeps a live folder. Both still compete for the project name.
+    for (const folder of ['/test/compose/original', '/srv/outside/shop']) {
+      mockDocker.listContainers.mockResolvedValue([{
+        Labels: {
+          'com.docker.compose.project': 'shop',
+          'com.docker.compose.project.working_dir': folder,
+          'com.docker.compose.project.config_files': `${folder}/compose.yaml`,
+        },
+      }]);
+      vi.spyOn(fs, 'stat').mockImplementation(async (target) => {
+        if (String(target) === folder) {
+          return { isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>;
+        }
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+
+      const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+      expect(result).toEqual({
+        safe: false,
+        reason: `the Compose project has a container running from another folder (${folder})`,
+      });
+    }
+  });
+
+  it('ignores an unreadable non-stack folder that names no claim', async () => {
+    allStacksRef.current = ['shop'];
+    unreadableRef.current = ['lost+found'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('names an unreadable folder whose own name is the project', async () => {
+    allStacksRef.current = ['app'];
+    unreadableRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/app/compose.yaml')) {
+        return 'name: app\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('app', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the stack folder "shop" cannot be read and may claim the Compose project',
+    });
+  });
+
+  it('names an unreadable folder that holds a container of the project', async () => {
+    allStacksRef.current = ['shop'];
+    unreadableRef.current = ['data-drive'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': '/test/compose/data-drive',
+        'com.docker.compose.project.config_files': '/test/compose/data-drive/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the stack folder "data-drive" cannot be read and may own this project\'s containers',
+    });
+  });
+
+  it('does not block a project for an unrelated interpolated broken name', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) {
+        return 'name: ${TEAM}-app\nservices: [\n';
+      }
+      if (file.includes('/broken/.env')) return 'TEAM=other\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('blocks when a broken stack interpolation resolves to the project', async () => {
+    allStacksRef.current = ['shop', 'broken'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/broken/compose.yaml')) {
+        return 'name: ${PREFIX}\nservices: [\n';
+      }
+      if (file.includes('/broken/.env')) return 'PREFIX=shop\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'an unreadable stack (broken) may claim the Compose project',
+    });
+  });
+
+  it('allows a project only this stack claims', async () => {
+    allStacksRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('refuses a project owned by another stack', async () => {
+    allStacksRef.current = ['shop', 'other'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/')) return 'services:\n  web:\n    image: alpine\n';
+      if (file.includes('/other/')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
 
     expect(result.safe).toBe(false);
     expect(result.reason).toMatch(/claimed|belongs/);
-  });
-
-  it('refuses a project that has containers started outside the stack folder', async () => {
-    allStacksRef.current = ['app'];
-    CacheService.getInstance().flush();
-    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
-      if (String(filePath).includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
-      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-    });
-    mockDocker.listContainers.mockResolvedValue([{
-      Labels: {
-        'com.docker.compose.project': 'external-proj',
-        'com.docker.compose.project.working_dir': '/srv/host/external-proj',
-        'com.docker.compose.project.config_files': '/srv/host/external-proj/compose.yaml',
-      },
-    }]);
-
-    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'external-proj');
-
-    expect(result).toEqual({
-      safe: false,
-      reason: 'the project has containers started outside this stack folder',
-    });
-  });
-
-  it('refuses when containers started from the folder use a different project', async () => {
-    allStacksRef.current = ['app'];
-    CacheService.getInstance().flush();
-    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
-      if (String(filePath).includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
-      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-    });
-    mockDocker.listContainers.mockResolvedValue([{
-      Labels: {
-        'com.docker.compose.project': 'app-prod',
-        'com.docker.compose.project.working_dir': '/test/compose/app',
-        'com.docker.compose.project.config_files': '/test/compose/app/compose.yaml',
-      },
-    }]);
-
-    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'app');
-
-    expect(result).toEqual({
-      safe: false,
-      reason: 'the containers started from this folder use a different project',
-    });
-  });
-
-  it('allows the plain unclaimed project', async () => {
-    allStacksRef.current = ['app'];
-    CacheService.getInstance().flush();
-    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
-      if (String(filePath).includes('/app/')) return 'services:\n  web:\n    image: alpine\n';
-      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-    });
-    mockDocker.listContainers.mockResolvedValue([{
-      Labels: {
-        'com.docker.compose.project': 'app',
-        'com.docker.compose.project.working_dir': '/test/compose/app',
-        'com.docker.compose.project.config_files': '/test/compose/app/compose.yaml',
-      },
-    }]);
-
-    const result = await DockerController.getInstance(1).noEnvTeardownProjectIsSafe('app', 'app');
-
-    expect(result).toEqual({ safe: true });
   });
 });

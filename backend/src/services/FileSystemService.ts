@@ -890,6 +890,36 @@ export class FileSystemService {
   }
 
   /**
+   * The stack roster plus the entries that could not be checked. A destructive
+   * caller can then decide per unreadable entry instead of one unreadable
+   * non-stack folder (lost+found, a data directory) blocking every operation.
+   */
+  async listStacksForTeardown(): Promise<{ stacks: string[]; unreadable: string[] }> {
+    const items = await fsPromises.readdir(this.baseDir, { withFileTypes: true });
+    const stacks: string[] = [];
+    const unreadable: string[] = [];
+    for (const item of items) {
+      if (!item.isDirectory() || !item.name || typeof item.name !== 'string') continue;
+      const stackDir = path.join(this.baseDir, item.name);
+      try {
+        if (await this.hasComposeFile(stackDir)) stacks.push(item.name);
+      } catch (err) {
+        if (isDataRestoreFenceError(err)) {
+          if (await this.wasStack(item.name, stackDir)) stacks.push(item.name);
+          else unreadable.push(item.name);
+          continue;
+        }
+        if ((err as NodeJS.ErrnoException).code === 'STACK_UNREADABLE') {
+          unreadable.push(item.name);
+          continue;
+        }
+        throw err;
+      }
+    }
+    return { stacks, unreadable };
+  }
+
+  /**
    * Run `work`, which reads or writes `target` (a file or directory under the
    * compose root), as file work the directory fences of a data restore know
    * about: refused with a `DataRestoreFenceError` when `target` is equal to,
