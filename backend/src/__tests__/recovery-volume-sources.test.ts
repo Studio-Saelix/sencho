@@ -328,6 +328,25 @@ describe('dependents', () => {
     expect(resolution.current).toEqual(resolution.dependents);
   });
 
+  it('does not let a reused stack name claim a deleted stack volume by its label', async () => {
+    // The volume keeps the deleted stack's project label. A new stack with the
+    // same name declares no such volume, has no container, and no recorded row
+    // survives the delete, so nothing depends on it now.
+    const resolution = await volumeSources.resolveVolumeDependents({
+      nodeId: 1,
+      ownerNodeKey: ENGINE,
+      knownStackNames: ['reused'],
+      volumeName: 'deleted_data',
+      volumeLabels: { 'com.docker.compose.project': 'reused' },
+      render: false,
+      docker: { listContainers: async () => [] } as unknown as Docker,
+    });
+    expect(resolution.kind).toBe('resolved');
+    if (resolution.kind !== 'resolved') return;
+    expect(resolution.dependents).toEqual([]);
+    expect(resolution.current).toEqual([]);
+  });
+
   it('covers an external volume declared by a stopped stack', async () => {
     renderResults.set('stopped-stack', { rendered: modelWithVolume('stopped', 'shared_external'), stderr: '', timedOut: false });
     const resolution = await volumeSources.resolveVolumeDependents({
