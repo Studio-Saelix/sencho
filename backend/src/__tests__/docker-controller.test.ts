@@ -5797,3 +5797,105 @@ describe('DockerController - teardown project claim', () => {
     expect(result.reason).toMatch(/claimed|belongs/);
   });
 });
+
+describe('DockerController - getBulkStackStatuses with an unestablished project', () => {
+  beforeEach(() => {
+    CacheService.getInstance().flush();
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }),
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const runningContainer = (id: string, project: string, dir: string) => ({
+    Id: id,
+    Names: [`/${id}`],
+    State: 'running',
+    Status: 'Up',
+    Created: 1000,
+    Labels: {
+      ...(project ? { 'com.docker.compose.project': project } : {}),
+      'com.docker.compose.project.working_dir': dir,
+      'com.docker.compose.project.config_files': `${dir}/compose.yaml`,
+    },
+  });
+
+  it('reports a stack with an empty project name as running', async () => {
+    allStacksRef.current = ['empty-stack'];
+    composeDirRef.current = '/test/compose';
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.endsWith('/empty-stack/.env')) return 'COMPOSE_PROJECT_NAME=\n';
+      if (file.includes('/empty-stack/compose.yaml')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('empty-c1', 'empty-stack', '/test/compose/empty-stack'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['empty-stack']);
+
+    expect(result['empty-stack'].status).toBe('running');
+    expect(result['empty-stack'].running).toBe(1);
+  });
+
+  it('attributes each folder of a colliding project name to its own stack', async () => {
+    allStacksRef.current = ['shop-a', 'shop-b'];
+    composeDirRef.current = '/test/compose';
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop-a/') || file.includes('/shop-b/')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('shop-a-c1', 'shop', '/test/compose/shop-a'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['shop-a', 'shop-b']);
+
+    expect(result['shop-a'].status).toBe('running');
+    expect(result['shop-a'].running).toBe(1);
+    expect(result['shop-b'].status).toBe('unknown');
+  });
+
+  it('does not attribute a container whose project label names another stack', async () => {
+    allStacksRef.current = ['broken-stack', 'other-stack'];
+    composeDirRef.current = '/test/compose';
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/broken-stack/compose.yaml')) return 'services: [\n';
+      if (file.includes('/other-stack/compose.yaml')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('other-c1', 'other-stack', '/test/compose/broken-stack'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['broken-stack', 'other-stack']);
+
+    expect(result['broken-stack'].status).toBe('unknown');
+  });
+
+  it('reports a stack broken after deploy as running from its containers', async () => {
+    allStacksRef.current = ['broken-stack'];
+    composeDirRef.current = '/test/compose';
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/broken-stack/compose.yaml')) return 'services: [\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([
+      runningContainer('broken-c1', 'broken-stack', '/test/compose/broken-stack'),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses(['broken-stack']);
+
+    expect(result['broken-stack'].status).toBe('running');
+    expect(result['broken-stack'].running).toBe(1);
+  });
+});
