@@ -29,7 +29,7 @@ The scope is one limit; the owner's role is the other. A token never carries mor
 
 A separate layer sits on top: a set of universal restrictions that **no** API token can reach, regardless of scope or HTTP method. These cover identity, trust roots, billing, and interactive shell access; even a Read Only `GET` against `/api/users` or `/api/sso/config` is rejected. They require a human user session.
 
-Finally, scope-enforced API tokens compose with the fleet. When a request carries an `x-node-id` header (HTTP) or `?nodeId=` query (WebSocket) for a remote node, Sencho's [remote-node proxy](/features/multi-node) substitutes that node's own credential for the API token before forwarding, so a single token on the hub reaches every node in the fleet under the same scope. The session-only surfaces are the exception: node-local settings, user management, diagnostics and node-local maintenance need a signed-in user on that node, so no API token can reach them on a remote.
+Finally, scope-enforced API tokens compose with the fleet. When a request carries an `x-node-id` header (HTTP) or `?nodeId=` query (WebSocket) for a remote node, Sencho's [remote-node proxy](/features/multi-node) substitutes that node's own credential for the API token before forwarding, so a single token on the hub reaches every node in the fleet under the same scope. The session-only surfaces are the exception: changing node-local settings, managing users, reading diagnostics and running node-local maintenance need a signed-in user on that node, so no API token can reach them on a remote. Settings reads still answer an API token.
 
 ## Key capabilities
 
