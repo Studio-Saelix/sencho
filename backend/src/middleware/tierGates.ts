@@ -48,6 +48,27 @@ export const requireUserSession = (req: Request, res: Response): boolean => {
 };
 
 /**
+ * Require a person signed in on *this* instance.
+ *
+ * For actions that belong to the instance itself and cannot be delegated to a
+ * hub operator: local account management, authentication configuration,
+ * host-bootstrap trust and instance-held provider credentials. A Pilot has no
+ * local users, so this refuses there by construction.
+ */
+export const requireLocalUserSession = (req: Request, res: Response): boolean => {
+  if (req.apiTokenScope || !req.user) {
+    return deny(res, 'LOCAL_SESSION_REQUIRED', 'This action requires a user session on this instance.');
+  }
+  if (req.user.principalType === 'hub_operator') {
+    return deny(res, 'LOCAL_SESSION_REQUIRED', 'This action must be performed by a user signed in on this node.');
+  }
+  if (req.user.userId <= 0) {
+    return deny(res, 'LOCAL_SESSION_REQUIRED', 'This action requires a user session on this instance.');
+  }
+  return true;
+};
+
+/**
  * Accept only calls from a sibling Sencho using its node_proxy Bearer token.
  * Browser sessions, API tokens, and console tokens are all rejected.
  */

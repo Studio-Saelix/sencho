@@ -3,7 +3,7 @@ import path from 'path';
 import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { rejectApiTokenScope } from '../middleware/apiTokenScope';
-import { requireAdmin, requireUserSession } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession, requireUserSession } from '../middleware/tierGates';
 import { enrollmentLimiter } from '../middleware/rateLimiters';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { DatabaseService } from '../services/DatabaseService';
@@ -131,9 +131,13 @@ function csvCell(value: string): string {
 /**
  * Every node's credential reading, for the Fleet view's Pilot re-enrollment
  * sheet. Read-only: no token, no hash, only the generation prefix and state.
+ * Admin only, matching the button that opens the sheet: this is credential
+ * administration state, not a general fleet read.
  */
 nodesRouter.get('/pilot/credentials', (req: Request, res: Response) => {
-  if (!requirePermission(req, res, 'node:read')) return;
+  if (!requireLocalUserSession(req, res)) return;
+  if (!requireAdmin(req, res)) return;
+  res.set('Cache-Control', 'no-store');
   try {
     const now = Date.now();
     const nodes = DatabaseService.getInstance().getNodes();
@@ -155,16 +159,17 @@ nodesRouter.get('/pilot/credentials', (req: Request, res: Response) => {
  * Bulk re-enrollment: mint a fresh one-use enrollment for each selected Pilot,
  * just in time, and return the tokens once in this response.
  *
- * Session and admin only. A saved API token or a node_proxy machine credential
- * is refused by requireUserSession, and a forwarded role never reaches a real
- * user id, so it cannot pass either guard.
+ * Session and admin only, signed in on this instance. A saved API token or a
+ * node_proxy machine credential is refused, and a hub operator admitted by an
+ * assertion is refused by requireLocalUserSession even with an admin role: the
+ * registry and enrollment belong to this instance.
  *
  * The token is deliberately absent from every other sink: no log line, no
  * cache header, no audit row. The audit names the operator and each node.
  */
 nodesRouter.post('/pilot/re-enroll', enrollmentLimiter, (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
 
   const body = (req.body ?? {}) as { nodeIds?: unknown; confirm?: unknown };

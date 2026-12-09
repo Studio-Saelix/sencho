@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'http';
+import express from 'express';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { WebSocket } from 'ws';
@@ -9,6 +10,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { decodeJsonFrame } from '../pilot/protocol';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { nodesRouter } from '../routes/nodes';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -18,6 +20,7 @@ let admin: string;
 let apiToken: string;
 let viewer: string;
 const machine = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET);
+let hubOperatorProbe: import('express').Express;
 
 beforeAll(async () => {
   tmpDir = await setupTestDb();
@@ -29,6 +32,19 @@ beforeAll(async () => {
   const viewerName = `bulk-viewer-${Date.now()}`;
   db.addUser({ username: viewerName, password_hash: 'unused', role: 'viewer' });
   viewer = jwt.sign({ username: viewerName }, TEST_JWT_SECRET);
+
+  // The auth stack that produces an asserted hub operator lands in a separate
+  // change. This probe supplies the same verified principal shape directly so
+  // the route guard is exercised now, and removed again when that auth path is
+  // present in the base.
+  hubOperatorProbe = express();
+  hubOperatorProbe.use(express.json());
+  hubOperatorProbe.use((req, _res, next) => {
+    req.user = { username: 'hub-operator', role: 'admin', userId: 9001, principalType: 'hub_operator' };
+    next();
+  });
+  hubOperatorProbe.use('/api/nodes', nodesRouter);
+
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as import('net').AddressInfo).port;
 });
@@ -232,6 +248,35 @@ describe('bulk Pilot re-enrollment', () => {
     expect(edited.status).toBe(200);
     const row = (await credentials()).find((entry) => entry.nodeId === pilot.id);
     expect(row?.credential.state).toBe('pending');
+  });
+
+  it('refuses a hub operator admitted by an assertion, even with an admin role, on both routes', async () => {
+    const pilot = await createNode();
+    const post = await request(hubOperatorProbe)
+      .post('/api/nodes/pilot/re-enroll')
+      .send({ nodeIds: [pilot.id], confirm: true });
+    expect(post.status).toBe(403);
+    expect(post.body.code).toBe('LOCAL_SESSION_REQUIRED');
+    const read = await request(hubOperatorProbe).get('/api/nodes/pilot/credentials');
+    expect(read.status).toBe(403);
+    expect(read.body.code).toBe('LOCAL_SESSION_REQUIRED');
+    // The refused call must not have replaced the enrollment it selected.
+    expect(DatabaseService.getInstance().getPilotEnrollment(pilot.id)?.token_hash).toBeTruthy();
+  });
+
+  it('keeps the credential read admin-and-local-session only, matching the button', async () => {
+    const viewerRead = await request(app).get('/api/nodes/pilot/credentials').auth(viewer, { type: 'bearer' });
+    expect(viewerRead.status).toBe(403);
+    expect(viewerRead.body.code).toBe('ADMIN_REQUIRED');
+    const tokenRead = await request(app).get('/api/nodes/pilot/credentials').auth(apiToken, { type: 'bearer' });
+    expect(tokenRead.status).toBe(403);
+    expect(tokenRead.body.code).toBe('LOCAL_SESSION_REQUIRED');
+    const machineRead = await request(app).get('/api/nodes/pilot/credentials').auth(machine, { type: 'bearer' });
+    expect(machineRead.status).toBe(403);
+    expect(machineRead.body.code).toBe('LOCAL_SESSION_REQUIRED');
+    const adminRead = await request(app).get('/api/nodes/pilot/credentials').auth(admin, { type: 'bearer' });
+    expect(adminRead.status).toBe(200);
+    expect(adminRead.headers['cache-control']).toBe('no-store');
   });
 
   it('cannot be called without the explicit server-side confirmation', async () => {
