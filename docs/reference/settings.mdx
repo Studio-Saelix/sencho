@@ -51,6 +51,8 @@ Click **Filter** at the top of the sidebar, or press `Ctrl+K` / `⌘K` while the
 
 For node-scoped sections the masthead replaces the **SCOPE** pill with a **NODE** pill showing the active node name. Switch the active node from the top bar's **Switch node** button to edit a different node's per-node settings.
 
+Saving node-scoped settings now needs a session on that node. A proxy-mode node can be signed into, so open its own URL and sign in to change them. A Pilot node serves no UI and cannot be signed into, so its node-local settings and mutating maintenance are not available from the control instance in this version. Use proxy mode for a node whose settings or maintenance you need to manage.
+
 If settings for the active node fail to load, Sencho shows an error and keeps Save unavailable until an authoritative load for that node succeeds.
 
 <Frame>
