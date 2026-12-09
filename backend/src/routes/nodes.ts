@@ -621,6 +621,73 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
   }
 });
 
+/**
+ * Re-read a remote node's installation identity and bind it.
+ *
+ * Registration does this once. This route is the explicit recovery path for a
+ * node that was offline then, or for a restored/cloned node whose presented
+ * identity differs: without `confirm: true` a changed identity is refused and
+ * the stored binding stays cleared, so minting remains stopped until an
+ * operator confirms. A local administrator does it on this instance.
+ */
+nodesRouter.post('/:id/operator-identity/refresh', async (req: Request, res: Response): Promise<void> => {
+  const nodeIdRaw = req.params.id as string;
+  if (!requireLocalUserSession(req, res)) return;
+  if (!requirePermission(req, res, 'node:manage', 'node', nodeIdRaw)) return;
+  const nodeId = parseNodeIdParam(nodeIdRaw, res);
+  if (nodeId === null) return;
+  const db = DatabaseService.getInstance();
+  const node = db.getNode(nodeId)!;
+  if (node.type !== 'remote') {
+    res.status(400).json({ error: 'Only a remote node has an installation identity to bind.', code: 'NODE_IDENTITY_NOT_REMOTE' });
+    return;
+  }
+
+  const probe = await NodeRegistry.getInstance().probeRemoteMeta(nodeId);
+  if (probe.kind !== 'ok') {
+    res.status(503).json({
+      error: 'The node did not answer, so its installation identity cannot be read right now.',
+      code: 'NODE_IDENTITY_UNAVAILABLE',
+    });
+    return;
+  }
+  const presented = probe.meta.operatorInstallationId ?? null;
+  if (!presented) {
+    res.status(409).json({
+      error: 'This node does not report an installation identity. Upgrade it before operator administration can be bound.',
+      code: 'NODE_IDENTITY_UNAVAILABLE',
+    });
+    return;
+  }
+
+  const existing = node.operator_installation_id ?? null;
+  if (existing && existing !== presented) {
+    // A changed identity stops minting immediately, whether or not the operator
+    // confirms the re-bind in this request.
+    db.clearNodeOperatorIdentity(nodeId);
+    if (req.body?.confirm !== true) {
+      res.status(409).json({
+        error: 'This node presented a different installation identity. Confirm the change to re-bind it.',
+        code: 'NODE_IDENTITY_CHANGED',
+        current: existing,
+        presented,
+      });
+      return;
+    }
+  }
+  const binding = db.bindNodeOperatorIdentity(nodeId, presented);
+  if (!binding.ok) {
+    res.status(409).json({
+      error: binding.reason === 'bound_elsewhere'
+        ? 'Another node already reports this installation identity.'
+        : 'This node presented a different installation identity.',
+      code: binding.reason === 'bound_elsewhere' ? 'NODE_IDENTITY_CONFLICT' : 'NODE_IDENTITY_CHANGED',
+    });
+    return;
+  }
+  res.json({ success: true, installationId: presented, boundAt: Date.now() });
+});
+
 nodesRouter.put('/:id', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
   if (!requireLocalUserSession(req, res)) return;

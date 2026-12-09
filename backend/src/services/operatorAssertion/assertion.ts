@@ -117,6 +117,15 @@ function validateClaims(payload: Record<string, unknown>): OperatorAssertionClai
     bad('bad_claims', 'body_sha256 must be null unless the body rule is sha256');
   }
 
+  // Reads are exempt from idempotency and carry null. Every mutating hop carries
+  // a bounded key so the node can return the first outcome on a retry.
+  const idem = payload.idem;
+  if (htm === 'GET' || htm === 'HEAD') {
+    if (idem !== null) bad('bad_claims', 'idem must be null for a read');
+  } else if (typeof idem !== 'string' || !/^[A-Za-z0-9._:-]{8,128}$/.test(idem)) {
+    bad('bad_claims', 'idem must be a bounded key on a mutating request');
+  }
+
   const iat = payload.iat;
   const exp = payload.exp;
   if (!Number.isInteger(iat) || !Number.isInteger(exp)) bad('bad_claims', 'iat and exp must be integers');
@@ -137,6 +146,7 @@ function validateClaims(payload: Record<string, unknown>): OperatorAssertionClai
     htu,
     body_rule: bodyRule,
     body_sha256: bodySha as string | null,
+    idem: idem as string | null,
     jti,
     iat: iat as number,
     exp: exp as number,
@@ -159,6 +169,7 @@ function serialiseClaims(claims: OperatorAssertionClaims): string {
     htu: claims.htu,
     body_rule: claims.body_rule,
     body_sha256: claims.body_sha256,
+    idem: claims.idem,
     jti: claims.jti,
     iat: claims.iat,
     exp: claims.exp,

@@ -46,6 +46,8 @@ declare global {
       operatorPrincipal?: import('../services/operatorAssertion/types').HubOperatorIdentity;
       /** The signed correlation id of the assertion this hop carried or minted. */
       operatorCorrelationId?: string;
+      /** The signed idempotency key of the assertion this hop carried or minted. */
+      operatorIdempotencyKey?: string | null;
       /**
        * Hub-side: the target supports assertions and the credential predicate
        * passed, so `prepareHopHeaders` may mint. Set after the capability probe.

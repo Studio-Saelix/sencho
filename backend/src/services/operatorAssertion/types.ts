@@ -65,6 +65,11 @@ export interface OperatorAssertionClaims {
   body_rule: OperatorBodyRule;
   /** Lowercase hex SHA-256 of the exact forwarded body bytes, or null when the rule is not sha256. */
   body_sha256: string | null;
+  /**
+   * Idempotency key for a mutating hop. The hub reuses it across retries of the
+   * same logical request, while `jti` is fresh on every attempt. Null for reads.
+   */
+  idem: string | null;
   /** Random assertion id, consumed atomically on the node. */
   jti: string;
   /** Issued-at, seconds. */
@@ -91,6 +96,7 @@ export const OPERATOR_CLAIM_KEYS = [
   'htu',
   'body_rule',
   'body_sha256',
+  'idem',
   'jti',
   'iat',
   'exp',

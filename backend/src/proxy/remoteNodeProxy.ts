@@ -113,6 +113,7 @@ import {
   hopForwardedUrl,
   mintOperatorAssertion,
   prepareOperatorAssertionHop,
+  refuseOversizedOperatorBody,
 } from '../services/operatorAssertion/mint';
 import { OPERATOR_ASSERTION_BODY_LIMIT_BYTES } from '../services/operatorAssertion/binding';
 import { OPERATOR_ASSERTION_HEADER } from '../services/operatorAssertion/types';
@@ -453,7 +454,10 @@ function prepareHopHeaders(req: Request): void {
   }
   // The operator assertion is owned by this hop. Strip any inbound value first,
   // then set the one this hub minted, the same rule as every other header above.
+  // The idempotency key travels inside the signature, not as a bare header the
+  // node would have to decide whether to trust.
   delete headers[OPERATOR_ASSERTION_HEADER];
+  delete headers['idempotency-key'];
   if (mintedAssertion) {
     headers[OPERATOR_ASSERTION_HEADER] = mintedAssertion.token;
   }
@@ -1456,6 +1460,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
       // over the exact bytes the hop sends. A hop that is not eligible, or a node
       // without the capability, continues under the existing model unchanged.
       if (!await prepareOperatorAssertionHop(req, res, node, target)) return;
+      if (refuseOversizedOperatorBody(req, res)) return;
       if (req.proxyOperatorAssertion && hopBodyRule(req) === 'sha256' && !req.rawBody) {
         if (hasNonIdentityContentEncoding(req)) {
           await drainRequestBody(req);

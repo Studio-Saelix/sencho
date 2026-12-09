@@ -180,6 +180,7 @@ export function applyOperatorPrincipal(req: Request, claims: OperatorAssertionCl
   };
   req.operatorPrincipal = principal;
   req.operatorCorrelationId = claims.corr;
+  req.operatorIdempotencyKey = claims.idem;
   // A person who arrived on a node credential is not a machine principal.
   req.machineAuthScope = undefined;
   req.hubBackgroundCall = false;

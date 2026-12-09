@@ -7,6 +7,7 @@ import { hubOnlyGuard } from './middleware/hubOnlyGuard';
 import { registryDeliveryMiddleware } from './middleware/registryDelivery';
 import { errorHandler } from './middleware/errorHandler';
 import { operatorReadAudit } from './services/operatorAssertion/audit';
+import { operatorIdempotency } from './services/operatorAssertion/idempotency';
 import { createApp } from './app';
 import { createRemoteProxyMiddleware } from './proxy/remoteNodeProxy';
 import { createServer } from './server';
@@ -114,6 +115,9 @@ app.use('/api', auditLog);
 // middleware: a local user's reads stay unlogged, and the row names the hub user
 // in its own fields.
 app.use('/api', operatorReadAudit);
+// Return the first outcome for a retried mutating operator hop instead of
+// applying it twice. Reads are exempt.
+app.use('/api', operatorIdempotency);
 
 app.use('/api', enforceApiTokenScope);
 

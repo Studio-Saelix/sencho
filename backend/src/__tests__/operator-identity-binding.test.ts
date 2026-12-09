@@ -197,6 +197,64 @@ describe('node installation identity', () => {
     expect(second.body.code).toBe('NODE_IDENTITY_CONFLICT');
   });
 
+  it('re-binds a changed identity only after explicit confirmation', async () => {
+    let identity = crypto.randomUUID();
+    const server = http.createServer((req, res) => {
+      if (req.url === '/api/meta') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          version: '0.98.4',
+          capabilities: ['operator-assertion-v1'],
+          startedAt: Date.now(),
+          operatorInstallationId: identity,
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      const nodeId = db.addNode({
+        name: 'identity-refresh-node',
+        type: 'remote',
+        mode: 'proxy',
+        compose_dir: '/tmp',
+        is_default: false,
+        api_url: `http://127.0.0.1:${port}`,
+        api_token: 'sen_sk_Zfnz38vFCBCTAAcu2lU64s83Dic1HgApF5Z9WZO9VJgAlL6Ny',
+      });
+
+      const first = await request(app)
+        .post(`/api/nodes/${nodeId}/operator-identity/refresh`)
+        .set('Cookie', adminCookie);
+      expect(first.status).toBe(200);
+      expect(db.getNode(nodeId)?.operator_installation_id).toBe(identity);
+
+      identity = crypto.randomUUID();
+      const changed = await request(app)
+        .post(`/api/nodes/${nodeId}/operator-identity/refresh`)
+        .set('Cookie', adminCookie);
+      expect(changed.status).toBe(409);
+      expect(changed.body.code).toBe('NODE_IDENTITY_CHANGED');
+      // A changed identity clears the stored binding, so minting stops until
+      // the operator confirms the re-bind.
+      expect(db.getNode(nodeId)?.operator_installation_id).toBeNull();
+
+      const confirmed = await request(app)
+        .post(`/api/nodes/${nodeId}/operator-identity/refresh`)
+        .set('Cookie', adminCookie)
+        .send({ confirm: true });
+      expect(confirmed.status).toBe(200);
+      expect(db.getNode(nodeId)?.operator_installation_id).toBe(identity);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('refuses to bind one installation identity to two node rows', () => {
     const nodeA = db.addNode({ name: 'binding-a', type: 'remote', compose_dir: '/tmp', is_default: false, api_url: '', api_token: '' });
     const nodeB = db.addNode({ name: 'binding-b', type: 'remote', compose_dir: '/tmp', is_default: false, api_url: '', api_token: '' });
@@ -289,6 +347,93 @@ describe('mixed fleet: the hub refuses to mint for an unsupported node', () => {
       cookies: { sencho_token: 'cookie' },
       headers: {},
       user: { username: TEST_USERNAME, role: 'admin', userId: adminUserId },
+      nodeId,
+    } as unknown as import('express').Request;
+    resetOperatorAssertionSupportCacheForTest();
+    await prepareOperatorAssertionHop(req, {} as import('express').Response, node, {
+      apiUrl: metaUrl,
+      apiToken: '',
+      trustedLoopback: true,
+    });
+    expect(req.proxyOperatorAssertion).toBe(true);
+  });
+});
+
+describe('mixed fleet and transport: the hub refuses to mint on a plain-HTTP proxy hop', () => {
+  it('does not mint for a proxy hop over plain HTTP', async () => {
+    const nodeId = db.addNode({
+      name: 'tls-proxy-http',
+      type: 'remote',
+      mode: 'proxy',
+      compose_dir: '/tmp',
+      is_default: false,
+      api_url: metaUrl,
+      api_token: 'sen_sk_Zfnz38vFCBCTAAcu2lU64s83Dic1HgApF5Z9WZO9VJgAlL6Ny',
+    });
+    db.bindNodeOperatorIdentity(nodeId, crypto.randomUUID());
+    const node = db.getNode(nodeId)!;
+    const req = {
+      authKind: 'session-cookie',
+      cookies: { sencho_token: 'cookie' },
+      headers: {},
+      user: { username: TEST_USERNAME, role: 'admin', userId: adminUserId },
+      nodeId,
+    } as unknown as import('express').Request;
+    resetOperatorAssertionSupportCacheForTest();
+    await prepareOperatorAssertionHop(req, {} as import('express').Response, node, {
+      apiUrl: metaUrl,
+      apiToken: '',
+      trustedLoopback: false,
+    });
+    expect(req.proxyOperatorAssertion).toBe(false);
+  });
+
+  it('mints for a Pilot tunnel over its plain loopback, covered by the handshake proof', async () => {
+    const nodeId = db.addNode({
+      name: 'tls-pilot-loopback',
+      type: 'remote',
+      mode: 'pilot_agent',
+      compose_dir: '/tmp',
+      is_default: false,
+      api_url: '',
+      api_token: '',
+    });
+    db.bindNodeOperatorIdentity(nodeId, crypto.randomUUID());
+    const node = db.getNode(nodeId)!;
+    const req = {
+      authKind: 'session-cookie',
+      cookies: { sencho_token: 'cookie' },
+      headers: {},
+      user: { username: TEST_USERNAME, role: 'admin', userId: adminUserId },
+      nodeId,
+    } as unknown as import('express').Request;
+    resetOperatorAssertionSupportCacheForTest();
+    await prepareOperatorAssertionHop(req, {} as import('express').Response, node, {
+      apiUrl: metaUrl,
+      apiToken: '',
+      trustedLoopback: true,
+    });
+    expect(req.proxyOperatorAssertion).toBe(true);
+  });
+
+  it('buffers and mints for a non-admin person, because the predicate is credential-kind based', async () => {
+    const deployerId = db.addUser({ username: 'slice2-deployer', password_hash: 'x', role: 'deployer' });
+    const nodeId = db.addNode({
+      name: 'tls-deployer-person',
+      type: 'remote',
+      mode: 'pilot_agent',
+      compose_dir: '/tmp',
+      is_default: false,
+      api_url: '',
+      api_token: '',
+    });
+    db.bindNodeOperatorIdentity(nodeId, crypto.randomUUID());
+    const node = db.getNode(nodeId)!;
+    const req = {
+      authKind: 'session-cookie',
+      cookies: { sencho_token: 'cookie' },
+      headers: {},
+      user: { username: 'slice2-deployer', role: 'deployer', userId: deployerId },
       nodeId,
     } as unknown as import('express').Request;
     resetOperatorAssertionSupportCacheForTest();

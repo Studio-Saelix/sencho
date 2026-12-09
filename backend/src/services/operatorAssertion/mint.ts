@@ -6,8 +6,8 @@ import type { Node } from '../DatabaseService';
 import type { ProxyTarget } from '../NodeRegistry';
 import { probeTargetCapability } from '../../helpers/remoteCapabilities';
 import { OP_ASSERTION_CAPABILITY } from './capability';
+import { buildClaimBinding, bodyRuleFor, forwardedUrlFor, OPERATOR_ASSERTION_BODY_LIMIT_BYTES } from './binding';
 import { signOperatorAssertion } from './assertion';
-import { buildClaimBinding, bodyRuleFor, forwardedUrlFor } from './binding';
 import { HubOperatorKeyService } from './hubKey';
 import { OperatorAssertionError, type OperatorAssertionClaims, type OperatorBodyRule } from './types';
 import crypto from 'crypto';
@@ -68,6 +68,27 @@ export function evaluateMintPredicate(req: Request): MintPredicate {
   return { ok: true, user: { userId: row.id, username: row.username, role: row.role } };
 }
 
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
+
+/**
+ * The idempotency key for a mutating hop.
+ *
+ * A client (or a hub retry) may name one with `Idempotency-Key`; it is reused
+ * across attempts while `jti` stays fresh. An absent or malformed value gets a
+ * random key, which makes that request independent rather than failing it: the
+ * key only improves retry behaviour and never grants authority.
+ */
+function idempotencyKeyFor(req: Request, bodyRule: OperatorBodyRule): string | null {
+  if (bodyRule === 'none') return null;
+  if (req.operatorIdempotencyKey) return req.operatorIdempotencyKey;
+  const raw = req.headers['idempotency-key'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  const candidate = typeof value === 'string' ? value.trim() : '';
+  const key = IDEMPOTENCY_KEY_PATTERN.test(candidate) ? candidate : crypto.randomUUID();
+  req.operatorIdempotencyKey = key;
+  return key;
+}
+
 export interface MintedAssertion {
   token: string;
   claims: OperatorAssertionClaims;
@@ -123,6 +144,7 @@ export function mintOperatorAssertion(
     htu: claimBinding.htu,
     body_rule: claimBinding.body_rule,
     body_sha256: claimBinding.body_sha256,
+    idem: idempotencyKeyFor(req, claimBinding.body_rule),
     jti: crypto.randomUUID(),
     iat: now,
     exp: now + 60,
@@ -203,6 +225,25 @@ export function hopBodyRule(req: Request): OperatorBodyRule {
 /** The exact forwarded URL the assertion will name. */
 export function hopForwardedUrl(req: Request): string {
   return forwardedUrlFor(req);
+}
+
+/**
+ * Refuse a declared body larger than the assertion cap before reading it.
+ *
+ * The streaming buffer also refuses at the cap, but a declared length can be
+ * rejected without allocating. Both paths answer 413; a breach is never a
+ * fallback to an unhashed body.
+ */
+export function refuseOversizedOperatorBody(req: Request, res: Response): boolean {
+  if (req.proxyOperatorAssertion !== true || hopBodyRule(req) !== 'sha256') return false;
+  const raw = req.headers['content-length'];
+  const declared = typeof raw === 'string' ? Number(raw) : NaN;
+  if (!Number.isFinite(declared) || declared <= OPERATOR_ASSERTION_BODY_LIMIT_BYTES) return false;
+  res.status(413).json({
+    error: 'Request body too large for operator authorization',
+    code: 'entity_too_large',
+  });
+  return true;
 }
 
 export { OperatorAssertionError };

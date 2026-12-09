@@ -27,6 +27,9 @@ let mintOperatorAssertion: typeof import('../services/operatorAssertion/mint').m
 let OPERATOR_ASSERTION_BODY_LIMIT_BYTES: number;
 let verifyInboundOperatorAssertion: typeof import('../services/operatorAssertion/verify').verifyInboundOperatorAssertion;
 let OperatorJtiStore: typeof import('../services/operatorAssertion/jtiStore').OperatorJtiStore;
+let OperatorIdempotencyStore: typeof import('../services/operatorAssertion/idempotency').OperatorIdempotencyStore;
+let resetOperatorIdempotencyStoreForTest: typeof import('../services/operatorAssertion/idempotency').resetOperatorIdempotencyStoreForTest;
+let refuseOversizedOperatorBody: typeof import('../services/operatorAssertion/mint').refuseOversizedOperatorBody;
 let PROXY_ROLE_HEADER: string;
 let PROXY_SCOPED_STACK_NAME_HEADER: string;
 let PROXY_SCOPED_STACK_ACTIONS_HEADER: string;
@@ -64,6 +67,7 @@ interface ClaimOverrides {
   body_sha256?: string | null;
   stack_evidence?: Array<{ stack: string; actions: string[] }>;
   node_evidence?: string[];
+  idem?: string | null;
   jti?: string;
   iat?: number;
   exp?: number;
@@ -86,6 +90,7 @@ function claimsFor(overrides: ClaimOverrides = {}): Record<string, unknown> {
     htu: '/api/build-info',
     body_rule: 'none',
     body_sha256: null,
+    idem: null,
     jti: crypto.randomUUID(),
     iat: now,
     exp: now + 60,
@@ -113,6 +118,8 @@ beforeAll(async () => {
   ({ OPERATOR_ASSERTION_BODY_LIMIT_BYTES } = await import('../services/operatorAssertion/binding'));
   ({ verifyInboundOperatorAssertion } = await import('../services/operatorAssertion/verify'));
   ({ OperatorJtiStore } = await import('../services/operatorAssertion/jtiStore'));
+  ({ OperatorIdempotencyStore, resetOperatorIdempotencyStoreForTest } = await import('../services/operatorAssertion/idempotency'));
+  ({ refuseOversizedOperatorBody } = await import('../services/operatorAssertion/mint'));
   ({ PROXY_ROLE_HEADER, PROXY_SCOPED_STACK_NAME_HEADER, PROXY_SCOPED_STACK_ACTIONS_HEADER } = await import('../services/license-headers'));
 
   db = DatabaseService.getInstance();
@@ -161,6 +168,7 @@ afterAll(() => cleanupTestDb(tmpDir));
 
 beforeEach(() => {
   resetOperatorJtiStoreForTest();
+  resetOperatorIdempotencyStoreForTest();
   NodeOperatorKeyring.resetForTest();
   const key = HubOperatorKeyService.getInstance().getActivePublicKey();
   NodeOperatorKeyring.getInstance().trust({
@@ -183,6 +191,7 @@ function assertionFor(
     htu: url,
     body_rule: bodyRule,
     body_sha256: bodyRule === 'sha256' && body ? crypto.createHash('sha256').update(body).digest('hex') : null,
+    idem: bodyRule === 'none' ? null : (overrides.idem ?? crypto.randomUUID()),
     ...overrides,
   });
 }
@@ -438,6 +447,43 @@ describe('operator assertion: body cap and redaction', () => {
     expect(res.status).toBe(413);
   });
 
+  it('answers 413 on the hub for a declared body over the assertion cap', () => {
+    const res = {
+      statusCode: 0,
+      body: undefined as unknown,
+      status(code: number) { this.statusCode = code; return this; },
+      json(payload: unknown) { this.body = payload; return this; },
+    };
+    const req = {
+      proxyOperatorAssertion: true,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(OPERATOR_ASSERTION_BODY_LIMIT_BYTES + 1),
+      },
+    } as unknown as import('express').Request;
+    expect(refuseOversizedOperatorBody(req, res as unknown as import('express').Response)).toBe(true);
+    expect(res.statusCode).toBe(413);
+  });
+
+  it('does not refuse a declared body inside the cap', () => {
+    const res = {
+      statusCode: 0,
+      status(code: number) { this.statusCode = code; return this; },
+      json() { return this; },
+    };
+    const req = {
+      proxyOperatorAssertion: true,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(OPERATOR_ASSERTION_BODY_LIMIT_BYTES),
+      },
+    } as unknown as import('express').Request;
+    expect(refuseOversizedOperatorBody(req, res as unknown as import('express').Response)).toBe(false);
+    expect(res.statusCode).toBe(0);
+  });
+
   it('redacts the assertion and its derived headers from text', () => {
     const token = assertionFor('GET', '/api/build-info');
     expect(redactOperatorProtocolText(token)).not.toContain(token);
@@ -496,6 +542,161 @@ describe('operator assertion: credential kind crossed with surface class', () =>
       }
     });
   }
+});
+
+describe('operator idempotency and retries', () => {
+  it('returns the first outcome when the same idempotency key is retried', async () => {
+    const body = Buffer.from(JSON.stringify({ path: 'host-console' }));
+    const url = '/api/system/console-token';
+    const idem = 'idem-replay-test-1';
+
+    const first = await request(app)
+      .post(url)
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', url, body, { idem }))
+      .send(body.toString('utf8'));
+    expect(first.status).toBe(200);
+
+    // A retry mints a fresh jti but keeps the idempotency key, so the node
+    // returns the first body instead of minting a second console token.
+    const second = await request(app)
+      .post(url)
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', url, body, { idem }))
+      .send(body.toString('utf8'));
+    expect(second.status).toBe(200);
+    expect(second.headers['x-sencho-idempotent-replay']).toBe('1');
+    expect(second.body).toEqual(first.body);
+  });
+
+  it('treats a different idempotency key as a different operation', async () => {
+    const body = Buffer.from(JSON.stringify({ path: 'host-console' }));
+    const url = '/api/system/console-token';
+    const first = await request(app)
+      .post(url)
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', url, body, { idem: 'idem-replay-test-a' }))
+      .send(body.toString('utf8'));
+    const second = await request(app)
+      .post(url)
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', url, body, { idem: 'idem-replay-test-b' }))
+      .send(body.toString('utf8'));
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(second.headers['x-sencho-idempotent-replay']).toBeUndefined();
+  });
+
+  it('stores one outcome for a concurrent duplicate and hands it to the waiter', async () => {
+    const store = new OperatorIdempotencyStore(10, 60_000);
+    const first = store.begin('concurrent-key', 1_000);
+    expect(first.kind).toBe('new');
+    const duplicate = store.begin('concurrent-key', 1_001);
+    expect(duplicate.kind).toBe('in_flight');
+
+    store.complete('concurrent-key', {
+      status: 202,
+      contentType: 'application/json',
+      contentEncoding: null,
+      body: Buffer.from('{"ok":true}'),
+    }, 1_002);
+
+    const outcome = await (duplicate as { kind: 'in_flight'; wait: Promise<unknown> }).wait;
+    expect(outcome).toMatchObject({ status: 202, body: Buffer.from('{"ok":true}') });
+    expect(store.begin('concurrent-key', 1_003)).toMatchObject({ kind: 'stored' });
+  });
+
+  it('refuses a new key under pressure and reclaims only expired entries', () => {
+    const store = new OperatorIdempotencyStore(1, 1_000);
+    expect(store.begin('live', 1_000).kind).toBe('new');
+    expect(store.begin('other', 1_100).kind).toBe('pressure');
+    // The first entry is still live, so it is not evicted.
+    expect(store.begin('live', 1_200).kind).toBe('in_flight');
+    // After the TTL the expired entry is reclaimed.
+    expect(store.begin('other', 2_500).kind).toBe('new');
+  });
+
+  it('lets a waiter retry when the first attempt abandons without a response', async () => {
+    const store = new OperatorIdempotencyStore(10, 60_000);
+    expect(store.begin('abandoned', 1_000).kind).toBe('new');
+    const duplicate = store.begin('abandoned', 1_100);
+    expect(duplicate.kind).toBe('in_flight');
+    store.abandon('abandoned');
+    expect(await (duplicate as { kind: 'in_flight'; wait: Promise<unknown> }).wait).toBeNull();
+    expect(store.begin('abandoned', 1_200).kind).toBe('new');
+  });
+});
+
+describe('operator assertion: streamed bodies', () => {
+  function verifyPost(overrides: ClaimOverrides, rawBody?: Buffer): ReturnType<typeof verifyInboundOperatorAssertion> {
+    const token = sign({
+      htm: 'POST',
+      htu: '/api/system/console-token',
+      ...overrides,
+    });
+    const req = {
+      method: 'POST',
+      originalUrl: '/api/system/console-token',
+      headers: {},
+      cookies: {},
+      rawBody,
+    } as unknown as import('express').Request;
+    return verifyInboundOperatorAssertion(req, token);
+  }
+
+  it('authorises a streamed body by method, path, query, jti and channel only', () => {
+    const outcome = verifyPost({
+      body_rule: 'channel',
+      body_sha256: null,
+      idem: 'idem-streamed-accept',
+    });
+    expect(outcome.ok).toBe(true);
+  });
+
+  it('refuses a hashed binding when the body was streamed and never buffered', () => {
+    const outcome = verifyPost({
+      body_rule: 'sha256',
+      body_sha256: 'a'.repeat(64),
+      idem: 'idem-streamed-refuse',
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.reason).toBe('bad_body');
+  });
+
+  it('refuses an idempotency key on a read and a missing one on a mutation', () => {
+    const readToken = sign({ htm: 'GET', htu: '/api/build-info', idem: 'idem-on-a-read' });
+    const readReq = {
+      method: 'GET',
+      originalUrl: '/api/build-info',
+      headers: {},
+      cookies: {},
+    } as unknown as import('express').Request;
+    const readOutcome = verifyInboundOperatorAssertion(readReq, readToken);
+    expect(readOutcome.ok).toBe(false);
+    if (!readOutcome.ok) expect(readOutcome.reason).toBe('bad_claims');
+
+    const mutationToken = sign({
+      htm: 'POST',
+      htu: '/api/system/console-token',
+      body_rule: 'channel',
+      body_sha256: null,
+      idem: null,
+    });
+    const mutationReq = {
+      method: 'POST',
+      originalUrl: '/api/system/console-token',
+      headers: {},
+      cookies: {},
+      rawBody: Buffer.from('streamed'),
+    } as unknown as import('express').Request;
+    const mutationOutcome = verifyInboundOperatorAssertion(mutationReq, mutationToken);
+    expect(mutationOutcome.ok).toBe(false);
+    if (!mutationOutcome.ok) expect(mutationOutcome.reason).toBe('bad_claims');
+  });
 });
 
 describe('operator assertion: role and evidence headers', () => {
