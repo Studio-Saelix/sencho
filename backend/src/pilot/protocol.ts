@@ -339,6 +339,7 @@ export const PilotCloseCode = {
     NormalClosure: 1000,
     Replaced: 4000,
     EnrollmentRegenerated: 4001,
+    SigningSecretRotated: 4002,
     ProtocolError: 1002,
 } as const;
 
