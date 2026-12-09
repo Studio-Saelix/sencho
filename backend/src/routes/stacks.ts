@@ -79,6 +79,7 @@ import { DeployedStackDeletionService } from '../services/DeployedStackDeletionS
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import { requirePermission, checkPermission } from '../middleware/permissions';
+import { requireAdmin } from '../middleware/tierGates';
 import { NotificationService, type NotificationCategory } from '../services/NotificationService';
 import { StackOpLockService, type StackOpAction } from '../services/StackOpLockService';
 import { StackOpMetricsService, type StackOpAction as StackMetricAction } from '../services/StackOpMetricsService';
@@ -126,6 +127,7 @@ import type { FsWorkLease } from '../services/recovery/restoreFence';
 import { RECOVERY_VOLUME_PROTECTED_CODE, sendIfRecoveryVolumeProtected } from '../helpers/recoveryVolumeGuard';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
 import { SECRET_VOLUME_PROTECTED_CODE, isSecretVolumeProtectedError, sendIfSecretVolumeProtected } from '../helpers/secretVolume';
+import { isSenchoVolumeProtectedError } from '../services/VolumeBrowserService';
 import { getActiveCapabilities, STACK_DOWN_REMOVE_VOLUMES_CAPABILITY, SERVICE_SCOPED_UPDATE_CAPABILITY } from '../services/CapabilityRegistry';
 import { ServiceUpdateRecoveryService } from '../services/ServiceUpdateRecoveryService';
 import { classifyStackApiPath } from '../helpers/stackRouteAuth';
@@ -4173,6 +4175,9 @@ function sendFsError(
   if (e.code === 'FILE_EXISTS') {
     return res.status(409).json({ error: e.message, code: 'FILE_EXISTS' satisfies FsErrorCode });
   }
+  if (isSenchoVolumeProtectedError(err)) {
+    return res.status(403).json({ error: err.message, code: err.code });
+  }
   // Helper-backed (named-volume) ops throw an ExecError carrying an HTTP status;
   // honour it (403 permission-denied, 409 conflict, 413 too-large, 504 timeout).
   // A 4xx message is a self-explanatory client error and is forwarded as-is; a
@@ -4261,6 +4266,10 @@ async function resolveRootForOp(
     res.status(400).json({ error: root.warning ?? 'This location cannot be browsed.', code: 'ROOT_UNAVAILABLE' satisfies FsErrorCode });
     return null;
   }
+  // A named-volume root is a stronger boundary than stack:edit: only an
+  // administrator may reach the volume browser through a stack file root. The
+  // service refuses Sencho's own volumes for everyone, administrators included.
+  if (root.backend === 'helper' && !requireAdmin(req, res)) return null;
   // A browsable or writable bind root's path is already canonical: the roots
   // service resolved it with realpath when it listed the root, and the file
   // gateway refuses a root swapped for a link since then (SYMLINK_ESCAPE).

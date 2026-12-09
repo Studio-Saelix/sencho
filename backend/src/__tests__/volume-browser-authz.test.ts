@@ -1,0 +1,293 @@
+/**
+ * The volume browser is an authorization boundary.
+ *
+ * Through the real HTTP surface: list/stat/read require an administrator, a
+ * read-only API token is refused, Sencho's own volumes are refused for a
+ * viewer, a token and an administrator, and an administrator still reads a
+ * normal volume. A stack file root that resolves to one of Sencho's own named
+ * volumes is refused through the same service choke point, so a route-only
+ * guard cannot be bypassed by the stack file explorer.
+ *
+ * The service-level cases cover every public entry point, because they all pass
+ * through assertVolumeExists.
+ */
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { PassThrough, Readable } from 'stream';
+import request from 'supertest';
+import bcrypt from 'bcrypt';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_USERNAME } from './helpers/setupTestDb';
+import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import type { StackFileRoot } from '../services/StackFileRootsService';
+
+const NORMAL_VOLUME = 'app_data';
+const SENCHO_VOLUME = 'sencho_data';
+const STACK = 'volume-authz-stack';
+
+let tmpDir: string;
+let app: import('express').Express;
+let adminCookie: string;
+let viewerCookie: string;
+let adminId: number;
+let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
+let DockerController: typeof import('../services/DockerController').default;
+let SelfIdentityService: typeof import('../services/SelfIdentityService').default;
+let VolumeBrowserService: typeof import('../services/VolumeBrowserService').VolumeBrowserService;
+let SenchoVolumeProtectedError: typeof import('../services/VolumeBrowserService').SenchoVolumeProtectedError;
+
+beforeAll(async () => {
+  tmpDir = await setupTestDb();
+  ({ app } = await import('../index'));
+  ({ DatabaseService } = await import('../services/DatabaseService'));
+  ({ default: DockerController } = await import('../services/DockerController'));
+  ({ default: SelfIdentityService } = await import('../services/SelfIdentityService'));
+  ({ VolumeBrowserService, SenchoVolumeProtectedError } = await import('../services/VolumeBrowserService'));
+
+  adminCookie = await loginAsTestAdmin(app);
+  adminId = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!.id;
+
+  DatabaseService.getInstance().addUser({
+    username: 'volume-viewer',
+    password_hash: await bcrypt.hash('viewerpass', 1),
+    role: 'viewer',
+  });
+  const login = await request(app).post('/api/auth/login').send({ username: 'volume-viewer', password: 'viewerpass' });
+  const cookies = login.headers['set-cookie'] as string | string[];
+  viewerCookie = Array.isArray(cookies) ? cookies[0] : cookies;
+});
+
+afterAll(() => cleanupTestDb(tmpDir));
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/** Refuse only Sencho's data volume, as the real identity service would. */
+function stubOwnVolume(): void {
+  vi.spyOn(SelfIdentityService.getInstance(), 'isOwnVolume').mockImplementation((name: string) => name === SENCHO_VOLUME);
+}
+
+/**
+ * A Docker double that lets a normal volume pass inspect and runs the helper's
+ * list/stat/read scripts against canned output, so the admin success path goes
+ * through the real route, gateway and service.
+ */
+function stubBrowserDocker(): void {
+  const createContainer = vi.fn(async (opts: import('dockerode').ContainerCreateOptions) => {
+    const stream = new PassThrough();
+    const cmd = (opts.Cmd ?? []) as string[];
+    const script = cmd[2] ?? '';
+    const output = script.includes('for entry in *')
+      ? 'f\t5\t1700000000\thello.txt\t\n'
+      : script.includes('head -c')
+        ? 'hello'
+        : 'f\t5\t1700000000\tfile.txt\t\n';
+    return {
+      attach: async () => stream,
+      start: async () => { stream.end(output); },
+      wait: async () => ({ StatusCode: 0 }),
+      remove: async () => undefined,
+    };
+  });
+
+  const docker = {
+    getVolume: (name: string) => ({
+      inspect: async () => {
+        if (name !== NORMAL_VOLUME) throw Object.assign(new Error('no such volume'), { statusCode: 404 });
+        return { Name: name, Labels: {} };
+      },
+    }),
+    getImage: () => ({ inspect: async () => ({ Id: 'sha256:helper' }) }),
+    createContainer,
+    modem: {
+      demuxStream: (stream: NodeJS.ReadableStream, stdout: NodeJS.WritableStream) => { stream.pipe(stdout); },
+      followProgress: () => undefined,
+    },
+  };
+
+  vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+    getDocker: () => docker,
+  } as unknown as ReturnType<typeof DockerController.getInstance>);
+}
+
+describe('/api/volumes route authorization', () => {
+  it.each(['list', 'stat', 'read'])('refuses a viewer on %s with 403', async (route) => {
+    const res = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/${route}`)
+      .query({ path: route === 'list' ? '' : 'hello.txt' })
+      .set('Cookie', viewerCookie);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('ADMIN_REQUIRED');
+  });
+
+  it.each(['list', 'stat', 'read'])('refuses a read-only API token on %s with 403', async (route) => {
+    const token = createTestApiToken({ db: DatabaseService, scope: 'read-only', userId: adminId });
+    const res = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/${route}`)
+      .query({ path: route === 'list' ? '' : 'hello.txt' })
+      .set('Authorization', `Bearer ${token}`);
+    expect(res.status).toBe(403);
+  });
+
+  it.each(['list', 'stat', 'read'])('refuses Sencho\'s own volume for a viewer on %s', async (route) => {
+    stubOwnVolume();
+    const res = await request(app)
+      .get(`/api/volumes/${SENCHO_VOLUME}/${route}`)
+      .query({ path: route === 'list' ? '' : 'sencho.db' })
+      .set('Cookie', viewerCookie);
+    expect(res.status).toBe(403);
+  });
+
+  it.each(['list', 'stat', 'read'])('refuses Sencho\'s own volume for a read-only API token on %s', async (route) => {
+    stubOwnVolume();
+    const token = createTestApiToken({ db: DatabaseService, scope: 'read-only', userId: adminId });
+    const res = await request(app)
+      .get(`/api/volumes/${SENCHO_VOLUME}/${route}`)
+      .query({ path: route === 'list' ? '' : 'sencho.db' })
+      .set('Authorization', `Bearer ${token}`);
+    expect(res.status).toBe(403);
+  });
+
+  it.each(['list', 'stat', 'read'])('refuses Sencho\'s own volume for an administrator on %s', async (route) => {
+    stubOwnVolume();
+    const res = await request(app)
+      .get(`/api/volumes/${SENCHO_VOLUME}/${route}`)
+      .query({ path: route === 'list' ? '' : 'sencho.db' })
+      .set('Cookie', adminCookie);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('sencho_volume_protected');
+    expect(JSON.stringify(res.body)).not.toMatch(/content|entries/);
+  });
+
+  it('still lets an administrator browse a normal volume', async () => {
+    stubOwnVolume();
+    stubBrowserDocker();
+
+    const list = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/list`)
+      .set('Cookie', adminCookie);
+    expect(list.status).toBe(200);
+    expect(list.body).toHaveLength(1);
+    expect(list.body[0].name).toBe('hello.txt');
+
+    const stat = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/stat`)
+      .query({ path: 'file.txt' })
+      .set('Cookie', adminCookie);
+    expect(stat.status).toBe(200);
+    expect(stat.body.name).toBe('file.txt');
+
+    const read = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/read`)
+      .query({ path: 'hello.txt' })
+      .set('Cookie', adminCookie);
+    expect(read.status).toBe(200);
+    expect(read.body.content).toBe('hello');
+  });
+});
+
+describe('stack file roots that name Sencho\'s own volume', () => {
+  /** A stack file root exactly as discovery would build for a named volume. */
+  const volumeRoot: StackFileRoot = {
+    id: `volume:${SENCHO_VOLUME}`,
+    kind: 'volume',
+    label: SENCHO_VOLUME,
+    hostPathOrName: SENCHO_VOLUME,
+    mounts: [{ service: 'app', containerPath: '/data', readOnly: false }],
+    readonly: false,
+    accessible: true,
+    browsable: true,
+    writable: true,
+    chmodable: false,
+    dangerous: false,
+    managedSourceOverlap: false,
+    warning: null,
+    backend: 'helper',
+  };
+
+  async function stubVolumeRoot(): Promise<void> {
+    const { StackFileRootsService } = await import('../services/StackFileRootsService');
+    vi.spyOn(StackFileRootsService.prototype, 'resolveRoot').mockResolvedValue(volumeRoot);
+  }
+
+  it('refuses a non-admin on a volume root before reaching the service', async () => {
+    stubOwnVolume();
+    await stubVolumeRoot();
+    const res = await request(app)
+      .get(`/api/stacks/${STACK}/files`)
+      .query({ rootId: volumeRoot.id })
+      .set('Cookie', viewerCookie);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('ADMIN_REQUIRED');
+  });
+
+  it('still lets an administrator list a normal volume root', async () => {
+    stubOwnVolume();
+    stubBrowserDocker();
+    const { StackFileRootsService } = await import('../services/StackFileRootsService');
+    vi.spyOn(StackFileRootsService.prototype, 'resolveRoot').mockResolvedValue({
+      ...volumeRoot,
+      id: `volume:${NORMAL_VOLUME}`,
+      label: NORMAL_VOLUME,
+      hostPathOrName: NORMAL_VOLUME,
+    } as StackFileRoot);
+
+    const res = await request(app)
+      .get(`/api/stacks/${STACK}/files`)
+      .query({ rootId: `volume:${NORMAL_VOLUME}` })
+      .set('Cookie', adminCookie);
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(1);
+    expect(res.body[0].name).toBe('hello.txt');
+  });
+
+  it('refuses an administrator reading a stack root that names Sencho\'s data volume', async () => {
+    stubOwnVolume();
+    await stubVolumeRoot();
+    const res = await request(app)
+      .get(`/api/stacks/${STACK}/files`)
+      .query({ rootId: volumeRoot.id })
+      .set('Cookie', adminCookie);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('sencho_volume_protected');
+  });
+
+  it('refuses an administrator writing through a stack root that names Sencho\'s data volume', async () => {
+    stubOwnVolume();
+    await stubVolumeRoot();
+    const res = await request(app)
+      .put(`/api/stacks/${STACK}/files/content`)
+      .query({ rootId: volumeRoot.id, path: 'config.txt' })
+      .set('Cookie', adminCookie)
+      .send({ content: 'x' });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('sencho_volume_protected');
+  });
+});
+
+describe('VolumeBrowserService refuses every entry point for Sencho\'s own volume', () => {
+  const ops: Array<[string, (svc: import('../services/VolumeBrowserService').VolumeBrowserService, name: string) => Promise<unknown>]> = [
+    ['listDir', (svc, name) => svc.listDir(name, '')],
+    ['stat', (svc, name) => svc.stat(name, 'file.txt')],
+    ['readFile', (svc, name) => svc.readFile(name, 'file.txt')],
+    ['downloadFile', (svc, name) => svc.downloadFile(name, 'file.txt')],
+    ['pathKind', (svc, name) => svc.pathKind(name, 'file.txt')],
+    ['writeFile', (svc, name) => svc.writeFile(name, 'file.txt', Buffer.from('x'))],
+    ['writeFileStream', (svc, name) => svc.writeFileStream(name, 'file.txt', Readable.from([Buffer.from('x')]), 1)],
+    ['mkdir', (svc, name) => svc.mkdir(name, 'dir')],
+    ['deletePath', (svc, name) => svc.deletePath(name, 'file.txt', false)],
+    ['rename', (svc, name) => svc.rename(name, 'file.txt', 'other.txt')],
+    ['copy', (svc, name) => svc.copy(name, 'file.txt', 'copy.txt')],
+  ];
+
+  it.each(ops)('%s refuses before Docker is asked', async (_op, run) => {
+    stubOwnVolume();
+    const docker = { getVolume: vi.fn(), getImage: vi.fn(), createContainer: vi.fn() };
+    vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+      getDocker: () => docker,
+    } as unknown as ReturnType<typeof DockerController.getInstance>);
+
+    await expect(run(VolumeBrowserService.getInstance(1), SENCHO_VOLUME)).rejects.toBeInstanceOf(SenchoVolumeProtectedError);
+    expect(docker.getVolume).not.toHaveBeenCalled();
+    expect(docker.createContainer).not.toHaveBeenCalled();
+  });
+});

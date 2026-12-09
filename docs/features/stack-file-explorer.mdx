@@ -21,7 +21,7 @@ Files & Volumes gives you direct access to the files your containers actually re
 
 The **Files** shortcut button next to **Edit compose** opens the editor with the **Files** tab already selected. The shortcut only appears when your account has **stack read** permission on the stack; without it, the tab is not offered.
 
-Files & Volumes is available on every Sencho tier. Read actions (browse, preview, download, inspect permissions) require **stack read** permission, which every signed-in role has by default. Write actions (upload, edit, create, rename, move, change permissions, delete) require **stack edit** permission on your account.
+Files & Volumes is available on every Sencho tier. Read actions (browse, preview, download, inspect permissions) require **stack read** permission, which every signed-in role has by default. Write actions (upload, edit, create, rename, move, change permissions, delete) require **stack edit** permission on your account. Navigating into a **named-volume** root requires an **admin** account, whichever action you take there; the stack source and bind-mount roots stay on the stack read/edit rules above.
 
 ## File roots: Volumes and stack source
 
@@ -49,7 +49,8 @@ A volume root shows a short explanation in place of its tree and is not browsabl
 - the bind mount points at a host path Sencho cannot reach (mount that path into the Sencho container to browse it),
 - the mount targets a single file rather than a directory (a bind that maps one file straight into the container has nothing to open a tree on),
 - the mount targets a protected host location: the filesystem root, kernel/OS state (`/etc`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`), the base-image binaries and libraries Sencho's own runtime depends on (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/root`), or the Docker socket,
-- the mount overlaps an area Sencho manages at runtime: its own application directory, its data directory, the OS temp directory, or a configured upload/scanner directory (browse the owning stack's source instead), or
+- the mount overlaps an area Sencho manages at runtime: its own application directory, its data directory, the OS temp directory, or a configured upload/scanner directory (browse the owning stack's source instead),
+- the named volume belongs to the running Sencho instance (its data volume or recovery repository), which no user, administrators included, may browse, or
 - a named volume cannot be resolved: either Sencho could not find it on the node that owns the stack, or it could not reach Docker to check (a transient daemon or proxy issue, distinct from the volume simply not existing).
 
 ### Named-volume editing details

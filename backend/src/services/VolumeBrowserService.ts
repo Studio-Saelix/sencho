@@ -3,6 +3,7 @@ import { pipeline } from 'stream/promises';
 import path from 'path';
 import { createHash } from 'crypto';
 import DockerController from './DockerController';
+import SelfIdentityService from './SelfIdentityService';
 import { DataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import {
   isReservedSecretVolumeName,
@@ -195,6 +196,28 @@ export class PathTraversalError extends Error {
 export class VolumeNotFoundError extends Error {
   status = 404;
   constructor(name: string) { super(`Volume '${name}' not found`); this.name = 'VolumeNotFoundError'; }
+}
+
+/** The machine code a client switches on when the browser refuses one of Sencho's own volumes. */
+export const SENCHO_VOLUME_PROTECTED_CODE = 'sencho_volume_protected';
+
+/**
+ * Every volume-browser entry point refuses a named volume that belongs to the
+ * running Sencho instance. The refusal is unconditional: no principal,
+ * administrators included, may open it here, and there is no break-glass path.
+ */
+export class SenchoVolumeProtectedError extends Error {
+  readonly code = SENCHO_VOLUME_PROTECTED_CODE;
+  readonly status = 403;
+  constructor(name: string) {
+    super(`Volume "${name}" belongs to Sencho itself, so it cannot be browsed.`);
+    this.name = 'SenchoVolumeProtectedError';
+    Object.setPrototypeOf(this, SenchoVolumeProtectedError.prototype);
+  }
+}
+
+export function isSenchoVolumeProtectedError(error: unknown): error is SenchoVolumeProtectedError {
+  return error instanceof SenchoVolumeProtectedError;
 }
 
 export class HelperImageError extends Error {
@@ -553,6 +576,14 @@ export class VolumeBrowserService {
     // answer is the same whether or not the volume exists yet.
     if (isReservedSecretVolumeName(volumeName)) {
       throw new SecretVolumeProtectedError(secretVolumeAccessMessage(volumeName));
+    }
+    // Sencho's own volumes (its data volume, the recovery repository, and every
+    // other named volume mounted into this container) are never browsed here.
+    // This is the single choke point every public method and the restore/copy
+    // helpers pass through, so a caller that reaches the service directly (the
+    // stack file routes among them) inherits the refusal too.
+    if (SelfIdentityService.getInstance().isOwnVolume(volumeName)) {
+      throw new SenchoVolumeProtectedError(volumeName);
     }
     const docker = DockerController.getInstance(this.nodeId).getDocker();
     let labels: Record<string, string> | null | undefined;
