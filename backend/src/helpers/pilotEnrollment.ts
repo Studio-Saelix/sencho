@@ -32,8 +32,8 @@ export function mintPilotEnrollmentToken(nodeId: number): { token: string; expir
   // a token the operator is about to receive.
   try {
     db.updateNode(nodeId, { pilot_reenrollment_requested_at: Date.now() });
-  } catch (error) {
-    console.error('[Pilot] Failed to record re-enrollment request:', error);
+  } catch {
+    console.error('[Pilot] Failed to record re-enrollment request');
   }
   // A refusal of an earlier enrollment says nothing about this one.
   PilotEnrollmentAttempts.getInstance().clear(nodeId);
