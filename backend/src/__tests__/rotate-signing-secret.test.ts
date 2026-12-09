@@ -12,6 +12,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
+import express from 'express';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
@@ -32,6 +33,7 @@ import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { SIGNING_SECRET_ROTATION_CONSEQUENCES } from '../services/SigningSecretService';
 import { PilotCloseCode } from '../pilot/protocol';
 import { requireLocalUserSession } from '../middleware/tierGates';
+import { systemMaintenanceRouter } from '../routes/systemMaintenance';
 import { RegistryDeliveryService } from '../services/RegistryDeliveryService';
 import { ImageUpdateObservationService } from '../services/ImageUpdateObservationService';
 
@@ -352,6 +354,27 @@ describe('route classification', () => {
     expect(requireLocalUserSession(req, res.res)).toBe(false);
     expect(res.statusCode).toBe(403);
     expect(res.body?.code).toBe('LOCAL_SESSION_REQUIRED');
+  });
+
+  it('applies the local-session guard at the rotation route', async () => {
+    const routeApp = express();
+    routeApp.use(express.json());
+    routeApp.use((req, _res, next) => {
+      req.nodeId = 1;
+      req.user = {
+        username: 'hub-operator',
+        role: 'admin',
+        userId: -1,
+        principalType: 'hub_operator',
+      };
+      next();
+    });
+    routeApp.use('/api/system', systemMaintenanceRouter);
+
+    const res = await request(routeApp).post(ROTATE_PATH).send({});
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('LOCAL_SESSION_REQUIRED');
+    expect(currentSecret()).toBe(TEST_JWT_SECRET);
   });
 });
 
