@@ -91,10 +91,11 @@ systemMaintenanceRouter.use((req, res, next) => {
  * Rotate this instance's signing secret.
  *
  * Route classification: person on this instance. The secret signs local
- * sessions and machine credentials, so an opaque API token, a node credential,
- * a forwarded role or a request aimed at a remote node cannot perform the
- * action. It is deliberately not a settings write: the API never accepts or
- * returns the value, and a failed write changes nothing.
+ * sessions and machine credentials, so an opaque API token, a node credential
+ * or a forwarded role cannot perform the action. The route always acts on this
+ * instance, even when a remote node is named or is the client's default.
+ * It is deliberately not a settings write: the API never accepts or returns
+ * the value, and a failed write changes nothing.
  */
 systemMaintenanceRouter.post('/rotate-signing-secret', async (req: Request, res: Response) => {
   if (!requireUserSession(req, res)) return;

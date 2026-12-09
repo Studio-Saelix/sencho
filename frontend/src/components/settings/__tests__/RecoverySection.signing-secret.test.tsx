@@ -16,6 +16,7 @@ vi.mock('@/components/ui/toast-store', () => ({
 
 import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
+import { SIGNING_SECRET_ROTATION_CONSEQUENCES } from '@/lib/signingSecretRotation';
 import { RecoverySection } from '../RecoverySection';
 
 const mockedFetch = apiFetch as unknown as ReturnType<typeof vi.fn>;
@@ -75,15 +76,19 @@ describe('RecoverySection: rotate the instance signing secret', () => {
         await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
 
         expect(await screen.findByText('Rotate the signing secret?')).toBeInTheDocument();
-        expect(screen.getByText('Everyone is signed out and must sign in again.')).toBeInTheDocument();
-        expect(screen.getByText('Node tokens this instance issued must be replaced on each proxy node.')).toBeInTheDocument();
-        expect(screen.getByText('Every Pilot node must re-enroll.')).toBeInTheDocument();
-        expect(screen.getByText('API tokens are database rows and are unaffected.')).toBeInTheDocument();
+        for (const consequence of SIGNING_SECRET_ROTATION_CONSEQUENCES) {
+            expect(screen.getByText(consequence)).toBeInTheDocument();
+        }
+
+        const confirm = screen.getByRole('button', { name: 'Rotate signing secret' });
+        expect(confirm).toBeDisabled();
 
         // Nothing is sent until the operator confirms.
         expect(mockedFetch.mock.calls.some((call) => call[0] === '/system/rotate-signing-secret')).toBe(false);
 
-        await user.click(screen.getByRole('button', { name: 'Rotate signing secret' }));
+        await user.type(screen.getByLabelText('Type ROTATE to confirm'), 'ROTATE');
+        expect(confirm).toBeEnabled();
+        await user.click(confirm);
 
         await waitFor(() => {
             expect(mockedFetch).toHaveBeenCalledWith(
@@ -100,6 +105,7 @@ describe('RecoverySection: rotate the instance signing secret', () => {
         const user = userEvent.setup();
 
         await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
+        await user.type(screen.getByLabelText('Type ROTATE to confirm'), 'ROTATE');
         await user.click(screen.getByRole('button', { name: 'Rotate signing secret' }));
 
         await waitFor(() => {

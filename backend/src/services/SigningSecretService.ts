@@ -1,15 +1,18 @@
 import crypto from 'crypto';
 import { DatabaseService } from './DatabaseService';
+import { PilotTunnelManager } from './PilotTunnelManager';
+import { PilotCloseCode } from '../pilot/protocol';
 
 /** The global-settings key that carries this instance's signing secret. */
 export const SIGNING_SECRET_SETTING_KEY = 'auth_jwt_secret';
 
 /** The operator-visible consequences of a successful rotation. */
 export const SIGNING_SECRET_ROTATION_CONSEQUENCES: readonly string[] = [
-  'Everyone is signed out and must sign in again.',
-  'Node tokens this instance issued must be replaced on each proxy node.',
-  'Every Pilot node must re-enroll.',
-  'API tokens are database rows and are unaffected.',
+  'Every user is signed out for new requests. An open console or exec WebSocket authenticated with an old session keeps working until it closes.',
+  'Node tokens this instance issued are invalid. Replace them where they are used: on the parent hub that manages this instance as a node. A node token for a proxy-mode remote is issued by that remote and is unaffected.',
+  'Pilot tunnel credentials are invalid for the next handshake, live Pilot tunnels are closed now, and every Pilot must re-enroll.',
+  'Registry delivery and image-update attestations signed with the old secret are invalidated. Each is re-issued automatically on next use, with no operator action.',
+  'Opaque API tokens are database rows and are unaffected.',
 ];
 
 /** A new secret has the shape first-run setup already uses: 32 random bytes as 64 hex characters. */
@@ -23,27 +26,17 @@ export function generateSigningSecret(): string {
  * The secret lives in `global_settings`, and `updateGlobalSettings` writes a
  * single SQLite transaction. A failed write rolls back, so the previous value
  * keeps signing sessions and machine credentials; the caller only has to report
- * the failure. Neither the value nor the new value is returned or logged.
+ * the failure. A successful write then closes every live Pilot tunnel, because
+ * a tunnel is authenticated only at its upgrade and would otherwise keep
+ * working with the replaced value. Neither secret value is returned or logged.
  */
 export function rotateSigningSecret(db: DatabaseService = DatabaseService.getInstance()): void {
-  const previous = db.getGlobalSettings()[SIGNING_SECRET_SETTING_KEY];
-  if (!previous) {
+  if (!db.getGlobalSettings()[SIGNING_SECRET_SETTING_KEY]) {
     throw new Error('The instance signing secret is not configured.');
   }
-  const next = generateSigningSecret();
-  try {
-    db.updateGlobalSetting(SIGNING_SECRET_SETTING_KEY, next);
-  } catch (error) {
-    // The single statement is transactional, so a normal failure leaves the
-    // previous value in place. Restore it explicitly if a writer replaced it
-    // before raising, so a failed action never leaves a half-rotated key.
-    try {
-      if (db.getGlobalSettingFresh(SIGNING_SECRET_SETTING_KEY) !== previous) {
-        db.updateGlobalSetting(SIGNING_SECRET_SETTING_KEY, previous);
-      }
-    } catch {
-      // Report the original failure. Neither value is logged.
-    }
-    throw error;
-  }
+  db.updateGlobalSetting(SIGNING_SECRET_SETTING_KEY, generateSigningSecret());
+  PilotTunnelManager.getInstance().closeAll(
+    PilotCloseCode.SigningSecretRotated,
+    'signing secret rotated',
+  );
 }

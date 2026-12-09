@@ -5,7 +5,9 @@ import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
 import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Input } from '@/components/ui/input';
 import { ConfirmModal } from '@/components/ui/modal';
+import { SIGNING_SECRET_ROTATION_CONSEQUENCES } from '@/lib/signingSecretRotation';
 import { SettingsSection } from './SettingsSection';
 import { SettingsField } from './SettingsField';
 import { SettingsActions, SettingsPrimaryButton, SettingsSecondaryButton } from './SettingsActions';
@@ -120,6 +122,7 @@ export function RecoverySection() {
     const [isLoading, setIsLoading] = useState(true);
     const [rotateOpen, setRotateOpen] = useState(false);
     const [isRotating, setIsRotating] = useState(false);
+    const [rotateConfirmation, setRotateConfirmation] = useState('');
 
     const load = useCallback(async () => {
         setIsLoading(true);
@@ -229,9 +232,23 @@ export function RecoverySection() {
         }
     };
 
+    const openRotate = () => {
+        setRotateConfirmation('');
+        setRotateOpen(true);
+    };
+
+    const handleRotateOpenChange = (open: boolean) => {
+        if (isRotating) return;
+        setRotateOpen(open);
+        if (!open) setRotateConfirmation('');
+    };
+
     const rotateSigningSecret = async () => {
         setIsRotating(true);
         try {
+            // The backend pins this route to the instance that serves it, so
+            // this cannot rotate a remote node's key even when the browser's
+            // default node is remote.
             const res = await apiFetch('/system/rotate-signing-secret', {
                 method: 'POST',
                 localOnly: true,
@@ -243,6 +260,7 @@ export function RecoverySection() {
                 return;
             }
             setRotateOpen(false);
+            setRotateConfirmation('');
             toast.success('Signing secret rotated. Sign in again.');
             // The caller's own session was signed with the old secret, so it is
             // invalid now. Return to sign-in rather than letting the next
@@ -321,7 +339,7 @@ export function RecoverySection() {
                     helper="Generate a new secret and replace the stored value atomically. Use this when the current secret may have been exposed. The new secret is never shown; if the write fails, the old one keeps working."
                     align="start"
                 >
-                    <SettingsSecondaryButton onClick={() => setRotateOpen(true)}>
+                    <SettingsSecondaryButton onClick={openRotate}>
                         <AlertTriangle className="h-4 w-4" />
                         Rotate secret
                     </SettingsSecondaryButton>
@@ -330,7 +348,7 @@ export function RecoverySection() {
 
             <ConfirmModal
                 open={rotateOpen}
-                onOpenChange={setRotateOpen}
+                onOpenChange={handleRotateOpenChange}
                 variant="destructive"
                 kicker="Instance signing secret"
                 title="Rotate the signing secret?"
@@ -338,14 +356,27 @@ export function RecoverySection() {
                 confirmLabel="Rotate signing secret"
                 busyConfirmLabel="Rotating"
                 confirming={isRotating}
+                confirmDisabled={rotateConfirmation.trim() !== 'ROTATE'}
                 onConfirm={rotateSigningSecret}
             >
-                <ul className="flex list-disc flex-col gap-2 pl-5 text-sm text-stat-value">
-                    <li>Everyone is signed out and must sign in again.</li>
-                    <li>Node tokens this instance issued must be replaced on each proxy node.</li>
-                    <li>Every Pilot node must re-enroll.</li>
-                    <li>API tokens are database rows and are unaffected.</li>
-                </ul>
+                <div className="flex flex-col gap-4">
+                    <ul className="flex list-disc flex-col gap-2 pl-5 text-sm text-stat-value">
+                        {SIGNING_SECRET_ROTATION_CONSEQUENCES.map((consequence) => (
+                            <li key={consequence}>{consequence}</li>
+                        ))}
+                    </ul>
+                    <label className="flex flex-col gap-1.5">
+                        <span className="text-sm text-stat-value">
+                            Type <span className="font-mono text-destructive">ROTATE</span> to confirm
+                        </span>
+                        <Input
+                            value={rotateConfirmation}
+                            onChange={(event) => setRotateConfirmation(event.target.value)}
+                            autoComplete="off"
+                            aria-label="Type ROTATE to confirm"
+                        />
+                    </label>
+                </div>
             </ConfirmModal>
 
             <SettingsSection

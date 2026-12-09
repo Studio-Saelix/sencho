@@ -25,6 +25,8 @@ import {
   TEST_JWT_SECRET,
 } from './helpers/setupTestDb';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import { SIGNING_SECRET_ROTATION_CONSEQUENCES } from '../services/SigningSecretService';
+import { PilotCloseCode } from '../pilot/protocol';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -36,12 +38,6 @@ let pilotNodeId: number;
 let remoteNodeId: number;
 
 const ROTATE_PATH = '/api/system/rotate-signing-secret';
-const ROTATION_CONSEQUENCES = [
-  'Everyone is signed out and must sign in again.',
-  'Node tokens this instance issued must be replaced on each proxy node.',
-  'Every Pilot node must re-enroll.',
-  'API tokens are database rows and are unaffected.',
-];
 
 function currentSecret(): string {
   const secret = DatabaseService.getInstance().getGlobalSettings().auth_jwt_secret;
@@ -112,12 +108,6 @@ async function openPilotTunnel(token: string): Promise<{
     ws.once('error', reject);
   });
   return { ws, nextFrame };
-}
-
-async function closeWebSocket(ws: WebSocket): Promise<void> {
-  const closed = new Promise<void>((resolve) => ws.once('close', () => resolve()));
-  ws.close();
-  await closed;
 }
 
 async function pilotUpgradeStatus(token: string): Promise<number | 'open'> {
@@ -218,7 +208,7 @@ describe('POST /api/system/rotate-signing-secret', () => {
 
     const res = await rotate(cookie);
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ success: true, consequences: ROTATION_CONSEQUENCES });
+    expect(res.body).toEqual({ success: true, consequences: SIGNING_SECRET_ROTATION_CONSEQUENCES });
     expect(res.headers['cache-control']).toBe('no-store');
 
     const newSecret = currentSecret();
@@ -295,12 +285,10 @@ describe('POST /api/system/rotate-signing-secret', () => {
     const oldSecret = currentSecret();
     const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
     const db = DatabaseService.getInstance();
-    // Simulate a writer that replaced the row and then raised: the action must
-    // still finish with the previous value.
-    const originalWrite = db.updateGlobalSetting.bind(db);
-    const writeSpy = vi.spyOn(db, 'updateGlobalSetting').mockImplementation((key, value) => {
-      originalWrite(key, value);
-      if (value !== oldSecret) throw new Error('disk I/O failure');
+    // The write is a single transaction; a failure before it commits must
+    // leave the previous value in place without a compensating write.
+    const writeSpy = vi.spyOn(db, 'updateGlobalSetting').mockImplementation(() => {
+      throw new Error('disk I/O failure');
     });
 
     const res = await rotate(cookie);
@@ -351,7 +339,7 @@ describe('credentials signed before rotation', () => {
     expect(after.status).toBe(401);
   });
 
-  it('refuses a Pilot tunnel credential minted before rotation', async () => {
+  it('closes a live Pilot tunnel on rotation and refuses its credential on the next handshake', async () => {
     const enrollToken = mintEnrollToken(pilotNodeId);
     const first = await openPilotTunnel(enrollToken);
     expect((await first.nextFrame()).t).toBe('hello');
@@ -360,36 +348,48 @@ describe('credentials signed before rotation', () => {
     expect(ack.op).toBe('enroll_ack');
     const tunnelToken = ack.payload?.token as string;
     expect(tunnelToken).toBeTypeOf('string');
-    await closeWebSocket(first.ws);
-    await vi.waitFor(
-      () => expect(PilotTunnelManager.getInstance().hasActiveTunnel(pilotNodeId)).toBe(false),
-      { timeout: 2000 },
-    );
+    expect(PilotTunnelManager.getInstance().hasActiveTunnel(pilotNodeId)).toBe(true);
 
-    // The credential is valid before the rotation.
-    expect(await pilotUpgradeStatus(tunnelToken)).toBe('open');
-    await vi.waitFor(
-      () => expect(PilotTunnelManager.getInstance().hasActiveTunnel(pilotNodeId)).toBe(false),
-      { timeout: 2000 },
-    );
+    const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+      first.ws.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
 
     const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
     expect((await rotate(cookie)).status).toBe(200);
+
+    // The live tunnel is evicted with a clear reason, not left authenticated
+    // against the replaced secret.
+    const close = await closed;
+    expect(close.code).toBe(PilotCloseCode.SigningSecretRotated);
+    expect(close.reason).toBe('signing secret rotated');
+    await vi.waitFor(
+      () => expect(PilotTunnelManager.getInstance().hasActiveTunnel(pilotNodeId)).toBe(false),
+      { timeout: 2000 },
+    );
 
     expect(await pilotUpgradeStatus(tunnelToken)).toBe(401);
   });
 });
 
 describe('instance boundary', () => {
-  it('refuses a remote nodeId instead of rotating another instance\'s secret', async () => {
-    const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
-    const res = await request(app)
-      .post(ROTATE_PATH)
-      .set('Cookie', cookie)
-      .set('x-node-id', String(remoteNodeId))
-      .send({});
-    expect(res.status).toBe(403);
-    expect(res.body.code).toBe('HUB_ONLY_ENDPOINT');
-    expect(currentSecret()).toBe(TEST_JWT_SECRET);
+  it('rotates this instance even when a remote node is named or is the default', async () => {
+    const db = DatabaseService.getInstance();
+    const localNodeId = db.getLocalNodeId();
+    expect(localNodeId).not.toBeNull();
+    db.getDb().prepare('UPDATE nodes SET is_default = 0').run();
+    db.getDb().prepare('UPDATE nodes SET is_default = 1 WHERE id = ?').run(remoteNodeId);
+    try {
+      const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
+      const res = await request(app)
+        .post(ROTATE_PATH)
+        .set('Cookie', cookie)
+        .set('x-node-id', String(remoteNodeId))
+        .send({});
+      expect(res.status).toBe(200);
+      expect(currentSecret()).not.toBe(TEST_JWT_SECRET);
+    } finally {
+      db.getDb().prepare('UPDATE nodes SET is_default = 0').run();
+      db.getDb().prepare('UPDATE nodes SET is_default = 1 WHERE id = ?').run(localNodeId!);
+    }
   });
 });

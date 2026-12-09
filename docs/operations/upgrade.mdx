@@ -44,7 +44,13 @@ The secret is generated at first-run setup and stored in `sencho.db`, so recreat
 
 If the secret itself may have been exposed, rotate it, then replace the credentials signed by it. If only individual credentials may have been exposed, replace the ones that can be revoked: sign every user out with `docker compose exec sencho node dist/cli/clearSessions.js`, revoke every opaque `sen_sk_` API token in **Settings → API Tokens**, and regenerate enrollment for any Pilot node whose tunnel credential may have been exposed. A node token this instance issued cannot be revoked on its own: it is a stateless JWT valid for up to 365 days, and regenerating one issues a replacement without invalidating the old one. Only a change to `auth_jwt_secret` invalidates it.
 
-Rotating the secret invalidates every session and every JWT machine credential signed by this instance, including Pilot tunnel credentials and any node tokens this instance issued. Everyone is signed out, node tokens this instance issued must be replaced on each proxy node, and every Pilot node must re-enroll. Node tokens issued by a proxy-mode remote are signed by that remote and are not affected. Opaque `sen_sk_` API tokens are database rows, so they survive the change and remain valid until revoked or expired.
+Rotating the secret has these consequences:
+
+- **Sessions:** every user is signed out for new requests. An open console or exec WebSocket authenticated with an old session keeps working until it closes.
+- **Node tokens this instance issued:** they are invalid. Replace them where they are used: on the parent hub that manages this instance as a node. A node token for a proxy-mode remote is issued by that remote and is unaffected.
+- **Pilot tunnel credentials:** they are invalid for the next handshake, live Pilot tunnels are closed during the rotation, and every Pilot must re-enroll.
+- **Registry delivery and image-update attestations:** attestations signed with the old secret are invalidated. Each is re-issued automatically on next use, with no operator action.
+- **Opaque `sen_sk_` API tokens:** they are database rows, so they survive the change and remain valid until revoked or expired.
 
 ### Re-enroll every Pilot once
 

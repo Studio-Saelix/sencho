@@ -327,6 +327,23 @@ export class PilotTunnelManager extends EventEmitter {
     }
 
     /**
+     * Force-close every live pilot-agent tunnel, leaving central-initiated
+     * proxy bridges alone. Used when a credential every tunnel was
+     * authenticated with is replaced: an upgrade is authenticated once, so a
+     * live tunnel would otherwise keep working with the old credential.
+     *
+     * Returns how many pilot tunnels were closed.
+     */
+    public closeAll(code = 1000, reason = 'closed by primary'): number {
+        const nodeIds = [...this.bridges.keys()]
+            .filter((nodeId) => this.bridgeKinds.get(nodeId) === 'pilot');
+        for (const nodeId of nodeIds) {
+            this.closeTunnel(nodeId, code, reason);
+        }
+        return nodeIds.length;
+    }
+
+    /**
      * Force-close a tunnel (e.g., on node deletion, enrollment regenerate).
      *
      * Mirrors the cleanup the bridge's natural `'closed'` event handler runs
