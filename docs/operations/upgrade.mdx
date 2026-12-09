@@ -24,11 +24,43 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.98.5 also changes how roles and node credentials are enforced and has operator steps of its own; see [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Both have operator steps of their own; see [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
 </Note>
+
+---
+
+## Upgrading to 0.98.6
+
+0.98.6 separates the credentials machines use from user sign-ins and requires a signed-in user for node-local administration. Upgrade the control instance first, then its nodes. Some of the changes fail closed, so an action that worked on 0.98.5 can be refused until the matching step below is done.
+
+### Replace exposed credentials
+
+0.98.6 does not provide an in-app action or a CLI command that rotates `auth_jwt_secret`. The secret is generated at first-run setup and stored in `sencho.db`, so recreating the container against the same data directory keeps the existing secret, and restoring this deployment's own backup keeps its secret; a backup from another instance carries that instance's secret. A restore is not containment. The secret changes only when first-run setup runs against a fresh data directory, which discards every user, node and setting, when a backup from another instance is restored, or through an unsupported direct edit of the database.
+
+If the secret itself may have been exposed, no supported in-place rotation exists in this version. Treat the deployment as compromised and rebuild it from a fresh data directory, then recreate users, nodes and credentials; restoring this deployment's own backup also restores the exposed secret, while a backup from another instance carries that instance's secret. If only individual credentials may have been exposed, replace the ones that can be revoked: sign every user out with `docker compose exec sencho node dist/cli/clearSessions.js`, revoke every opaque `sen_sk_` API token in **Settings → API Tokens**, and regenerate enrollment for any Pilot node whose tunnel credential may have been exposed. A node token this instance issued cannot be revoked on its own: it is a stateless JWT valid for up to 365 days, and regenerating one issues a replacement without invalidating the old one. Only a change to `auth_jwt_secret` invalidates it.
+
+A secret change or rebuild invalidates every session and every JWT machine credential signed by this instance, including Pilot tunnel credentials and any node tokens this instance issued, so those credentials must be issued again. Node tokens issued by a proxy-mode remote are signed by that remote and are not affected. Opaque `sen_sk_` API tokens are database rows, so they survive the change and remain valid until revoked or expired.
+
+### Re-enroll every Pilot once
+
+After the control instance reaches 0.98.6, every existing Pilot node is offline from that moment until its re-enrollment is done. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node, rather than leaving Pilots unreachable while you work through them. For each node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`. See [Pilot Agent · Re-enrollment](/features/pilot-agent#re-enrollment).
+
+### Fleet pruning needs a node token
+
+Upgrade the control instance before its nodes. While a node still runs a version without the internal prune routes, the hub falls back to that node's older prune path, so fleet prune keeps working during the window.
+
+Once a proxy-mode remote runs 0.98.6 or later, fleet pruning to it needs a node token on that node's row. A stored admin API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Until the node is upgraded, the fallback still serves an older node that holds an API token, so replace that credential with a node token in **Settings → Nodes** before you upgrade the node. Pilot nodes use their tunnel credential and need no change.
+
+### Remote node settings, users, diagnostics and maintenance
+
+Changing node-local settings, managing users, reading diagnostics and running node-local maintenance now require a session on the node. A hub role does not provide one, including Admin and Node Admin, because the control instance forwards a machine credential rather than your session. In proxy mode, open the node's own URL and sign in to change its settings, manage users, read diagnostics or run maintenance. A Pilot node serves no UI and cannot be signed into, so those actions are not available from the control instance in this version. Use proxy mode for a node whose settings, users or diagnostics you need to manage. Stack and fleet reads keep working. See [Multi-Node Management · What Settings apply per node](/features/multi-node#what-settings-apply-per-node).
+
+### Named-volume browsing
+
+Named-volume browsing is admin-only. The instance's own named volumes are refused for every user, administrators included. See [Resources · Browse volume contents](/features/resources#browse-volume-contents) and [Files & Volumes](/features/stack-file-explorer).
 
 ---
 

@@ -45,7 +45,7 @@ Managed image prune is broader than the **Managed** figure in the masthead: afte
 The preview lists the exact items that will be removed (capped with an "and N more" note when the list is long), and confirm stays disabled until the plan is ready. The confirm action is bound to that plan: if the daemon state changes before you confirm, Sencho refreshes the plan instead of deleting a different set. While the operation runs, the confirm button shows its progress; on completion a notification reports success, a partial failure, or an error, including how much space was reclaimed.
 
 <Note>
-  Reclaim and every prune action are admin-only.
+  Reclaim and every prune action are admin-only. Running one from this page on a remote node now needs a session on that node. A proxy-mode node can be signed into, so open its own UI to run it. A Pilot node serves no UI and cannot be signed into, so use **Fleet → Actions → Reclaim disk space**, which keeps working from the control instance. Previews still load either way.
 </Note>
 
 <Note>
