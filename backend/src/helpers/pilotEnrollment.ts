@@ -26,6 +26,15 @@ export function mintPilotEnrollmentToken(nodeId: number): { token: string; expir
   );
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   db.createPilotEnrollment(nodeId, tokenHash, expiresAt);
+  // Track that an operator asked for a fresh enrollment. Until a reconnect
+  // presents this generation, the fleet view keeps the node pending rather
+  // than guessing from an older row. A failed bookkeeping write must not lose
+  // a token the operator is about to receive.
+  try {
+    db.updateNode(nodeId, { pilot_reenrollment_requested_at: Date.now() });
+  } catch (error) {
+    console.error('[Pilot] Failed to record re-enrollment request:', error);
+  }
   // A refusal of an earlier enrollment says nothing about this one.
   PilotEnrollmentAttempts.getInstance().clear(nodeId);
   return { token, expiresAt };

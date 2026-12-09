@@ -104,15 +104,21 @@ export async function handlePilotTunnel(
 
   // The enrollment hash is a random, per-enrollment generation already stored
   // for this node. Replacing or deleting that row revokes reconnect tokens.
+  let mintedTunnelToken: string | null = null;
+  let verifiedGeneration: string | null = null;
   if (decoded.scope === 'pilot_tunnel') {
     const enrollment = db.getPilotEnrollment(decoded.nodeId);
     if (decoded.aud !== 'pilot-tunnel' || !enrollment?.used_at
       || decoded.enrollmentGeneration !== enrollment.token_hash) {
+      // A credential from before the 0.98.6 purpose check carries neither the
+      // audience nor the generation. Keep it distinct from a current-shaped
+      // credential that no longer matches, so the fleet view can name it.
+      const legacyShape = decoded.aud !== 'pilot-tunnel' || typeof decoded.enrollmentGeneration !== 'string';
+      noteRefusal(decoded.nodeId, legacyShape ? 'credential_legacy' : 'credential_expired');
       return rejectPilot(socket, 401, 'Unauthorized', 'invalid_token');
     }
+    verifiedGeneration = enrollment.token_hash;
   }
-
-  let mintedTunnelToken: string | null = null;
   if (decoded.scope === 'pilot_enroll') {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const row = db.consumePilotEnrollment(tokenHash);
@@ -167,6 +173,21 @@ export async function handlePilotTunnel(
       );
       // Only a registered tunnel makes an earlier refusal history; one that hit the capacity limit did not connect.
       PilotEnrollmentAttempts.getInstance().clear(decoded.nodeId!);
+      // Verification is this connection and nothing else: the credential the
+      // hub just accepted carried the current generation and the pilot-tunnel
+      // audience. Persist that so an offline node keeps reading as current.
+      if (verifiedGeneration) {
+        try {
+          db.updateNode(decoded.nodeId!, {
+            pilot_credential_verified_at: Date.now(),
+            pilot_credential_generation: verifiedGeneration,
+          });
+        } catch (error) {
+          // A busy database must not tear down a tunnel the hub just accepted;
+          // the next reconnect writes the same evidence.
+          console.error('[Pilot] Failed to persist credential verification:', getErrorMessage(error, 'unknown'));
+        }
+      }
     } catch (err) {
       if (err instanceof PilotTunnelCapacityError) {
         // 1013 (Try Again Later) signals the agent to back off rather than

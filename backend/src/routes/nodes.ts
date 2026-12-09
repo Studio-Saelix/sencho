@@ -13,6 +13,7 @@ import { REMOTE_META_NAMESPACE, invalidateRemoteMetaCache } from '../helpers/cac
 import { getActiveCapabilities, getSenchoVersion, type RemoteMeta } from '../services/CapabilityRegistry';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { PilotCloseCode } from '../pilot/protocol';
+import { readPilotCredential } from '../services/PilotCredentialState';
 import { MeshProxyTunnelDialer } from '../services/MeshProxyTunnelDialer';
 import { FleetUpdateTrackerService } from '../services/FleetUpdateTrackerService';
 import { ImageUpdateService } from '../services/ImageUpdateService';
@@ -28,7 +29,7 @@ import { BlueprintReconciler } from '../services/BlueprintReconciler';
 import { recordPlacementShift, snapshotPlacementWith } from '../services/gitops/nodePlacementProducers';
 import { projectCommittedRevisions } from '../helpers/gitopsResponse';
 import { assertSafeOutboundUrl, safeRemoteFetch, UnsafeOutboundTargetError } from '../utils/outboundTarget';
-import { mintPilotEnrollment as mintPilotEnrollmentForNode } from '../helpers/pilotEnrollment';
+import { mintPilotEnrollment as mintPilotEnrollmentForNode, mintPilotEnrollmentToken } from '../helpers/pilotEnrollment';
 import { resolvePrimaryUrl } from '../helpers/primaryUrl';
 import { isArchiveStorableName } from '../services/cloudBackupArchive';
 import { getExistingSealingKey } from '../helpers/registryEnvelopeSeal';
@@ -118,6 +119,171 @@ nodesRouter.get('/', async (req: Request, res: Response) => {
       outcome,
     });
   }
+});
+
+function csvCell(value: string): string {
+  // A spreadsheet formula in a node name or other cell must not run when the
+  // operator opens the export. The token alphabet never starts this way.
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+/**
+ * Every node's credential reading, for the Fleet view's Pilot re-enrollment
+ * sheet. Read-only: no token, no hash, only the generation prefix and state.
+ */
+nodesRouter.get('/pilot/credentials', (req: Request, res: Response) => {
+  if (!requirePermission(req, res, 'node:read')) return;
+  try {
+    const now = Date.now();
+    const nodes = DatabaseService.getInstance().getNodes();
+    res.json(nodes.map((node) => ({
+      nodeId: node.id,
+      name: node.name,
+      type: node.type,
+      mode: node.mode,
+      status: node.status,
+      credential: readPilotCredential(node, now),
+    })));
+  } catch (error) {
+    console.error('Failed to read Pilot credential state:', error);
+    res.status(500).json({ error: 'Failed to read Pilot credential state' });
+  }
+});
+
+/**
+ * Bulk re-enrollment: mint a fresh one-use enrollment for each selected Pilot,
+ * just in time, and return the tokens once in this response.
+ *
+ * Session and admin only. A saved API token or a node_proxy machine credential
+ * is refused by requireUserSession, and a forwarded role never reaches a real
+ * user id, so it cannot pass either guard.
+ *
+ * The token is deliberately absent from every other sink: no log line, no
+ * cache header, no audit row. The audit names the operator and each node.
+ */
+nodesRouter.post('/pilot/re-enroll', enrollmentLimiter, (req: Request, res: Response) => {
+  if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireUserSession(req, res)) return;
+  if (!requireAdmin(req, res)) return;
+
+  const body = (req.body ?? {}) as { nodeIds?: unknown; confirm?: unknown };
+  if (body.confirm !== true) {
+    res.status(400).json({
+      error: 'Confirm that the enrollment tokens are secrets for the selected nodes and must go over your trusted channel.',
+      code: 'CONFIRMATION_REQUIRED',
+    });
+    return;
+  }
+  if (!Array.isArray(body.nodeIds) || body.nodeIds.length === 0) {
+    res.status(400).json({ error: 'Select at least one node.' });
+    return;
+  }
+
+  const ids: number[] = [];
+  for (const raw of body.nodeIds) {
+    if (!Number.isInteger(raw) || (raw as number) <= 0) {
+      res.status(400).json({ error: 'nodeIds must be a list of positive node ids.' });
+      return;
+    }
+    if (!ids.includes(raw as number)) ids.push(raw as number);
+  }
+
+  const db = DatabaseService.getInstance();
+  const now = Date.now();
+  const username = req.user?.username ?? 'unknown';
+  const ip = req.ip || '';
+  const results: Array<{
+    nodeId: number;
+    name: string | null;
+    status: 'generated' | 'ineligible' | 'failed';
+    error: string | null;
+    enrollment: { token: string; expiresAt: number } | null;
+    credential: ReturnType<typeof readPilotCredential> | null;
+  }> = [];
+
+  for (const nodeId of ids) {
+    const node = db.getNode(nodeId);
+    if (!node) {
+      results.push({ nodeId, name: null, status: 'ineligible', error: 'Node not found.', enrollment: null, credential: null });
+      continue;
+    }
+    if (node.type !== 'remote' || node.mode !== 'pilot_agent') {
+      results.push({
+        nodeId,
+        name: node.name,
+        status: 'ineligible',
+        error: 'Enrollment only applies to Pilot Agent nodes.',
+        enrollment: null,
+        credential: readPilotCredential(node, now),
+      });
+      continue;
+    }
+
+    try {
+      // The old tunnel is authenticated against the row this replaces, so close
+      // it first; a credential that no longer verifies must not stay live.
+      PilotTunnelManager.getInstance().closeTunnel(nodeId, PilotCloseCode.EnrollmentRegenerated, 'enrollment regenerated');
+      const enrollment = mintPilotEnrollmentToken(nodeId);
+      db.insertAuditLog({
+        timestamp: Date.now(),
+        username,
+        method: 'POST',
+        path: '/api/nodes/pilot/re-enroll',
+        status_code: 200,
+        node_id: nodeId,
+        ip_address: ip,
+        summary: `Regenerated Pilot enrollment in bulk for node "${node.name}" (${nodeId}); token not recorded`,
+      });
+      const fresh = db.getNode(nodeId) ?? node;
+      results.push({
+        nodeId,
+        name: node.name,
+        status: 'generated',
+        error: null,
+        enrollment,
+        credential: readPilotCredential(fresh, now),
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to regenerate enrollment';
+      results.push({ nodeId, name: node.name, status: 'failed', error: message, enrollment: null, credential: readPilotCredential(node, now) });
+    }
+  }
+
+  const generated = results.filter((result) => result.status === 'generated');
+  const warning = generated.length === 0
+    ? 'No enrollment tokens were generated.'
+    : `These enrollment tokens are secrets for ${generated.length} node${generated.length === 1 ? '' : 's'}. `
+      + 'Deliver each over your own trusted channel. They are shown once in this response and are not recorded.';
+  const csv = [
+    'node_id,node_name,status,generation_prefix,expires_at,enrollment_token',
+    ...results.map((result) => [
+      String(result.nodeId),
+      csvCell(result.name ?? ''),
+      result.status,
+      result.credential?.generationPrefix ?? '',
+      result.enrollment ? new Date(result.enrollment.expiresAt).toISOString() : '',
+      result.enrollment?.token ?? '',
+    ].join(',')),
+  ].join('\n');
+
+  // The response body is the only place any token appears: no proxy or browser
+  // cache may retain it, and the operator has one chance to export it.
+  res.set('Cache-Control', 'no-store');
+  res.set('Pragma', 'no-cache');
+  res.json({
+    success: true,
+    generatedAt: now,
+    nodeCount: generated.length,
+    warning,
+    once: true,
+    results,
+    export: {
+      format: 'csv' as const,
+      filename: `pilot-reenrollment-${new Date(now).toISOString().replace(/[:.]/g, '-')}.csv`,
+      content: csv,
+    },
+  });
 });
 
 nodesRouter.get('/scheduling-summary', authMiddleware, (req: Request, res: Response) => {
@@ -307,6 +473,13 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
   try {
     const id = parseInt(nodeId);
     const updates = req.body;
+
+    // Credential verification is written by the tunnel handler only, when a
+    // node presents the current generation. A client edit must never be able
+    // to forge a "current" reading.
+    delete updates.pilot_credential_verified_at;
+    delete updates.pilot_credential_generation;
+    delete updates.pilot_reenrollment_requested_at;
 
     // Keep the existing credential unless a real new token is supplied: the
     // stored token is never returned to the client, so an untouched edit form

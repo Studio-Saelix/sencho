@@ -191,7 +191,13 @@ If the agent container is destroyed before its first successful connect, the enr
 
 A fresh 15-minute token is issued and the previous tunnel (if any) is closed immediately so the new agent replaces it cleanly.
 
-When you upgrade the control instance to 0.98.6, every existing Pilot is offline from that moment until it re-enrolls once. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node. For each node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`.
+When you upgrade the control instance to 0.98.6, every existing Pilot is offline from that moment until it re-enrolls once. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node.
+
+For a single node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`. For a fleet, open **Fleet → Pilot credentials**, select the Pilot nodes, and choose **Re-enroll selected**. Confirm that the result is a secret for that many nodes. The control instance mints each enrollment at that moment and returns every token once in the response; it does not pre-generate a batch that waits around. Export the table to CSV or copy the tokens, then deliver each one over the operator's own trusted channel and apply it with your own tooling.
+
+The token is shown once. It is not logged, not cached, and not written to the audit log: the audit records that a generation happened, for which nodes, by whom and when. A node becomes **Current credential** only when it reconnects with a credential that carries the new enrollment generation and the pilot-tunnel audience. Nothing else counts, and the hub keeps refusing a credential from before the change.
+
+If a node does not reconnect, its row stays **Re-enrollment pending** or **Failed** with the last refusal the hub saw. Run `docker logs sencho-agent` on that host, correct the name resolution, certificate or proxy problem it names, and generate a new enrollment if the 15-minute token expired. See [Fleet View](/features/fleet-view) for the credential column.
 
 ## Security and trust model
 

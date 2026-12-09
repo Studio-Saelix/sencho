@@ -85,6 +85,8 @@ In **Grid** mode the toolbar exposes search, sort, filters, and the view toggle.
 | **Bootstrap new Linux server** | Opens [node bootstrap](/features/node-bootstrap): inspect a server over SSH, approve the plan, and follow the run. The node shows **Unverified** until Sencho has checked through its Pilot that it is ready for deployments. Admin only; limited availability when enabled on the instance. |
 | **Node updates** | Opens the [Node Updates sheet](#node-updates) and immediately re-checks every node's version, same as **Recheck** inside the sheet. |
 
+The **Pilot credentials** button (Admin only) opens the bulk re-enrollment sheet described in [Pilot Agent · Re-enrollment](/features/pilot-agent#re-enrollment). Its table lists every node, including offline and ineligible ones, with the credential state, generation prefix, last seen time and self-reported agent version. Selecting Pilot nodes and confirming the secret-for-N-nodes warning mints one 15-minute enrollment per node, returned once for you to deliver over your own trusted channel. A node reads **Current credential** only after it reconnects with the new generation; the workflow is described as re-enrolled out-of-band, never as an identity check.
+
 ### Grid view
 
 Every node renders as a card. The local node is pinned at the top of the grid with a cyan accent rail, a brand-tinted gradient wash, and a `★ Local` mono label in the top-right so it can never be confused with a remote. Every remote card carries a matching muted `Proxy` or `Pilot` label in the same corner, showing how the control instance reaches that node.

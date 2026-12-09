@@ -591,6 +591,17 @@ export interface Node {
     api_token?: string;
     pilot_last_seen?: number | null;
     pilot_agent_version?: string | null;
+    /**
+     * When the hub last accepted a tunnel credential that carried both the
+     * pilot-tunnel audience and the node's current enrollment generation.
+     * Null means no current credential has been verified since this column
+     * existed, so the node is still on a legacy credential or waiting for one.
+     */
+    pilot_credential_verified_at?: number | null;
+    /** The enrollment generation (token hash) behind that accepted credential. */
+    pilot_credential_generation?: string | null;
+    /** When an operator last minted an enrollment for this node, until a reconnect proves it. */
+    pilot_reenrollment_requested_at?: number | null;
     last_successful_contact?: number | null;
     cordoned: boolean;
     cordoned_at: number | null;
@@ -3014,6 +3025,12 @@ export class DatabaseService {
         maybeAddCol('nodes', 'mode', "TEXT NOT NULL DEFAULT 'proxy'");
         maybeAddCol('nodes', 'pilot_last_seen', 'INTEGER');
         maybeAddCol('nodes', 'pilot_agent_version', 'TEXT');
+        // 0.98.6 credential migration: what the hub last verified, so the fleet
+        // view can tell a legacy credential from a current one without storing
+        // or re-reading the credential itself.
+        maybeAddCol('nodes', 'pilot_credential_verified_at', 'INTEGER');
+        maybeAddCol('nodes', 'pilot_credential_generation', 'TEXT');
+        maybeAddCol('nodes', 'pilot_reenrollment_requested_at', 'INTEGER');
 
         // Fleet snapshot per-stack capture warnings (partial-capture surfacing)
         maybeAddCol('fleet_snapshots', 'skipped_stacks', "TEXT NOT NULL DEFAULT '[]'");
@@ -6870,6 +6887,9 @@ stmt.run('gitops_schema_version', '1');
             api_token: row.api_token ? canonicalNodeCredential(crypto.decrypt(row.api_token)) : '',
             pilot_last_seen: row.pilot_last_seen ?? null,
             pilot_agent_version: row.pilot_agent_version ?? null,
+            pilot_credential_verified_at: row.pilot_credential_verified_at ?? null,
+            pilot_credential_generation: row.pilot_credential_generation ?? null,
+            pilot_reenrollment_requested_at: row.pilot_reenrollment_requested_at ?? null,
             last_successful_contact: row.last_successful_contact ?? null,
             cordoned: row.cordoned === 1,
             cordoned_at: row.cordoned_at ?? null,
@@ -6878,7 +6898,7 @@ stmt.run('gitops_schema_version', '1');
     }
 
     private static readonly NODE_COLUMNS =
-        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, last_successful_contact, cordoned, cordoned_at, cordoned_reason';
+        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason';
 
     public getNodes(): Node[] {
         const stmt = this.db.prepare(`SELECT ${DatabaseService.NODE_COLUMNS} FROM nodes ORDER BY is_default DESC, name ASC`);
@@ -6984,6 +7004,9 @@ stmt.run('gitops_schema_version', '1');
         if (updates.mode !== undefined) { fields.push('mode = ?'); values.push(updates.mode); }
         if (updates.pilot_last_seen !== undefined) { fields.push('pilot_last_seen = ?'); values.push(updates.pilot_last_seen); }
         if (updates.pilot_agent_version !== undefined) { fields.push('pilot_agent_version = ?'); values.push(updates.pilot_agent_version); }
+        if (updates.pilot_credential_verified_at !== undefined) { fields.push('pilot_credential_verified_at = ?'); values.push(updates.pilot_credential_verified_at); }
+        if (updates.pilot_credential_generation !== undefined) { fields.push('pilot_credential_generation = ?'); values.push(updates.pilot_credential_generation); }
+        if (updates.pilot_reenrollment_requested_at !== undefined) { fields.push('pilot_reenrollment_requested_at = ?'); values.push(updates.pilot_reenrollment_requested_at); }
 
         if (fields.length === 0) return;
 

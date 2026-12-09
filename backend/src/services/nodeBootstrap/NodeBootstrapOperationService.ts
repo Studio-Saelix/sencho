@@ -938,6 +938,10 @@ export class NodeBootstrapOperationService {
       return refused(new StepFailure('failed', 'PILOT_CREDENTIAL_EXPIRED',
         'The Pilot reached the hub with a saved credential that had expired (kept in the sencho-agent-data volume by an earlier enrollment). Retry, which mints a new enrollment for the Pilot to fall back to; if it still does not connect, `docker logs sencho-agent` on the server says why.'));
     }
+    if (refusal?.reason === 'credential_legacy') {
+      return refused(new StepFailure('failed', 'PILOT_CREDENTIAL_LEGACY',
+        'The Pilot reached the hub with a saved credential from before the 0.98.6 credential change, which this hub refuses. Retry, which mints a new enrollment for the Pilot to fall back to.'));
+    }
     if (refusal?.reason === 'enrollment_expired') {
       return refused(new StepFailure('failed', 'ENROLLMENT_EXPIRED',
         'The Pilot reached the hub, but its enrollment had already expired (an enrollment is valid for 15 minutes). Retry, which mints a new enrollment.'));
