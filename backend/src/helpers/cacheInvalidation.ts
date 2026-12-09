@@ -3,6 +3,7 @@ import { StackFileRootsService } from '../services/StackFileRootsService';
 import { invalidateNodeNetworkingAggregate } from '../services/network/networkingAggregateCache';
 import { stackReadinessSummaryKey } from '../services/readiness/stackReadinessSummary';
 import { clearRouteKeyCacheForNode } from '../services/senchoRouteKeyCache';
+import { OPERATOR_SESSIONS_CACHE_NAMESPACE } from './operatorSessionRoutes';
 
 export const REMOTE_META_NAMESPACE = 'remote-meta';
 
@@ -42,7 +43,13 @@ export function invalidateNodeCaches(nodeId: number): void {
  * Drop the cached `/api/meta` response for a remote node. Triggered on pilot
  * tunnel reconnect so the next request rebuilds capabilities and version
  * through the live loopback bridge instead of waiting for the TTL.
+ *
+ * Also clears the operator-sessions capability answers. They are keyed by the
+ * exact hop target rather than by node id, so clearing the whole namespace is
+ * how a connection test or a completed update makes every target re-ask.
  */
 export function invalidateRemoteMetaCache(nodeId: number): void {
-  CacheService.getInstance().invalidate(`${REMOTE_META_NAMESPACE}:${nodeId}`);
+  const cache = CacheService.getInstance();
+  cache.invalidate(`${REMOTE_META_NAMESPACE}:${nodeId}`);
+  cache.invalidateNamespace(OPERATOR_SESSIONS_CACHE_NAMESPACE);
 }

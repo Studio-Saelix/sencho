@@ -124,7 +124,7 @@ beforeAll(async () => {
   capture = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (req.url?.startsWith('/api/meta')) {
-      res.end(JSON.stringify({ version: '0.98.0', capabilities: ['cross-node-rbac'] }));
+      res.end(JSON.stringify({ version: '0.98.0', capabilities: ['cross-node-rbac', 'operator-sessions-v1'] }));
       return;
     }
     captured.push({ url: req.url ?? '', headers: req.headers });

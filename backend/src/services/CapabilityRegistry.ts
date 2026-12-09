@@ -110,6 +110,10 @@ export const CAPABILITIES = [
   // node lacks it, and a pin only its helper container can read stays as it was
   // read until that node restarts or re-reads it itself.
   'image-pin-refresh-v1',
+  // A node whose node-local administration routes require a genuine signed-in
+  // user session. A hub forwards its own machine credential, so it refuses
+  // those routes to a node that does not advertise this flag.
+  'operator-sessions-v1',
 ] as const;
 
 /**
@@ -122,6 +126,15 @@ export const CAPABILITIES = [
 export const CROSS_NODE_RBAC_CAPABILITY = 'cross-node-rbac';
 
 export type Capability = (typeof CAPABILITIES)[number];
+
+/**
+ * Advertised by a node whose node-local administration routes require a genuine
+ * signed-in user session (`requireUserSession`): settings writes, users,
+ * maintenance mutations, diagnostics and environment. A hub must not forward
+ * those routes to a node that lacks this flag, because the hop carries a
+ * machine credential and the older node would accept the relayed admin role.
+ */
+export const OPERATOR_SESSIONS_CAPABILITY = 'operator-sessions-v1' as const satisfies Capability;
 
 /**
  * Advertised by a node that answers `POST /api/system/image-pin-refresh`. The hub

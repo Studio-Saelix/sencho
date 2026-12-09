@@ -116,7 +116,11 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
         status_code: res.statusCode,
         node_id: nodeId,
         ip_address: ip,
-        summary: getAuditSummary(req.method, apiPath, res.statusCode, req.body),
+        // A gateway refusal can name its stable reason code; the route table's
+        // generic summary cannot know why the proxy stopped the request.
+        summary: typeof res.locals.auditSummary === 'string'
+          ? res.locals.auditSummary
+          : getAuditSummary(req.method, apiPath, res.statusCode, req.body),
       });
     } catch (err) {
       console.error('[Audit] Failed to write audit log:', err);

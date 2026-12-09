@@ -77,6 +77,9 @@ export const CAPABILITIES = [
   'sealed-secret-delivery-v1',
   // A node that re-reads its own Compose image pin on request, for a hub Recheck.
   'image-pin-refresh-v1',
+  // A node that requires a signed-in user session for node-local settings
+  // writes, users, maintenance mutations, diagnostics and environment.
+  'operator-sessions-v1',
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];

@@ -41,9 +41,15 @@ import {
   hubNodeHeaderValues,
 } from '../services/license-headers';
 import { LicenseService } from '../services/LicenseService';
+import { CacheService } from '../services/CacheService';
 import { isProxyExemptPath } from '../helpers/proxyExemptPaths';
 import { probeRemoteCapability, probeTargetCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../helpers/remoteCapabilities';
+import {
+  isOperatorSessionAdminRoute,
+  operatorSessionsCacheKey,
+  operatorSessionsRefusalMessage,
+} from '../helpers/operatorSessionRoutes';
 import { isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 import { hubImageUpdateJsonParser } from '../middleware/jsonParser';
 import {
@@ -56,6 +62,7 @@ import {
   SCOPED_STACK_AUTH_EVIDENCE_CAPABILITY,
   NODE_SCOPE_AUTH_EVIDENCE_CAPABILITY,
   AGENT_OBSERVATION_CAPABILITY,
+  OPERATOR_SESSIONS_CAPABILITY,
   HOST_USAGE_UNKNOWN_HEADER,
   HOST_USAGE_UNKNOWN_HEADER_VALUE,
 } from '../services/CapabilityRegistry';
@@ -462,6 +469,32 @@ function hopPath(path: string, req: Request): string {
 }
 
 /**
+ * How long a node's operator-sessions answer is reused. Matches the dashboard
+ * metadata cache, so a node that was just upgraded can still be refused until
+ * the TTL expires; a node connection test or a completed update clears it.
+ */
+const OPERATOR_SESSIONS_CACHE_TTL_MS = 3 * 60 * 1000;
+
+/**
+ * The node's operator-sessions answer for this exact target, cached for the
+ * metadata TTL. An unreachable answer is never cached: an outage is not a
+ * capability verdict, and a transient failure must not hold the routes closed
+ * for the whole TTL.
+ */
+async function probeOperatorSessions(
+  nodeId: number,
+  target: ProxyTarget,
+): Promise<RemoteCapabilityProbe> {
+  const cache = CacheService.getInstance();
+  const key = operatorSessionsCacheKey(nodeId, target);
+  const cached = cache.get<RemoteCapabilityProbe>(key);
+  if (cached) return cached;
+  const probe = await probeTargetCapability(target, OPERATOR_SESSIONS_CAPABILITY);
+  if (probe.kind !== 'unreachable') cache.set(key, probe, OPERATOR_SESSIONS_CACHE_TTL_MS);
+  return probe;
+}
+
+/**
  * Build the remote-node HTTP proxy middleware. Mount once at `/api/` after
  * authGate / auditLog / apiTokenScope; the middleware decides per-request
  * whether to proxy or call next().
@@ -837,6 +870,33 @@ export function createRemoteProxyMiddleware(): RequestHandler {
             return;
           }
           res.status(502).json({ error: message });
+          return;
+        }
+      }
+
+      // Node-local administration is gated on the node by a signed-in user
+      // session. This hop carries the hub's machine credential, so a node that
+      // predates that boundary would accept the relayed admin role instead.
+      // Refuse before forwarding; stack, container, fleet, volume and settings
+      // reads are not in this set and keep working.
+      if (isOperatorSessionAdminRoute(req.method, req.path)) {
+        const operatorSessions = await probeOperatorSessions(req.nodeId, target);
+        if (operatorSessions.kind === 'unreachable') {
+          // A failed probe is not proof of age: answer as unverified and keep
+          // the refusal, but never present it as an upgrade verdict.
+          const summary = markRefusedAdminHop(res, node.name, 'CAPABILITY_UNVERIFIED');
+          sendProbeUnavailable(res, node.name, operatorSessions, 'its support for signed-in operator sessions');
+          recordRefusedAdminRead(req, res, summary);
+          return;
+        }
+        if (operatorSessions.kind === 'unsupported') {
+          const summary = markRefusedAdminHop(res, node.name, 'NODE_UPGRADE_REQUIRED');
+          refuseUpgradeRequired(
+            res,
+            operatorSessionsRefusalMessage(node.name, node.mode),
+            'NODE_UPGRADE_REQUIRED',
+          );
+          recordRefusedAdminRead(req, res, summary);
           return;
         }
       }
@@ -1519,9 +1579,45 @@ function sendProbeUnavailable(
  * upgrade, while a real `PERMISSION_DENIED` 403 is the operator's own grants.
  * The frontend renders the two differently.
  */
-function refuseUpgradeRequired(res: Response, message: string): void {
+function refuseUpgradeRequired(res: Response, message: string, code?: string): void {
   res.setHeader(REMOTE_READ_FAILURE_HEADER, 'upgrade-required');
-  res.status(403).json({ error: message });
+  res.status(403).json(code ? { error: message, code } : { error: message });
+}
+
+/**
+ * Mark a gateway refusal with its stable reason code. The audit middleware
+ * writes the row on `finish`, so the summary it stores can say why the proxy
+ * stopped the request instead of only which route it was.
+ */
+function markRefusedAdminHop(res: Response, nodeName: string, code: string): string {
+  const summary = code === 'NODE_UPGRADE_REQUIRED'
+    ? `Refused node administration: "${nodeName}" does not enforce operator sessions (${code})`
+    : `Refused node administration: "${nodeName}" operator-sessions check failed (${code})`;
+  res.locals.auditSummary = summary;
+  return summary;
+}
+
+/**
+ * Record a refused session-gated read. The audit middleware records mutating
+ * methods only, and the node never sees the request, so this is the only hub
+ * row an attempted users or diagnostics read leaves behind.
+ */
+function recordRefusedAdminRead(req: Request, res: Response, summary: string): void {
+  if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method.toUpperCase())) return;
+  try {
+    DatabaseService.getInstance().insertAuditLog({
+      timestamp: Date.now(),
+      username: req.user?.username ?? 'unknown',
+      method: req.method,
+      path: `/api${req.path}`,
+      status_code: res.statusCode,
+      node_id: typeof req.nodeId === 'number' ? req.nodeId : null,
+      ip_address: req.ip ?? '',
+      summary,
+    });
+  } catch (err) {
+    console.warn('[Proxy] Failed to record refused node administration:', getErrorMessage(err, 'unknown'));
+  }
 }
 
 /**

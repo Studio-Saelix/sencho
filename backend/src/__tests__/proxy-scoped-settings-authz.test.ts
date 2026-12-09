@@ -43,7 +43,7 @@ function grantedRemote(): http.Server {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         version: '0.93.0',
-        capabilities: ['cross-node-rbac'],
+        capabilities: ['cross-node-rbac', 'operator-sessions-v1'],
       }));
       return;
     }
@@ -59,7 +59,7 @@ function ungrantedRemote(): http.Server {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         version: '0.93.0',
-        capabilities: ['cross-node-rbac'],
+        capabilities: ['cross-node-rbac', 'operator-sessions-v1'],
       }));
       return;
     }

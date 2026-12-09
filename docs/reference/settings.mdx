@@ -51,7 +51,7 @@ Click **Filter** at the top of the sidebar, or press `Ctrl+K` / `⌘K` while the
 
 For node-scoped sections the masthead replaces the **SCOPE** pill with a **NODE** pill showing the active node name. Switch the active node from the top bar's **Switch node** button. Editing its per-node settings then needs a session on that node.
 
-Changing node-local settings, managing users, reading diagnostics and running node-local maintenance on a remote node now need a session on that node. A proxy-mode node can be signed into, so open its own URL and sign in to use them. A Pilot node serves no UI and cannot be signed into, so in this version those actions are not available from the control instance. Use proxy mode for a node whose settings, users or diagnostics you need to manage. Settings reads still work from the control instance.
+Changing node-local settings, managing users, reading diagnostics and running node-local maintenance on a remote node now need a session on that node. A proxy-mode node can be signed into, so open its own URL and sign in to use them. A Pilot node serves no UI and cannot be signed into, so in this version those actions are not available from the control instance. Use proxy mode for a node whose settings, users or diagnostics you need to manage. A proxy-mode node that predates this boundary is refused those actions from the control instance with `403 NODE_UPGRADE_REQUIRED`, naming the node, until it is upgraded; signing in on that node's own UI still works. Settings reads still work from the control instance.
 
 If settings for the active node fail to load, Sencho shows an error and keeps Save unavailable until an authoritative load for that node succeeds.
 
