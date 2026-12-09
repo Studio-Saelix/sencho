@@ -15,8 +15,12 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
+import fs from 'fs';
+import path from 'path';
+import vm from 'vm';
 import { WebSocket } from 'ws';
 import type { AddressInfo } from 'net';
+import type { Request, Response } from 'express';
 import {
   setupTestDb,
   cleanupTestDb,
@@ -27,6 +31,9 @@ import {
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { SIGNING_SECRET_ROTATION_CONSEQUENCES } from '../services/SigningSecretService';
 import { PilotCloseCode } from '../pilot/protocol';
+import { requireLocalUserSession } from '../middleware/tierGates';
+import { RegistryDeliveryService } from '../services/RegistryDeliveryService';
+import { ImageUpdateObservationService } from '../services/ImageUpdateObservationService';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -54,6 +61,22 @@ async function login(username: string, password: string): Promise<string> {
 
 async function rotate(cookie: string) {
   return request(app).post(ROTATE_PATH).set('Cookie', cookie).send({});
+}
+
+function guardResponse(): { res: Response; statusCode: number; body?: { code?: string } } {
+  const holder = {
+    statusCode: 200,
+    body: undefined as { code?: string } | undefined,
+    status(code: number) {
+      holder.statusCode = code;
+      return holder;
+    },
+    json(body: { code?: string }) {
+      holder.body = body;
+      return holder;
+    },
+  };
+  return { res: holder as unknown as Response, get statusCode() { return holder.statusCode; }, get body() { return holder.body; } };
 }
 
 function mintEnrollToken(nodeId: number): string {
@@ -314,6 +337,24 @@ describe('POST /api/system/rotate-signing-secret', () => {
   });
 });
 
+describe('route classification', () => {
+  it('refuses a hub_operator principal with LOCAL_SESSION_REQUIRED', () => {
+    const req = {
+      user: {
+        username: 'hub-operator',
+        role: 'admin',
+        userId: -1,
+        principalType: 'hub_operator',
+      },
+    } as unknown as Request;
+    const res = guardResponse();
+
+    expect(requireLocalUserSession(req, res.res)).toBe(false);
+    expect(res.statusCode).toBe(403);
+    expect(res.body?.code).toBe('LOCAL_SESSION_REQUIRED');
+  });
+});
+
 describe('credentials signed before rotation', () => {
   it('refuses a node token this instance issued before rotation', async () => {
     const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
@@ -368,6 +409,63 @@ describe('credentials signed before rotation', () => {
     );
 
     expect(await pilotUpgradeStatus(tunnelToken)).toBe(401);
+  });
+});
+
+describe('rotation consequences', () => {
+  it('keeps the frontend consequence list identical to the server list', () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, '../../../frontend/src/lib/signingSecretRotation.ts'),
+      'utf8',
+    );
+    const script = source.replace(
+      /export const SIGNING_SECRET_ROTATION_CONSEQUENCES[^=]*=/,
+      'const SIGNING_SECRET_ROTATION_CONSEQUENCES =',
+    );
+    const frontend = vm.runInNewContext(
+      `${script}\nSIGNING_SECRET_ROTATION_CONSEQUENCES`,
+      {},
+    ) as string[];
+    expect(frontend).toEqual([...SIGNING_SECRET_ROTATION_CONSEQUENCES]);
+  });
+
+  it('invalidates old registry and image-update attestations and signs fresh ones', async () => {
+    const registry = RegistryDeliveryService.getInstance();
+    const observations = ImageUpdateObservationService.getInstance();
+    const registryPayload = {
+      nodeIdClaim: 1,
+      stack: 'web',
+      op: 'deploy',
+      sourceHash: 'a'.repeat(64),
+      referencedHostsHash: 'b'.repeat(64),
+      referencedPullRefsHash: 'c'.repeat(64),
+      coveredHostsHash: 'd'.repeat(64),
+      actionSetHash: 'e'.repeat(64),
+      deliveryContractVersion: 1,
+    };
+    const observationBinding = {
+      contractVersion: 1 as const,
+      requestNonce: 'f'.repeat(32),
+      stack: 'web',
+      observationRevision: 1,
+      factsHash: 'a'.repeat(64),
+      triggerRefs: ['nginx:1'],
+    };
+    const oldAttestation = registry.signAttestation(registryPayload);
+    const oldObservation = observations.issue(observationBinding);
+
+    const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
+    expect((await rotate(cookie)).status).toBe(200);
+
+    expect(() => registry.parseAttestation(oldAttestation)).toThrow();
+    expect(() => observations.verify(oldObservation, observationBinding)).toThrow();
+
+    // Both services sign on every use from the current setting, so the next
+    // use after rotation gets a fresh attestation with no operator action.
+    expect(registry.parseAttestation(registry.signAttestation(registryPayload)))
+      .toMatchObject({ stack: 'web', op: 'deploy' });
+    expect(observations.verify(observations.issue(observationBinding), observationBinding))
+      .toMatchObject({ expiresAt: expect.any(Number) });
   });
 });
 

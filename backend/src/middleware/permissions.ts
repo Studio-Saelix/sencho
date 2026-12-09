@@ -15,6 +15,12 @@ export interface PermissionSubject {
    * owner, whose resource grants never extend the token.
    */
   apiToken?: boolean;
+  /**
+   * Set for a hub operator admitted by a verified assertion. Guards match this
+   * type rather than a numeric id, because hub and node user ids are different
+   * namespaces.
+   */
+  principalType?: 'hub_operator';
 }
 
 export type PermissionAction =

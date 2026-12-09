@@ -15,7 +15,7 @@ import { StackUpdateRecoveryService, shortGenerationId } from '../services/Stack
 import { buildUnifiedHeldImagePredicate } from '../services/recoveryHeldImages';
 import { DatabaseService } from '../services/DatabaseService';
 import SelfIdentityService from '../services/SelfIdentityService';
-import { requireAdmin, requireUserSession } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession, requireUserSession } from '../middleware/tierGates';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
 import { sendIfSecretVolumeProtected } from '../helpers/secretVolume';
 import { activeBulkActions } from '../helpers/bulkActionLocks';
@@ -98,7 +98,7 @@ systemMaintenanceRouter.use((req, res, next) => {
  * the value, and a failed write changes nothing.
  */
 systemMaintenanceRouter.post('/rotate-signing-secret', async (req: Request, res: Response) => {
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
   try {
     rotateSigningSecret();
