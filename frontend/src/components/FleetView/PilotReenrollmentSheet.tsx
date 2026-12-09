@@ -14,8 +14,17 @@ import { copyToClipboard } from '@/lib/clipboard';
 import { toast } from '@/components/ui/toast-store';
 import { formatTimeAgo } from '@/lib/relativeTime';
 import { formatVersion } from '@/lib/version';
+import { PilotAssistedMigrationDialog } from './PilotAssistedMigrationDialog';
 
 type CredentialState = 'legacy' | 'pending' | 'verified' | 'failed' | 'offline' | 'not_applicable';
+type MigrationState = 'not_started' | 'armed' | 'accepted' | 'verified' | 'failed';
+
+interface MigrationSummary {
+    state: MigrationState;
+    expiresAt: number | null;
+    failureReason: string | null;
+    armBlockedReason: string | null;
+}
 
 interface CredentialReading {
     eligible: boolean;
@@ -36,6 +45,7 @@ interface CredentialRow {
     mode: string;
     status: 'online' | 'offline' | 'unknown';
     credential: CredentialReading;
+    migration?: MigrationSummary;
 }
 
 interface BulkResultRow {
@@ -74,10 +84,30 @@ const STATE_TONE: Record<CredentialState, 'secondary' | 'outline' | 'destructive
     not_applicable: 'secondary',
 };
 
+const MIGRATION_LABEL: Record<MigrationState, string> = {
+    not_started: 'Not started',
+    armed: 'Armed',
+    accepted: 'Accepted',
+    verified: 'Verified by reconnect',
+    failed: 'Failed',
+};
+
+const MIGRATION_TONE: Record<MigrationState, 'secondary' | 'outline' | 'destructive' | 'success' | 'warning'> = {
+    not_started: 'secondary',
+    armed: 'warning',
+    accepted: 'outline',
+    verified: 'success',
+    failed: 'destructive',
+};
+
 function stateDetail(row: CredentialRow): string | null {
+    if (row.migration?.state === 'armed') return 'Assisted migration window is armed';
+    if (row.migration?.state === 'accepted') return 'Legacy credential accepted; waiting for the new-credential reconnect';
+    if (row.migration?.state === 'verified') return 'New credential exercised on a reconnect';
+    if (row.migration?.state === 'failed') return 'Assisted migration failed; use workflow B';
     if (row.credential.state === 'pending' && row.credential.pendingReason === 'expired') return 'Token expired; generate a new one';
     if (row.credential.state === 'pending') return 'Token minted; apply it on the node';
-    if (row.credential.state === 'legacy') return 'Pre-0.98.6 credential; re-enroll required';
+    if (row.credential.state === 'legacy') return 'Pre-0.98.6 credential; migrate this node or re-enroll it';
     if (row.credential.state === 'failed') return row.credential.lastFailure ? `Last refusal: ${row.credential.lastFailure.reason.replace(/_/g, ' ')}` : 'Last attempt failed';
     if (row.credential.state === 'offline') return 'Current credential, node not connected';
     if (row.credential.state === 'verified') return 'Re-enrolled out-of-band';
@@ -98,6 +128,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
     const [confirmed, setConfirmed] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [result, setResult] = useState<BulkResponse | null>(null);
+    const [migrationNode, setMigrationNode] = useState<CredentialRow | null>(null);
 
     const load = useCallback(async () => {
         setLoading(true);
@@ -120,6 +151,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
             setConfirmOpen(false);
             setConfirmed(false);
             setSelected(new Set());
+            setMigrationNode(null);
             return;
         }
         void load();
@@ -140,6 +172,13 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
 
     const toggleAll = () => {
         setSelected(allEligibleSelected ? new Set() : new Set(eligibleRows.map((row) => row.nodeId)));
+    };
+
+    const routeToWorkflowB = (nodeId: number) => {
+        setMigrationNode(null);
+        setSelected(new Set([nodeId]));
+        setConfirmed(false);
+        setConfirmOpen(true);
     };
 
     const generate = async () => {
@@ -286,6 +325,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                         </TableHead>
                                         <TableHead>Node</TableHead>
                                         <TableHead>Credential</TableHead>
+                                        <TableHead>Migration</TableHead>
                                         <TableHead>Generation</TableHead>
                                         <TableHead>Last seen</TableHead>
                                         <TableHead>Agent</TableHead>
@@ -294,6 +334,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                 <TableBody>
                                     {rows.map((row) => {
                                         const detail = stateDetail(row);
+                                        const migrationState = row.migration?.state ?? 'not_started';
                                         return (
                                             <TableRow key={row.nodeId}>
                                                 <TableCell>
@@ -316,6 +357,41 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                                     </Badge>
                                                     {detail && <div className="text-xs text-muted-foreground mt-1">{detail}</div>}
                                                 </TableCell>
+                                                <TableCell>
+                                                    <Badge variant={MIGRATION_TONE[migrationState]} size="compact">
+                                                        {MIGRATION_LABEL[migrationState]}
+                                                    </Badge>
+                                                    {migrationState === 'armed' && row.migration?.expiresAt && (
+                                                        <div className="text-xs text-muted-foreground mt-1">
+                                                            Expires {new Date(row.migration.expiresAt).toLocaleTimeString()}
+                                                        </div>
+                                                    )}
+                                                    {migrationState === 'failed' && (
+                                                        <div className="text-xs text-destructive mt-1">
+                                                            Cannot re-arm; use workflow B
+                                                        </div>
+                                                    )}
+                                                    {row.credential.eligible && migrationState === 'not_started' && row.credential.state === 'legacy' && (
+                                                        <Button
+                                                            variant="outline"
+                                                            size="sm"
+                                                            className="mt-1"
+                                                            onClick={() => setMigrationNode(row)}
+                                                        >
+                                                            Migrate
+                                                        </Button>
+                                                    )}
+                                                    {migrationState !== 'not_started' && (
+                                                        <Button
+                                                            variant="ghost"
+                                                            size="sm"
+                                                            className="mt-1"
+                                                            onClick={() => setMigrationNode(row)}
+                                                        >
+                                                            Open
+                                                        </Button>
+                                                    )}
+                                                </TableCell>
                                                 <TableCell className="font-mono text-xs">
                                                     {row.credential.generationPrefix ? `${row.credential.generationPrefix}…` : '—'}
                                                 </TableCell>
@@ -330,7 +406,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                     })}
                                     {rows.length === 0 && (
                                         <TableRow>
-                                            <TableCell colSpan={6} className="text-sm text-muted-foreground text-center py-6">
+                                            <TableCell colSpan={7} className="text-sm text-muted-foreground text-center py-6">
                                                 No nodes configured.
                                             </TableCell>
                                         </TableRow>
@@ -409,6 +485,15 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                     </p>
                 </div>
             </SheetContent>
+            <PilotAssistedMigrationDialog
+                key={migrationNode?.nodeId ?? 'closed'}
+                open={migrationNode != null}
+                onOpenChange={(next) => { if (!next) setMigrationNode(null); }}
+                nodeId={migrationNode?.nodeId ?? null}
+                nodeName={migrationNode?.name ?? ''}
+                onChanged={() => { void load(); }}
+                onRouteToWorkflowB={routeToWorkflowB}
+            />
         </Sheet>
     );
 }
