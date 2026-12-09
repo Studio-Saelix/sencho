@@ -12,7 +12,7 @@ import { PROXY_ROLE_HEADER } from '../services/license-headers';
 /**
  * The agent's readiness route is the hub's question to its own Pilot, so only
  * a request the tunnel carried for the hub itself reaches it: not a browser
- * session, not an API token, not a node-proxy credential, and not a signed-in
+ * session, not an API token, not a tunnel credential, and not a signed-in
  * user's request the hub relayed through the tunnel.
  */
 
@@ -53,7 +53,7 @@ afterEach(() => {
   delete process.env.SENCHO_MODE;
 });
 
-const tunnel = () => `Bearer ${jwt.sign({ scope: 'pilot_tunnel', nodeId: 1 }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+const tunnel = () => `Bearer ${jwt.sign({ scope: 'node_proxy', nodeId: 1 }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 
 describe('agent readiness route', () => {
   it('does not exist outside Pilot mode', async () => {
@@ -82,7 +82,7 @@ describe('agent readiness route', () => {
     expect(res.body.code).toBe('READINESS_HUB_ONLY');
   });
 
-  it('refuses a browser session, an API token and a node-proxy credential', async () => {
+  it('refuses a browser session, an API token and a tunnel credential', async () => {
     process.env.SENCHO_MODE = 'pilot';
     const db = DatabaseService.getInstance();
     const admin = db.getUserByUsername(TEST_USERNAME);
@@ -91,11 +91,11 @@ describe('agent readiness route', () => {
     const credentials = [
       `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`,
       `Bearer ${apiToken}`,
-      `Bearer ${jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`,
+      `Bearer ${jwt.sign({ scope: 'pilot_tunnel' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`,
     ];
     for (const credential of credentials) {
       const res = await request(app).get(`/api/pilot/readiness?nonce=${NONCE}`).set('Authorization', credential);
-      expect(res.status).toBe(403);
+      expect([401, 403]).toContain(res.status);
     }
     expect((await request(app).get(`/api/pilot/readiness?nonce=${NONCE}`)).status).toBe(401);
   });

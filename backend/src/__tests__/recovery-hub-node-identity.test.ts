@@ -175,15 +175,14 @@ describe('a node whose name cannot be sent', () => {
 });
 
 describe('what the remote does with it', () => {
-  const machineToken = (scope: 'node_proxy' | 'pilot_tunnel') =>
-    jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  const machineToken = () => jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 
-  async function previewInput(headers: Record<string, string>, auth: { bearer?: string; machine?: 'node_proxy' | 'pilot_tunnel' }) {
+  async function previewInput(headers: Record<string, string>, auth: { bearer?: string; machine?: boolean }) {
     const { RecoveryEngineService } = await import('../services/recovery/operationRunner');
     const spy = vi.spyOn(RecoveryEngineService.prototype, 'previewOverwrite').mockResolvedValue({} as never);
     try {
       const req = request(app).post('/api/recovery/points/p1/overwrite/preview')
-        .set('Authorization', auth.machine ? `Bearer ${machineToken(auth.machine)}` : (auth.bearer as string));
+        .set('Authorization', auth.machine ? `Bearer ${machineToken()}` : (auth.bearer as string));
       for (const [name, value] of Object.entries(headers)) req.set(name, value);
       const res = await req.send({});
       expect(res.status).toBe(200);
@@ -195,10 +194,10 @@ describe('what the remote does with it', () => {
 
   const pair = { [PROXY_HUB_NODE_ID_HEADER]: '12', [PROXY_HUB_NODE_NAME_HEADER]: encodeURIComponent('sencho-test-02') };
 
-  it.each(['node_proxy', 'pilot_tunnel'] as const)('names the hub\'s node on a %s hop', async (machine) => {
-    const input = await previewInput(pair, { machine });
+  it('names the hub\'s node on a machine hop', async () => {
+    const input = await previewInput(pair, { machine: true });
     expect(input.hubNode).toEqual({ id: 12, name: 'sencho-test-02' });
-    expect(input.transport).toBe(machine);
+    expect(input.transport).toBe('node_proxy');
   });
 
   it('names nothing from a caller that is not a machine hop', async () => {
@@ -208,7 +207,7 @@ describe('what the remote does with it', () => {
   });
 
   it('falls back to the instance\'s own node when a hub sent nothing usable', async () => {
-    const input = await previewInput({ [PROXY_HUB_NODE_ID_HEADER]: 'x', [PROXY_HUB_NODE_NAME_HEADER]: 'n' }, { machine: 'node_proxy' });
+    const input = await previewInput({ [PROXY_HUB_NODE_ID_HEADER]: 'x', [PROXY_HUB_NODE_NAME_HEADER]: 'n' }, { machine: true });
     expect(input.hubNode).toBeUndefined();
   });
 });

@@ -4,7 +4,7 @@
  * The central proxy strips browser cookies and the (empty) pilot-agent api_token
  * before forwarding through the tunnel. Without an inline auth header on the
  * agent's loopback request, the local Sencho's `authMiddleware` would 401 every
- * proxied call. The agent injects a `pilot_tunnel`-scoped JWT signed by the
+ * proxied call. The agent injects a `node_proxy`-scoped JWT signed by the
  * LOCAL `auth_jwt_secret`, which the loopback `authMiddleware` accepts via the
  * existing scope branch with no special-case bypass.
  *
@@ -43,12 +43,12 @@ describe('PilotAgent loopback auth injection', () => {
     cleanupTestDb(tmpDir);
   });
 
-  it('mints a Bearer header with a pilot_tunnel-scoped JWT signed by the local secret', () => {
+  it('mints a Bearer header with a node_proxy-scoped JWT signed by the local secret', () => {
     const header = mintHeader();
     expect(header).toMatch(/^Bearer /);
     const token = header!.slice('Bearer '.length);
     const decoded = jwt.verify(token, TEST_JWT_SECRET) as { scope?: string; nodeId?: number; exp?: number };
-    expect(decoded.scope).toBe('pilot_tunnel');
+    expect(decoded.scope).toBe('node_proxy');
     expect(typeof decoded.exp).toBe('number');
   });
 

@@ -220,7 +220,7 @@ describe('adding or updating a node credential', () => {
 
   it('rotates a saved credential to another node token', async () => {
     const id = await addNode(`credential-kind-rotate-ok-${++seq}`, 'http://192.168.1.77:1852', nodeTokenCredential);
-    const rotated = jwt.sign({ scope: 'pilot_tunnel', nodeId: id }, TEST_JWT_SECRET, { expiresIn: '10m' });
+    const rotated = jwt.sign({ scope: 'node_proxy', nodeId: id }, TEST_JWT_SECRET, { expiresIn: '10m' });
     const res = await request(app)
       .put(`/api/nodes/${id}`)
       .set(bearer(adminSession))

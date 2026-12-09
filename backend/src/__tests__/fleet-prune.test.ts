@@ -311,7 +311,7 @@ describe('POST /api/fleet/labels/fleet-prune', () => {
       expect(response.body.code).toBe('PRUNE_PLAN_STALE');
       expect(fake.executePrunePlan).not.toHaveBeenCalled();
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/system/prune/plan');
+      expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/system/internal/prune/plan');
     } finally {
       DatabaseService.getInstance().deleteNode(remoteId);
     }

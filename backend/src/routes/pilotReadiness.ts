@@ -26,7 +26,7 @@ import { withTimeout } from '../utils/withTimeout';
  * environment diagnostics route and takes no input but the hub's nonce.
  *
  * Only the hub's own call reaches it: the request must arrive through the
- * Pilot tunnel (the agent re-signs every tunnelled request as `pilot_tunnel`)
+ * Pilot tunnel with a local `node_proxy` credential
  * and carry no forwarded user role, which the hub's proxy adds to every
  * request it relays for a signed-in user. Outside Pilot mode the route does
  * not exist.
@@ -133,7 +133,7 @@ pilotReadinessRouter.get('/readiness', async (req: Request, res: Response): Prom
     res.status(404).json({ error: 'Not found' });
     return;
   }
-  if (req.machineAuthScope !== 'pilot_tunnel' || req.headers[PROXY_ROLE_HEADER] !== undefined) {
+  if (req.machineAuthScope !== 'node_proxy' || !req.hubBackgroundCall || req.headers[PROXY_ROLE_HEADER] !== undefined) {
     res.status(403).json({ error: 'Only the hub can read this agent\'s readiness.', code: 'READINESS_HUB_ONLY' });
     return;
   }

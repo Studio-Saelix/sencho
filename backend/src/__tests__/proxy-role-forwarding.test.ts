@@ -1,12 +1,11 @@
 /**
  * Tests for cross-node RBAC preservation: the forwarding primary asserts the
  * signed-in user's role on PROXY_ROLE_HEADER, and the remote's authMiddleware
- * honors it for node_proxy / pilot_tunnel bearers instead of granting every
+ * honors it for node_proxy bearers instead of granting every
  * proxied request blanket admin.
  *
  * The probe route is `GET /api/users` (admin-only, no Docker dependency). A
- * forwarded non-admin role must be denied there; an absent header (a direct
- * instance-to-instance / background service call) must keep admin.
+ * machine credential is denied there regardless of the forwarded role.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'http';
@@ -71,19 +70,19 @@ const ADMIN_ONLY = '/api/users';
 const READ_ONLY = '/api/stacks';
 
 describe('authMiddleware - forwarded actor role (node_proxy)', () => {
-  it('keeps admin when no role header is present (direct service call)', async () => {
+  it('requires a session on account routes even without a forwarded role', async () => {
     const token = signToken({ scope: 'node_proxy' });
     const res = await request(app).get(ADMIN_ONLY).set('Authorization', `Bearer ${token}`);
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
   });
 
-  it('keeps admin when the forwarded role is admin', async () => {
+  it('requires a session on account routes even for a forwarded admin', async () => {
     const token = signToken({ scope: 'node_proxy' });
     const res = await request(app)
       .get(ADMIN_ONLY)
       .set('Authorization', `Bearer ${token}`)
       .set(PROXY_ROLE_HEADER, 'admin');
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
   });
 
   it('denies an admin-only route when the forwarded role is viewer', async () => {
@@ -119,7 +118,7 @@ describe('authMiddleware - forwarded actor role (node_proxy)', () => {
       .get(ADMIN_ONLY)
       .set('Authorization', `Bearer ${token}`)
       .set(PROXY_ROLE_HEADER, 'viewer');
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(401);
   });
 
   it('still grants a forwarded viewer its legitimate read access', async () => {
@@ -177,7 +176,7 @@ describe('authMiddleware - forwarded actor role (node_proxy)', () => {
         .get(ADMIN_ONLY)
         .set('Authorization', `Bearer ${token}`)
         .set(PROXY_ROLE_HEADER, role);
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(401);
     });
   }
 });

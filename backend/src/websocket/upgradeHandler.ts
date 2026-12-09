@@ -129,7 +129,7 @@ export function relayedActorRole(
   named: string | string[] | undefined,
 ): RelayedActorRole {
   if (principalRole !== undefined) return { ok: true, role: principalRole };
-  if (scope === 'node_proxy' || scope === 'pilot_tunnel') {
+  if (scope === 'node_proxy') {
     if (named === undefined) return { ok: true, role: undefined };
     return isUserRole(named) ? { ok: true, role: named } : { ok: false, status: 401 };
   }
@@ -274,11 +274,11 @@ export function attachUpgrade(
       // do not re-check scope (logs, notifications, host console, etc.) cannot
       // accept them. handleGenericWs used to treat any set scope as "already
       // gated" and skip admin; that path is now deny-by-default too.
-      // pilot_tunnel is intentionally allowed: agent loopback injects it on every
-      // forwarded WS, including /ws container exec.
+      // Pilot loopback forwarding uses a separate local node_proxy credential.
       if (
         decoded.scope === MFA_PENDING_SCOPE
         || decoded.scope === 'pilot_enroll'
+        || decoded.scope === 'pilot_tunnel'
       ) {
         return rejectWith(403, 'Forbidden', 'forbidden');
       }

@@ -380,8 +380,8 @@ describe('what the receiving node accepts', () => {
     expect(hops.filter((h) => h[ROLE] === 'node-admin')).toEqual([]);
   });
 
-  it('keeps a direct background call as it was', async () => {
-    expect((await scan({})).status).toBe(200);
+  it('refuses an unlisted direct machine call without forwarded authority', async () => {
+    expect((await scan({})).status).toBe(403);
   });
 });
 

@@ -262,13 +262,12 @@ describe('Git-managed Blueprint fail-closed gates', () => {
     }
   });
 
-  it.each(['node_proxy', 'pilot_tunnel'] as const)(
-    'honors captureRecovery and git-managed content on apply-local for %s machine auth',
-    async (scope) => {
+  it('honors captureRecovery and git-managed content on apply-local for node_proxy machine auth',
+    async () => {
       const { blueprint, applicationId } = converted();
       const applySpy = vi.spyOn(BlueprintService.prototype, 'applyLocalUnderLock').mockResolvedValue({ ran: true });
       try {
-        const token = jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' });
+        const token = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
         const res = await request(app)
           .post('/api/blueprints/apply-local')
           .set('Authorization', `Bearer ${token}`)

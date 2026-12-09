@@ -16,13 +16,10 @@ import { rejectUpgrade as reject } from './reject';
  * - api_token: only full-admin survives the upstream scope gate for /ws;
  *   observe-only has no WebSocket surface at all
  * - console_session: path + one-time jti consumed upstream
- * - pilot_tunnel: machine credential for agent loopback; no further path gate
- *   (must stay allowed so hub-forwarded /ws still works on pilot agents)
  */
 const GENERIC_WS_ALLOWED_SCOPES = new Set([
   'api_token',
   'console_session',
-  'pilot_tunnel',
 ]);
 
 /**
@@ -73,8 +70,7 @@ export function handleGenericWs(
 
   // Admin enforcement for unscoped session JWTs: DB user must be admin.
   // Scoped JWTs are deny-by-default via GENERIC_WS_ALLOWED_SCOPES (each
-  // allowed scope is reduced earlier in the upgrade pipeline, except
-  // pilot_tunnel which is the loopback machine credential itself).
+  // allowed scope is reduced earlier in the upgrade pipeline).
   if (decoded.scope) {
     if (!GENERIC_WS_ALLOWED_SCOPES.has(decoded.scope)) {
       console.warn('[Exec] Rejected scoped token on /ws:', decoded.scope);
