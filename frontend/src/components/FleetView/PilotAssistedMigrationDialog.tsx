@@ -131,10 +131,10 @@ export function PilotAssistedMigrationDialog({
     const [now, setNow] = useState(() => Date.now());
     const loadSeq = useRef(0);
 
-    const load = useCallback(async () => {
+    const load = useCallback(async (silent = false) => {
         if (nodeId == null) return;
         const started = ++loadSeq.current;
-        setLoading(true);
+        if (!silent) setLoading(true);
         setLoadError(null);
         try {
             const res = await apiFetch(`/nodes/${nodeId}/pilot/migrate`, { localOnly: true });
@@ -144,7 +144,7 @@ export function PilotAssistedMigrationDialog({
         } catch (error) {
             if (started === loadSeq.current) setLoadError((error as Error).message || 'Failed to read migration state');
         } finally {
-            if (started === loadSeq.current) setLoading(false);
+            if (!silent && started === loadSeq.current) setLoading(false);
         }
     }, [nodeId]);
 
@@ -160,7 +160,7 @@ export function PilotAssistedMigrationDialog({
         const tick = setInterval(() => {
             setNow(Date.now());
             const state = status?.migration.state;
-            if (state === 'armed' || state === 'accepted') void load();
+            if (state === 'armed' || state === 'accepted') void load(true);
         }, 3_000);
         return () => clearInterval(tick);
     }, [open, status?.migration.state, load]);
