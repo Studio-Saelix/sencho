@@ -8,6 +8,7 @@ import { getErrorMessage } from '../utils/errors';
 import type { ImagePinKind } from '../helpers/selfUpdateCompose';
 import { parseSelfUpdateUnavailableCode, type SelfUpdateUnavailableCode } from '../helpers/selfUpdateEligibility';
 import { assertSafeOutboundUrl, safeAxiosTransport } from '../utils/outboundTarget';
+import { redactBridgeSecret } from '../utils/safeLog';
 
 const IMAGE_PIN_KINDS: readonly ImagePinKind[] = ['floating', 'semver', 'digest', 'unknown'];
 
@@ -484,7 +485,7 @@ function classifyMetaFetchError(err: unknown, safeUrl: string): RemoteMetaProbe 
   if (code === 'ECONNABORTED') detail = 'timeout';
   else if (code === 'ECONNRESET') detail = 'disconnect';
   else if (code === 'ECONNREFUSED') detail = 'refused';
-  console.warn(`[CapabilityRegistry] Failed to fetch meta from ${safeUrl}:`, getErrorMessage(err, 'unknown'));
+  console.warn(`[CapabilityRegistry] Failed to fetch meta from ${safeUrl}:`, redactBridgeSecret(getErrorMessage(err, 'unknown')));
   return { kind: 'transport_failure', detail };
 }
 
@@ -501,7 +502,10 @@ export async function probeRemoteMeta(
   trustedLoopback = false,
   abortSignal?: AbortSignal,
 ): Promise<RemoteMetaProbe> {
-  const safeUrl = redactUrlCredentials(baseUrl);
+  // A Pilot loopback URL carries this boot's bridge secret as a path segment,
+  // and every log line below echoes the URL. Strip both the userinfo and the
+  // exact secret before any of them runs.
+  const safeUrl = redactBridgeSecret(redactUrlCredentials(baseUrl));
   try {
     if (!trustedLoopback) await assertSafeOutboundUrl(baseUrl);
     const res = await axios.get(`${baseUrl.replace(/\/$/, '')}/api/meta`, {

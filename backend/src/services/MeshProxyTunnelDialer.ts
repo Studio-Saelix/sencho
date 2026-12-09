@@ -269,7 +269,7 @@ export class MeshProxyTunnelDialer extends EventEmitter {
         if (this.stopped) return null;
         const dialStartedAt = Date.now();
         if (isDebugEnabled()) {
-            console.log(`[MeshProxyDialer:diag] dialing node=${nodeId} url=${sanitizeForLog(target.apiUrl)}`.replace(/[\n\r]/g, ''));
+            console.log(`[MeshProxyDialer:diag] dialing node=${nodeId} url=${sanitizeForLog(redactSensitiveText(target.apiUrl))}`.replace(/[\n\r]/g, ''));
         }
 
         // Pass the peer's nodeId in central's namespace as a query param so

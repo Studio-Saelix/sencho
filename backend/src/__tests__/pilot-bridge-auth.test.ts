@@ -14,6 +14,7 @@ import { WebSocket } from 'ws';
 import { decodeJsonFrame, type JsonFrame } from '../pilot/protocol';
 import { PilotTunnelBridge } from '../services/PilotTunnelBridge';
 import { getPilotBridgeSecret } from '../services/pilotBridgeAuth';
+import { errorMessageForLog, redactSensitiveText } from '../utils/safeLog';
 
 function makeMockTunnelWs(): EventEmitter & {
     sent: unknown[];
@@ -214,8 +215,13 @@ describe('PilotTunnelBridge loopback authentication', () => {
             spies.forEach((spy) => spy.mockRestore());
         }
 
+        const loopbackUrl = bridge.getLoopbackUrl();
         expect(process.argv.join(' ')).not.toContain(secret);
         expect(JSON.stringify(process.env)).not.toContain(secret);
         expect(JSON.stringify(logged)).not.toContain(secret);
+        // The routine failure paths echo the loopback URL, not just the refusal
+        // path, so the shared log helpers must remove the secret too.
+        expect(redactSensitiveText(`GET ${loopbackUrl}/api/meta failed`)).not.toContain(secret);
+        expect(errorMessageForLog(new Error(`GET ${loopbackUrl}/api/meta failed`))).not.toContain(secret);
     });
 });

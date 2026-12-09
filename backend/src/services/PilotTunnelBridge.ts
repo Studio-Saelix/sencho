@@ -415,7 +415,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
     private handleLoopbackRequest(req: IncomingMessage, res: ServerResponse): void {
         const path = bridgePathFromRequest(req.url);
         if (path === null) {
-            this.refuseLoopbackRequest(res);
+            this.refuseLoopbackRequest(req, res);
             return;
         }
         if (this.closed || this.tunnelWs.readyState !== WebSocket.OPEN) {
@@ -482,8 +482,13 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
     /**
      * Refuse a loopback request that did not present this boot's bridge
      * secret, before any stream is allocated or frame is sent.
+     *
+     * Resume the request first so a client that keeps sending a body is read
+     * and cannot pin the socket behind an unread stream while the response
+     * closes it.
      */
-    private refuseLoopbackRequest(res: ServerResponse): void {
+    private refuseLoopbackRequest(req: IncomingMessage, res: ServerResponse): void {
+        req.resume();
         res.statusCode = 401;
         res.setHeader('content-type', 'text/plain');
         res.setHeader('connection', 'close');

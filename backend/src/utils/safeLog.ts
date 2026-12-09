@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getErrorMessage } from './errors';
+import { getPilotBridgeSecret } from '../services/pilotBridgeAuth';
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_REGEX = /[\r\n\t\x00-\x1F\x7F]/g;
@@ -38,8 +39,21 @@ function trailingParentheses(value: string): string {
   return ')'.repeat(Math.max(0, value.length - runStart - opens));
 }
 
+/**
+ * Replace this boot's Pilot bridge secret wherever it appears in text. The
+ * secret is a path segment of every Pilot loopback URL, so a routine failure
+ * path that echoes one would otherwise write it to a log or persist it. The
+ * replacement is over the exact value this process generated, not a shape
+ * rule, so text that merely looks similar is untouched.
+ */
+export function redactBridgeSecret(value: unknown): string {
+  const text = typeof value === 'string' ? value : String(value);
+  const secret = getPilotBridgeSecret();
+  return text.includes(secret) ? text.split(secret).join('[redacted]') : text;
+}
+
 export function redactSensitiveText(value: unknown): string {
-  const s = typeof value === 'string' ? value : String(value);
+  const s = redactBridgeSecret(typeof value === 'string' ? value : String(value));
   return s
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/=]+/gi, 'Bearer [redacted]')
     .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic [redacted]')
@@ -302,7 +316,7 @@ const MAX_CAUSE_DEPTH = 3;
 export function errorMessageForLog(error: unknown, options?: { imageRef?: string }): string {
   const message = messageWithCause(error);
   const text = options?.imageRef ? redactImageInText(message, options.imageRef) : message;
-  return sanitizeForLog(redactSensitiveText(text));
+  return sanitizeForLog(redactSensitiveText(redactBridgeSecret(text)));
 }
 
 /** Replace a known image reference and any credential fragment Docker echoes after rewriting it. */

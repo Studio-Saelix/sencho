@@ -9,6 +9,12 @@ import crypto from 'crypto';
  * process and shared only in memory: the bridge requires it, and the hub's
  * outbound code receives it in the loopback base URL. It is never written to
  * disk, the environment, a command line, or a log.
+ *
+ * One secret covers every Pilot bridge in this process. A bridge is only
+ * reachable from the hub's own outbound code, so a per-bridge value would add
+ * rotation and lookup without changing who can present it. This process is the
+ * only holder, and a restart, the "per boot" boundary, replaces it for all
+ * bridges at once.
  */
 let bridgeSecret: string | undefined;
 
@@ -34,6 +40,10 @@ export function bridgePathFromRequest(rawUrl: string | undefined): string | null
     const nextSlash = path.indexOf('/', 1);
     const presented = path.slice(1, nextSlash === -1 ? path.length : nextSlash);
     if (!matchesBridgeSecret(presented)) return null;
+    // The rest is returned verbatim. A caller that joins its base URL with a
+    // path that already starts with `/` produces `/<secret>//api/...`; the
+    // bridge keeps that spelling rather than normalizing it, because slice 2's
+    // request binding compares the forwarded path byte for byte.
     return (nextSlash === -1 ? '/' : path.slice(nextSlash)) + query;
 }
 

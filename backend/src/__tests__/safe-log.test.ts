@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { errorMessageForLog, redactImageForDisplay, redactImageReference, redactSensitiveText } from '../utils/safeLog';
+import {
+  errorMessageForLog,
+  redactBridgeSecret,
+  redactImageForDisplay,
+  redactImageReference,
+  redactSensitiveText,
+} from '../utils/safeLog';
+import { getPilotBridgeSecret } from '../services/pilotBridgeAuth';
 
 describe('redactSensitiveText', () => {
   it('redacts credentials from durable log text', () => {
@@ -1135,5 +1142,31 @@ describe('errorMessageForLog', () => {
 
     expect(text).not.toContain('cD+eF9xyz=');
     expect(text).toContain(`[redacted]@registry.example.com/app:latest@${digest}`);
+  });
+});
+
+describe('redactBridgeSecret', () => {
+  it('replaces the exact bridge secret in a loopback URL', () => {
+    const secret = getPilotBridgeSecret();
+    const text = redactSensitiveText(`GET http://127.0.0.1:41234/${secret}/api/meta failed`);
+
+    expect(text).toBe('GET http://127.0.0.1:41234/[redacted]/api/meta failed');
+    expect(text).not.toContain(secret);
+  });
+
+  it('redacts the bridge secret through errorMessageForLog', () => {
+    const secret = getPilotBridgeSecret();
+    const text = errorMessageForLog(new Error(`request to http://127.0.0.1:41234/${secret}/api/meta failed`));
+
+    expect(text).toBe('request to http://127.0.0.1:41234/[redacted]/api/meta failed');
+    expect(text).not.toContain(secret);
+  });
+
+  it('replaces only the value this process generated, not every long hex run', () => {
+    const secret = getPilotBridgeSecret();
+    const lookalike = '0123456789abcdef'.repeat(4);
+
+    expect(redactBridgeSecret(`a ${secret} b`)).toBe('a [redacted] b');
+    expect(redactBridgeSecret(lookalike)).toBe(lookalike);
   });
 });
