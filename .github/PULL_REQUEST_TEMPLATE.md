@@ -38,6 +38,8 @@ None, because
 
 <!-- What could break, for whom, and how to back it out. Name the riskiest part. Cover saved data or settings, older clients or nodes, other platforms, and mixed-version operation. -->
 
+**Mixed-version behaviour:** does this change affect a control instance and a remote node on different versions, in either upgrade order? If yes, state what each side does; if not, say `does not apply`.
+
 **Level:** <!-- Low, Medium, High -->
 
 ## Checklist
