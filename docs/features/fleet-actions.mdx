@@ -140,6 +140,8 @@ Scope is a segmented control with two options:
 - **Managed only** (default). Sencho looks up the stacks it knows about on the node, then prunes only resources owned by those stacks. Active containers and resources placed by other tools are untouched. For images, that includes free previous tags that still share a repository with a stack container Sencho manages.
 - **All unused**. Sencho applies the target-specific Docker prune eligibility rules to each selected resource type. Any selected image, volume, or network not currently in use is deleted, including resources from workloads Sencho does not manage. The button changes to **Prune all** and the helper text says that unmanaged resources are included.
 
+**Managed only** needs every stack on every reachable node to be readable. If one is not, the sheet reads **Plan unavailable** and no node prunes. The amount on the Actions list row also leaves that node out. **All unused** still builds a plan from the stacks it can read. Belonging to an unreadable stack does not protect a resource there, and the plan can list it as **UNMANAGED**. Review the plan before you click **Prune all**.
+
 ### Review the itemized plan
 
 The **Plan** section leads with one line, such as `4.8 GB to reclaim` with the number of items and nodes. Volumes and networks report no size, so a plan of only those leads with the item count (`2 items to reclaim`). **Per-node plan** opens one row per reachable node, grouped into Images, Volumes, and Networks. When only one node is reachable its row opens straight to its items and does not repeat the total; with several reachable nodes each stays collapsed with its own total until you open it. Candidate rows show the stable ID, display name, reclaimable size when Docker provides one, why the resource is unused, managed or unmanaged ownership, and the associated stack when it can be resolved. Images also show available digest and creation details; volumes show their driver; networks show driver and scope. Only Compose ownership labels are shown, not arbitrary Docker labels.
@@ -248,6 +250,9 @@ Open **Reclaim disk space** with **Images** selected and **Managed only** scope.
   </Accordion>
   <Accordion title="Stop stacks by label or Label stacks timed out on one remote node">
     Each remote node call carries a 60-second timeout. A remote with many stacks or a slow Docker daemon can outlast that budget. Check the affected remote's logs; the action usually completed on the remote even though the control instance stopped waiting. Re-running is safe for Stop: stacks that are already stopped return the per-stack error *No containers found for this stack* and do not toggle anything else.
+  </Accordion>
+  <Accordion title="Reclaim disk space says the plan did not cover every reachable node">
+    At least one reachable node could not build its plan. With **Managed only**, a stack that cannot be read is one cause. The sheet does not name it: switch to each node, open **Resources**, and choose **Prune unused** on the Images tab. The preview names the stack on the affected node; close it without confirming. Fix the stack, then click **Rebuild**. See [A managed prune is refused because a stack cannot be read](/operations/troubleshooting#a-managed-prune-is-refused-because-a-stack-cannot-be-read).
   </Accordion>
   <Accordion title="Prune across fleet reports 'A prune is already running on this node'">
     The per-node prune lock is held while the first prune is in flight. Wait for the first run to finish, then re-run. The lock is released automatically when the first run exits.

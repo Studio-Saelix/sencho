@@ -38,6 +38,8 @@ Every cleanup action opens an itemized preview before anything is removed.
 
 The preview for **Prune unused**, **Prune unused networks**, and **Prune stopped containers** has a scope switch. **Sencho-managed** is the default and leaves external Docker projects alone. **All Docker** also removes unused resources that belong to other Compose projects sharing the daemon, so use it carefully. Switching the scope rebuilds the list for that scope. **Reclaim** always covers the whole node.
 
+A **Sencho-managed** prune needs to read every stack on the node, because stack ownership decides what it may remove. If one stack cannot be read, the preview shows an error naming it and confirm stays disabled. **All Docker** and **Reclaim** do not depend on ownership and still run. Belonging to the unreadable stack does not protect a resource there. If that stack is down, its volumes and images can count as unused, so check the preview before you confirm. See [A managed prune is refused because a stack cannot be read](/operations/troubleshooting#a-managed-prune-is-refused-because-a-stack-cannot-be-read).
+
 Managed image prune is broader than the **Managed** figure in the masthead: after a stack update leaves an older tag unused, that free image can appear in the managed prune plan when a running stack container still uses the same image repository. Images labeled for Compose projects Sencho does not manage stay out of managed prune (use **All Docker** for a full host reclaim). Untagged dangling layers have no repository to match and usually require **All Docker**.
 
 The preview lists the exact items that will be removed (capped with an "and N more" note when the list is long), and confirm stays disabled until the plan is ready. The confirm action is bound to that plan: if the daemon state changes before you confirm, Sencho refreshes the plan instead of deleting a different set. While the operation runs, the confirm button shows its progress; on completion a notification reports success, a partial failure, or an error, including how much space was reclaimed.
@@ -165,6 +167,9 @@ Lists the recovery generations the node is holding, with a search box, a **Curre
   </Accordion>
   <Accordion title="The masthead says Disk usage unknown">
     The node did not return its disk usage, so Sencho does not claim the node is tidy. Click **Retry disk usage** in the tab strip, which also retries any tab that failed to load. If it keeps failing, check that the node is reachable and that its Docker daemon is running; the tables below load from a separate request and may still be available.
+  </Accordion>
+  <Accordion title="A prune preview says stack ownership cannot be established">
+    A **Sencho-managed** prune stops when a stack on the node cannot be read, and the error names the stack. Fix that stack, then reopen the preview. To free space before then, switch the scope to **All Docker** and review the list. See [A managed prune is refused because a stack cannot be read](/operations/troubleshooting#a-managed-prune-is-refused-because-a-stack-cannot-be-read).
   </Accordion>
   <Accordion title="A prune plan lists several tags for one image">
     Unused images often carry more than one name, such as a version tag and `latest`. Sencho includes every reviewed tag in the prune confirmation. Confirming removes those tags one by one, and Docker deletes the image once no names remain.
