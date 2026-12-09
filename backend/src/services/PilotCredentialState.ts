@@ -48,12 +48,13 @@ export function generationPrefix(tokenHash: string | null | undefined): string |
  * Order matters:
  *   1. A current generation the hub verified is either connected (verified)
  *      or was connected and is not now (offline).
- *   2. An unused enrollment row means an operator has minted a token and the
- *      node has not applied it yet: pending, even if an older credential was
- *      refused in the meantime.
+ *   2. An operator-minted enrollment that has not been verified is pending,
+ *      whether its token is still unused or the node already consumed it and
+ *      has not completed the tunnel handshake.
  *   3. A refusal newer than the last verification is failed, except a refused
  *      legacy credential, which keeps its own name.
- *   4. A used enrollment row with no verification is the pre-migration state.
+ *   4. A used enrollment row that predates this tracking is the pre-migration
+ *      state.
  */
 export function derivePilotCredential(
   node: Pick<Node, 'type' | 'mode' | 'pilot_credential_verified_at' | 'pilot_credential_generation' | 'pilot_reenrollment_requested_at' | 'pilot_last_seen' | 'pilot_agent_version'>,
