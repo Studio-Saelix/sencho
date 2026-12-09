@@ -128,7 +128,7 @@ beforeAll(async () => {
   olderBuild = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (req.url?.startsWith('/api/meta')) {
-      res.end(JSON.stringify({ version: '0.98.4', capabilities: ['cross-node-rbac', 'scoped-stack-auth-evidence'] }));
+      res.end(JSON.stringify({ version: '0.98.4', capabilities: ['cross-node-rbac', 'scoped-stack-auth-evidence', 'operator-sessions-v1'] }));
       return;
     }
     olderRequests.push(`${req.method} ${req.url}`);

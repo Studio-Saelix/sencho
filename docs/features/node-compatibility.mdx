@@ -130,6 +130,7 @@ Every Sencho release ships with a static list of capabilities. The current list 
 | `socket-inventory-v1` | Read-only Docker socket access inventory for the node |
 | `sealed-secret-delivery-v1` | Sealed delivery of a long-lived secret from the control instance to the node |
 | `image-pin-refresh-v1` | Re-reading the node's own Compose image pin on request, so a Recheck refreshes it without a restart |
+| `operator-sessions-v1` | A node that requires a signed-in user session for node-local settings writes, users, maintenance mutations, diagnostics and environment |
 
 <Note>
   `vulnerability-scanning` is advertised only when the Trivy binary is present on the node. If a node has no scanner installed, it omits this capability and the scanning UI is replaced by a lock card whose body reads "Install a scanner from the Scanner setup tab." instead of the generic upgrade message.
