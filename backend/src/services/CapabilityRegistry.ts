@@ -114,6 +114,10 @@ export const CAPABILITIES = [
   // user session. A hub forwards its own machine credential, so it refuses
   // those routes to a node that does not advertise this flag.
   'operator-sessions-v1',
+  // A node that verifies hub-delegated operator assertions from a pinned
+  // Ed25519 key. A hub refuses to mint for a node without it, so that node keeps
+  // its own version's restriction instead of acting on a forwarded role header.
+  'operator-assertion-v1',
 ] as const;
 
 /**
@@ -382,6 +386,13 @@ export interface RemoteMeta {
    * Reapply leaves the process running, so this is what changes on success.
    */
   endpointProviderCompletedAt?: number | null;
+  /**
+   * The node's own per-installation identity, returned by `/api/meta` so a hub
+   * can bind it at registration. Opaque and not a credential: an assertion's
+   * audience is public to anyone who can read the node's meta, and the
+   * signature is what authorizes. Absent on a node without the feature.
+   */
+  operatorInstallationId?: string | null;
 }
 
 export type RemoteMetaTransportFailure =
@@ -454,7 +465,13 @@ export const OFFLINE_META: RemoteMeta = {
   updateBlocked: false,
   imageChannel: null,
   selfUpdateUnavailable: null,
+  operatorInstallationId: null,
 };
+
+/** A bounded, opaque installation identity. Anything else is treated as absent. */
+function isValidInstallationId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(value);
+}
 
 function parseImageChannel(value: unknown): RemoteMeta['imageChannel'] {
   if (value === 'community' || value === 'hardened' || value === 'unknown') return value;
@@ -514,6 +531,7 @@ export async function probeRemoteMeta(
   apiToken: string,
   trustedLoopback = false,
   abortSignal?: AbortSignal,
+  timeoutMs = 5000,
 ): Promise<RemoteMetaProbe> {
   // A Pilot loopback URL carries this boot's bridge secret as a path segment,
   // and every log line below echoes the URL. Strip both the userinfo and the
@@ -524,7 +542,7 @@ export async function probeRemoteMeta(
     const res = await axios.get(`${baseUrl.replace(/\/$/, '')}/api/meta`, {
       ...safeAxiosTransport(trustedLoopback),
       headers: apiToken ? { Authorization: `Bearer ${apiToken}` } : {},
-      timeout: 5000,
+      timeout: timeoutMs,
       signal: abortSignal,
     });
     // A 2xx body that is not a JSON object with a genuine capabilities array is
@@ -553,6 +571,9 @@ export async function probeRemoteMeta(
       endpointProviderPending: res.data.endpointProviderPending === true,
       endpointProviderCompletedAt: typeof res.data.endpointProviderCompletedAt === 'number'
         ? res.data.endpointProviderCompletedAt
+        : null,
+      operatorInstallationId: isValidInstallationId(res.data.operatorInstallationId)
+        ? res.data.operatorInstallationId
         : null,
     };
     if (isDebugEnabled()) {

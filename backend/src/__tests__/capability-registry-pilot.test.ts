@@ -75,6 +75,7 @@ describe('fetchRemoteMeta Authorization header', () => {
       imagePinKind: null,
       updateBlocked: false, imageChannel: null,
       selfUpdateUnavailable: null,
+      operatorInstallationId: null,
     });
   });
 });

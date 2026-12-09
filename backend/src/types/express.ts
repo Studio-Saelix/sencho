@@ -37,6 +37,25 @@ declare global {
       /** Verified JWT scope for machine credentials (`node_proxy` / `pilot_tunnel`). */
       machineAuthScope?: 'node_proxy' | 'pilot_tunnel';
       /**
+       * Which credential authenticated this request. Set by authMiddleware.
+       * Minting an operator assertion requires a cookie session specifically, so
+       * a bearer user session cannot be mistaken for one.
+       */
+      authKind?: 'session-cookie' | 'session-bearer' | 'api-token' | 'machine' | 'mfa-pending';
+      /** The verified hub operator identity. Set only from a validated assertion. */
+      operatorPrincipal?: import('../services/operatorAssertion/types').HubOperatorIdentity;
+      /** The signed correlation id of the assertion this hop carried or minted. */
+      operatorCorrelationId?: string;
+      /** The signed idempotency key of the assertion this hop carried or minted. */
+      operatorIdempotencyKey?: string | null;
+      /** The signed body binding (`sha256` digest or `channel`) for the idempotency scope. */
+      operatorIdempotencyDigest?: string | null;
+      /**
+       * Hub-side: the target supports assertions and the credential predicate
+       * passed, so `prepareHopHeaders` may mint. Set after the capability probe.
+       */
+      proxyOperatorAssertion?: boolean;
+      /**
        * True only under machine auth when no forwarded role header arrived:
        * the hub's own background call, never a user request it proxied.
        */

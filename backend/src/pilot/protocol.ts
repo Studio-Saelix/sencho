@@ -192,7 +192,7 @@ export interface WsCloseFrame {
 
 export interface ControlFrame {
     t: 'ctrl';
-    op: 'enroll_ack' | 'node_info' | 'ping' | 'pong';
+    op: 'enroll_ack' | 'node_info' | 'operator_keyring' | 'operator_handshake' | 'ping' | 'pong';
     payload?: Record<string, unknown>;
 }
 

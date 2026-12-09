@@ -225,7 +225,8 @@
               "operations/troubleshooting",
               "operations/verifying-images",
               "operations/trivy-setup",
-              "operations/two-factor-admin"
+              "operations/two-factor-admin",
+              "operations/operator-administration"
             ]
           },
           {

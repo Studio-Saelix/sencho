@@ -19,6 +19,8 @@ import {
   noteMigrationVerified,
   noteUnverifiableLegacyCredential,
 } from '../services/PilotMigrationService';
+import { buildOperatorKeyringFrame, buildOperatorHandshakeFrame } from '../services/operatorAssertion/distribution';
+import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 
 /** Diagnostic reject reason for Pilot agents (never required for enroll fallback). */
 type PilotRejectReason =
@@ -28,6 +30,7 @@ type PilotRejectReason =
   | 'bad_node'
   | 'unknown_node'
   | 'enrollment_used'
+  | 'identity_conflict'
   | 'server_error';
 
 function firstHeader(value: string | string[] | undefined): string | undefined {
@@ -137,6 +140,32 @@ export async function handlePilotTunnel(
   const agentVersion = firstHeader(req.headers['x-sencho-agent-version']) ?? null;
   const peerAddress = (req.socket as { remoteAddress?: string } | undefined)?.remoteAddress ?? null;
 
+  // The node presents its per-installation identity on every authenticated
+  // connect. The first presentation binds it; a later value that differs stops
+  // minting until an operator confirms a re-bind, and an identity already bound
+  // to another node is refused as a clone.
+  const presentedIdentity = firstHeader(req.headers['x-sencho-installation-id'])?.trim();
+  if (presentedIdentity !== undefined && presentedIdentity !== '') {
+    if (!/^[A-Za-z0-9-]{8,128}$/.test(presentedIdentity)) {
+      return rejectPilot(socket, 400, 'Bad installation identity', 'identity_conflict');
+    }
+    const binding = db.bindNodeOperatorIdentity(decoded.nodeId, presentedIdentity);
+    if (!binding.ok) {
+      if (binding.reason === 'already_bound') {
+        // A changed identity is recorded as pending and never auto-bound. The
+        // stored binding stays visible, minting is stopped while the pending
+        // value exists, and a reconnect cannot walk it in: only the refresh
+        // route's explicit confirmation can.
+        const pending = db.recordNodeOperatorIdentityPending(decoded.nodeId, presentedIdentity);
+        if (!pending.ok) {
+          return rejectPilot(socket, 409, 'Installation identity conflict', 'identity_conflict');
+        }
+        console.warn('[Pilot] A node presented a different installation identity; operator minting is stopped until it is confirmed.');
+      }
+      return rejectPilot(socket, 409, 'Installation identity conflict', 'identity_conflict');
+    }
+  }
+
   // The enrollment hash is a random, per-enrollment generation already stored
   // for this node. Replacing or deleting that row revokes reconnect tokens.
   let mintedTunnelToken: string | null = null;
@@ -149,9 +178,11 @@ export async function handlePilotTunnel(
     const legacyShape = decoded.aud !== 'pilot-tunnel' || typeof decoded.enrollmentGeneration !== 'string';
     if (legacyShape) {
       // Workflow A, placed deliberately after the node and mode checks and
-      // before the 0.98.6 purpose check. Only an armed node reaches the claim,
-      // the window and the one-handshake rule are enforced in the database, and
-      // every other node keeps refusing legacy credentials below.
+      // after the installation-identity bind above, so a changed identity
+      // stops with 409 before the claim or its one-use window is touched. Only
+      // an armed node reaches the claim, the window and the one-handshake rule
+      // are enforced in the database, and every other node keeps refusing
+      // legacy credentials below.
       enforceExpiredPilotMigrations();
       const claim = claimLegacyHandshake({
         nodeId: decoded.nodeId,
@@ -177,6 +208,7 @@ export async function handlePilotTunnel(
       verifiedGeneration = enrollment.token_hash;
     }
   }
+
   if (decoded.scope === 'pilot_enroll') {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const row = db.consumePilotEnrollment(tokenHash);
@@ -231,6 +263,22 @@ export async function handlePilotTunnel(
         // credential; only that reconnect can prove the migration worked.
         try { ws.close(PilotCloseCode.MigrationAccepted, 'credential migration accepted'); } catch { /* ignore */ }
         return;
+      }
+      // Deliver the hub keyring over the authenticated tunnel, then prove
+      // possession of the active key with a fresh nonce. An enrolled node
+      // verifies the keyring against its pinned key and the handshake against
+      // the key it just installed; a node with no pins installs on first use
+      // only over a confidential transport. The keyring frame is skipped when
+      // the node already reports the active key id.
+      if (firstHeader(req.headers['x-sencho-supports-operator-assertion']) === '1') {
+        const reportedKids = (firstHeader(req.headers['x-sencho-keyring-kids']) ?? '')
+          .split(',')
+          .map((kid) => kid.trim())
+          .filter(Boolean);
+        if (!reportedKids.includes(HubOperatorKeyService.getInstance().getActiveKeyId())) {
+          ws.send(encodePilotJsonFrame(buildOperatorKeyringFrame()));
+        }
+        ws.send(encodePilotJsonFrame(buildOperatorHandshakeFrame()));
       }
     } catch {
       if (migrationDelivery) noteMigrationDeliveryFailed(decoded.nodeId!);

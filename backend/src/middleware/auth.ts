@@ -40,6 +40,7 @@ import {
 import { getCookieOptions } from '../helpers/cookies';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed, type ApiTokenValidation } from '../utils/apiTokenAuth';
+import { readOperatorAssertionHeader, verifyInboundOperatorAssertion } from '../services/operatorAssertion/verify';
 
 /** Whether this instance answers for the node itself rather than forwarding to it. */
 function isServedLocally(nodeId: number): boolean {
@@ -55,14 +56,68 @@ function isServedLocally(nodeId: number): boolean {
  * token is preferred over cookie so node-to-node proxy calls aren't shadowed
  * by a stale cross-instance cookie.
  */
+
+/**
+ * Record a refused operator assertion on the node. The request never reaches the
+ * route or the ordinary audit middleware, so this is the only row an attempted
+ * administration leaves. The token and the untrusted header are never stored;
+ * only a bounded reason is.
+ */
+function auditRefusedAssertion(req: Request, status: number, reason: string): void {
+  try {
+    DatabaseService.getInstance().insertAuditLog({
+      timestamp: Date.now(),
+      username: 'operator-assertion',
+      method: req.method,
+      path: `/api${req.path}`,
+      status_code: status,
+      node_id: req.nodeId > 0 ? req.nodeId : null,
+      ip_address: req.ip || '',
+      summary: `Refused operator assertion: ${reason}`,
+    });
+  } catch (err) {
+    console.error('[Auth] Failed to audit a refused operator assertion:', getErrorMessage(err, 'unknown'));
+  }
+}
+
 export const authMiddleware: RequestHandler = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  // authGate already authenticated this request; a router that also mounts
+  // authMiddleware would otherwise verify the same assertion twice and consume
+  // its jti on the second pass. The principal is only set after full
+  // verification, so trusting it here trusts exactly what the first pass proved.
+  if (req.operatorPrincipal) {
+    next();
+    return;
+  }
+
   const cookieToken = req.cookies[COOKIE_NAME];
   const bearerToken = req.headers.authorization?.startsWith('Bearer ')
     ? req.headers.authorization.slice(7)
     : null;
   const token = bearerToken || cookieToken;
 
+  // The assertion never authenticates on its own. An invalid shape is refused
+  // here, and a well-formed one is only considered on the machine-credential
+  // branch below; every other credential kind is a 403 below.
+  const assertionHeader = readOperatorAssertionHeader(req);
+  if (assertionHeader.kind === 'invalid') {
+    auditRefusedAssertion(req, 403, 'invalid-header');
+    res.status(403).json({ error: 'Invalid operator assertion header', code: 'OPERATOR_ASSERTION_REJECTED' });
+    return;
+  }
+  const carriesAssertion = assertionHeader.kind === 'present';
+
+  // The presence of the assertion header selects this refusal path. It cannot
+  // select a less-protective path: a request without the header is handled by
+  // the credential checks below, and one with it is refused unless it later
+  // satisfies the node-credential branch and full verification.
+  // codeql[js/user-controlled-bypass]
   if (!token) {
+    if (carriesAssertion) {
+      auditRefusedAssertion(req, 403, 'no-credential');
+      res.status(403).json({ error: 'Operator assertion requires this node\'s node credential', code: 'OPERATOR_ASSERTION_REJECTED' });
+      return;
+    }
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
@@ -73,6 +128,14 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     // node_proxy. validateApiToken rejects malformed/typoed
     // keys (prefix, length, checksum) without touching SQLite.
     if (looksLikeApiToken(token)) {
+      // An opaque token cannot be upgraded to operator authority, and an
+      // assertion presented beside one is refused rather than ignored.
+      if (carriesAssertion) {
+        auditRefusedAssertion(req, 403, 'api-token');
+        res.status(403).json({ error: 'An operator assertion cannot be presented with an API token', code: 'OPERATOR_ASSERTION_REJECTED' });
+        return;
+      }
+      req.authKind = 'api-token';
       // The rate limiter's key generator runs before this middleware and, for
       // this same bearer, memoizes the validated row on req._apiToken. Reuse it
       // when present so the token costs one DB lookup per request, not two;
@@ -115,6 +178,11 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     // other route must reject it so no privileged action is reachable before
     // the second factor clears.
     if (decoded.scope === MFA_PENDING_SCOPE) {
+      if (carriesAssertion) {
+        auditRefusedAssertion(req, 403, 'pending-session');
+        res.status(403).json({ error: 'An operator assertion cannot be presented with a pending session', code: 'OPERATOR_ASSERTION_REJECTED' });
+        return;
+      }
       const allowedPath = req.path === '/api/auth/login/mfa' || req.path === '/api/auth/logout';
       if (!allowedPath) {
         res.status(403).json({ error: 'Two-factor authentication required', code: 'MFA_PENDING' });
@@ -126,6 +194,18 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       return;
     }
 
+    // An assertion authorises a hub operator only on the node-credential
+    // branch. Any other credential kind carrying one is refused here, before
+    // that credential's own handling, and never falls through to a session.
+    if (carriesAssertion && decoded.scope !== 'node_proxy') {
+      auditRefusedAssertion(req, 403, 'wrong-credential-kind');
+      res.status(403).json({
+        error: 'An operator assertion requires this node\'s node credential',
+        code: 'OPERATOR_ASSERTION_REJECTED',
+      });
+      return;
+    }
+
     // Tunnel credentials have exactly one consumer, the Pilot upgrade handler.
     // Reject legacy tunnel tokens too, even if they also name a real user.
     if (decoded.scope === 'pilot_tunnel' || decoded.scope === 'pilot_enroll' || decoded.aud === 'pilot-tunnel') {
@@ -134,6 +214,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     }
 
     if (decoded.scope === 'node_proxy') {
+      req.authKind = 'machine';
       const { role: forwardedRole, carriesNodeEvidence } =
         splitProxyRoleHeader(req.headers[PROXY_ROLE_HEADER] as string | undefined);
       const background = forwardedRole === undefined && isHubBackgroundRoute(req);
@@ -192,6 +273,36 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
         if (actions) req.scopedNodeEvidence = new Set(actions);
       }
 
+      // The assertion header is the value under test; the branch it selects is
+      // the only one that calls verification, and a request without it is
+      // authorised by the node credential alone. There is no user-controlled
+      // path to a weaker check.
+      // codeql[js/user-controlled-bypass]
+      if (carriesAssertion) {
+        // The assertion is considered only on this machine-credential branch.
+        // A browser cookie beside it means the request carries two credential
+        // kinds, which the design refuses rather than choosing between them.
+        if (req.cookies[COOKIE_NAME]) {
+          auditRefusedAssertion(req, 403, 'user-cookie');
+          res.status(403).json({ error: 'An operator assertion cannot be presented with a user cookie', code: 'OPERATOR_ASSERTION_REJECTED' });
+          return;
+        }
+        const outcome = verifyInboundOperatorAssertion(req, assertionHeader.token);
+        if (!outcome.ok) {
+          auditRefusedAssertion(req, outcome.status, `verification:${outcome.reason}`);
+          res.status(outcome.status).json({
+            error: outcome.status === 503
+              ? 'Operator assertion admission is temporarily unavailable'
+              : 'Operator assertion rejected',
+            // A key id the node has not pinned is the rotation-gap case, named
+            // so an operator can tell it apart from a malformed or replayed
+            // assertion. Neither code changes the 403, and neither falls back.
+            code: outcome.reason === 'unknown_key' ? 'OPERATOR_KEY_NOT_PINNED' : outcome.code,
+          });
+          return;
+        }
+      }
+
       next();
       return;
     }
@@ -201,6 +312,19 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     // the session's own role there would let it act with more than the role that
     // was forwarded. A request that names a node is still being handled by its
     // own hub, which resolves and overwrites those headers before forwarding it.
+    //
+    // An assertion is refused on this branch: it authorises a hub operator only
+    // when the request already authenticated with the node's machine
+    // credential. There is no fallback from a rejected assertion to a session.
+    if (carriesAssertion) {
+      res.status(403).json({
+        error: 'An operator assertion requires this node\'s node credential',
+        code: 'OPERATOR_ASSERTION_REJECTED',
+      });
+      return;
+    }
+    req.authKind = bearerToken ? 'session-bearer' : 'session-cookie';
+
     const namesNode = req.headers['x-node-id'] !== undefined || req.query?.nodeId !== undefined;
     if (
       bearerToken !== null

@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction, ErrorRequestHandler } from 'express';
 import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
+import { redactOperatorProtocolText } from '../services/operatorAssertion/audit';
 
 /** What a body-parser error whose message can quote the request body is answered with. */
 const BODY_FAILURE_MESSAGES: Record<string, string> = {
@@ -34,8 +35,8 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, _req: Request, r
   const logged = bodyParseFailure
     ? 'request body could not be parsed'
     : status >= 500 && err instanceof Error && err.stack
-      ? sanitizeForLog(redactSensitiveText(err.stack))
-      : errorMessageForLog(err);
+      ? sanitizeForLog(redactOperatorProtocolText(redactSensitiveText(err.stack)))
+      : redactOperatorProtocolText(errorMessageForLog(err));
   console.error('[Error]', logged, `type=${sanitizeForLog(e.type ?? 'unknown')}`, `status=${status}`);
   if (res.headersSent) {
     next(err);
@@ -46,6 +47,6 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, _req: Request, r
   // never its message (a JSON parse message quotes a slice of the body: a pasted token, a password).
   // Other `entity.*` errors, such as a body that is too large, keep their own message.
   const fixed = bodyParseFailure ? BODY_FAILURE_MESSAGES[e.type as string] : undefined;
-  const message = fixed ?? (expose ? getErrorMessage(err, 'Request failed') : 'Internal server error');
+  const message = redactOperatorProtocolText(fixed ?? (expose ? getErrorMessage(err, 'Request failed') : 'Internal server error'));
   res.status(status).json({ error: message });
 };

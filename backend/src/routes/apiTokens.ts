@@ -1,4 +1,4 @@
-import { requireUserSession } from '../middleware/tierGates';
+import { requireLocalUserSession } from '../middleware/tierGates';
 import { Router, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { API_TOKEN_SCOPES, DatabaseService, type ApiTokenScope } from '../services/DatabaseService';
@@ -17,7 +17,7 @@ export const apiTokensRouter = Router();
 
 apiTokensRouter.post('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, API_TOKEN_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:tokens')) return;
   try {
     const { name, scope, expires_in } = req.body;
@@ -88,7 +88,7 @@ apiTokensRouter.post('/', authMiddleware, async (req: Request, res: Response): P
 
 apiTokensRouter.get('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, API_TOKEN_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:tokens')) return;
   try {
     const user = DatabaseService.getInstance().getUserByUsername(req.user!.username);
@@ -105,7 +105,7 @@ apiTokensRouter.get('/', authMiddleware, async (req: Request, res: Response): Pr
 
 apiTokensRouter.delete('/:id', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, API_TOKEN_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   if (!requirePermission(req, res, 'system:tokens')) return;
   try {
     const id = parseIntParam(req, res, 'id', 'token ID');

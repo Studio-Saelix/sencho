@@ -215,7 +215,10 @@ export async function probeRemoteCapability(
  * probes share an answer only when their targets are identical.
  */
 export function probeTargetCapability(target: ProxyTarget, capability: string): Promise<RemoteCapabilityProbe> {
-  const key = JSON.stringify([capability, target.apiUrl, target.apiToken, target.trustedLoopback]);
+  // /api/meta is public, so the capability answer does not depend on the node
+  // credential. Leaving the raw token out of the cache key keeps it out of an
+  // in-memory map without changing the answer.
+  const key = JSON.stringify([capability, target.apiUrl, target.trustedLoopback]);
   return shareProbe(key, () => classifyProbe(
     'hop target', capability, () => probeRemoteMeta(target.apiUrl, target.apiToken, target.trustedLoopback),
   ));

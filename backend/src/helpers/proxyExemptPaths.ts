@@ -33,6 +33,9 @@ export const PROXY_EXEMPT_PREFIXES: readonly string[] = [
   // instead of resolving it to that remote node.
   '/api/sealed-secrets',
   ...LOCAL_INSTANCE_PREFIXES,
+  // Hub operator trust pins are installed on the node by its local administrator.
+  // Never forwarded, never accepted from a remote node id.
+  '/api/operator-trust',
 ];
 
 /**
@@ -130,6 +133,7 @@ export const HUB_ONLY_PREFIXES: readonly string[] = [
   '/api/cloud-backup/',
   '/api/nodes/bootstrap/',
   '/api/public-exposure/',
+  '/api/operator-trust/',
 ];
 
 /** Returns true when the path is hub-only and must not be proxied to a remote node. */

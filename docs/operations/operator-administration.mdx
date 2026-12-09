@@ -1,0 +1,53 @@
+---
+title: "Operator administration of remote nodes"
+description: "How a hub administrator acts as themselves on a Pilot or proxy node, and how each node confirms the hub key."
+---
+
+Sencho lets a signed-in hub administrator act on a remote node as themselves, with the role their hub account actually has. The hub signs a short-lived assertion for each request, and the node verifies it against a hub key it has already pinned. The node credential alone never becomes a person.
+
+## Pilot nodes
+
+A Pilot receives the hub public key in its enrollment payload, before its first connection, so there is no local step. The agent verifies the keyring over the authenticated tunnel and verifies a fresh handshake proof from the hub on every connect.
+
+If a Pilot reports a different installation identity, the hub records it as pending and **stops minting** for that node. A reconnect cannot rebind it. Review the pending value and confirm it on the hub:
+
+```http
+GET /api/nodes/{id}/operator-identity
+POST /api/nodes/{id}/operator-identity/refresh
+Content-Type: application/json
+
+{ "confirm": true, "installationId": "<the pending value>" }
+```
+
+The refresh route is a local-administrator action on the hub. It takes the recorded value, never a fresh probe, as confirmation.
+
+## Proxy nodes
+
+A proxy node has no tunnel, so two confirmations are needed.
+
+1. **Pin the hub key on the proxy node.** On the hub, read the active public key and fingerprint with `GET /api/operator-trust/hub-key` (also shown in the node dialog). On the proxy node, sign in locally and compare the fingerprint before posting it:
+
+   ```http
+   POST /api/operator-trust/trusted-hubs
+   Content-Type: application/json
+
+   {
+     "kid": "<hub key id>",
+     "hubInstanceId": "<hub instance id>",
+     "publicKeyPem": "<hub public key>",
+     "fingerprint": "SHA256:<confirmed value>"
+   }
+   ```
+
+   The request needs a user session on the proxy node itself. A hub operator cannot install a key it chose.
+
+2. **Bind the node's installation identity.** Registration reads it from the node's `/api/meta`. If the node was offline then, or it reports a changed value, use `POST /api/nodes/{id}/operator-identity/refresh` on the hub, then confirm the pending value as above.
+
+## Requirements and refusals
+
+- A proxy node must be reached over **HTTPS** for operator administration. A session-guarded hop to a plain-HTTP network proxy node is refused with `OPERATOR_ASSERTION_TLS_REQUIRED`; ordinary machine operations are unaffected. A loopback proxy target is local and is treated like a Pilot.
+- A node advertises operator assertions only after it has a pinned hub key. Before the pin the hub does not mint, so session-gated administration answers with the node's ordinary session refusal instead of a stream of `OPERATOR_KEY_NOT_PINNED` errors. Confirm the key as above.
+- A changed installation identity stops minting until an operator confirms the recorded value.
+- A retried mutating request that reuses its `Idempotency-Key` returns the first outcome for ten minutes. The store is in process, so a retry after a node restart is a new operation.
+
+Key rollover and revocation are not part of this release. Rotating the hub key would leave the old key trusted, so no rollover endpoint is exposed until a retirement window is enforced on the node.

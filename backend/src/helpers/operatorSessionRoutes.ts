@@ -71,6 +71,7 @@ function normalizeRequestPath(requestPath: string): string {
  * sessions; everything else is left to the node.
  */
 export function isOperatorSessionAdminRoute(method: string, requestPath: string): boolean {
+  if (typeof method !== 'string' || typeof requestPath !== 'string') return false;
   const upper = method.toUpperCase();
   const verb = upper === 'HEAD' ? 'GET' : upper;
   // Express strips the query before req.path. Normalize so a dot-segment or

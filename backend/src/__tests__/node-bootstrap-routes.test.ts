@@ -177,7 +177,7 @@ describe('bootstrap routes: authorization', () => {
 
     const machine = await request(app).get('/api/nodes/bootstrap/capabilities').set('Authorization', machineAuth);
     expect(machine.status).toBe(403);
-    expect(machine.body.code).toBe('SESSION_REQUIRED');
+    expect(machine.body.code).toBe('LOCAL_SESSION_REQUIRED');
   });
 
   it('returns the capabilities document to an admin', async () => {

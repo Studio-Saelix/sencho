@@ -6,6 +6,8 @@ import { MeshService } from '../services/MeshService';
 import SelfUpdateService from '../services/SelfUpdateService';
 import SelfIdentityService from '../services/SelfIdentityService';
 import { ImageOperationService } from '../services/ImageOperationService';
+import { NodeInstallationIdentity, NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
+import { OP_ASSERTION_CAPABILITY } from '../services/operatorAssertion/capability';
 
 // Captured at boot. Exposed via /api/health and /api/meta so the Fleet update
 // overlay can distinguish a brand-new process from the old one still mid-pull.
@@ -52,9 +54,19 @@ metaRouter.get('/meta', async (_req: Request, res: Response): Promise<void> => {
   const selfUpdateUnavailable = selfUpdate.isAvailable() ? null : selfUpdate.getUnavailableCode();
   res.json({
     version: getSenchoVersion(),
-    capabilities: getActiveCapabilities(),
+    // Operator assertions are advertised only once this node has a pinned hub
+    // key. Before that a minted assertion would be refused on every hop, so the
+    // hub must not mint at all; the node keeps its ordinary session refusal.
+    capabilities: NodeOperatorKeyring.getInstance().listPins().length > 0
+      ? getActiveCapabilities()
+      : getActiveCapabilities().filter((capability) => capability !== OP_ASSERTION_CAPABILITY),
     startedAt: processStartedAt,
     experimental: process.env.SENCHO_EXPERIMENTAL === 'true',
+    // The node's per-installation identity, so a hub can bind it when a proxy
+    // node is registered. Opaque, not a credential, and the same value the
+    // tunnel presents. Older nodes omit it and simply cannot be administered by
+    // an operator assertion.
+    operatorInstallationId: NodeInstallationIdentity.getInstance().getInstallationId(),
     ...(pin ? {
       imagePinKind: pin.pinKind,
       imageChannel: classifyImageChannel(pin.composeImageRef),

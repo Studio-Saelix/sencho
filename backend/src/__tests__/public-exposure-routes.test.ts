@@ -86,7 +86,7 @@ describe('who may call the routes', () => {
     }
   });
 
-  it('refuses a full-admin API token and a node_proxy credential with SESSION_REQUIRED', async () => {
+  it('refuses a full-admin API token and a node_proxy credential with LOCAL_SESSION_REQUIRED', async () => {
     const created = await call('post', '/api/api-tokens', adminToken(), { name: `pe-${Date.now()}`, scope: 'full-admin' });
     const apiToken = created.body.token as string;
     const machine = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
@@ -94,7 +94,7 @@ describe('who may call the routes', () => {
       for (const [method, path, body] of ADMIN_ROUTES) {
         const res = await call(method, path, credential, body);
         expect(res.status, `${method} ${path}`).toBe(403);
-        expect(res.body.code).toBe('SESSION_REQUIRED');
+        expect(res.body.code).toBe('LOCAL_SESSION_REQUIRED');
       }
     }
   });

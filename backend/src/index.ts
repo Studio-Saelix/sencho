@@ -6,6 +6,8 @@ import { enforceApiTokenScope } from './middleware/apiTokenScope';
 import { hubOnlyGuard } from './middleware/hubOnlyGuard';
 import { registryDeliveryMiddleware } from './middleware/registryDelivery';
 import { errorHandler } from './middleware/errorHandler';
+import { operatorReadAudit } from './services/operatorAssertion/audit';
+import { operatorIdempotency } from './services/operatorAssertion/idempotency';
 import { createApp } from './app';
 import { createRemoteProxyMiddleware } from './proxy/remoteNodeProxy';
 import { createServer } from './server';
@@ -77,6 +79,7 @@ import { dependencyMapRouter } from './routes/dependencyMap';
 import { networkingRouter } from './routes/networking';
 import { registryDeliveryRouter } from './routes/registryDelivery';
 import { sealedSecretsRouter } from './routes/sealedSecrets';
+import { operatorTrustRouter } from './routes/operatorTrust';
 import { publicExposureRouter } from './routes/publicExposure';
 
 // Suppress [DEP0060] DeprecationWarning emitted by http-proxy@1.18.1 which calls
@@ -108,6 +111,13 @@ app.use('/api', authGate);
 
 // Audit-log every mutating /api/* action (POST/PUT/DELETE/PATCH).
 app.use('/api', auditLog);
+// Administrative reads by a hub operator are new volume, so they get their own
+// middleware: a local user's reads stay unlogged, and the row names the hub user
+// in its own fields.
+app.use('/api', operatorReadAudit);
+// Return the first outcome for a retried mutating operator hop instead of
+// applying it twice. Reads are exempt.
+app.use('/api', operatorIdempotency);
 
 app.use('/api', enforceApiTokenScope);
 
@@ -200,6 +210,9 @@ app.use('/api/dependency-map', dependencyMapRouter);
 app.use('/api/networking', networkingRouter);
 app.use('/api/registry-delivery', registryDeliveryRouter);
 app.use('/api/sealed-secrets', sealedSecretsRouter);
+// Local confirmation of a hub operator key on a proxy node. Exempt from the
+// proxy and hub-only: it is the node administrator's own action.
+app.use('/api/operator-trust', operatorTrustRouter);
 // Hub-only: the hub's Cloudflare account and its zones (HUB_ONLY_PREFIXES).
 app.use('/api/public-exposure', publicExposureRouter);
 // Read-only bootstrap preflight. Mounted ahead of the nodes router so its exact

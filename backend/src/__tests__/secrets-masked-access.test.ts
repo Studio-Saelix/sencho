@@ -469,7 +469,7 @@ describe('new routes keep the admin and session boundary', () => {
             .set('Authorization', `Bearer ${token}`)
             .send({ key: 'API_KEY' });
         expect(res.status).toBe(403);
-        expect(res.body.code).toBe('SESSION_REQUIRED');
+        expect(res.body.code).toBe('LOCAL_SESSION_REQUIRED');
     });
 });
 

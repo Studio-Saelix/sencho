@@ -118,9 +118,13 @@ async function openTunnel(token: string): Promise<WebSocket> {
 }
 
 /** A legacy handshake that expects acceptance: collect the ack, then wait for the deliberate close. */
-async function legacyHandshake(token: string): Promise<{ status: number; ackToken: string | null }> {
+async function legacyHandshake(token: string, installationId?: string): Promise<{ status: number; ackToken: string | null }> {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/api/pilot/tunnel`, {
-        headers: { authorization: `Bearer ${token}`, 'x-sencho-agent-version': '0.98.5' },
+        headers: {
+            authorization: `Bearer ${token}`,
+            'x-sencho-agent-version': '0.98.5',
+            ...(installationId ? { 'x-sencho-installation-id': installationId } : {}),
+        },
     });
     let ackToken: string | null = null;
     let opened = false;
@@ -183,6 +187,30 @@ async function migration(nodeId: number) {
 }
 
 describe('assisted legacy migration (workflow A)', () => {
+    it('refuses a changed installation identity before the legacy claim and keeps the window armed', async () => {
+        const node = await createLegacyNode();
+        expect((await arm(node.id)).status).toBe(200);
+        const db = DatabaseService.getInstance();
+        const bound = crypto.randomUUID();
+        const changed = crypto.randomUUID();
+        expect(db.bindNodeOperatorIdentity(node.id, bound).ok).toBe(true);
+
+        const refused = await legacyHandshake(node.legacyToken, changed);
+        expect(refused.status).toBe(409);
+        expect(refused.ackToken).toBeNull();
+        // The claim and its one-use window were not reached.
+        expect((await migration(node.id)).state).toBe('armed');
+        expect(db.getNode(node.id)?.operator_pending_installation_id).toBe(changed);
+    });
+
+    it('still migrates an armed node that sends no installation identity', async () => {
+        const node = await createLegacyNode();
+        expect((await arm(node.id)).status).toBe(200);
+        const accepted = await legacyHandshake(node.legacyToken);
+        expect(accepted.status).toBe(101);
+        expect(accepted.ackToken).toBeTruthy();
+    });
+
     it('accepts exactly one legacy handshake and verifies only after the new-token reconnect', async () => {
         const node = await createLegacyNode();
         const armed = await arm(node.id);
