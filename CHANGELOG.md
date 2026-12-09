@@ -11,13 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- highlights-hash: acfa8952212c7814 -->
 
-Recovery points now have a retention policy you can configure and schedule. You can preview a dry-run plan before anything is deleted, and execution runs guarded forget then prune steps with bounded verification reads. Repository maintenance is exposed alongside it, and a set of audit fixes closes gaps around deleted stack dependents, detached storage, and reused stack names claiming another stack's recovery points.
+Recovery now ships volume recovery point retention, repository maintenance and bounded verification reads, API only. A manual retention run builds a plan, shows it, then executes it. A scheduled slot builds its plan and executes it immediately, with no preview and no approval; the schedule is off by default and reachable only through the API. Execution is guarded, running forget before prune, and verification reads are bounded, so large repositories stay manageable.
 
-API tokens are now capped at their owner's current role, including requests relayed through token node credentials, and user session tokens are refused as node credentials. Update previews redact credentials from logs and responses, GitOps forwards only provider headers to the owning node, and remote update replies are sanitized. The prune ownership check now resolves through Compose and live evidence rather than assumptions.
+API tokens are now capped at their owner's current role, including requests relayed through node credentials, and user session tokens are refused as node credentials. Update previews redact credentials from logs and responses, and remote replies are sanitized. Prune ownership is resolved through Compose and live evidence rather than assumptions.
 
-Stack handling is more careful about Compose identity. Teardowns run from a verified snapshot, stacks whose identity cannot be established are stopped and restarted rather than left ambiguous, and a teardown whose project is claimed twice is refused. Prune keeps stack ownership when Compose used files outside the stack folder and continues past an unreadable stack in the all-scope plan. Image prune is safe on old engines and multi-tag images, and deleted stack volumes and missing env files are cleaned up properly.
+Stack handling is more careful around Compose identity. Teardowns run from a verified snapshot, stacks whose identity cannot be established are stopped and restarted rather than left ambiguous, and a teardown whose project is claimed twice is refused. Deleted stack volumes are removed, a missing env file no longer blocks a delete that keeps volumes (a delete with volumes is refused), and a reused stack name no longer claims a deleted stack's recovery points. Image prune is safe on older engines and multi-tag images, and a missing backup marker is treated as no backup.
 
-Elsewhere, the compose parser reads with the YAML 1.2 core schema, numeric settings are stored as plain decimals and reject coerced values, and a missing backup marker is treated as no backup. Roles assigned on a node now apply to remote nodes, skipped update status appears on node details, and stderr in logs is classified by content rather than stream. There is also an installable app shell and a browser-first support campaign, with the support card kept clear of the settings Save button.
+On Docker Engine 28.2 and older, image prune used to remove nothing. It now deletes as intended, so a scheduled image prune that operators believed was a no-op will start deleting images after the upgrade.
+
+Upgrading a fleet: upgrade the control instance first, and a control instance older than 0.97.0 before anything else. Some API token pairings answer 401 after the upgrade and need re-pairing, and nodes saved with a user session token must be re-credentialed. Stack actions under a role assigned on a node work straight away on a node connected with a node token, even across versions. A node connected with an API token must also run 0.98.5: until it does, stack actions through that assignment are refused. Cross-version stack actions therefore work only on nodes connected with a node token. Node-wide actions such as the security scan need 0.98.5 on both sides.
+
+The dashboard is installable as a PWA with an app shell, and there is a browser-first community support campaign. Settings reject coerced numeric values and store numbers as plain decimal. The Anatomy panel's compose reader now follows YAML 1.2; deployment still uses the Compose CLI's parser. Smaller fixes cover fleet routing margins, skipped update status on node details, stderr classification by content, and tinted badge tones on hover.
 
 ### Added
 
@@ -76,7 +80,6 @@ Elsewhere, the compose parser reads with the YAML 1.2 core schema, numeric setti
 
 ### Security
 
-* **deps:** override dompurify to the patched 3.5.x release ([#2371](https://github.com/Studio-Saelix/sencho/issues/2371)) ([6b23330](https://github.com/Studio-Saelix/sencho/commit/6b233303b9d0448b406236b64e4f225889644441))
 * resolve prune ownership through Compose and live evidence ([95ca35f](https://github.com/Studio-Saelix/sencho/commit/95ca35ffde36a06fe47982a2785da92392a10735))
 
 ## [0.98.4](https://github.com/Studio-Saelix/sencho/compare/v0.98.3...v0.98.4) (2026-12-02)
