@@ -4,6 +4,84 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.98.5](https://github.com/Studio-Saelix/sencho/compare/v0.98.4...v0.98.5) (2026-12-09)
+
+
+### Highlights
+
+<!-- highlights-hash: acfa8952212c7814 -->
+
+Recovery now ships volume recovery point retention, repository maintenance and bounded verification reads, API only. A manual retention run builds a plan, shows it, then executes it. A scheduled slot builds its plan and executes it immediately, with no preview and no approval; the schedule is off by default and reachable only through the API. Execution is guarded, running forget before prune, and verification reads are bounded, so large repositories stay manageable.
+
+API tokens are now capped at their owner's current role, including requests relayed through node credentials, and user session tokens are refused as node credentials. Update previews redact credentials from logs and responses, and remote replies are sanitized. Prune ownership is resolved through Compose and live evidence rather than assumptions.
+
+Stack handling is more careful around Compose identity. Teardowns run from a verified snapshot, stacks whose identity cannot be established are stopped and restarted rather than left ambiguous, and a teardown whose project is claimed twice is refused. Deleted stack volumes are removed, a missing env file no longer blocks a delete that keeps volumes (a delete with volumes is refused), and a reused stack name no longer claims a deleted stack's recovery points. Image prune is safe on older engines and multi-tag images, and a missing backup marker is treated as no backup.
+
+On Docker Engine 28.2 and older, image prune used to remove nothing. It now deletes as intended, so a scheduled image prune that operators believed was a no-op will start deleting images after the upgrade.
+
+Upgrading a fleet: upgrade the control instance first, and a control instance older than 0.97.0 before anything else. Some API token pairings answer 401 after the upgrade and need re-pairing, and nodes saved with a user session token must be re-credentialed. Stack actions under a role assigned on a node work straight away on a node connected with a node token, even across versions. A node connected with an API token must also run 0.98.5: until it does, stack actions through that assignment are refused. Cross-version stack actions therefore work only on nodes connected with a node token. Node-wide actions such as the security scan need 0.98.5 on both sides.
+
+The dashboard is installable as a PWA with an app shell, and there is a browser-first community support campaign. Settings reject coerced numeric values and store numbers as plain decimal. The Anatomy panel's compose reader now follows YAML 1.2; deployment still uses the Compose CLI's parser. Smaller fixes cover fleet routing margins, skipped update status on node details, stderr classification by content, and tinted badge tones on hover.
+
+### Added
+
+* **community-support:** add a browser-first support campaign ([951ea0a](https://github.com/Studio-Saelix/sencho/commit/951ea0a47c580385f532d2266e6b5f2901a61c56))
+* **pwa:** add installable app shell ([#2370](https://github.com/Studio-Saelix/sencho/issues/2370)) ([4993778](https://github.com/Studio-Saelix/sencho/commit/4993778e45058a36a491a9fd64efc47d289d92d9)), closes [#1895](https://github.com/Studio-Saelix/sencho/issues/1895), thanks @candroid-man
+* **recovery:** bound verification reads and expose repository maintenance ([#2401](https://github.com/Studio-Saelix/sencho/issues/2401)) ([cd7205e](https://github.com/Studio-Saelix/sencho/commit/cd7205e97f199c1fb5eaa8f6d395a9afd34a126a))
+* **recovery:** configure retention settings and schedule ([#2405](https://github.com/Studio-Saelix/sencho/issues/2405)) ([51834a2](https://github.com/Studio-Saelix/sencho/commit/51834a2d4aaf9b0f57e4f9cd7dc97a0ac5af9a50))
+* **recovery:** evaluate retention policy and preview a dry-run plan ([#2368](https://github.com/Studio-Saelix/sencho/issues/2368)) ([40ff098](https://github.com/Studio-Saelix/sencho/commit/40ff098c353f4e61fdc2e55bc6ccaaa8fe6c4ac1))
+* **recovery:** execute guarded retention with forget then prune ([#2398](https://github.com/Studio-Saelix/sencho/issues/2398)) ([f316a7c](https://github.com/Studio-Saelix/sencho/commit/f316a7c85fc3b3c3b69e7b2441790cfee9e742e2))
+
+
+### Fixed
+
+* **anatomy:** read compose with the YAML 1.2 core schema ([#2364](https://github.com/Studio-Saelix/sencho/issues/2364)) ([1ca566e](https://github.com/Studio-Saelix/sencho/commit/1ca566e82870980f52afb0e375820b78b3370d30))
+* **api-tokens:** limit API tokens to their owner's current role ([#2358](https://github.com/Studio-Saelix/sencho/issues/2358)) ([7a09de5](https://github.com/Studio-Saelix/sencho/commit/7a09de533acc88b328543b0315d068801529f9d0))
+* **api-tokens:** limit relayed requests on token node credentials to the user's role ([#2365](https://github.com/Studio-Saelix/sencho/issues/2365)) ([a8d24a0](https://github.com/Studio-Saelix/sencho/commit/a8d24a001ba58fe7405f538cd34260f58a97838e))
+* **backup:** treat a missing backup marker as no backup ([#2378](https://github.com/Studio-Saelix/sencho/issues/2378)) ([3219144](https://github.com/Studio-Saelix/sencho/commit/3219144374b285f0935ba2918f3f26698c19ac49))
+* **blueprints:** name nodes in the rollback target picker ([#2390](https://github.com/Studio-Saelix/sencho/issues/2390)) ([c64c111](https://github.com/Studio-Saelix/sencho/commit/c64c111bbef4001be4fa15e651e75177b5ca2414))
+* **community-support:** keep the support card off the settings Save button ([#2422](https://github.com/Studio-Saelix/sencho/issues/2422)) ([fa68804](https://github.com/Studio-Saelix/sencho/commit/fa688042deb83e09f8922bf831f533f72be72b47))
+* **dashboard:** use shared byte units for masthead memory ([#2379](https://github.com/Studio-Saelix/sencho/issues/2379)) ([3059913](https://github.com/Studio-Saelix/sencho/commit/3059913e97efbff99aa3928741681ee964faef7a))
+* **fleet:** keep the muted Pinned pill muted on hover ([#2377](https://github.com/Studio-Saelix/sencho/issues/2377)) ([b161423](https://github.com/Studio-Saelix/sencho/commit/b161423d14f1358f612ceffe464b16efcf5c3a7e))
+* **fleet:** restore the Mesh Routing fit margin on React Flow 13 ([#2376](https://github.com/Studio-Saelix/sencho/issues/2376)) ([10c9c64](https://github.com/Studio-Saelix/sencho/commit/10c9c642b2254a077567dee512577768b1cdf567))
+* **fleet:** show skipped update status on node details ([#2389](https://github.com/Studio-Saelix/sencho/issues/2389)) ([7ffdbe5](https://github.com/Studio-Saelix/sencho/commit/7ffdbe51cb41ac8d877cb7556566ea55b69ed87d))
+* **gitops:** forward only the provider headers to the owning node ([#2359](https://github.com/Studio-Saelix/sencho/issues/2359)) ([39ccbf8](https://github.com/Studio-Saelix/sencho/commit/39ccbf847f239e21b6c0cb1f4bd181e16f0f1756))
+* **gitops:** make the Blueprint preview GitOps projection opt-in ([#2375](https://github.com/Studio-Saelix/sencho/issues/2375)) ([34f7c85](https://github.com/Studio-Saelix/sencho/commit/34f7c858764b1bb66f607e2f6399c5783cfb0cf9))
+* **host-metrics:** harden nested container metrics handling ([#2361](https://github.com/Studio-Saelix/sencho/issues/2361)) ([7ad590d](https://github.com/Studio-Saelix/sencho/commit/7ad590d6d3d653cf796f5445320cfc12d4b35579))
+* **images:** make image prune safe on old engines and multi-tag images ([#2413](https://github.com/Studio-Saelix/sencho/issues/2413)) ([b89e11d](https://github.com/Studio-Saelix/sencho/commit/b89e11da817b3b53fb2d86302136c7ad1f497ab9))
+* **logs:** classify stderr by content instead of stream ([#2407](https://github.com/Studio-Saelix/sencho/issues/2407)) ([c27f5fe](https://github.com/Studio-Saelix/sencho/commit/c27f5fe069627064833e8c8c690ee3db99de7b32)), thanks @mondox22
+* **nodes:** refuse user session tokens as node credentials ([#2369](https://github.com/Studio-Saelix/sencho/issues/2369)) ([85461a3](https://github.com/Studio-Saelix/sencho/commit/85461a398056a0702201792ea81e1b8af45f600d))
+* **pilot:** map reserved upstream close codes for the browser ([#2382](https://github.com/Studio-Saelix/sencho/issues/2382)) ([41ec01e](https://github.com/Studio-Saelix/sencho/commit/41ec01ed6b23c9092fe7c13edeaee5eab6d56dcd))
+* **pilot:** normalize unsendable close codes for the browser ([#2387](https://github.com/Studio-Saelix/sencho/issues/2387)) ([b8109df](https://github.com/Studio-Saelix/sencho/commit/b8109dfd3763d69eaf3668f86f4f10f0d3ab87a0))
+* **proxy:** always send an actor role on proxied requests ([#2360](https://github.com/Studio-Saelix/sencho/issues/2360)) ([ed8418c](https://github.com/Studio-Saelix/sencho/commit/ed8418cc381a7fbf8466fe02409388d039448d0f))
+* **prune:** keep stack ownership when Compose used files outside the stack folder ([#2411](https://github.com/Studio-Saelix/sencho/issues/2411)) ([2e95847](https://github.com/Studio-Saelix/sencho/commit/2e95847dea302a70c9b4a516bafb0b71bfe068a3))
+* **prune:** let the all-scope plan proceed past an unreadable stack ([#2414](https://github.com/Studio-Saelix/sencho/issues/2414)) ([2c213c0](https://github.com/Studio-Saelix/sencho/commit/2c213c0e8ab69b668b0d668f488752448477a361))
+* **rbac:** apply roles assigned on a node to remote nodes ([#2367](https://github.com/Studio-Saelix/sencho/issues/2367)) ([48dc3c4](https://github.com/Studio-Saelix/sencho/commit/48dc3c46bb43d5eab9660abf989d8e7efc41ed6b))
+* **recovery:** clear deleted stack dependents and gate detached storage ([#2400](https://github.com/Studio-Saelix/sencho/issues/2400)) ([2721e60](https://github.com/Studio-Saelix/sencho/commit/2721e60f6680c67f0d2c92495379b411e9d147ab))
+* **recovery:** close the follow-up recovery point audit findings ([#2356](https://github.com/Studio-Saelix/sencho/issues/2356)) ([e0d6b00](https://github.com/Studio-Saelix/sencho/commit/e0d6b00fa933f3b9fe23ad3d34b004c3d443a3b2))
+* **recovery:** harden recovery point audit paths ([#2354](https://github.com/Studio-Saelix/sencho/issues/2354)) ([534d41e](https://github.com/Studio-Saelix/sencho/commit/534d41e69e3f3dba6fba04de40ffd6e1e85c5256))
+* **recovery:** stop a reused stack name claiming a deleted stack's recovery points ([#2421](https://github.com/Studio-Saelix/sencho/issues/2421)) ([7b5bc02](https://github.com/Studio-Saelix/sencho/commit/7b5bc02a8391f7f2fbad48c797db11cd54dde0c9))
+* **settings:** reject coerced values for numeric settings ([#2383](https://github.com/Studio-Saelix/sencho/issues/2383)) ([922ed76](https://github.com/Studio-Saelix/sencho/commit/922ed76a1cb9df447c02fd84761769218500ef31))
+* **settings:** require an explicit singular suffix on the number chip ([#2381](https://github.com/Studio-Saelix/sencho/issues/2381)) ([f3d2463](https://github.com/Studio-Saelix/sencho/commit/f3d24633de718f5cff961e13f3de518003ee3ac0))
+* **settings:** store numeric settings as plain decimal ([#2386](https://github.com/Studio-Saelix/sencho/issues/2386)) ([2c58744](https://github.com/Studio-Saelix/sencho/commit/2c58744410f42eb031a4d4e605c001c64f45b48c))
+* **stacks:** degrade label inventory when a project env file is unusable ([#2363](https://github.com/Studio-Saelix/sencho/issues/2363)) ([7203930](https://github.com/Studio-Saelix/sencho/commit/7203930ddfbc1341032419760213d737b322abc1))
+* **stacks:** refuse a stored deploy spec in update preview with a 4xx ([#2366](https://github.com/Studio-Saelix/sencho/issues/2366)) ([768afff](https://github.com/Studio-Saelix/sencho/commit/768afff64a3cb066fb25aaee4c408139a2afb85e))
+* **stacks:** refuse a teardown whose Compose project is claimed twice ([#2418](https://github.com/Studio-Saelix/sencho/issues/2418)) ([6c5fb21](https://github.com/Studio-Saelix/sencho/commit/6c5fb2131f5cd5bcf07ad90fa65a53aaea8b7fd1))
+* **stacks:** remove deleted stack volumes and delete a missing env file ([#2416](https://github.com/Studio-Saelix/sencho/issues/2416)) ([be6c095](https://github.com/Studio-Saelix/sencho/commit/be6c095b3777a609ab95384b6eef4f9d90d556c4))
+* **stacks:** report running for stacks whose Compose identity is unestablished ([#2419](https://github.com/Studio-Saelix/sencho/issues/2419)) ([506f5b3](https://github.com/Studio-Saelix/sencho/commit/506f5b3efa19145590a6d8224e648d740eb4dc6a))
+* **stacks:** stop and restart stacks whose Compose identity cannot be established ([#2415](https://github.com/Studio-Saelix/sencho/issues/2415)) ([39e3be3](https://github.com/Studio-Saelix/sencho/commit/39e3be39c1127db044689727e35983203a6a4f25))
+* **stacks:** tear stacks down from a verified Compose snapshot ([1ec15c2](https://github.com/Studio-Saelix/sencho/commit/1ec15c25947a8e940bcf27324492f0f089d39ba0))
+* **ui:** keep tinted badge tones on hover ([#2388](https://github.com/Studio-Saelix/sencho/issues/2388)) ([c4fa910](https://github.com/Studio-Saelix/sencho/commit/c4fa910aeb6a980be38c613c352d8ce730bf562a))
+* **update-preview:** redact credentials from preview logs and response ([#2391](https://github.com/Studio-Saelix/sencho/issues/2391)) ([f241b9d](https://github.com/Studio-Saelix/sencho/commit/f241b9deae5de1b13336372c49c4421d7edc8ed3))
+* **updates:** report an unreadable compose file as a partial image check ([#2355](https://github.com/Studio-Saelix/sencho/issues/2355)) ([e1827e1](https://github.com/Studio-Saelix/sencho/commit/e1827e120930a4a91a41f29de824705bf714708c))
+* **updates:** sanitize remote replies and settle rechecks ([c704268](https://github.com/Studio-Saelix/sencho/commit/c704268e8ccc5b03499a7b231ea5817ef7e5543c))
+* verify image prune keep-set under Docker races ([bf3c57e](https://github.com/Studio-Saelix/sencho/commit/bf3c57e678999ba5db01465a139e95354a861af2))
+
+
+### Security
+
+* resolve prune ownership through Compose and live evidence ([95ca35f](https://github.com/Studio-Saelix/sencho/commit/95ca35ffde36a06fe47982a2785da92392a10735))
+
 ## [0.98.4](https://github.com/Studio-Saelix/sencho/compare/v0.98.3...v0.98.4) (2026-12-02)
 
 
