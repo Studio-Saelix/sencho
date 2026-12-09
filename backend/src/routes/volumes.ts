@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
-import { VolumeBrowserService, isValidVolumeName, PathTraversalError, VolumeNotFoundError, HelperImageError, ExecError } from '../services/VolumeBrowserService';
+import { VolumeBrowserService, isValidVolumeName, PathTraversalError, VolumeNotFoundError, HelperImageError, ExecError, isSenchoVolumeProtectedError } from '../services/VolumeBrowserService';
 import { DatabaseService } from '../services/DatabaseService';
-import { requirePermission } from '../middleware/permissions';
+import { requireAdmin } from '../middleware/tierGates';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isDebugEnabled } from '../utils/debug';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
@@ -23,6 +23,9 @@ function mapServiceError(error: unknown, res: Response, fallback: string): Respo
   if (isDataRestoreFenceError(error)) return res.status(409).json({ error: error.message, code: error.code });
   // A secret volume is never opened by any Sencho reader.
   if (isSecretVolumeProtectedError(error)) return res.status(423).json({ error: error.message, code: error.code });
+  // Sencho's own volumes are refused by the service for every principal,
+  // administrators included.
+  if (isSenchoVolumeProtectedError(error)) return res.status(403).json({ error: error.message, code: error.code });
   if (error instanceof HelperImageError) return res.status(503).json({ error: error.message });
   if (error instanceof ExecError) return res.status(error.status).json({ error: error.message });
   console.error(`[Volumes] ${fallback}:`, error);
@@ -30,7 +33,7 @@ function mapServiceError(error: unknown, res: Response, fallback: string): Respo
 }
 
 volumesRouter.get('/:name/list', async (req: Request, res: Response) => {
-    if (!requirePermission(req, res, 'stack:read')) return;
+    if (!requireAdmin(req, res)) return;
   try {
     const name = req.params.name as string;
     if (!isValidVolumeName(name)) return res.status(400).json({ error: 'Invalid volume name' });
@@ -49,7 +52,7 @@ volumesRouter.get('/:name/list', async (req: Request, res: Response) => {
 });
 
 volumesRouter.get('/:name/stat', async (req: Request, res: Response) => {
-    if (!requirePermission(req, res, 'stack:read')) return;
+    if (!requireAdmin(req, res)) return;
   try {
     const name = req.params.name as string;
     if (!isValidVolumeName(name)) return res.status(400).json({ error: 'Invalid volume name' });
@@ -62,7 +65,7 @@ volumesRouter.get('/:name/stat', async (req: Request, res: Response) => {
 });
 
 volumesRouter.get('/:name/read', async (req: Request, res: Response) => {
-    if (!requirePermission(req, res, 'stack:read')) return;
+    if (!requireAdmin(req, res)) return;
   const name = req.params.name as string;
   const requestPath = readPathParam(req);
   let outcome: 'success' | 'error' = 'error';

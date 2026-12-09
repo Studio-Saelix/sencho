@@ -87,12 +87,23 @@ describe('VolumeBrowserService on a secret volume', () => {
 });
 
 describe('/api/volumes routes on a secret volume', () => {
-  it.each(['list', 'stat', 'read'])('answers 423 to a stack:read user on %s', async (route) => {
-    const { helperCalls } = stubDocker(SECRET_LABELS);
+  it.each(['list', 'stat', 'read'])('refuses a viewer on %s before the volume is inspected', async (route) => {
+    const { inspected, helperCalls } = stubDocker(SECRET_LABELS);
     const res = await request(app)
       .get(`/api/volumes/my-stack_tok/${route}`)
       .query({ path: 'token' })
       .set('Cookie', viewerCookie);
+    expect(res.status).toBe(403);
+    expect(inspected).toEqual([]);
+    expect(helperCalls.createContainer).not.toHaveBeenCalled();
+  });
+
+  it.each(['list', 'stat', 'read'])('answers 423 to an administrator on %s', async (route) => {
+    const { helperCalls } = stubDocker(SECRET_LABELS);
+    const res = await request(app)
+      .get(`/api/volumes/my-stack_tok/${route}`)
+      .query({ path: 'token' })
+      .set('Cookie', adminCookie);
     expect(res.status).toBe(423);
     expect(res.body.code).toBe('secret_volume_protected');
     expect(JSON.stringify(res.body)).not.toMatch(/content|entries/);

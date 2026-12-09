@@ -124,6 +124,7 @@ Click the folder icon on any volume row (admin-only) to open a read-only browser
 - **Size cap.** Files are read up to 5 MB. Larger files show a truncation banner.
 - **Binary files** are displayed as a hex view. Plain text is shown directly.
 - **Symlinks** are listed but never followed. Reading a symlink path returns an error.
+- **Sencho's own volumes are closed.** Your Sencho instance's own named volumes (its data volume and recovery repository) are refused for every user, administrators included. The Files explorer for a stack refuses them the same way.
 - **Audit log.** Every file read is recorded in the audit log, including failed reads, with the volume and path. Use this for compliance and incident review.
 
 <Warning>
