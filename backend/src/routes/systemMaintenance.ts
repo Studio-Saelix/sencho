@@ -33,6 +33,10 @@ import { evaluateNetworkDeleteGuard } from '../services/network/networkDeleteGua
 import { loadNetworkingSnapshot } from '../services/network/networkingAggregate';
 import { mapWithConcurrency } from '../utils/mapWithConcurrency';
 import { withComposeRenderSlot } from '../services/network/composeRenderSemaphore';
+import {
+  SIGNING_SECRET_ROTATION_CONSEQUENCES,
+  rotateSigningSecret,
+} from '../services/SigningSecretService';
 
 // The prune estimate and plan paths are bounded at 12 s. `docker system df`
 // cost scales with image-store size (measured ~7.4 s on a 34 GB store), so
@@ -81,6 +85,36 @@ systemMaintenanceRouter.use((req, res, next) => {
     if (!requireUserSession(req, res)) return;
   }
   next();
+});
+
+/**
+ * Rotate this instance's signing secret.
+ *
+ * Route classification: person on this instance. The secret signs local
+ * sessions and machine credentials, so an opaque API token, a node credential,
+ * a forwarded role or a request aimed at a remote node cannot perform the
+ * action. It is deliberately not a settings write: the API never accepts or
+ * returns the value, and a failed write changes nothing.
+ */
+systemMaintenanceRouter.post('/rotate-signing-secret', async (req: Request, res: Response) => {
+  if (!requireUserSession(req, res)) return;
+  if (!requireAdmin(req, res)) return;
+  try {
+    rotateSigningSecret();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      consequences: SIGNING_SECRET_ROTATION_CONSEQUENCES,
+    });
+  } catch (error) {
+    // Log a bounded code, never the error text: a writer must not be able to
+    // put the value into a log line through a message.
+    const code = typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : 'unknown';
+    console.error('[System] Signing secret rotation failed:', code);
+    res.status(500).json({ error: 'Failed to rotate the instance signing secret.' });
+  }
 });
 
 // 423 Locked is sent when the operator targets the running Sencho container's

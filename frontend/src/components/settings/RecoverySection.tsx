@@ -5,6 +5,7 @@ import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
 import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
+import { ConfirmModal } from '@/components/ui/modal';
 import { SettingsSection } from './SettingsSection';
 import { SettingsField } from './SettingsField';
 import { SettingsActions, SettingsPrimaryButton, SettingsSecondaryButton } from './SettingsActions';
@@ -117,6 +118,8 @@ function RecoverySkeleton() {
 export function RecoverySection() {
     const [report, setReport] = useState<DiagnosticsReport | null>(null);
     const [isLoading, setIsLoading] = useState(true);
+    const [rotateOpen, setRotateOpen] = useState(false);
+    const [isRotating, setIsRotating] = useState(false);
 
     const load = useCallback(async () => {
         setIsLoading(true);
@@ -226,6 +229,34 @@ export function RecoverySection() {
         }
     };
 
+    const rotateSigningSecret = async () => {
+        setIsRotating(true);
+        try {
+            const res = await apiFetch('/system/rotate-signing-secret', {
+                method: 'POST',
+                localOnly: true,
+                body: JSON.stringify({}),
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                toast.error(err?.error || 'Failed to rotate the instance signing secret.');
+                return;
+            }
+            setRotateOpen(false);
+            toast.success('Signing secret rotated. Sign in again.');
+            // The caller's own session was signed with the old secret, so it is
+            // invalid now. Return to sign-in rather than letting the next
+            // request discover the 401.
+            window.dispatchEvent(new Event('sencho-unauthorized'));
+        } catch (e: unknown) {
+            // apiFetch already sends a 401 to the sign-in screen. A transport
+            // failure keeps the dialog open so the operator can retry.
+            toast.error((e as Error)?.message || 'Could not rotate the instance signing secret.');
+        } finally {
+            setIsRotating(false);
+        }
+    };
+
     if (isLoading) return <RecoverySkeleton />;
 
     const dbHealth: Health = report?.database.ok ? 'ok' : 'error';
@@ -279,6 +310,43 @@ export function RecoverySection() {
                     </SettingsPrimaryButton>
                 </SettingsActions>
             </SettingsSection>
+
+            <SettingsSection
+                title="Instance signing secret"
+                kicker="this instance"
+                description="The key that signs sessions, node tokens this instance issues, Pilot tunnel credentials, registry delivery, and image-update attestations."
+            >
+                <SettingsField
+                    label="Rotate signing secret"
+                    helper="Generate a new secret and replace the stored value atomically. Use this when the current secret may have been exposed. The new secret is never shown; if the write fails, the old one keeps working."
+                    align="start"
+                >
+                    <SettingsSecondaryButton onClick={() => setRotateOpen(true)}>
+                        <AlertTriangle className="h-4 w-4" />
+                        Rotate secret
+                    </SettingsSecondaryButton>
+                </SettingsField>
+            </SettingsSection>
+
+            <ConfirmModal
+                open={rotateOpen}
+                onOpenChange={setRotateOpen}
+                variant="destructive"
+                kicker="Instance signing secret"
+                title="Rotate the signing secret?"
+                description="This cannot be undone. The new secret is written only if the update succeeds."
+                confirmLabel="Rotate signing secret"
+                busyConfirmLabel="Rotating"
+                confirming={isRotating}
+                onConfirm={rotateSigningSecret}
+            >
+                <ul className="flex list-disc flex-col gap-2 pl-5 text-sm text-stat-value">
+                    <li>Everyone is signed out and must sign in again.</li>
+                    <li>Node tokens this instance issued must be replaced on each proxy node.</li>
+                    <li>Every Pilot node must re-enroll.</li>
+                    <li>API tokens are database rows and are unaffected.</li>
+                </ul>
+            </ConfirmModal>
 
             <SettingsSection
                 title="Environment"

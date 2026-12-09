@@ -109,6 +109,10 @@ export const HUB_ONLY_PREFIXES: readonly string[] = [
   '/api/cloud-backup/',
   '/api/nodes/bootstrap/',
   '/api/public-exposure/',
+  // The signing secret belongs to the instance the operator signed into. A
+  // remote nodeId is refused here rather than proxied, so one hub session can
+  // never rotate another node's key and invalidate that node's credentials.
+  '/api/system/rotate-signing-secret/',
 ];
 
 /** Returns true when the path is hub-only and must not be proxied to a remote node. */
