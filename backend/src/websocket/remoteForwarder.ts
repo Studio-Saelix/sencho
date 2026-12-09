@@ -32,8 +32,9 @@ import {
  * `proxy/remoteNodeProxy.ts`), so this function works uniformly for
  * proxy-mode remotes (api_url + api_token) and pilot-mode remotes (loopback
  * URL + empty token). When the target carries an empty token, the loopback
- * bridge sits on 127.0.0.1 and demuxes onto an already-authenticated tunnel:
- * we skip the console-token exchange and do not inject a Bearer.
+ * bridge sits on 127.0.0.1, authenticates the base URL's bridge secret and
+ * demuxes onto an already-authenticated tunnel: we skip the console-token
+ * exchange and do not inject a Bearer.
  */
 export async function handleRemoteForwarder(
   req: IncomingMessage,
@@ -111,9 +112,9 @@ export async function handleRemoteForwarder(
   }
 
   if (isPilotLoopback) {
-    // The loopback bridge does not authenticate inbound traffic; an
-    // Authorization header inherited from the browser would only confuse
-    // the agent. Strip it explicitly.
+    // The loopback bridge authenticates the request from the bridge secret in
+    // its base URL; an Authorization header inherited from the browser would
+    // only confuse the agent. Strip it explicitly.
     delete req.headers['authorization'];
   } else {
     req.headers['authorization'] = `Bearer ${bearerTokenForProxy}`;

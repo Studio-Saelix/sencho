@@ -197,7 +197,7 @@ describe('pilot tunnel mid-disconnect cleanup (in-process integration)', () => {
                 host: url.hostname,
                 port: Number(url.port),
                 method: 'GET',
-                path: '/api/health',
+                path: `${url.pathname}/api/health`,
             }, (res) => {
                 resolve(res.statusCode || 0);
                 res.resume();

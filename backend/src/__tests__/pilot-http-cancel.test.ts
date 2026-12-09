@@ -64,7 +64,7 @@ describe('PilotTunnelBridge http_cancel on client disconnect', () => {
             host: url.hostname,
             port: Number(url.port),
             method: 'POST',
-            path: '/api/stacks/my-stack/deploy',
+            path: `${url.pathname}/api/stacks/my-stack/deploy`,
             headers: { 'content-type': 'application/json' },
         });
         req.on('error', () => { /* expected when the client disconnects mid-flight */ });

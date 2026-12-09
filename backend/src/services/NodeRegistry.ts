@@ -130,9 +130,9 @@ export class NodeRegistry extends EventEmitter {
      * Get the HTTP proxy target for a remote node.
      * Returns { apiUrl, apiToken } for use by the HTTP proxy middleware.
      *
-     * Pilot-agent nodes resolve to the loopback URL of their active tunnel
-     * bridge; the bridge strips the bearer token and re-authenticates
-     * implicitly via the pre-verified tunnel socket.
+     * Pilot-agent nodes resolve to the authenticated loopback URL of their
+     * active tunnel bridge. The URL carries this boot's bridge secret, and the
+     * bridge refuses any request that does not present it.
      */
     public getProxyTarget(nodeId: number): ProxyTarget | null {
         const node = DatabaseService.getInstance().getNode(nodeId);
