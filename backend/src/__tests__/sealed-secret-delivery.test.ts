@@ -64,7 +64,8 @@ const transports: Transport[] = [
   {
     name: 'Pilot',
     nodeId: () => pilotNodeId,
-    bearer: () => jwt.sign({ scope: 'pilot_tunnel' }, TEST_JWT_SECRET, { expiresIn: '5m' }),
+    // The agent's loopback re-signs hub traffic as a local node_proxy credential.
+    bearer: () => jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '5m' }),
     setConfidential: (on) => { pilotConfidential = on; },
   },
 ];

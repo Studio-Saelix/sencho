@@ -61,9 +61,9 @@ function isPilotMode(): boolean {
  * Pilot-agent hosts never run the first-run setup wizard, so the wizard
  * path that normally generates `auth_jwt_secret` (routes/auth.ts) never
  * fires. Without that secret, the agent-side loopback auth helper
- * (`pilot/agent.ts::getLoopbackAuthHeader`) cannot mint the
- * `pilot_tunnel`-scoped JWT it injects on every forwarded HTTP/WS request,
- * and the local Sencho's `authMiddleware` rejects every proxied call with
+ * (`pilot/agent.ts::getLoopbackAuthHeader`) cannot mint the local
+ * `node_proxy` JWT it injects on every forwarded HTTP/WS request, and the
+ * local Sencho's `authMiddleware` rejects every proxied call with
  * 401 "Authentication required". Generate the secret here on first boot in
  * pilot mode; subsequent boots reuse the persisted value. No-op outside
  * pilot mode (the wizard owns the lifecycle there).

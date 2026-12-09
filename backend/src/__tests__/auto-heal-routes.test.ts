@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { generateApiToken } from '../utils/apiTokenFormat';
-import { PROXY_TIER_HEADER } from '../services/license-headers';
+import { PROXY_ROLE_HEADER, PROXY_TIER_HEADER } from '../services/license-headers';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -119,6 +119,7 @@ describe('/api/auto-heal routes', () => {
         const res = await request(app)
             .post('/api/auto-heal/policies')
             .set('Authorization', `Bearer ${proxyToken}`)
+            .set(PROXY_ROLE_HEADER, 'admin')
             .set(PROXY_TIER_HEADER, 'paid')
             .send({
                 stack_name: 'proxy-runtime-stack',

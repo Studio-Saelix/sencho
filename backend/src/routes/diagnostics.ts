@@ -12,7 +12,7 @@ const DOCKER_PING_TIMEOUT_MS = 2000;
 
 // Recovery diagnostics for the local control plane. Restricted to a genuine
 // signed-in admin session: requireUserSession rejects API tokens and
-// node_proxy / pilot_tunnel machine credentials so a long-lived machine token
+// node_proxy machine credentials so a long-lived machine token
 // cannot read the control plane's configuration inventory. Read-only and
 // secret-free (see DiagnosticsService for the redaction allowlist). The Docker
 // probe is bounded and wrapped so a down or hung daemon yields

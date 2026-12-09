@@ -1090,9 +1090,9 @@ describe('Routes /api/secrets machine-credential rejection', () => {
         fullAdminToken = res.body.token as string;
     });
 
-    // node_proxy / pilot_tunnel JWTs are signed with this instance's secret and
-    // map to { username: 'node-proxy', role: 'admin', userId: 0 } in authMiddleware.
-    // They carry no apiTokenScope, so only the userId-0 check blocks them.
+    // node_proxy JWTs are signed with this instance's secret and map to a
+    // userId-0 machine principal that requireUserSession refuses. A pilot_tunnel
+    // JWT never authenticates an HTTP request at all.
     function machineJwt(scope: 'node_proxy' | 'pilot_tunnel'): string {
         return jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' });
     }
@@ -1106,13 +1106,19 @@ describe('Routes /api/secrets machine-credential rejection', () => {
     it.each([
         ['node_proxy', '/api/secrets'],
         ['node_proxy', '/api/secrets/1'],
-        ['pilot_tunnel', '/api/secrets/1'],
     ] as const)('403s a %s JWT on %s with SESSION_REQUIRED', async (scope, p) => {
         const res = await request(app)
             .get(p)
             .set('Authorization', `Bearer ${machineJwt(scope)}`);
         expect(res.status).toBe(403);
         expect(res.body.code).toBe('SESSION_REQUIRED');
+    });
+
+    it('401s a pilot_tunnel JWT on /api/secrets/1 because it is not an HTTP credential', async () => {
+        const res = await request(app)
+            .get('/api/secrets/1')
+            .set('Authorization', `Bearer ${machineJwt('pilot_tunnel')}`);
+        expect(res.status).toBe(401);
     });
 });
 

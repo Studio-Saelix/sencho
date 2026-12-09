@@ -22,9 +22,8 @@ import { sanitizeForLog } from '../utils/safeLog';
 export const secretsRouter = Router();
 
 // Fleet Secrets holds operator-owned credentials, so every route requires a
-// signed-in admin user. requireUserSession rejects API tokens and node_proxy /
-// pilot_tunnel machine credentials (authMiddleware maps the latter to role
-// 'admin'), then requireAdmin enforces the role.
+// signed-in admin user. requireUserSession rejects API tokens and node_proxy
+// machine credentials, then requireAdmin enforces the role.
 //
 // Bundle reads are always masked: key names and metadata only. Plaintext leaves
 // the server only through one short-lived, single-use reveal per key.

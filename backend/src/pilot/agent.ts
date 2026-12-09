@@ -1,3 +1,5 @@
+import { consoleSessionPathForPathname, mintConsoleSession } from '../helpers/consoleSession';
+import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import fs from 'fs';
 import path from 'path';
 import http from 'http';
@@ -175,7 +177,7 @@ export class PilotAgent {
      */
     private readonly customCa: Buffer | null;
 
-    /** Cached pilot_tunnel-scoped token signed by the LOCAL Sencho's `auth_jwt_secret`, used to authenticate forwarded HTTP and WS requests against the local loopback Sencho. */
+    /** Cached node_proxy machine token signed by the LOCAL Sencho's `auth_jwt_secret`, used to authenticate forwarded HTTP and WS requests against the local loopback Sencho. */
     private loopbackToken: string | null = null;
     private loopbackTokenIssuedAt = 0;
 
@@ -191,13 +193,8 @@ export class PilotAgent {
     }
 
     /**
-     * Mint or reuse a `pilot_tunnel`-scoped JWT signed by the AGENT's local
-     * `auth_jwt_secret`. The central proxy strips browser cookies before it
-     * forwards a request through the tunnel; without an inline auth header on
-     * the loopback request, the agent's local `authMiddleware` would 401 every
-     * proxied call. The token's claim shape mirrors what the central mints at
-     * enrollment, so the loopback `authMiddleware` accepts it via the existing
-     * `pilot_tunnel` branch with no special-case bypass.
+     * Mint a local HTTP machine credential independently of the hub's tunnel
+     * credential. Forwarded actor headers preserve the hub's authorization.
      */
     private getLoopbackAuthHeader(): string | null {
         const now = Math.floor(Date.now() / 1000);
@@ -208,7 +205,7 @@ export class PilotAgent {
             const secret = DatabaseService.getInstance().getGlobalSettings().auth_jwt_secret;
             if (!secret) return null;
             const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
-            this.loopbackToken = jwt.sign({ scope: 'pilot_tunnel', nodeId }, secret, { expiresIn: LOOPBACK_TOKEN_TTL_SECONDS });
+            this.loopbackToken = jwt.sign({ scope: 'node_proxy', nodeId }, secret, { expiresIn: LOOPBACK_TOKEN_TTL_SECONDS });
             this.loopbackTokenIssuedAt = now;
             return `Bearer ${this.loopbackToken}`;
         } catch (err) {
@@ -706,8 +703,13 @@ export class PilotAgent {
         }
 
         const target = `ws://127.0.0.1:${this.options.loopbackPort}${frame.path}`;
+        const headers = this.buildLoopbackHeaders(frame.headers);
+        const consolePath = consoleSessionPathForPathname(new URL(target).pathname);
+        if (consolePath && headers[PROXY_ROLE_HEADER] === 'admin') {
+            headers.authorization = `Bearer ${mintConsoleSession({ path: consolePath })}`;
+        }
         const client = new WebSocket(target, {
-            headers: this.buildLoopbackHeaders(frame.headers),
+            headers,
             maxPayload: MAX_FRAME_SIZE_BYTES,
         });
 

@@ -505,19 +505,16 @@ describe('WebSocket upgrade - exec auth enforcement', () => {
     expect(code).toBe(403);
   });
 
-  it('accepts WebSocket upgrade with pilot_tunnel token (pilot loopback)', async () => {
-    // Agent loopback injects pilot_tunnel on every forwarded WS, including /ws.
+  it('rejects a pilot_tunnel token on /ws (it is not an exec credential)', async () => {
+    // The agent's loopback forwards exec with a path-scoped console session,
+    // never with the tunnel credential itself.
     const token = jwt.sign({ scope: 'pilot_tunnel', nodeId: 1 }, TEST_JWT_SECRET, { expiresIn: '1h' });
     const ws = new WebSocket(getWsUrl(), { headers: { Authorization: `Bearer ${token}` } });
-    const connected = await new Promise<boolean>((resolve) => {
-      ws.on('open', () => {
-        ws.close();
-        resolve(true);
-      });
-      ws.on('error', () => resolve(false));
-      ws.on('unexpected-response', () => resolve(false));
+    const code = await new Promise<number>((resolve) => {
+      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+      ws.on('error', () => resolve(0));
     });
-    expect(connected).toBe(true);
+    expect(code).toBe(403);
   });
 
   it('accepts WebSocket upgrade with container-exec console_session (remote exec)', async () => {

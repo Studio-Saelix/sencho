@@ -130,7 +130,11 @@ describe('hub record of refused Pilot attempts', () => {
   describe('accepting a connection', () => {
     const accepting = { handleUpgrade: (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done({ send: () => undefined, close: () => undefined }) };
     const upgrade = () => {
-      const valid = jwt.sign({ scope: 'pilot_tunnel', nodeId }, secret(), { expiresIn: 60 });
+      const db = DatabaseService.getInstance();
+      const hash = crypto.randomBytes(32).toString('hex');
+      db.createPilotEnrollment(nodeId, hash, Date.now() + 60_000);
+      db.consumePilotEnrollment(hash);
+      const valid = jwt.sign({ scope: 'pilot_tunnel', nodeId, enrollmentGeneration: hash }, secret(), { expiresIn: 60, audience: 'pilot-tunnel' });
       const req = { headers: { authorization: `Bearer ${valid}` }, socket: {} } as unknown as IncomingMessage;
       return handlePilotTunnel(req, stubSocket() as unknown as Duplex, Buffer.alloc(0), accepting as unknown as WebSocketServer);
     };

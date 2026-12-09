@@ -29,7 +29,7 @@ import { GitOpsTransitions } from '../services/gitops/transitions';
 import { deliveryKey } from '../services/gitops/triggers';
 import { insertHistory } from '../services/gitops/history';
 import type { GitOpsApplicationRow } from '../services/gitops/types';
-import { PROXY_DEPLOY_ACTOR_HEADER, PROXY_DEPLOY_SOURCE_HEADER } from '../services/license-headers';
+import { PROXY_DEPLOY_ACTOR_HEADER, PROXY_DEPLOY_SOURCE_HEADER, PROXY_ROLE_HEADER } from '../services/license-headers';
 import { withLoopbackTargetProtection } from './helpers/allowLoopbackTargets';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import { ROLE_PERMISSIONS } from '../middleware/permissions';
@@ -2284,6 +2284,7 @@ describe('SSH deploy-key route validation', () => {
         const res = await request(app)
             .put('/api/stacks/existing-stack/git-source')
             .set('Authorization', `Bearer ${nodeToken}`)
+            .set(PROXY_ROLE_HEADER, 'admin')
             .set(PROXY_DEPLOY_ACTOR_HEADER, 'fleet-operator')
             .set(PROXY_DEPLOY_SOURCE_HEADER, 'from_git')
             .send({

@@ -8,6 +8,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { PROXY_ROLE_HEADER } from '../services/license-headers';
 
 const { mockFsSize, mockDockerInfo, mockDockerDf } = vi.hoisted(() => ({
   mockFsSize: vi.fn(),
@@ -254,13 +255,14 @@ describe('GET /api/recovery/maintenance', () => {
     expect(res.body.maintenanceRuns[0].planDigest).toBe('2'.repeat(64));
   });
 
-  it.each(['local', 'node_proxy', 'pilot_tunnel'] as const)('answers the same shape to a %s caller', async (scope) => {
+  it.each(['local', 'node_proxy'] as const)('answers the same shape to a %s caller', async (scope) => {
     seedRepository();
     const token = scope === 'local'
       ? null
       : jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const req = request(app).get('/api/recovery/maintenance');
-    if (token) req.set('Authorization', `Bearer ${token}`); else req.set('Cookie', adminCookie);
+    if (token) req.set('Authorization', `Bearer ${token}`).set(PROXY_ROLE_HEADER, 'admin');
+    else req.set('Cookie', adminCookie);
     const res = await req;
     expect(res.status).toBe(200);
     expect(Object.keys(res.body).sort()).toEqual(

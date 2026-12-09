@@ -1,6 +1,7 @@
 /**
  * The node's sealed secret routes answer only the hub's own background call:
- * a node_proxy or pilot_tunnel bearer that carries no forwarded role header.
+ * a node_proxy bearer that carries no forwarded role header. A tunnel
+ * credential is never an HTTP credential.
  * The prefix is never forwarded to a remote node, so a user request that
  * names one is answered, and refused, by the instance that received it.
  */
@@ -69,13 +70,15 @@ describe('node sealed secret routes', () => {
   });
 
   it.each(ROUTES)('%s %s refuses a machine bearer that carries a forwarded role', async (method, path, body) => {
-    for (const scope of ['node_proxy', 'pilot_tunnel']) {
-      const res = await send(method, path, body)
-        .set('Authorization', `Bearer ${sign({ scope })}`)
-        .set(PROXY_ROLE_HEADER, 'admin');
-      expect(res.status).toBe(403);
-      expect(res.body.code).toBe('HUB_BACKGROUND_REQUIRED');
-    }
+    const machine = await send(method, path, body)
+      .set('Authorization', `Bearer ${sign({ scope: 'node_proxy' })}`)
+      .set(PROXY_ROLE_HEADER, 'admin');
+    expect(machine.status).toBe(403);
+    expect(machine.body.code).toBe('HUB_BACKGROUND_REQUIRED');
+    const tunnel = await send(method, path, body)
+      .set('Authorization', `Bearer ${sign({ scope: 'pilot_tunnel', aud: 'pilot-tunnel' })}`)
+      .set(PROXY_ROLE_HEADER, 'admin');
+    expect(tunnel.status).toBe(401);
   });
 
   it.each(ROUTES)('%s %s refuses a partial (MFA pending) session', async (method, path, body) => {
@@ -83,16 +86,16 @@ describe('node sealed secret routes', () => {
     expect(res.status).toBe(403);
   });
 
-  it('accepts the hub background call on both machine scopes', async () => {
-    for (const scope of ['node_proxy', 'pilot_tunnel']) {
-      const res = await request(app).get('/api/sealed-secrets/key').set('Authorization', `Bearer ${sign({ scope })}`);
-      expect(res.status).toBe(200);
-      expect(typeof res.body.fingerprint).toBe('string');
-      expect(typeof res.body.deliverySourceId).toBe('string');
-      const list = await request(app).get('/api/sealed-secrets').set('Authorization', `Bearer ${sign({ scope })}`);
-      expect(list.status).toBe(200);
-      expect(Array.isArray(list.body.items)).toBe(true);
-    }
+  it('accepts the hub background call and refuses a tunnel credential over HTTP', async () => {
+    const res = await request(app).get('/api/sealed-secrets/key').set('Authorization', `Bearer ${sign({ scope: 'node_proxy' })}`);
+    expect(res.status).toBe(200);
+    expect(typeof res.body.fingerprint).toBe('string');
+    expect(typeof res.body.deliverySourceId).toBe('string');
+    const list = await request(app).get('/api/sealed-secrets').set('Authorization', `Bearer ${sign({ scope: 'node_proxy' })}`);
+    expect(list.status).toBe(200);
+    expect(Array.isArray(list.body.items)).toBe(true);
+    const tunnel = await request(app).get('/api/sealed-secrets/key').set('Authorization', `Bearer ${sign({ scope: 'pilot_tunnel', aud: 'pilot-tunnel' })}`);
+    expect(tunnel.status).toBe(401);
   });
 
   it('answers an unknown purpose and a bad slot with 400, never 404', async () => {

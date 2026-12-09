@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { DatabaseService } from '../services/DatabaseService';
 import { authMiddleware } from '../middleware/auth';
-import { requirePaid } from '../middleware/tierGates';
+import { requirePaid, requireUserSession } from '../middleware/tierGates';
 import { requirePermission, checkPermission, type PermissionAction } from '../middleware/permissions';
 import { formatSettingNumber, parseStrictSettingNumber, type StrictSettingNumberOptions } from '../helpers/strictSettingNumber';
 
@@ -169,6 +169,7 @@ settingsRouter.get('/', authMiddleware, async (_req: Request, res: Response): Pr
 });
 
 settingsRouter.post('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+  if (!requireUserSession(req, res)) return;
   try {
     const { key, value } = req.body;
     if (!key || typeof key !== 'string' || !ALLOWED_SETTING_KEYS.has(key)) {
@@ -213,6 +214,7 @@ settingsRouter.post('/', authMiddleware, async (req: Request, res: Response): Pr
 });
 
 settingsRouter.patch('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+  if (!requireUserSession(req, res)) return;
   try {
     // Reject unknown/disallowed keys outright rather than letting Zod silently
     // strip them. This keeps the bulk path fail-closed and consistent with the

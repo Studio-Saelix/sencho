@@ -288,7 +288,7 @@ describe('POST /api/fleet/labels/fleet-prune (pilot-agent dispatch)', () => {
     expect(res.status).toBe(200);
     const pilotCall = calls.find(c => c.url.startsWith(PILOT_LOOPBACK));
     expect(pilotCall).toBeDefined();
-    expect(pilotCall?.url).toBe(`${PILOT_LOOPBACK}/api/system/prune/plan`);
+    expect(pilotCall?.url).toBe(`${PILOT_LOOPBACK}/api/system/internal/prune/plan`);
     expect(pilotCall?.auth).toBeUndefined();
     const pilotResult = res.body.results.find((r: { nodeId: number }) => r.nodeId === pilotNodeId);
     expect(pilotResult.reachable).toBe(true);
@@ -316,7 +316,7 @@ describe('POST /api/fleet/labels/fleet-prune (pilot-agent dispatch)', () => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       calls.push({ url, auth: headers.Authorization, body });
       const pilot = url.startsWith(PILOT_LOOPBACK);
-      if (url.endsWith('/api/system/prune/plan')) {
+      if (url.endsWith('/api/system/internal/prune/plan')) {
         return new Response(JSON.stringify({
           nodeId: 1, scope: 'managed', targets: ['images'], items: [], reclaimableBytes: 0,
           fingerprint: pilot ? 'pilot-plan' : 'proxy-plan', createdAt: 1,
@@ -348,8 +348,8 @@ describe('POST /api/fleet/labels/fleet-prune (pilot-agent dispatch)', () => {
     expect(executePrunePlan).toHaveBeenCalledTimes(1);
     const pilotCalls = calls.filter((call) => call.url.startsWith(PILOT_LOOPBACK));
     expect(pilotCalls.map((call) => call.url)).toEqual([
-      `${PILOT_LOOPBACK}/api/system/prune/plan`,
-      `${PILOT_LOOPBACK}/api/system/prune/system`,
+      `${PILOT_LOOPBACK}/api/system/internal/prune/plan`,
+      `${PILOT_LOOPBACK}/api/system/internal/prune/system`,
     ]);
     expect(pilotCalls.every((call) => call.auth === undefined)).toBe(true);
     expect(pilotCalls[1].body).toMatchObject({ targets: ['images'], planFingerprint: 'pilot-plan' });
