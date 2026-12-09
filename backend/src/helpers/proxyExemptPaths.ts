@@ -1,3 +1,13 @@
+/**
+ * Paths that always act on the instance that received the request, whatever
+ * node the client names or has selected as its default. The signing secret is
+ * instance-local state, so its rotation must never be forwarded or silently
+ * resolved to the default node.
+ */
+export const LOCAL_INSTANCE_PREFIXES: readonly string[] = [
+  '/api/system/rotate-signing-secret',
+];
+
 // Path prefixes whose /api/* requests are handled locally even when an
 // x-node-id header targets a remote node. These endpoints are gateway-level
 // concerns (auth, node registry, licensing, fleet aggregation, webhooks,
@@ -22,6 +32,7 @@ export const PROXY_EXEMPT_PREFIXES: readonly string[] = [
   // operator made a remote node its default still serves the call itself
   // instead of resolving it to that remote node.
   '/api/sealed-secrets',
+  ...LOCAL_INSTANCE_PREFIXES,
 ];
 
 /**
@@ -44,6 +55,16 @@ export function isProxyExemptPath(path: string): boolean {
  */
 export function isSealedSecretPath(path: string): boolean {
   return path.toLowerCase().startsWith('/api/sealed-secrets');
+}
+
+/**
+ * True for a route that always acts on this instance, even when the request
+ * names a node or the client's default node is a remote. Matches the exact
+ * path (with or without a trailing slash), not an arbitrary suffix.
+ */
+export function isLocalInstancePath(path: string): boolean {
+  const normalized = path.toLowerCase().replace(/\/+$/, '');
+  return LOCAL_INSTANCE_PREFIXES.some((prefix) => normalized === prefix.toLowerCase());
 }
 
 // Path prefixes that are hub-only: they must be served on the instance you are

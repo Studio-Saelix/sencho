@@ -1,6 +1,10 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { DatabaseService } from '../services/DatabaseService';
-import { isProxyExemptPath, isSealedSecretPath } from '../helpers/proxyExemptPaths';
+import {
+  isLocalInstancePath,
+  isProxyExemptPath,
+  isSealedSecretPath,
+} from '../helpers/proxyExemptPaths';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { resolveNodeId } from '../helpers/resolveNodeId';
 
@@ -24,6 +28,15 @@ import { resolveNodeId } from '../helpers/resolveNodeId';
  * SECRET_STORE_UNAVAILABLE.
  */
 export const nodeContextMiddleware: RequestHandler = (req: Request, res: Response, next: NextFunction) => {
+  if (isLocalInstancePath(req.path)) {
+    // Instance-local actions ignore a named remote node and a remote default
+    // node: they read and write this instance's own state. With no local node
+    // row (zero-local recovery), record 0 rather than the default node's id.
+    req.nodeId = NodeRegistry.getInstance().getLocalNodeId() ?? 0;
+    next();
+    return;
+  }
+
   if (isSealedSecretPath(req.path)) {
     // A sealed secret request belongs to this instance's own local node, never
     // to a node it names or to the default node. An instance with no local
