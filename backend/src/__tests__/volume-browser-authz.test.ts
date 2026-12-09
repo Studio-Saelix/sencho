@@ -15,6 +15,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { PassThrough, Readable } from 'stream';
+import { promises as fs } from 'fs';
+import path from 'path';
 import request from 'supertest';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_USERNAME } from './helpers/setupTestDb';
@@ -29,6 +31,7 @@ let tmpDir: string;
 let app: import('express').Express;
 let adminCookie: string;
 let viewerCookie: string;
+let nodeAdminCookie: string;
 let adminId: number;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
 let DockerController: typeof import('../services/DockerController').default;
@@ -55,6 +58,23 @@ beforeAll(async () => {
   const login = await request(app).post('/api/auth/login').send({ username: 'volume-viewer', password: 'viewerpass' });
   const cookies = login.headers['set-cookie'] as string | string[];
   viewerCookie = Array.isArray(cookies) ? cookies[0] : cookies;
+
+  DatabaseService.getInstance().addUser({
+    username: 'volume-node-admin',
+    password_hash: await bcrypt.hash('nodeadminpass', 1),
+    role: 'node-admin',
+  });
+  const nodeAdminLogin = await request(app)
+    .post('/api/auth/login')
+    .send({ username: 'volume-node-admin', password: 'nodeadminpass' });
+  const nodeAdminCookies = nodeAdminLogin.headers['set-cookie'] as string | string[];
+  nodeAdminCookie = Array.isArray(nodeAdminCookies) ? nodeAdminCookies[0] : nodeAdminCookies;
+
+  // A real stack-source directory, so the non-admin stack-source 200 case goes
+  // through the same route without a stubbed root.
+  const stackDir = path.join(process.env.COMPOSE_DIR!, STACK);
+  await fs.mkdir(stackDir, { recursive: true });
+  await fs.writeFile(path.join(stackDir, 'readme.txt'), 'stack source\n');
 });
 
 afterAll(() => cleanupTestDb(tmpDir));
@@ -299,6 +319,22 @@ describe('unresolved self identity', () => {
     expect(res.status).toBe(200);
     expect(ensureResolved).not.toHaveBeenCalled();
   });
+
+  it('does not refuse in the none state (host/dev deployment) and browses a normal volume', async () => {
+    stubBrowserDocker([]);
+    const self = SelfIdentityService.getInstance();
+    self.resetForTesting();
+    expect(self.getState()).toBe('none');
+    const ensureResolved = vi.spyOn(self, 'ensureResolved');
+
+    const res = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/list`)
+      .set('Cookie', adminCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(1);
+    expect(ensureResolved).not.toHaveBeenCalled();
+  });
 });
 
 describe('stack file roots that name Sencho\'s own volume', () => {
@@ -320,9 +356,16 @@ describe('stack file roots that name Sencho\'s own volume', () => {
     backend: 'helper',
   };
 
-  async function stubVolumeRoot(): Promise<void> {
+  const normalVolumeRoot: StackFileRoot = {
+    ...volumeRoot,
+    id: `volume:${NORMAL_VOLUME}`,
+    label: NORMAL_VOLUME,
+    hostPathOrName: NORMAL_VOLUME,
+  };
+
+  async function stubVolumeRoot(root: StackFileRoot = volumeRoot): Promise<void> {
     const { StackFileRootsService } = await import('../services/StackFileRootsService');
-    vi.spyOn(StackFileRootsService.prototype, 'resolveRoot').mockResolvedValue(volumeRoot);
+    vi.spyOn(StackFileRootsService.prototype, 'resolveRoot').mockResolvedValue(root);
   }
 
   it('refuses a non-admin on a volume root before reaching the service', async () => {
@@ -336,20 +379,55 @@ describe('stack file roots that name Sencho\'s own volume', () => {
     expect(res.body.code).toBe('ADMIN_REQUIRED');
   });
 
+  it.each([
+    ['viewer read', () => request(app).get(`/api/stacks/${STACK}/files`).query({ rootId: normalVolumeRoot.id }).set('Cookie', viewerCookie)],
+    ['viewer write', () => request(app).put(`/api/stacks/${STACK}/files/content`).query({ rootId: normalVolumeRoot.id, path: 'config.txt' }).set('Cookie', viewerCookie).send({ content: 'x' })],
+  ])('refuses a %s on a normal named-volume root with 403', async (_name, send) => {
+    stubBrowserDocker();
+    await stubVolumeRoot(normalVolumeRoot);
+    const res = await send();
+    expect(res.status).toBe(403);
+  });
+
+  it.each([
+    ['read', () => request(app).get(`/api/stacks/${STACK}/files`).query({ rootId: normalVolumeRoot.id })],
+    ['write', () => request(app).put(`/api/stacks/${STACK}/files/content`).query({ rootId: normalVolumeRoot.id, path: 'config.txt' }).send({ content: 'x' })],
+  ])('refuses a read-only API token on a normal named-volume root %s with 403', async (_name, send) => {
+    stubBrowserDocker();
+    await stubVolumeRoot(normalVolumeRoot);
+    const token = createTestApiToken({ db: DatabaseService, scope: 'read-only', userId: adminId });
+    const res = await send().set('Authorization', `Bearer ${token}`);
+    expect(res.status).toBe(403);
+  });
+
+  it('refuses a node-admin write on a normal named-volume root at the admin gate', async () => {
+    stubBrowserDocker();
+    await stubVolumeRoot(normalVolumeRoot);
+    const res = await request(app)
+      .put(`/api/stacks/${STACK}/files/content`)
+      .query({ rootId: normalVolumeRoot.id, path: 'config.txt' })
+      .set('Cookie', nodeAdminCookie)
+      .send({ content: 'x' });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('ADMIN_REQUIRED');
+  });
+
+  it('still lets a non-admin list the stack-source root', async () => {
+    const res = await request(app)
+      .get(`/api/stacks/${STACK}/files`)
+      .set('Cookie', viewerCookie);
+    expect(res.status).toBe(200);
+    expect((res.body as Array<{ name: string }>).map((entry) => entry.name)).toContain('readme.txt');
+  });
+
   it('still lets an administrator list a normal volume root', async () => {
     stubOwnVolume();
     stubBrowserDocker();
-    const { StackFileRootsService } = await import('../services/StackFileRootsService');
-    vi.spyOn(StackFileRootsService.prototype, 'resolveRoot').mockResolvedValue({
-      ...volumeRoot,
-      id: `volume:${NORMAL_VOLUME}`,
-      label: NORMAL_VOLUME,
-      hostPathOrName: NORMAL_VOLUME,
-    } as StackFileRoot);
+    await stubVolumeRoot(normalVolumeRoot);
 
     const res = await request(app)
       .get(`/api/stacks/${STACK}/files`)
-      .query({ rootId: `volume:${NORMAL_VOLUME}` })
+      .query({ rootId: normalVolumeRoot.id })
       .set('Cookie', adminCookie);
     expect(res.status).toBe(200);
     expect(res.body).toHaveLength(1);

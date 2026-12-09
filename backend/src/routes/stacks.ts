@@ -4133,6 +4133,7 @@ type FsErrorCode =
   | 'DIR_EXISTS'
   | 'PROTECTED_FILE'
   | 'LINK_CHMOD_UNSUPPORTED'
+  | 'sencho_volume_protected'
   | 'EXDEV';
 
 function sendFsError(
