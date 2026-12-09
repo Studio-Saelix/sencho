@@ -21,7 +21,7 @@ Sencho ships with five built-in roles that map to the permissions most operators
 | **Admin** | Full operator access: deploy, edit compose, manage users, configure nodes, view audit log, every system setting | Community |
 | **Viewer** | Read-only access to stacks, logs, stats, file contents, and node listings | Community |
 | **Deployer** | Deploy, restart, stop, and start stacks, and check individual stacks for image updates. Cannot edit compose files, create or delete stacks, view nodes, or manage alert and auto-heal rules | Community |
-| **Node Admin** | Full stack and node management across the fleet, including node-scoped operational Settings. No access to users, licensing, credentials, or system-only Settings | Community |
+| **Node Admin** | Full stack and node management across the fleet, including the permission to change node-scoped operational Settings. Permission is not authentication: changing those settings on a remote node still needs a signed-in session on that node, which a hub login does not provide, so a hub Node Admin is refused on every remote. No access to users, licensing, credentials, or system-only Settings | Community |
 | **Auditor** | Read-only access to stacks, nodes, and the audit log. No write access anywhere | Community |
 
 ### Permission matrix
@@ -134,13 +134,13 @@ Scoped assignments are **additive only**. A Viewer with a scoped Deployer on `fr
 
 - A **Viewer** with a scoped **Deployer** assignment on the `frontend` stack at node `prod` can deploy, restart, and stop only that stack on `prod`. The same name on another node needs its own grant. They cannot edit compose or delete it.
 - A **Deployer** with a scoped **Node Admin** assignment on node `staging-server` can manage every stack and node operation on that server, while keeping plain Deployer rights on the rest of the fleet.
-- A **Node Admin** without any scoped assignments has full stack and node management across every node, including node-scoped operational Settings, but still cannot reach users, licensing, credentials, or system-only Settings.
+- A **Node Admin** without any scoped assignments has full stack and node management across every node and holds the permission to change node-scoped operational Settings there. Changing those settings on a remote node still needs a signed-in session on that node, so a hub Node Admin is refused on every remote even with the role. It still cannot reach users, licensing, credentials, or system-only Settings.
 
 ### Scoped permissions on remote nodes
 
 Assignments are stored on the control instance and apply when you act on a remote node, over either connection mode. A role assigned on a node grants that role's stack and node operations there, as it does on the local node. It never grants system permissions.
 
-- **Upgrade the control instance and the node.** The node has to [advertise support](/features/node-compatibility) for roles assigned on it. Until it does, actions such as running a node-wide security scan, managing notification channels, or removing an alert rule are refused with a message naming the node. Operations the node already accepted through your assignment, such as deploying a stack or changing node settings, keep working.
+- **Upgrade the control instance and the node.** The node has to [advertise support](/features/node-compatibility) for roles assigned on it. Until it does, actions such as running a node-wide security scan, managing notification channels, or removing an alert rule are refused with a message naming the node. Operations the node already accepted through your assignment, such as deploying a stack or reading its containers, keep working. Changing node-local settings, managing users, reading diagnostics, or running mutating maintenance is not one of them: those need a signed-in session on the node, and the hub forwards a machine credential rather than your session.
 - **Connect the node with a node token.** A node added with an [API token](/features/api-tokens#api-tokens-as-node-credentials) cannot apply these assignments in full.
 - **Some actions need more than a stack assignment on a remote node.** Removing an alert rule, changing or removing an auto-heal policy, running a bulk action on a label, and recovery on storage shared with other stacks need a role assigned on the node, or a global role that covers the action.
 - **Roles assigned on a node do not apply over a WebSocket connection.** The control instance checks a socket to a remote node with your global role and forwards only that role. A role assigned on the node cannot open a container exec or Host Console session, or carry any other action over a socket. Log and notification streams stay open to any signed-in user.

@@ -203,10 +203,10 @@ When a node is deleted, all scheduled tasks and update status data associated wi
 
 ## What Settings apply per node
 
-When you select a remote node in the switcher, the Settings hub filters to the panels that control that specific instance. Values saved here never cross over to other nodes.
+When you select a remote node in the switcher, the Settings hub filters to the panels that control that specific instance. Values saved here never cross over to other nodes, and saving them needs a session on the selected node.
 
 <Note>
-  Saving node-scoped settings now requires a session on that node. A proxy-mode node can be signed into, so open its own URL and sign in to change them. A Pilot node serves no UI and cannot be signed into, so in this version its node-local settings and mutating maintenance are not available from the control instance. Use proxy mode for a node whose settings or maintenance you need to manage. Fleet operations, stacks and reads keep working from the control instance.
+  Saving node-scoped settings, managing users, reading diagnostics and running mutating maintenance on a remote node now need a session on that node. A proxy-mode node can be signed into, so open its own URL and sign in to use them. A Pilot node serves no UI and cannot be signed into, so in this version those actions are not available from the control instance. Use proxy mode for a node whose settings, users or diagnostics you need to manage. Stack and fleet reads keep working from the control instance.
 </Note>
 
 | Panel | Scope | Notes |

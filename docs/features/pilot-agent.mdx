@@ -62,7 +62,7 @@ What rides through the tunnel:
 What does NOT ride through the tunnel:
 
 - Nothing inbound. The agent opens no listening port.
-- The agent serves no UI of its own. Operators work from the control instance for fleet operations, stacks and reads. Node-local settings and mutating maintenance now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so those actions are not available from the control instance in this version. Use proxy mode for a node whose settings or maintenance you need to manage.
+- The agent serves no UI of its own. Operators work from the control instance for fleet operations and stacks, and for reading stack and fleet data. Node-local settings, user management, diagnostics and mutating maintenance now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so those actions are not available from the control instance in this version. Use proxy mode for a node whose settings, users or diagnostics you need to manage.
 - The agent's internal `/api/health` endpoint is reachable only from the tunnel's loopback bridge, not from outside the agent container.
 
 ### Intentional non-parity with proxy mode
@@ -70,7 +70,7 @@ What does NOT ride through the tunnel:
 Pilot mode narrows the operator surface in a couple of places where parity with proxy mode would be misleading:
 
 - **Host console is not available on pilot nodes.** A pilot agent runs as a container with no useful shell into the underlying host, so the in-app host console is disabled at the capability level. If you need a host shell on a remote, use proxy mode for that node, or SSH in directly.
-- **Node-local settings and mutating maintenance are not available on pilot nodes in this version.** Both now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so the control instance cannot provide that session. Fleet operations, stacks and reads keep working. If you need to change a node's settings or run maintenance that changes state, such as executing a prune, use proxy mode for that node.
+- **Node-local administration is not available on pilot nodes in this version.** Node-local settings, user management, diagnostics and mutating maintenance now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so the control instance cannot provide that session. Stack and fleet reads keep working. If you need to change a node's settings, manage its users, read its diagnostics or run maintenance that changes state, such as executing a prune, use proxy mode for that node.
 - **Self-update on pilot nodes recreates the agent container in place via the compose file the operator wrote during enrollment.** This is the same code path proxy-mode nodes use; it works as long as the host runs the compose file from the same directory across updates.
 
 ## Prerequisites
@@ -191,7 +191,7 @@ If the agent container is destroyed before its first successful connect, the enr
 
 A fresh 15-minute token is issued and the previous tunnel (if any) is closed immediately so the new agent replaces it cleanly.
 
-When you upgrade the control instance to 0.98.6, every existing Pilot re-enrolls once. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. For each node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`.
+When you upgrade the control instance to 0.98.6, every existing Pilot is offline from that moment until it re-enrolls once. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node. For each node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`.
 
 ## Security and trust model
 
@@ -214,12 +214,12 @@ The agent dials `wss://` when `SENCHO_PRIMARY_URL` is `https://`. Certificate va
 
 - **The control instance trusts the agent.** A connected agent's frames are believed. A compromised remote can flood frames; the per-tunnel resource limits documented below bound the blast radius.
 - **The agent trusts the control instance.** The control instance proves its identity by producing a valid JWT under the secret it shares with itself. A compromised control instance can ask the agent to do anything the agent could do directly on its host, and the agent holds the Docker socket, so that is effectively root on the remote.
-- **Tier-trust headers (`x-sencho-tier`, `x-sencho-variant`) are only honored for bearer tokens with `node_proxy` or `pilot_tunnel` scope.** Browser session cookies cannot spoof them.
+- **Tier-trust headers (`x-sencho-tier`, `x-sencho-variant`) are only honored for bearer tokens with `node_proxy` scope.** Browser session cookies cannot spoof them.
 - **The agent exposes nothing inbound.** No port. No UI. No directly reachable health endpoint.
 
-### What rotating the JWT secret does
+### What changing the JWT secret does
 
-The tunnel JWTs are signed with the control instance's `auth_jwt_secret`. If that secret rotates (because the control instance was rebuilt from scratch, restored into a different environment, or manually rotated), every existing tunnel JWT stops verifying. Regenerate enrollment for each affected node, update the agent compose file with the fresh token, and restart the agent containers. When a **fresh** `SENCHO_ENROLL_TOKEN` is present in the running container, the agent retries enrollment and overwrites `pilot.jwt` only after a successful `enroll_ack`; you do not need to delete the data volume by hand.
+The tunnel JWTs are signed with the control instance's `auth_jwt_secret`. 0.98.6 has no in-app action or CLI command that rotates that secret; it changes when the instance is rebuilt into a fresh data directory, and a restore carries whatever secret the backup holds. If the secret changes, every existing tunnel JWT stops verifying and each Pilot node stays offline until it re-enrolls. Regenerate enrollment for each affected node, update the agent compose file with the fresh token, and restart the agent containers. When a **fresh** `SENCHO_ENROLL_TOKEN` is present in the running container, the agent retries enrollment and overwrites `pilot.jwt` only after a successful `enroll_ack`; you do not need to delete the data volume by hand.
 
 ## Self-signed control-instance TLS certificates
 
@@ -302,7 +302,7 @@ These are the boundaries operators should know about before designing a fleet ar
 - **JWT-secret rotation invalidates existing tunnel JWTs.** Rebuilding the control instance from scratch or rotating `auth_jwt_secret` requires a fresh enrollment token on each agent. When that fresh token is in the container environment, the agent re-enrolls automatically and overwrites `pilot.jwt` on success without requiring manual deletion of the file.
 - **One tunnel per node.** Splitting a node's load across multiple control instances or running multiple agent containers against the same control instance for the same node is not supported.
 - **Mesh and pilot share the per-tunnel stream pool.** A node that runs heavy Sencho Mesh traffic counts those streams against the same 1024-stream cap as HTTP and WebSocket traffic.
-- **The agent has no UI of its own.** Fleet operations, stacks and reads flow through the control instance. Node-local settings and mutating maintenance now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so those actions are not available on a Pilot node in this version. Use proxy mode for a node whose settings or maintenance you need to manage. The agent's container logs (`docker logs sencho-agent`) are the only direct visibility into agent-side behaviour.
+- **The agent has no UI of its own.** Fleet operations and stacks flow through the control instance, and so do stack and fleet reads. Node-local settings, user management, diagnostics and mutating maintenance now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so those actions are not available on a Pilot node in this version. Use proxy mode for a node whose settings, users or diagnostics you need to manage. The agent's container logs (`docker logs sencho-agent`) are the only direct visibility into agent-side behaviour.
 
 ## Sencho Mesh on Pilot Agent
 
@@ -329,8 +329,8 @@ The generic node-connectivity issues (a node showing Offline, a pilot agent stuc
     The agent sent a frame larger than the 8 MB ceiling, or the wire decoder rejected a malformed frame. Run the control instance with developer mode enabled (Settings → Operations → Developer Diagnostics) to surface the diagnostic decode log, then check the logs for `[PilotBridge:diag] Malformed frame from agent`. The agent reconnects automatically; persistent failures usually mean a version mismatch between the control instance and the agent image.
   </Accordion>
 
-  <Accordion title="A node setting or a prune is refused on a pilot node">
-    Node-local settings and mutating maintenance now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so the control instance cannot supply that session. Fleet operations, stacks and reads still work. Use proxy mode for a node whose settings or maintenance you need to manage.
+  <Accordion title="A node setting, user change, diagnostic read or prune is refused on a pilot node">
+    Node-local settings, user management, diagnostics and mutating maintenance now need a session on the node. A proxy-mode node can be signed into. A Pilot node serves no UI and cannot be signed into, so the control instance cannot supply that session. Stack and fleet reads still work. Use proxy mode for a node whose settings, users or diagnostics you need to manage.
   </Accordion>
 
   <Accordion title="I ran the enrollment command on the wrong host">

@@ -36,23 +36,27 @@ Sencho applies any necessary database migrations automatically on startup. Datab
 
 0.98.6 separates the credentials machines use from user sign-ins and requires a signed-in user for node-local administration. Upgrade the control instance first, then its nodes. Some of the changes fail closed, so an action that worked on 0.98.5 can be refused until the matching step below is done.
 
-### Rotate the JWT secret on exposed deployments
+### Replace exposed credentials
 
-If a deployment was exposed before this fix, rotate `auth_jwt_secret` as containment before you re-enroll nodes. Rotation invalidates every session and every JWT machine credential signed by this instance, including Pilot tunnel credentials and any node tokens this instance issued, so those credentials must be issued again after the rotation. Node tokens issued by a proxy-mode remote are signed by that remote and are not affected. Opaque `sen_sk_` API tokens are database rows, so they survive the rotation and must be reviewed and revoked separately in **Settings → API Tokens**.
+0.98.6 does not provide an in-app action or a CLI command that rotates `auth_jwt_secret`. The secret is generated at first-run setup and stored in `sencho.db`, so recreating the container against the same data directory, or restoring a backup, keeps the existing secret. A restore is not containment. The secret changes only when first-run setup runs against a fresh data directory, which discards every user, node and setting, or through an unsupported direct edit of the database.
+
+If the secret itself may have been exposed, no supported in-place rotation exists in this version. Treat the deployment as compromised and rebuild it from a fresh data directory, then recreate users, nodes and credentials; restoring a backup also restores the exposed secret. If only individual credentials may have been exposed, replace the ones that can be revoked: sign every user out with `docker compose exec sencho node dist/cli/clearSessions.js`, revoke every opaque `sen_sk_` API token in **Settings → API Tokens**, and regenerate enrollment for any Pilot node whose tunnel credential may have been exposed. A node token this instance issued cannot be revoked on its own: it is a stateless JWT valid for up to 365 days, and regenerating one issues a replacement without invalidating the old one. Only a change to `auth_jwt_secret` invalidates it.
+
+A secret change or rebuild invalidates every session and every JWT machine credential signed by this instance, including Pilot tunnel credentials and any node tokens this instance issued, so those credentials must be issued again. Node tokens issued by a proxy-mode remote are signed by that remote and are not affected. Opaque `sen_sk_` API tokens are database rows, so they survive the change and remain valid until revoked.
 
 ### Re-enroll every Pilot once
 
-After the control instance reaches 0.98.6, existing Pilot nodes re-enroll once. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. For each node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`. See [Pilot Agent · Re-enrollment](/features/pilot-agent#re-enrollment).
+After the control instance reaches 0.98.6, every existing Pilot node is offline from that moment until its re-enrollment is done. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node, rather than leaving Pilots unreachable while you work through them. For each node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`. See [Pilot Agent · Re-enrollment](/features/pilot-agent#re-enrollment).
 
-### Fleet pruning needs a node credential
+### Fleet pruning needs a node token
 
-Upgrade the control instance before its nodes. While a node is still on the previous version, the hub falls back to that node's older prune path, so fleet prune keeps working during the window.
+Upgrade the control instance before its nodes. While a node still runs a version without the internal prune routes, the hub falls back to that node's older prune path, so fleet prune keeps working during the window.
 
-Fleet pruning to a proxy-mode remote requires a node credential on that node's row. A stored admin API token is refused with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Save a node token for the node in **Settings → Nodes**. Pilot nodes use their tunnel credential and need no change.
+Once a proxy-mode remote runs 0.98.6 or later, fleet pruning to it needs a node token on that node's row. A stored admin API token is refused with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Before you upgrade such a node, replace the API token with a node token in **Settings → Nodes**; the fallback covers only the window while the node is still on the previous version. Pilot nodes use their tunnel credential and need no change.
 
-### Remote node settings and maintenance
+### Remote node settings, users, diagnostics and maintenance
 
-Node-local settings and mutating maintenance now require a session on the node. In proxy mode, open the node's own URL and sign in to change its settings or run maintenance. A Pilot node serves no UI and cannot be signed into, so those actions are not available from the control instance in this version. Use proxy mode for a node whose settings or maintenance you need to manage. Fleet operations, stacks and reads keep working. See [Multi-Node Management · What Settings apply per node](/features/multi-node#what-settings-apply-per-node).
+Node-local settings, user management, diagnostics and mutating maintenance now require a session on the node. A hub role does not provide one, including Admin and Node Admin, because the control instance forwards a machine credential rather than your session. In proxy mode, open the node's own URL and sign in to change its settings, manage users, read diagnostics or run maintenance. A Pilot node serves no UI and cannot be signed into, so those actions are not available from the control instance in this version. Use proxy mode for a node whose settings, users or diagnostics you need to manage. Stack and fleet reads keep working. See [Multi-Node Management · What Settings apply per node](/features/multi-node#what-settings-apply-per-node).
 
 ### Named-volume browsing
 
