@@ -5,6 +5,9 @@ import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
 import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Input } from '@/components/ui/input';
+import { ConfirmModal } from '@/components/ui/modal';
+import { SIGNING_SECRET_ROTATION_CONSEQUENCES } from '@/lib/signingSecretRotation';
 import { SettingsSection } from './SettingsSection';
 import { SettingsField } from './SettingsField';
 import { SettingsActions, SettingsPrimaryButton, SettingsSecondaryButton } from './SettingsActions';
@@ -117,6 +120,9 @@ function RecoverySkeleton() {
 export function RecoverySection() {
     const [report, setReport] = useState<DiagnosticsReport | null>(null);
     const [isLoading, setIsLoading] = useState(true);
+    const [rotateOpen, setRotateOpen] = useState(false);
+    const [isRotating, setIsRotating] = useState(false);
+    const [rotateConfirmation, setRotateConfirmation] = useState('');
 
     const load = useCallback(async () => {
         setIsLoading(true);
@@ -226,6 +232,49 @@ export function RecoverySection() {
         }
     };
 
+    const openRotate = () => {
+        setRotateConfirmation('');
+        setRotateOpen(true);
+    };
+
+    const handleRotateOpenChange = (open: boolean) => {
+        if (isRotating) return;
+        setRotateOpen(open);
+        if (!open) setRotateConfirmation('');
+    };
+
+    const rotateSigningSecret = async () => {
+        setIsRotating(true);
+        try {
+            // The backend pins this route to the instance that serves it, so
+            // this cannot rotate a remote node's key even when the browser's
+            // default node is remote.
+            const res = await apiFetch('/system/rotate-signing-secret', {
+                method: 'POST',
+                localOnly: true,
+                body: JSON.stringify({}),
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                toast.error(err?.error || 'Failed to rotate the instance signing secret.');
+                return;
+            }
+            setRotateOpen(false);
+            setRotateConfirmation('');
+            toast.success('Signing secret rotated. Sign in again.');
+            // The caller's own session was signed with the old secret, so it is
+            // invalid now. Return to sign-in rather than letting the next
+            // request discover the 401.
+            window.dispatchEvent(new Event('sencho-unauthorized'));
+        } catch (e: unknown) {
+            // apiFetch already sends a 401 to the sign-in screen. A transport
+            // failure keeps the dialog open so the operator can retry.
+            toast.error((e as Error)?.message || 'Could not rotate the instance signing secret.');
+        } finally {
+            setIsRotating(false);
+        }
+    };
+
     if (isLoading) return <RecoverySkeleton />;
 
     const dbHealth: Health = report?.database.ok ? 'ok' : 'error';
@@ -279,6 +328,56 @@ export function RecoverySection() {
                     </SettingsPrimaryButton>
                 </SettingsActions>
             </SettingsSection>
+
+            <SettingsSection
+                title="Instance signing secret"
+                kicker="this instance"
+                description="The key that signs sessions, node tokens this instance issues, Pilot tunnel credentials, registry delivery, and image-update attestations."
+            >
+                <SettingsField
+                    label="Rotate signing secret"
+                    helper="Generate a new secret and replace the stored value atomically. Use this when the current secret may have been exposed. The new secret is never shown; if the write fails, the old one keeps working."
+                    align="start"
+                >
+                    <SettingsSecondaryButton onClick={openRotate}>
+                        <AlertTriangle className="h-4 w-4" />
+                        Rotate secret
+                    </SettingsSecondaryButton>
+                </SettingsField>
+            </SettingsSection>
+
+            <ConfirmModal
+                open={rotateOpen}
+                onOpenChange={handleRotateOpenChange}
+                variant="destructive"
+                kicker="Instance signing secret"
+                title="Rotate the signing secret?"
+                description="This cannot be undone. The new secret is written only if the update succeeds."
+                confirmLabel="Rotate signing secret"
+                busyConfirmLabel="Rotating"
+                confirming={isRotating}
+                confirmDisabled={rotateConfirmation.trim() !== 'ROTATE'}
+                onConfirm={rotateSigningSecret}
+            >
+                <div className="flex flex-col gap-4">
+                    <ul className="flex list-disc flex-col gap-2 pl-5 text-sm text-stat-value">
+                        {SIGNING_SECRET_ROTATION_CONSEQUENCES.map((consequence) => (
+                            <li key={consequence}>{consequence}</li>
+                        ))}
+                    </ul>
+                    <label className="flex flex-col gap-1.5">
+                        <span className="text-sm text-stat-value">
+                            Type <span className="font-mono text-destructive">ROTATE</span> to confirm
+                        </span>
+                        <Input
+                            value={rotateConfirmation}
+                            onChange={(event) => setRotateConfirmation(event.target.value)}
+                            autoComplete="off"
+                            aria-label="Type ROTATE to confirm"
+                        />
+                    </label>
+                </div>
+            </ConfirmModal>
 
             <SettingsSection
                 title="Environment"

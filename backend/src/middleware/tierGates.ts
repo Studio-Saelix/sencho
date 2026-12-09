@@ -52,8 +52,8 @@ export const requireUserSession = (req: Request, res: Response): boolean => {
  *
  * For actions that belong to the instance itself and cannot be delegated to a
  * hub operator: local account management, authentication configuration,
- * host-bootstrap trust and instance-held provider credentials. A Pilot has no
- * local users, so this refuses there by construction.
+ * host-bootstrap trust and instance-held credentials. A Pilot has no local
+ * users, so this refuses there by construction.
  */
 export const requireLocalUserSession = (req: Request, res: Response): boolean => {
   if (req.apiTokenScope || !req.user) {

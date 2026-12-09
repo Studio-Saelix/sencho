@@ -45,6 +45,7 @@ export const AUDIT_ROUTE_SUMMARIES: Record<string, string> = {
   'POST /system/console-token': 'Generated console token',
   'POST /system/reapply-compose': 'Triggered compose reapply',
   'POST /system/image-pin-refresh': 'Re-read the Compose image pin',
+  'POST /system/rotate-signing-secret': 'Rotated the instance signing secret',
 
   // Node management
   'POST /nodes': 'Added node',
@@ -336,6 +337,10 @@ export function getAuditSummary(method: string, apiPath: string, statusCode?: nu
     }
     if (method === 'POST' && normalized.startsWith('system/prune/plan')) {
       return `Prune plan failed (${statusCode})`;
+    }
+    if (method === 'POST' && normalized.startsWith('system/rotate-signing-secret')) {
+      const outcome = statusCode >= 500 ? 'failed' : 'refused';
+      return `Signing secret rotation ${outcome} (${statusCode})`;
     }
     if (normalized.startsWith('sealed-secrets/') && (method === 'POST' || method === 'DELETE')) {
       const outcome = statusCode >= 500 ? 'failed' : 'refused';
