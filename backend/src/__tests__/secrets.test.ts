@@ -1097,21 +1097,21 @@ describe('Routes /api/secrets machine-credential rejection', () => {
         return jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' });
     }
 
-    it.each(SECRET_ENDPOINTS)('403s a full-admin API token on %s %s with SESSION_REQUIRED', async (method, p) => {
+    it.each(SECRET_ENDPOINTS)('403s a full-admin API token on %s %s with LOCAL_SESSION_REQUIRED', async (method, p) => {
         const res = await callWithToken(method, p, fullAdminToken);
         expect(res.status).toBe(403);
-        expect(res.body.code).toBe('SESSION_REQUIRED');
+        expect(res.body.code).toBe('LOCAL_SESSION_REQUIRED');
     });
 
     it.each([
         ['node_proxy', '/api/secrets'],
         ['node_proxy', '/api/secrets/1'],
-    ] as const)('403s a %s JWT on %s with SESSION_REQUIRED', async (scope, p) => {
+    ] as const)('403s a %s JWT on %s with LOCAL_SESSION_REQUIRED', async (scope, p) => {
         const res = await request(app)
             .get(p)
             .set('Authorization', `Bearer ${machineJwt(scope)}`);
         expect(res.status).toBe(403);
-        expect(res.body.code).toBe('SESSION_REQUIRED');
+        expect(res.body.code).toBe('LOCAL_SESSION_REQUIRED');
     });
 
     it('401s a pilot_tunnel JWT on /api/secrets/1 because it is not an HTTP credential', async () => {

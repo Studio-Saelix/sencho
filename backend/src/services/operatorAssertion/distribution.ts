@@ -1,5 +1,6 @@
 import { base64UrlDecode, base64UrlEncode, importPublicKey, keyIdForPublicKey, signEd25519, verifyEd25519 } from './crypto';
-import crypto from 'crypto';import { HubOperatorKeyService } from './hubKey';
+import crypto from 'crypto';
+import { HubOperatorKeyService } from './hubKey';
 import { NodeOperatorKeyring } from './nodeIdentity';
 import type { OperatorKeyPin } from './types';
 import type { ControlFrame } from '../../pilot/protocol';
@@ -78,6 +79,72 @@ export function buildOperatorKeyringFrame(): ControlFrame {
   return { t: 'ctrl', op: 'operator_keyring', payload: buildOperatorKeyringPayload() as unknown as Record<string, unknown> };
 }
 
+export interface OperatorHandshakePayload {
+  type: 'operator-handshake';
+  nonce: string;
+  kid: string;
+  signature: string;
+}
+
+export type OperatorHandshakeResult =
+  | { ok: true }
+  | { ok: false; reason: 'malformed' | 'unknown_key' | 'bad_signature' };
+
+/** The exact bytes the hub signs to prove possession at the tunnel handshake. */
+export function operatorHandshakeBytes(nonce: string, kid: string): string {
+  return `sencho-operator-handshake\n${kid}\n${nonce}`;
+}
+
+/**
+ * The hub signs a fresh nonce with its active key. The agent verifies it
+ * against a key it already pinned, which is the proof that matters on a
+ * non-confidential Pilot transport.
+ */
+export function buildOperatorHandshake(
+  nonce = crypto.randomBytes(32).toString('base64url'),
+): OperatorHandshakePayload {
+  const material = HubOperatorKeyService.getInstance().getSigningMaterial();
+  return {
+    type: 'operator-handshake',
+    nonce,
+    kid: material.kid,
+    signature: base64UrlEncode(signEd25519(operatorHandshakeBytes(nonce, material.kid), material.privateKeyPem)),
+  };
+}
+
+export function buildOperatorHandshakeFrame(): ControlFrame {
+  return { t: 'ctrl', op: 'operator_handshake', payload: buildOperatorHandshake() as unknown as Record<string, unknown> };
+}
+
+export function verifyOperatorHandshake(payload: unknown, nowMs = Date.now()): OperatorHandshakeResult {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { ok: false, reason: 'malformed' };
+  }
+  const candidate = payload as Partial<OperatorHandshakePayload>;
+  if (
+    candidate.type !== 'operator-handshake'
+    || typeof candidate.nonce !== 'string'
+    || candidate.nonce.length < 16
+    || candidate.nonce.length > 128
+    || typeof candidate.kid !== 'string'
+    || typeof candidate.signature !== 'string'
+  ) {
+    return { ok: false, reason: 'malformed' };
+  }
+  const pin = NodeOperatorKeyring.getInstance().getPin(candidate.kid, nowMs);
+  if (!pin) return { ok: false, reason: 'unknown_key' };
+  let signature: Buffer;
+  try {
+    signature = base64UrlDecode(candidate.signature);
+  } catch {
+    return { ok: false, reason: 'malformed' };
+  }
+  if (!verifyEd25519(operatorHandshakeBytes(candidate.nonce, candidate.kid), signature, pin.publicKeyPem)) {
+    return { ok: false, reason: 'bad_signature' };
+  }
+  return { ok: true };
+}
+
 function parsePayload(value: unknown): OperatorKeyringPayload {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('keyring payload is not an object');
   const payload = value as Partial<OperatorKeyringPayload>;
@@ -125,7 +192,16 @@ export interface KeyringInstallResult {
   ok: boolean;
   installed: number;
   firstUse: boolean;
-  reason?: 'malformed' | 'unknown_signer' | 'bad_signature';
+  reason?: 'malformed' | 'unknown_signer' | 'bad_signature' | 'first_use_denied';
+}
+
+export interface InstallKeyringOptions {
+  /**
+   * Whether an empty keyring may install a payload over TLS-authenticated
+   * transport. A non-confidential Pilot transport sets this false: there is no
+   * pinned key to verify and no TLS to authenticate the hub.
+   */
+  allowFirstUse?: boolean;
 }
 
 /**
@@ -164,7 +240,12 @@ export function installOperatorKeyFromEnvironment(env: NodeJS.ProcessEnv = proce
  * The keyring is only mutated after the signature verifies, so a failed payload
  * changes nothing.
  */
-export function installOperatorKeyring(payload: unknown, nowMs = Date.now()): KeyringInstallResult {
+export function installOperatorKeyring(
+  payload: unknown,
+  nowMs = Date.now(),
+  options: InstallKeyringOptions = {},
+): KeyringInstallResult {
+  const allowFirstUse = options.allowFirstUse !== false;
   let parsed: OperatorKeyringPayload;
   try {
     parsed = parsePayload(payload);
@@ -211,8 +292,14 @@ export function installOperatorKeyring(payload: unknown, nowMs = Date.now()): Ke
       return { ok: false, installed: 0, firstUse: false, reason: hasTrustedCandidate ? 'bad_signature' : 'unknown_signer' };
     }
   } else {
-    // No key has ever been trusted here. The tunnel credential authenticated
-    // the hub; the payload proves possession of a key it names.
+    // No key has ever been trusted here. On a confidential transport (TLS or
+    // the authenticated tunnel) the payload proves possession of a key it
+    // names. On a non-confidential Pilot transport there is no such anchor, so
+    // first use is refused: the hub must be pinned through enrollment or a
+    // local confirmation first.
+    if (!allowFirstUse) {
+      return { ok: false, installed: 0, firstUse: false, reason: 'first_use_denied' };
+    }
     firstUse = true;
     for (const signature of candidates) {
       const key = keyById.get(signature.kid)!;

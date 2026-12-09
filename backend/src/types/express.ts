@@ -48,6 +48,8 @@ declare global {
       operatorCorrelationId?: string;
       /** The signed idempotency key of the assertion this hop carried or minted. */
       operatorIdempotencyKey?: string | null;
+      /** The signed body binding (`sha256` digest or `channel`) for the idempotency scope. */
+      operatorIdempotencyDigest?: string | null;
       /**
        * Hub-side: the target supports assertions and the credential predicate
        * passed, so `prepareHopHeaders` may mint. Set after the capability probe.

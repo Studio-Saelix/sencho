@@ -1,3 +1,4 @@
+import net from 'net';
 import type { Request, Response } from 'express';
 import { COOKIE_NAME } from '../../helpers/constants';
 import { hasRelayedCallMarker } from '../license-headers';
@@ -5,6 +6,7 @@ import { DatabaseService } from '../DatabaseService';
 import type { Node } from '../DatabaseService';
 import type { ProxyTarget } from '../NodeRegistry';
 import { probeTargetCapability } from '../../helpers/remoteCapabilities';
+import { isOperatorSessionAdminRoute } from '../../helpers/operatorSessionRoutes';
 import { OP_ASSERTION_CAPABILITY } from './capability';
 import { buildClaimBinding, bodyRuleFor, forwardedUrlFor, OPERATOR_ASSERTION_BODY_LIMIT_BYTES } from './binding';
 import { signOperatorAssertion } from './assertion';
@@ -109,6 +111,9 @@ export function mintOperatorAssertion(
   const db = DatabaseService.getInstance();
   const node = db.getNode(req.nodeId);
   if (!node || node.type !== 'remote') return null;
+  // A pending identity means a node presented a changed value and no operator
+  // has confirmed it. Minting stays stopped for that node.
+  if (node.operator_pending_installation_id) return null;
   const audience = node.operator_installation_id;
   if (!audience) return null;
 
@@ -194,11 +199,43 @@ export function resetOperatorAssertionSupportCacheForTest(): void {
 }
 
 /**
- * Prepare a hop for minting, before dispatch.
+ * Whether the hop's transport protects the assertion. HTTPS/WSS is the network
+ * rule; a Pilot loopback and a loopback proxy target are local and carry no
+ * network transit, the same trust boundary as the bridge.
  *
- * Returns false only when a response has been sent. A false `proxyOperatorAssertion`
- * means the hop continues under the existing model.
+ * Loopback is matched as a literal, never by resolving the name here: this
+ * predicate runs per hop from two gates, and a check-then-connect DNS decision
+ * would add latency and a rebinding window. A hostname such as
+ * `127.0.0.1.nip.io` is not a loopback literal and is refused as a network
+ * target.
  */
+export function isConfidentialOperatorTarget(target: ProxyTarget): boolean {
+  const protocol = target.apiUrl.slice(0, target.apiUrl.indexOf(':')).toLowerCase();
+  if (protocol === 'https' || protocol === 'wss' || target.trustedLoopback) return true;
+  try {
+    const host = new URL(target.apiUrl).hostname.toLowerCase();
+    // Node keeps the brackets on an IPv6 hostname: new URL('http://[::1]').hostname === '[::1]'.
+    const literal = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    if (literal === 'localhost' || literal === '::1') return true;
+    return net.isIP(literal) === 4 && literal.startsWith('127.');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether this is a person's session-gated administration hop to a network
+ * proxy node over plain HTTP. Such a hop cannot carry an assertion, so the
+ * gateway refuses it with a TLS-specific code instead of letting the node answer
+ * a generic SESSION_REQUIRED. Shared by the dispatch gate and the legacy-node
+ * gate.
+ */
+export function operatorSessionPlainHttpRefusal(req: Request, node: Node, target: ProxyTarget): boolean {
+  if (!req.user || req.apiTokenScope || req.machineAuthScope) return false;
+  if (node.mode === 'pilot_agent' || isConfidentialOperatorTarget(target)) return false;
+  return isOperatorSessionAdminRoute(req.method, req.path);
+}
+
 export async function prepareOperatorAssertionHop(
   req: Request,
   res: Response,
@@ -208,8 +245,15 @@ export async function prepareOperatorAssertionHop(
   req.proxyOperatorAssertion = false;
   const predicate = evaluateMintPredicate(req);
   if (!predicate.ok) return true;
+  if (operatorSessionPlainHttpRefusal(req, node, target)) {
+    res.status(403).json({
+      error: 'Operator administration of this node requires HTTPS. Use an HTTPS node URL or a Pilot tunnel.',
+      code: 'OPERATOR_ASSERTION_TLS_REQUIRED',
+    });
+    return false;
+  }
+  if (!isConfidentialOperatorTarget(target)) return true;
   if (!node.operator_installation_id) return true;
-  if (node.mode !== 'pilot_agent' && !target.apiUrl.startsWith('https:')) return true;
 
   const supported = await supportsOperatorAssertion(node, target);
   if (!supported) return true;

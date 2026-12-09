@@ -45,27 +45,37 @@ export function redactOperatorProtocolText(value: unknown): string {
  */
 export const operatorReadAudit: RequestHandler = (req: Request, res: Response, next: NextFunction): void => {
   const principal = req.operatorPrincipal;
-  if (!principal || (req.method !== 'GET' && req.method !== 'HEAD')) {
+  const isRead = req.method === 'GET' || req.method === 'HEAD';
+  const hubRead = !principal && isRead && (
+    typeof req.operatorCorrelationId === 'string' || res.locals.operatorRefusal === true
+  );
+  if (!isRead || (!principal && !hubRead)) {
     next();
     return;
   }
 
   res.on('finish', () => {
     try {
+      const operatorName = principal?.username ?? req.user?.username ?? 'unknown';
       DatabaseService.getInstance().insertAuditLog({
         timestamp: Date.now(),
-        username: principal.username,
+        username: operatorName,
         method: req.method,
         path: `/api${req.path}`,
         status_code: res.statusCode,
         node_id: req.nodeId > 0 ? req.nodeId : null,
         ip_address: req.ip || '',
-        summary: 'Operator read',
-        acting_as: `hub:${principal.hubInstanceId}`,
-        operator_username: principal.username,
-        operator_id: String(principal.userId),
-        operator_hub_instance: principal.hubInstanceId,
-        correlation_id: principal.correlationId,
+        summary: principal
+          ? 'Operator read'
+          : (typeof res.locals.auditSummary === 'string' ? res.locals.auditSummary : 'Operator read refused'),
+        // A node row names the hub instance and the operator; the hub's own row
+        // keeps the person in `username` and only the signed correlation id, so
+        // the two rows pair without inventing a local operator identity.
+        acting_as: principal ? `hub:${principal.hubInstanceId}` : null,
+        operator_username: principal?.username ?? null,
+        operator_id: principal ? String(principal.userId) : null,
+        operator_hub_instance: principal?.hubInstanceId ?? null,
+        correlation_id: principal?.correlationId ?? req.operatorCorrelationId,
       });
     } catch (error) {
       console.error('[OperatorAudit] Failed to write operator read:', error instanceof Error ? error.message : 'unknown');

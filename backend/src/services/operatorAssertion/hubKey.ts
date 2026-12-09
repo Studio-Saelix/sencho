@@ -197,38 +197,6 @@ export class HubOperatorKeyService {
   }
 
   /**
-   * Add a fresh active key and keep the previous one for its overlap window.
-   * Rotation distribution belongs to the second slice; this is the storage
-   * primitive it uses.
-   */
-  public rotate(): HubKeyPublic {
-    const state = this.load();
-    const generated = generateHubKey();
-    const now = Date.now();
-    state.keys.push({
-      kid: generated.kid,
-      publicKeyPem: generated.publicKeyPem,
-      privateKeyEnc: CryptoService.getInstance().encrypt(generated.privateKeyPem),
-      createdAt: now,
-      activatedAt: now,
-      retiredAt: null,
-    });
-    state.activeKid = generated.kid;
-    writeStore(state);
-    return this.getActivePublicKey();
-  }
-
-  /** Retire a key. The active key cannot be retired. */
-  public retire(kid: string): void {
-    const state = this.load();
-    if (kid === state.activeKid) throw new Error('cannot retire the active hub operator key');
-    const stored = state.keys.find((key) => key.kid === kid);
-    if (!stored) throw new Error('unknown hub operator key id');
-    stored.retiredAt = Date.now();
-    writeStore(state);
-  }
-
-  /**
    * The active signing material. Only the assertion signer calls this; the value
    * must never be logged, stored elsewhere, or sent in a response.
    */
@@ -243,9 +211,9 @@ export class HubOperatorKeyService {
   }
 
   /**
-   * Every non-retired signing material, for keyring distribution during a
-   * rotation. The assertion signer still uses only the active key; this is for
-   * the envelope a node verifies against the key it already trusts.
+   * Every stored signing material, for keyring distribution. A rollover that
+   * would add a second key and retire the first is deliberately not in this
+   * slice: it needs a retirement window the node enforces, and slice 3 owns it.
    */
   public getSigningMaterials(): HubKeySigningMaterial[] {
     const state = this.load();

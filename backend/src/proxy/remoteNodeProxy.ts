@@ -112,6 +112,7 @@ import {
   hopBodyRule,
   hopForwardedUrl,
   mintOperatorAssertion,
+  operatorSessionPlainHttpRefusal,
   prepareOperatorAssertionHop,
   refuseOversizedOperatorBody,
 } from '../services/operatorAssertion/mint';
@@ -317,14 +318,15 @@ function releaseInteractiveReadDeadline(req: Request): void {
  * those into the outgoing request and emits `proxyReq` only for some requests,
  * so nothing a remote relies on may wait for that event.
  */
-function prepareHopHeaders(req: Request): void {
+function prepareHopHeaders(req: Request, res: Response): boolean {
   const headers = req.headers;
 
   // Mint before any header is replaced: the predicate must judge the request as
   // it arrived, including a relayed-call marker. The token is set at the end of
   // this function, after the strip-then-set pass, so a caller-supplied assertion
   // can never survive beside the one this hop signs.
-  const mintedAssertion = req.proxyOperatorAssertion === true && evaluateMintPredicate(req).ok
+  const assertionSelected = req.proxyOperatorAssertion === true;
+  const mintedAssertion = assertionSelected && evaluateMintPredicate(req).ok
     ? mintOperatorAssertion(req, {
         method: req.method,
         forwardedUrl: hopForwardedUrl(req),
@@ -332,6 +334,18 @@ function prepareHopHeaders(req: Request): void {
         rawBody: req.rawBody,
       })
     : null;
+  if (assertionSelected && !mintedAssertion) {
+    // Once the gate selected an assertion for this hop, a mint failure is a
+    // refusal. Continuing without it would silently downgrade a person to the
+    // machine credential, which is exactly the fallback the design forbids.
+    res.locals.operatorRefusal = true;
+    res.locals.auditSummary = 'Refused operator hop: assertion mint failed';
+    res.status(503).json({
+      error: 'Operator authorization could not be minted for this hop. Retry, and if it persists check the node identity binding.',
+      code: 'OPERATOR_ASSERTION_MINT_FAILED',
+    });
+    return false;
+  }
 
   // Read the caller's negotiation and what this instance validated before the
   // headers they come from are replaced.
@@ -461,6 +475,7 @@ function prepareHopHeaders(req: Request): void {
   if (mintedAssertion) {
     headers[OPERATOR_ASSERTION_HEADER] = mintedAssertion.token;
   }
+  return true;
 }
 
 /**
@@ -673,7 +688,7 @@ export function createRemoteProxyMiddleware(): RequestHandler {
   const createHop = (options: Parameters<typeof createProxyMiddleware<Request, Response>>[0]): RequestHandler => {
     const hop = createProxyMiddleware<Request, Response>(options);
     return (req, res, next) => {
-      prepareHopHeaders(req);
+      if (!prepareHopHeaders(req, res)) return;
       void hop(req, res, next);
     };
   };
@@ -902,6 +917,19 @@ export function createRemoteProxyMiddleware(): RequestHandler {
             operatorSessionsRefusalMessage(node.name, node.mode),
             'NODE_UPGRADE_REQUIRED',
           );
+          recordRefusedAdminRead(req, res, summary);
+          return;
+        }
+        // The node enforces operator sessions, but this hop cannot carry one
+        // over plain HTTP. Refuse it with a TLS-specific code rather than
+        // relaying the node's generic SESSION_REQUIRED.
+        if (operatorSessionPlainHttpRefusal(req, node, target)) {
+          res.setHeader(REMOTE_READ_FAILURE_HEADER, 'operator-tls-required');
+          const summary = markRefusedAdminHop(res, node.name, 'OPERATOR_TLS_REQUIRED');
+          res.status(403).json({
+            error: 'Operator administration of this node requires HTTPS. Use an HTTPS node URL or a Pilot tunnel.',
+            code: 'OPERATOR_ASSERTION_TLS_REQUIRED',
+          });
           recordRefusedAdminRead(req, res, summary);
           return;
         }
@@ -1628,7 +1656,9 @@ function refuseUpgradeRequired(res: Response, message: string, code?: string): v
 function markRefusedAdminHop(res: Response, nodeName: string, code: string): string {
   const summary = code === 'NODE_UPGRADE_REQUIRED'
     ? `Refused node administration: "${nodeName}" does not enforce operator sessions (${code})`
-    : `Refused node administration: "${nodeName}" operator-sessions check failed (${code})`;
+    : code === 'OPERATOR_TLS_REQUIRED'
+      ? `Refused node administration: "${nodeName}" is reached over plain HTTP (${code})`
+      : `Refused node administration: "${nodeName}" operator-sessions check failed (${code})`;
   res.locals.auditSummary = summary;
   return summary;
 }

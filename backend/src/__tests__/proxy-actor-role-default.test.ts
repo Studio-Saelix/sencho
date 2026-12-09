@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import type { AddressInfo } from 'net';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { pinTestHubOperatorKey } from './helpers/pinTestHubKey';
 import {
   PROXY_DEPLOY_ACTOR_HEADER,
   PROXY_DEPLOY_SOURCE_HEADER,
@@ -150,6 +151,7 @@ beforeAll(async () => {
     { scope: 'pilot_enroll', nodeId: nodes.pilot, enrollNonce: crypto.randomUUID() }, TEST_JWT_SECRET, { expiresIn: '15m' },
   );
   db.createPilotEnrollment(nodes.pilot, crypto.createHash('sha256').update(enroll).digest('hex'), Date.now() + 15 * 60 * 1000);
+  await pinTestHubOperatorKey();
   const { PilotAgent } = await import('../pilot/agent');
   const { PilotTunnelManager } = await import('../services/PilotTunnelManager');
   agent = new PilotAgent({

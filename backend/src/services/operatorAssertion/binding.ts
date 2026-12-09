@@ -33,7 +33,25 @@ export function bodyRuleFor(method: string, contentType: string | undefined): Op
 
 /** The exact path and query bytes this hop sends, with no decoding or normalisation. */
 export function forwardedUrlFor(req: Request): string {
-  return hopPath(req.path, req);
+  // http-proxy sends `target.path + rewritten path`: a proxy node configured
+  // with a base path (https://host/sencho) receives /sencho/api/..., while a
+  // Pilot loopback target has no base path. The rewritten path must be built
+  // from `req.url` (which still carries the query at this point), exactly as
+  // pathRewrite will build it.
+  const rewritten = hopPath(req.url, req);
+  let base = '';
+  if (req.proxyTarget) {
+    try {
+      const pathname = new URL(req.proxyTarget.apiUrl).pathname.replace(/\/+$/, '');
+      if (pathname !== '' && pathname !== '/') base = pathname;
+    } catch {
+      // A malformed target is refused before a hop is created; no base path.
+    }
+  }
+  if (!base) return rewritten;
+  const [pathname, ...query] = rewritten.split('?');
+  const joined = `${base}${pathname}`.replace(/\/+/g, '/');
+  return query.length > 0 ? `${joined}?${query.join('?')}` : joined;
 }
 
 export interface ClaimBinding {
@@ -86,11 +104,18 @@ export function verifyClaimBinding(claims: OperatorAssertionClaims, req: Request
       throw new OperatorAssertionError('bad_body', 'a hashed binding cannot authorise a read');
     }
     // The node's JSON parser records the bytes it received before this runs. A
-    // missing buffer is a refusal: hashing a re-serialised body would authorise
-    // bytes the sender never signed.
-    const rawBody = req.rawBody;
+    // missing buffer is a refusal unless the request declares no body at all:
+    // body-parser does not invoke its verify callback for an empty payload, and
+    // an empty mutation still has the fixed hash of zero bytes.
+    let rawBody = req.rawBody;
     if (!rawBody) {
-      throw new OperatorAssertionError('bad_body', 'the request body was not buffered for binding');
+      const declaredLength = req.headers['content-length'];
+      const declaresEmpty = (declaredLength === '0' || declaredLength === undefined)
+        && req.headers['transfer-encoding'] === undefined;
+      if (!declaresEmpty) {
+        throw new OperatorAssertionError('bad_body', 'the request body was not buffered for binding');
+      }
+      rawBody = Buffer.alloc(0);
     }
     if (rawBody.length > OPERATOR_ASSERTION_BODY_LIMIT_BYTES) {
       throw new OperatorAssertionError('bad_body', 'the request body exceeds the assertion body cap');

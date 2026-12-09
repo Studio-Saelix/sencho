@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import { authMiddleware } from '../middleware/auth';
-import { requireAdmin, requireUserSession, requireBody } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession, requireBody } from '../middleware/tierGates';
 import {
     SecretsService,
     PushBusyError,
@@ -21,9 +21,10 @@ import { sanitizeForLog } from '../utils/safeLog';
 
 export const secretsRouter = Router();
 
-// Fleet Secrets holds operator-owned credentials, so every route requires a
-// signed-in admin user. requireUserSession rejects API tokens and node_proxy
-// machine credentials, then requireAdmin enforces the role.
+// Fleet Secrets holds operator-owned credentials in this instance's store, so
+// every route requires a signed-in admin user on this instance.
+// requireLocalUserSession rejects API tokens, machine credentials and a hub
+// operator, then requireAdmin enforces the role.
 //
 // Bundle reads are always masked: key names and metadata only. Plaintext leaves
 // the server only through one short-lived, single-use reveal per key.
@@ -205,7 +206,7 @@ function sendServiceError(res: Response, err: unknown, fallback: string): void {
 }
 
 secretsRouter.get('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     try {
         const items = SecretsService.getInstance().list();
@@ -217,7 +218,7 @@ secretsRouter.get('/', authMiddleware, async (req: Request, res: Response): Prom
 });
 
 secretsRouter.post('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -262,7 +263,7 @@ secretsRouter.post('/', authMiddleware, async (req: Request, res: Response): Pro
 });
 
 secretsRouter.get('/:id', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     try {
         const id = parseIntParam(req, res, 'id', 'secret ID');
@@ -284,7 +285,7 @@ secretsRouter.get('/:id', authMiddleware, async (req: Request, res: Response): P
 });
 
 secretsRouter.patch('/:id', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -341,7 +342,7 @@ secretsRouter.patch('/:id', authMiddleware, async (req: Request, res: Response):
 // must read the old values. A readable bundle is refused by the service, so
 // this stays a recovery action rather than a second general write path.
 secretsRouter.post('/:id/replace', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -387,7 +388,7 @@ secretsRouter.post('/:id/replace', authMiddleware, async (req: Request, res: Res
 });
 
 secretsRouter.delete('/:id', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     try {
         const id = parseIntParam(req, res, 'id', 'secret ID');
@@ -406,7 +407,7 @@ secretsRouter.delete('/:id', authMiddleware, async (req: Request, res: Response)
 });
 
 secretsRouter.get('/:id/versions', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     try {
         const id = parseIntParam(req, res, 'id', 'secret ID');
@@ -423,7 +424,7 @@ secretsRouter.get('/:id/versions', authMiddleware, async (req: Request, res: Res
 });
 
 secretsRouter.post('/:id/reveal-grant', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -447,7 +448,7 @@ secretsRouter.post('/:id/reveal-grant', authMiddleware, async (req: Request, res
 });
 
 secretsRouter.post('/:id/reveal', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -471,7 +472,7 @@ secretsRouter.post('/:id/reveal', authMiddleware, async (req: Request, res: Resp
 });
 
 secretsRouter.post('/:id/import-from-stack/preview', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -494,7 +495,7 @@ secretsRouter.post('/:id/import-from-stack/preview', authMiddleware, async (req:
 });
 
 secretsRouter.post('/:id/import-from-stack', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -543,7 +544,7 @@ secretsRouter.post('/:id/import-from-stack', authMiddleware, async (req: Request
 });
 
 secretsRouter.post('/:id/push/preview', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {
@@ -566,7 +567,7 @@ secretsRouter.post('/:id/push/preview', authMiddleware, async (req: Request, res
 });
 
 secretsRouter.post('/:id/push', authMiddleware, async (req: Request, res: Response): Promise<void> => {
-    if (!requireUserSession(req, res)) return;
+    if (!requireLocalUserSession(req, res)) return;
     if (!requireAdmin(req, res)) return;
     if (!requireBody(req, res)) return;
     try {

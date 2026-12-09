@@ -56,6 +56,30 @@ function isServedLocally(nodeId: number): boolean {
  * token is preferred over cookie so node-to-node proxy calls aren't shadowed
  * by a stale cross-instance cookie.
  */
+
+/**
+ * Record a refused operator assertion on the node. The request never reaches the
+ * route or the ordinary audit middleware, so this is the only row an attempted
+ * administration leaves. The token and the untrusted header are never stored;
+ * only a bounded reason is.
+ */
+function auditRefusedAssertion(req: Request, status: number, reason: string): void {
+  try {
+    DatabaseService.getInstance().insertAuditLog({
+      timestamp: Date.now(),
+      username: 'operator-assertion',
+      method: req.method,
+      path: `/api${req.path}`,
+      status_code: status,
+      node_id: req.nodeId > 0 ? req.nodeId : null,
+      ip_address: req.ip || '',
+      summary: `Refused operator assertion: ${reason}`,
+    });
+  } catch (err) {
+    console.error('[Auth] Failed to audit a refused operator assertion:', getErrorMessage(err, 'unknown'));
+  }
+}
+
 export const authMiddleware: RequestHandler = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   // authGate already authenticated this request; a router that also mounts
   // authMiddleware would otherwise verify the same assertion twice and consume
@@ -77,6 +101,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
   // branch below; every other credential kind is a 403 below.
   const assertionHeader = readOperatorAssertionHeader(req);
   if (assertionHeader.kind === 'invalid') {
+    auditRefusedAssertion(req, 403, 'invalid-header');
     res.status(403).json({ error: 'Invalid operator assertion header', code: 'OPERATOR_ASSERTION_REJECTED' });
     return;
   }
@@ -89,6 +114,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
   // codeql[js/user-controlled-bypass]
   if (!token) {
     if (carriesAssertion) {
+      auditRefusedAssertion(req, 403, 'no-credential');
       res.status(403).json({ error: 'Operator assertion requires this node\'s node credential', code: 'OPERATOR_ASSERTION_REJECTED' });
       return;
     }
@@ -105,6 +131,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       // An opaque token cannot be upgraded to operator authority, and an
       // assertion presented beside one is refused rather than ignored.
       if (carriesAssertion) {
+        auditRefusedAssertion(req, 403, 'api-token');
         res.status(403).json({ error: 'An operator assertion cannot be presented with an API token', code: 'OPERATOR_ASSERTION_REJECTED' });
         return;
       }
@@ -152,6 +179,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     // the second factor clears.
     if (decoded.scope === MFA_PENDING_SCOPE) {
       if (carriesAssertion) {
+        auditRefusedAssertion(req, 403, 'pending-session');
         res.status(403).json({ error: 'An operator assertion cannot be presented with a pending session', code: 'OPERATOR_ASSERTION_REJECTED' });
         return;
       }
@@ -170,6 +198,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     // branch. Any other credential kind carrying one is refused here, before
     // that credential's own handling, and never falls through to a session.
     if (carriesAssertion && decoded.scope !== 'node_proxy') {
+      auditRefusedAssertion(req, 403, 'wrong-credential-kind');
       res.status(403).json({
         error: 'An operator assertion requires this node\'s node credential',
         code: 'OPERATOR_ASSERTION_REJECTED',
@@ -254,11 +283,13 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
         // A browser cookie beside it means the request carries two credential
         // kinds, which the design refuses rather than choosing between them.
         if (req.cookies[COOKIE_NAME]) {
+          auditRefusedAssertion(req, 403, 'user-cookie');
           res.status(403).json({ error: 'An operator assertion cannot be presented with a user cookie', code: 'OPERATOR_ASSERTION_REJECTED' });
           return;
         }
         const outcome = verifyInboundOperatorAssertion(req, assertionHeader.token);
         if (!outcome.ok) {
+          auditRefusedAssertion(req, outcome.status, `verification:${outcome.reason}`);
           res.status(outcome.status).json({
             error: outcome.status === 503
               ? 'Operator assertion admission is temporarily unavailable'

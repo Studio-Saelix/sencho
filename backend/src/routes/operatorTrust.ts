@@ -5,7 +5,6 @@ import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
 import { fingerprintForPublicKey, importPublicKey } from '../services/operatorAssertion/crypto';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
-import { PilotTunnelManager } from '../services/PilotTunnelManager';
 
 /**
  * Local confirmation of a hub operator key on a proxy node.
@@ -104,25 +103,4 @@ operatorTrustRouter.get('/hub-key', (req: Request, res: Response): void => {
     fingerprint: key.fingerprint,
     activatedAt: key.activatedAt,
   });
-});
-
-operatorTrustRouter.post('/hub-key/rotate', (req: Request, res: Response): void => {
-  if (!guard(req, res)) return;
-  try {
-    const key = HubOperatorKeyService.getInstance().rotate();
-    // Connected Pilots receive the new key immediately, signed by the key they
-    // already trust. A proxy node's administrator confirms the new fingerprint
-    // locally before pinning it.
-    PilotTunnelManager.getInstance().broadcastOperatorKeyring();
-    res.json({
-      success: true,
-      kid: key.kid,
-      fingerprint: key.fingerprint,
-      instanceId: key.instanceId,
-      note: 'Nodes that have not received this key fail closed until they do.',
-    });
-  } catch (error) {
-    res.status(500).json({ error: 'Could not rotate the hub operator key.' });
-    void error;
-  }
 });

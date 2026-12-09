@@ -30,6 +30,9 @@ let NodeInstallationIdentity: typeof import('../services/operatorAssertion/nodeI
 let buildOperatorKeyringPayload: typeof import('../services/operatorAssertion/distribution').buildOperatorKeyringPayload;
 let installOperatorKeyring: typeof import('../services/operatorAssertion/distribution').installOperatorKeyring;
 let installOperatorKeyFromEnvironment: typeof import('../services/operatorAssertion/distribution').installOperatorKeyFromEnvironment;
+let buildOperatorHandshake: typeof import('../services/operatorAssertion/distribution').buildOperatorHandshake;
+let verifyOperatorHandshake: typeof import('../services/operatorAssertion/distribution').verifyOperatorHandshake;
+let isConfidentialOperatorTarget: typeof import('../services/operatorAssertion/mint').isConfidentialOperatorTarget;
 let mintOperatorAssertion: typeof import('../services/operatorAssertion/mint').mintOperatorAssertion;
 let prepareOperatorAssertionHop: typeof import('../services/operatorAssertion/mint').prepareOperatorAssertionHop;
 let resetOperatorAssertionSupportCacheForTest: typeof import('../services/operatorAssertion/mint').resetOperatorAssertionSupportCacheForTest;
@@ -56,8 +59,9 @@ beforeAll(async () => {
   ({ HubOperatorKeyService } = await import('../services/operatorAssertion/hubKey'));
   ({ NodeOperatorKeyring, NodeInstallationIdentity } = await import('../services/operatorAssertion/nodeIdentity'));
   ({ buildOperatorKeyringPayload, installOperatorKeyring, installOperatorKeyFromEnvironment } = await import('../services/operatorAssertion/distribution'));
+  ({ buildOperatorHandshake, verifyOperatorHandshake } = await import('../services/operatorAssertion/distribution'));
   ({ mintOperatorAssertion } = await import('../services/operatorAssertion/mint'));
-  ({ prepareOperatorAssertionHop, resetOperatorAssertionSupportCacheForTest } = await import('../services/operatorAssertion/mint'));
+  ({ prepareOperatorAssertionHop, resetOperatorAssertionSupportCacheForTest, isConfidentialOperatorTarget } = await import('../services/operatorAssertion/mint'));
   ({ generateHubKey } = await import('../services/operatorAssertion/crypto'));
 
   db = DatabaseService.getInstance();
@@ -117,18 +121,29 @@ describe('keyring distribution', () => {
     expect(NodeOperatorKeyring.getInstance().listPins()).toHaveLength(0);
   });
 
-  it('installs a rotated key signed by the key the node already trusts', () => {
-    const first = buildOperatorKeyringPayload();
-    expect(installOperatorKeyring(first).ok).toBe(true);
-    const oldKid = HubOperatorKeyService.getInstance().getActiveKeyId();
-
-    const rotated = HubOperatorKeyService.getInstance().rotate();
+  it('refuses a first-use keyring on a non-confidential transport', () => {
     const payload = buildOperatorKeyringPayload();
-    const result = installOperatorKeyring(payload);
-    expect(result.ok).toBe(true);
-    expect(NodeOperatorKeyring.getInstance().getPin(rotated.kid)).not.toBeNull();
-    // The old key stays trusted through the overlap window.
-    expect(NodeOperatorKeyring.getInstance().getPin(oldKid)).not.toBeNull();
+    const denied = installOperatorKeyring(payload, Date.now(), { allowFirstUse: false });
+    expect(denied.ok).toBe(false);
+    expect(denied.reason).toBe('first_use_denied');
+    expect(NodeOperatorKeyring.getInstance().listPins()).toHaveLength(0);
+
+    const allowed = installOperatorKeyring(payload, Date.now(), { allowFirstUse: true });
+    expect(allowed.ok).toBe(true);
+    expect(allowed.firstUse).toBe(true);
+  });
+
+  it('verifies the hub handshake proof against a pinned key and refuses a tampered one', () => {
+    expect(installOperatorKeyring(buildOperatorKeyringPayload()).ok).toBe(true);
+    const proof = buildOperatorHandshake('nonce-for-the-agent-0001');
+    expect(verifyOperatorHandshake(proof).ok).toBe(true);
+    expect(verifyOperatorHandshake({ ...proof, nonce: 'nonce-for-the-agent-0002' })).toMatchObject({
+      ok: false,
+      reason: 'bad_signature',
+    });
+
+    NodeOperatorKeyring.getInstance().clear();
+    expect(verifyOperatorHandshake(proof)).toMatchObject({ ok: false, reason: 'unknown_key' });
   });
 
   it('refuses a payload whose signatures are by keys the node does not trust', () => {
@@ -168,6 +183,22 @@ describe('node installation identity', () => {
     expect(res.status).toBe(200);
     expect(res.body.operatorInstallationId).toBe(id);
     expect(NodeInstallationIdentity.getInstance().getInstallationId()).toBe(id);
+  });
+
+  it('advertises operator assertions only after a hub key is pinned', async () => {
+    const before = await request(app).get('/api/meta');
+    expect(before.body.capabilities).not.toContain('operator-assertion-v1');
+
+    const key = HubOperatorKeyService.getInstance().getActivePublicKey();
+    NodeOperatorKeyring.getInstance().trust({
+      kid: key.kid,
+      publicKeyPem: key.publicKeyPem,
+      hubInstanceId: key.instanceId,
+      activatedAt: Date.now() - 60_000,
+    });
+
+    const after = await request(app).get('/api/meta');
+    expect(after.body.capabilities).toContain('operator-assertion-v1');
   });
 
   it('binds a proxy node from its registration meta and refuses a second node with the same identity', async () => {
@@ -232,7 +263,8 @@ describe('node installation identity', () => {
         .post(`/api/nodes/${nodeId}/operator-identity/refresh`)
         .set('Cookie', adminCookie);
       expect(first.status).toBe(200);
-      expect(db.getNode(nodeId)?.operator_installation_id).toBe(identity);
+      const firstIdentity = identity;
+      expect(db.getNode(nodeId)?.operator_installation_id).toBe(firstIdentity);
 
       identity = crypto.randomUUID();
       const changed = await request(app)
@@ -240,16 +272,21 @@ describe('node installation identity', () => {
         .set('Cookie', adminCookie);
       expect(changed.status).toBe(409);
       expect(changed.body.code).toBe('NODE_IDENTITY_CHANGED');
-      // A changed identity clears the stored binding, so minting stops until
-      // the operator confirms the re-bind.
-      expect(db.getNode(nodeId)?.operator_installation_id).toBeNull();
+      // The old binding stays visible, the new value is recorded as pending, and
+      // minting is stopped by the pending state rather than by a cleared binding
+      // a reconnect could re-fill.
+      const pendingNode = db.getNode(nodeId)!;
+      expect(pendingNode.operator_installation_id).toBe(firstIdentity);
+      expect(pendingNode.operator_pending_installation_id).toBe(identity);
 
       const confirmed = await request(app)
         .post(`/api/nodes/${nodeId}/operator-identity/refresh`)
         .set('Cookie', adminCookie)
-        .send({ confirm: true });
+        .send({ confirm: true, installationId: identity });
       expect(confirmed.status).toBe(200);
-      expect(db.getNode(nodeId)?.operator_installation_id).toBe(identity);
+      const bound = db.getNode(nodeId)!;
+      expect(bound.operator_installation_id).toBe(identity);
+      expect(bound.operator_pending_installation_id).toBeNull();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -261,17 +298,30 @@ describe('node installation identity', () => {
     const identity = crypto.randomUUID();
     expect(db.bindNodeOperatorIdentity(nodeA, identity).ok).toBe(true);
     expect(db.bindNodeOperatorIdentity(nodeB, identity)).toEqual({ ok: false, reason: 'bound_elsewhere' });
+    // A pending value reserves the identity too, so a clone cannot bind it
+    // while the first node's change awaits confirmation.
+    const pendingIdentity = crypto.randomUUID();
+    expect(db.recordNodeOperatorIdentityPending(nodeA, pendingIdentity).ok).toBe(true);
+    expect(db.bindNodeOperatorIdentity(nodeB, pendingIdentity)).toEqual({ ok: false, reason: 'bound_elsewhere' });
   });
 
-  it('treats a changed identity as a refusal that stops minting', () => {
+  it('treats a changed identity as a refusal that stops minting across reconnects', () => {
     const nodeId = db.addNode({ name: 'binding-changed', type: 'remote', compose_dir: '/tmp', is_default: false, api_url: 'https://example.invalid', api_token: '' });
     const first = crypto.randomUUID();
     const second = crypto.randomUUID();
+    const third = crypto.randomUUID();
     expect(db.bindNodeOperatorIdentity(nodeId, first).ok).toBe(true);
     expect(db.bindNodeOperatorIdentity(nodeId, second)).toEqual({ ok: false, reason: 'already_bound' });
-    // The caller clears the binding, and minting then refuses because there is
-    // no audience to sign for.
-    db.clearNodeOperatorIdentity(nodeId);
+    expect(db.recordNodeOperatorIdentityPending(nodeId, second).ok).toBe(true);
+
+    // A reconnect presenting the pending value must not walk it into the
+    // binding, and a further different value replaces the pending record but is
+    // still not bound.
+    expect(db.bindNodeOperatorIdentity(nodeId, second)).toEqual({ ok: false, reason: 'pending_confirmation' });
+    expect(db.bindNodeOperatorIdentity(nodeId, third)).toEqual({ ok: false, reason: 'pending_confirmation' });
+    expect(db.getNode(nodeId)?.operator_installation_id).toBe(first);
+    expect(db.getNode(nodeId)?.operator_pending_installation_id).toBe(third);
+
     const req = {
       authKind: 'session-cookie',
       cookies: { sencho_token: 'cookie' },
@@ -281,6 +331,11 @@ describe('node installation identity', () => {
       proxyOperatorAssertion: true,
     } as unknown as import('express').Request;
     expect(mintOperatorAssertion(req, { method: 'GET', forwardedUrl: '/api/build-info', bodyRule: 'none' })).toBeNull();
+
+    expect(db.confirmNodeOperatorIdentity(nodeId, third).ok).toBe(true);
+    expect(db.getNode(nodeId)?.operator_installation_id).toBe(third);
+    expect(db.getNode(nodeId)?.operator_pending_installation_id).toBeNull();
+    expect(mintOperatorAssertion(req, { method: 'GET', forwardedUrl: '/api/build-info', bodyRule: 'none' })).not.toBeNull();
   });
 });
 
@@ -367,7 +422,7 @@ describe('mixed fleet and transport: the hub refuses to mint on a plain-HTTP pro
       mode: 'proxy',
       compose_dir: '/tmp',
       is_default: false,
-      api_url: metaUrl,
+      api_url: 'http://sencho.example',
       api_token: 'sen_sk_Zfnz38vFCBCTAAcu2lU64s83Dic1HgApF5Z9WZO9VJgAlL6Ny',
     });
     db.bindNodeOperatorIdentity(nodeId, crypto.randomUUID());
@@ -381,14 +436,65 @@ describe('mixed fleet and transport: the hub refuses to mint on a plain-HTTP pro
     } as unknown as import('express').Request;
     resetOperatorAssertionSupportCacheForTest();
     await prepareOperatorAssertionHop(req, {} as import('express').Response, node, {
-      apiUrl: metaUrl,
+      apiUrl: 'http://sencho.example',
       apiToken: '',
       trustedLoopback: false,
     });
     expect(req.proxyOperatorAssertion).toBe(false);
   });
 
-  it('mints for a Pilot tunnel over its plain loopback, covered by the handshake proof', async () => {
+  it('accepts only exact loopback literals, not 127.* hostnames or off-box DNS', () => {
+    const target = (apiUrl: string) => ({ apiUrl, apiToken: '', trustedLoopback: false as const });
+    expect(isConfidentialOperatorTarget(target('https://sencho.example'))).toBe(true);
+    expect(isConfidentialOperatorTarget(target('wss://sencho.example'))).toBe(true);
+    expect(isConfidentialOperatorTarget(target('http://localhost:1852'))).toBe(true);
+    expect(isConfidentialOperatorTarget(target('http://127.0.0.1:1852'))).toBe(true);
+    expect(isConfidentialOperatorTarget(target('http://127.0.0.2:1852'))).toBe(true);
+    expect(isConfidentialOperatorTarget(target('http://[::1]:1852'))).toBe(true);
+    expect(isConfidentialOperatorTarget(target('http://127.0.0.1.nip.io:1862'))).toBe(false);
+    expect(isConfidentialOperatorTarget(target('http://127.example.com:1862'))).toBe(false);
+    expect(isConfidentialOperatorTarget(target('http://128.0.0.1:1862'))).toBe(false);
+  });
+
+  it('refuses a session-gated hop to a plain-HTTP proxy node with a TLS-specific code', async () => {
+    const nodeId = db.addNode({
+      name: 'tls-proxy-session-gated',
+      type: 'remote',
+      mode: 'proxy',
+      compose_dir: '/tmp',
+      is_default: false,
+      api_url: 'http://127.0.0.1.nip.io:1862',
+      api_token: 'sen_sk_Zfnz38vFCBCTAAcu2lU64s83Dic1HgApF5Z9WZO9VJgAlL6Ny',
+    });
+    db.bindNodeOperatorIdentity(nodeId, crypto.randomUUID());
+    const node = db.getNode(nodeId)!;
+    const req = {
+      authKind: 'session-cookie',
+      cookies: { sencho_token: 'cookie' },
+      headers: {},
+      method: 'POST',
+      path: '/settings',
+      user: { username: TEST_USERNAME, role: 'admin', userId: adminUserId },
+      nodeId,
+    } as unknown as import('express').Request;
+    const res = {
+      statusCode: 0,
+      body: undefined as unknown,
+      status(code: number) { this.statusCode = code; return this; },
+      json(payload: unknown) { this.body = payload; return this; },
+    };
+    resetOperatorAssertionSupportCacheForTest();
+    const proceed = await prepareOperatorAssertionHop(req, res as unknown as import('express').Response, node, {
+      apiUrl: 'http://127.0.0.1.nip.io:1862',
+      apiToken: '',
+      trustedLoopback: false,
+    });
+    expect(proceed).toBe(false);
+    expect(res.statusCode).toBe(403);
+    expect((res.body as { code?: string }).code).toBe('OPERATOR_ASSERTION_TLS_REQUIRED');
+  });
+
+  it('mints for a Pilot tunnel over its loopback', async () => {
     const nodeId = db.addNode({
       name: 'tls-pilot-loopback',
       type: 'remote',
@@ -484,20 +590,20 @@ describe('hub key trust routes', () => {
     expect(res.body.code).toBe('FINGERPRINT_MISMATCH');
   });
 
-  it('rotates the hub key and keeps the public key off every private surface', async () => {
-    const before = HubOperatorKeyService.getInstance().getActiveKeyId();
+  it('has no key-rollover endpoint and never exposes a private key', async () => {
+    // Rollover is slice 3: it needs a retirement window the node enforces.
+    // Keeping an endpoint that silently leaves the old key trusted would make
+    // a compromised key look revoked when it is not.
     const rotate = await request(app)
       .post('/api/operator-trust/hub-key/rotate')
       .set('Cookie', adminCookie);
-    expect(rotate.status).toBe(200);
-    expect(rotate.body.kid).not.toBe(before);
-    expect(JSON.stringify(rotate.body)).not.toMatch(/PRIVATE KEY/);
+    expect(rotate.status).toBe(404);
 
     const key = await request(app)
       .get('/api/operator-trust/hub-key')
       .set('Cookie', adminCookie);
     expect(key.status).toBe(200);
     expect(JSON.stringify(key.body)).not.toMatch(/PRIVATE KEY/);
-    expect(key.body.kid).toBe(rotate.body.kid);
+    expect(key.body.fingerprint).toMatch(/^SHA256:/);
   });
 });

@@ -415,7 +415,9 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
     // refuses because there is no audience.
     let operatorInstallationId: string | null = null;
     if (type === 'remote' && resolvedMode === 'proxy' && api_url) {
-      const cacheKey = `${api_url}\u0000${api_token || ''}`;
+      // /api/meta is public; the credential adds nothing to this answer and
+      // must not sit in an in-memory key.
+      const cacheKey = api_url;
       const cached = registrationProbeCache.get(cacheKey);
       if (cached && Date.now() - cached.at < REGISTRATION_PROBE_TTL_MS) {
         operatorInstallationId = cached.identity;
@@ -622,13 +624,33 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
 });
 
 /**
- * Re-read a remote node's installation identity and bind it.
+ * Read a node's bound and pending installation identities. The local
+ * administrator sees the exact pending value before confirming it.
+ */
+nodesRouter.get('/:id/operator-identity', (req: Request, res: Response): void => {
+  const nodeIdRaw = req.params.id as string;
+  if (!requireLocalUserSession(req, res)) return;
+  if (!requirePermission(req, res, 'node:manage', 'node', nodeIdRaw)) return;
+  const nodeId = parseNodeIdParam(nodeIdRaw, res);
+  if (nodeId === null) return;
+  const node = DatabaseService.getInstance().getNode(nodeId)!;
+  res.json({
+    bound: node.operator_installation_id ?? null,
+    boundAt: node.operator_identity_bound_at ?? null,
+    pending: node.operator_pending_installation_id ?? null,
+    pendingAt: node.operator_pending_identity_at ?? null,
+  });
+});
+
+/**
+ * Re-read a remote node's installation identity, or confirm a recorded pending
+ * one.
  *
- * Registration does this once. This route is the explicit recovery path for a
- * node that was offline then, or for a restored/cloned node whose presented
- * identity differs: without `confirm: true` a changed identity is refused and
- * the stored binding stays cleared, so minting remains stopped until an
- * operator confirms. A local administrator does it on this instance.
+ * Registration does this once. A node that was offline then is bound here. A
+ * changed identity is recorded as pending by the tunnel or this route, minting
+ * stays stopped, and only `confirm: true` with the exact recorded value turns
+ * it into the binding. A fresh probe is never accepted as confirmation, so a
+ * reconnect loop cannot walk a changed value in.
  */
 nodesRouter.post('/:id/operator-identity/refresh', async (req: Request, res: Response): Promise<void> => {
   const nodeIdRaw = req.params.id as string;
@@ -640,6 +662,39 @@ nodesRouter.post('/:id/operator-identity/refresh', async (req: Request, res: Res
   const node = db.getNode(nodeId)!;
   if (node.type !== 'remote') {
     res.status(400).json({ error: 'Only a remote node has an installation identity to bind.', code: 'NODE_IDENTITY_NOT_REMOTE' });
+    return;
+  }
+
+  const pending = node.operator_pending_installation_id ?? null;
+  if (pending) {
+    if (req.body?.confirm !== true) {
+      res.status(409).json({
+        error: 'This node presented a different installation identity. Confirm the recorded value to re-bind it.',
+        code: 'NODE_IDENTITY_CHANGED',
+        current: node.operator_installation_id ?? null,
+        pending,
+      });
+      return;
+    }
+    if (typeof req.body?.installationId === 'string' && req.body.installationId !== pending) {
+      res.status(409).json({
+        error: 'The confirmed value does not match the identity the node presented.',
+        code: 'NODE_IDENTITY_CHANGED',
+        pending,
+      });
+      return;
+    }
+    const confirmed = db.confirmNodeOperatorIdentity(nodeId, pending);
+    if (!confirmed.ok) {
+      res.status(409).json({
+        error: confirmed.reason === 'bound_elsewhere'
+          ? 'Another node already reports this installation identity.'
+          : 'The pending identity could not be confirmed.',
+        code: confirmed.reason === 'bound_elsewhere' ? 'NODE_IDENTITY_CONFLICT' : 'NODE_IDENTITY_CHANGED',
+      });
+      return;
+    }
+    res.json({ success: true, installationId: pending, boundAt: Date.now(), confirmed: true });
     return;
   }
 
@@ -662,19 +717,29 @@ nodesRouter.post('/:id/operator-identity/refresh', async (req: Request, res: Res
 
   const existing = node.operator_installation_id ?? null;
   if (existing && existing !== presented) {
-    // A changed identity stops minting immediately, whether or not the operator
-    // confirms the re-bind in this request.
-    db.clearNodeOperatorIdentity(nodeId);
-    if (req.body?.confirm !== true) {
+    // Record, never bind. Minting is stopped while the pending value exists.
+    const recorded = db.recordNodeOperatorIdentityPending(nodeId, presented);
+    if (!recorded.ok) {
       res.status(409).json({
-        error: 'This node presented a different installation identity. Confirm the change to re-bind it.',
-        code: 'NODE_IDENTITY_CHANGED',
-        current: existing,
-        presented,
+        error: 'Another node already reports this installation identity.',
+        code: 'NODE_IDENTITY_CONFLICT',
       });
       return;
     }
+    res.status(409).json({
+      error: 'This node presented a different installation identity. Confirm the recorded value to re-bind it.',
+      code: 'NODE_IDENTITY_CHANGED',
+      current: existing,
+      pending: presented,
+    });
+    return;
   }
+
+  if (existing === presented) {
+    res.json({ success: true, installationId: presented, boundAt: node.operator_identity_bound_at ?? null });
+    return;
+  }
+
   const binding = db.bindNodeOperatorIdentity(nodeId, presented);
   if (!binding.ok) {
     res.status(409).json({

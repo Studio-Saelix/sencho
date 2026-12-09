@@ -24,6 +24,7 @@ import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { attachUpgrade } from '../websocket/upgradeHandler';
 import { decodeJsonFrame, type JsonFrame, PROTOCOL_VERSION } from '../pilot/protocol';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
+import { mintOperatorAssertion } from '../services/operatorAssertion/mint';
 
 let tmpDir: string;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
@@ -266,4 +267,63 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         second.ws.close();
         await second.closed;
     }, 10_000);
+
+    it('stops minting for a changed installation identity across reconnects and binds only after confirmation', async () => {
+        const db = DatabaseService.getInstance();
+        const boundIdentity = crypto.randomUUID();
+        const changedIdentity = crypto.randomUUID();
+        expect(db.bindNodeOperatorIdentity(nodeId, boundIdentity).ok).toBe(true);
+
+        const attempt = (identity: string): Promise<number> => {
+            const token = mintEnrollToken();
+            const ws = new WebSocket(`ws://127.0.0.1:${port}/api/pilot/tunnel`, {
+                headers: {
+                    Authorization: `Bearer ${token}`,
+                    'x-sencho-agent-version': 'integration-test/1.0',
+                    'x-sencho-installation-id': identity,
+                },
+            });
+            return new Promise<number>((resolve, reject) => {
+                ws.on('unexpected-response', (_req, res) => {
+                    resolve(res.statusCode ?? 0);
+                    res.destroy();
+                });
+                ws.on('open', () => {
+                    ws.close();
+                    reject(new Error('a changed identity must not be accepted'));
+                });
+                ws.on('error', (err) => {
+                    if (!/Unexpected server response/.test(err.message)) reject(err);
+                });
+            });
+        };
+
+        // First reconnect with a changed value: 409, old binding kept, new value
+        // recorded as pending.
+        expect(await attempt(changedIdentity)).toBe(409);
+        expect(db.getNode(nodeId)?.operator_installation_id).toBe(boundIdentity);
+        expect(db.getNode(nodeId)?.operator_pending_installation_id).toBe(changedIdentity);
+
+        // A second reconnect with the same changed value must not auto-bind it.
+        expect(await attempt(changedIdentity)).toBe(409);
+        expect(db.getNode(nodeId)?.operator_installation_id).toBe(boundIdentity);
+        expect(db.getNode(nodeId)?.operator_pending_installation_id).toBe(changedIdentity);
+
+        const admin = db.getUsers().find((user) => user.role === 'admin')!;
+        const req = {
+            authKind: 'session-cookie',
+            cookies: { sencho_token: 'cookie' },
+            headers: {},
+            user: { username: admin.username, role: admin.role, userId: admin.id },
+            nodeId,
+            proxyOperatorAssertion: true,
+        } as unknown as import('express').Request;
+        expect(mintOperatorAssertion(req, { method: 'GET', forwardedUrl: '/api/build-info', bodyRule: 'none' })).toBeNull();
+
+        // Explicit confirmation of the recorded value, not a fresh probe.
+        expect(db.confirmNodeOperatorIdentity(nodeId, changedIdentity).ok).toBe(true);
+        expect(db.getNode(nodeId)?.operator_installation_id).toBe(changedIdentity);
+        expect(db.getNode(nodeId)?.operator_pending_installation_id).toBeNull();
+        expect(mintOperatorAssertion(req, { method: 'GET', forwardedUrl: '/api/build-info', bodyRule: 'none' })).not.toBeNull();
+    }, 15_000);
 });

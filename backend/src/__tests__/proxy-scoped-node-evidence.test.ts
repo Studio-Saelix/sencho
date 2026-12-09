@@ -15,6 +15,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import WebSocket from 'ws';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { pinTestHubOperatorKey } from './helpers/pinTestHubKey';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import type { ResourceType, UserRole } from '../services/DatabaseService';
 
@@ -154,6 +155,7 @@ beforeAll(async () => {
     { scope: 'pilot_enroll', nodeId: nodes.pilot, enrollNonce: crypto.randomUUID() }, TEST_JWT_SECRET, { expiresIn: '15m' },
   );
   db.createPilotEnrollment(nodes.pilot, crypto.createHash('sha256').update(enroll).digest('hex'), Date.now() + 15 * 60 * 1000);
+  await pinTestHubOperatorKey();
   const { PilotAgent } = await import('../pilot/agent');
   const { PilotTunnelManager } = await import('../services/PilotTunnelManager');
   agent = new PilotAgent({

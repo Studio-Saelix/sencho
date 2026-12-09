@@ -32,7 +32,7 @@ import { httpUrlToWs } from '../utils/wsUrl';
 import { isDebugEnabled } from '../utils/debug';
 import { startWsHeartbeat } from '../utils/wsHeartbeat';
 import { NodeInstallationIdentity, NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
-import { installOperatorKeyFromEnvironment, installOperatorKeyring } from '../services/operatorAssertion/distribution';
+import { installOperatorKeyFromEnvironment, installOperatorKeyring, verifyOperatorHandshake } from '../services/operatorAssertion/distribution';
 
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
@@ -178,6 +178,12 @@ export class PilotAgent {
      * the documented way to pick up a new CA bundle.
      */
     private readonly customCa: Buffer | null;
+    /**
+     * Whether the tunnel transport authenticates the hub (https/wss). On a
+     * plain transport a first-use hub key is refused; the node must already
+     * have a pin from enrollment or a local confirmation.
+     */
+    private readonly secureTransport: boolean;
 
     /** Cached node_proxy machine token signed by the LOCAL Sencho's `auth_jwt_secret`, used to authenticate forwarded HTTP and WS requests against the local loopback Sencho. */
     private loopbackToken: string | null = null;
@@ -192,6 +198,7 @@ export class PilotAgent {
         }
         this.agentVersion = getSenchoVersion() || '0.0.0';
         this.customCa = readPilotCaBundle();
+        this.secureTransport = /^https:\/\//i.test(options.primaryUrl) || /^wss:\/\//i.test(options.primaryUrl);
         // The enrollment payload's pin is installed before the first connect.
         installOperatorKeyFromEnvironment();
     }
@@ -521,14 +528,32 @@ export class PilotAgent {
                 if (frame.op === 'operator_keyring' && frame.payload) {
                     // Verify before installing. The payload is signed by a
                     // currently trusted hub key; the agent only forwards the
-                    // bytes, so a compromised agent cannot choose a key.
-                    const result = installOperatorKeyring(frame.payload);
+                    // bytes, so a compromised agent cannot choose a key. On a
+                    // non-confidential transport a first-use keyring is refused:
+                    // there is no pin and no TLS to authenticate the hub.
+                    const result = installOperatorKeyring(frame.payload, Date.now(), {
+                        allowFirstUse: this.secureTransport,
+                    });
                     if (!result.ok) {
                         console.warn('[Pilot] Refused hub operator keyring:', result.reason ?? 'unknown');
+                        if (result.reason === 'first_use_denied') {
+                            console.warn('[Pilot] No hub operator key is pinned and this tunnel is not confidential. Pin the hub key through enrollment or local confirmation before connecting.');
+                        }
                     } else if (result.firstUse) {
-                        console.log('[Pilot] Installed the hub operator key on first use over the authenticated tunnel.');
+                        console.log('[Pilot] Installed the hub operator key on first use over a confidential tunnel.');
                     } else if (isDebugEnabled()) {
                         console.log('[Pilot:diag] Hub operator keyring installed:', result.installed);
+                    }
+                }
+                if (frame.op === 'operator_handshake' && frame.payload) {
+                    // The hub proves possession of the active key with a fresh
+                    // nonce. This is the direction that matters on a plain
+                    // transport: the agent verifies, the hub signs, and the
+                    // private key never leaves the hub.
+                    const proof = verifyOperatorHandshake(frame.payload);
+                    if (!proof.ok) {
+                        console.warn('[Pilot] Hub operator handshake proof failed:', proof.reason);
+                        try { ws.close(1008, 'hub operator handshake proof failed'); } catch { /* ignore */ }
                     }
                 }
                 break;

@@ -130,8 +130,10 @@ function idempotencyStoreKey(req: Request, idem: string): string {
   const principal = req.operatorPrincipal!;
   const installationId = NodeInstallationIdentity.getInstance().getInstallationId();
   // The route is the exact request line the assertion bound, not a normalized
-  // path, so two different queries are two different operations.
-  return `${installationId}|${principal.hubInstanceId}|${principal.userId}|${req.method}|${req.originalUrl}|${idem}`;
+  // path, so two different queries are two different operations. The body
+  // binding is part of the scope: reusing a key with a different body is a
+  // different operation and must not replay the first outcome.
+  return `${installationId}|${principal.hubInstanceId}|${principal.userId}|${req.method}|${req.originalUrl}|${req.operatorIdempotencyDigest ?? 'none'}|${idem}`;
 }
 
 function sendReplay(res: Response, outcome: OperatorOutcome): void {

@@ -5,10 +5,11 @@
  * representative surface class, and every rejection is a 403 with no fallback.
  * The happy path only proves the assertion can be accepted at all.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import { EventEmitter } from 'events';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
 
 let tmpDir: string;
@@ -30,6 +31,8 @@ let OperatorJtiStore: typeof import('../services/operatorAssertion/jtiStore').Op
 let OperatorIdempotencyStore: typeof import('../services/operatorAssertion/idempotency').OperatorIdempotencyStore;
 let resetOperatorIdempotencyStoreForTest: typeof import('../services/operatorAssertion/idempotency').resetOperatorIdempotencyStoreForTest;
 let refuseOversizedOperatorBody: typeof import('../services/operatorAssertion/mint').refuseOversizedOperatorBody;
+let forwardedUrlFor: typeof import('../services/operatorAssertion/binding').forwardedUrlFor;
+let operatorReadAudit: typeof import('../services/operatorAssertion/audit').operatorReadAudit;
 let PROXY_ROLE_HEADER: string;
 let PROXY_SCOPED_STACK_NAME_HEADER: string;
 let PROXY_SCOPED_STACK_ACTIONS_HEADER: string;
@@ -116,6 +119,8 @@ beforeAll(async () => {
   ({ redactOperatorProtocolText } = await import('../services/operatorAssertion/audit'));
   ({ evaluateMintPredicate, mintOperatorAssertion } = await import('../services/operatorAssertion/mint'));
   ({ OPERATOR_ASSERTION_BODY_LIMIT_BYTES } = await import('../services/operatorAssertion/binding'));
+  ({ forwardedUrlFor } = await import('../services/operatorAssertion/binding'));
+  ({ operatorReadAudit } = await import('../services/operatorAssertion/audit'));
   ({ verifyInboundOperatorAssertion } = await import('../services/operatorAssertion/verify'));
   ({ OperatorJtiStore } = await import('../services/operatorAssertion/jtiStore'));
   ({ OperatorIdempotencyStore, resetOperatorIdempotencyStoreForTest } = await import('../services/operatorAssertion/idempotency'));
@@ -369,6 +374,17 @@ describe('operator assertion: acceptance and rejection', () => {
       .send(sentBody.toString('utf8'));
     expect(res.status).toBe(403);
   });
+
+  it('binds an empty mutation body to the zero-byte digest', async () => {
+    const empty = Buffer.alloc(0);
+    const res = await request(app)
+      .post('/api/system/console-token')
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', '/api/system/console-token', empty));
+    // The binding passes; the handler's own validation rejects the missing path.
+    expect(res.status).toBe(400);
+  });
 });
 
 describe('operator assertion: guards and local tables', () => {
@@ -591,6 +607,29 @@ describe('operator idempotency and retries', () => {
     expect(second.headers['x-sencho-idempotent-replay']).toBeUndefined();
   });
 
+  it('treats the same key with a different body as a different operation', async () => {
+    const url = '/api/system/console-token';
+    const idem = 'idem-body-scope-test';
+    const firstBody = Buffer.from(JSON.stringify({ path: 'host-console' }));
+    const secondBody = Buffer.from(JSON.stringify({ path: 'container-exec' }));
+
+    const first = await request(app)
+      .post(url)
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', url, firstBody, { idem }))
+      .send(firstBody.toString('utf8'));
+    const second = await request(app)
+      .post(url)
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', url, secondBody, { idem }))
+      .send(secondBody.toString('utf8'));
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(second.headers['x-sencho-idempotent-replay']).toBeUndefined();
+  });
+
   it('stores one outcome for a concurrent duplicate and hands it to the waiter', async () => {
     const store = new OperatorIdempotencyStore(10, 60_000);
     const first = store.begin('concurrent-key', 1_000);
@@ -696,6 +735,141 @@ describe('operator assertion: streamed bodies', () => {
     const mutationOutcome = verifyInboundOperatorAssertion(mutationReq, mutationToken);
     expect(mutationOutcome.ok).toBe(false);
     if (!mutationOutcome.ok) expect(mutationOutcome.reason).toBe('bad_claims');
+  });
+});
+
+describe('operator assertion: exact forwarded URL', () => {
+  it('keeps the query and adds a proxy target base path, but not for a Pilot loopback', () => {
+    const proxyReq = {
+      url: '/stacks?filter=running',
+      path: '/stacks',
+      headers: {},
+      proxyTarget: { apiUrl: 'https://sencho.example/sencho', apiToken: 'token', trustedLoopback: false },
+    } as unknown as import('express').Request;
+    expect(forwardedUrlFor(proxyReq)).toBe('/sencho/api/stacks?filter=running');
+
+    const pilotReq = {
+      ...proxyReq,
+      proxyTarget: { apiUrl: 'http://127.0.0.1:1852', apiToken: '', trustedLoopback: true },
+    } as unknown as import('express').Request;
+    expect(forwardedUrlFor(pilotReq)).toBe('/api/stacks?filter=running');
+  });
+
+  it('accepts a request whose assertion binds its exact query', async () => {
+    const res = await request(app)
+      .get('/api/build-info?filter=running')
+      .set('Authorization', machineAuth)
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('GET', '/api/build-info?filter=running'));
+    expect(res.status).toBe(200);
+  });
+
+  it('accepts a real proxied read bound with its query', async () => {
+    const res = await request(app)
+      .get('/api/stacks?limit=2')
+      .set('Authorization', machineAuth)
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('GET', '/api/stacks?limit=2'));
+    expect(res.status).toBe(200);
+  });
+
+  it('accepts a real proxied mutation bound with its query and body', async () => {
+    const body = Buffer.from(JSON.stringify({ path: 'host-console' }));
+    const url = '/api/system/console-token?origin=qa';
+    const res = await request(app)
+      .post(url)
+      .set('Authorization', machineAuth)
+      .set('Content-Type', 'application/json')
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('POST', url, body))
+      .send(body.toString('utf8'));
+    expect(res.status).toBe(200);
+  });
+});
+
+describe('operator read audit', () => {
+  it('audits a refused assertion on the node', async () => {
+    const spy = vi.spyOn(DatabaseService.getInstance(), 'insertAuditLog').mockImplementation(() => undefined);
+    try {
+      const res = await request(app)
+        .get('/api/build-info')
+        .set('Authorization', machineAuth)
+        .set(OPERATOR_ASSERTION_HEADER, assertionFor('GET', '/api/build-info', undefined, { kid: 'hk_unknown' }));
+      expect(res.status).toBe(403);
+      expect(spy).toHaveBeenCalledWith(expect.objectContaining({
+        username: 'operator-assertion',
+        status_code: 403,
+        summary: expect.stringContaining('Refused operator assertion'),
+      }));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('writes a hub-side read row carrying the signed correlation id', () => {
+    const db = DatabaseService.getInstance();
+    const spy = vi.spyOn(db, 'insertAuditLog').mockImplementation(() => undefined);
+    try {
+      const req = {
+        method: 'GET',
+        path: '/build-info',
+        nodeId: 1,
+        ip: '127.0.0.1',
+        headers: {},
+        user: { username: TEST_USERNAME, role: 'admin', userId: adminUserId },
+        operatorCorrelationId: 'corr-hub-read',
+      } as unknown as import('express').Request;
+      const res = Object.assign(new EventEmitter(), { statusCode: 200, writableFinished: true, locals: {} });
+      operatorReadAudit(req, res as unknown as import('express').Response, vi.fn());
+      res.emit('finish');
+      expect(spy).toHaveBeenCalledWith(expect.objectContaining({
+        username: TEST_USERNAME,
+        correlation_id: 'corr-hub-read',
+        operator_username: null,
+        path: '/api/build-info',
+      }));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('writes the node-side row with the operator in its own fields', () => {
+    const db = DatabaseService.getInstance();
+    const spy = vi.spyOn(db, 'insertAuditLog').mockImplementation(() => undefined);
+    try {
+      const req = {
+        method: 'GET',
+        path: '/permissions/me',
+        nodeId: 1,
+        ip: '127.0.0.1',
+        headers: {},
+        operatorPrincipal: {
+          hubInstanceId: 'hub-1',
+          userId: 7,
+          username: 'hub-admin',
+          keyId: 'hk_test',
+          jti: 'jti-1',
+          correlationId: 'corr-node-read',
+        },
+      } as unknown as import('express').Request;
+      const res = Object.assign(new EventEmitter(), { statusCode: 200, writableFinished: true, locals: {} });
+      operatorReadAudit(req, res as unknown as import('express').Response, vi.fn());
+      res.emit('finish');
+      expect(spy).toHaveBeenCalledWith(expect.objectContaining({
+        username: 'hub-admin',
+        operator_username: 'hub-admin',
+        operator_id: '7',
+        operator_hub_instance: 'hub-1',
+        correlation_id: 'corr-node-read',
+        acting_as: 'hub:hub-1',
+      }));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('operator assertion: direct local session', () => {
+  it('keeps a direct local administrator session working without an assertion', async () => {
+    const res = await request(app).get('/api/build-info').set('Cookie', adminCookie);
+    expect(res.status).toBe(200);
   });
 });
 

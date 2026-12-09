@@ -611,6 +611,13 @@ export interface Node {
     operator_installation_id?: string | null;
     /** When this hub bound the installation identity. */
     operator_identity_bound_at?: number | null;
+    /**
+     * A different identity a node presented after it was bound. Minting is
+     * stopped while this is set; an operator confirms it through the refresh
+     * route, which never auto-binds a changed value.
+     */
+    operator_pending_installation_id?: string | null;
+    operator_pending_identity_at?: number | null;
     cordoned: boolean;
     cordoned_at: number | null;
     cordoned_reason: string | null;
@@ -3177,6 +3184,10 @@ export class DatabaseService {
         // happened. Null means "not bound", and minting refuses without it.
         maybeAddCol('nodes', 'operator_installation_id', 'TEXT');
         maybeAddCol('nodes', 'operator_identity_bound_at', 'INTEGER');
+        // A changed identity is recorded as pending, never auto-bound. Minting
+        // is stopped while it is set; an operator confirms it explicitly.
+        maybeAddCol('nodes', 'operator_pending_installation_id', 'TEXT');
+        maybeAddCol('nodes', 'operator_pending_identity_at', 'INTEGER');
         // One installation identity can belong to one node row. A restored or
         // cloned node presenting an identity already bound elsewhere is refused
         // by this constraint as well as by the bind method.
@@ -3184,6 +3195,11 @@ export class DatabaseService {
           CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_operator_installation
           ON nodes(operator_installation_id)
           WHERE operator_installation_id IS NOT NULL AND operator_installation_id != ''
+        `);
+        this.db.exec(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_operator_pending_installation
+          ON nodes(operator_pending_installation_id)
+          WHERE operator_pending_installation_id IS NOT NULL AND operator_pending_installation_id != ''
         `);
 
         // Fleet snapshot per-stack capture warnings (partial-capture surfacing)
@@ -7063,11 +7079,13 @@ stmt.run('gitops_schema_version', '1');
             cordoned_reason: row.cordoned_reason ?? null,
             operator_installation_id: row.operator_installation_id ?? null,
             operator_identity_bound_at: row.operator_identity_bound_at ?? null,
+            operator_pending_installation_id: row.operator_pending_installation_id ?? null,
+            operator_pending_identity_at: row.operator_pending_identity_at ?? null,
         };
     }
 
     private static readonly NODE_COLUMNS =
-        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, operator_installation_id, operator_identity_bound_at';
+        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, operator_installation_id, operator_identity_bound_at, operator_pending_installation_id, operator_pending_identity_at';
 
     public getNodes(): Node[] {
         const stmt = this.db.prepare(`SELECT ${DatabaseService.NODE_COLUMNS} FROM nodes ORDER BY is_default DESC, name ASC`);
@@ -7098,24 +7116,43 @@ stmt.run('gitops_schema_version', '1');
         return this.decryptNodeRow(row);
     }
 
+    /** The node row holding a pending (unconfirmed) installation identity, if any. */
+    public getNodeByOperatorPendingIdentity(installationId: string): Node | undefined {
+        if (!installationId) return undefined;
+        const stmt = this.db.prepare(
+            `SELECT ${DatabaseService.NODE_COLUMNS} FROM nodes WHERE operator_pending_installation_id = ? LIMIT 1`,
+        );
+        const row = stmt.get(installationId) as any;
+        if (!row) return undefined;
+        return this.decryptNodeRow(row);
+    }
+
     /**
      * Bind a node's installation identity.
      *
      * Idempotent when the same node reports the same identity. Refuses when
-     * another node already holds it. A node whose stored identity changes is a
-     * refusal, not a silent re-bind: the caller surfaces it for explicit
-     * operator confirmation.
+     * another node already holds it. A changed identity is never auto-bound,
+     * and a pending identity blocks every later automatic bind until an
+     * operator confirms it. That is what stops a reconnect loop from walking a
+     * changed value into the binding.
      */
     public bindNodeOperatorIdentity(
         nodeId: number,
         installationId: string,
         boundAt = Date.now(),
-    ): { ok: true } | { ok: false; reason: 'bound_elsewhere' | 'already_bound' } {
+    ): { ok: true } | { ok: false; reason: 'bound_elsewhere' | 'already_bound' | 'pending_confirmation' } {
         const node = this.getNode(nodeId);
         if (!node) throw new Error(`Node with id ${nodeId} not found`);
+        if (node.operator_pending_installation_id) {
+            if (node.operator_pending_installation_id !== installationId) {
+                this.recordNodeOperatorIdentityPending(nodeId, installationId);
+            }
+            return { ok: false, reason: 'pending_confirmation' };
+        }
         if (node.operator_installation_id === installationId) return { ok: true };
         if (node.operator_installation_id) return { ok: false, reason: 'already_bound' };
-        const holder = this.getNodeByOperatorInstallationId(installationId);
+        const holder = this.getNodeByOperatorInstallationId(installationId)
+            ?? this.getNodeByOperatorPendingIdentity(installationId);
         if (holder && holder.id !== nodeId) return { ok: false, reason: 'bound_elsewhere' };
         try {
             this.db.prepare(
@@ -7132,10 +7169,68 @@ stmt.run('gitops_schema_version', '1');
         return { ok: true };
     }
 
-    /** Clear a binding so the next authenticated presentation can re-bind it. */
+    /**
+     * Record a presented identity as pending without binding it. Minting is
+     * stopped while a pending identity exists; only an explicit operator
+     * confirmation can turn it into the binding.
+     */
+    public recordNodeOperatorIdentityPending(
+        nodeId: number,
+        installationId: string,
+        presentedAt = Date.now(),
+    ): { ok: true } | { ok: false; reason: 'bound_elsewhere' } {
+        if (!installationId) throw new Error('pending installation identity is empty');
+        const holder = this.getNodeByOperatorInstallationId(installationId)
+            ?? this.getNodeByOperatorPendingIdentity(installationId);
+        if (holder && holder.id !== nodeId) return { ok: false, reason: 'bound_elsewhere' };
+        try {
+            this.db.prepare(
+                'UPDATE nodes SET operator_pending_installation_id = ?, operator_pending_identity_at = ? WHERE id = ?'
+            ).run(installationId, presentedAt, nodeId);
+        } catch (err) {
+            if (String((err as Error).message).includes('UNIQUE constraint')) {
+                return { ok: false, reason: 'bound_elsewhere' };
+            }
+            throw err;
+        }
+        return { ok: true };
+    }
+
+    /**
+     * Confirm a recorded pending identity. The caller must present the exact
+     * value the node reported; a fresh probe is not accepted as confirmation.
+     */
+    public confirmNodeOperatorIdentity(
+        nodeId: number,
+        installationId: string,
+        boundAt = Date.now(),
+    ): { ok: true } | { ok: false; reason: 'no_pending' | 'mismatch' | 'bound_elsewhere' } {
+        const node = this.getNode(nodeId);
+        if (!node) throw new Error(`Node with id ${nodeId} not found`);
+        if (!node.operator_pending_installation_id) return { ok: false, reason: 'no_pending' };
+        if (node.operator_pending_installation_id !== installationId) return { ok: false, reason: 'mismatch' };
+        const holder = this.getNodeByOperatorInstallationId(installationId);
+        if (holder && holder.id !== nodeId) return { ok: false, reason: 'bound_elsewhere' };
+        const confirm = this.db.transaction(() => {
+            this.db.prepare(
+                'UPDATE nodes SET operator_installation_id = ?, operator_identity_bound_at = ?, operator_pending_installation_id = NULL, operator_pending_identity_at = NULL WHERE id = ?'
+            ).run(installationId, boundAt, nodeId);
+        });
+        try {
+            confirm();
+        } catch (err) {
+            if (String((err as Error).message).includes('UNIQUE constraint')) {
+                return { ok: false, reason: 'bound_elsewhere' };
+            }
+            throw err;
+        }
+        return { ok: true };
+    }
+
+    /** Clear a binding and any pending identity. */
     public clearNodeOperatorIdentity(nodeId: number): void {
         this.db.prepare(
-            'UPDATE nodes SET operator_installation_id = NULL, operator_identity_bound_at = NULL WHERE id = ?'
+            'UPDATE nodes SET operator_installation_id = NULL, operator_identity_bound_at = NULL, operator_pending_installation_id = NULL, operator_pending_identity_at = NULL WHERE id = ?'
         ).run(nodeId);
     }
 
