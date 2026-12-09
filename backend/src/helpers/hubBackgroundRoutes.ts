@@ -20,16 +20,19 @@ const READ_ROUTES = [
   /^\/api\/mesh\/local-(?:stacks|services\/[^/]+|declared-services\/[^/]+)$/,
 ];
 const WRITE_ROUTES = [
-  ['POST', /^\/api\/fleet\/sync\/[^/]+$/],
+  // FleetSyncService pushes; nodes.ts resets a replica's control anchor.
+  ['POST', /^\/api\/fleet\/(?:sync\/[^/]+|role\/reanchor)$/],
   ['POST', /^\/api\/blueprints\/(?:apply-local|withdraw-local)$/],
-  ['POST', /^\/api\/(?:auto-update\/execute-checked|image-updates\/inspect-facts|registry-delivery\/discover)$/],
+  ['POST', /^\/api\/(?:auto-update\/execute-checked|image-updates\/(?:inspect-facts|refresh)|registry-delivery\/discover)$/],
   ['GET', /^\/api\/sealed-secrets(?:\/[^/]+){0,2}$/],
   ['POST', /^\/api\/sealed-secrets\/[^/]+$/],
   ['DELETE', /^\/api\/sealed-secrets\/[^/]+\/[^/]+$/],
   ['POST', /^\/api\/gitops\/internal\/hooks\/[^/]+$/],
   ['POST', /^\/api\/system\/(?:update|reapply-compose|image-pin-refresh|console-token|internal\/prune\/(?:plan|system)|prune\/estimate)$/],
   ['POST', /^\/api\/fleet-actions\/labels\/local-(?:stop|assign)$/],
-  ['POST', /^\/api\/stacks\/[^/]+\/(?:deploy|stop|start|restart|down|pull|update|rollback|fleet-snapshot-apply)$/],
+  ['POST', /^\/api\/stacks\/[^/]+\/(?:deploy|stop|start|restart|down|pull|update|rollback|backup|fleet-snapshot-apply)$/],
+  // Scheduler service restarts and WebhookService git pulls have nested paths.
+  ['POST', /^\/api\/stacks\/[^/]+\/(?:services\/[^/]+\/restart|git-source\/webhook-pull)$/],
   ['POST', /^\/api\/containers\/[^/]+\/(?:start|stop|restart)$/],
   ['PUT', /^\/api\/stacks\/[^/]+\/(?:env|dossier)$/],
   ['PUT', /^\/api\/mesh\/local-override\/[^/]+$/],

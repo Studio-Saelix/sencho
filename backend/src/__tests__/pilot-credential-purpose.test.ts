@@ -1,15 +1,16 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'http';
 import express from 'express';
-import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { WebSocket } from 'ws';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { DatabaseService } from '../services/DatabaseService';
+import { ImageUpdateService } from '../services/ImageUpdateService';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { authMiddleware } from '../middleware/auth';
+import { globalApiLimiter } from '../middleware/rateLimiters';
 import { decodeJsonFrame } from '../pilot/protocol';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 
@@ -169,9 +170,17 @@ describe('tunnel credential lifecycle', () => {
 describe('HTTP machine roles', () => {
   it('grants default admin only to the enumerated background routes and preserves forwarded roles', async () => {
     const probe = express();
-    probe.use(cookieParser());
+    probe.use(globalApiLimiter);
+    probe.use((req, _res, next) => {
+      req.cookies = {};
+      next();
+    });
     probe.use(authMiddleware, (req, res) => res.json({ role: req.user?.role, background: req.hubBackgroundCall }));
-    for (const path of ['/api/system/stats', '/api/fleet/sync/scan_policies', '/api/system/internal/prune/system']) {
+    for (const path of [
+      '/api/system/stats', '/api/fleet/sync/scan_policies', '/api/system/internal/prune/system',
+      '/api/fleet/role/reanchor', '/api/image-updates/refresh', '/api/stacks/web/backup',
+      '/api/stacks/web/services/api/restart', '/api/stacks/web/git-source/webhook-pull',
+    ]) {
       const method = path.endsWith('/stats') ? 'get' : 'post';
       const res = await request(probe)[method](path).auth(machine, { type: 'bearer' });
       expect(res.body).toEqual({ role: 'admin', background: true });
@@ -181,6 +190,20 @@ describe('HTTP machine roles', () => {
     for (const path of ['/api/users', '/api/api-tokens', '/api/nodes', '/api/settings', '/api/unlisted']) {
       const res = await request(probe).post(path).auth(machine, { type: 'bearer' });
       expect(res.body).toEqual({ role: 'viewer', background: false });
+    }
+  });
+
+  it('lets hub coordinators reach refresh and anchor-reset handlers without a forwarded actor', async () => {
+    const checks = vi.spyOn(ImageUpdateService, 'isChecksEnabled').mockReturnValue(false);
+    try {
+      const refresh = await request(app).post('/api/image-updates/refresh').auth(machine, { type: 'bearer' });
+      expect(refresh.status).toBe(409);
+      expect(refresh.body.enabled).toBe(false);
+      const reset = await request(app).post('/api/fleet/role/reanchor').auth(machine, { type: 'bearer' }).send({});
+      expect(reset.status).toBe(400);
+      expect(reset.body.error).toContain('override');
+    } finally {
+      checks.mockRestore();
     }
   });
 
