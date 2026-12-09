@@ -3,6 +3,7 @@ import DockerController from '../services/DockerController';
 import { FileSystemService } from '../services/FileSystemService';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { safeRemoteFetch } from '../utils/outboundTarget';
+import { HUB_BACKGROUND_REQUIRED_CODE } from '../middleware/hubBackgroundCall';
 import { ServiceUpdateRecoveryService } from '../services/ServiceUpdateRecoveryService';
 import {
   PrunePlanStaleError,
@@ -83,6 +84,10 @@ type FleetPruneResponse = {
 const PLAN_TIMEOUT_MS = 8_000;
 const REMOTE_PLAN_TIMEOUT_MS = 120_000;
 const BUSY_DAEMON_ERROR = 'Docker daemon is busy. Please try again in a moment.';
+const INTERNAL_PRUNE_PLAN_PATH = '/api/system/internal/prune/plan';
+const INTERNAL_PRUNE_SYSTEM_PATH = '/api/system/internal/prune/system';
+const LEGACY_PRUNE_PLAN_PATH = '/api/system/prune/plan';
+const LEGACY_PRUNE_SYSTEM_PATH = '/api/system/prune/system';
 
 function parseTargets(value: unknown): FleetPruneTarget[] | null {
   if (!Array.isArray(value) || value.length === 0) return null;
@@ -339,33 +344,119 @@ async function buildLocalPreflight(node: Node, targets: FleetPruneTarget[], scop
   }
 }
 
+type RemotePruneResponse = Awaited<ReturnType<typeof safeRemoteFetch>>;
+
+type PrunePostResult =
+  | { kind: 'response'; response: RemotePruneResponse; path: string; legacyFallback: boolean }
+  | { kind: 'transport-error'; path: string; error: unknown };
+
+/**
+ * POST a prune request internal-route first. A node upgraded before this hub
+ * still serves only the legacy path, so a 404 from the internal path retries
+ * the legacy path exactly once with the same credential, body, and timeout.
+ * Every other status is returned as-is: an authorization failure or a server
+ * error must surface rather than being masked by a second request.
+ */
+async function postPruneWithLegacyFallback(
+  proxyTarget: NonNullable<ReturnType<NodeRegistry['getProxyTarget']>>,
+  internalPath: string,
+  legacyPath: string,
+  headers: Record<string, string>,
+  body: string,
+  nodeName: string,
+): Promise<PrunePostResult> {
+  const baseUrl = proxyTarget.apiUrl.replace(/\/$/, '');
+  const send = (path: string): Promise<RemotePruneResponse> => safeRemoteFetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers,
+    body,
+    signal: AbortSignal.timeout(REMOTE_PLAN_TIMEOUT_MS),
+  }, proxyTarget.trustedLoopback);
+  let path = internalPath;
+  try {
+    const internalResponse = await send(internalPath);
+    if (internalResponse.status !== 404) {
+      return { kind: 'response', response: internalResponse, path: internalPath, legacyFallback: false };
+    }
+    console.warn(`[Fleet prune] Internal route ${internalPath} is missing on ${sanitizeForLog(nodeName)}; retrying legacy path ${legacyPath}`);
+    path = legacyPath;
+    return { kind: 'response', response: await send(legacyPath), path, legacyFallback: true };
+  } catch (error) {
+    return { kind: 'transport-error', path, error };
+  }
+}
+
+/**
+ * Turn a refused prune request into the per-node diagnosis an operator sees in
+ * the fleet prune result. Unsupported nodes get an actionable cause instead of
+ * a bare status; every other refusal keeps the node's own error text and adds
+ * the node name and the route that answered it.
+ */
+function diagnosePruneFailure(args: {
+  nodeName: string;
+  response: RemotePruneResponse;
+  path: string;
+  legacyFallback: boolean;
+  message: string;
+  observedCode?: string;
+  fallbackCode: string;
+}): { code: string; error: string } {
+  if (args.response.status === 404 && args.legacyFallback) {
+    return {
+      code: 'REMOTE_NODE_TOO_OLD',
+      error: `${args.nodeName} is too old for fleet prune and must be upgraded: the node has neither the internal nor the legacy prune routes.`,
+    };
+  }
+  if (args.response.status === 403 && args.observedCode === HUB_BACKGROUND_REQUIRED_CODE) {
+    return {
+      code: 'REMOTE_NODE_CREDENTIAL_IS_API_TOKEN',
+      error: `${args.nodeName}: the stored node credential is an API token and fleet prune requires a node token; replace the node credential with a node token.`,
+    };
+  }
+  return {
+    code: args.observedCode ?? args.fallbackCode,
+    error: `${args.nodeName}: ${args.path} returned ${args.response.status}: ${args.message}`,
+  };
+}
+
 async function fetchRemotePlan(node: Node, targets: FleetPruneTarget[], scope: PruneScope): Promise<Preflight> {
   const proxyTarget = NodeRegistry.getInstance().getProxyTarget(node.id);
   if (!proxyTarget) return { node, reachable: false, error: formatNoTargetError(node) };
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (proxyTarget.apiToken) headers.Authorization = `Bearer ${proxyTarget.apiToken}`;
-  try {
-    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/internal/prune/plan`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ targets, scope }),
-      signal: AbortSignal.timeout(REMOTE_PLAN_TIMEOUT_MS),
-    }, proxyTarget.trustedLoopback);
-    const data: unknown = await response.json().catch(() => null);
-    if (!response.ok) {
-      const message = data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string'
-        ? (data as { error: string }).error
-        : `Remote returned ${response.status}`;
-      return { node, reachable: true, code: 'REMOTE_PLAN_FAILED', error: message };
-    }
-    if (!isPrunePlan(data, targets, scope)) {
-      return { node, reachable: true, code: 'REMOTE_PLAN_INVALID', error: 'Remote returned a malformed prune plan' };
-    }
-    return { node, reachable: true, plan: projectRemotePlan(data) };
-  } catch (error) {
-    console.error(`[Fleet prune] Remote plan transport failed for ${sanitizeForLog(node.name)}: ${sanitizeForLog(getErrorMessage(error, 'Unknown error'))}`);
-    return { node, reachable: false, error: getErrorMessage(error, 'Failed to reach remote node') };
+  const result = await postPruneWithLegacyFallback(
+    proxyTarget,
+    INTERNAL_PRUNE_PLAN_PATH,
+    LEGACY_PRUNE_PLAN_PATH,
+    headers,
+    JSON.stringify({ targets, scope }),
+    node.name,
+  );
+  if (result.kind === 'transport-error') {
+    const message = getErrorMessage(result.error, 'Failed to reach remote node');
+    console.error(`[Fleet prune] Remote plan transport failed for ${sanitizeForLog(node.name)} at ${result.path}: ${sanitizeForLog(message)}`);
+    return { node, reachable: false, error: `${node.name}: ${result.path} request failed: ${message}` };
   }
+  const { response, path, legacyFallback } = result;
+  const data: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const payload = data && typeof data === 'object' ? data as Record<string, unknown> : null;
+    const message = typeof payload?.error === 'string' ? payload.error : `Remote returned ${response.status}`;
+    const diagnosis = diagnosePruneFailure({
+      nodeName: node.name,
+      response,
+      path,
+      legacyFallback,
+      message,
+      observedCode: typeof payload?.code === 'string' ? payload.code : undefined,
+      fallbackCode: 'REMOTE_PLAN_FAILED',
+    });
+    return { node, reachable: true, ...diagnosis };
+  }
+  if (!isPrunePlan(data, targets, scope)) {
+    return { node, reachable: true, code: 'REMOTE_PLAN_INVALID', error: 'Remote returned a malformed prune plan' };
+  }
+  return { node, reachable: true, plan: projectRemotePlan(data) };
 }
 
 function buildPreflight(node: Node, targets: FleetPruneTarget[], scope: PruneScope): Promise<Preflight> {
@@ -472,56 +563,68 @@ async function executeRemote(entry: Preflight, targets: FleetPruneTarget[], scop
   }
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (proxyTarget.apiToken) headers.Authorization = `Bearer ${proxyTarget.apiToken}`;
-  try {
-    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/internal/prune/system`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ targets, scope, planFingerprint: plan.fingerprint }),
-      signal: AbortSignal.timeout(REMOTE_PLAN_TIMEOUT_MS),
-    }, proxyTarget.trustedLoopback);
-    const data: unknown = await response.json().catch(() => null);
-    const record = data && typeof data === 'object' ? data as Record<string, unknown> : null;
-    if (!response.ok) {
-      const message = typeof record?.error === 'string' ? record.error : `Remote returned ${response.status}`;
-      return {
-        nodeId: entry.node.id, nodeName: entry.node.name, reachable: true,
-        code: typeof record?.code === 'string' ? record.code : 'REMOTE_PRUNE_FAILED',
-        error: message, reclaimedBytes: 0, targets: failedTargetRows(targets, message, false),
-      };
-    }
-    if (!record || typeof record.reclaimedBytes !== 'number' || !Number.isFinite(record.reclaimedBytes)
-      || record.reclaimedBytes < 0 || (record.success !== undefined && typeof record.success !== 'boolean')) {
-      const error = 'Remote returned a malformed prune result';
-      return {
-        nodeId: entry.node.id, nodeName: entry.node.name, reachable: true,
-        code: 'REMOTE_PRUNE_INVALID', error, reclaimedBytes: 0, targets: failedTargetRows(targets, error, false),
-      };
-    }
-    const hasOutcomes = Object.prototype.hasOwnProperty.call(record, 'outcomes');
-    const outcomes = hasOutcomes ? validateRemoteOutcomes(record.outcomes, plan, targets) : undefined;
-    if (hasOutcomes && !outcomes) {
-      const error = 'Remote returned malformed or incomplete prune outcomes';
-      return {
-        nodeId: entry.node.id, nodeName: entry.node.name, reachable: true,
-        code: 'REMOTE_PRUNE_INVALID', error, reclaimedBytes: 0, targets: failedTargetRows(targets, error, false),
-      };
-    }
-    return {
-      nodeId: entry.node.id,
-      nodeName: entry.node.name,
-      reachable: true,
-      reclaimedBytes: record.reclaimedBytes,
-      outcomes: outcomes ?? undefined,
-      targets: outcomeTargetRows(targets, outcomes ?? [], record.success !== false),
-    };
-  } catch (error) {
-    const message = getErrorMessage(error, 'Failed to reach remote node');
-    console.error(`[Fleet prune] Remote execution transport failed for ${sanitizeForLog(entry.node.name)}: ${sanitizeForLog(message)}`);
+  const result = await postPruneWithLegacyFallback(
+    proxyTarget,
+    INTERNAL_PRUNE_SYSTEM_PATH,
+    LEGACY_PRUNE_SYSTEM_PATH,
+    headers,
+    JSON.stringify({ targets, scope, planFingerprint: plan.fingerprint }),
+    entry.node.name,
+  );
+  if (result.kind === 'transport-error') {
+    const message = getErrorMessage(result.error, 'Failed to reach remote node');
+    const error = `${entry.node.name}: ${result.path} request failed: ${message}`;
+    console.error(`[Fleet prune] Remote execution transport failed for ${sanitizeForLog(entry.node.name)} at ${result.path}: ${sanitizeForLog(message)}`);
     return {
       nodeId: entry.node.id, nodeName: entry.node.name, reachable: false,
-      error: message, reclaimedBytes: 0, targets: failedTargetRows(targets, message, false),
+      error, reclaimedBytes: 0, targets: failedTargetRows(targets, error, false),
     };
   }
+  const { response, path, legacyFallback } = result;
+  const data: unknown = await response.json().catch(() => null);
+  const record = data && typeof data === 'object' ? data as Record<string, unknown> : null;
+  if (!response.ok) {
+    const message = typeof record?.error === 'string' ? record.error : `Remote returned ${response.status}`;
+    const diagnosis = diagnosePruneFailure({
+      nodeName: entry.node.name,
+      response,
+      path,
+      legacyFallback,
+      message,
+      observedCode: typeof record?.code === 'string' ? record.code : undefined,
+      fallbackCode: 'REMOTE_PRUNE_FAILED',
+    });
+    return {
+      nodeId: entry.node.id, nodeName: entry.node.name, reachable: true,
+      code: diagnosis.code, error: diagnosis.error,
+      reclaimedBytes: 0, targets: failedTargetRows(targets, diagnosis.error, false),
+    };
+  }
+  if (!record || typeof record.reclaimedBytes !== 'number' || !Number.isFinite(record.reclaimedBytes)
+    || record.reclaimedBytes < 0 || (record.success !== undefined && typeof record.success !== 'boolean')) {
+    const error = 'Remote returned a malformed prune result';
+    return {
+      nodeId: entry.node.id, nodeName: entry.node.name, reachable: true,
+      code: 'REMOTE_PRUNE_INVALID', error, reclaimedBytes: 0, targets: failedTargetRows(targets, error, false),
+    };
+  }
+  const hasOutcomes = Object.prototype.hasOwnProperty.call(record, 'outcomes');
+  const outcomes = hasOutcomes ? validateRemoteOutcomes(record.outcomes, plan, targets) : undefined;
+  if (hasOutcomes && !outcomes) {
+    const error = 'Remote returned malformed or incomplete prune outcomes';
+    return {
+      nodeId: entry.node.id, nodeName: entry.node.name, reachable: true,
+      code: 'REMOTE_PRUNE_INVALID', error, reclaimedBytes: 0, targets: failedTargetRows(targets, error, false),
+    };
+  }
+  return {
+    nodeId: entry.node.id,
+    nodeName: entry.node.name,
+    reachable: true,
+    reclaimedBytes: record.reclaimedBytes,
+    outcomes: outcomes ?? undefined,
+    targets: outcomeTargetRows(targets, outcomes ?? [], record.success !== false),
+  };
 }
 
 function comparePreflight(
