@@ -614,10 +614,17 @@ export function createRemoteProxyMiddleware(): RequestHandler {
     return hopTarget(target.apiUrl);
   };
 
+  // http-proxy-middleware 4.2.2 (the version pinned in package-lock.json)
+  // defaults to a no-op logger, but it accepts one and a future version could
+  // start logging the proxy target. Set the no-op explicitly so a Pilot
+  // loopback URL, which carries the bridge secret, cannot reach a log that way.
+  const silentProxyLogger = { info: () => undefined, warn: () => undefined, error: () => undefined };
+
   const baseOptions = {
     target: 'http://localhost:0', // placeholder - overridden per-request by router
     changeOrigin: true,
     router: routerTarget,
+    logger: silentProxyLogger,
     // Restores the '/api' mount prefix and drops this instance's own query
     // parameters. Applied here because it runs for every request the hop sends.
     pathRewrite: hopPath,

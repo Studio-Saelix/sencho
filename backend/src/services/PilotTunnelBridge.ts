@@ -23,6 +23,7 @@ import { FORWARDING_HEADER_NAMES } from '../helpers/trustedProxyCidrs';
 import { PilotMetrics } from './PilotMetrics';
 import { startWsHeartbeat } from '../utils/wsHeartbeat';
 import { TUNNEL_SEND_BUFFER_HIGH_WATER_MARK } from '../mesh/tcpStreamSwitchboard';
+import { bridgePathFromRequest, getPilotBridgeSecret } from './pilotBridgeAuth';
 
 const PING_INTERVAL_MS = 30_000;
 /**
@@ -297,7 +298,9 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
                     reject(new Error('loopback server returned unexpected address'));
                     return;
                 }
-                this.loopbackUrl = `http://127.0.0.1:${addr.port}`;
+                // The secret is a path segment so every caller of this base URL
+                // presents it, whichever HTTP client it uses.
+                this.loopbackUrl = `http://127.0.0.1:${addr.port}/${getPilotBridgeSecret()}`;
                 this.loopback.removeListener('error', onError);
                 resolve();
             });
@@ -308,6 +311,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
         this.stopHeartbeat = startWsHeartbeat(this.tunnelWs, PING_INTERVAL_MS);
     }
 
+    /** Authenticated loopback base URL; it carries the per-boot bridge secret. */
     public getLoopbackUrl(): string { return this.loopbackUrl; }
     public getConnectedAt(): number { return this.connectedAt; }
     public getBufferedAmount(): number { return this.tunnelWs.bufferedAmount; }
@@ -409,6 +413,11 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
     // --- Loopback HTTP ingress ---
 
     private handleLoopbackRequest(req: IncomingMessage, res: ServerResponse): void {
+        const path = bridgePathFromRequest(req.url);
+        if (path === null) {
+            this.refuseLoopbackRequest(req, res);
+            return;
+        }
         if (this.closed || this.tunnelWs.readyState !== WebSocket.OPEN) {
             res.statusCode = 502;
             res.end('pilot tunnel not ready');
@@ -432,7 +441,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
             t: 'http_req',
             s: streamId,
             method: req.method || 'GET',
-            path: req.url || '/',
+            path,
             headers,
         });
 
@@ -470,6 +479,22 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
         });
     }
 
+    /**
+     * Refuse a loopback request that did not present this boot's bridge
+     * secret, before any stream is allocated or frame is sent.
+     *
+     * Resume the request first so a client that keeps sending a body is read
+     * and cannot pin the socket behind an unread stream while the response
+     * closes it.
+     */
+    private refuseLoopbackRequest(req: IncomingMessage, res: ServerResponse): void {
+        req.resume();
+        res.statusCode = 401;
+        res.setHeader('content-type', 'text/plain');
+        res.setHeader('connection', 'close');
+        res.end('pilot bridge: authentication required');
+    }
+
     /** Notify the agent that the loopback HTTP client disconnected mid-request. */
     private notifyHttpClientAbort(streamId: number): void {
         this.sendJson({ t: 'http_cancel', s: streamId });
@@ -477,6 +502,12 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
     }
 
     private handleLoopbackUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+        const path = bridgePathFromRequest(req.url);
+        if (path === null) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+            socket.destroy();
+            return;
+        }
         if (this.closed || this.tunnelWs.readyState !== WebSocket.OPEN) {
             socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
             socket.destroy();
@@ -503,7 +534,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
         this.sendJson({
             t: 'ws_open',
             s: streamId,
-            path: req.url || '/',
+            path,
             headers,
         });
 

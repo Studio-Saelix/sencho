@@ -78,7 +78,7 @@ describe('PilotTunnelBridge forwarding headers', () => {
             host: url.hostname,
             port: Number(url.port),
             method: 'GET',
-            path: '/api/health',
+            path: `${url.pathname}/api/health`,
             headers: {
                 'x-forwarded-for': '203.0.113.7',
                 'x-forwarded-proto': 'https',
@@ -105,7 +105,7 @@ describe('PilotTunnelBridge forwarding headers', () => {
         const url = new URL(loopbackUrl);
         const socket = net.connect(Number(url.port), url.hostname, () => {
             socket.write([
-                'GET /ws/test HTTP/1.1',
+                `GET ${url.pathname}/ws/test HTTP/1.1`,
                 `Host: ${url.hostname}:${url.port}`,
                 'Upgrade: websocket',
                 'Connection: Upgrade',

@@ -509,8 +509,11 @@ export class WebhookService {
                 throw new Error('Invalid endpoint');
             }
 
-            // Build URL from validated, server-controlled components.
-            const url = `${protocol}//${host}/api/stacks/${encodeURIComponent(stackName)}/${endpoint}`;
+            // Build URL from validated, server-controlled components. Keep the
+            // target's own base path: a Pilot loopback target carries its bridge
+            // secret there, and the bridge refuses a request that omits it.
+            const basePath = targetBase.pathname.replace(/\/$/, '');
+            const url = `${protocol}//${host}${basePath}/api/stacks/${encodeURIComponent(stackName)}/${endpoint}`;
             const apiPath = `/api/stacks/${encodeURIComponent(stackName)}/${endpoint}`;
             let bodyToSend = body;
             if (method === 'POST' && body !== undefined) {

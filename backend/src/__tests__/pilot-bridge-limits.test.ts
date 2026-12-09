@@ -128,7 +128,7 @@ describe('PilotTunnelBridge concurrent stream cap', () => {
                 host: url.hostname,
                 port: Number(url.port),
                 method: 'GET',
-                path: '/over-the-cap',
+                path: `${url.pathname}/over-the-cap`,
             }, (res) => resolve(res.statusCode || 0));
             req.on('error', reject);
             req.end();

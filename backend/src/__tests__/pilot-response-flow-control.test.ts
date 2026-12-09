@@ -100,7 +100,7 @@ describe('PilotTunnelBridge response flow control', () => {
         const socket = net.connect(Number(loopback.port), loopback.hostname);
         socket.on('error', () => { /* destroyed by the test or the bridge */ });
         await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
-        socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+        socket.write(`GET ${loopback.pathname}${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
         await waitFor(() => jsonFramesSent(mockWs).filter((f) => f.t === 'http_req').length > before);
         const reqFrame = jsonFramesSent(mockWs).filter((f) => f.t === 'http_req')[before];
         if (reqFrame.t !== 'http_req') throw new Error('expected http_req');
@@ -147,7 +147,7 @@ describe('PilotTunnelBridge response flow control', () => {
                 host: loopback.hostname,
                 port: Number(loopback.port),
                 method: 'GET',
-                path: '/api/stacks/x/files/download',
+                path: `${loopback.pathname}/api/stacks/x/files/download`,
             }, (res) => {
                 let body = '';
                 let aborted = false;
@@ -222,7 +222,7 @@ describe('PilotTunnelBridge teardown after headers', () => {
         const url = new URL(own.getLoopbackUrl());
         const reqFrames = () => jsonFramesSent(ws).filter((f) => f.t === 'http_req');
         const outcome = new Promise<{ aborted: boolean; ended: boolean; body: string }>((resolve) => {
-            const req = http.request({ host: url.hostname, port: Number(url.port), method: 'GET', path: '/api/stacks/x/files/download' }, (res) => {
+            const req = http.request({ host: url.hostname, port: Number(url.port), method: 'GET', path: `${url.pathname}/api/stacks/x/files/download` }, (res) => {
                 let body = '';
                 let aborted = false;
                 res.on('data', (c: Buffer) => { body += c.toString(); });

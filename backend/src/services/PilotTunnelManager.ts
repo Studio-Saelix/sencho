@@ -217,8 +217,9 @@ export class PilotTunnelManager extends EventEmitter {
     }
 
     /**
-     * Return the loopback base URL (http://127.0.0.1:PORT) for a node's active
-     * tunnel, or null if no tunnel is currently registered.
+     * Return the authenticated loopback base URL for a node's active tunnel,
+     * or null if no tunnel is currently registered. The URL carries this
+     * boot's bridge secret as its first path segment.
      */
     public getLoopbackUrl(nodeId: number): string | null {
         const bridge = this.bridges.get(nodeId);
