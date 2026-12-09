@@ -8,7 +8,7 @@ import {
     type PilotMigrationRow,
     type PilotMigrationState,
 } from './DatabaseService';
-import { pilotSecretFingerprint } from '../helpers/pilotSecretFingerprint';
+import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
 import { sanitizeForLog, redactSensitiveText } from '../utils/safeLog';
 
 /**
@@ -249,6 +249,14 @@ function isPilotNode(node: Pick<Node, 'type' | 'mode'>): boolean {
     return node.type === 'remote' && node.mode === 'pilot_agent';
 }
 
+/** When this instance last wrote a different signing secret, or null if it never recorded one. */
+function latestSigningSecretChange(db: DatabaseService): number | null {
+    const raw = db.getSystemState(SIGNING_SECRET_CHANGED_AT_KEY);
+    if (!raw) return null;
+    const at = Number(raw);
+    return Number.isFinite(at) ? at : null;
+}
+
 function armBlockedReason(
     node: Node,
     enrollment: PilotEnrollment | undefined,
@@ -369,13 +377,50 @@ export function armPilotMigration(input: ArmPilotMigrationInput): ArmPilotMigrat
 
     const secret = db.getGlobalSettings().auth_jwt_secret;
     const currentFingerprint = pilotSecretFingerprint(secret);
-    if (enrollment!.secret_fingerprint && currentFingerprint && enrollment!.secret_fingerprint !== currentFingerprint) {
+    if (!currentFingerprint) {
         return {
             ok: false,
             status: 409,
-            code: 'SIGNING_SECRET_CHANGED',
-            error: 'The instance signing secret has changed since this enrollment was issued, so the legacy credential can no longer verify. This node cannot be migrated here; use workflow B.',
+            code: 'SIGNING_SECRET_UNVERIFIED',
+            error: 'The instance signing secret is not configured, so the legacy credential cannot be verified. This node cannot be migrated here; use workflow B.',
         };
+    }
+    const storedFingerprint = enrollment!.secret_fingerprint ?? null;
+    if (storedFingerprint) {
+        if (storedFingerprint !== currentFingerprint) {
+            return {
+                ok: false,
+                status: 409,
+                code: 'SIGNING_SECRET_CHANGED',
+                error: 'The instance signing secret has changed since this enrollment was issued, so the legacy credential can no longer verify. This node cannot be migrated here; use workflow B.',
+            };
+        }
+    } else {
+        // A row created before the fingerprint column cannot prove which secret
+        // issued its legacy credential. If the instance recorded a secret
+        // change after that enrollment, the old token can no longer verify, so
+        // refuse instead of opening a window that can only fail. Otherwise
+        // record the current fingerprint before arming so a later change is
+        // detected and the window is not left unverifiable.
+        const changedAt = latestSigningSecretChange(db);
+        if (changedAt != null && changedAt > (enrollment!.used_at ?? 0)) {
+            return {
+                ok: false,
+                status: 409,
+                code: 'SIGNING_SECRET_CHANGED',
+                error: 'The instance signing secret changed after this enrollment was issued, so the legacy credential can no longer verify. This node cannot be migrated here; use workflow B.',
+            };
+        }
+        try {
+            db.setPilotEnrollmentSecretFingerprint(node.id, currentFingerprint);
+        } catch {
+            return {
+                ok: false,
+                status: 500,
+                code: 'MIGRATION_STATE_WRITE_FAILED',
+                error: 'Failed to record the signing-secret fingerprint for this node.',
+            };
+        }
     }
 
     const armed = db.armPilotMigration({

@@ -28,7 +28,7 @@ import { GITOPS_DUE_INDEX_SQL, GITOPS_SCHEMA_SQL } from './gitops/schema';
 import { applyRecoverySchema, type RecoverySchemaOutcome } from './recovery/schema';
 import { PLACEMENT_POLICY_REASONS } from './gitops/placementPolicy';
 import type { DismissalMode } from './findingDismissals/types';
-import { pilotSecretFingerprint } from '../helpers/pilotSecretFingerprint';
+import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
 
 export type { SnapshotFileReadResult } from '../helpers/snapshotFileDecrypt';
 export type { RollbackOperationKind } from '../types/rollbackGeneration';
@@ -5340,8 +5340,21 @@ stmt.run('gitops_schema_version', '1');
         const entries = Object.entries(values);
         if (entries.length === 0) return;
         const stmt = this.db.prepare('INSERT OR REPLACE INTO global_settings (key, value) VALUES (?, ?)');
+        // Record when the signing secret itself changes. A migration can then
+        // tell that a pre-column enrollment row (no fingerprint) was issued
+        // under a secret the instance no longer has, and refuse to arm a window
+        // that could only fail. The value is a time, never the secret.
+        const secretChange = entries.find(([key]) => key === 'auth_jwt_secret');
+        const previousSecret = secretChange
+            ? this.db.prepare('SELECT value FROM global_settings WHERE key = ?').get('auth_jwt_secret') as { value: string } | undefined
+            : undefined;
+        const secretChanged = Boolean(secretChange && previousSecret?.value !== secretChange[1]);
         this.db.transaction(() => {
             for (const [key, value] of entries) stmt.run(key, value);
+            if (secretChanged) {
+                this.db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)')
+                    .run(SIGNING_SECRET_CHANGED_AT_KEY, String(Date.now()));
+            }
         })();
         this.cachedGlobalSettings = null;
     }
@@ -7300,6 +7313,12 @@ stmt.run('gitops_schema_version', '1');
             this.db.prepare('UPDATE pilot_enrollments SET used_at = ? WHERE node_id = ?').run(now, row.node_id);
             return { ...row, used_at: now };
         })();
+    }
+
+    /** Record the signing-secret fingerprint on a pre-column row, before arming a migration. */
+    public setPilotEnrollmentSecretFingerprint(nodeId: number, fingerprint: string): void {
+        this.db.prepare('UPDATE pilot_enrollments SET secret_fingerprint = ? WHERE node_id = ?')
+            .run(fingerprint, nodeId);
     }
 
     /**

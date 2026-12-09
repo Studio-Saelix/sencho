@@ -1,5 +1,8 @@
 import crypto from 'crypto';
 
+/** system_state key: when this instance last changed its signing secret. */
+export const SIGNING_SECRET_CHANGED_AT_KEY = 'auth_jwt_secret_changed_at';
+
 /**
  * A short, one-way fingerprint of the instance signing secret.
  *

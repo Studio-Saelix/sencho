@@ -83,6 +83,8 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getByText(/the agent data directory must be writable/i)).toBeInTheDocument();
         expect(screen.getAllByText(/a restart with an unwritten token locks the node out/i).length).toBeGreaterThan(0);
         expect(screen.getByText('Unverified')).toBeInTheDocument();
+        expect(screen.getByText('Credential')).toBeInTheDocument();
+        expect(screen.queryByText('Identity')).not.toBeInTheDocument();
         expect(screen.queryByText(/authenticated/i)).not.toBeInTheDocument();
         expect(screen.queryByText(/trusted/i)).not.toBeInTheDocument();
         expect(screen.getByText('Not started')).toBeInTheDocument();
@@ -160,7 +162,7 @@ describe('PilotAssistedMigrationDialog', () => {
             return Promise.resolve(jsonResponse(404, {}));
         });
         render(<PilotAssistedMigrationDialog open onOpenChange={noop} nodeId={7} nodeName="legacy-edge" onChanged={noop} onRouteToWorkflowB={noop} />);
-        await waitFor(() => expect(screen.getByText('Verified by reconnect')).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText('Credential verified by reconnect')).toBeInTheDocument());
         expect(screen.getByText(/the new credential was exercised on a reconnect/i)).toBeInTheDocument();
         expect(screen.getByText(/this window is complete and will not arm again/i)).toBeInTheDocument();
         expect(screen.queryByText('Unverified')).not.toBeInTheDocument();

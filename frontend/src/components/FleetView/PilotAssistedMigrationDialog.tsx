@@ -201,7 +201,7 @@ export function PilotAssistedMigrationDialog({
         }
     };
 
-    const identityVerified = state === 'verified';
+    const credentialVerified = state === 'verified';
 
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
@@ -257,16 +257,16 @@ export function PilotAssistedMigrationDialog({
                     </div>
                     <div className="rounded-lg border p-3">
                         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            {identityVerified
+                            {credentialVerified
                                 ? <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.5} />
                                 : <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.5} />}
-                            Identity
+                            Credential
                         </div>
                         <div className="mt-1 text-sm font-medium">
-                            {identityVerified ? 'Verified by reconnect' : 'Unverified'}
+                            {credentialVerified ? 'Credential verified by reconnect' : 'Unverified'}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                            {identityVerified
+                            {credentialVerified
                                 ? 'The new credential was exercised on a reconnect.'
                                 : 'An operator assertion is not identity verification.'}
                         </div>

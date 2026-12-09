@@ -5,13 +5,14 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { WebSocket } from 'ws';
-import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { DatabaseService } from '../services/DatabaseService';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { decodeJsonFrame } from '../pilot/protocol';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { enforceExpiredPilotMigrations, PILOT_MIGRATION_IAT_TOLERANCE_MS } from '../services/PilotMigrationService';
+import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
 import { nodesRouter } from '../routes/nodes';
 
 let tmpDir: string;
@@ -304,6 +305,45 @@ describe('assisted legacy migration (workflow A)', () => {
         expect(res.body.code).toBe('SIGNING_SECRET_CHANGED');
         expect(res.body.error).toMatch(/workflow B/i);
         expect(DatabaseService.getInstance().getPilotMigration(node.id)).toBeUndefined();
+    });
+
+    it('refuses a pre-column row after a recorded signing-secret change and records the fingerprint otherwise', async () => {
+        const db = DatabaseService.getInstance();
+        const changed = await createLegacyNode();
+        db.getDb().prepare('UPDATE pilot_enrollments SET secret_fingerprint = NULL WHERE node_id = ?').run(changed.id);
+        const rotated = 'b'.repeat(64);
+        db.updateGlobalSetting('auth_jwt_secret', rotated);
+        try {
+            expect(db.getSystemState(SIGNING_SECRET_CHANGED_AT_KEY)).toBeTruthy();
+            const cookie = await loginAsTestAdmin(app);
+            const res = await request(app)
+                .post(`/api/nodes/${changed.id}/pilot/migrate/arm`)
+                .set('Cookie', cookie)
+                .send({
+                    attestation: 'Out-of-band evidence checked; workflow B recovery path is ready.',
+                    hostNotCompromised: true,
+                    recoveryPath: true,
+                    dataDirWritable: true,
+                    windowSeconds: 180,
+                });
+            expect(res.status).toBe(409);
+            expect(res.body.code).toBe('SIGNING_SECRET_CHANGED');
+            expect(res.body.error).toMatch(/workflow B/i);
+            expect(db.getPilotMigration(changed.id)).toBeUndefined();
+            // A refused arm does not invent a fingerprint for an unverifiable row.
+            expect(db.getPilotEnrollment(changed.id)!.secret_fingerprint).toBeNull();
+        } finally {
+            db.updateGlobalSetting('auth_jwt_secret', TEST_JWT_SECRET);
+        }
+
+        // A pre-column row whose secret is unchanged records the current
+        // fingerprint before arming, so a later rotation can be detected.
+        const unchanged = await createLegacyNode();
+        db.getDb().prepare('UPDATE pilot_enrollments SET secret_fingerprint = NULL WHERE node_id = ?').run(unchanged.id);
+        const armed = await arm(unchanged.id);
+        expect(armed.status).toBe(200);
+        expect(armed.body.migration.state).toBe('armed');
+        expect(db.getPilotEnrollment(unchanged.id)!.secret_fingerprint).toBe(pilotSecretFingerprint(TEST_JWT_SECRET));
     });
 
     it('fails a window visibly when the signing secret rotates before the handshake', async () => {

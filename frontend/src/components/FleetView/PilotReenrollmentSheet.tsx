@@ -88,7 +88,7 @@ const MIGRATION_LABEL: Record<MigrationState, string> = {
     not_started: 'Not started',
     armed: 'Armed',
     accepted: 'Accepted',
-    verified: 'Verified by reconnect',
+    verified: 'Credential verified',
     failed: 'Failed',
 };
 
