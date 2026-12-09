@@ -135,6 +135,8 @@ function notConnected(refusal: PilotRefusal | PilotConnectFailure | undefined): 
       return notPass('tunnel', 'fail', 'The Pilot is not connected: the last attempt the hub saw from it was refused, because its enrollment was already used or replaced by a newer one.', REGENERATE_ENROLLMENT);
     case 'credential_expired':
       return notPass('tunnel', 'fail', 'The Pilot is not connected: the last attempt the hub saw from it was refused, because its saved credential had expired.', REGENERATE_ENROLLMENT);
+    case 'credential_legacy':
+      return notPass('tunnel', 'fail', 'The Pilot is not connected: the last attempt the hub saw from it presented a saved credential from before the 0.98.6 credential change, and that credential is refused.', REGENERATE_ENROLLMENT);
     case 'dns_unresolved':
       return notPass('tunnel', 'fail', 'The Pilot is not connected: its own log, read when the bootstrap waited for it, showed that the server cannot resolve the hub\'s name.',
         'On the server, check that the hub\'s host name resolves (`getent hosts <name>`), fix its DNS or the hub URL in SENCHO_PRIMARY_URL, run `docker compose up -d` in the sencho-agent project, then verify again.');

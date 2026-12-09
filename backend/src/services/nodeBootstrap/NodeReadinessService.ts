@@ -167,7 +167,7 @@ export class NodeReadinessService {
     try {
       if (this.deps.db.demoteNodeReadinessOnDisconnect(nodeId, this.deps.now())) this.announce(nodeId);
     } catch (error: unknown) {
-      console.error(`[Readiness] Node ${nodeId} could not be marked disconnected:`, sanitizeForLog(getErrorMessage(error, 'unknown')));
+      console.error('[Readiness] A node could not be marked disconnected:', sanitizeForLog(getErrorMessage(error, 'unknown')));
     }
   };
 
@@ -363,7 +363,7 @@ export class NodeReadinessService {
     try {
       this.deps.changed(nodeId);
     } catch (error: unknown) {
-      console.error(`[Readiness] Change for node ${nodeId} could not be announced:`, sanitizeForLog(getErrorMessage(error, 'unknown')));
+      console.error('[Readiness] A readiness change could not be announced:', sanitizeForLog(getErrorMessage(error, 'unknown')));
     }
   }
 

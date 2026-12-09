@@ -54,7 +54,15 @@ Rotating the secret has these consequences:
 
 ### Re-enroll every Pilot once
 
-After the control instance reaches 0.98.6, every existing Pilot node is offline from that moment until its re-enrollment is done. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node, rather than leaving Pilots unreachable while you work through them. For each node, click **Regenerate enrollment token**, update `SENCHO_ENROLL_TOKEN` in its compose file, and redeploy the agent with `docker compose up -d`. See [Pilot Agent · Re-enrollment](/features/pilot-agent#re-enrollment).
+After the control instance reaches 0.98.6, every existing Pilot node is offline from that moment until its re-enrollment is done. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node, rather than leaving Pilots unreachable while you work through them.
+
+For a fleet, use the bulk action: open **Fleet → Pilot credentials** as an administrator, select the Pilot nodes that need a fresh enrollment, and choose **Re-enroll selected**. Confirm the warning that the result is a secret for that many nodes. The control instance mints one short-lived enrollment per selected node at that moment and returns each token once in the response. Export the table to CSV or copy the tokens, then deliver each one to its host over the operator's own trusted channel and apply it through your normal tooling: set `SENCHO_ENROLL_TOKEN` in the `sencho-agent` compose file and run `docker compose up -d` on that host.
+
+The tokens are not written to logs, the audit log, or the database, and the response is the only place they appear. The audit records that a generation happened, for which nodes, by whom and when. An old tunnel credential is never accepted: a node becomes **Current credential** only after it reconnects with the new enrollment generation and audience, and the Fleet column stays actionable while it does not. See [Pilot Agent · Re-enrollment](/features/pilot-agent#re-enrollment).
+
+If a node does not come back, the credential column keeps it as **Re-enrollment pending** and names the last refusal when the hub saw one. Read `docker logs sencho-agent` on that host, correct what it names, and generate again if the 15-minute enrollment expired. Do not leave the node in a state you have not checked: a pending or failed row is not a successful re-enrollment.
+
+The same action is available one node at a time from **Settings → Nodes → Edit node → Regenerate enrollment token**. That path mints a token and generated compose file for a single node; the bulk path returns tokens in a table because the operator applies them with their own tooling.
 
 ### Fleet pruning needs a node token
 

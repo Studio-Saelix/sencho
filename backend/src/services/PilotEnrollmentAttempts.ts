@@ -7,7 +7,8 @@
  * does not pass the WebSocket upgrade. The hub only learns of a Pilot that
  * reached it and was refused with a credential the hub itself signed: an
  * enrollment that had expired, one that was already used or replaced by a newer
- * one, or an expired tunnel credential. Those three are recorded here, per node and in memory (a restart
+ * one, an expired tunnel credential, or a tunnel credential from before the
+ * 0.98.6 purpose check. Those are recorded here, per node and in memory (a restart
  * forgets them, and the next attempt records them again), so the bootstrap and
  * the readiness check can name the cause instead of reporting a timeout.
  *
@@ -24,7 +25,7 @@
  * nothing records nothing.
  */
 
-export type PilotRefusal = 'enrollment_expired' | 'enrollment_used' | 'credential_expired';
+export type PilotRefusal = 'enrollment_expired' | 'enrollment_used' | 'credential_expired' | 'credential_legacy';
 
 /** What the agent's log said stopped it from reaching the hub. */
 export type PilotConnectFailure = 'dns_unresolved' | 'tls_untrusted' | 'upgrade_blocked';

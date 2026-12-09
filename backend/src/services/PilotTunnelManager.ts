@@ -321,8 +321,8 @@ export class PilotTunnelManager extends EventEmitter {
             const db = DatabaseService.getInstance();
             db.updateNodeStatus(nodeId, 'offline');
             db.updateNode(nodeId, { pilot_last_seen: Date.now() });
-        } catch (error) {
-            console.error(`[Pilot] Failed to persist tunnel-down for node ${nodeId}:`, error);
+        } catch {
+            console.error('[Pilot] Failed to persist tunnel-down');
         }
     }
 

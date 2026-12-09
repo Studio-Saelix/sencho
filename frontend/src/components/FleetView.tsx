@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { RefreshCw, FileDown } from 'lucide-react';
+import { RefreshCw, FileDown, KeyRound } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { FleetMasthead } from './fleet/FleetMasthead';
 import { FleetTabStrip } from './fleet/FleetTabStrip';
@@ -9,6 +9,7 @@ import { ReconnectingOverlay } from './FleetView/ReconnectingOverlay';
 import { NodeUpdatesSheet } from './FleetView/NodeUpdatesSheet';
 import { NodeDetailsSheet } from './FleetView/NodeDetailsSheet';
 import { LocalUpdateConfirmDialog } from './FleetView/LocalUpdateConfirmDialog';
+import { PilotReenrollmentSheet } from './FleetView/PilotReenrollmentSheet';
 import { OverviewTab } from './FleetView/OverviewTab';
 import { useFleetPreferences } from './FleetView/hooks/useFleetPreferences';
 import { useFleetUpdateStatus } from './FleetView/hooks/useFleetUpdateStatus';
@@ -123,6 +124,7 @@ export function FleetView({
 
     const [initialUpdatesTab, setInitialUpdatesTab] = useState<'nodes' | 'changelog'>('nodes');
     const [detailsNodeId, setDetailsNodeId] = useState<number | null>(null);
+    const [pilotReenrollmentOpen, setPilotReenrollmentOpen] = useState(false);
     // Bumped by the toolbar Refresh so the Readiness tab re-checks alongside the overview.
     const [readinessRefreshKey, setReadinessRefreshKey] = useState(0);
     // Owned here, not by the tab, so the check runs while Fleet opens and a
@@ -233,6 +235,24 @@ export function FleetView({
                                 <TooltipContent>Refresh</TooltipContent>
                             </Tooltip>
                         </TooltipProvider>
+                        {isAdmin && (
+                            <TooltipProvider>
+                                <Tooltip>
+                                    <TooltipTrigger asChild>
+                                        <Button
+                                            variant="outline"
+                                            size="sm"
+                                            onClick={() => setPilotReenrollmentOpen(true)}
+                                            className="h-9 gap-2"
+                                        >
+                                            <KeyRound className="w-4 h-4" strokeWidth={1.5} />
+                                            <span className="max-sm:hidden">Pilot credentials</span>
+                                        </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Bulk Pilot re-enrollment</TooltipContent>
+                                </Tooltip>
+                            </TooltipProvider>
+                        )}
                         {canExportDossier && (
                             <TooltipProvider>
                                 <Tooltip>
@@ -367,6 +387,11 @@ export function FleetView({
                 retryNodeUpdate={updateStatus.retryNodeUpdate}
                 dismissNodeUpdate={updateStatus.dismissNodeUpdate}
                 triggerUpdateAll={updateStatus.triggerUpdateAll}
+            />
+
+            <PilotReenrollmentSheet
+                open={pilotReenrollmentOpen}
+                onOpenChange={setPilotReenrollmentOpen}
             />
 
             <NodeDetailsSheet

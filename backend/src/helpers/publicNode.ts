@@ -8,8 +8,12 @@ import { effectiveReadinessState } from '../services/nodeBootstrap/NodeReadiness
  * instead. The plaintext credential stays server-side, read via
  * `DatabaseService.getNode` by the components that genuinely need it (for
  * example the remote proxy, the connection test, and the mesh dialer).
+ *
+ * The enrollment generation is also withheld: only the credential-state route
+ * publishes its prefix, and the full hash is the value a reconnect token is
+ * bound to.
  */
-export type PublicNode = Omit<Node, 'api_token'> & {
+export type PublicNode = Omit<Node, 'api_token' | 'pilot_credential_generation'> & {
   has_token: boolean;
   /** Hub-pinned registry sealing-key fingerprint, or null when unset. */
   sealingKeyFingerprint: string | null;
@@ -28,7 +32,7 @@ export type PublicNode = Omit<Node, 'api_token'> & {
 
 /** Project a stored Node into its client-safe form, dropping the api_token. */
 export function toPublicNode(node: Node): PublicNode {
-  const { api_token, ...rest } = node;
+  const { api_token, pilot_credential_generation: _generation, ...rest } = node;
   const db = DatabaseService.getInstance();
   const pin = db.getNodeSealingKey(node.id);
   const readiness = db.getNodeReadiness(node.id);

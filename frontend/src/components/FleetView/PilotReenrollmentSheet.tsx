@@ -1,0 +1,414 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+    AlertTriangle, CheckCircle2, Download, KeyRound, Loader2, ShieldAlert,
+} from 'lucide-react';
+import {
+    Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle,
+} from '@/components/ui/sheet';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { apiFetch } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
+import { toast } from '@/components/ui/toast-store';
+import { formatTimeAgo } from '@/lib/relativeTime';
+import { formatVersion } from '@/lib/version';
+
+type CredentialState = 'legacy' | 'pending' | 'verified' | 'failed' | 'offline' | 'not_applicable';
+
+interface CredentialReading {
+    eligible: boolean;
+    state: CredentialState;
+    generationPrefix: string | null;
+    verifiedAt: number | null;
+    lastSeen: number | null;
+    agentVersion: string | null;
+    pendingExpiresAt: number | null;
+    pendingReason: 'expired' | null;
+    lastFailure: { reason: string; at: number } | null;
+}
+
+interface CredentialRow {
+    nodeId: number;
+    name: string;
+    type: 'local' | 'remote';
+    mode: string;
+    status: 'online' | 'offline' | 'unknown';
+    credential: CredentialReading;
+}
+
+interface BulkResultRow {
+    nodeId: number;
+    name: string | null;
+    status: 'generated' | 'ineligible' | 'failed';
+    error: string | null;
+    enrollment: { token: string; expiresAt: number } | null;
+    credential: CredentialReading | null;
+}
+
+interface BulkResponse {
+    success: boolean;
+    nodeCount: number;
+    warning: string;
+    once: boolean;
+    results: BulkResultRow[];
+    export: { format: 'csv'; filename: string; content: string };
+}
+
+const STATE_LABELS: Record<CredentialState, string> = {
+    legacy: 'Legacy credential',
+    pending: 'Re-enrollment pending',
+    verified: 'Current credential',
+    failed: 'Failed',
+    offline: 'Offline',
+    not_applicable: 'Not a Pilot',
+};
+
+const STATE_TONE: Record<CredentialState, 'secondary' | 'outline' | 'destructive' | 'success' | 'warning'> = {
+    legacy: 'warning',
+    pending: 'outline',
+    verified: 'success',
+    failed: 'destructive',
+    offline: 'secondary',
+    not_applicable: 'secondary',
+};
+
+function stateDetail(row: CredentialRow): string | null {
+    if (row.credential.state === 'pending' && row.credential.pendingReason === 'expired') return 'Token expired; generate a new one';
+    if (row.credential.state === 'pending') return 'Token minted; apply it on the node';
+    if (row.credential.state === 'legacy') return 'Pre-0.98.6 credential; re-enroll required';
+    if (row.credential.state === 'failed') return row.credential.lastFailure ? `Last refusal: ${row.credential.lastFailure.reason.replace(/_/g, ' ')}` : 'Last attempt failed';
+    if (row.credential.state === 'offline') return 'Current credential, node not connected';
+    if (row.credential.state === 'verified') return 'Re-enrolled out-of-band';
+    return null;
+}
+
+interface PilotReenrollmentSheetProps {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+}
+
+export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollmentSheetProps) {
+    const [rows, setRows] = useState<CredentialRow[]>([]);
+    const [loading, setLoading] = useState(false);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [selected, setSelected] = useState<Set<number>>(new Set());
+    const [confirmOpen, setConfirmOpen] = useState(false);
+    const [confirmed, setConfirmed] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
+    const [result, setResult] = useState<BulkResponse | null>(null);
+
+    const load = useCallback(async () => {
+        setLoading(true);
+        setLoadError(null);
+        try {
+            const res = await apiFetch('/nodes/pilot/credentials', { localOnly: true });
+            if (!res.ok) throw new Error('Failed to read Pilot credential state');
+            setRows(await res.json() as CredentialRow[]);
+        } catch (error) {
+            setLoadError((error as Error).message || 'Failed to read Pilot credential state');
+        } finally {
+            setLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!open) {
+            // Tokens are one-time: reopening the sheet must not show the previous response.
+            setResult(null);
+            setConfirmOpen(false);
+            setConfirmed(false);
+            setSelected(new Set());
+            return;
+        }
+        void load();
+    }, [open, load]);
+
+    const eligibleRows = useMemo(() => rows.filter((row) => row.credential.eligible), [rows]);
+    const selectedRows = useMemo(() => eligibleRows.filter((row) => selected.has(row.nodeId)), [eligibleRows, selected]);
+    const allEligibleSelected = eligibleRows.length > 0 && selectedRows.length === eligibleRows.length;
+
+    const toggle = (nodeId: number) => {
+        setSelected((current) => {
+            const next = new Set(current);
+            if (next.has(nodeId)) next.delete(nodeId);
+            else next.add(nodeId);
+            return next;
+        });
+    };
+
+    const toggleAll = () => {
+        setSelected(allEligibleSelected ? new Set() : new Set(eligibleRows.map((row) => row.nodeId)));
+    };
+
+    const generate = async () => {
+        setSubmitting(true);
+        try {
+            const res = await apiFetch('/nodes/pilot/re-enroll', {
+                method: 'POST',
+                localOnly: true,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ nodeIds: selectedRows.map((row) => row.nodeId), confirm: true }),
+            });
+            const body = await res.json().catch(() => null) as BulkResponse & { error?: string } | null;
+            if (!res.ok) throw new Error(body?.error ?? 'Failed to regenerate enrollment');
+            setResult(body);
+            setConfirmOpen(false);
+            setConfirmed(false);
+            const nextSelected = new Set<number>();
+            for (const row of body!.results) {
+                if (row.status === 'ineligible' || row.status === 'failed') nextSelected.add(row.nodeId);
+            }
+            setSelected(nextSelected);
+            await load();
+        } catch (error) {
+            toast.error((error as Error).message || 'Failed to regenerate enrollment');
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const downloadExport = () => {
+        if (!result) return;
+        const blob = new Blob([result.export.content], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = result.export.filename;
+        anchor.click();
+        URL.revokeObjectURL(url);
+    };
+
+    const copyToken = async (token: string) => {
+        try {
+            await copyToClipboard(token);
+            toast.success('Enrollment token copied');
+        } catch {
+            toast.error('Could not copy automatically. Select the token and copy it manually.');
+        }
+    };
+
+    return (
+        <Sheet open={open} onOpenChange={onOpenChange}>
+            <SheetContent side="right" className="w-full sm:max-w-3xl overflow-y-auto">
+                <SheetHeader>
+                    <SheetTitle className="flex items-center gap-2">
+                        <KeyRound className="w-5 h-5" strokeWidth={1.5} />
+                        Pilot credentials
+                    </SheetTitle>
+                    <SheetDescription>
+                        Bulk re-enrollment regenerates one short-lived enrollment per selected Pilot and returns each token once.
+                        A node becomes current only after it reconnects with the new generation; old credentials are never accepted.
+                        Workflow B re-enrolls out-of-band, through your own channel to each host.
+                    </SheetDescription>
+                </SheetHeader>
+
+                <div className="mt-5 space-y-4">
+                    <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">
+                        <div className="flex items-start gap-2">
+                            <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-warning" strokeWidth={1.5} />
+                            <p>
+                                The tokens are secrets. Deliver them over the operator&apos;s trusted channel, never over chat or email,
+                                and apply them yourself with your own tooling.
+                            </p>
+                        </div>
+                    </div>
+
+                    {loadError && (
+                        <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
+                            {loadError}
+                        </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Button variant="outline" size="sm" onClick={toggleAll} disabled={eligibleRows.length === 0}>
+                            {allEligibleSelected ? 'Clear selection' : 'Select all Pilots'}
+                        </Button>
+                        <span className="text-xs text-muted-foreground">
+                            {selectedRows.length} selected · {eligibleRows.length} eligible Pilot{eligibleRows.length === 1 ? '' : 's'}
+                        </span>
+                        <Button
+                            size="sm"
+                            className="ml-auto"
+                            disabled={selectedRows.length === 0 || submitting}
+                            onClick={() => { setConfirmed(false); setConfirmOpen(true); }}
+                        >
+                            <KeyRound className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
+                            Re-enroll selected
+                        </Button>
+                    </div>
+
+                    {confirmOpen && (
+                        <div className="rounded-lg border border-warning/50 bg-warning/5 p-4 space-y-3" role="alertdialog" aria-label="Confirm bulk re-enrollment">
+                            <div className="flex items-start gap-2">
+                                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-warning" strokeWidth={1.5} />
+                                <div>
+                                    <p className="text-sm font-medium">
+                                        This is a secret for {selectedRows.length} node{selectedRows.length === 1 ? '' : 's'}.
+                                    </p>
+                                    <p className="text-xs text-muted-foreground mt-1">
+                                        Each token is shown once, is not logged or written to the audit, and replaces that node&apos;s
+                                        current enrollment. Send each one over your trusted channel and apply it on the host.
+                                    </p>
+                                </div>
+                            </div>
+                            <label className="flex items-center gap-2 text-sm">
+                                <Checkbox checked={confirmed} onCheckedChange={(value) => setConfirmed(value === true)} />
+                                I understand the tokens are shown once and must go over my trusted channel.
+                            </label>
+                            <div className="flex items-center gap-2 justify-end">
+                                <Button variant="ghost" size="sm" onClick={() => setConfirmOpen(false)} disabled={submitting}>Cancel</Button>
+                                <Button size="sm" onClick={() => { void generate(); }} disabled={!confirmed || submitting}>
+                                    {submitting ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : null}
+                                    Generate {selectedRows.length} token{selectedRows.length === 1 ? '' : 's'}
+                                </Button>
+                            </div>
+                        </div>
+                    )}
+
+                    {loading ? (
+                        <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                            <Loader2 className="w-4 h-4 animate-spin" /> Reading credential state…
+                        </div>
+                    ) : (
+                        <div className="rounded-md border overflow-x-auto">
+                            <Table>
+                                <TableHeader>
+                                    <TableRow>
+                                        <TableHead className="w-10">
+                                            <Checkbox
+                                                checked={allEligibleSelected}
+                                                onCheckedChange={toggleAll}
+                                                disabled={eligibleRows.length === 0}
+                                                aria-label="Select all Pilot nodes"
+                                            />
+                                        </TableHead>
+                                        <TableHead>Node</TableHead>
+                                        <TableHead>Credential</TableHead>
+                                        <TableHead>Generation</TableHead>
+                                        <TableHead>Last seen</TableHead>
+                                        <TableHead>Agent</TableHead>
+                                    </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                    {rows.map((row) => {
+                                        const detail = stateDetail(row);
+                                        return (
+                                            <TableRow key={row.nodeId}>
+                                                <TableCell>
+                                                    <Checkbox
+                                                        checked={selected.has(row.nodeId)}
+                                                        onCheckedChange={() => toggle(row.nodeId)}
+                                                        disabled={!row.credential.eligible}
+                                                        aria-label={`Select ${row.name}`}
+                                                    />
+                                                </TableCell>
+                                                <TableCell>
+                                                    <div className="font-medium">{row.name}</div>
+                                                    <div className="text-xs text-muted-foreground">
+                                                        {row.type === 'local' ? 'Local' : row.mode === 'pilot_agent' ? 'Pilot Agent' : 'API proxy'}
+                                                    </div>
+                                                </TableCell>
+                                                <TableCell>
+                                                    <Badge variant={STATE_TONE[row.credential.state]} size="compact">
+                                                        {STATE_LABELS[row.credential.state]}
+                                                    </Badge>
+                                                    {detail && <div className="text-xs text-muted-foreground mt-1">{detail}</div>}
+                                                </TableCell>
+                                                <TableCell className="font-mono text-xs">
+                                                    {row.credential.generationPrefix ? `${row.credential.generationPrefix}…` : '—'}
+                                                </TableCell>
+                                                <TableCell className="text-sm">
+                                                    {row.credential.lastSeen ? formatTimeAgo(row.credential.lastSeen) : 'Never'}
+                                                </TableCell>
+                                                <TableCell className="text-sm">
+                                                    {formatVersion(row.credential.agentVersion) ?? 'Unknown'}
+                                                </TableCell>
+                                            </TableRow>
+                                        );
+                                    })}
+                                    {rows.length === 0 && (
+                                        <TableRow>
+                                            <TableCell colSpan={6} className="text-sm text-muted-foreground text-center py-6">
+                                                No nodes configured.
+                                            </TableCell>
+                                        </TableRow>
+                                    )}
+                                </TableBody>
+                            </Table>
+                        </div>
+                    )}
+
+                    {result && (
+                        <div className="rounded-lg border border-success/40 bg-success/5 p-4 space-y-3">
+                            <div className="flex flex-wrap items-start gap-2">
+                                <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0 text-success" strokeWidth={1.5} />
+                                <div className="min-w-0">
+                                    <p className="text-sm font-medium">{result.warning}</p>
+                                    <p className="text-xs text-muted-foreground mt-1">
+                                        This response is the only place the tokens appear. Export or copy them now.
+                                    </p>
+                                </div>
+                                <Button variant="outline" size="sm" className="ml-auto" onClick={downloadExport}>
+                                    <Download className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
+                                    Export CSV
+                                </Button>
+                            </div>
+                            <div className="rounded-md border overflow-x-auto bg-background/40">
+                                <Table>
+                                    <TableHeader>
+                                        <TableRow>
+                                            <TableHead>Node</TableHead>
+                                            <TableHead>Result</TableHead>
+                                            <TableHead>Enrollment token</TableHead>
+                                        </TableRow>
+                                    </TableHeader>
+                                    <TableBody>
+                                        {result.results.map((row) => (
+                                            <TableRow key={row.nodeId}>
+                                                <TableCell className="font-medium">{row.name ?? `Node ${row.nodeId}`}</TableCell>
+                                                <TableCell>
+                                                    <Badge
+                                                        variant={row.status === 'generated' ? 'success' : row.status === 'failed' ? 'destructive' : 'secondary'}
+                                                        size="compact"
+                                                    >
+                                                        {row.status === 'generated' ? 'Generated' : row.status === 'failed' ? 'Failed' : 'Ineligible'}
+                                                    </Badge>
+                                                    {row.error && <div className="text-xs text-muted-foreground mt-1">{row.error}</div>}
+                                                </TableCell>
+                                                <TableCell>
+                                                    {row.enrollment ? (
+                                                        <button
+                                                            type="button"
+                                                            className="font-mono text-xs break-all text-left hover:underline"
+                                                            onClick={() => { void copyToken(row.enrollment!.token); }}
+                                                            title="Copy token"
+                                                        >
+                                                            {row.enrollment.token}
+                                                        </button>
+                                                    ) : (
+                                                        <span className="text-sm text-muted-foreground">—</span>
+                                                    )}
+                                                </TableCell>
+                                            </TableRow>
+                                        ))}
+                                    </TableBody>
+                                </Table>
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                                Each token expires 15 minutes after generation. A node that does not reconnect stays pending until you
+                                generate again; use the credential column to see what still needs attention.
+                            </p>
+                        </div>
+                    )}
+
+                    <p className="text-xs text-muted-foreground">
+                        A token is verified only by the node reconnecting with that generation and the pilot-tunnel audience.
+                        Adding a node back, or a health check, does not mark it current.
+                    </p>
+                </div>
+            </SheetContent>
+        </Sheet>
+    );
+}
