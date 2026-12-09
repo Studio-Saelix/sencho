@@ -83,6 +83,10 @@ type FleetPruneResponse = {
 const PLAN_TIMEOUT_MS = 8_000;
 const REMOTE_PLAN_TIMEOUT_MS = 120_000;
 const BUSY_DAEMON_ERROR = 'Docker daemon is busy. Please try again in a moment.';
+const INTERNAL_PRUNE_PLAN_PATH = '/api/system/internal/prune/plan';
+const INTERNAL_PRUNE_SYSTEM_PATH = '/api/system/internal/prune/system';
+const LEGACY_PRUNE_PLAN_PATH = '/api/system/prune/plan';
+const LEGACY_PRUNE_SYSTEM_PATH = '/api/system/prune/system';
 
 function parseTargets(value: unknown): FleetPruneTarget[] | null {
   if (!Array.isArray(value) || value.length === 0) return null;
@@ -339,18 +343,50 @@ async function buildLocalPreflight(node: Node, targets: FleetPruneTarget[], scop
   }
 }
 
+type RemotePruneResponse = Awaited<ReturnType<typeof safeRemoteFetch>>;
+
+/**
+ * POST a prune request internal-route first. A node upgraded before this hub
+ * still serves only the legacy path, so a 404 from the internal path retries
+ * the legacy path exactly once with the same credential, body, and timeout.
+ * Every other status is returned as-is: an authorization failure or a server
+ * error must surface rather than being masked by a second request.
+ */
+async function postPruneWithLegacyFallback(
+  proxyTarget: NonNullable<ReturnType<NodeRegistry['getProxyTarget']>>,
+  internalPath: string,
+  legacyPath: string,
+  headers: Record<string, string>,
+  body: string,
+  nodeName: string,
+): Promise<RemotePruneResponse> {
+  const baseUrl = proxyTarget.apiUrl.replace(/\/$/, '');
+  const send = (path: string): Promise<RemotePruneResponse> => safeRemoteFetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers,
+    body,
+    signal: AbortSignal.timeout(REMOTE_PLAN_TIMEOUT_MS),
+  }, proxyTarget.trustedLoopback);
+  const response = await send(internalPath);
+  if (response.status !== 404) return response;
+  console.warn(`[Fleet prune] Internal route ${internalPath} is missing on ${sanitizeForLog(nodeName)}; retrying legacy path ${legacyPath}`);
+  return send(legacyPath);
+}
+
 async function fetchRemotePlan(node: Node, targets: FleetPruneTarget[], scope: PruneScope): Promise<Preflight> {
   const proxyTarget = NodeRegistry.getInstance().getProxyTarget(node.id);
   if (!proxyTarget) return { node, reachable: false, error: formatNoTargetError(node) };
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (proxyTarget.apiToken) headers.Authorization = `Bearer ${proxyTarget.apiToken}`;
   try {
-    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/internal/prune/plan`, {
-      method: 'POST',
+    const response = await postPruneWithLegacyFallback(
+      proxyTarget,
+      INTERNAL_PRUNE_PLAN_PATH,
+      LEGACY_PRUNE_PLAN_PATH,
       headers,
-      body: JSON.stringify({ targets, scope }),
-      signal: AbortSignal.timeout(REMOTE_PLAN_TIMEOUT_MS),
-    }, proxyTarget.trustedLoopback);
+      JSON.stringify({ targets, scope }),
+      node.name,
+    );
     const data: unknown = await response.json().catch(() => null);
     if (!response.ok) {
       const message = data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string'
@@ -473,12 +509,14 @@ async function executeRemote(entry: Preflight, targets: FleetPruneTarget[], scop
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (proxyTarget.apiToken) headers.Authorization = `Bearer ${proxyTarget.apiToken}`;
   try {
-    const response = await safeRemoteFetch(`${proxyTarget.apiUrl.replace(/\/$/, '')}/api/system/internal/prune/system`, {
-      method: 'POST',
+    const response = await postPruneWithLegacyFallback(
+      proxyTarget,
+      INTERNAL_PRUNE_SYSTEM_PATH,
+      LEGACY_PRUNE_SYSTEM_PATH,
       headers,
-      body: JSON.stringify({ targets, scope, planFingerprint: plan.fingerprint }),
-      signal: AbortSignal.timeout(REMOTE_PLAN_TIMEOUT_MS),
-    }, proxyTarget.trustedLoopback);
+      JSON.stringify({ targets, scope, planFingerprint: plan.fingerprint }),
+      entry.node.name,
+    );
     const data: unknown = await response.json().catch(() => null);
     const record = data && typeof data === 'object' ? data as Record<string, unknown> : null;
     if (!response.ok) {

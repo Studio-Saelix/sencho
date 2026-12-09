@@ -501,4 +501,131 @@ describe('POST /api/fleet/labels/fleet-prune', () => {
       DatabaseService.getInstance().deleteNode(remoteId);
     }
   });
+
+  it('falls back to the legacy routes when an older node reports the internal route missing', async () => {
+    mockLocal();
+    const remoteId = addRemote('remote-legacy-node');
+    const remotePlan = plan(remoteId, 'legacy-node-plan');
+    const local = DatabaseService.getInstance().getNodes().find((node) => node.type === 'local')!;
+    try {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response('', { status: 404 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify(remotePlan), { status: 200 }))
+        .mockResolvedValueOnce(new Response('', { status: 404 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, reclaimedBytes: 256 }), { status: 200 }));
+
+      const response = await request(app)
+        .post('/api/fleet/labels/fleet-prune')
+        .set('Authorization', authHeader)
+        .send({
+          targets: ['images'], scope: 'managed', dryRun: false,
+          reviewedNodes: [{ nodeId: local.id, reachable: true }, { nodeId: remoteId, reachable: true }],
+          plans: [{ nodeId: local.id, fingerprint: `fingerprint-${local.id}` }, { nodeId: remoteId, fingerprint: 'legacy-node-plan' }],
+        });
+
+      expect(response.status).toBe(200);
+      const remoteResult = response.body.results.find((result: { nodeId: number }) => result.nodeId === remoteId);
+      expect(remoteResult).toMatchObject({ reachable: true, reclaimedBytes: 256 });
+
+      const urls = fetchSpy.mock.calls.map((call) => String(call[0]));
+      expect(urls).toEqual([
+        'http://remote-legacy-node.example:1852/api/system/internal/prune/plan',
+        'http://remote-legacy-node.example:1852/api/system/prune/plan',
+        'http://remote-legacy-node.example:1852/api/system/internal/prune/system',
+        'http://remote-legacy-node.example:1852/api/system/prune/system',
+      ]);
+
+      const planInit = fetchSpy.mock.calls[0][1]!;
+      const legacyPlanInit = fetchSpy.mock.calls[1][1]!;
+      expect(legacyPlanInit.body).toBe(planInit.body);
+      expect(legacyPlanInit.headers).toEqual(planInit.headers);
+      expect((legacyPlanInit.headers as Record<string, string>).Authorization).toBe('Bearer token');
+
+      const executeInit = fetchSpy.mock.calls[2][1]!;
+      const legacyExecuteInit = fetchSpy.mock.calls[3][1]!;
+      expect(legacyExecuteInit.body).toBe(executeInit.body);
+      expect(legacyExecuteInit.headers).toEqual(executeInit.headers);
+      expect((legacyExecuteInit.headers as Record<string, string>).Authorization).toBe('Bearer token');
+
+      const logged = warn.mock.calls.map((call) => call.join(' '));
+      expect(logged.some((line) => line.includes('/api/system/prune/plan'))).toBe(true);
+      expect(logged.some((line) => line.includes('/api/system/prune/system'))).toBe(true);
+    } finally {
+      DatabaseService.getInstance().deleteNode(remoteId);
+    }
+  });
+
+  it('does not fall back when the internal plan route answers 403', async () => {
+    mockLocal();
+    const remoteId = addRemote('remote-forbidden-node');
+    try {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }));
+      const response = await request(app)
+        .post('/api/fleet/labels/fleet-prune')
+        .set('Authorization', authHeader)
+        .send({ targets: ['images'], scope: 'managed', dryRun: true });
+
+      expect(response.status).toBe(200);
+      const remote = response.body.results.find((result: { nodeId: number }) => result.nodeId === remoteId);
+      expect(remote).toMatchObject({ reachable: true, code: 'REMOTE_PLAN_FAILED', error: 'forbidden' });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String(fetchSpy.mock.calls[0][0])).toBe('http://remote-forbidden-node.example:1852/api/system/internal/prune/plan');
+    } finally {
+      DatabaseService.getInstance().deleteNode(remoteId);
+    }
+  });
+
+  it('does not fall back when the internal plan route answers 500', async () => {
+    mockLocal();
+    const remoteId = addRemote('remote-broken-node');
+    try {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(JSON.stringify({ error: 'internal failure' }), { status: 500 }));
+      const response = await request(app)
+        .post('/api/fleet/labels/fleet-prune')
+        .set('Authorization', authHeader)
+        .send({ targets: ['images'], scope: 'managed', dryRun: true });
+
+      expect(response.status).toBe(200);
+      const remote = response.body.results.find((result: { nodeId: number }) => result.nodeId === remoteId);
+      expect(remote).toMatchObject({ reachable: true, code: 'REMOTE_PLAN_FAILED', error: 'internal failure' });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String(fetchSpy.mock.calls[0][0])).toBe('http://remote-broken-node.example:1852/api/system/internal/prune/plan');
+    } finally {
+      DatabaseService.getInstance().deleteNode(remoteId);
+    }
+  });
+
+  it('keeps both requests on the internal routes when they answer 200', async () => {
+    mockLocal();
+    const remoteId = addRemote('remote-current-node');
+    const remotePlan = plan(remoteId, 'current-node-plan');
+    const local = DatabaseService.getInstance().getNodes().find((node) => node.type === 'local')!;
+    try {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(JSON.stringify(remotePlan), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, reclaimedBytes: 256 }), { status: 200 }));
+
+      const response = await request(app)
+        .post('/api/fleet/labels/fleet-prune')
+        .set('Authorization', authHeader)
+        .send({
+          targets: ['images'], scope: 'managed', dryRun: false,
+          reviewedNodes: [{ nodeId: local.id, reachable: true }, { nodeId: remoteId, reachable: true }],
+          plans: [{ nodeId: local.id, fingerprint: `fingerprint-${local.id}` }, { nodeId: remoteId, fingerprint: 'current-node-plan' }],
+        });
+
+      expect(response.status).toBe(200);
+      const urls = fetchSpy.mock.calls.map((call) => String(call[0]));
+      expect(urls).toEqual([
+        'http://remote-current-node.example:1852/api/system/internal/prune/plan',
+        'http://remote-current-node.example:1852/api/system/internal/prune/system',
+      ]);
+      expect(urls.some((url) => url.endsWith('/api/system/prune/plan') || url.endsWith('/api/system/prune/system'))).toBe(false);
+    } finally {
+      DatabaseService.getInstance().deleteNode(remoteId);
+    }
+  });
 });
