@@ -9,7 +9,9 @@
  * guard cannot be bypassed by the stack file explorer.
  *
  * The service-level cases cover every public entry point, because they all pass
- * through assertVolumeExists.
+ * through assertVolumeExists. The identity cases cover the fail-closed path:
+ * an unresolved identity is retried at the choke point, refuses browsing if it
+ * still cannot be read, and does not block a normal volume once Docker answers.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { PassThrough, Readable } from 'stream';
@@ -57,8 +59,13 @@ beforeAll(async () => {
 
 afterAll(() => cleanupTestDb(tmpDir));
 
+const originalHostname = process.env.HOSTNAME;
+
 afterEach(() => {
   vi.restoreAllMocks();
+  if (originalHostname === undefined) delete process.env.HOSTNAME;
+  else process.env.HOSTNAME = originalHostname;
+  SelfIdentityService.getInstance().resetForTesting();
 });
 
 /** Refuse only Sencho's data volume, as the real identity service would. */
@@ -69,9 +76,11 @@ function stubOwnVolume(): void {
 /**
  * A Docker double that lets a normal volume pass inspect and runs the helper's
  * list/stat/read scripts against canned output, so the admin success path goes
- * through the real route, gateway and service.
+ * through the real route, gateway and service. `selfVolumes` is what the fake
+ * Sencho container reports as mounted, so the real SelfIdentityService can
+ * resolve its identity from HOSTNAME.
  */
-function stubBrowserDocker(): void {
+function stubBrowserDocker(selfVolumes: string[] = []): { getVolume: ReturnType<typeof vi.fn> } {
   const createContainer = vi.fn(async (opts: import('dockerode').ContainerCreateOptions) => {
     const stream = new PassThrough();
     const cmd = (opts.Cmd ?? []) as string[];
@@ -89,13 +98,30 @@ function stubBrowserDocker(): void {
     };
   });
 
+  const getVolume = vi.fn((name: string) => ({
+    inspect: async () => {
+      if (name !== NORMAL_VOLUME) throw Object.assign(new Error('no such volume'), { statusCode: 404 });
+      return { Name: name, Labels: {} };
+    },
+  }));
+
   const docker = {
-    getVolume: (name: string) => ({
+    getContainer: (id: string) => ({
       inspect: async () => {
-        if (name !== NORMAL_VOLUME) throw Object.assign(new Error('no such volume'), { statusCode: 404 });
-        return { Name: name, Labels: {} };
+        if (!process.env.HOSTNAME || id !== process.env.HOSTNAME) {
+          throw Object.assign(new Error('no such container'), { statusCode: 404 });
+        }
+        return {
+          Id: 'a'.repeat(64),
+          Name: '/sencho',
+          Image: '',
+          Config: { Labels: {}, Image: '' },
+          NetworkSettings: { Networks: {} },
+          Mounts: selfVolumes.map((Name) => ({ Type: 'volume', Name })),
+        };
       },
     }),
+    getVolume,
     getImage: () => ({ inspect: async () => ({ Id: 'sha256:helper' }) }),
     createContainer,
     modem: {
@@ -107,6 +133,29 @@ function stubBrowserDocker(): void {
   vi.spyOn(DockerController, 'getInstance').mockReturnValue({
     getDocker: () => docker,
   } as unknown as ReturnType<typeof DockerController.getInstance>);
+  return { getVolume };
+}
+
+/**
+ * Put the real SelfIdentityService into its documented unresolved state, with
+ * Docker answering nothing, exactly as a boot while the daemon was down does.
+ */
+async function stubUnresolvedIdentity(): Promise<void> {
+  process.env.HOSTNAME = 'sencho-identity-test';
+  vi.spyOn(SelfIdentityService, 'readContainerIdFromCgroup').mockResolvedValue(null);
+  vi.spyOn(SelfIdentityService, 'readContainerIdFromMountinfo').mockResolvedValue(null);
+  vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+    getDocker: () => ({
+      getContainer: () => ({
+        inspect: async () => { throw Object.assign(new Error('daemon unavailable'), { statusCode: 500 }); },
+      }),
+    }),
+  } as unknown as ReturnType<typeof DockerController.getInstance>);
+
+  const self = SelfIdentityService.getInstance();
+  self.resetForTesting();
+  expect(await self.ensureResolved()).toBe('unresolved');
+  expect(self.getState()).toBe('unresolved');
 }
 
 describe('/api/volumes route authorization', () => {
@@ -182,6 +231,73 @@ describe('/api/volumes route authorization', () => {
       .set('Cookie', adminCookie);
     expect(read.status).toBe(200);
     expect(read.body.content).toBe('hello');
+  });
+});
+
+describe('unresolved self identity', () => {
+  it('refuses Sencho\'s own volume once Docker recovers, resolving at the browse choke point', async () => {
+    await stubUnresolvedIdentity();
+    // Docker is back, but nothing has retried identity yet.
+    vi.restoreAllMocks();
+    const { getVolume } = stubBrowserDocker([SENCHO_VOLUME]);
+    const self = SelfIdentityService.getInstance();
+    expect(self.getState()).toBe('unresolved');
+
+    const res = await request(app)
+      .get(`/api/volumes/${SENCHO_VOLUME}/list`)
+      .set('Cookie', adminCookie);
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('sencho_volume_protected');
+    expect(self.getState()).toBe('resolved');
+    expect(getVolume).not.toHaveBeenCalled();
+  });
+
+  it('still browses a normal volume once Docker recovers from the unresolved state', async () => {
+    await stubUnresolvedIdentity();
+    vi.restoreAllMocks();
+    stubBrowserDocker([SENCHO_VOLUME]);
+    const self = SelfIdentityService.getInstance();
+    expect(self.getState()).toBe('unresolved');
+
+    const res = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/list`)
+      .set('Cookie', adminCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(1);
+    expect(self.getState()).toBe('resolved');
+  });
+
+  it('refuses every volume with the stable code while identity still cannot be resolved', async () => {
+    await stubUnresolvedIdentity();
+    const self = SelfIdentityService.getInstance();
+
+    for (const volume of [SENCHO_VOLUME, NORMAL_VOLUME]) {
+      const res = await request(app)
+        .get(`/api/volumes/${volume}/list`)
+        .set('Cookie', adminCookie);
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe('sencho_volume_protected');
+      expect(res.body.error).toMatch(/cannot confirm/);
+    }
+    expect(self.getState()).toBe('unresolved');
+  });
+
+  it('does not retry identity or call Docker for a resolved miss', async () => {
+    process.env.HOSTNAME = 'sencho-identity-test';
+    stubBrowserDocker([SENCHO_VOLUME]);
+    const self = SelfIdentityService.getInstance();
+    self.resetForTesting();
+    expect(await self.ensureResolved()).toBe('resolved');
+    const ensureResolved = vi.spyOn(self, 'ensureResolved');
+
+    const res = await request(app)
+      .get(`/api/volumes/${NORMAL_VOLUME}/list`)
+      .set('Cookie', adminCookie);
+
+    expect(res.status).toBe(200);
+    expect(ensureResolved).not.toHaveBeenCalled();
   });
 });
 

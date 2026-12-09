@@ -209,8 +209,8 @@ export const SENCHO_VOLUME_PROTECTED_CODE = 'sencho_volume_protected';
 export class SenchoVolumeProtectedError extends Error {
   readonly code = SENCHO_VOLUME_PROTECTED_CODE;
   readonly status = 403;
-  constructor(name: string) {
-    super(`Volume "${name}" belongs to Sencho itself, so it cannot be browsed.`);
+  constructor(name: string, message?: string) {
+    super(message ?? `Volume "${name}" belongs to Sencho itself, so it cannot be browsed.`);
     this.name = 'SenchoVolumeProtectedError';
     Object.setPrototypeOf(this, SenchoVolumeProtectedError.prototype);
   }
@@ -582,7 +582,23 @@ export class VolumeBrowserService {
     // This is the single choke point every public method and the restore/copy
     // helpers pass through, so a caller that reaches the service directly (the
     // stack file routes among them) inherits the refusal too.
-    if (SelfIdentityService.getInstance().isOwnVolume(volumeName)) {
+    //
+    // The identity read is synchronous and free once settled; an unresolved
+    // identity is retried here (the boot probe can fail while Docker is down)
+    // and, if it still cannot be read, every volume is refused rather than
+    // letting an own volume through a cached empty set. A resolved miss stays
+    // cheap: no Docker call is made on this path.
+    const self = SelfIdentityService.getInstance();
+    if (self.getState() === 'unresolved') {
+      await self.ensureResolved();
+      if (self.getState() === 'unresolved') {
+        throw new SenchoVolumeProtectedError(
+          volumeName,
+          `Sencho cannot confirm that volume "${volumeName}" is not its own, so it cannot be browsed.`,
+        );
+      }
+    }
+    if (self.isOwnVolume(volumeName)) {
       throw new SenchoVolumeProtectedError(volumeName);
     }
     const docker = DockerController.getInstance(this.nodeId).getDocker();
