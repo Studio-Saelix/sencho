@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.98.5](https://github.com/Studio-Saelix/sencho/compare/v0.98.4...v0.98.5) (2026-12-09)
 
 
+### Highlights
+
+<!-- highlights-hash: acfa8952212c7814 -->
+
+Recovery points now have a retention policy you can configure and schedule. You can preview a dry-run plan before anything is deleted, and execution runs guarded forget then prune steps with bounded verification reads. Repository maintenance is exposed alongside it, and a set of audit fixes closes gaps around deleted stack dependents, detached storage, and reused stack names claiming another stack's recovery points.
+
+API tokens are now capped at their owner's current role, including requests relayed through token node credentials, and user session tokens are refused as node credentials. Update previews redact credentials from logs and responses, GitOps forwards only provider headers to the owning node, and remote update replies are sanitized. The prune ownership check now resolves through Compose and live evidence rather than assumptions.
+
+Stack handling is more careful about Compose identity. Teardowns run from a verified snapshot, stacks whose identity cannot be established are stopped and restarted rather than left ambiguous, and a teardown whose project is claimed twice is refused. Prune keeps stack ownership when Compose used files outside the stack folder and continues past an unreadable stack in the all-scope plan. Image prune is safe on old engines and multi-tag images, and deleted stack volumes and missing env files are cleaned up properly.
+
+Elsewhere, the compose parser reads with the YAML 1.2 core schema, numeric settings are stored as plain decimals and reject coerced values, and a missing backup marker is treated as no backup. Roles assigned on a node now apply to remote nodes, skipped update status appears on node details, and stderr in logs is classified by content rather than stream. There is also an installable app shell and a browser-first support campaign, with the support card kept clear of the settings Save button.
+
 ### Added
 
 * **community-support:** add a browser-first support campaign ([951ea0a](https://github.com/Studio-Saelix/sencho/commit/951ea0a47c580385f532d2266e6b5f2901a61c56))
