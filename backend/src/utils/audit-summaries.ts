@@ -50,6 +50,7 @@ export const AUDIT_ROUTE_SUMMARIES: Record<string, string> = {
   // Node management
   'POST /nodes': 'Added node',
   'POST /nodes/pilot/re-enroll': 'Regenerated Pilot enrollment in bulk',
+  'POST /nodes/*/pilot/migrate/arm': 'Armed assisted Pilot credential migration',
   'POST /nodes/bootstrap/host-key': 'Checked bootstrap host key',
   'POST /nodes/bootstrap/preflight': 'Ran bootstrap preflight',
   'POST /nodes/bootstrap/operations': 'Approved bootstrap plan',

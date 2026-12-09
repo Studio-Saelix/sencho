@@ -7,10 +7,18 @@ import { DatabaseService } from '../services/DatabaseService';
 import { PilotTunnelCapacityError, PilotTunnelManager } from '../services/PilotTunnelManager';
 import { PilotMetrics } from '../services/PilotMetrics';
 import { PilotEnrollmentAttempts, type PilotRefusal } from '../services/PilotEnrollmentAttempts';
-import { encodeJsonFrame as encodePilotJsonFrame, PROTOCOL_VERSION as PILOT_PROTOCOL_VERSION } from '../pilot/protocol';
+import { encodeJsonFrame as encodePilotJsonFrame, PROTOCOL_VERSION as PILOT_PROTOCOL_VERSION, PilotCloseCode } from '../pilot/protocol';
 import { getErrorMessage } from '../utils/errors';
 import { rejectUpgrade as rejectSocket } from './reject';
 import { RegistryDeliveryService } from '../services/RegistryDeliveryService';
+import {
+  claimLegacyHandshake,
+  enforceExpiredPilotMigrations,
+  noteMigrationCredentialSent,
+  noteMigrationDeliveryFailed,
+  noteMigrationVerified,
+  noteUnverifiableLegacyCredential,
+} from '../services/PilotMigrationService';
 
 /** Diagnostic reject reason for Pilot agents (never required for enroll fallback). */
 type PilotRejectReason =
@@ -60,6 +68,29 @@ function noteExpiredCredential(db: DatabaseService, token: string): void {
 }
 
 /**
+ * A legacy-shaped credential whose signature no longer verifies cannot be
+ * migrated. The claim is read without verification only to name the node, and
+ * the service refuses to act unless that node's armed window was recorded with
+ * a different signing secret. Nothing is granted and no state moves otherwise.
+ */
+function maybeNoteUnverifiableLegacy(db: DatabaseService, token: string): void {
+  const claims = jwt.decode(token);
+  if (!claims || typeof claims !== 'object') return;
+  const { scope, nodeId, aud, enrollmentGeneration } = claims as {
+    scope?: unknown;
+    nodeId?: unknown;
+    aud?: unknown;
+    enrollmentGeneration?: unknown;
+  };
+  if (scope !== 'pilot_tunnel' || typeof nodeId !== 'number') return;
+  const currentShape = aud === 'pilot-tunnel' && typeof enrollmentGeneration === 'string';
+  if (currentShape) return;
+  const node = db.getNode(nodeId);
+  if (!node || node.type !== 'remote' || node.mode !== 'pilot_agent') return;
+  noteUnverifiableLegacyCredential(nodeId);
+}
+
+/**
  * Handle an inbound pilot-agent tunnel upgrade. Accepts either:
  *   - pilot_enroll (15m, one-time): consume the enrollment row, mint a
  *     long-lived pilot_tunnel token, send it back in a ctrl enroll_ack frame.
@@ -83,12 +114,13 @@ export async function handlePilotTunnel(
   const jwtSecret = db.getGlobalSettings().auth_jwt_secret;
   if (!jwtSecret) return rejectPilot(socket, 500, 'Internal Server Error', 'server_error');
 
-  let decoded: { scope?: string; nodeId?: number; enrollNonce?: string; aud?: unknown; enrollmentGeneration?: string };
+  let decoded: { scope?: string; nodeId?: number; enrollNonce?: string; aud?: unknown; enrollmentGeneration?: string; iat?: number };
   try {
     decoded = jwt.verify(token, jwtSecret) as typeof decoded;
   } catch (error) {
     // An expired token passed the signature check first, so the claims it still carries are the hub's own.
     if (error instanceof jwt.TokenExpiredError) noteExpiredCredential(db, token);
+    else if (error instanceof jwt.JsonWebTokenError) maybeNoteUnverifiableLegacy(db, token);
     return rejectPilot(socket, 401, 'Unauthorized', 'invalid_token');
   }
 
@@ -102,22 +134,48 @@ export async function handlePilotTunnel(
     return rejectPilot(socket, 404, 'Not Found', 'unknown_node');
   }
 
+  const agentVersion = firstHeader(req.headers['x-sencho-agent-version']) ?? null;
+  const peerAddress = (req.socket as { remoteAddress?: string } | undefined)?.remoteAddress ?? null;
+
   // The enrollment hash is a random, per-enrollment generation already stored
   // for this node. Replacing or deleting that row revokes reconnect tokens.
   let mintedTunnelToken: string | null = null;
   let verifiedGeneration: string | null = null;
+  let migrationDelivery: { token: string; generationPrefix: string } | null = null;
   if (decoded.scope === 'pilot_tunnel') {
     const enrollment = db.getPilotEnrollment(decoded.nodeId);
-    if (decoded.aud !== 'pilot-tunnel' || !enrollment?.used_at
-      || decoded.enrollmentGeneration !== enrollment.token_hash) {
-      // A credential from before the 0.98.6 purpose check carries neither the
-      // audience nor the generation. Keep it distinct from a current-shaped
-      // credential that no longer matches, so the fleet view can name it.
-      const legacyShape = decoded.aud !== 'pilot-tunnel' || typeof decoded.enrollmentGeneration !== 'string';
-      noteRefusal(decoded.nodeId, legacyShape ? 'credential_legacy' : 'credential_expired');
-      return rejectPilot(socket, 401, 'Unauthorized', 'invalid_token');
+    // A credential from before the 0.98.6 purpose check carries neither the
+    // audience nor the generation.
+    const legacyShape = decoded.aud !== 'pilot-tunnel' || typeof decoded.enrollmentGeneration !== 'string';
+    if (legacyShape) {
+      // Workflow A, placed deliberately after the node and mode checks and
+      // before the 0.98.6 purpose check. Only an armed node reaches the claim,
+      // the window and the one-handshake rule are enforced in the database, and
+      // every other node keeps refusing legacy credentials below.
+      enforceExpiredPilotMigrations();
+      const claim = claimLegacyHandshake({
+        nodeId: decoded.nodeId,
+        token,
+        iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
+        peerAddress,
+        agentVersion,
+      });
+      if (!claim.ok) {
+        noteRefusal(decoded.nodeId, 'credential_legacy');
+        return rejectPilot(socket, 401, 'Unauthorized', 'invalid_token');
+      }
+      migrationDelivery = { token: claim.token, generationPrefix: claim.generationPrefix };
+    } else {
+      if (decoded.aud !== 'pilot-tunnel' || !enrollment?.used_at
+        || decoded.enrollmentGeneration !== enrollment.token_hash) {
+        // A current-shaped credential that no longer matches the row belongs
+        // to a replaced generation, so the fleet view names it differently
+        // from a credential that never had the new shape.
+        noteRefusal(decoded.nodeId, 'credential_expired');
+        return rejectPilot(socket, 401, 'Unauthorized', 'invalid_token');
+      }
+      verifiedGeneration = enrollment.token_hash;
     }
-    verifiedGeneration = enrollment.token_hash;
   }
   if (decoded.scope === 'pilot_enroll') {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -134,15 +192,12 @@ export async function handlePilotTunnel(
     PilotMetrics.increment('enroll_acks');
   }
 
-  const agentVersion = firstHeader(req.headers['x-sencho-agent-version']);
-
-  const socketEncrypted = (req.socket as { encrypted?: boolean }).encrypted === true;
+  const socketEncrypted = (req.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
   const forwardedProto = firstHeader(req.headers['x-forwarded-proto']);
-  const peerAddress = req.socket.remoteAddress ?? undefined;
   const tunnelConfidential = RegistryDeliveryService.getInstance().isPilotTransportConfidential(
     socketEncrypted,
     forwardedProto,
-    peerAddress,
+    peerAddress ?? undefined,
   );
 
   pilotTunnelWss.handleUpgrade(req, socket, head, async (ws) => {
@@ -159,7 +214,26 @@ export async function handlePilotTunnel(
           payload: { token: mintedTunnelToken, nodeId: decoded.nodeId },
         }));
       }
+      if (migrationDelivery) {
+        ws.send(encodePilotJsonFrame({
+          t: 'ctrl',
+          op: 'enroll_ack',
+          payload: { token: migrationDelivery.token, nodeId: decoded.nodeId },
+        }));
+        noteMigrationCredentialSent({
+          nodeId: decoded.nodeId!,
+          generationPrefix: migrationDelivery.generationPrefix,
+          peerAddress,
+          agentVersion,
+        });
+        // The legacy-authenticated connection is not the node's tunnel and is
+        // not verification. Close it so the agent reconnects with the new
+        // credential; only that reconnect can prove the migration worked.
+        try { ws.close(PilotCloseCode.MigrationAccepted, 'credential migration accepted'); } catch { /* ignore */ }
+        return;
+      }
     } catch {
+      if (migrationDelivery) noteMigrationDeliveryFailed(decoded.nodeId!);
       try { ws.close(1011, 'hello failed'); } catch { /* ignore */ }
       return;
     }
@@ -168,7 +242,7 @@ export async function handlePilotTunnel(
       await PilotTunnelManager.getInstance().registerTunnel(
         decoded.nodeId!,
         ws,
-        agentVersion,
+        agentVersion ?? undefined,
         tunnelConfidential,
       );
       // Only a registered tunnel makes an earlier refusal history; one that hit the capacity limit did not connect.
@@ -187,6 +261,15 @@ export async function handlePilotTunnel(
           // the next reconnect writes the same evidence.
           console.error('[Pilot] Failed to persist credential verification:', getErrorMessage(error, 'unknown'));
         }
+        // A migration succeeds only here: the new generation was actually
+        // exercised on a reconnect. A mismatch inside the window is a race
+        // signal and is recorded as a failure by the service.
+        noteMigrationVerified({
+          nodeId: decoded.nodeId!,
+          generation: verifiedGeneration,
+          peerAddress,
+          agentVersion,
+        });
       }
     } catch (err) {
       if (err instanceof PilotTunnelCapacityError) {

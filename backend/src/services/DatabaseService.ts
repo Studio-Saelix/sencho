@@ -28,6 +28,7 @@ import { GITOPS_DUE_INDEX_SQL, GITOPS_SCHEMA_SQL } from './gitops/schema';
 import { applyRecoverySchema, type RecoverySchemaOutcome } from './recovery/schema';
 import { PLACEMENT_POLICY_REASONS } from './gitops/placementPolicy';
 import type { DismissalMode } from './findingDismissals/types';
+import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
 
 export type { SnapshotFileReadResult } from '../helpers/snapshotFileDecrypt';
 export type { RollbackOperationKind } from '../types/rollbackGeneration';
@@ -613,6 +614,64 @@ export interface PilotEnrollment {
     token_hash: string;
     expires_at: number;
     used_at: number | null;
+    /** Fingerprint of the signing secret that created this row; never the secret. */
+    secret_fingerprint?: string | null;
+}
+
+/**
+ * Per-node state of the assisted legacy-credential migration (workflow A).
+ *
+ * `armed` is a bounded window an operator opened; `accepted` means the hub
+ * took exactly one legacy handshake and handed back a new-shape credential;
+ * `verified` is terminal and means the agent reconnected with that new
+ * credential; `failed` is terminal and never re-arms. There is no row for a
+ * node that was never armed.
+ */
+export type PilotMigrationState = 'armed' | 'accepted' | 'verified' | 'failed';
+
+export type PilotMigrationAction = 'arm' | 'send' | 'accept' | 'verify' | 'fail' | 'replaced' | 'refused';
+
+export interface PilotMigrationRow {
+    node_id: number;
+    state: PilotMigrationState;
+    armed_at: number;
+    expires_at: number;
+    authorized_by: string;
+    attestation: string;
+    window_seconds: number;
+    source_generation: string;
+    secret_fingerprint: string | null;
+    legacy_fingerprint: string | null;
+    legacy_iat: number | null;
+    accepted_at: number | null;
+    accepted_peer: string | null;
+    accepted_agent_version: string | null;
+    new_generation: string | null;
+    new_generation_prefix: string | null;
+    verified_at: number | null;
+    verified_peer: string | null;
+    verified_agent_version: string | null;
+    failed_at: number | null;
+    failure_reason: string | null;
+    race_signal: string | null;
+    /** A reconnect with the minted credential after the window had already failed. */
+    late_verified_at: number | null;
+    late_verified_peer: string | null;
+    late_verified_agent_version: string | null;
+    updated_at: number;
+}
+
+export interface PilotMigrationEvent {
+    id: number;
+    node_id: number;
+    at: number;
+    actor: string;
+    action: PilotMigrationAction;
+    legacy_fingerprint: string | null;
+    generation_prefix: string | null;
+    peer_address: string | null;
+    agent_version: string | null;
+    detail: string | null;
 }
 
 /** Lifecycle of one approved bootstrap execution. See NodeBootstrapOperationService. */
@@ -2055,8 +2114,55 @@ export class DatabaseService {
         token_hash TEXT NOT NULL,
         expires_at INTEGER NOT NULL,
         used_at INTEGER,
+        secret_fingerprint TEXT,
         FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS pilot_migrations (
+        node_id INTEGER PRIMARY KEY,
+        state TEXT NOT NULL CHECK (state IN ('armed', 'accepted', 'verified', 'failed')),
+        armed_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        authorized_by TEXT NOT NULL,
+        attestation TEXT NOT NULL,
+        window_seconds INTEGER NOT NULL,
+        source_generation TEXT NOT NULL,
+        secret_fingerprint TEXT,
+        legacy_fingerprint TEXT,
+        legacy_iat INTEGER,
+        accepted_at INTEGER,
+        accepted_peer TEXT,
+        accepted_agent_version TEXT,
+        new_generation TEXT,
+        new_generation_prefix TEXT,
+        verified_at INTEGER,
+        verified_peer TEXT,
+        verified_agent_version TEXT,
+        failed_at INTEGER,
+        failure_reason TEXT,
+        race_signal TEXT,
+        late_verified_at INTEGER,
+        late_verified_peer TEXT,
+        late_verified_agent_version TEXT,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS pilot_migration_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('arm', 'send', 'accept', 'verify', 'fail', 'replaced', 'refused')),
+        legacy_fingerprint TEXT,
+        generation_prefix TEXT,
+        peer_address TEXT,
+        agent_version TEXT,
+        detail TEXT,
+        FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pilot_migration_events_node ON pilot_migration_events(node_id, at);
 
       CREATE TABLE IF NOT EXISTS node_bootstrap_trust (
         host TEXT NOT NULL,
@@ -3031,6 +3137,16 @@ export class DatabaseService {
         maybeAddCol('nodes', 'pilot_credential_verified_at', 'INTEGER');
         maybeAddCol('nodes', 'pilot_credential_generation', 'TEXT');
         maybeAddCol('nodes', 'pilot_reenrollment_requested_at', 'INTEGER');
+        // A one-way fingerprint of the signing secret that minted this row.
+        // It lets a migration refuse an arm when the secret has since rotated
+        // and the legacy credential can no longer verify. Null on rows that
+        // predate the column: the handshake remains the authority there.
+        maybeAddCol('pilot_enrollments', 'secret_fingerprint', 'TEXT');
+        // A credential exercised after its window failed stays visible without
+        // reviving the terminal failed row.
+        maybeAddCol('pilot_migrations', 'late_verified_at', 'INTEGER');
+        maybeAddCol('pilot_migrations', 'late_verified_peer', 'TEXT');
+        maybeAddCol('pilot_migrations', 'late_verified_agent_version', 'TEXT');
 
         // Fleet snapshot per-stack capture warnings (partial-capture surfacing)
         maybeAddCol('fleet_snapshots', 'skipped_stacks', "TEXT NOT NULL DEFAULT '[]'");
@@ -5236,8 +5352,21 @@ stmt.run('gitops_schema_version', '1');
         const entries = Object.entries(values);
         if (entries.length === 0) return;
         const stmt = this.db.prepare('INSERT OR REPLACE INTO global_settings (key, value) VALUES (?, ?)');
+        // Record when the signing secret itself changes. A migration can then
+        // tell that a pre-column enrollment row (no fingerprint) was issued
+        // under a secret the instance no longer has, and refuse to arm a window
+        // that could only fail. The value is a time, never the secret.
+        const secretChange = entries.find(([key]) => key === 'auth_jwt_secret');
+        const previousSecret = secretChange
+            ? this.db.prepare('SELECT value FROM global_settings WHERE key = ?').get('auth_jwt_secret') as { value: string } | undefined
+            : undefined;
+        const secretChanged = Boolean(secretChange && previousSecret?.value !== secretChange[1]);
         this.db.transaction(() => {
             for (const [key, value] of entries) stmt.run(key, value);
+            if (secretChanged) {
+                this.db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)')
+                    .run(SIGNING_SECRET_CHANGED_AT_KEY, String(Date.now()));
+            }
         })();
         this.cachedGlobalSettings = null;
     }
@@ -7076,6 +7205,9 @@ stmt.run('gitops_schema_version', '1');
             this.db.prepare('DELETE FROM node_sealing_keys WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM sealed_secret_deliveries WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM node_readiness WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM pilot_migration_events WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM pilot_migrations WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM pilot_enrollments WHERE node_id = ?').run(id);
             this.db.prepare(
                 'DELETE FROM notification_suppression_pending_retractions WHERE node_id = ?',
             ).run(id);
@@ -7164,27 +7296,29 @@ stmt.run('gitops_schema_version', '1');
 
     public getPilotEnrollment(nodeId: number): PilotEnrollment | undefined {
         const row = this.db.prepare(
-            'SELECT node_id, token_hash, expires_at, used_at FROM pilot_enrollments WHERE node_id = ?'
+            'SELECT node_id, token_hash, expires_at, used_at, secret_fingerprint FROM pilot_enrollments WHERE node_id = ?'
         ).get(nodeId) as PilotEnrollment | undefined;
         return row;
     }
 
     public createPilotEnrollment(nodeId: number, tokenHash: string, expiresAt: number): void {
+        const fingerprint = pilotSecretFingerprint(this.getGlobalSettings().auth_jwt_secret);
         this.db.prepare(
-            `INSERT INTO pilot_enrollments (node_id, token_hash, expires_at, used_at)
-             VALUES (?, ?, ?, NULL)
+            `INSERT INTO pilot_enrollments (node_id, token_hash, expires_at, used_at, secret_fingerprint)
+             VALUES (?, ?, ?, NULL, ?)
              ON CONFLICT(node_id) DO UPDATE SET
                 token_hash = excluded.token_hash,
                 expires_at = excluded.expires_at,
-                used_at = NULL`
-        ).run(nodeId, tokenHash, expiresAt);
+                used_at = NULL,
+                secret_fingerprint = excluded.secret_fingerprint`
+        ).run(nodeId, tokenHash, expiresAt, fingerprint);
     }
 
     public consumePilotEnrollment(tokenHash: string): PilotEnrollment | undefined {
         const now = Date.now();
         return this.db.transaction(() => {
             const row = this.db.prepare(
-                `SELECT node_id, token_hash, expires_at, used_at FROM pilot_enrollments
+                `SELECT node_id, token_hash, expires_at, used_at, secret_fingerprint FROM pilot_enrollments
                  WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`
             ).get(tokenHash, now) as PilotEnrollment | undefined;
             if (!row) return undefined;
@@ -7192,6 +7326,232 @@ stmt.run('gitops_schema_version', '1');
             return { ...row, used_at: now };
         })();
     }
+
+    /** Record the signing-secret fingerprint on a pre-column row, before arming a migration. */
+    public setPilotEnrollmentSecretFingerprint(nodeId: number, fingerprint: string): void {
+        this.db.prepare('UPDATE pilot_enrollments SET secret_fingerprint = ? WHERE node_id = ?')
+            .run(fingerprint, nodeId);
+    }
+
+    /**
+     * Replace a node's enrollment row with the generation a migration is about
+     * to hand back. The row is written used so the reconnect it exists for can
+     * present the current shape immediately; the migration claim that owns this
+     * write is the caller's transaction, not a second one.
+     */
+    private replacePilotEnrollmentGeneration(nodeId: number, generation: string, expiresAt: number, usedAt: number): void {
+        const fingerprint = pilotSecretFingerprint(this.getGlobalSettings().auth_jwt_secret);
+        this.db.prepare(
+            `INSERT INTO pilot_enrollments (node_id, token_hash, expires_at, used_at, secret_fingerprint)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(node_id) DO UPDATE SET
+                token_hash = excluded.token_hash,
+                expires_at = excluded.expires_at,
+                used_at = excluded.used_at,
+                secret_fingerprint = excluded.secret_fingerprint`
+        ).run(nodeId, generation, expiresAt, usedAt, fingerprint);
+    }
+
+    // --- Pilot assisted legacy migration ---
+
+    public getPilotMigration(nodeId: number): PilotMigrationRow | undefined {
+        return this.db.prepare('SELECT * FROM pilot_migrations WHERE node_id = ?').get(nodeId) as PilotMigrationRow | undefined;
+    }
+
+    public listPilotMigrations(): PilotMigrationRow[] {
+        return this.db.prepare('SELECT * FROM pilot_migrations ORDER BY armed_at DESC').all() as PilotMigrationRow[];
+    }
+
+    /**
+     * The only way into `armed`: one row appears for a node that had none. A
+     * second call changes nothing, so two operators cannot open two windows and
+     * a failed node cannot be re-armed.
+     */
+    public armPilotMigration(input: {
+        nodeId: number;
+        now: number;
+        expiresAt: number;
+        authorizedBy: string;
+        attestation: string;
+        windowSeconds: number;
+        sourceGeneration: string;
+        secretFingerprint: string | null;
+    }): boolean {
+        const result = this.db.prepare(
+            `INSERT INTO pilot_migrations (
+                node_id, state, armed_at, expires_at, authorized_by, attestation,
+                window_seconds, source_generation, secret_fingerprint, updated_at
+             ) VALUES (?, 'armed', ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(node_id) DO NOTHING`
+        ).run(
+            input.nodeId,
+            input.now,
+            input.expiresAt,
+            input.authorizedBy,
+            input.attestation,
+            input.windowSeconds,
+            input.sourceGeneration,
+            input.secretFingerprint,
+            input.now,
+        );
+        return result.changes === 1;
+    }
+
+    /**
+     * Take exactly one legacy handshake for an armed node and write the new
+     * generation in the same transaction. The conditional update is the claim:
+     * a second concurrent handshake, or one after the window closed, changes
+     * nothing.
+     */
+    public claimPilotMigrationAcceptance(input: {
+        nodeId: number;
+        now: number;
+        legacyFingerprint: string;
+        legacyIat: number;
+        acceptedPeer: string | null;
+        acceptedAgentVersion: string | null;
+        newGeneration: string;
+        newGenerationPrefix: string;
+        newExpiresAt: number;
+    }): boolean {
+        return this.db.transaction(() => {
+            const result = this.db.prepare(
+                `UPDATE pilot_migrations SET
+                    state = 'accepted',
+                    accepted_at = ?,
+                    legacy_fingerprint = ?,
+                    legacy_iat = ?,
+                    accepted_peer = ?,
+                    accepted_agent_version = ?,
+                    new_generation = ?,
+                    new_generation_prefix = ?,
+                    updated_at = ?
+                 WHERE node_id = ? AND state = 'armed' AND expires_at > ?`
+            ).run(
+                input.now,
+                input.legacyFingerprint,
+                input.legacyIat,
+                input.acceptedPeer,
+                input.acceptedAgentVersion,
+                input.newGeneration,
+                input.newGenerationPrefix,
+                input.now,
+                input.nodeId,
+                input.now,
+            );
+            if (result.changes !== 1) return false;
+            this.replacePilotEnrollmentGeneration(input.nodeId, input.newGeneration, input.newExpiresAt, input.now);
+            // The assigned credential is not verified until the agent
+            // reconnects with it; the fleet view must read pending in between.
+            this.db.prepare('UPDATE nodes SET pilot_reenrollment_requested_at = ? WHERE id = ?').run(input.now, input.nodeId);
+            return true;
+        })();
+    }
+
+    /** Move an accepted row to the terminal migrated state. Returns false when it was no longer accepted. */
+    public markPilotMigrationVerified(nodeId: number, input: {
+        now: number;
+        peer: string | null;
+        agentVersion: string | null;
+    }): boolean {
+        const result = this.db.prepare(
+            `UPDATE pilot_migrations SET
+                state = 'verified',
+                verified_at = ?,
+                verified_peer = ?,
+                verified_agent_version = ?,
+                updated_at = ?
+             WHERE node_id = ? AND state = 'accepted'`
+        ).run(input.now, input.peer, input.agentVersion, input.now, nodeId);
+        return result.changes === 1;
+    }
+
+    /**
+     * Record a reconnect with the minted credential after the window already
+     * failed. The terminal failed row stays failed; the late exercise is kept
+     * visible beside it and written once.
+     */
+    public markPilotMigrationLateVerified(nodeId: number, input: {
+        now: number;
+        peer: string | null;
+        agentVersion: string | null;
+    }): boolean {
+        const result = this.db.prepare(
+            `UPDATE pilot_migrations SET
+                late_verified_at = ?,
+                late_verified_peer = ?,
+                late_verified_agent_version = ?,
+                updated_at = ?
+             WHERE node_id = ? AND state = 'failed' AND late_verified_at IS NULL`
+        ).run(input.now, input.peer, input.agentVersion, input.now, nodeId);
+        return result.changes === 1;
+    }
+
+    /**
+     * Move an armed or accepted row to the terminal failed state. A failed row
+     * never returns to armed. `raceSignal` names a replacement that happened
+     * while the window was open and is kept beside the failure reason.
+     */
+    public failPilotMigration(nodeId: number, input: {
+        now: number;
+        reason: string;
+        raceSignal?: string | null;
+    }): boolean {
+        const result = this.db.prepare(
+            `UPDATE pilot_migrations SET
+                state = 'failed',
+                failed_at = ?,
+                failure_reason = ?,
+                race_signal = COALESCE(?, race_signal),
+                updated_at = ?
+             WHERE node_id = ? AND state IN ('armed', 'accepted')`
+        ).run(input.now, input.reason, input.raceSignal ?? null, input.now, nodeId);
+        return result.changes === 1;
+    }
+
+    public insertPilotMigrationEvent(event: {
+        nodeId: number;
+        at: number;
+        actor: string;
+        action: PilotMigrationAction;
+        legacyFingerprint?: string | null;
+        generationPrefix?: string | null;
+        peerAddress?: string | null;
+        agentVersion?: string | null;
+        detail?: string | null;
+    }): void {
+        this.db.prepare(
+            `INSERT INTO pilot_migration_events (
+                node_id, at, actor, action, legacy_fingerprint, generation_prefix,
+                peer_address, agent_version, detail
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+            event.nodeId,
+            event.at,
+            event.actor,
+            event.action,
+            event.legacyFingerprint ?? null,
+            event.generationPrefix ?? null,
+            event.peerAddress ?? null,
+            event.agentVersion ?? null,
+            event.detail ?? null,
+        );
+    }
+
+    public listPilotMigrationEvents(nodeId: number, limit = 50): PilotMigrationEvent[] {
+        return this.db.prepare(
+            'SELECT * FROM pilot_migration_events WHERE node_id = ? ORDER BY at DESC, id DESC LIMIT ?'
+        ).all(nodeId, limit) as PilotMigrationEvent[];
+    }
+
+    /** The newest refused attempt for a node, used to bound the refused-attempt record. */
+    public lastPilotMigrationRefusedAt(nodeId: number): number | null {
+        const row = this.db.prepare(
+            "SELECT MAX(at) AS at FROM pilot_migration_events WHERE node_id = ? AND action = 'refused'"
+        ).get(nodeId) as { at: number | null } | undefined;
+        return row?.at ?? null;
+    }
+
 
     // --- Node bootstrap trust pins ---
 

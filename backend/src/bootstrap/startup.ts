@@ -31,6 +31,7 @@ import { CveIntelService } from '../services/CveIntelService';
 import { applyPilotModeCapabilityFilter } from '../services/CapabilityRegistry';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { PilotMetrics } from '../services/PilotMetrics';
+import { startPilotMigrationExpirySweep } from '../services/PilotMigrationService';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
 import { GitSourceService, sweepStaleTempDirs as sweepStaleGitTempDirs, sweepGitManifestOrphans } from '../services/GitSourceService';
 import { assertCreatesSettled, reclassifyInterruptedOperations, resolveInterruptedCreates } from '../services/gitops/createRecovery';
@@ -271,6 +272,10 @@ export async function startServer(server: Server): Promise<void> {
   } catch (err) {
     console.warn('[Startup] PilotMetrics load failed:', (err as Error).message);
   }
+
+  // Bound assisted-migration windows even when no operator is watching: a node
+  // that does not reconnect inside its window is failed, not left pending.
+  startPilotMigrationExpirySweep();
 
   // Initialize the license service before any tier-gated code can run.
   LicenseService.getInstance().initialize();

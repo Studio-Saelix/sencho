@@ -30,6 +30,7 @@ import { recordPlacementShift, snapshotPlacementWith } from '../services/gitops/
 import { projectCommittedRevisions } from '../helpers/gitopsResponse';
 import { assertSafeOutboundUrl, safeRemoteFetch, UnsafeOutboundTargetError } from '../utils/outboundTarget';
 import { mintPilotEnrollment as mintPilotEnrollmentForNode, mintPilotEnrollmentToken } from '../helpers/pilotEnrollment';
+import { readPilotMigration, armPilotMigration } from '../services/PilotMigrationService';
 import { resolvePrimaryUrl } from '../helpers/primaryUrl';
 import { isArchiveStorableName } from '../services/cloudBackupArchive';
 import { getExistingSealingKey } from '../helpers/registryEnvelopeSeal';
@@ -68,7 +69,7 @@ function mintPilotEnrollment(nodeId: number, req: Request): ReturnType<typeof mi
   if (!node) throw new Error('Node not found');
   const composeDir = normalizePilotComposeDir(node.compose_dir);
   if (!composeDir) throw new Error('Pilot compose directory must be an absolute path');
-  return mintPilotEnrollmentForNode(nodeId, resolvePrimaryUrl(req), composeDir);
+  return mintPilotEnrollmentForNode(nodeId, resolvePrimaryUrl(req), composeDir, req.user?.username ?? 'operator');
 }
 
 export const nodesRouter = Router();
@@ -148,6 +149,7 @@ nodesRouter.get('/pilot/credentials', (req: Request, res: Response) => {
       mode: node.mode,
       status: node.status,
       credential: readPilotCredential(node, now),
+      migration: readPilotMigration(node, now),
     })));
   } catch (error) {
     console.error('Failed to read Pilot credential state:', error);
@@ -229,7 +231,7 @@ nodesRouter.post('/pilot/re-enroll', enrollmentLimiter, (req: Request, res: Resp
       // The old tunnel is authenticated against the row this replaces, so close
       // it first; a credential that no longer verifies must not stay live.
       PilotTunnelManager.getInstance().closeTunnel(nodeId, PilotCloseCode.EnrollmentRegenerated, 'enrollment regenerated');
-      const enrollment = mintPilotEnrollmentToken(nodeId);
+      const enrollment = mintPilotEnrollmentToken(nodeId, username);
       db.insertAuditLog({
         timestamp: Date.now(),
         username,
@@ -443,6 +445,102 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
     console.error('Failed to create node:', error);
     res.status(500).json({ error: message || 'Failed to create node' });
   }
+});
+
+/**
+ * Assisted legacy migration, workflow A. This is a risk acceptance, not a
+ * mitigation: whoever presents the node's old credential first receives the new
+ * one, and the real agent can be locked out. Only a global admin signed in on
+ * this instance may arm it; an API token, a machine credential and a forwarded
+ * hub-operator role are refused, and a view cannot reach it at all.
+ */
+function requireMigrationOperator(req: Request, res: Response): boolean {
+  if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return false;
+  if (!requireLocalUserSession(req, res)) return false;
+  if (!requireAdmin(req, res)) return false;
+  return true;
+}
+
+function migrationNodeView(node: ReturnType<DatabaseService['getNode']>, now: number) {
+  if (!node) return null;
+  return {
+    nodeId: node.id,
+    name: node.name,
+    type: node.type,
+    mode: node.mode,
+    status: node.status,
+    connectivity: PilotTunnelManager.getInstance().hasActiveTunnel(node.id) ? 'online' as const : 'offline' as const,
+    credential: readPilotCredential(node, now),
+    migration: readPilotMigration(node, now),
+  };
+}
+
+/** Every node's migration reading, for the per-node dialog list. No credential is returned. */
+nodesRouter.get('/pilot/migrations', (req: Request, res: Response) => {
+  if (!requireMigrationOperator(req, res)) return;
+  res.set('Cache-Control', 'no-store');
+  try {
+    const now = Date.now();
+    res.json(DatabaseService.getInstance().getNodes()
+      .map((node) => migrationNodeView(node, now))
+      .filter((row): row is NonNullable<typeof row> => row != null));
+  } catch (error) {
+    console.error('Failed to read Pilot migration state:', error);
+    res.status(500).json({ error: 'Failed to read Pilot migration state' });
+  }
+});
+
+/** One node's migration state, attestation, window and recorded steps. */
+nodesRouter.get('/:id/pilot/migrate', (req: Request, res: Response) => {
+  if (!requireMigrationOperator(req, res)) return;
+  const nodeId = Number(req.params.id);
+  if (!Number.isInteger(nodeId) || nodeId <= 0) {
+    res.status(400).json({ error: 'Invalid node id' });
+    return;
+  }
+  try {
+    const node = DatabaseService.getInstance().getNode(nodeId);
+    if (!node) {
+      res.status(404).json({ error: 'Node not found' });
+      return;
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json(migrationNodeView(node, Date.now()));
+  } catch (error) {
+    console.error('Failed to read Pilot migration state:', error);
+    res.status(500).json({ error: 'Failed to read Pilot migration state' });
+  }
+});
+
+/**
+ * Arm one node. The body carries the per-node attestation and the three
+ * separate confirmations; the window length is bounded server-side. There is
+ * deliberately no bulk form: one node per request.
+ */
+nodesRouter.post('/:id/pilot/migrate/arm', (req: Request, res: Response) => {
+  if (!requireMigrationOperator(req, res)) return;
+  const nodeId = Number(req.params.id);
+  if (!Number.isInteger(nodeId) || nodeId <= 0) {
+    res.status(400).json({ error: 'Invalid node id' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const result = armPilotMigration({
+    nodeId,
+    actor: req.user?.username ?? 'unknown',
+    attestation: typeof body.attestation === 'string' ? body.attestation : '',
+    hostNotCompromised: body.hostNotCompromised === true,
+    recoveryPath: body.recoveryPath === true,
+    dataDirWritable: body.dataDirWritable === true,
+    windowSeconds: typeof body.windowSeconds === 'number' ? body.windowSeconds : undefined,
+    ip: req.ip || '',
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error, code: result.code });
+    return;
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, migration: result.reading });
 });
 
 nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, res: Response) => {
