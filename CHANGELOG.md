@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 * **community-support:** add a browser-first support campaign ([951ea0a](https://github.com/Studio-Saelix/sencho/commit/951ea0a47c580385f532d2266e6b5f2901a61c56))
-* **pwa:** add installable app shell ([#2370](https://github.com/Studio-Saelix/sencho/issues/2370)) ([4993778](https://github.com/Studio-Saelix/sencho/commit/4993778e45058a36a491a9fd64efc47d289d92d9)), closes [#1895](https://github.com/Studio-Saelix/sencho/issues/1895)
+* **pwa:** add installable app shell ([#2370](https://github.com/Studio-Saelix/sencho/issues/2370)) ([4993778](https://github.com/Studio-Saelix/sencho/commit/4993778e45058a36a491a9fd64efc47d289d92d9)), closes [#1895](https://github.com/Studio-Saelix/sencho/issues/1895), thanks @candroid-man
 * **recovery:** bound verification reads and expose repository maintenance ([#2401](https://github.com/Studio-Saelix/sencho/issues/2401)) ([cd7205e](https://github.com/Studio-Saelix/sencho/commit/cd7205e97f199c1fb5eaa8f6d395a9afd34a126a))
 * **recovery:** configure retention settings and schedule ([#2405](https://github.com/Studio-Saelix/sencho/issues/2405)) ([51834a2](https://github.com/Studio-Saelix/sencho/commit/51834a2d4aaf9b0f57e4f9cd7dc97a0ac5af9a50))
 * **recovery:** evaluate retention policy and preview a dry-run plan ([#2368](https://github.com/Studio-Saelix/sencho/issues/2368)) ([40ff098](https://github.com/Studio-Saelix/sencho/commit/40ff098c353f4e61fdc2e55bc6ccaaa8fe6c4ac1))
@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * **gitops:** make the Blueprint preview GitOps projection opt-in ([#2375](https://github.com/Studio-Saelix/sencho/issues/2375)) ([34f7c85](https://github.com/Studio-Saelix/sencho/commit/34f7c858764b1bb66f607e2f6399c5783cfb0cf9))
 * **host-metrics:** harden nested container metrics handling ([#2361](https://github.com/Studio-Saelix/sencho/issues/2361)) ([7ad590d](https://github.com/Studio-Saelix/sencho/commit/7ad590d6d3d653cf796f5445320cfc12d4b35579))
 * **images:** make image prune safe on old engines and multi-tag images ([#2413](https://github.com/Studio-Saelix/sencho/issues/2413)) ([b89e11d](https://github.com/Studio-Saelix/sencho/commit/b89e11da817b3b53fb2d86302136c7ad1f497ab9))
-* **logs:** classify stderr by content instead of stream ([#2407](https://github.com/Studio-Saelix/sencho/issues/2407)) ([c27f5fe](https://github.com/Studio-Saelix/sencho/commit/c27f5fe069627064833e8c8c690ee3db99de7b32))
+* **logs:** classify stderr by content instead of stream ([#2407](https://github.com/Studio-Saelix/sencho/issues/2407)) ([c27f5fe](https://github.com/Studio-Saelix/sencho/commit/c27f5fe069627064833e8c8c690ee3db99de7b32)), thanks @mondox22
 * **nodes:** refuse user session tokens as node credentials ([#2369](https://github.com/Studio-Saelix/sencho/issues/2369)) ([85461a3](https://github.com/Studio-Saelix/sencho/commit/85461a398056a0702201792ea81e1b8af45f600d))
 * **pilot:** map reserved upstream close codes for the browser ([#2382](https://github.com/Studio-Saelix/sencho/issues/2382)) ([41ec01e](https://github.com/Studio-Saelix/sencho/commit/41ec01ed6b23c9092fe7c13edeaee5eab6d56dcd))
 * **pilot:** normalize unsendable close codes for the browser ([#2387](https://github.com/Studio-Saelix/sencho/issues/2387)) ([b8109df](https://github.com/Studio-Saelix/sencho/commit/b8109dfd3763d69eaf3668f86f4f10f0d3ab87a0))
