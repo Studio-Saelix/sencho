@@ -6,6 +6,7 @@ import { MeshService } from '../services/MeshService';
 import SelfUpdateService from '../services/SelfUpdateService';
 import SelfIdentityService from '../services/SelfIdentityService';
 import { ImageOperationService } from '../services/ImageOperationService';
+import { NodeInstallationIdentity } from '../services/operatorAssertion/nodeIdentity';
 
 // Captured at boot. Exposed via /api/health and /api/meta so the Fleet update
 // overlay can distinguish a brand-new process from the old one still mid-pull.
@@ -55,6 +56,11 @@ metaRouter.get('/meta', async (_req: Request, res: Response): Promise<void> => {
     capabilities: getActiveCapabilities(),
     startedAt: processStartedAt,
     experimental: process.env.SENCHO_EXPERIMENTAL === 'true',
+    // The node's per-installation identity, so a hub can bind it when a proxy
+    // node is registered. Opaque, not a credential, and the same value the
+    // tunnel presents. Older nodes omit it and simply cannot be administered by
+    // an operator assertion.
+    operatorInstallationId: NodeInstallationIdentity.getInstance().getInstallationId(),
     ...(pin ? {
       imagePinKind: pin.pinKind,
       imageChannel: classifyImageChannel(pin.composeImageRef),

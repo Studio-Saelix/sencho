@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { requireAdmin, requireUserSession } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { bootstrapLimiter, bootstrapOperationLimiter } from '../middleware/rateLimiters';
 import { auditActorUsername } from '../helpers/auditActor';
 import { resolvePrimaryUrl } from '../helpers/primaryUrl';
@@ -69,7 +69,9 @@ const executeSchema = z.object({
 const operationIdSchema = z.string().uuid();
 
 function guard(req: Request, res: Response): boolean {
-  if (!requireUserSession(req, res)) return false;
+  // Bootstrap opens an SSH session with this instance's local credentials and
+  // writes its host-key trust store. A hub operator must not drive it.
+  if (!requireLocalUserSession(req, res)) return false;
   return requireAdmin(req, res);
 }
 

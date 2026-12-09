@@ -41,6 +41,7 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
   }
 
   const username = req.user?.username || 'unknown';
+  const operator = req.operatorPrincipal;
   // 0 marks a request this instance served with no local node row (sealed secrets).
   const nodeId = req.nodeId > 0 ? req.nodeId : null;
   const forwarded = req.headers['x-forwarded-for'];
@@ -121,6 +122,14 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
         summary: typeof res.locals.auditSummary === 'string'
           ? res.locals.auditSummary
           : getAuditSummary(req.method, apiPath, res.statusCode, req.body),
+        // A hub operator is recorded in its own fields and `acting_as`, never by
+        // reusing a node-local user id. The signed correlation id pairs this row
+        // with the hub's.
+        acting_as: operator ? `hub:${operator.hubInstanceId}` : null,
+        operator_username: operator?.username ?? null,
+        operator_id: operator ? String(operator.userId) : null,
+        operator_hub_instance: operator?.hubInstanceId ?? null,
+        correlation_id: operator?.correlationId ?? req.operatorCorrelationId ?? null,
       });
     } catch (err) {
       console.error('[Audit] Failed to write audit log:', err);

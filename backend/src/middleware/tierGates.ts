@@ -34,14 +34,21 @@ export const requireAdmin = (req: Request, res: Response): boolean => {
 };
 
 /**
- * Require a genuine signed-in user session. Rejects opaque API tokens
- * (`req.apiTokenScope`) and node_proxy machine credentials, which authMiddleware
- * maps to userId 0. Endpoints that expose administration or decrypted secrets
- * use this so a long-lived machine credential cannot reach them; the role
- * itself is still enforced separately by the caller.
+ * Require a genuine signed-in person. Rejects opaque API tokens
+ * (`req.apiTokenScope`) and machine credentials (`req.machineAuthScope`), which
+ * authMiddleware maps to role 'admin' with userId 0.
+ *
+ * A hub operator admitted by a verified assertion is a person, just one who is
+ * signed in on the hub rather than on this instance, so the guard accepts that
+ * principal by type. It never accepts a bare negative or zero id: the type is
+ * set only after signature, audience, lifetime, binding and replay checks pass.
  */
 export const requireUserSession = (req: Request, res: Response): boolean => {
-  if (req.apiTokenScope || req.machineAuthScope || !req.user || req.user.userId === 0) {
+  if (req.apiTokenScope || req.machineAuthScope || !req.user) {
+    return deny(res, 'SESSION_REQUIRED', 'This action requires a signed-in user session.');
+  }
+  if (req.user.principalType === 'hub_operator') return true;
+  if (req.user.userId === 0 || req.user.userId < 0) {
     return deny(res, 'SESSION_REQUIRED', 'This action requires a signed-in user session.');
   }
   return true;
@@ -52,8 +59,8 @@ export const requireUserSession = (req: Request, res: Response): boolean => {
  *
  * For actions that belong to the instance itself and cannot be delegated to a
  * hub operator: local account management, authentication configuration,
- * host-bootstrap trust and instance-held credentials. A Pilot has no local
- * users, so this refuses there by construction.
+ * host-bootstrap trust and instance-held provider credentials. A Pilot has no
+ * local users, so this refuses there by construction.
  */
 export const requireLocalUserSession = (req: Request, res: Response): boolean => {
   if (req.apiTokenScope || !req.user) {
@@ -70,10 +77,20 @@ export const requireLocalUserSession = (req: Request, res: Response): boolean =>
 
 /**
  * Accept only calls from a sibling Sencho using its node_proxy Bearer token.
- * Browser sessions, API tokens, and console tokens are all rejected.
+ * Browser sessions, API tokens, console tokens and hub operator assertions are
+ * all rejected.
+ *
+ * Matches the verified machine scope rather than the username: the username is
+ * remote-controlled once any proxied route can carry one, so a guard keyed on
+ * it would accept a principal a hub operator could name.
  */
 export const requireNodeProxy = (req: Request, res: Response): boolean => {
-  if (req.user?.username !== 'node-proxy') return deny(res, 'NODE_PROXY_REQUIRED', 'Node proxy authentication required.');
+  if (req.user?.principalType === 'hub_operator') {
+    return deny(res, 'NODE_PROXY_REQUIRED', 'Node proxy authentication required.');
+  }
+  if (req.machineAuthScope !== 'node_proxy') {
+    return deny(res, 'NODE_PROXY_REQUIRED', 'Node proxy authentication required.');
+  }
   return true;
 };
 

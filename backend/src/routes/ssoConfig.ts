@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { DatabaseService } from '../services/DatabaseService';
 import { SSOService, type SSOProviderConfig } from '../services/SSOService';
-import { requireAdmin, requireTierForSsoProvider } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession, requireTierForSsoProvider } from '../middleware/tierGates';
 import { rejectApiTokenScope } from '../middleware/apiTokenScope';
 import { sanitizeForLog } from '../utils/safeLog';
 import { wouldRemoveLastProvider } from '../helpers/authenticationMode';
@@ -88,6 +88,8 @@ ssoConfigRouter.get('/:provider', (req: Request, res: Response): void => {
 ssoConfigRouter.put('/:provider', (req: Request, res: Response): void => {
   if (rejectApiTokenScope(req, res, SSO_SCOPE_MESSAGE)) return;
   if (!requireAdmin(req, res)) return;
+  // Authentication providers belong to the instance; a hub operator cannot change them.
+  if (!requireLocalUserSession(req, res)) return;
   const provider = String(req.params.provider);
   if (rejectInvalidProvider(provider, res)) return;
   if (!requireTierForSsoProvider(provider, req, res)) return;
@@ -132,6 +134,8 @@ ssoConfigRouter.put('/:provider', (req: Request, res: Response): void => {
 ssoConfigRouter.delete('/:provider', (req: Request, res: Response): void => {
   if (rejectApiTokenScope(req, res, SSO_SCOPE_MESSAGE)) return;
   if (!requireAdmin(req, res)) return;
+  // Authentication providers belong to the instance; a hub operator cannot change them.
+  if (!requireLocalUserSession(req, res)) return;
   const provider = String(req.params.provider);
   if (rejectInvalidProvider(provider, res)) return;
   if (!requireTierForSsoProvider(provider, req, res)) return;
@@ -157,6 +161,8 @@ ssoConfigRouter.delete('/:provider', (req: Request, res: Response): void => {
 ssoConfigRouter.post('/:provider/test', async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, SSO_SCOPE_MESSAGE)) return;
   if (!requireAdmin(req, res)) return;
+  // Authentication providers belong to the instance; a hub operator cannot change them.
+  if (!requireLocalUserSession(req, res)) return;
   const provider = String(req.params.provider);
   if (rejectInvalidProvider(provider, res)) return;
   if (!requireTierForSsoProvider(provider, req, res)) return;

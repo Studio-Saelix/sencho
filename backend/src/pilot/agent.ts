@@ -31,6 +31,8 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { httpUrlToWs } from '../utils/wsUrl';
 import { isDebugEnabled } from '../utils/debug';
 import { startWsHeartbeat } from '../utils/wsHeartbeat';
+import { NodeInstallationIdentity, NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
+import { installOperatorKeyFromEnvironment, installOperatorKeyring } from '../services/operatorAssertion/distribution';
 
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
@@ -190,6 +192,8 @@ export class PilotAgent {
         }
         this.agentVersion = getSenchoVersion() || '0.0.0';
         this.customCa = readPilotCaBundle();
+        // The enrollment payload's pin is installed before the first connect.
+        installOperatorKeyFromEnvironment();
     }
 
     /**
@@ -245,6 +249,16 @@ export class PilotAgent {
             headers: {
                 Authorization: `Bearer ${this.token}`,
                 'x-sencho-agent-version': this.agentVersion,
+                // The per-installation identity is presented on every
+                // authenticated connect. The hub binds it on the first one and
+                // refuses a later value that differs.
+                'x-sencho-installation-id': NodeInstallationIdentity.getInstance().getInstallationId(),
+                // Which hub keys this node already trusts, so the hub can see
+                // whether a rotation has reached it.
+                'x-sencho-keyring-kids': NodeOperatorKeyring.getInstance().listPins().map((pin) => pin.kid).join(','),
+                // This agent understands the keyring control frame. Older agents
+                // omit it and the hub sends nothing extra they would ignore.
+                'x-sencho-supports-operator-assertion': '1',
             },
             handshakeTimeout: 15_000,
             maxPayload: MAX_FRAME_SIZE_BYTES,
@@ -503,6 +517,19 @@ export class PilotAgent {
                     persistToken(this.token);
                     this.clearDegradedState();
                     console.log('[Pilot] Enrollment complete; long-lived token persisted.');
+                }
+                if (frame.op === 'operator_keyring' && frame.payload) {
+                    // Verify before installing. The payload is signed by a
+                    // currently trusted hub key; the agent only forwards the
+                    // bytes, so a compromised agent cannot choose a key.
+                    const result = installOperatorKeyring(frame.payload);
+                    if (!result.ok) {
+                        console.warn('[Pilot] Refused hub operator keyring:', result.reason ?? 'unknown');
+                    } else if (result.firstUse) {
+                        console.log('[Pilot] Installed the hub operator key on first use over the authenticated tunnel.');
+                    } else if (isDebugEnabled()) {
+                        console.log('[Pilot:diag] Hub operator keyring installed:', result.installed);
+                    }
                 }
                 break;
             }

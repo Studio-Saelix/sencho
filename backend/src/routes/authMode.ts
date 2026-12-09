@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { DatabaseService } from '../services/DatabaseService';
 import { SSOService } from '../services/SSOService';
-import { requireAdmin } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { rejectApiTokenScope } from '../middleware/apiTokenScope';
 import {
   getAuthenticationMode,
@@ -31,6 +31,8 @@ authModeRouter.get('/', (req: Request, res: Response): void => {
 
 authModeRouter.put('/', async (req: Request, res: Response): Promise<void> => {
   if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
+  // Changing how this instance authenticates is a local-administrator action.
+  if (!requireLocalUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
 
   const mode = req.body?.mode as unknown;

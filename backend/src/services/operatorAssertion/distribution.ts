@@ -1,0 +1,251 @@
+import { base64UrlDecode, base64UrlEncode, importPublicKey, keyIdForPublicKey, signEd25519, verifyEd25519 } from './crypto';
+import crypto from 'crypto';import { HubOperatorKeyService } from './hubKey';
+import { NodeOperatorKeyring } from './nodeIdentity';
+import type { OperatorKeyPin } from './types';
+import type { ControlFrame } from '../../pilot/protocol';
+
+/**
+ * Hub public-key distribution over the authenticated Pilot tunnel.
+ *
+ * The payload carries every pin a node may need and is signed by a currently
+ * trusted key. A retry is idempotent. A node that already holds pins refuses a
+ * payload signed by a key it does not trust, so a compromised agent cannot
+ * inject a key: the agent only forwards bytes, and the node verifies them.
+ *
+ * First use (an empty keyring) is the one honest exception: there is no
+ * previously trusted key to sign with, so the payload is verified against the
+ * key it names over the credential-authenticated tunnel. That is also what the
+ * enrollment payload covers for a new node, so the exception is a recovery path,
+ * not the normal one.
+ */
+
+export interface OperatorKeyringEntry {
+  kid: string;
+  publicKeyPem: string;
+  hubInstanceId: string;
+  activatedAt: number;
+}
+
+export interface OperatorKeyringPayload {
+  type: 'operator-keyring';
+  instanceId: string;
+  keys: OperatorKeyringEntry[];
+  /** One signature per non-retired key, all over the same canonical bytes. */
+  signatures: Array<{ kid: string; signature: string }>;
+}
+
+function canonicalEntries(entries: OperatorKeyringEntry[]): OperatorKeyringEntry[] {
+  return [...entries]
+    .sort((a, b) => a.kid.localeCompare(b.kid))
+    .map((entry) => ({
+      kid: entry.kid,
+      publicKeyPem: entry.publicKeyPem,
+      hubInstanceId: entry.hubInstanceId,
+      activatedAt: entry.activatedAt,
+    }));
+}
+
+/** The exact bytes signed and verified. Sorting makes wire order irrelevant. */
+export function canonicalKeyringBytes(entries: OperatorKeyringEntry[]): string {
+  return JSON.stringify(canonicalEntries(entries));
+}
+
+/** Build the payload the hub sends at tunnel connect and after a rotation. */
+export function buildOperatorKeyringPayload(): OperatorKeyringPayload {
+  const hub = HubOperatorKeyService.getInstance();
+  const keys = canonicalEntries(hub.listPublicKeys().map((key) => ({
+    kid: key.kid,
+    publicKeyPem: key.publicKeyPem,
+    hubInstanceId: key.instanceId,
+    activatedAt: key.activatedAt,
+  })));
+  const material = hub.getSigningMaterials();
+  const canonical = canonicalKeyringBytes(keys);
+  const signatures = material.map((entry) => ({
+    kid: entry.kid,
+    signature: base64UrlEncode(signEd25519(canonical, entry.privateKeyPem)),
+  }));
+  return {
+    type: 'operator-keyring',
+    instanceId: hub.getInstanceId(),
+    keys,
+    signatures,
+  };
+}
+
+/** A `ctrl` frame carrying the payload. */
+export function buildOperatorKeyringFrame(): ControlFrame {
+  return { t: 'ctrl', op: 'operator_keyring', payload: buildOperatorKeyringPayload() as unknown as Record<string, unknown> };
+}
+
+function parsePayload(value: unknown): OperatorKeyringPayload {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('keyring payload is not an object');
+  const payload = value as Partial<OperatorKeyringPayload>;
+  if (payload.type !== 'operator-keyring') throw new Error('keyring payload has the wrong type');
+  if (typeof payload.instanceId !== 'string' || !payload.instanceId) throw new Error('keyring payload has no hub instance id');
+  if (!Array.isArray(payload.keys) || payload.keys.length === 0) throw new Error('keyring payload has no keys');
+  if (!Array.isArray(payload.signatures) || payload.signatures.length === 0) {
+    throw new Error('keyring payload has no signatures');
+  }
+  const signatures = payload.signatures.map((entry) => {
+    if (!entry || typeof entry.kid !== 'string' || typeof entry.signature !== 'string') {
+      throw new Error('keyring payload holds a malformed signature');
+    }
+    return { kid: entry.kid, signature: entry.signature };
+  });
+  const keys: OperatorKeyringEntry[] = payload.keys.map((entry) => {
+    if (
+      !entry
+      || typeof entry.kid !== 'string'
+      || typeof entry.publicKeyPem !== 'string'
+      || typeof entry.hubInstanceId !== 'string'
+      || typeof entry.activatedAt !== 'number'
+    ) {
+      throw new Error('keyring payload holds a malformed key');
+    }
+    if (keyIdForPublicKey(importPublicKey(entry.publicKeyPem)) !== entry.kid) {
+      throw new Error('keyring payload key id does not match its public key');
+    }
+    return {
+      kid: entry.kid,
+      publicKeyPem: entry.publicKeyPem,
+      hubInstanceId: entry.hubInstanceId,
+      activatedAt: entry.activatedAt,
+    };
+  });
+  return {
+    type: 'operator-keyring',
+    instanceId: payload.instanceId,
+    keys: canonicalEntries(keys),
+    signatures,
+  };
+}
+
+export interface KeyringInstallResult {
+  ok: boolean;
+  installed: number;
+  firstUse: boolean;
+  reason?: 'malformed' | 'unknown_signer' | 'bad_signature';
+}
+
+/**
+ * Install the pin carried by the enrollment payload, before the first connect.
+ *
+ * A new Pilot gets the hub key this way, so it never has to trust on first use
+ * over the tunnel. A missing or malformed value is not fatal: the tunnel
+ * distribution still runs, and verification fails closed until a key is pinned.
+ */
+export function installOperatorKeyFromEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
+  const instanceId = env.SENCHO_HUB_OPERATOR_INSTANCE?.trim();
+  const kid = env.SENCHO_HUB_OPERATOR_KID?.trim();
+  const keyB64 = env.SENCHO_HUB_OPERATOR_KEY_B64?.trim();
+  if (!instanceId || !kid || !keyB64) return false;
+  try {
+    const der = Buffer.from(keyB64, 'base64');
+    const publicKey = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const activatedAtRaw = Number(env.SENCHO_HUB_OPERATOR_ACTIVATED_AT);
+    NodeOperatorKeyring.getInstance().trust({
+      kid,
+      publicKeyPem,
+      hubInstanceId: instanceId,
+      activatedAt: Number.isFinite(activatedAtRaw) && activatedAtRaw > 0 ? activatedAtRaw : Date.now(),
+    });
+    return true;
+  } catch (error) {
+    console.warn('[Pilot] Could not install the enrollment hub operator key:', error instanceof Error ? error.message : 'unknown');
+    return false;
+  }
+}
+
+/**
+ * Verify and install a distribution payload on this node.
+ *
+ * The keyring is only mutated after the signature verifies, so a failed payload
+ * changes nothing.
+ */
+export function installOperatorKeyring(payload: unknown, nowMs = Date.now()): KeyringInstallResult {
+  let parsed: OperatorKeyringPayload;
+  try {
+    parsed = parsePayload(payload);
+  } catch {
+    return { ok: false, installed: 0, firstUse: false, reason: 'malformed' };
+  }
+
+  const keyring = NodeOperatorKeyring.getInstance();
+  const existingPins = keyring.listPins();
+  // Reject a conflicting key under a known id before installing anything, so a
+  // payload cannot be half-applied.
+  for (const entry of parsed.keys) {
+    const existing = existingPins.find((pin) => pin.kid === entry.kid);
+    if (existing && (existing.publicKeyPem !== entry.publicKeyPem || existing.hubInstanceId !== entry.hubInstanceId)) {
+      return { ok: false, installed: 0, firstUse: false, reason: 'malformed' };
+    }
+  }
+
+  const canonical = canonicalKeyringBytes(parsed.keys);
+  const keyById = new Map(parsed.keys.map((key) => [key.kid, key]));
+  const candidates = parsed.signatures.filter((signature) => keyById.has(signature.kid));
+  let firstUse = false;
+  let verified = false;
+
+  if (existingPins.length > 0) {
+    // Only a key that is already pinned may sign a keyring update. Trying every
+    // signature would make an untrusted key as good as a trusted one.
+    for (const signature of candidates) {
+      const trusted = keyring.getPin(signature.kid, nowMs);
+      if (!trusted) continue;
+      let raw: Buffer;
+      try {
+        raw = base64UrlDecode(signature.signature);
+      } catch {
+        continue;
+      }
+      if (verifyEd25519(canonical, raw, trusted.publicKeyPem)) {
+        verified = true;
+        break;
+      }
+    }
+    if (!verified) {
+      const hasTrustedCandidate = candidates.some((signature) => keyring.getPin(signature.kid, nowMs) !== null);
+      return { ok: false, installed: 0, firstUse: false, reason: hasTrustedCandidate ? 'bad_signature' : 'unknown_signer' };
+    }
+  } else {
+    // No key has ever been trusted here. The tunnel credential authenticated
+    // the hub; the payload proves possession of a key it names.
+    firstUse = true;
+    for (const signature of candidates) {
+      const key = keyById.get(signature.kid)!;
+      let raw: Buffer;
+      try {
+        raw = base64UrlDecode(signature.signature);
+      } catch {
+        continue;
+      }
+      if (verifyEd25519(canonical, raw, key.publicKeyPem)) {
+        verified = true;
+        break;
+      }
+    }
+    if (!verified) return { ok: false, installed: 0, firstUse: false, reason: 'bad_signature' };
+  }
+
+  let installed = 0;
+  for (const entry of parsed.keys) {
+    const pin: OperatorKeyPin = {
+      kid: entry.kid,
+      publicKeyPem: entry.publicKeyPem,
+      hubInstanceId: entry.hubInstanceId,
+      activatedAt: entry.activatedAt,
+    };
+    try {
+      keyring.trust(pin);
+      installed += 1;
+    } catch {
+      // A conflicting key under a known kid is refused by trust(); leave the
+      // rest of the payload unapplied rather than half-installing it.
+      return { ok: false, installed: 0, firstUse, reason: 'malformed' };
+    }
+  }
+  return { ok: true, installed, firstUse };
+}

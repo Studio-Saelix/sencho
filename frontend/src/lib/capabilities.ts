@@ -80,6 +80,8 @@ export const CAPABILITIES = [
   // A node that requires a signed-in user session for node-local settings
   // writes, users, maintenance mutations, diagnostics and environment.
   'operator-sessions-v1',
+  // A node that verifies hub-delegated operator assertions from a pinned key.
+  'operator-assertion-v1',
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];

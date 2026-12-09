@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { DatabaseService } from '../services/DatabaseService';
 import { authMiddleware } from '../middleware/auth';
-import { requirePaid, requireUserSession } from '../middleware/tierGates';
+import { requirePaid, requireUserSession, requireLocalUserSession } from '../middleware/tierGates';
 import { requirePermission, checkPermission, type PermissionAction } from '../middleware/permissions';
 import { formatSettingNumber, parseStrictSettingNumber, type StrictSettingNumberOptions } from '../helpers/strictSettingNumber';
 
@@ -101,6 +101,14 @@ function requireSettingsWritePermission(req: Request, res: Response, keys: strin
 // must not be able to set it. Checked after the permission bucket.
 const PAID_ONLY_SETTING_KEYS = new Set(['audit_retention_days']);
 
+/**
+ * Settings that change how this instance authenticates people. They are
+ * "person on this instance" in the operator call-site classification: a hub
+ * operator on a proxy node cannot change them without a local session, and a
+ * Pilot has no local account, so the write is refused there by design.
+ */
+const AUTHENTICATION_SETTING_KEYS = new Set(['session_sliding_refresh']);
+
 // One shape for every numeric setting, so a new key cannot fall back to
 // z.coerce.number() and reintroduce the coercion it allows. The parser takes
 // only a JSON number or a plain decimal string, and stores plain decimal text
@@ -178,6 +186,10 @@ settingsRouter.post('/', authMiddleware, async (req: Request, res: Response): Pr
     }
     if (!requireSettingsWritePermission(req, res, [key])) return;
     if (PAID_ONLY_SETTING_KEYS.has(key) && !requirePaid(req, res)) return;
+    // A setting that changes authentication belongs to the instance: on a proxy
+    // node a hub operator cannot write it without a local session, and a Pilot
+    // has none. The UI says so rather than letting the write reach a 403.
+    if (AUTHENTICATION_SETTING_KEYS.has(key) && !requireLocalUserSession(req, res)) return;
     if (value === undefined || value === null) {
       res.status(400).json({ error: 'Setting value is required' });
       return;
@@ -236,6 +248,10 @@ settingsRouter.patch('/', authMiddleware, async (req: Request, res: Response): P
     const keys = Object.keys(parsed.data);
     if (!requireSettingsWritePermission(req, res, keys)) return;
     if (keys.some(k => PAID_ONLY_SETTING_KEYS.has(k)) && !requirePaid(req, res)) return;
+    // Same rule as the single-key path: an authentication-changing setting is a
+    // local-administrator action, so a hub operator cannot smuggle it through a
+    // bulk write beside maintenance keys.
+    if (keys.some(k => AUTHENTICATION_SETTING_KEYS.has(k)) && !requireLocalUserSession(req, res)) return;
     const db = DatabaseService.getInstance();
     const updateMany = db.getDb().transaction((entries: [string, string][]) => {
       for (const [k, v] of entries) {

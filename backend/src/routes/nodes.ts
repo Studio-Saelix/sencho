@@ -3,14 +3,14 @@ import path from 'path';
 import { authMiddleware } from '../middleware/auth';
 import { requirePermission } from '../middleware/permissions';
 import { rejectApiTokenScope } from '../middleware/apiTokenScope';
-import { requireAdmin, requireLocalUserSession, requireUserSession } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { enrollmentLimiter } from '../middleware/rateLimiters';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { DatabaseService } from '../services/DatabaseService';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { CacheService } from '../services/CacheService';
 import { REMOTE_META_NAMESPACE, invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
-import { getActiveCapabilities, getSenchoVersion, type RemoteMeta } from '../services/CapabilityRegistry';
+import { getActiveCapabilities, getSenchoVersion, probeRemoteMeta, type RemoteMeta } from '../services/CapabilityRegistry';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { PilotCloseCode } from '../pilot/protocol';
 import { readPilotCredential } from '../services/PilotCredentialState';
@@ -39,6 +39,16 @@ import { isSealedSecretError } from '../services/sealedSecrets/errors';
 import { nodeCredentialProblem, isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 
 const NODE_SCOPE_MESSAGE = 'API tokens cannot manage nodes.';
+
+/**
+ * Registration-time installation-identity probes, cached briefly per URL and
+ * credential. A user who submits the form twice while a host is unreachable
+ * pays the probe timeout once, and a test file that creates many nodes against
+ * one address does not multiply it. A failure is cached as "no identity"; the
+ * node is still added, unbound, and minting refuses until it binds.
+ */
+const REGISTRATION_PROBE_TTL_MS = 30_000;
+const registrationProbeCache = new Map<string, { at: number; identity: string | null }>();
 /**
  * Node names become directory segments in the snapshot archive a node's files
  * are stored under, so a name the tar format cannot store would make every
@@ -351,7 +361,7 @@ nodesRouter.get('/:id', async (req: Request, res: Response) => {
 
 nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   if (!requirePermission(req, res, 'node:manage')) return;
   try {
     const { name, type, compose_dir, is_default, api_url, api_token, mode } = req.body;
@@ -397,6 +407,38 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
       }
     }
 
+    // For a proxy node there is no tunnel, so its installation identity comes
+    // at registration: the hub reads it from the node's own meta after
+    // validating its URL and credential, and stores it on the node row. A second
+    // node reporting an identity already bound is a restored or cloned node and
+    // is refused. An unreachable node is still added, unbound; minting then
+    // refuses because there is no audience.
+    let operatorInstallationId: string | null = null;
+    if (type === 'remote' && resolvedMode === 'proxy' && api_url) {
+      const cacheKey = `${api_url}\u0000${api_token || ''}`;
+      const cached = registrationProbeCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < REGISTRATION_PROBE_TTL_MS) {
+        operatorInstallationId = cached.identity;
+      } else {
+        const probe = await probeRemoteMeta(api_url, api_token || '', false, undefined, 2000);
+        if (probe.kind === 'ok') {
+          operatorInstallationId = probe.meta.operatorInstallationId ?? null;
+        } else if (isDebugEnabled()) {
+          console.log('[Nodes:diag] Node registration could not read an installation identity:', probe.kind);
+        }
+        registrationProbeCache.set(cacheKey, { at: Date.now(), identity: operatorInstallationId });
+      }
+      if (operatorInstallationId) {
+        const holder = DatabaseService.getInstance().getNodeByOperatorInstallationId(operatorInstallationId);
+        if (holder) {
+          return res.status(409).json({
+            error: 'Another node already reports this installation identity. A restored or cloned node cannot be registered twice.',
+            code: 'NODE_IDENTITY_CONFLICT',
+          });
+        }
+      }
+    }
+
     const id = DatabaseService.getInstance().addNode({
       name,
       type,
@@ -409,6 +451,17 @@ nodesRouter.post('/', enrollmentLimiter, async (req: Request, res: Response) => 
 
     NodeRegistry.getInstance().notifyNodeAdded(id);
     console.log(`[Nodes] Created ${type} node "${sanitizeForLog(name)}" (id=${id}, mode=${resolvedMode})`);
+    if (operatorInstallationId) {
+      const binding = DatabaseService.getInstance().bindNodeOperatorIdentity(id, operatorInstallationId);
+      if (!binding.ok) {
+        // A race between the check above and this insert: the unique index won.
+        DatabaseService.getInstance().deleteNode(id);
+        return res.status(409).json({
+          error: 'Another node already reports this installation identity.',
+          code: 'NODE_IDENTITY_CONFLICT',
+        });
+      }
+    }
 
     // Backfill replicated security state on the new remote so an operator who
     // adds a node mid-life does not have to wait for the next policy edit
@@ -545,7 +598,7 @@ nodesRouter.post('/:id/pilot/migrate/arm', (req: Request, res: Response) => {
 
 nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdStr = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdStr)) return;
   try {
@@ -570,7 +623,7 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
 
 nodesRouter.put('/:id', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeId = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeId)) return;
   try {
@@ -709,7 +762,7 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
 
 nodesRouter.delete('/:id', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   try {
@@ -755,7 +808,7 @@ nodesRouter.delete('/:id', async (req: Request, res: Response) => {
 
 nodesRouter.post('/:id/cordon', (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   if (!/^[1-9]\d*$/.test(nodeIdParam)) {
@@ -802,7 +855,7 @@ nodesRouter.post('/:id/cordon', (req: Request, res: Response) => {
 
 nodesRouter.post('/:id/uncordon', (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   if (!/^[1-9]\d*$/.test(nodeIdParam)) {
@@ -869,7 +922,7 @@ function sealingKeyView(report: SealingKeyReport) {
  */
 nodesRouter.get('/:id/sealing-key', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   const id = parseNodeIdParam(nodeIdParam, res);
@@ -900,7 +953,7 @@ nodesRouter.get('/:id/sealing-key', async (req: Request, res: Response) => {
  */
 nodesRouter.post('/:id/sealing-key/confirm', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   if (req.machineAuthScope) {
     res.status(403).json({ error: 'Only a signed-in Admin can confirm a sealing key.' });
     return;
@@ -937,7 +990,7 @@ nodesRouter.post('/:id/sealing-key/confirm', async (req: Request, res: Response)
  */
 nodesRouter.delete('/:id/sealing-key', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   try {
@@ -983,7 +1036,7 @@ nodesRouter.delete('/:id/sealing-key', async (req: Request, res: Response) => {
  */
 nodesRouter.post('/:id/fleet-sync/reset-anchor', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   // Also requireAdmin so reset stays symmetric with GET /api/fleet/sync-status.
@@ -1055,7 +1108,7 @@ nodesRouter.post('/:id/fleet-sync/reset-anchor', async (req: Request, res: Respo
 
 nodesRouter.post('/:id/test', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
-  if (!requireUserSession(req, res)) return;
+  if (!requireLocalUserSession(req, res)) return;
   const nodeIdParam = req.params.id as string;
   if (!requirePermission(req, res, 'node:manage', 'node', nodeIdParam)) return;
   try {

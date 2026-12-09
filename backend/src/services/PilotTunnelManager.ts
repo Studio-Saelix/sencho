@@ -5,6 +5,7 @@ import { DatabaseService } from './DatabaseService';
 import { PilotCloseCode } from '../pilot/protocol';
 import { isDebugEnabled } from '../utils/debug';
 import { PilotMetrics } from './PilotMetrics';
+import { buildOperatorKeyringFrame } from './operatorAssertion/distribution';
 
 /**
  * Soft warning threshold: a single instance handling more than this many
@@ -187,6 +188,26 @@ export class PilotTunnelManager extends EventEmitter {
             console.log('[PilotMgr:diag] Tunnel registered:', { nodeId, active: this.bridges.size });
         }
         this.emit('tunnel-up', nodeId);
+    }
+
+    /**
+     * Push the current hub operator keyring to every connected Pilot.
+     *
+     * Used after a rotation. Each bridge carries the frame to its agent, which
+     * verifies it against the key it already trusts before installing it. A node
+     * that is not connected receives it on its next connect.
+     */
+    public broadcastOperatorKeyring(): void {
+        let frame: ReturnType<typeof buildOperatorKeyringFrame>;
+        try {
+            frame = buildOperatorKeyringFrame();
+        } catch (error) {
+            console.warn('[Pilot] Could not build the operator keyring frame:', error instanceof Error ? error.message : 'unknown');
+            return;
+        }
+        for (const bridge of this.bridges.values()) {
+            bridge.sendControl(frame);
+        }
     }
 
     /** Whether the active pilot tunnel was established over confidential transport. */

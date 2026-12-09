@@ -78,6 +78,7 @@ describe('NodeRegistry.fetchMetaForNode', () => {
       imagePinKind: null,
       updateBlocked: false, imageChannel: null,
       selfUpdateUnavailable: null,
+      operatorInstallationId: null,
     });
     expect(axiosSpy).not.toHaveBeenCalled();
     db.deleteNode(nodeId);

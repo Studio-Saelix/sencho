@@ -71,6 +71,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { redactSensitiveText } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
+import { hopPath } from './hopPath';
 import { isDebugEnabled } from '../utils/debug';
 import { SENCHO_LABEL_POLICY_CAPABILITY, SENCHO_UPDATE_LABEL } from '../helpers/senchoLabels';
 import { logDebugTiming, templatizeHydrationPath } from '../utils/requestTiming';
@@ -106,6 +107,15 @@ import { classifyRegistryDeliveryOp } from '../helpers/registryOpClassifier';
 import { preflightRecoveryRequest } from '../services/recovery/remoteSupport';
 import type { PointReadKind, RestoreMode, RestoreScope, StorageKind } from '../services/recovery/types';
 import { augmentRemoteProxyWithRegistryDelivery, evaluateRegistryDeliveryProxyGate } from '../helpers/registryDeliveryProxy';
+import {
+  evaluateMintPredicate,
+  hopBodyRule,
+  hopForwardedUrl,
+  mintOperatorAssertion,
+  prepareOperatorAssertionHop,
+} from '../services/operatorAssertion/mint';
+import { OPERATOR_ASSERTION_BODY_LIMIT_BYTES } from '../services/operatorAssertion/binding';
+import { OPERATOR_ASSERTION_HEADER } from '../services/operatorAssertion/types';
 
 /**
  * Per-request hop timing for the critical hydration GETs, kept off the Request
@@ -308,6 +318,20 @@ function releaseInteractiveReadDeadline(req: Request): void {
  */
 function prepareHopHeaders(req: Request): void {
   const headers = req.headers;
+
+  // Mint before any header is replaced: the predicate must judge the request as
+  // it arrived, including a relayed-call marker. The token is set at the end of
+  // this function, after the strip-then-set pass, so a caller-supplied assertion
+  // can never survive beside the one this hop signs.
+  const mintedAssertion = req.proxyOperatorAssertion === true && evaluateMintPredicate(req).ok
+    ? mintOperatorAssertion(req, {
+        method: req.method,
+        forwardedUrl: hopForwardedUrl(req),
+        bodyRule: hopBodyRule(req),
+        rawBody: req.rawBody,
+      })
+    : null;
+
   // Read the caller's negotiation and what this instance validated before the
   // headers they come from are replaced.
   const acceptsUnknownHostUsage = requestAcceptsUnknownHostUsage(req);
@@ -427,6 +451,12 @@ function prepareHopHeaders(req: Request): void {
   if (req.gitopsIdentity !== undefined) {
     stripConditionalRequestHeaders({ removeHeader: (name) => { delete headers[name]; } });
   }
+  // The operator assertion is owned by this hop. Strip any inbound value first,
+  // then set the one this hub minted, the same rule as every other header above.
+  delete headers[OPERATOR_ASSERTION_HEADER];
+  if (mintedAssertion) {
+    headers[OPERATOR_ASSERTION_HEADER] = mintedAssertion.token;
+  }
 }
 
 /**
@@ -438,34 +468,6 @@ function hopTarget(apiUrl: string): string {
   const url = new URL(apiUrl);
   url.search = '';
   return url.toString().replace(/\/$/, '');
-}
-
-/**
- * The path and query this hop requests. `path` is the mount-relative URL, since
- * `app.use('/api/', ...)` strips the prefix the remote needs back.
- */
-function hopPath(path: string, req: Request): string {
-  const requested = `/api${path}`;
-  const [pathname, ...rest] = requested.split('?');
-  // The identity hop already decided this query, including whether the remote is
-  // being asked to filter to its own node. Apply it whole so the generic strip
-  // below cannot undo that decision.
-  if (req.gitopsIdentity !== undefined) {
-    return pathname + (req.gitopsIdentity.query ? `?${req.gitopsIdentity.query}` : '');
-  }
-  // A configured node URL may carry a query of its own, which comes first.
-  const configured = req.proxyTarget ? new URL(req.proxyTarget.apiUrl).search.slice(1) : '';
-  const qs = [configured, rest.join('?')].filter(Boolean).join('&');
-  if (!qs.includes('nodeId=')) return configured ? `${pathname}?${qs}` : requested;
-  // The remote has no record of this instance's node ids and must treat the
-  // request as local. This affects endpoints like EventSource
-  // /api/containers/:id/logs that pass nodeId as a query param.
-  const params = new URLSearchParams(qs);
-  params.delete('nodeId');
-  // Hub-synthesized only; a caller must never smuggle one to a remote.
-  params.delete('gitopsLocalTarget');
-  const newQs = params.toString();
-  return pathname + (newQs ? `?${newQs}` : '');
 }
 
 /**
@@ -1449,6 +1451,35 @@ export function createRemoteProxyMiddleware(): RequestHandler {
       }
 
       req.proxyTarget = target;
+      // Hub-delegated operator authorization. The support probe is the
+      // mixed-fleet rule; the body buffer happens before dispatch so the hash is
+      // over the exact bytes the hop sends. A hop that is not eligible, or a node
+      // without the capability, continues under the existing model unchanged.
+      if (!await prepareOperatorAssertionHop(req, res, node, target)) return;
+      if (req.proxyOperatorAssertion && hopBodyRule(req) === 'sha256' && !req.rawBody) {
+        if (hasNonIdentityContentEncoding(req)) {
+          await drainRequestBody(req);
+          res.status(415).json({
+            error: 'Compressed request bodies are not supported for operator-authorized writes',
+            code: 'encoding_unsupported',
+          });
+          return;
+        }
+        const buffered = await bufferProxyJsonBody(req, res, OPERATOR_ASSERTION_BODY_LIMIT_BYTES, {
+          logPrefix: '[remoteNodeProxy] operator assertion',
+          encodingError: 'Compressed request bodies are not supported for operator-authorized writes',
+          tooLargeError: 'Request body too large for operator authorization',
+        });
+        if (!buffered) return;
+        req.rawBody = buffered;
+      }
+      if (req.proxyOperatorAssertion && req.rawBody && req.rawBody.length > OPERATOR_ASSERTION_BODY_LIMIT_BYTES) {
+        // A gate earlier in this chain may already have buffered a larger body.
+        // Hashing it would mint an assertion the node must refuse, so refuse here
+        // with the same 413 the cap produces.
+        res.status(413).json({ error: 'Request body too large for operator authorization', code: 'entity_too_large' });
+        return;
+      }
       // The node answers about itself, so it can only report the node the
       // caller selected if this hub names it. Set after every gate so a
       // refused request never carries an identity claim.

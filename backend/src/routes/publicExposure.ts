@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { requireAdmin, requireUserSession } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { requirePermission } from '../middleware/permissions';
 import { auditActorUsername } from '../helpers/auditActor';
 import { errorMessageForLog } from '../utils/safeLog';
@@ -43,7 +43,9 @@ const zoneSchema = z.object({
 });
 
 function guard(req: Request, res: Response): boolean {
-  if (!requireUserSession(req, res)) return false;
+  // The Cloudflare account and its zones are this instance's own provider
+  // credential, not a node-delegated resource.
+  if (!requireLocalUserSession(req, res)) return false;
   return requireAdmin(req, res);
 }
 

@@ -379,6 +379,11 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
         this.sendJson({ t: 'tcp_close', s: streamId });
     }
 
+    /** Send a control frame the primary originates after registration (key rotation). */
+    public sendControl(frame: Parameters<typeof encodeJsonFrame>[0]): void {
+        this.sendJson(frame);
+    }
+
     public close(code = 1000, reason = 'closed by primary'): void {
         if (this.closed) return;
         this.closed = true;
