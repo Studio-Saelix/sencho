@@ -46,6 +46,9 @@ interface MigrationReading {
     failedAt: number | null;
     failureReason: string | null;
     raceSignal: string | null;
+    lateVerifiedAt: number | null;
+    lateVerifiedPeer: string | null;
+    lateVerifiedAgentVersion: string | null;
     canArm: boolean;
     armBlockedReason: string | null;
     events: MigrationEvent[];
@@ -385,6 +388,14 @@ export function PilotAssistedMigrationDialog({
                         {status?.migration.raceSignal && (
                             <p className="text-destructive">
                                 A replacement event was recorded between acceptance and verification. Treat this as a race signal.
+                            </p>
+                        )}
+                        {status?.migration.lateVerifiedAt && (
+                            <p className="text-xs text-muted-foreground">
+                                The new credential was exercised on a reconnect after the window closed; the migration record
+                                remains failed.
+                                {status.migration.lateVerifiedPeer ? ` Peer ${status.migration.lateVerifiedPeer}.` : ''}
+                                {status.migration.lateVerifiedAgentVersion ? ` Agent ${status.migration.lateVerifiedAgentVersion}.` : ''}
                             </p>
                         )}
                         <Button variant="outline" size="sm" onClick={() => nodeId != null && onRouteToWorkflowB(nodeId)}>

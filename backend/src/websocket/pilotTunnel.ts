@@ -15,6 +15,7 @@ import {
   claimLegacyHandshake,
   enforceExpiredPilotMigrations,
   noteMigrationCredentialSent,
+  noteMigrationDeliveryFailed,
   noteMigrationVerified,
   noteUnverifiableLegacyCredential,
 } from '../services/PilotMigrationService';
@@ -232,6 +233,7 @@ export async function handlePilotTunnel(
         return;
       }
     } catch {
+      if (migrationDelivery) noteMigrationDeliveryFailed(decoded.nodeId!);
       try { ws.close(1011, 'hello failed'); } catch { /* ignore */ }
       return;
     }

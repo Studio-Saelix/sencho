@@ -42,6 +42,14 @@ export const PILOT_MIGRATION_IAT_TOLERANCE_MS = 5 * 60 * 1000;
 const NEW_CREDENTIAL_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const GENERATION_PREFIX_LENGTH = 8;
 
+/**
+ * A retrying holder can present a legacy credential repeatedly. The first
+ * refusal is recorded; further attempts for the same node are folded into it
+ * for a minute so neither the event table nor the audit log grows without
+ * bound.
+ */
+const REFUSAL_RECORD_COOLDOWN_MS = 60_000;
+
 /** Refusals of an armed-node legacy handshake. Public strings, no token or hint. */
 export type PilotMigrationRefusal =
     | 'not_armed'
@@ -91,6 +99,10 @@ export interface PilotMigrationReading {
     failedAt: number | null;
     failureReason: string | null;
     raceSignal: string | null;
+    /** A reconnect with the minted credential after the window failed, if it happened. */
+    lateVerifiedAt: number | null;
+    lateVerifiedPeer: string | null;
+    lateVerifiedAgentVersion: string | null;
     /** True only when a new row can be opened: legacy source, no row, no proof of a change. */
     canArm: boolean;
     /** Why arming is refused, or null when it is allowed. */
@@ -152,8 +164,6 @@ function recordEvent(input: {
     agentVersion?: string | null;
     detail?: string | null;
     audit?: boolean;
-    method?: string;
-    path?: string;
 }): void {
     const db = DatabaseService.getInstance();
     try {
@@ -187,8 +197,8 @@ function recordEvent(input: {
         db.insertAuditLog({
             timestamp: input.now,
             username: input.actor,
-            method: input.method ?? 'MIGRATE',
-            path: input.path ?? '/api/pilot/tunnel',
+            method: 'MIGRATE',
+            path: '/api/pilot/tunnel',
             status_code: 200,
             node_id: input.nodeId,
             ip_address: input.peerAddress ?? '',
@@ -197,6 +207,28 @@ function recordEvent(input: {
     } catch (error) {
         console.warn('[PilotMigration] Audit write failed:', sanitizeForLog(error instanceof Error ? error.message : 'unknown'));
     }
+}
+
+/** Record a refused legacy attempt at most once per cooldown for each node. */
+function recordRefusalBounded(input: {
+    nodeId: number;
+    now: number;
+    peerAddress: string | null;
+    agentVersion: string | null;
+    detail: string;
+}): void {
+    const db = DatabaseService.getInstance();
+    const last = db.lastPilotMigrationRefusedAt(input.nodeId);
+    if (last != null && input.now - last < REFUSAL_RECORD_COOLDOWN_MS) return;
+    recordEvent({
+        nodeId: input.nodeId,
+        now: input.now,
+        actor: 'pilot-agent',
+        action: 'refused',
+        peerAddress: input.peerAddress,
+        agentVersion: input.agentVersion,
+        detail: input.detail,
+    });
 }
 
 function failMigration(nodeId: number, now: number, reason: PilotMigrationFailureReason, actor = 'system', raceSignal?: string): boolean {
@@ -266,15 +298,42 @@ function armBlockedReason(
     if (!enrollment || enrollment.used_at == null) {
         return 'This node has no used enrollment row, so there is no legacy credential to migrate.';
     }
-    if (node.pilot_credential_verified_at && node.pilot_credential_generation === enrollment.token_hash) {
-        return 'This node already reconnected with a current credential.';
-    }
     if (existing) {
         if (existing.state === 'verified') return 'This node has already completed assisted migration.';
         if (existing.state === 'failed') return 'This migration failed. It cannot re-arm; use workflow B.';
         return 'A migration window is already open for this node.';
     }
+    // A node enrolled after 0.98.6 that consumed the enrollment but never
+    // completed a connection is pending, not legacy. A verified current
+    // credential, or a re-enrollment already asked for, is likewise not a
+    // legacy target; arming one would only leave a permanent failed row.
+    if (node.pilot_last_seen == null) {
+        return 'This node has not completed a Pilot connection, so it has no legacy credential to migrate.';
+    }
+    if (node.pilot_credential_verified_at) {
+        return 'This node already verified a current credential, so it is not a legacy target.';
+    }
+    if (node.pilot_reenrollment_requested_at) {
+        return 'A re-enrollment is already in progress for this node, so it is not a legacy target.';
+    }
     return null;
+}
+
+/** The machine-readable companion to armBlockedReason, in the same order. */
+function armBlockedCode(
+    node: Node,
+    enrollment: PilotEnrollment | undefined,
+    existing: PilotMigrationRow | undefined,
+): string {
+    if (!isPilotNode(node)) return 'NOT_A_PILOT_NODE';
+    if (!enrollment || enrollment.used_at == null) return 'NOT_A_LEGACY_CREDENTIAL';
+    if (existing?.state === 'failed') return 'MIGRATION_FAILED_NO_REARM';
+    if (existing?.state === 'verified') return 'MIGRATION_ALREADY_VERIFIED';
+    if (existing) return 'MIGRATION_ALREADY_ARMED';
+    if (node.pilot_last_seen == null || node.pilot_credential_verified_at || node.pilot_reenrollment_requested_at) {
+        return 'NOT_A_LEGACY_TARGET';
+    }
+    return 'MIGRATION_NOT_AVAILABLE';
 }
 
 /** Read the stored state for a node, enforcing expiry first. */
@@ -305,6 +364,9 @@ export function readPilotMigration(node: Node, now: number = Date.now()): PilotM
         failedAt: row?.failed_at ?? null,
         failureReason: row?.failure_reason ?? null,
         raceSignal: row?.race_signal ?? null,
+        lateVerifiedAt: row?.late_verified_at ?? null,
+        lateVerifiedPeer: row?.late_verified_peer ?? null,
+        lateVerifiedAgentVersion: row?.late_verified_agent_version ?? null,
         canArm: blocked == null,
         armBlockedReason: blocked,
         events,
@@ -331,18 +393,7 @@ export function armPilotMigration(input: ArmPilotMigrationInput): ArmPilotMigrat
     const existing = db.getPilotMigration(node.id);
     const blocked = armBlockedReason(node, enrollment, existing);
     if (blocked) {
-        const code = !isPilotNode(node)
-            ? 'NOT_A_PILOT_NODE'
-            : !enrollment || enrollment.used_at == null
-                ? 'NOT_A_LEGACY_CREDENTIAL'
-                : existing?.state === 'failed'
-                    ? 'MIGRATION_FAILED_NO_REARM'
-                    : existing?.state === 'verified'
-                        ? 'MIGRATION_ALREADY_VERIFIED'
-                        : existing
-                            ? 'MIGRATION_ALREADY_ARMED'
-                            : 'MIGRATION_NOT_AVAILABLE';
-        return { ok: false, status: 409, code, error: blocked };
+        return { ok: false, status: 409, code: armBlockedCode(node, enrollment, existing), error: blocked };
     }
 
     if (!input.hostNotCompromised || !input.recoveryPath || !input.dataDirWritable) {
@@ -449,8 +500,9 @@ export function armPilotMigration(input: ArmPilotMigrationInput): ArmPilotMigrat
         action: 'arm',
         peerAddress: input.ip || null,
         detail: `window=${windowSeconds}s attestation=${attestation}`.slice(0, 1000),
-        method: 'POST',
-        path: '/api/nodes/pilot/migrate/arm',
+        // The request audit middleware already writes the operator action; the
+        // migration event carries the attestation and window once.
+        audit: false,
     });
     return { ok: true, reading: readPilotMigration(node, now) };
 }
@@ -476,18 +528,25 @@ export function claimLegacyHandshake(input: {
     const row = db.getPilotMigration(input.nodeId);
     if (!row) return { ok: false, reason: 'not_armed' };
     if (row.state === 'verified' || row.state === 'accepted') {
-        recordEvent({
+        recordRefusalBounded({
             nodeId: input.nodeId,
             now,
-            actor: 'pilot-agent',
-            action: 'refused',
             peerAddress: input.peerAddress,
             agentVersion: input.agentVersion,
             detail: 'a legacy credential was presented after the one accepted handshake',
         });
         return { ok: false, reason: 'already_consumed' };
     }
-    if (row.state === 'failed') return { ok: false, reason: 'failed' };
+    if (row.state === 'failed') {
+        recordRefusalBounded({
+            nodeId: input.nodeId,
+            now,
+            peerAddress: input.peerAddress,
+            agentVersion: input.agentVersion,
+            detail: 'a legacy credential was presented after the migration failed',
+        });
+        return { ok: false, reason: 'failed' };
+    }
     if (row.expires_at <= now) {
         failMigration(input.nodeId, now, 'expired', 'system');
         return { ok: false, reason: 'expired' };
@@ -500,11 +559,9 @@ export function claimLegacyHandshake(input: {
 
     const iatMs = typeof input.iat === 'number' ? input.iat * 1000 : null;
     if (iatMs == null || Math.abs(iatMs - enrollment.used_at) > PILOT_MIGRATION_IAT_TOLERANCE_MS) {
-        recordEvent({
+        recordRefusalBounded({
             nodeId: input.nodeId,
             now,
-            actor: 'pilot-agent',
-            action: 'refused',
             peerAddress: input.peerAddress,
             agentVersion: input.agentVersion,
             detail: 'legacy token iat did not match the enrollment used_at',
@@ -584,6 +641,18 @@ export function noteMigrationCredentialSent(input: {
 }
 
 /**
+ * The socket failed while the new credential was being delivered. The window
+ * cannot produce a verified reconnect, so fail it now rather than leaving an
+ * accepted row that only becomes a timeout later.
+ */
+export function noteMigrationDeliveryFailed(nodeId: number, now: number = Date.now()): void {
+    const db = DatabaseService.getInstance();
+    const row = db.getPilotMigration(nodeId);
+    if (!row || row.state !== 'accepted') return;
+    failMigration(nodeId, now, 'delivery_failed', 'system');
+}
+
+/**
  * A reconnect with a current-shape credential. Only an accepted row whose
  * minted generation matches becomes `verified`; a different generation is a
  * source replacement during the window and fails the migration visibly.
@@ -599,7 +668,31 @@ export function noteMigrationVerified(input: {
     const now = input.now ?? Date.now();
     const row = db.getPilotMigration(input.nodeId);
     if (!row) return 'none';
-    if (row.state === 'verified' || row.state === 'failed') return row.state;
+    if (row.state === 'verified') return 'verified';
+    if (row.state === 'failed') {
+        // The window is terminal, but a later reconnect with the credential
+        // this migration minted is real evidence. Keep the row failed and
+        // record the late exercise once so the credential and the migration
+        // record do not disagree silently.
+        if (row.new_generation && row.new_generation === input.generation
+            && db.markPilotMigrationLateVerified(input.nodeId, {
+                now,
+                peer: input.peerAddress,
+                agentVersion: input.agentVersion,
+            })) {
+            recordEvent({
+                nodeId: input.nodeId,
+                now,
+                actor: 'pilot-agent',
+                action: 'verify',
+                generationPrefix: prefix(input.generation),
+                peerAddress: input.peerAddress,
+                agentVersion: input.agentVersion,
+                detail: 'new credential exercised on a reconnect after the window failed; the migration stays failed',
+            });
+        }
+        return 'failed';
+    }
 
     if (row.state === 'armed') {
         if (row.source_generation !== input.generation) {

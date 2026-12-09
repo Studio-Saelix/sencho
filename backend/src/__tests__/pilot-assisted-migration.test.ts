@@ -177,6 +177,7 @@ async function migration(nodeId: number) {
         failureReason: string | null;
         raceSignal: string | null;
         newGenerationPrefix: string | null;
+        lateVerifiedAt: number | null;
         events: Array<{ action: string; actor: string; detail: string | null; legacyFingerprintPrefix: string | null }>;
     };
 }
@@ -202,7 +203,17 @@ describe('assisted legacy migration (workflow A)', () => {
         expect(afterSend.events.map(event => event.action)).toEqual(expect.arrayContaining(['arm', 'accept', 'send']));
 
         // A second legacy credential is refused while the first is accepted.
-        expect((await legacyHandshake(node.legacyToken)).status).toBe(401);
+        // Repeating it must not grow the event or audit table without bound:
+        // three attempts inside the cooldown record one refusal.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            expect((await legacyHandshake(node.legacyToken)).status).toBe(401);
+        }
+        const db = DatabaseService.getInstance();
+        const refusedEvents = db.listPilotMigrationEvents(node.id).filter(event => event.action === 'refused');
+        expect(refusedEvents).toHaveLength(1);
+        const refusedAudit = db.getAuditLogs({ search: 'action=refused', limit: 100 }).entries
+            .filter(entry => entry.node_id === node.id);
+        expect(refusedAudit).toHaveLength(1);
 
         const ws = await openTunnel(accepted.ackToken!);
         await waitForTunnel(node.id);
@@ -261,7 +272,9 @@ describe('assisted legacy migration (workflow A)', () => {
     it('marks a window failed when the agent never reconnects', async () => {
         const node = await createLegacyNode();
         expect((await arm(node.id)).status).toBe(200);
-        expect((await legacyHandshake(node.legacyToken)).status).toBe(101);
+        const accepted = await legacyHandshake(node.legacyToken);
+        expect(accepted.status).toBe(101);
+        expect(accepted.ackToken).toBeTruthy();
         expect((await migration(node.id)).state).toBe('accepted');
 
         const db = DatabaseService.getInstance();
@@ -272,6 +285,17 @@ describe('assisted legacy migration (workflow A)', () => {
         const failed = await migration(node.id);
         expect(failed.state).toBe('failed');
         expect(failed.failureReason).toBe('timeout');
+
+        // The window is terminal, but a reconnect with the credential it
+        // minted is real evidence and must not be silent. The record stays
+        // failed and shows the late exercise.
+        const ws = await openTunnel(accepted.ackToken!);
+        await waitForTunnel(node.id);
+        const late = await migration(node.id);
+        expect(late.state).toBe('failed');
+        expect(late.lateVerifiedAt).toBeTruthy();
+        expect(late.events.some(event => event.action === 'verify' && /after the window failed/.test(event.detail ?? ''))).toBe(true);
+        ws.close();
     });
 
     it('enforces the per-node attestation, writable-data and window rules server-side', async () => {
@@ -359,6 +383,18 @@ describe('assisted legacy migration (workflow A)', () => {
         } finally {
             db.updateGlobalSetting('auth_jwt_secret', TEST_JWT_SECRET);
         }
+    });
+
+    it('refuses a node that consumed its enrollment but never completed a Pilot connection', async () => {
+        const node = await createPilot();
+        await consumeEnrollment(node.enrollmentToken);
+        // The enrollment is used, but no completed Pilot connection was ever
+        // recorded. This node is pending, not a legacy target.
+        DatabaseService.getInstance().updateNode(node.id, { pilot_last_seen: null });
+        const res = await arm(node.id);
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe('NOT_A_LEGACY_TARGET');
+        expect(DatabaseService.getInstance().getPilotMigration(node.id)).toBeUndefined();
     });
 
     it('has no bulk or automatic path', async () => {

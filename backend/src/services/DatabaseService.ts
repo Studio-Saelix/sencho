@@ -654,6 +654,10 @@ export interface PilotMigrationRow {
     failed_at: number | null;
     failure_reason: string | null;
     race_signal: string | null;
+    /** A reconnect with the minted credential after the window had already failed. */
+    late_verified_at: number | null;
+    late_verified_peer: string | null;
+    late_verified_agent_version: string | null;
     updated_at: number;
 }
 
@@ -2137,6 +2141,9 @@ export class DatabaseService {
         failed_at INTEGER,
         failure_reason TEXT,
         race_signal TEXT,
+        late_verified_at INTEGER,
+        late_verified_peer TEXT,
+        late_verified_agent_version TEXT,
         updated_at INTEGER NOT NULL,
         FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
       );
@@ -3135,6 +3142,11 @@ export class DatabaseService {
         // and the legacy credential can no longer verify. Null on rows that
         // predate the column: the handshake remains the authority there.
         maybeAddCol('pilot_enrollments', 'secret_fingerprint', 'TEXT');
+        // A credential exercised after its window failed stays visible without
+        // reviving the terminal failed row.
+        maybeAddCol('pilot_migrations', 'late_verified_at', 'INTEGER');
+        maybeAddCol('pilot_migrations', 'late_verified_peer', 'TEXT');
+        maybeAddCol('pilot_migrations', 'late_verified_agent_version', 'TEXT');
 
         // Fleet snapshot per-stack capture warnings (partial-capture surfacing)
         maybeAddCol('fleet_snapshots', 'skipped_stacks', "TEXT NOT NULL DEFAULT '[]'");
@@ -7455,6 +7467,27 @@ stmt.run('gitops_schema_version', '1');
     }
 
     /**
+     * Record a reconnect with the minted credential after the window already
+     * failed. The terminal failed row stays failed; the late exercise is kept
+     * visible beside it and written once.
+     */
+    public markPilotMigrationLateVerified(nodeId: number, input: {
+        now: number;
+        peer: string | null;
+        agentVersion: string | null;
+    }): boolean {
+        const result = this.db.prepare(
+            `UPDATE pilot_migrations SET
+                late_verified_at = ?,
+                late_verified_peer = ?,
+                late_verified_agent_version = ?,
+                updated_at = ?
+             WHERE node_id = ? AND state = 'failed' AND late_verified_at IS NULL`
+        ).run(input.now, input.peer, input.agentVersion, input.now, nodeId);
+        return result.changes === 1;
+    }
+
+    /**
      * Move an armed or accepted row to the terminal failed state. A failed row
      * never returns to armed. `raceSignal` names a replacement that happened
      * while the window was open and is kept beside the failure reason.
@@ -7509,6 +7542,14 @@ stmt.run('gitops_schema_version', '1');
         return this.db.prepare(
             'SELECT * FROM pilot_migration_events WHERE node_id = ? ORDER BY at DESC, id DESC LIMIT ?'
         ).all(nodeId, limit) as PilotMigrationEvent[];
+    }
+
+    /** The newest refused attempt for a node, used to bound the refused-attempt record. */
+    public lastPilotMigrationRefusedAt(nodeId: number): number | null {
+        const row = this.db.prepare(
+            "SELECT MAX(at) AS at FROM pilot_migration_events WHERE node_id = ? AND action = 'refused'"
+        ).get(nodeId) as { at: number | null } | undefined;
+        return row?.at ?? null;
     }
 
 

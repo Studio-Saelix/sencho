@@ -36,6 +36,9 @@ function migration(overrides: Record<string, unknown> = {}) {
         failedAt: null,
         failureReason: null,
         raceSignal: null,
+        lateVerifiedAt: null,
+        lateVerifiedPeer: null,
+        lateVerifiedAgentVersion: null,
         canArm: true,
         armBlockedReason: null,
         events: [],
@@ -142,6 +145,31 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.queryByRole('button', { name: /arm this node/i })).not.toBeInTheDocument();
         await user.click(screen.getByRole('button', { name: /continue with workflow b/i }));
         expect(route).toHaveBeenCalledWith(7);
+    });
+
+    it('shows a late reconnect after a failed window without reviving the row', async () => {
+        mockedFetch.mockImplementation((url: string) => {
+            if (url === '/nodes/7/pilot/migrate') {
+                return Promise.resolve(jsonResponse(200, status({
+                    migration: migration({
+                        state: 'failed',
+                        failureReason: 'timeout',
+                        canArm: false,
+                        armBlockedReason: 'This migration failed. It cannot re-arm; use workflow B.',
+                        lateVerifiedAt: Date.now(),
+                        lateVerifiedPeer: '10.0.0.9',
+                        lateVerifiedAgentVersion: '0.98.5',
+                    }),
+                })));
+            }
+            return Promise.resolve(jsonResponse(404, {}));
+        });
+        render(<PilotAssistedMigrationDialog open onOpenChange={noop} nodeId={7} nodeName="legacy-edge" onChanged={noop} onRouteToWorkflowB={noop} />);
+        await waitFor(() => expect(screen.getAllByText('Failed').length).toBeGreaterThan(0));
+        expect(screen.getByText(/after the window closed/i)).toBeInTheDocument();
+        expect(screen.getByText(/remains failed/i)).toBeInTheDocument();
+        expect(screen.getByText(/10\.0\.0\.9/)).toBeInTheDocument();
+        expect(screen.getByText(/0\.98\.5/)).toBeInTheDocument();
     });
 
     it('reports verified only for a reconnect with the new credential', async () => {
