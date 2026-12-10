@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.98.6](https://github.com/Studio-Saelix/sencho/compare/v0.98.5...v0.98.6) (2026-12-10)
 
 
+### Highlights
+
+<!-- highlights-hash: 7c8298e140fe537c -->
+
+Operator authority can now be delegated to nodes through signed assertions, so administration no longer depends on a single central credential path. Alongside that, the signing secret used for instance identity can be rotated in a supported way, which makes key hygiene practical instead of a manual workaround.
+
+Pilot gained per-node assisted migration of legacy credentials and bulk out-of-band re-enrollment, which should make moving an existing fleet onto the current enrollment model far less tedious. The Pilot loopback bridge is now authenticated and its path is signed, and remote rotation selection is refused.
+
+On the security side, machine credential purposes are now separated and user sessions are required for administration. Session-gated administration is refused for legacy nodes, and volume browsing now enforces admin access and refuses Sencho's own volumes.
+
+Fleet handling is more forgiving during mixed-version rollouts: prune operations fall back to legacy routes for nodes that have not been upgraded, and Pilot recovery and enrollment status reporting are clearer.
+
 ### Added
 
 * **auth:** delegate operator authority to nodes with signed assertions ([#2433](https://github.com/Studio-Saelix/sencho/issues/2433)) ([f80a363](https://github.com/Studio-Saelix/sencho/commit/f80a363903d39d0029e9df96a2dd999a0b398321))
