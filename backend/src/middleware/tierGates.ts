@@ -40,8 +40,12 @@ export const requireAdmin = (req: Request, res: Response): boolean => {
  *
  * A hub operator admitted by a verified assertion is a person, just one who is
  * signed in on the hub rather than on this instance, so the guard accepts that
- * principal by type. It never accepts a bare negative or zero id: the type is
- * set only after signature, audience, lifetime, binding and replay checks pass.
+ * principal by type. A version 2 assertion may instead carry an API token an
+ * administrator explicitly enabled for node administration, so this guard means
+ * "a person or an explicitly enabled token" within the session-gated route set,
+ * never on an instance-local surface. It never accepts a bare negative or zero
+ * id: the type is set only after signature, audience, lifetime, binding, replay
+ * and, for a token, the node's version 2 capability check pass.
  */
 export const requireUserSession = (req: Request, res: Response): boolean => {
   if (req.apiTokenScope || req.machineAuthScope || !req.user) {

@@ -39,6 +39,9 @@ export interface OperatorStackEvidence {
   actions: PermissionAction[];
 }
 
+/** The credential behind an operator authority. Version 1 assertions are always a session. */
+export type OperatorCredential = 'session' | 'api_token';
+
 /** The fixed claim set. Every field is required; verification rejects any other key. */
 export interface OperatorAssertionClaims {
   /** Hub instance id. */
@@ -78,12 +81,22 @@ export interface OperatorAssertionClaims {
   exp: number;
   /** Correlation id, inside the signature so the two audit rows pair provably. */
   corr: string;
+  /**
+   * Version 2 only: how the hop was authorized. Absent on a version 1
+   * assertion, which remains a person session.
+   */
+  cred?: OperatorCredential;
+  /**
+   * Version 2 only: the API token row id as a decimal string, or null for a
+   * session. Absent on a version 1 assertion.
+   */
+  token_id?: string | null;
 }
 
 export type OperatorBodyRule = 'none' | 'sha256' | 'channel';
 
-/** The claim keys, in the order they are serialised. Verification requires exactly this set. */
-export const OPERATOR_CLAIM_KEYS = [
+/** The version 1 claim keys, in the order they are serialised. */
+export const OPERATOR_CLAIM_KEYS_V1 = [
   'iss',
   'kid',
   'aud',
@@ -103,6 +116,20 @@ export const OPERATOR_CLAIM_KEYS = [
   'corr',
 ] as const satisfies readonly (keyof OperatorAssertionClaims)[];
 
+/**
+ * The version 2 claim keys: version 1 plus `cred` and `token_id`. A node that
+ * advertises `operator-assertion-v2` accepts either set; a version 1 node
+ * rejects version 2 because its fixed set check sees the extra keys.
+ */
+export const OPERATOR_CLAIM_KEYS_V2 = [
+  ...OPERATOR_CLAIM_KEYS_V1,
+  'cred',
+  'token_id',
+] as const satisfies readonly (keyof OperatorAssertionClaims)[];
+
+/** The version 1 keys, kept under the original name for existing callers. */
+export const OPERATOR_CLAIM_KEYS = OPERATOR_CLAIM_KEYS_V1;
+
 /** The verified operator identity attached to a request by the node. */
 export interface HubOperatorIdentity {
   /** The hub instance that signed the assertion. */
@@ -116,6 +143,10 @@ export interface HubOperatorIdentity {
   jti: string;
   /** The signed correlation id. */
   correlationId: string;
+  /** How this authority was authorized. Version 1 assertions are always a session. */
+  credential: OperatorCredential;
+  /** The API token row id for a version 2 token assertion; null for a session. */
+  tokenId: number | null;
 }
 
 /** A stored public key pin. */

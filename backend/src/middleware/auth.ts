@@ -160,6 +160,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       touchApiTokenLastUsed(apiToken);
       req.user = principal.subject;
       req.apiTokenScope = apiToken.scope;
+      req.apiTokenId = apiToken.id;
       if (isDebugEnabled()) console.log('[Auth:diag] API token authenticated:', { role: principal.subject.role, userId: principal.subject.userId });
       next();
       return;

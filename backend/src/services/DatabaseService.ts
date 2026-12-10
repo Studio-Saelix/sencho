@@ -29,6 +29,7 @@ import { applyRecoverySchema, type RecoverySchemaOutcome } from './recovery/sche
 import { PLACEMENT_POLICY_REASONS } from './gitops/placementPolicy';
 import type { DismissalMode } from './findingDismissals/types';
 import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
+import { applyApiTokenNodeAdministrationColumn } from './apiTokenNodeAdministration';
 
 export type { SnapshotFileReadResult } from '../helpers/snapshotFileDecrypt';
 export type { RollbackOperationKind } from '../types/rollbackGeneration';
@@ -1129,6 +1130,12 @@ export interface AuditLogEntry {
     operator_hub_instance?: string | null;
     /** The signed correlation id, pairing this row with the hub's. */
     correlation_id?: string | null;
+    /** How a v2 operator assertion was authorized: a session or an enabled token. */
+    operator_credential?: string | null;
+    /** The API token row id that authorized a v2 token assertion. Stable across renames. */
+    operator_token_id?: string | null;
+    /** The token name at the time of the action, recorded on the hub row. */
+    operator_token_name?: string | null;
 }
 
 export interface SecretRow {
@@ -1215,6 +1222,12 @@ export interface ApiToken {
     last_used_at: number | null;
     expires_at: number | null;
     revoked_at: number | null;
+    /**
+     * Explicit administrator grant of node-wide administrative authority within
+     * the session-gated route set. Additive and default off. A NULL value lent by
+     * an older row or a partial migration reads as off; only `1` is on.
+     */
+    node_administration?: number | null;
 }
 
 export interface ScheduledTask {
@@ -1854,6 +1867,7 @@ export class DatabaseService {
         this.migratePublicExposure();
         this.migrateSealedSecrets();
         this.migrateCommunitySupportPromptIdentity();
+        applyApiTokenNodeAdministrationColumn(this.db);
 
         // Reset the cache once at end of constructor in case any migration
         // populated it via getGlobalSettings() and a subsequent migration
@@ -2367,7 +2381,14 @@ export class DatabaseService {
         node_id INTEGER,
         ip_address TEXT NOT NULL DEFAULT '',
         summary TEXT NOT NULL DEFAULT '',
-        acting_as TEXT
+        acting_as TEXT,
+        operator_username TEXT,
+        operator_id TEXT,
+        operator_hub_instance TEXT,
+        correlation_id TEXT,
+        operator_credential TEXT,
+        operator_token_id TEXT,
+        operator_token_name TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp);
@@ -2390,6 +2411,7 @@ export class DatabaseService {
         last_used_at INTEGER,
         expires_at INTEGER,
         revoked_at INTEGER,
+        node_administration INTEGER DEFAULT 0,
         FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
       );
 
@@ -3018,6 +3040,11 @@ export class DatabaseService {
         maybeAddCol('audit_log', 'operator_id', 'TEXT');
         maybeAddCol('audit_log', 'operator_hub_instance', 'TEXT');
         maybeAddCol('audit_log', 'correlation_id', 'TEXT');
+        // v2 operator assertions name the credential kind and the token row id.
+        // The token name is hub-side attribution at the time of the action.
+        maybeAddCol('audit_log', 'operator_credential', 'TEXT');
+        maybeAddCol('audit_log', 'operator_token_id', 'TEXT');
+        maybeAddCol('audit_log', 'operator_token_name', 'TEXT');
         // The last stack-scope health verdict, bound to the generation it
         // judged, so a failed check is reported as failed rather than as
         // "never checked". The CHECK is carried on the ALTER as well as the
@@ -9530,7 +9557,7 @@ stmt.run('gitops_schema_version', '1');
         this.auditLogBuffer = [];
         if (!this.auditLogInsertStmt) {
             this.auditLogInsertStmt = this.db.prepare(
-                'INSERT INTO audit_log (timestamp, username, method, path, status_code, node_id, ip_address, summary, acting_as, operator_username, operator_id, operator_hub_instance, correlation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'INSERT INTO audit_log (timestamp, username, method, path, status_code, node_id, ip_address, summary, acting_as, operator_username, operator_id, operator_hub_instance, correlation_id, operator_credential, operator_token_id, operator_token_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             );
         }
         const stmt = this.auditLogInsertStmt;
@@ -9550,6 +9577,9 @@ stmt.run('gitops_schema_version', '1');
                     entry.operator_id ?? null,
                     entry.operator_hub_instance ?? null,
                     entry.correlation_id ?? null,
+                    entry.operator_credential ?? null,
+                    entry.operator_token_id ?? null,
+                    entry.operator_token_name ?? null,
                 );
             }
         });
@@ -9866,6 +9896,14 @@ stmt.run('gitops_schema_version', '1');
 
     public revokeApiToken(id: number): void {
         this.db.prepare('UPDATE api_tokens SET revoked_at = ? WHERE id = ?').run(Date.now(), id);
+    }
+
+    /**
+     * Set the explicit node-administration grant on one token row. The caller
+     * records the audit row that names the acting administrator.
+     */
+    public setApiTokenNodeAdministration(id: number, enabled: boolean): void {
+        this.db.prepare('UPDATE api_tokens SET node_administration = ? WHERE id = ?').run(enabled ? 1 : 0, id);
     }
 
     public updateApiTokenLastUsed(id: number): void {

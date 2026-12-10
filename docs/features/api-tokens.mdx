@@ -29,7 +29,7 @@ The scope is one limit; the owner's role is the other. A token never carries mor
 
 A separate layer sits on top: a set of universal restrictions that **no** API token can reach, regardless of scope or HTTP method. These cover identity, trust roots, billing, and interactive shell access; even a Read Only `GET` against `/api/users` or `/api/sso/config` is rejected. They require a human user session.
 
-Finally, scope-enforced API tokens compose with the fleet. When a request carries an `x-node-id` header (HTTP) or `?nodeId=` query (WebSocket) for a remote node, Sencho's [remote-node proxy](/features/multi-node) substitutes that node's own credential for the API token before forwarding, so a single token on the hub reaches every node in the fleet under the same scope. The session-only surfaces are the exception: changing node-local settings, managing users, reading diagnostics and running node-local maintenance need a signed-in user on that node, so no API token can reach them on a remote. Settings reads still answer an API token.
+Finally, scope-enforced API tokens compose with the fleet. When a request carries an `x-node-id` header (HTTP) or `?nodeId=` query (WebSocket) for a remote node, Sencho's [remote-node proxy](/features/multi-node) substitutes that node's own credential for the API token before forwarding, so a single token on the hub reaches every node in the fleet under the same scope. The session-gated surfaces are the exception. Changing node-local settings, reading diagnostics, running node-local maintenance and the destructive recovery and security writes need a signed-in person on that node, or a Full Admin token an administrator has explicitly enabled for node administration. Managing users on a node stays local to that node and no API token reaches it. Settings reads still answer an API token.
 
 ## Key capabilities
 
@@ -232,6 +232,34 @@ Two consequences worth remembering:
 
 Net behaviour: one API token on the hub is a fleet-wide credential whose authority is bounded by its scope and by the hub's enrollment to each node.
 
+## Node administration grant
+
+A Full Admin token can act on a capable remote node for the session-gated administrative routes only after an administrator enables node administration on that token. The grant is off by default and stays off for every token created or upgraded before an administrator turns it on. A token with the grant off keeps its existing behavior: it can read and it can browse recovery metadata and paths, but it cannot change settings, run maintenance, download a backup or restore one.
+
+The flag is part of the token row and is returned by the list endpoint as `node_administration`. It is changed through the token API on the instance that owns the token:
+
+```bash
+# Enable. confirm: true is required because this grants authority.
+curl -X PATCH \
+  -H "Cookie: sencho_token=$SENCHO_HUB_SESSION" \
+  -H "Content-Type: application/json" \
+  -d '{"node_administration": true, "confirm": true}' \
+  https://sencho.example.com/api/api-tokens/12/node-administration
+
+# Clear. No confirmation is required to remove authority.
+curl -X PATCH \
+  -H "Cookie: sencho_token=$SENCHO_HUB_SESSION" \
+  -H "Content-Type: application/json" \
+  -d '{"node_administration": false}' \
+  https://sencho.example.com/api/api-tokens/12/node-administration
+```
+
+The route requires an Admin user signed in on that instance. API tokens, machine credentials and hub operators are refused. Enabling without `confirm: true` answers `400 CONFIRMATION_REQUIRED`. The response returns the token id, name, scope and the new `node_administration` state.
+
+Every change writes an audit row naming the acting administrator, the token id, the token name at the time and the new state. The token id is the identity, so a rename does not change attribution. The mint predicate re-reads the token row, the grant, the owner and the scope on every hop: revoking the token, clearing the grant, expiring it or demoting its owner stops the next hop. Only a `full-admin` token whose owner still has the Admin role can mint; a Read Only, Deploy Only or Observe Only token is never eligible.
+
+An enabled token reaches a node only when the node advertises `operator-assertion-v2`. A node that was just upgraded can be refused from the hub's cached capability result for up to three minutes with `403 OPERATOR_ASSERTION_V2_UNAVAILABLE` and a retry instruction. A connection test or a completed update clears the cache.
+
 Managing tokens is the exception: creating, listing, and revoking tokens always act on the instance that holds them. A request to the token endpoints is never forwarded to a remote node: when `x-node-id` or `?nodeId=` names one, the request is rejected, so tokens are issued and revoked on the hub.
 
 ### API tokens as node credentials
@@ -276,7 +304,7 @@ Each request compares the token's scope with the role its owner holds now, and t
 
 A rejected token returns the same `401 Invalid or expired token` body as a revoked one. It happens when neither the scope nor the owner's role covers the other, and the token works again if the owner's role changes back. Role assignments the owner holds on individual nodes or stacks never extend a token.
 
-**Audit attribution.** Every mutating call (`POST`, `PUT`, `DELETE`, `PATCH`) made with an API token writes an [audit-log entry](/features/audit-log) under the **creating user's username**, not under a token label. When the call was proxied to a remote node, the entry also records the target node ID, so a fleet-wide deploy made by `ci-deploy-pipeline` shows up under your username with the node ID it hit.
+**Audit attribution.** Every mutating call (`POST`, `PUT`, `DELETE`, `PATCH`) made with an API token writes an [audit-log entry](/features/audit-log) under the **creating user's username**, not under a token label. When the call was proxied to a remote node, the entry also records the target node ID, so a fleet-wide deploy made by `ci-deploy-pipeline` shows up under your username with the node ID it hit. A node-administration hop records the token row id on both the hub and node rows, and the hub row also records the token name at the time of the action.
 
 ## Rate limits
 

@@ -1,4 +1,4 @@
-import { requireLocalUserSession } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { Router, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { API_TOKEN_SCOPES, DatabaseService, type ApiTokenScope } from '../services/DatabaseService';
@@ -94,12 +94,78 @@ apiTokensRouter.get('/', authMiddleware, async (req: Request, res: Response): Pr
     const user = DatabaseService.getInstance().getUserByUsername(req.user!.username);
     if (!user) { res.status(500).json({ error: 'User not found.' }); return; }
     const tokens = DatabaseService.getInstance().getApiTokensByUser(user.id);
-    // Never expose token hashes to the client.
-    const sanitized = tokens.map(({ token_hash: _hash, ...rest }) => rest);
+    // Never expose token hashes to the client. The grant is a boolean in the
+    // API even though SQLite stores it as 0 or 1.
+    const sanitized = tokens.map(({ token_hash: _hash, ...rest }) => ({
+      ...rest,
+      node_administration: rest.node_administration === 1,
+    }));
     res.json(sanitized);
   } catch (error) {
     console.error('[ApiTokens] List error:', error);
     res.status(500).json({ error: 'Failed to list API tokens' });
+  }
+});
+
+/**
+ * Set or clear the explicit node-administration grant on one token.
+ *
+ * Enabling is the direction that grants authority, so it requires
+ * `confirm: true` in the body. Clearing it is always allowed. The acting
+ * administrator, token id, token name at the time and the new state are written
+ * to the audit log in the same request. Managing tokens stays instance-local
+ * and admin-only, and no API token can call this route.
+ */
+apiTokensRouter.patch('/:id/node-administration', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+  if (rejectApiTokenScope(req, res, API_TOKEN_SCOPE_MESSAGE)) return;
+  if (!requireLocalUserSession(req, res)) return;
+  if (!requireAdmin(req, res)) return;
+  try {
+    const id = parseIntParam(req, res, 'id', 'token ID');
+    if (id === null) return;
+
+    const enabled = req.body?.node_administration;
+    if (typeof enabled !== 'boolean') {
+      res.status(400).json({ error: 'node_administration must be a boolean.', code: 'INVALID_NODE_ADMINISTRATION' });
+      return;
+    }
+    if (enabled && req.body?.confirm !== true) {
+      res.status(400).json({
+        error: 'Enabling node administration requires confirm: true. The token will reach settings, maintenance, restore and security policy on capable nodes.',
+        code: 'CONFIRMATION_REQUIRED',
+      });
+      return;
+    }
+
+    const db = DatabaseService.getInstance();
+    const apiToken = db.getApiTokenById(id);
+    if (!apiToken) { res.status(404).json({ error: 'API token not found.' }); return; }
+
+    db.setApiTokenNodeAdministration(id, enabled);
+    const state = enabled ? 'enabled' : 'disabled';
+    db.insertAuditLog({
+      timestamp: Date.now(),
+      username: req.user?.username ?? 'unknown',
+      method: req.method,
+      path: req.originalUrl,
+      status_code: 200,
+      node_id: null,
+      ip_address: req.ip || '',
+      summary: `api_token.node_administration.${state}: token_id=${apiToken.id} token_name=${JSON.stringify(apiToken.name)} state=${state}`,
+    });
+
+    if (isDebugEnabled()) {
+      console.log('[ApiTokens:diag] Node administration changed:', { id, state, by: req.user?.username });
+    }
+    res.json({
+      id: apiToken.id,
+      name: apiToken.name,
+      scope: apiToken.scope,
+      node_administration: enabled,
+    });
+  } catch (error) {
+    console.error('[ApiTokens] Node administration update error:', error);
+    res.status(500).json({ error: 'Failed to update API token' });
   }
 });
 

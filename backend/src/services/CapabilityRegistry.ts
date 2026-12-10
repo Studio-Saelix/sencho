@@ -118,6 +118,10 @@ export const CAPABILITIES = [
   // Ed25519 key. A hub refuses to mint for a node without it, so that node keeps
   // its own version's restriction instead of acting on a forwarded role header.
   'operator-assertion-v1',
+  // A node that can parse the version 2 operator assertion claim set (v1 plus
+  // `cred` and `token_id`) and verify a hub-delegated token on the session-gated
+  // administrative routes. A hub never mints version 2 to a node without it.
+  'operator-assertion-v2',
 ] as const;
 
 /**
