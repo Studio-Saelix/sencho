@@ -493,24 +493,118 @@ describe('rotation consequences', () => {
 });
 
 describe('instance boundary', () => {
-  it('rotates this instance even when a remote node is named or is the default', async () => {
+  function useRemoteDefault(): { localNodeId: number; restore: () => void } {
     const db = DatabaseService.getInstance();
     const localNodeId = db.getLocalNodeId();
     expect(localNodeId).not.toBeNull();
     db.getDb().prepare('UPDATE nodes SET is_default = 0').run();
     db.getDb().prepare('UPDATE nodes SET is_default = 1 WHERE id = ?').run(remoteNodeId);
+    return {
+      localNodeId: localNodeId!,
+      restore: () => {
+        db.getDb().prepare('UPDATE nodes SET is_default = 0').run();
+        db.getDb().prepare('UPDATE nodes SET is_default = 1 WHERE id = ?').run(localNodeId!);
+      },
+    };
+  }
+
+  function expectControlInstanceRefusal(body: { code?: string; error?: string }): void {
+    expect(body.code).toBe('CONTROL_INSTANCE_ONLY');
+    expect(body.error).toMatch(/control instance/i);
+  }
+
+  it('refuses a remote x-node-id, keeps the secret, and audits the refusal', async () => {
+    const { restore } = useRemoteDefault();
     try {
       const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
-      const res = await request(app)
+      const refused = await request(app)
         .post(ROTATE_PATH)
         .set('Cookie', cookie)
         .set('x-node-id', String(remoteNodeId))
         .send({});
-      expect(res.status).toBe(200);
+      expect(refused.status).toBe(409);
+      expectControlInstanceRefusal(refused.body);
+      expect(currentSecret()).toBe(TEST_JWT_SECRET);
+
+      const rows = DatabaseService.getInstance().getAuditLogs({ page: 1, limit: 50, method: 'POST' }).entries;
+      const refusal = rows.find((row) => row.path === ROTATE_PATH && row.status_code === 409);
+      expect(refusal?.summary).toMatch(/not this instance/i);
+    } finally {
+      restore();
+    }
+  });
+
+  it('refuses a remote nodeId query selection', async () => {
+    const { restore } = useRemoteDefault();
+    try {
+      const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
+      const refused = await request(app)
+        .post(ROTATE_PATH)
+        .query({ nodeId: remoteNodeId })
+        .set('Cookie', cookie)
+        .send({});
+      expect(refused.status).toBe(409);
+      expectControlInstanceRefusal(refused.body);
+      expect(currentSecret()).toBe(TEST_JWT_SECRET);
+    } finally {
+      restore();
+    }
+  });
+
+  it('refuses an unknown or deleted node id from a stale selector', async () => {
+    const { restore } = useRemoteDefault();
+    const db = DatabaseService.getInstance();
+    const stale = db.addNode({
+      name: `rotate-stale-${Date.now()}`,
+      type: 'remote',
+      compose_dir: '/tmp/rotate-stale',
+      is_default: false,
+      api_url: 'http://127.0.0.1:1',
+      api_token: 'rotate-stale-token',
+    });
+    db.deleteNode(stale);
+    try {
+      const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
+      for (const id of [stale, 999_999]) {
+        const refused = await request(app)
+          .post(ROTATE_PATH)
+          .set('Cookie', cookie)
+          .set('x-node-id', String(id))
+          .send({});
+        expect(refused.status, String(id)).toBe(409);
+        expectControlInstanceRefusal(refused.body);
+      }
+      expect(currentSecret()).toBe(TEST_JWT_SECRET);
+    } finally {
+      restore();
+    }
+  });
+
+  it('rotates when no node is selected, even if the default is remote', async () => {
+    const { restore } = useRemoteDefault();
+    try {
+      const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
+      const accepted = await request(app).post(ROTATE_PATH).set('Cookie', cookie).send({});
+      expect(accepted.status).toBe(200);
       expect(currentSecret()).not.toBe(TEST_JWT_SECRET);
     } finally {
-      db.getDb().prepare('UPDATE nodes SET is_default = 0').run();
-      db.getDb().prepare('UPDATE nodes SET is_default = 1 WHERE id = ?').run(localNodeId!);
+      restore();
+    }
+  });
+
+  it('rotates when this instance is explicitly selected', async () => {
+    const { localNodeId, restore } = useRemoteDefault();
+    try {
+      const cookie = await login(TEST_USERNAME, TEST_PASSWORD);
+      const accepted = await request(app)
+        .post(ROTATE_PATH)
+        .set('Cookie', cookie)
+        .set('x-node-id', String(localNodeId))
+        .send({});
+      expect(accepted.status).toBe(200);
+      expect(currentSecret()).not.toBe(TEST_JWT_SECRET);
+    } finally {
+      restore();
     }
   });
 });

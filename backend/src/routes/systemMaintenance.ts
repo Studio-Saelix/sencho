@@ -92,14 +92,31 @@ systemMaintenanceRouter.use((req, res, next) => {
  *
  * Route classification: person on this instance. The secret signs local
  * sessions and machine credentials, so an opaque API token, a node credential
- * or a forwarded role cannot perform the action. The route always acts on this
- * instance, even when a remote node is named or is the client's default.
+ * or a forwarded role cannot perform the action. The action always targets the
+ * instance that receives it: an explicit selection of any other node, including
+ * a stale or deleted id, is refused rather than silently acting here.
  * It is deliberately not a settings write: the API never accepts or returns
  * the value, and a failed write changes nothing.
  */
 systemMaintenanceRouter.post('/rotate-signing-secret', async (req: Request, res: Response) => {
   if (!requireLocalUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
+  // This action is pinned to the instance that receives it. `nodeContext`
+  // deliberately resolves it to the local node, so inspect the caller's
+  // explicit selection: any named node that is not this instance is refused,
+  // including a stale or deleted id its selector still carries. A request with
+  // no selection keeps the UI path and rotates this instance.
+  const namedRaw = req.headers['x-node-id'] ?? req.query?.nodeId;
+  const named = typeof namedRaw === 'string' ? Number(namedRaw) : NaN;
+  const localNodeId = DatabaseService.getInstance().getLocalNodeId();
+  if (Number.isInteger(named) && named > 0 && named !== localNodeId) {
+    res.locals.auditSummary = 'Refused signing-secret rotation: the selected node is not this instance';
+    res.status(409).json({
+      error: 'Signing-secret rotation always targets the control instance. Clear the node selection and try again.',
+      code: 'CONTROL_INSTANCE_ONLY',
+    });
+    return;
+  }
   try {
     rotateSigningSecret();
     res.setHeader('Cache-Control', 'no-store');

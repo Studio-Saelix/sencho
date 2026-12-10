@@ -739,7 +739,7 @@ describe('operator assertion: streamed bodies', () => {
 });
 
 describe('operator assertion: exact forwarded URL', () => {
-  it('keeps the query and adds a proxy target base path, but not for a Pilot loopback', () => {
+  it('keeps the query and a network proxy base path, and strips a Pilot bridge base path', () => {
     const proxyReq = {
       url: '/stacks?filter=running',
       path: '/stacks',
@@ -748,11 +748,30 @@ describe('operator assertion: exact forwarded URL', () => {
     } as unknown as import('express').Request;
     expect(forwardedUrlFor(proxyReq)).toBe('/sencho/api/stacks?filter=running');
 
+    // The Pilot bridge endpoint carries its secret as a base path; the agent
+    // strips it before forwarding, so the node's originalUrl is /api/... .
     const pilotReq = {
       ...proxyReq,
-      proxyTarget: { apiUrl: 'http://127.0.0.1:1852', apiToken: '', trustedLoopback: true },
+      proxyTarget: { apiUrl: 'http://127.0.0.1:1852/bridge-secret-abc', apiToken: '', trustedLoopback: true },
     } as unknown as import('express').Request;
     expect(forwardedUrlFor(pilotReq)).toBe('/api/stacks?filter=running');
+  });
+
+  it('signs the Pilot path the node actually receives and the node accepts it end to end', async () => {
+    const pilotReq = {
+      url: '/stacks?limit=2',
+      path: '/stacks',
+      headers: {},
+      proxyTarget: { apiUrl: 'http://127.0.0.1:1852/bridge-secret-abc', apiToken: '', trustedLoopback: true },
+    } as unknown as import('express').Request;
+    const htu = forwardedUrlFor(pilotReq);
+    expect(htu).toBe('/api/stacks?limit=2');
+
+    const res = await request(app)
+      .get(htu)
+      .set('Authorization', machineAuth)
+      .set(OPERATOR_ASSERTION_HEADER, assertionFor('GET', htu));
+    expect(res.status).toBe(200);
   });
 
   it('accepts a request whose assertion binds its exact query', async () => {

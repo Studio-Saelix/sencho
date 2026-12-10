@@ -33,14 +33,17 @@ export function bodyRuleFor(method: string, contentType: string | undefined): Op
 
 /** The exact path and query bytes this hop sends, with no decoding or normalisation. */
 export function forwardedUrlFor(req: Request): string {
-  // http-proxy sends `target.path + rewritten path`: a proxy node configured
-  // with a base path (https://host/sencho) receives /sencho/api/..., while a
-  // Pilot loopback target has no base path. The rewritten path must be built
-  // from `req.url` (which still carries the query at this point), exactly as
+  // http-proxy sends `target.path + rewritten path`: a network proxy node
+  // configured with a base path (https://host/sencho) receives /sencho/api/...,
+  // so the signed URL must include it. A Pilot loopback target's pathname is
+  // the bridge's secret base path, which the agent strips before the node sees
+  // the request; signing it would make the node compare /api/... with
+  // /<secret>/api/... and refuse. The rewritten path must be built from
+  // `req.url` (which still carries the query at this point), exactly as
   // pathRewrite will build it.
   const rewritten = hopPath(req.url, req);
   let base = '';
-  if (req.proxyTarget) {
+  if (req.proxyTarget && !req.proxyTarget.trustedLoopback) {
     try {
       const pathname = new URL(req.proxyTarget.apiUrl).pathname.replace(/\/+$/, '');
       if (pathname !== '' && pathname !== '/') base = pathname;
