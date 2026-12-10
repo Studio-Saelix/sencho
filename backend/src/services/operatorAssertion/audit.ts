@@ -54,6 +54,12 @@ export const operatorReadAudit: RequestHandler = (req: Request, res: Response, n
     return;
   }
 
+  // Capture the path before the request enters the route's nested router.
+  // Express rewrites req.url on the way in, so reading req.path in the finish
+  // handler records the deepest mount's relative URL ("/api/") instead of the
+  // route the client asked for.
+  const apiPath = `/api${req.path}`;
+
   res.on('finish', () => {
     try {
       const operatorName = principal?.username ?? req.user?.username ?? 'unknown';
@@ -61,7 +67,7 @@ export const operatorReadAudit: RequestHandler = (req: Request, res: Response, n
         timestamp: Date.now(),
         username: operatorName,
         method: req.method,
-        path: `/api${req.path}`,
+        path: apiPath,
         status_code: res.statusCode,
         node_id: req.nodeId > 0 ? req.nodeId : null,
         ip_address: req.ip || '',

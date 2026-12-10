@@ -849,6 +849,26 @@ describe('operator read audit', () => {
     }
   });
 
+  it('records the exact request path for a node-side operator read', async () => {
+    const spy = vi.spyOn(DatabaseService.getInstance(), 'insertAuditLog').mockImplementation(() => undefined);
+    try {
+      const res = await request(app)
+        .get('/api/build-info')
+        .set('Authorization', machineAuth)
+        .set(OPERATOR_ASSERTION_HEADER, assertionFor('GET', '/api/build-info'));
+      expect(res.status).toBe(200);
+      await vi.waitFor(() => {
+        expect(spy).toHaveBeenCalledWith(expect.objectContaining({
+          method: 'GET',
+          path: '/api/build-info',
+          operator_username: TEST_USERNAME,
+        }));
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('writes the node-side row with the operator in its own fields', () => {
     const db = DatabaseService.getInstance();
     const spy = vi.spyOn(db, 'insertAuditLog').mockImplementation(() => undefined);
