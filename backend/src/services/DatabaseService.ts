@@ -5479,6 +5479,55 @@ stmt.run('gitops_schema_version', '1');
     }
 
     /**
+     * The trusted key set the last boot (or the last rollover or retirement)
+     * recorded. The value is a JSON object with the order-independent identity
+     * (`hash` of the sorted non-retired key ids) and the ids themselves so a
+     * restore warning can name both sets. A row this build did not write, or a
+     * malformed one, reads as absent and is recorded silently on the next boot.
+     */
+    public getRecordedHubOperatorKeySet(): { hash: string; kids: string[] } | null {
+        const raw = this.getSystemState('hub_operator_key_set');
+        if (!raw) return null;
+        try {
+            const parsed = JSON.parse(raw) as { hash?: unknown; kids?: unknown };
+            if (
+                typeof parsed.hash !== 'string'
+                || parsed.hash.length === 0
+                || !Array.isArray(parsed.kids)
+                || parsed.kids.some((kid) => typeof kid !== 'string')
+            ) {
+                return null;
+            }
+            return { hash: parsed.hash, kids: parsed.kids as string[] };
+        } catch {
+            return null;
+        }
+    }
+
+    public setRecordedHubOperatorKeySet(set: { hash: string; kids: string[] }): void {
+        this.setSystemState(
+            'hub_operator_key_set',
+            JSON.stringify({ v: 1, hash: set.hash, kids: [...set.kids].sort() }),
+        );
+    }
+
+    /**
+     * Record the active key id and trusted set together. A rollover or a
+     * retirement calls this so the next boot does not mistake an intentional
+     * lifecycle change for a restored store. Both rows move in one transaction,
+     * so a crash cannot leave the pair inconsistent in a way that warns.
+     */
+    public recordHubOperatorKeyIdentity(
+        kid: string,
+        set: { hash: string; kids: string[] },
+    ): void {
+        this.transaction(() => {
+            this.setRecordedHubOperatorKeyId(kid);
+            this.setRecordedHubOperatorKeySet(set);
+        });
+    }
+
+    /**
      * This installation's identity, generated once on first boot. Snapshot
      * provenance and the off-site object prefix both key off it, so a missing
      * value reads as 'unknown' rather than as "no identity".

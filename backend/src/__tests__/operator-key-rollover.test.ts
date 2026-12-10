@@ -25,6 +25,7 @@ let buildOperatorKeyringPayload: typeof import('../services/operatorAssertion/di
 let installOperatorKeyring: typeof import('../services/operatorAssertion/distribution').installOperatorKeyring;
 let buildOperatorHandshake: typeof import('../services/operatorAssertion/distribution').buildOperatorHandshake;
 let verifyOperatorHandshake: typeof import('../services/operatorAssertion/distribution').verifyOperatorHandshake;
+let reconcileHubOperatorKeyAtStartup: typeof import('../services/operatorAssertion/reconcile').reconcileHubOperatorKeyAtStartup;
 let signOperatorAssertion: typeof import('../services/operatorAssertion/assertion').signOperatorAssertion;
 let verifyInboundOperatorAssertion: typeof import('../services/operatorAssertion/verify').verifyInboundOperatorAssertion;
 let OPERATOR_ASSERTION_HEADER: string;
@@ -134,6 +135,7 @@ beforeAll(async () => {
   ({ verifyInboundOperatorAssertion } = await import('../services/operatorAssertion/verify'));
   ({ OPERATOR_ASSERTION_HEADER } = await import('../services/operatorAssertion/types'));
   ({ redactOperatorProtocolText } = await import('../services/operatorAssertion/audit'));
+  ({ reconcileHubOperatorKeyAtStartup } = await import('../services/operatorAssertion/reconcile'));
 
   db = DatabaseService.getInstance();
   hubUserId = db.getUserByUsername(TEST_USERNAME)!.id;
@@ -160,6 +162,8 @@ beforeEach(() => {
   NodeOperatorKeyring.resetForTest();
   fs.rmSync(storeFile(), { force: true });
   fs.rmSync(path.join(tmpDir, 'operator', 'keyring.json'), { force: true });
+  db.getDb().prepare('DELETE FROM system_state WHERE key IN (?, ?)')
+    .run('hub_operator_key_id', 'hub_operator_key_set');
   const key = HubOperatorKeyService.getInstance().getActivePublicKey();
   pin(key);
 });
@@ -412,6 +416,46 @@ describe('hub operator key durability and audit', () => {
     const all = reloaded.listAllPublicKeys();
     expect(all.map((key) => key.kid).sort()).toEqual([oldKey.kid, rotated.kid].sort());
     expect(all.find((key) => key.kid === oldKey.kid)?.retiredAt).toBeTypeOf('number');
+  });
+
+  it('records the new active kid and trusted set so the next boot is silent', async () => {
+    // Record the starting pair as a boot does, then roll over through the route.
+    reconcileHubOperatorKeyAtStartup(db);
+    const rotated = await rotate();
+
+    expect(db.getRecordedHubOperatorKeyId()).toBe(rotated.kid);
+    const recordedSet = db.getRecordedHubOperatorKeySet();
+    const currentSet = HubOperatorKeyService.getInstance().getTrustedKeySet();
+    expect(recordedSet).toEqual({ hash: currentSet.hash, kids: [...currentSet.kids].sort() });
+
+    HubOperatorKeyService.resetForTest();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const result = reconcileHubOperatorKeyAtStartup(db);
+    expect(result.changed).toBe(false);
+    expect(result.setChanged).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('records a retirement so the next boot is silent', async () => {
+    const oldKey = HubOperatorKeyService.getInstance().getActivePublicKey();
+    const rotated = await rotate();
+    const retire = await request(app)
+      .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
+      .set('Cookie', adminCookie)
+      .send({ confirm: true });
+    expect(retire.status).toBe(200);
+
+    const currentSet = HubOperatorKeyService.getInstance().getTrustedKeySet();
+    expect(currentSet.kids).toEqual([rotated.kid]);
+    expect(db.getRecordedHubOperatorKeyId()).toBe(rotated.kid);
+    expect(db.getRecordedHubOperatorKeySet()?.hash).toBe(currentSet.hash);
+
+    HubOperatorKeyService.resetForTest();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const result = reconcileHubOperatorKeyAtStartup(db);
+    expect(result.changed).toBe(false);
+    expect(result.setChanged).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('audits rollover and retirement with the actor, key id, instance and time, and never writes private material', async () => {
