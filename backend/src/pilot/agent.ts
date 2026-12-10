@@ -260,9 +260,16 @@ export class PilotAgent {
                 // authenticated connect. The hub binds it on the first one and
                 // refuses a later value that differs.
                 'x-sencho-installation-id': NodeInstallationIdentity.getInstance().getInstallationId(),
-                // Which hub keys this node already trusts, so the hub can see
-                // whether a rotation has reached it.
-                'x-sencho-keyring-kids': NodeOperatorKeyring.getInstance().listPins().map((pin) => pin.kid).join(','),
+                // Which hub keys this node still trusts for signatures, so the
+                // hub can see whether a rotation or retirement has reached it.
+                // A retired pin is kept for the in-flight grace but is no
+                // longer trusted, so it is not reported; once a retirement has
+                // been applied the report matches the hub's trusted set and the
+                // hub sends the keyring only when something is actually new.
+                'x-sencho-keyring-kids': NodeOperatorKeyring.getInstance().listPins()
+                    .filter((pin) => (pin.retiredAt ?? null) === null)
+                    .map((pin) => pin.kid)
+                    .join(','),
                 // This agent understands the keyring control frame. Older agents
                 // omit it and the hub sends nothing extra they would ignore.
                 'x-sencho-supports-operator-assertion': '1',

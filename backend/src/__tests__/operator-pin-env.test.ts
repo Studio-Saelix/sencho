@@ -124,6 +124,27 @@ describe('environment pin install log', () => {
     expect(NodeOperatorKeyring.getInstance().getPin(key.kid)?.retiredAt).toBe(retiredAt);
   });
 
+  it('logs the retired key id and hub retirement time at INFO once when the proof is applied', () => {
+    const service = HubOperatorKeyService.getInstance();
+    const stale = service.getActivePublicKey();
+    NodeOperatorKeyring.getInstance().clear();
+    const rotated = service.rotate();
+    const retired = service.retire(stale.kid);
+    expect(installOperatorKeyFromEnvironment(envFor(stale, stale.instanceId))).toBe(true);
+    expect(installOperatorKeyFromEnvironment(envFor(rotated, rotated.instanceId))).toBe(true);
+
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(installOperatorKeyring(buildOperatorKeyringPayload()).ok).toBe(true);
+    const output = captured(log);
+    expect(output).toContain(`[Pilot] Hub operator key retired: kid=${stale.kid} retiredAt=${retired.retiredAt}`);
+    expect(output).not.toMatch(/BEGIN PUBLIC KEY|PRIVATE KEY|publicKeyPem/);
+
+    // A repeated delivery is idempotent and does not repeat the line.
+    log.mockClear();
+    expect(installOperatorKeyring(buildOperatorKeyringPayload()).ok).toBe(true);
+    expect(captured(log)).not.toContain('Hub operator key retired');
+  });
+
   it('lets the next keyring retirement proof correct a stale environment pin', () => {
     const service = HubOperatorKeyService.getInstance();
     const stale = service.getActivePublicKey();

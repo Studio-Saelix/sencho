@@ -27,6 +27,11 @@ import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { mintOperatorAssertion } from '../services/operatorAssertion/mint';
 import { forwardedUrlFor } from '../services/operatorAssertion/binding';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
+import { installOperatorKeyring } from '../services/operatorAssertion/distribution';
+import { NodeInstallationIdentity, NodeOperatorKeyring, RETIRED_KEY_GRACE_MS } from '../services/operatorAssertion/nodeIdentity';
+import { signOperatorAssertion } from '../services/operatorAssertion/assertion';
+import { verifyInboundOperatorAssertion } from '../services/operatorAssertion/verify';
+import { OPERATOR_ASSERTION_HEADER, type OperatorAssertionClaims } from '../services/operatorAssertion/types';
 
 let tmpDir: string;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
@@ -154,6 +159,54 @@ async function openTunnel(token: string, extraHeaders: Record<string, string> = 
             }),
         closed,
     };
+}
+
+function pinHubKey(key: {
+    kid: string;
+    publicKeyPem: string;
+    instanceId: string;
+    activatedAt: number;
+}): void {
+    NodeOperatorKeyring.getInstance().trust({
+        kid: key.kid,
+        publicKeyPem: key.publicKeyPem,
+        hubInstanceId: key.instanceId,
+        activatedAt: key.activatedAt - 1_000,
+        retiredAt: null,
+    });
+}
+
+function signedOperatorAssertion(privateKeyPem: string, kid: string, nowMs: number): string {
+    const iat = Math.floor(nowMs / 1000);
+    const claims: OperatorAssertionClaims = {
+        iss: HubOperatorKeyService.getInstance().getInstanceId(),
+        kid,
+        aud: NodeInstallationIdentity.getInstance().getInstallationId(),
+        sub: '1',
+        username: 'retirement-test',
+        role: 'admin',
+        stack_evidence: [],
+        node_evidence: [],
+        htm: 'GET',
+        htu: '/api/build-info',
+        body_rule: 'none',
+        body_sha256: null,
+        idem: null,
+        jti: crypto.randomUUID(),
+        iat,
+        exp: iat + 60,
+        corr: crypto.randomUUID(),
+    };
+    return signOperatorAssertion(claims, privateKeyPem);
+}
+
+function operatorVerificationRequest(): import('express').Request {
+    return {
+        method: 'GET',
+        headers: { [OPERATOR_ASSERTION_HEADER]: 'token' },
+        originalUrl: '/api/build-info',
+        path: '/api/build-info',
+    } as unknown as import('express').Request;
 }
 
 describe('pilot tunnel handshake (in-process integration)', () => {
@@ -465,10 +518,12 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         await first.closed;
 
         // The node installed the new key on first use. On its next connect it
-        // reports the new id and receives the proof signed by that key.
+        // reports the still-trusted old id and the new id, which is exactly the
+        // hub's trusted set, so it receives the proof signed by the new key and
+        // no repeated keyring.
         const second = await openTunnel(mintEnrollToken(), {
             'x-sencho-supports-operator-assertion': '1',
-            'x-sencho-keyring-kids': rotated.kid,
+            'x-sencho-keyring-kids': `${oldKid},${rotated.kid}`,
         });
         await second.nextJsonFrame(); // hello
         await second.nextJsonFrame(); // enroll_ack
@@ -583,14 +638,16 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         await first.closed;
 
         // A forged foreign row must not suppress the proof either: this
-        // connect's live header names the active key.
+        // connect's live header names exactly the trusted set, including the
+        // active key.
         db.updateNode(nodeId, {
             operator_reported_key_ids: `hk_${'0'.repeat(32)}`,
             operator_reported_at: Date.now(),
         });
+        const trustedKids = HubOperatorKeyService.getInstance().listPublicKeys().map((key) => key.kid);
         const second = await openTunnel(mintEnrollToken(), {
             'x-sencho-supports-operator-assertion': '1',
-            'x-sencho-keyring-kids': activeKid,
+            'x-sencho-keyring-kids': trustedKids.join(','),
         });
         await second.nextJsonFrame(); // hello
         await second.nextJsonFrame(); // enroll_ack
@@ -601,5 +658,114 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         expect(proof.payload?.kid).toBe(activeKid);
         second.ws.close();
         await second.closed;
+    }, 15_000);
+
+    it('delivers the retirement notice to a healthy node that reports the active and retired ids, then refuses the retired key after the bound', async () => {
+        const hub = HubOperatorKeyService.getInstance();
+        const keyring = NodeOperatorKeyring.getInstance();
+        const oldKey = hub.getActivePublicKey();
+        const oldMaterial = hub.getSigningMaterial();
+        const rotated = hub.rotate();
+
+        keyring.clear();
+        pinHubKey(oldKey);
+        pinHubKey(rotated);
+        const retiredAt = hub.retire(oldKey.kid).retiredAt as number;
+
+        const tunnel = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            // A healthy rollover state on 0.98.7 before it has learned the
+            // retirement: it holds and reports both ids.
+            'x-sencho-keyring-kids': `${oldKey.kid},${rotated.kid}`,
+        });
+        await tunnel.nextJsonFrame(); // hello
+        await tunnel.nextJsonFrame(); // enroll_ack
+
+        // The base condition saw the active id in the report and sent nothing,
+        // so this frame was the handshake. The fixed condition sends the
+        // keyring, which is the only carrier of the retirement proof.
+        const frame = await tunnel.nextJsonFrame();
+        expect(frame.t).toBe('ctrl');
+        if (frame.t !== 'ctrl') throw new Error('narrowing');
+        expect(frame.op).toBe('operator_keyring');
+        const notices = (frame.payload?.retired ?? []) as Array<{ kid: string; retiredAt: number }>;
+        const notice = notices.find((entry) => entry.kid === oldKey.kid);
+        expect(notice).toBeDefined();
+        expect(notice!.retiredAt).toBe(retiredAt);
+
+        // The node applies the notice it received.
+        expect(installOperatorKeyring(frame.payload).ok).toBe(true);
+        expect(keyring.getPinState(oldKey.kid, retiredAt + RETIRED_KEY_GRACE_MS)).toBe('ok');
+        expect(keyring.getPinState(oldKey.kid, retiredAt + RETIRED_KEY_GRACE_MS + 1)).toBe('retired');
+
+        // Keyring before handshake, and the active key makes the proof
+        // verifiable in the same connect.
+        const proof = await tunnel.nextJsonFrame();
+        expect(proof.t).toBe('ctrl');
+        if (proof.t !== 'ctrl') throw new Error('narrowing');
+        expect(proof.op).toBe('operator_handshake');
+        expect(proof.payload?.kid).toBe(rotated.kid);
+
+        // A freshly signed assertion from the retired key is refused after the
+        // 60 plus 30 second bound.
+        const afterBound = retiredAt + RETIRED_KEY_GRACE_MS + 1;
+        const token = signedOperatorAssertion(oldMaterial.privateKeyPem, oldKey.kid, afterBound);
+        const outcome = verifyInboundOperatorAssertion(operatorVerificationRequest(), token, afterBound);
+        expect(outcome.ok).toBe(false);
+        if (!outcome.ok) expect(outcome.reason).toBe('retired_key');
+
+        tunnel.ws.close();
+        await tunnel.closed;
+        keyring.clear();
+    }, 15_000);
+
+    it('sends no keyring when the node reports exactly the trusted key set in a different order', async () => {
+        const trusted = HubOperatorKeyService.getInstance().listPublicKeys().map((key) => key.kid);
+        expect(trusted.length).toBeGreaterThan(0);
+
+        const tunnel = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': [...trusted].reverse().join(','),
+        });
+        await tunnel.nextJsonFrame(); // hello
+        await tunnel.nextJsonFrame(); // enroll_ack
+        const proof = await tunnel.nextJsonFrame();
+        expect(proof.t).toBe('ctrl');
+        if (proof.t !== 'ctrl') throw new Error('narrowing');
+        expect(proof.op).toBe('operator_handshake');
+
+        // An up-to-date node gets nothing else.
+        const surprise = Promise.race([
+            tunnel.nextJsonFrame(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+        ]);
+        await expect(surprise).resolves.toBeNull();
+
+        tunnel.ws.close();
+        await tunnel.closed;
+    }, 15_000);
+
+    it('still sends the keyring when the node does not report the active key', async () => {
+        const hub = HubOperatorKeyService.getInstance();
+        const activeKid = hub.getActiveKeyId();
+        let reported = hub.listAllPublicKeys().find((key) => key.kid !== activeKid)?.kid;
+        if (!reported) {
+            hub.rotate();
+            reported = hub.listAllPublicKeys().find((key) => key.kid !== hub.getActiveKeyId())!.kid;
+        }
+
+        const tunnel = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': reported,
+        });
+        await tunnel.nextJsonFrame(); // hello
+        await tunnel.nextJsonFrame(); // enroll_ack
+        const keyring = await tunnel.nextJsonFrame();
+        expect(keyring.t).toBe('ctrl');
+        if (keyring.t !== 'ctrl') throw new Error('narrowing');
+        expect(keyring.op).toBe('operator_keyring');
+
+        tunnel.ws.close();
+        await tunnel.closed;
     }, 15_000);
 });

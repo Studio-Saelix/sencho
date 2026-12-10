@@ -356,7 +356,14 @@ export function installOperatorKeyring(
     }
     retirementProofs.push({ kid: notice.kid, retiredAt: notice.retiredAt });
   }
-  for (const proof of retirementProofs) keyring.markRetired(proof.kid, proof.retiredAt);
+  for (const proof of retirementProofs) {
+    // INFO, public values only: the key id and the hub's retirement time. Only
+    // the delivery that changes the pin is logged, so a repeated keyring does
+    // not repeat the line.
+    if (keyring.markRetired(proof.kid, proof.retiredAt)) {
+      console.log(`[Pilot] Hub operator key retired: kid=${proof.kid} retiredAt=${proof.retiredAt}`);
+    }
+  }
 
   const canonical = canonicalKeyringBytes(parsed.keys);
   const keyById = new Map(parsed.keys.map((key) => [key.kid, key]));
