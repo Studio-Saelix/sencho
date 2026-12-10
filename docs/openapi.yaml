@@ -62,6 +62,8 @@ tags:
     description: Configure and trigger deployment webhooks
   - name: Nodes
     description: Manage local and remote Sencho nodes
+  - name: Operator Trust
+    description: Pin a hub operator key, read and confirm installation identities, and manage hub operator key rollover and retirement. These endpoints require a browser session on the instance that receives the call; API tokens and machine credentials are refused.
   - name: Fleet
     description: Multi-node fleet overview and snapshots
   - name: Observation
@@ -89,6 +91,11 @@ components:
       in: header
       name: X-Webhook-Signature
       description: HMAC-SHA256 signature for webhook trigger requests. Compute as `sha256=HMAC(request_body, webhook_secret)`.
+    cookieSession:
+      type: apiKey
+      in: cookie
+      name: sencho_token
+      description: Browser session cookie from a user signed in on the instance that receives the call. API tokens and node credentials are refused on these endpoints.
 
   parameters:
     stackName:
@@ -5791,6 +5798,521 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /api/nodes/{id}/operator-pin:
+    get:
+      operationId: getNodeOperatorPin
+      tags: [Operator Trust]
+      summary: Get the operator pin block for a remote Pilot
+      description: |
+        Returns the active hub operator key in the shape the Pilot agent install
+        consumes, so an existing Pilot can be pinned without a fresh enrollment.
+        Requires a browser session on the hub with `node:manage`; API tokens and
+        machine credentials are refused. Only a remote Pilot has a block; the
+        local node and a proxy node return `404` with `NODE_PIN_NOT_PILOT`.
+
+        The response is split by transport. A loopback request, or a request
+        through a verified TLS proxy, returns the copyable material. Any other
+        plain HTTP request returns only the informational view and a warning, so
+        a page an attacker can rewrite is not a trust anchor.
+      security:
+        - cookieSession: []
+      parameters:
+        - $ref: "#/components/parameters/idPath"
+      responses:
+        "200":
+          description: Operator pin block or informational view.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instanceId, kid, fingerprint, activatedAt, confidentialRequest]
+                properties:
+                  instanceId:
+                    type: string
+                    format: uuid
+                  kid:
+                    type: string
+                    pattern: "^hk_[0-9a-f]{32}$"
+                  publicKeyPem:
+                    type: string
+                    description: Present only in the copyable view.
+                  fingerprint:
+                    type: string
+                  activatedAt:
+                    type: integer
+                  environment:
+                    type: object
+                    description: Present only in the copyable view. The four `SENCHO_HUB_OPERATOR_*` values.
+                    additionalProperties:
+                      type: string
+                  yamlLines:
+                    type: string
+                    description: Present only in the copyable view, already indented for a compose service.
+                  confidentialRequest:
+                    type: boolean
+                  warning:
+                    type: ["string", "null"]
+                  authority:
+                    type: string
+                    description: Present in the informational view, naming the authentic source.
+                    example: hub_host_cli_or_file
+                  state:
+                    type: string
+                    enum: [pinned, unpinned, retired, foreign, identity_unbound]
+                  stateAsOf:
+                    type: ["integer", "null"]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The node is local or a proxy, so it has no Pilot pin block.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/nodes/{id}/operator-identity:
+    get:
+      operationId: getNodeOperatorIdentity
+      tags: [Operator Trust]
+      summary: Get a node's installation identity and pin state
+      description: |
+        Returns the bound and pending installation identities and the key ids the
+        node last reported, with an advisory pin state as of its last connect.
+        Requires a browser session on the hub with `node:manage`. The state is
+        guidance only; minting still follows the live capability probe.
+      security:
+        - cookieSession: []
+      parameters:
+        - $ref: "#/components/parameters/idPath"
+      responses:
+        "200":
+          description: Bound and pending identities with reported key ids.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bound:
+                    type: ["string", "null"]
+                  boundAt:
+                    type: ["integer", "null"]
+                  pending:
+                    type: ["string", "null"]
+                  pendingAt:
+                    type: ["integer", "null"]
+                  reportedKeyIds:
+                    type: array
+                    items:
+                      type: string
+                  reportedAt:
+                    type: ["integer", "null"]
+                  activeKid:
+                    type: string
+                  activeFingerprint:
+                    type: string
+                  retiredKids:
+                    type: array
+                    items:
+                      type: string
+                  state:
+                    type: string
+                    enum: [pinned, unpinned, retired, foreign, identity_unbound]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/nodes/{id}/operator-identity/refresh:
+    post:
+      operationId: refreshNodeOperatorIdentity
+      tags: [Operator Trust]
+      summary: Bind or confirm a node's installation identity
+      description: |
+        With no pending value, reads the node's metadata once and makes the first
+        binding. With a pending value, accepts only `confirm: true` and the exact
+        recorded `installationId`; a fresh probe is never a confirmation. Requires
+        a browser session on the hub with `node:manage`.
+      security:
+        - cookieSession: []
+      parameters:
+        - $ref: "#/components/parameters/idPath"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                confirm:
+                  type: boolean
+                  description: Must be `true` to confirm a recorded pending value.
+                installationId:
+                  type: string
+                  description: The exact pending value returned by the read route.
+      responses:
+        "200":
+          description: Identity bound or confirmed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                  installationId:
+                    type: string
+                  boundAt:
+                    type: integer
+                  confirmed:
+                    type: boolean
+        "400":
+          description: The node is not a remote node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: A pending value exists or another node already bound this identity.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: The node did not answer, so its identity could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/operator-trust/hub-key:
+    get:
+      operationId: getHubOperatorKey
+      tags: [Operator Trust]
+      summary: Get the active hub operator key
+      description: Returns the active operator-signing public key for a local administrator. Private material is never returned. Requires a browser session and the Admin role.
+      security:
+        - cookieSession: []
+      responses:
+        "200":
+          description: Active public key.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instanceId, kid, publicKeyPem, fingerprint, activatedAt]
+                properties:
+                  instanceId:
+                    type: string
+                    format: uuid
+                  kid:
+                    type: string
+                    pattern: "^hk_[0-9a-f]{32}$"
+                  publicKeyPem:
+                    type: string
+                  fingerprint:
+                    type: string
+                  activatedAt:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/operator-trust/hub-keys:
+    get:
+      operationId: listHubOperatorKeys
+      tags: [Operator Trust]
+      summary: List hub operator keys
+      description: Returns every operator key this instance holds, including retired ones, with the active key id. Requires a browser session and the Admin role.
+      security:
+        - cookieSession: []
+      responses:
+        "200":
+          description: All keys with the active key id.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instanceId, activeKid, keys]
+                properties:
+                  instanceId:
+                    type: string
+                    format: uuid
+                  activeKid:
+                    type: string
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [kid, publicKeyPem, fingerprint, activatedAt, retiredAt, active]
+                      properties:
+                        kid:
+                          type: string
+                        publicKeyPem:
+                          type: string
+                        fingerprint:
+                          type: string
+                        activatedAt:
+                          type: integer
+                        retiredAt:
+                          type: ["integer", "null"]
+                        active:
+                          type: boolean
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/operator-trust/hub-key/rotate:
+    post:
+      operationId: rotateHubOperatorKey
+      tags: [Operator Trust]
+      summary: Roll over to a new hub operator key
+      description: Generates a new active key and keeps every previous key trusted. Requires a browser session on the control instance and the Admin role.
+      security:
+        - cookieSession: []
+      responses:
+        "201":
+          description: New active key.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instanceId, kid, fingerprint, activatedAt]
+                properties:
+                  instanceId:
+                    type: string
+                    format: uuid
+                  kid:
+                    type: string
+                  fingerprint:
+                    type: string
+                  activatedAt:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          description: The key could not be generated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/operator-trust/hub-key/{kid}/retire:
+    post:
+      operationId: retireHubOperatorKey
+      tags: [Operator Trust]
+      summary: Retire a hub operator key
+      description: Retires a non-active key after an explicit confirmation. The active key can never be retired, and the last trusted key cannot be retired. Requires a browser session on the control instance and the Admin role.
+      security:
+        - cookieSession: []
+      parameters:
+        - name: kid
+          in: path
+          required: true
+          description: The hub operator key id.
+          schema:
+            type: string
+            pattern: "^hk_[0-9a-f]{32}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+                  enum: [true]
+      responses:
+        "200":
+          description: Key retired.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, instanceId, kid, retiredAt, activeKid]
+                properties:
+                  success:
+                    type: boolean
+                  instanceId:
+                    type: string
+                  kid:
+                    type: string
+                  retiredAt:
+                    type: integer
+                  activeKid:
+                    type: string
+        "400":
+          description: Explicit confirmation is required.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Unknown key id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The key is active or is the last trusted key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/operator-trust/trusted-hubs:
+    get:
+      operationId: listTrustedHubs
+      tags: [Operator Trust]
+      summary: List this node's pinned hub keys
+      description: Returns the hub operator keys this proxy node has pinned. Requires a browser session on the node itself and the Admin role.
+      security:
+        - cookieSession: []
+      responses:
+        "200":
+          description: Pinned hub keys.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pins]
+                properties:
+                  pins:
+                    type: array
+                    items:
+                      type: object
+                      required: [kid, hubInstanceId, fingerprint, activatedAt, retiredAt]
+                      properties:
+                        kid:
+                          type: string
+                        hubInstanceId:
+                          type: string
+                        fingerprint:
+                          type: string
+                        activatedAt:
+                          type: integer
+                        retiredAt:
+                          type: ["integer", "null"]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: pinTrustedHub
+      tags: [Operator Trust]
+      summary: Pin a hub operator key on this node
+      description: A local administrator on a proxy node confirms the hub fingerprint and stores the key. A hub operator cannot install a key it chose. The node recomputes the fingerprint and rejects a mismatch.
+      security:
+        - cookieSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kid, hubInstanceId, publicKeyPem, fingerprint]
+              properties:
+                kid:
+                  type: string
+                  pattern: "^hk_[0-9a-f]{32}$"
+                hubInstanceId:
+                  type: string
+                  format: uuid
+                publicKeyPem:
+                  type: string
+                fingerprint:
+                  type: string
+                  pattern: "^SHA256:[A-Za-z0-9+/]{20,64}$"
+      responses:
+        "200":
+          description: Key pinned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, fingerprint]
+                properties:
+                  success:
+                    type: boolean
+                  fingerprint:
+                    type: string
+        "400":
+          description: The key is malformed, or the fingerprint does not match the key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: This key id is already pinned with a different key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/operator-trust/trusted-hubs/{kid}:
+    delete:
+      operationId: removeTrustedHub
+      tags: [Operator Trust]
+      summary: Remove a pinned hub key
+      description: Removes one pin from this proxy node. A removal is fail-closed; the node never falls back to another key. Requires a browser session on the node and the Admin role.
+      security:
+        - cookieSession: []
+      parameters:
+        - name: kid
+          in: path
+          required: true
+          description: The hub operator key id.
+          schema:
+            type: string
+            pattern: "^hk_[0-9a-f]{32}$"
+      responses:
+        "200":
+          description: Pin removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+        "400":
+          description: Unknown key id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   # ── Fleet ───────────────────────────────────────────────
   /api/fleet/overview:

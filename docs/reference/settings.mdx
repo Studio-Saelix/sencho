@@ -696,7 +696,7 @@ Checks what deployments depend on: the Docker engine, the Compose plugin, the co
 
 ### Signing-secret rotation
 
-**Rotate signing secret** rotates the instance signing key (`auth_jwt_secret`) only. It does not rotate the hub operator key used for delegated administration, and hub operator key rollover is not part of this release. The rotation applies to the instance you are signed in on: a rotation requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY` and changes nothing; remove the node selection to rotate the instance you are signed in on. A hub rebuilt into a fresh data directory has a new operator key as well: a proxy node must pin it again and re-bind its installation identity, and a Pilot receives it on re-enrollment.
+**Rotate signing secret** rotates the instance signing key (`auth_jwt_secret`) only. It does not rotate the hub operator key used for delegated administration. That key has its own rollover and retirement routes; see [Hub operator key rollover and retirement](/operations/operator-administration#hub-operator-key-rollover-and-retirement). The rotation applies to the instance you are signed in on: a rotation requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY` and changes nothing; remove the node selection to rotate the instance you are signed in on. A hub rebuilt into a fresh data directory has a new operator key as well: a proxy node must pin it again and re-bind its installation identity, and a Pilot receives it on re-enrollment.
 
 The value is never returned, logged or included in an error, and a failed write leaves the old secret in place. A successful rotation has these consequences:
 

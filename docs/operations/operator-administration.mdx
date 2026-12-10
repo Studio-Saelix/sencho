@@ -20,6 +20,25 @@ A remote node is in one of these states for operator administration. The same ru
 
 The hub probe is cached for three minutes, so a node that was just upgraded can still be refused until the cache expires; the node's connection test, or a Fleet refresh after its update completes, clears it.
 
+## Mixed-fleet matrix
+
+Use this table when the hub and a node disagree, or when one side has changed. The capability that separates the states is `operator-assertion-v1`: a node advertises it only after it has pinned a usable hub operator key, and the hub mints an assertion only when the node also has a bound installation identity. `operator-sessions-v1` is the older gate: a node without it refuses the session-gated administrative routes, and the hub refuses the hop before forwarding. A node that advertises `operator-sessions-v1` but has no usable pin answers the ordinary `SESSION_REQUIRED`.
+
+| State | What works | What is refused | What the operator does |
+|---|---|---|---|
+| **Old hub with a new node.** The node advertises both capabilities; the hub has no assertion support. | Stack and fleet reads, machine operations, and a proxy node's own UI. | Session-gated administration from the hub, because the old hub never mints an assertion. The node answers `SESSION_REQUIRED`. | Upgrade the control instance first. See [Mixed-version behaviour](/operations/upgrade#mixed-version-behaviour). |
+| **New hub with a node below the supporting version.** The node has no `operator-sessions-v1`. | Stack and fleet reads. A proxy node's own UI still works. | The session-gated administrative routes, refused before forwarding with `403 NODE_UPGRADE_REQUIRED`. A Pilot has no own UI, so it has no administrative path. | Upgrade the node. See [Capability and pin states](/operations/upgrade#capability-and-pin-states). |
+| **New hub and new node, key pinned and identity bound.** The node advertises `operator-assertion-v1` and the hub has an audience. | Delegated operational settings, diagnostics and maintenance within the hub operator's role. | The instance-local surfaces. See [Instance-local surfaces and rotation](#instance-local-surfaces-and-rotation). | Nothing. Keep the pin and the binding. |
+| **Key pinned, identity not bound.** The node advertises the capability but the hub has no audience. | Stack and fleet reads. | The hub does not mint, so the node answers `SESSION_REQUIRED`. The refusal does not say that the identity is the missing condition. | Bind the installation identity. See [Installation identity changes](#installation-identity-changes). |
+| **No pin, plain tunnel.** The node has no `operator-assertion-v1`. | The tunnel stays connected, and ordinary proxied work and reads continue. | A first-use keyring is refused, and the hub sends no handshake proof the agent cannot verify. Session-gated administration answers `SESSION_REQUIRED`. | Pin the hub key from an authentic hub-side value. See [Pin an existing Pilot](#pin-an-existing-pilot). |
+| **No pin, confidential tunnel (first-use install).** The transport is `https://` or `wss://`. | The keyring installs on first use, the handshake verifies, and delegated administration works once the installation identity is bound. | Only an unbound identity, which still answers `SESSION_REQUIRED`. | Confirm the installed key id and fingerprint in the agent log, then check the node state. See [Pin an existing Pilot](#pin-an-existing-pilot). |
+| **Only a retired key pinned.** No usable pin remains. | The tunnel and ordinary proxied work continue where the current tunnel rules allow it. | Delegated administration: the node advertises no assertion capability and answers `SESSION_REQUIRED`. An assertion already in flight from the retired key is refused with `403 OPERATOR_KEY_RETIRED` after the 60 second lifetime plus 30 second skew. | Re-pin or re-enroll the node. See [Recover from a wrong, foreign or retired pin](#recover-from-a-wrong-foreign-or-retired-pin) and [Retire an old key](#retire-an-old-key). |
+| **A changed installation identity is pending.** The hub recorded the last presenter and stopped minting. | A proxy node's own UI still works. | Delegated administration, because the hub does not mint. The Pilot's tunnel upgrade is refused with HTTP `409` (`identity_conflict`), and a session-gated route answers `SESSION_REQUIRED`. | Review the exact recorded value and confirm it. See [Installation identity changes](#installation-identity-changes). |
+| **An API-token proxy node.** The node credential is an opaque API token. | Machine operations and the proxy node's own UI. | Delegated administration, because an assertion cannot be presented beside an API token. The node answers `403 OPERATOR_ASSERTION_REJECTED`. | Replace the node credential with a node token, then pin and bind. See [Proxy nodes](#proxy-nodes). |
+| **The hub is down.** No instance is minting or forwarding. | Running stacks keep running. A proxy node's own UI and its local-only surfaces still work. | All delegated administration. Pilot tunnels are disconnected. | Restore the hub. See [Sencho itself won't start or is misbehaving](/operations/recovery#sencho-itself-wont-start-or-is-misbehaving) and [Restoring the hub operator key store](/operations/backup#restoring-the-hub-operator-key-store). |
+
+A rotation is not a node state. Any instance-local action requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY`; see [Instance-local surfaces and rotation](#instance-local-surfaces-and-rotation). A node whose pin names a key the hub does not hold is the foreign-pin case, not a fleet-version case; repair it with [Recover from a wrong, foreign or retired pin](#recover-from-a-wrong-foreign-or-retired-pin).
+
 ## What a hub operator may do
 
 On an **Administered** node, the node applies the same permission checks to the hub operator that it applies to a local user:
@@ -145,7 +164,13 @@ If the pin came from the `SENCHO_HUB_OPERATOR_*` environment of the agent compos
 
 Removal is fail-closed and never a fallback. A removed pin cannot verify a handshake or an assertion, and the node does not try another key in its place. If no trusted pin remains, the node stays reachable and unadministrable until you pin a key from an authentic hub-side value, as in the steps above. Removing the last trusted pin is therefore a deliberate outage of operator administration, not a way to make the node trust the hub that happens to be connected.
 
-The agent presents its installation identity on every authenticated connect. The first presentation binds it. A later value that differs is refused at the WebSocket upgrade with HTTP `409` (`identity_conflict`), and the presented value is recorded as pending. Each new presenter replaces the pending value, so the pending value is the last one that presented, not necessarily the host you expect. Minting stays stopped until an operator confirms that exact value. Review it and confirm on the hub:
+## Installation identity changes
+
+The agent presents a per-installation identity on every authenticated connect. The first presentation binds it. A later value that differs is refused at the WebSocket upgrade with HTTP `409` (`identity_conflict`), and the hub records the presented value as pending instead of replacing the binding. Minting stays stopped for that node until an operator confirms the recorded value explicitly.
+
+The pending value is the last presenter, not necessarily the host you expect. A reconnect loop, a restored agent data directory or a replacement host can each present a value, and every new presenter replaces the pending one. A fresh probe is not a confirmation: the refresh route with a pending value accepts only the exact value the hub recorded. Do not confirm a value you have not matched to the host you intend to manage.
+
+Review the recorded values and confirm them on the hub:
 
 ```bash
 curl -s https://hub.example.com/api/nodes/7/operator-identity \
@@ -157,9 +182,13 @@ curl -X POST https://hub.example.com/api/nodes/7/operator-identity/refresh \
   -d '{"confirm": true, "installationId": "<recorded pending value>"}'
 ```
 
-`HUB_SESSION` is the `sencho_token` cookie from a browser signed in as an administrator on the hub with `node:manage`. With a pending value, the refresh route takes the recorded value, never a fresh probe, as confirmation. With no pending value, it reads the node's meta once to make the first binding.
+`HUB_SESSION` is the `sencho_token` cookie from a browser signed in as an administrator on the hub with `node:manage`. `GET /api/nodes/{id}/operator-identity` returns `bound`, `pending` and their timestamps. With a pending value, the refresh route takes the recorded value, never a fresh probe, as confirmation. With no pending value, it reads the node's meta once to make the first binding. A node that was offline at registration, or that reports a changed value later, is bound or re-bound only through this route.
 
-Once pinned and bound, a capable Pilot accepts hub operator administration for operational settings, diagnostics and maintenance. It does not accept the local-only surfaces above: user management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation need a user signed in on the node, and a Pilot has no local users or UI.
+## Instance-local surfaces and rotation
+
+These surfaces belong to the instance and stay on it even when the node is Administered: user management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation. A proxy node's own UI performs them. A Pilot cannot, because it has no local session and no local users, and a hub operator assertion does not carry the authority to create one.
+
+Rotation always targets the instance you are signed in on. A rotation requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY` and changes nothing; clear the node selection and retry on the control instance. The supported **Rotate signing secret** action rotates the instance signing secret, not the hub operator key. The hub operator key has its own [rollover and retirement](#hub-operator-key-rollover-and-retirement) routes.
 
 ## Proxy nodes
 
@@ -217,7 +246,7 @@ curl -X POST https://hub.example.com/api/nodes/7/operator-identity/refresh \
   -d '{"confirm": true, "installationId": "<recorded pending value>"}'
 ```
 
-`GET /api/nodes/{id}/operator-identity` returns `bound`, `pending` and their timestamps. A node that was offline at registration, or that reports a changed value later, is bound or re-bound only through this route.
+`GET /api/nodes/{id}/operator-identity` returns `bound`, `pending` and their timestamps. A node that was offline at registration, or that reports a changed value later, is bound or re-bound only through this route. See [Installation identity changes](#installation-identity-changes) for what a pending value means and why a fresh probe is not a confirmation.
 
 ## Hub operator key rollover and retirement
 
@@ -277,6 +306,15 @@ The hub records the active key id and the trusted key set it last ran with. On s
 | Key store corrupt, cannot be decrypted, or holds a public key that does not derive its recorded id | Refuses to start with a named error and does not regenerate over the file. | The hub is offline, so no node is administered. | Restore `hub-key.json` with the `encryption.key` that encrypted it. If that key is gone, move the store aside to generate a new key and re-pin every node. |
 
 A key-store-only restore is a fleet trust event, not a silent repair. Both the active key change and a trusted-set change are detected, warned and audited. That includes a backup restored after a rollover but before a retirement, which brings the retired key back while the active key is unchanged. The warning and audit row are the hub's record of it; the recovery is a rotation and a re-pin when the change was not intended.
+
+## Known limits
+
+- **Streamed administrative bodies are authenticated by the transport, not bound into the assertion.** A buffered JSON mutation carries a SHA-256 of the exact forwarded bytes. A streamed body, such as a restore, a snapshot apply or an upload, binds only the method, path, query, assertion id and credential channel. On a plain tunnel that residual is unprotected, so use HTTPS for those operations.
+- **The assertion and idempotency stores are in process on the node.** A restart clears the replay window, so a retry with the same `Idempotency-Key` is a new operation, and the signature, lifetime and request-binding checks still apply. Do not rely on the idempotency key across a node restart.
+- **Administrative reads are audited on the node with bounded retention.** The node's own audit log records the hub operator and the path, and follows that node's Data Retention setting. The hub records the mutating request and a correlation id, not a copy of the node's read rows.
+- **Demotion or removal stops new assertions, but not one already minted.** A minted assertion keeps the role it carries until its 60 second lifetime ends. There is no revocation call that shortens that bound, so treat a role change as effective within it.
+- **A plain tunnel protects operator authority, not confidentiality.** The pin stops an on-path attacker from turning a machine credential into a person. It does not hide the tunnel credential or the traffic from a passive attacker.
+- **A key the node never pinned, or one the hub retired, never falls back.** The node refuses the assertion with `403 OPERATOR_KEY_NOT_PINNED` or, after the retirement grace, `403 OPERATOR_KEY_RETIRED`. Neither refusal tries another key in place.
 
 ## Requirements and refusals
 
