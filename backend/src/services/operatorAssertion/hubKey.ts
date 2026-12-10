@@ -85,12 +85,36 @@ export class HubOperatorKeyError extends Error {
   }
 }
 
+export type HubOperatorKeyStoreErrorCode =
+  | 'HUB_OPERATOR_KEY_STORE_CORRUPT'
+  | 'HUB_OPERATOR_KEY_STORE_UNDECRYPTABLE';
+
+/**
+ * A store that exists but cannot be read or decrypted. Startup turns this into
+ * a fatal, named refusal: regenerating over a store that already exists would
+ * silently replace the hub's signing identity and invalidate every node pin.
+ */
+export class HubOperatorKeyStoreError extends Error {
+  constructor(public readonly code: HubOperatorKeyStoreErrorCode, message: string) {
+    super(message);
+    this.name = 'HubOperatorKeyStoreError';
+  }
+}
+
 function dataDir(): string {
   return process.env.DATA_DIR || path.join(process.cwd(), 'data');
 }
 
 function storePath(dir = dataDir()): string {
   return path.join(dir, DIR_NAME, FILE_NAME);
+}
+
+function corruptStoreMessage(target: string, reason: string): string {
+  return `HUB_OPERATOR_KEY_STORE_CORRUPT: ${target} is corrupt or not a recognised hub operator key store (${reason}). The file was not modified. Restore hub-key.json together with the encryption.key that encrypted it, or move the store aside to generate a new key and re-pin every node.`;
+}
+
+function undecryptableStoreMessage(target: string): string {
+  return `HUB_OPERATOR_KEY_STORE_UNDECRYPTABLE: ${target} cannot be decrypted with this instance's encryption.key. The file was not modified. Restore hub-key.json together with the encryption.key that encrypted it, or move the store aside to generate a new key and re-pin every node.`;
 }
 
 function writeStore(file: StoredHubKeyFile, dir = dataDir()): void {
@@ -129,6 +153,7 @@ function parseStore(raw: string): StoredHubKeyFile {
       typeof key?.kid !== 'string'
       || typeof key.publicKeyPem !== 'string'
       || typeof key.privateKeyEnc !== 'string'
+      || key.privateKeyEnc.length === 0
       || typeof key.createdAt !== 'number'
       || typeof key.activatedAt !== 'number'
       || (key.retiredAt !== undefined && key.retiredAt !== null && typeof key.retiredAt !== 'number')
@@ -181,7 +206,26 @@ export class HubOperatorKeyService {
     if (this.state) return this.state;
     const target = storePath();
     if (fs.existsSync(target)) {
-      this.state = parseStore(fs.readFileSync(target, 'utf8'));
+      let raw: string;
+      try {
+        raw = fs.readFileSync(target, 'utf8');
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'the file could not be read';
+        throw new HubOperatorKeyStoreError('HUB_OPERATOR_KEY_STORE_CORRUPT', corruptStoreMessage(target, reason));
+      }
+      try {
+        this.state = parseStore(raw);
+      } catch (error) {
+        // A JSON parse error can quote part of the file, so only the shape
+        // category is carried into the message. The parseStore messages are
+        // our own fixed strings and safe to pass through.
+        const reason = error instanceof SyntaxError
+          ? 'the file is not valid JSON'
+          : error instanceof Error && error.message
+            ? error.message
+            : 'the file is not in a recognised shape';
+        throw new HubOperatorKeyStoreError('HUB_OPERATOR_KEY_STORE_CORRUPT', corruptStoreMessage(target, reason));
+      }
       return this.state;
     }
 
@@ -207,6 +251,27 @@ export class HubOperatorKeyService {
     writeStore(file);
     this.state = file;
     return file;
+  }
+
+  /**
+   * Prove the store is usable before the server accepts traffic. `load` refuses
+   * to rewrite an existing file, so a corrupt store is never regenerated over.
+   * Every trusted key must decrypt with the instance data key; a retired key is
+   * kept only as evidence and is never used to sign again.
+   */
+  public validateAtStartup(): void {
+    const state = this.load();
+    for (const key of state.keys) {
+      if (key.retiredAt !== null) continue;
+      try {
+        CryptoService.getInstance().decrypt(key.privateKeyEnc);
+      } catch {
+        throw new HubOperatorKeyStoreError(
+          'HUB_OPERATOR_KEY_STORE_UNDECRYPTABLE',
+          undecryptableStoreMessage(storePath()),
+        );
+      }
+    }
   }
 
   private publicFor(stored: StoredHubKey, instanceId: string): HubKeyPublic {
@@ -363,6 +428,11 @@ export class HubOperatorKeyService {
   /** Whether a key id is present and still trusted for signing. */
   public isTrustedKeyId(kid: string): boolean {
     return this.load().keys.some((key) => key.kid === kid && key.retiredAt === null);
+  }
+
+  /** Whether the store holds this key id at all, including a retired one. */
+  public isKnownKeyId(kid: string): boolean {
+    return this.load().keys.some((key) => key.kid === kid);
   }
 
   /** Verify a stored public key still derives its recorded id. Used by the loader's callers in tests. */

@@ -190,6 +190,14 @@ operatorTrustRouter.post('/hub-key/rotate', (req: Request, res: Response): void 
   try {
     const service = HubOperatorKeyService.getInstance();
     const key = service.rotate();
+    // An intentional rollover moves the id the hub last ran with. Without this,
+    // the next boot would mistake the new active key for a restored store and
+    // warn on a change the operator made on purpose.
+    try {
+      DatabaseService.getInstance().setRecordedHubOperatorKeyId(key.kid);
+    } catch (error) {
+      console.warn('[OperatorTrust] Could not record the new hub operator key id:', error instanceof Error ? error.message : 'unknown');
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
       instanceId: key.instanceId,
