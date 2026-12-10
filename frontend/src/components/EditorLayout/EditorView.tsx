@@ -50,6 +50,7 @@ import { ENV_READ_FAILED_NOTICE } from './envNotice';
 import { RecoveryChip } from './RecoveryChip';
 import { StackOperationBanner } from './StackOperationBanner';
 import { retryHandlerFor } from './recovery-retry';
+import { useNodes } from '@/context/NodeContext';
 import type { NotificationItem } from '../dashboard/types';
 import type { Node } from '@/context/NodeContext';
 import type { useAuth } from '@/context/AuthContext';
@@ -354,6 +355,8 @@ export function EditorView(props: EditorViewProps) {
         stackMuteActions,
         hasUnsavedChanges,
     } = props;
+    const { hasCapability } = useNodes();
+    const recoveryEnabled = hasCapability('volume-protection-v1');
     const sourceServices = useMemo(() => composeServiceNames(content || ''), [content]);
     const lockedServices = useMemo(() => lockedServiceUrlReasons(serviceUrlEntry), [serviceUrlEntry]);
     const safeContent = content || '';
@@ -559,7 +562,7 @@ export function EditorView(props: EditorViewProps) {
                                         onOpenMonitor={onOpenMonitor}
                                     />
                                 </div>
-                                {recoveryResult && loadingAction == null && (
+                                {recoveryEnabled && recoveryResult && loadingAction == null && (
                                     <div className="shrink-0">
                                         <RecoveryChip
                                             stackName={stackName}

@@ -72,6 +72,9 @@ vi.mock('../../files/StackFileExplorer', () => ({
   StackFileExplorer: () => <div data-testid="file-explorer" />,
 }));
 
+const nodesState = vi.hoisted(() => ({ hasCapability: vi.fn(() => true) }));
+vi.mock('@/context/NodeContext', () => ({ useNodes: () => nodesState }));
+
 function makeProps(over: Partial<EditorViewProps> = {}): EditorViewProps {
   return {
     stackName: 'web',
@@ -133,6 +136,29 @@ function makeProps(over: Partial<EditorViewProps> = {}): EditorViewProps {
     ...over,
   };
 }
+
+describe('EditorView recovery surface capability', () => {
+  const recoveryResult = {
+    action: 'update' as const,
+    rolledBack: false,
+    errorMessage: 'pull failed: connection reset',
+    startedAt: 1000,
+    endedAt: 4000,
+  };
+
+  afterEach(() => { nodesState.hasCapability.mockReturnValue(true); });
+
+  it('renders the recovery chip when the node advertises volume protection', () => {
+    render(<EditorView {...makeProps({ recoveryResult })} />);
+    expect(screen.getByTestId('recovery-chip')).toBeInTheDocument();
+  });
+
+  it('omits the recovery chip when the node lacks volume protection', () => {
+    nodesState.hasCapability.mockReturnValue(false);
+    render(<EditorView {...makeProps({ recoveryResult })} />);
+    expect(screen.queryByTestId('recovery-chip')).not.toBeInTheDocument();
+  });
+});
 
 describe('EditorView Anatomy layout', () => {
   afterEach(() => localStorage.clear());

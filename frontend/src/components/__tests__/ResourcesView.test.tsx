@@ -36,7 +36,10 @@ vi.mock('@/context/LicenseContext', () => ({ useLicense: () => licenseState }));
 const authState = { isAdmin: true };
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ isAdmin: authState.isAdmin, can: () => true }) }));
 
-const nodesState: { activeNode: { id: number } | null } = { activeNode: { id: 1 } };
+const nodesState: { activeNode: { id: number } | null; hasCapability: ReturnType<typeof vi.fn> } = {
+  activeNode: { id: 1 },
+  hasCapability: vi.fn(() => true),
+};
 vi.mock('@/context/NodeContext', () => ({ useNodes: () => nodesState }));
 
 const trivyState = { available: false };
@@ -102,6 +105,7 @@ beforeEach(() => {
   mockedFetch.mockReset();
   licenseState.isPaid = true;
   nodesState.activeNode = { id: 1 };
+  nodesState.hasCapability.mockReturnValue(true);
   authState.isAdmin = true;
   trivyState.available = false;
   mobileState.value = false;
@@ -912,6 +916,48 @@ describe('ResourcesView', () => {
     // State badge and the Current filter pill both render this label.
     expect(screen.getAllByText('Current').length).toBeGreaterThanOrEqual(2);
     expect(screen.getByRole('button', { name: /release rollback protection/i })).toBeInTheDocument();
+  });
+
+  it('shows the Rollback tab when the node advertises volume protection', async () => {
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/system/resources') return Promise.resolve(jsonResponse({ images: [], volumes: [], networks: [] }));
+      if (url === '/system/docker-df') return Promise.resolve(jsonResponse(reclaimableUsage(0, 0)));
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    render(<ResourcesView />);
+    expect(await screen.findByRole('tab', { name: /rollback/i })).toBeInTheDocument();
+  });
+
+  it('hides the Rollback tab and skips its read when the node lacks volume protection', async () => {
+    nodesState.hasCapability.mockReturnValue(false);
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/system/resources') return Promise.resolve(jsonResponse({ images: [], volumes: [], networks: [] }));
+      if (url === '/system/docker-df') return Promise.resolve(jsonResponse(reclaimableUsage(0, 0)));
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    render(<ResourcesView />);
+    await waitFor(() => expect(mockedFetch.mock.calls.some(([url]) => url === '/system/resources')).toBe(true));
+
+    expect(screen.queryByRole('tab', { name: /rollback/i })).not.toBeInTheDocument();
+    expect(mockedFetch.mock.calls.some(([url]) => url === '/system/rollback/generations')).toBe(false);
+  });
+
+  it('hides the Rollback sub-tab on a phone when the node lacks volume protection', async () => {
+    mobileState.value = true;
+    nodesState.hasCapability.mockReturnValue(false);
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/system/resources') return Promise.resolve(jsonResponse({ images: [], volumes: [], networks: [] }));
+      if (url === '/system/docker-df') return Promise.resolve(jsonResponse(reclaimableUsage(0, 0)));
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    render(<ResourcesView />);
+    await waitFor(() => expect(mockedFetch.mock.calls.some(([url]) => url === '/system/resources')).toBe(true));
+
+    expect(screen.queryByRole('tab', { name: /rollback/i })).not.toBeInTheDocument();
+    expect(mockedFetch.mock.calls.some(([url]) => url === '/system/rollback/generations')).toBe(false);
   });
 
   describe('masthead and prune verbs', () => {

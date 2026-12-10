@@ -9,6 +9,7 @@ import { getStackRuntimeMode } from './stackRuntimeMode';
 import { RecoveryPanel } from './RecoveryPanel';
 import { StackOperationBanner } from './StackOperationBanner';
 import { retryHandlerFor } from './recovery-retry';
+import { useNodes } from '@/context/NodeContext';
 import { composeServiceNames } from '@/lib/composeServiceUrl';
 import { lockedServiceUrlReasons } from '@/lib/serviceUrlResolve';
 import type { EditorViewProps } from './EditorView';
@@ -101,6 +102,8 @@ export function MobileStackDetail(props: EditorViewProps) {
     } = props;
 
     const [segment, setSegment] = useState<Segment>('logs');
+    const { hasCapability } = useNodes();
+    const recoveryEnabled = hasCapability('volume-protection-v1');
 
     const sourceServices = useMemo(() => composeServiceNames(content || ''), [content]);
     const lockedServices = useMemo(() => lockedServiceUrlReasons(serviceUrlEntry), [serviceUrlEntry]);
@@ -197,7 +200,7 @@ export function MobileStackDetail(props: EditorViewProps) {
                     className="mx-4 mt-3 shrink-0"
                 />
 
-                {recoveryResult && loadingAction == null && (
+                {recoveryEnabled && recoveryResult && loadingAction == null && (
                     <div className="shrink-0 px-4 pt-3">
                         <RecoveryPanel
                             stackName={stackName}

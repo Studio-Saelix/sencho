@@ -56,6 +56,9 @@ vi.mock('../ErrorBoundary', () => ({ default: ({ children }: { children: ReactNo
 // default Modal style anyway).
 vi.mock('./StackOperationBanner', () => ({ StackOperationBanner: () => null }));
 
+const nodesState = vi.hoisted(() => ({ hasCapability: vi.fn(() => true) }));
+vi.mock('@/context/NodeContext', () => ({ useNodes: () => nodesState }));
+
 function makeProps(over: Partial<EditorViewProps> = {}): EditorViewProps {
     return {
         stackName: 'web',
@@ -176,6 +179,29 @@ describe('MobileStackDetail segments', () => {
         render(<MobileStackDetail {...makeProps({ onMobileBack })} />);
         fireEvent.click(screen.getByRole('button', { name: 'Back to stacks' }));
         expect(onMobileBack).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('MobileStackDetail recovery surface capability', () => {
+    const recoveryResult = {
+        action: 'update' as const,
+        rolledBack: false,
+        errorMessage: 'pull failed: connection reset',
+        startedAt: 1000,
+        endedAt: 4000,
+    };
+
+    afterEach(() => { nodesState.hasCapability.mockReturnValue(true); });
+
+    it('renders the recovery panel when the node advertises volume protection', () => {
+        render(<MobileStackDetail {...makeProps({ recoveryResult })} />);
+        expect(screen.getByTestId('recovery-panel')).toBeInTheDocument();
+    });
+
+    it('omits the recovery panel when the node lacks volume protection', () => {
+        nodesState.hasCapability.mockReturnValue(false);
+        render(<MobileStackDetail {...makeProps({ recoveryResult })} />);
+        expect(screen.queryByTestId('recovery-panel')).not.toBeInTheDocument();
     });
 });
 

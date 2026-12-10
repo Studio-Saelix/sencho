@@ -334,7 +334,11 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
     const canReadResources = can('stack:read');
     const canDeployResources = can('stack:deploy');
     const canEditSecurityPolicy = can('stack:edit');
-    const { activeNode } = useNodes();
+    const { activeNode, hasCapability } = useNodes();
+    const volumeProtectionEnabled = hasCapability('volume-protection-v1');
+    // A hidden Rollback tab must not leave the view parked on a section the
+    // active node cannot show.
+    const activeResourceTab = !volumeProtectionEnabled && resourceTab === 'rollback' ? 'images' : resourceTab;
 
     // Loading ownership follows data ownership. The inventory tables, the
     // external-container list, rollback generations, and scan summaries each
@@ -380,12 +384,13 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
     }, 0, { onError: notifyRefreshFailed });
 
     const rollbackRegion = useRegionData(nodeScope, async (signal) => {
+        if (!volumeProtectionEnabled) return [];
         const res = await apiFetch('/system/rollback/generations', { signal });
         assertReadOk(res, '/system/rollback/generations');
         const body: unknown = await res.json();
         if (!Array.isArray(body)) throw new Error('/system/rollback/generations returned a malformed body');
         return body as RollbackGeneration[];
-    }, 0, { onError: notifyRefreshFailed });
+    }, volumeProtectionEnabled ? 0 : 1, { onError: notifyRefreshFailed });
 
     const scanSummariesRegion = useRegionData(nodeScope, async (signal) => {
         const res = await apiFetch('/security/image-summaries', { signal });
@@ -887,7 +892,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
         <>
             {/* Resource Tabs */}
             <Tabs
-                value={resourceTab}
+                value={activeResourceTab}
                 onValueChange={(v) => setResourceTab(v as typeof resourceTab)}
                 className="flex-1 flex flex-col w-full min-h-[400px]"
             >
@@ -896,13 +901,15 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                     <div className="mb-3">{actions}</div>
                     <MobileSubTabs
                         ariaLabel="Resource sections"
-                        active={resourceTab}
+                        active={activeResourceTab}
                         onSelect={setResourceTab}
                         tabs={[
                             { value: 'images', label: 'Images', count: inventoryRegion.data === null ? undefined : images.length },
                             { value: 'volumes', label: 'Volumes', count: inventoryRegion.data === null ? undefined : volumes.length },
                             { value: 'unmanaged', label: 'External', count: orphansRegion.data === null ? undefined : totalOrphansCount },
-                            { value: 'rollback', label: 'Rollback', count: rollbackRegion.data === null ? undefined : rollbackGenerations.length },
+                            ...(volumeProtectionEnabled
+                                ? [{ value: 'rollback' as const, label: 'Rollback', count: rollbackRegion.data === null ? undefined : rollbackGenerations.length }]
+                                : []),
                         ]}
                     />
                     </>
@@ -930,14 +937,16 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                                     )}
                                 </TabsTrigger>
                             </TabsHighlightItem>
-                            <TabsHighlightItem value="rollback">
-                                <TabsTrigger value="rollback" className="relative">
-                                    Rollback
-                                    {rollbackRegion.data !== null && (
-                                        <span className="ml-1.5 text-[10px] text-stat-subtitle tabular-nums">{rollbackGenerations.length}</span>
-                                    )}
-                                </TabsTrigger>
-                            </TabsHighlightItem>
+                            {volumeProtectionEnabled && (
+                                <TabsHighlightItem value="rollback">
+                                    <TabsTrigger value="rollback" className="relative">
+                                        Rollback
+                                        {rollbackRegion.data !== null && (
+                                            <span className="ml-1.5 text-[10px] text-stat-subtitle tabular-nums">{rollbackGenerations.length}</span>
+                                        )}
+                                    </TabsTrigger>
+                                </TabsHighlightItem>
+                            )}
                         </TabsHighlight>
                     </TabsList>
                     <div className="ml-auto">{actions}</div>
@@ -1329,22 +1338,24 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                     </TabsContent>
 
                     {/* Rollback */}
-                    <TabsContent value="rollback" className="m-0 border-0 p-0 animate-in fade-in-0 duration-200">
-                        <RollbackGenerationsTab
-                            generations={rollbackGenerations}
-                            isLoading={rollbackRegion.data === null && rollbackRegion.status !== 'failed'}
-                            loadError={rollbackRegion.data === null && rollbackRegion.status === 'failed'}
-                            loadErrorReason={reasonFor(
-                                rollbackRegion.data === null && rollbackRegion.status === 'failed'
-                                    ? remoteReadFailureOf(rollbackRegion.error)
-                                    : null,
-                            )}
-                            onRetry={retryPage}
-                            isAdmin={isAdmin}
-                            nodeId={activeNode?.id}
-                            onReleased={refreshAll}
-                        />
-                    </TabsContent>
+                    {volumeProtectionEnabled && (
+                        <TabsContent value="rollback" className="m-0 border-0 p-0 animate-in fade-in-0 duration-200">
+                            <RollbackGenerationsTab
+                                generations={rollbackGenerations}
+                                isLoading={rollbackRegion.data === null && rollbackRegion.status !== 'failed'}
+                                loadError={rollbackRegion.data === null && rollbackRegion.status === 'failed'}
+                                loadErrorReason={reasonFor(
+                                    rollbackRegion.data === null && rollbackRegion.status === 'failed'
+                                        ? remoteReadFailureOf(rollbackRegion.error)
+                                        : null,
+                                )}
+                                onRetry={retryPage}
+                                isAdmin={isAdmin}
+                                nodeId={activeNode?.id}
+                                onReleased={refreshAll}
+                            />
+                        </TabsContent>
+                    )}
                 </div>
             </Tabs>
         </>
