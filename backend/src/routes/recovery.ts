@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { checkPermission, type PermissionAction } from '../middleware/permissions';
+import { requireUserSession } from '../middleware/tierGates';
 import type { ResourceType } from '../services/DatabaseService';
 import { isValidStackName } from '../utils/validation';
 import { buildLocalRecoveryNodeDescriptor, getLocalVolumeProtectionStatus } from '../services/recovery/capability';
@@ -440,6 +441,7 @@ recoveryRouter.get('/repository', handle(async (req, res) => {
  * step and continues instead of starting over.
  */
 recoveryRouter.post('/repository', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   if (!requireRecoveryPermission(req, res, 'system:settings')) return;
   const body = parseBody(repositoryBody, req.body);
   const result = await engineService(req).admitRepositoryInit({
@@ -466,6 +468,7 @@ recoveryRouter.post('/repository', handle(async (req, res) => {
  * request answers `202`; a replay of the same key answers `200`.
  */
 recoveryRouter.post('/repository/check', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   if (!requireRecoveryPermission(req, res, 'system:settings')) return;
   const body = parseBody(repositoryCheckBody, req.body);
   const method = body.method ?? 'engine_check_metadata';
@@ -534,6 +537,7 @@ recoveryRouter.get('/settings', handle((req, res) => {
  * until `enabled` is true, and its cron is read in UTC.
  */
 recoveryRouter.put('/settings', handle((req, res) => {
+  if (!requireUserSession(req, res)) return;
   if (!requireRecoveryPermission(req, res, 'system:settings')) return;
   const body = parseBody(retentionSettingsBody, req.body);
   try {
@@ -571,6 +575,7 @@ recoveryRouter.get('/retention/plan', handle((req, res) => {
  * operation and the run's evidence.
  */
 recoveryRouter.post('/retention/execute', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   if (!requireRecoveryPermission(req, res, 'system:settings')) return;
   const body = parseBody(retentionExecuteBody, req.body);
   const result = await engineService(req).admitRetentionExecute({
@@ -1018,6 +1023,7 @@ recoveryRouter.get('/storage/:storageId/points', handle(async (req, res) => {
  * and the locks. A held or stale lock is a `409` here, not a background failure.
  */
 recoveryRouter.post('/storage/points', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(createPointBody, req.body);
   const result = await engineService(req).admitCreatePoint({
     nodeId: req.nodeId,
@@ -1042,6 +1048,7 @@ recoveryRouter.post('/storage/points', handle(async (req, res) => {
  * the directory Sencho authorized.
  */
 recoveryRouter.post('/storage/roots/points', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(createFsPointBody, req.body);
   const result = await engineService(req).admitCreateFsPoint({
     stackName: body.stackName,
@@ -1102,6 +1109,7 @@ recoveryRouter.post('/points/:pointId/verify', handle(async (req, res) => {
  * confirmation, and it lives on `/overwrite` below.
  */
 recoveryRouter.post('/points/:pointId/restore', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(restoreBody, req.body);
   if (body.targetMode !== undefined && body.targetMode !== 'new_volume') {
     throw new RecoveryError('invalid_request', {
@@ -1127,6 +1135,7 @@ recoveryRouter.post('/points/:pointId/restore', handle(async (req, res) => {
  * point.
  */
 recoveryRouter.post('/points/:pointId/restore/path', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(restorePathBody, req.body);
   const pointPath = parsePointPath(body.path);
   const pointId = paramOf(req, 'pointId');
@@ -1277,6 +1286,7 @@ recoveryRouter.get('/points/:pointId/browse', handle(async (req, res) => {
  * whole one.
  */
 recoveryRouter.get('/points/:pointId/download', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   if (req.query.path === undefined) throw new RecoveryError('invalid_request');
   const path = parsePointPath(req.query.path);
   const { controller, detach } = abortOnClose(res);
@@ -1392,6 +1402,7 @@ recoveryRouter.post('/points/:pointId/overwrite/preview', handle(async (req, res
  * sent again once the operator has previewed and confirmed again.
  */
 recoveryRouter.post('/points/:pointId/overwrite', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(overwriteBody, req.body);
   const pointId = paramOf(req, 'pointId');
   const result = await engineService(req).admitOverwrite({
@@ -1424,6 +1435,7 @@ recoveryRouter.post('/points/:pointId/overwrite', handle(async (req, res) => {
  * next thing that happens to that data is the operator's decision.
  */
 recoveryRouter.post('/restores/:intentId/resolve', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(resolveBody, req.body);
   const intentId = paramOf(req, 'intentId');
   const result = await engineService(req).resolveOverwrite({
@@ -1478,6 +1490,7 @@ recoveryRouter.get('/operations/:id', handle(async (req, res) => {
 
 /** Ask a running operation to stop. Its point is settled first, then the operation. */
 recoveryRouter.post('/operations/:id/cancel', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const operation = RecoveryOperationStore.getInstance().get(paramOf(req, 'id'));
   if (!operation) {
     if (!mayLearnIdIsUnknown(req, 'protect', 'restore', 'configure')) {
@@ -1664,6 +1677,7 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
  * reopen the storage.
  */
 recoveryRouter.post('/locks/release', handle(async (req, res) => {
+  if (!requireUserSession(req, res)) return;
   const body = parseBody(lockReleaseBody, req.body);
   if (body.scope === 'repository') {
     if (!requireRecoveryPermission(req, res, 'system:settings')) return;

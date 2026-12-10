@@ -17,6 +17,17 @@ vi.mock('../helpers/nodeProxyJson', () => ({
   readNodeProxyJson: (args: { nodeId: number; path: string; headers?: Record<string, string> }) => mockRead(args),
 }));
 
+// These cases exercise the recovery preflight, not the operator-session
+// capability. Make every hop target advertise operator sessions so the session
+// gate lets the request reach the preflight it is asserting.
+vi.mock('../helpers/remoteCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../helpers/remoteCapabilities')>();
+  return {
+    ...actual,
+    probeTargetCapability: async () => ({ kind: 'supported' }),
+  };
+});
+
 let tmpDir: string;
 let app: import('express').Express;
 let authHeader: string;

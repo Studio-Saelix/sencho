@@ -1,0 +1,346 @@
+/**
+ * The 0.98.7 destructive-route session boundary.
+ *
+ * Three layers are asserted for the routes added to the literal table:
+ *   1. the node's own guards refuse a token or machine credential directly;
+ *   2. the hub refuses a token before any hop, with a stable code;
+ *   3. a node that predates `operator-sessions-v1` is refused
+ *      `NODE_UPGRADE_REQUIRED` for a person session.
+ *
+ * It also covers S-6: a session-gated mutation is bound by the SHA-256 of its
+ * bytes on a confidential transport, and is refused with the TLS-specific code
+ * on a non-confidential one.
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import http from 'http';
+import request from 'supertest';
+import jwt from 'jsonwebtoken';
+import crypto from 'crypto';
+import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
+import { SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
+import { OPERATOR_SESSION_REQUIRED_CODE } from '../helpers/operatorSessionRoutes';
+
+let tmpDir: string;
+let app: import('express').Express;
+let db: import('../services/DatabaseService').DatabaseService;
+let adminUserId: number;
+let adminCookie: string;
+let machineAuth: string;
+
+let legacyServer: http.Server;
+let currentServer: http.Server;
+let legacyNodeId: number;
+let currentNodeId: number;
+
+const legacyHops: Array<{ method: string; url: string }> = [];
+const currentHops: Array<{ method: string; url: string }> = [];
+
+const TEST_API_TOKEN = 'sen_sk_Zfnz38vFCBCTAAcu2lU64s83Dic1HgApF5Z9WZO9VJgAlL6Ny';
+const TEST_API_TOKEN_HASH = '2c19ca3138ca64d101368834ca23fc14255eb6cbf3a7a08f4437edd55c2fdd5a';
+
+const NEWLY_GATED = SESSION_GATED_ADMIN_ROUTES.filter(
+  (entry) => entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/'),
+);
+
+function concretePath(pattern: string): string {
+  return pattern
+    .replace(':pointId', '5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44')
+    .replace(':intentId', '3f4a9c1e-7b2d-4e6a-8c5f-1d0e2b3a4c5d')
+    .replace(':id', '42')
+    .replace(':storageId', 'storage-1');
+}
+
+function fullPath(entry: { path: string }): string {
+  return `/api${concretePath(entry.path)}`;
+}
+
+function withQuery(entry: { path: string }, url: string): string {
+  // The download route refuses an absent path before doing any work, which
+  // still proves the guard let the session through.
+  return entry.path.endsWith('/download') ? `${url}?path=not-absolute` : url;
+}
+
+function remote(capabilities: string[], hops: Array<{ method: string; url: string }>): http.Server {
+  return http.createServer((req, res) => {
+    if (req.url?.startsWith('/api/meta')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.98.7', capabilities, startedAt: Date.now() }));
+      return;
+    }
+    hops.push({ method: req.method ?? '', url: req.url ?? '' });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true }));
+  });
+}
+
+async function listen(server: http.Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return (server.address() as import('net').AddressInfo).port;
+}
+
+beforeAll(async () => {
+  tmpDir = await setupTestDb();
+  ({ app } = await import('../index'));
+  const { DatabaseService } = await import('../services/DatabaseService');
+  db = DatabaseService.getInstance();
+  adminUserId = db.getUserByUsername(TEST_USERNAME)!.id;
+
+  legacyServer = remote(['fleet', 'stacks', 'cross-node-rbac'], legacyHops);
+  currentServer = remote(['fleet', 'stacks', 'cross-node-rbac', 'operator-sessions-v1'], currentHops);
+  const legacyPort = await listen(legacyServer);
+  const currentPort = await listen(currentServer);
+
+  legacyNodeId = db.addNode({
+    name: 'legacy-destructive-remote', type: 'remote', mode: 'proxy', compose_dir: '/tmp',
+    is_default: false, api_url: `http://127.0.0.1:${legacyPort}`, api_token: 'legacy-destructive-token',
+  });
+  currentNodeId = db.addNode({
+    name: 'current-destructive-remote', type: 'remote', mode: 'proxy', compose_dir: '/tmp',
+    is_default: false, api_url: `http://127.0.0.1:${currentPort}`, api_token: 'current-destructive-token',
+  });
+
+  db.addApiToken({
+    token_hash: TEST_API_TOKEN_HASH,
+    name: 'destructive-route-test',
+    scope: 'full-admin',
+    user_id: adminUserId,
+    created_at: Date.now(),
+    expires_at: null,
+  });
+
+  const login = await request(app)
+    .post('/api/auth/login')
+    .send({ username: TEST_USERNAME, password: TEST_PASSWORD });
+  const cookies = login.headers['set-cookie'] as string | string[];
+  adminCookie = Array.isArray(cookies) ? cookies[0] : cookies;
+
+  machineAuth = `Bearer ${jwt.sign({ scope: 'node_proxy', nodeId: 1 }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+});
+
+afterAll(async () => {
+  for (const server of [legacyServer, currentServer]) {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  cleanupTestDb(tmpDir);
+});
+
+beforeEach(() => {
+  legacyHops.length = 0;
+  currentHops.length = 0;
+  invalidateRemoteMetaCache(currentNodeId);
+  invalidateRemoteMetaCache(legacyNodeId);
+});
+
+function apiToken(): string {
+  return `Bearer ${TEST_API_TOKEN}`;
+}
+
+async function callRoute(
+  entry: { method: string; path: string },
+  auth: { token?: boolean; cookie?: string; nodeId?: number },
+): Promise<request.Response> {
+  const call = (request(app) as unknown as Record<string, (url: string) => request.Test>)[entry.method.toLowerCase()](
+    withQuery(entry, fullPath(entry)),
+  );
+  if (auth.token) call.set('Authorization', apiToken());
+  if (auth.cookie) call.set('Cookie', auth.cookie);
+  if (auth.nodeId !== undefined) call.set('x-node-id', String(auth.nodeId));
+  return call.send({});
+}
+
+describe('the node refuses a non-person credential directly', () => {
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    '%s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { token: true });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    },
+  );
+
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'lets a person session reach %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { cookie: adminCookie });
+      expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    },
+  );
+
+  it('refuses a background backup with the named code, not a 500', async () => {
+    // The shape a scheduler or another machine writer would send. The gate must
+    // answer before the engine admits an operation.
+    const res = await request(app)
+      .post('/api/recovery/storage/points')
+      .set('Authorization', machineAuth)
+      .send({ volumeName: 'web_data', idempotencyKey: 'background-backup-1' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+
+  it('refuses a background restore with the named code, not a 500', async () => {
+    const res = await request(app)
+      .post('/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/restore')
+      .set('Authorization', machineAuth)
+      .send({ targetVolumeName: 'web_data_restore', idempotencyKey: 'background-restore-1' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+
+  it('refuses a machine credential on a gated recovery route', async () => {
+    const res = await request(app)
+      .post('/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/restore')
+      .set('Authorization', machineAuth)
+      .send({ targetVolumeName: 'x', idempotencyKey: 'machine-call' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+
+  it('lets a signed-in person session through the same guard', async () => {
+    // A missing body is rejected by the route's own validation, not by the
+    // session guard, which proves the session reached the route.
+    const res = await request(app)
+      .post('/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/restore')
+      .set('Cookie', adminCookie)
+      .send({});
+
+    expect(res.status).not.toBe(403);
+    expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+});
+
+describe('the deliberately ungated recovery reads stay reachable', () => {
+  it('lets an API token browse a point without the session boundary', async () => {
+    const res = await request(app)
+      .get('/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/browse?path=/')
+      .set('Authorization', apiToken());
+
+    expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+
+  it('lets an API token ask for the read-only overwrite preview', async () => {
+    const res = await request(app)
+      .post('/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/overwrite/preview')
+      .set('Authorization', apiToken())
+      .send({});
+
+    expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+
+  it('refuses the same token a backup download', async () => {
+    const res = await request(app)
+      .get('/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/download?path=/db/data.sqlite')
+      .set('Authorization', apiToken());
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+});
+
+describe('the hub refuses a token before the hop', () => {
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    '%s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { token: true, nodeId: currentNodeId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(currentHops).toEqual([]);
+    },
+  );
+
+  it('records the refusal on the hub, not on the node', async () => {
+    await request(app)
+      .post('/api/security/policies')
+      .set('Authorization', apiToken())
+      .set('x-node-id', String(legacyNodeId))
+      .send({ name: 'token-policy' });
+
+    const rows = db.getAuditLogs({ search: 'Refused node administration', limit: 50 }).entries;
+    expect(rows.some((row) => row.path === '/api/security/policies'
+      && row.node_id === legacyNodeId
+      && row.status_code === 403
+      && row.summary.includes(OPERATOR_SESSION_REQUIRED_CODE))).toBe(true);
+  });
+});
+
+describe('a 0.98.5 node is refused NODE_UPGRADE_REQUIRED for a person session', () => {
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    '%s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { cookie: adminCookie, nodeId: legacyNodeId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe('NODE_UPGRADE_REQUIRED');
+      expect(legacyHops).toEqual([]);
+    },
+  );
+});
+
+describe('S-6 body binding and transport refusal', () => {
+  it('refuses a session-gated mutation over a non-confidential transport', async () => {
+    const { prepareOperatorAssertionHop, resetOperatorAssertionSupportCacheForTest } = await import('../services/operatorAssertion/mint');
+    const node = db.getNode(currentNodeId)!;
+    db.bindNodeOperatorIdentity(currentNodeId, crypto.randomUUID());
+    const req = {
+      authKind: 'session-cookie',
+      cookies: { sencho_token: 'cookie' },
+      headers: {},
+      method: 'POST',
+      path: '/recovery/points/5b1c/restore',
+      user: { username: TEST_USERNAME, role: 'admin', userId: adminUserId },
+      nodeId: currentNodeId,
+    } as unknown as import('express').Request;
+    const res = {
+      statusCode: 0,
+      body: undefined as unknown,
+      status(code: number) { this.statusCode = code; return this; },
+      json(payload: unknown) { this.body = payload; return this; },
+    };
+    resetOperatorAssertionSupportCacheForTest();
+    const proceed = await prepareOperatorAssertionHop(req, res as unknown as import('express').Response, node, {
+      apiUrl: 'http://sencho.example',
+      apiToken: '',
+      trustedLoopback: false,
+    });
+    expect(proceed).toBe(false);
+    expect(res.statusCode).toBe(403);
+    expect((res.body as { code?: string }).code).toBe('OPERATOR_ASSERTION_TLS_REQUIRED');
+  });
+
+  it('binds a session-gated JSON mutation by the SHA-256 of its bytes', async () => {
+    const { mintOperatorAssertion } = await import('../services/operatorAssertion/mint');
+    db.bindNodeOperatorIdentity(currentNodeId, crypto.randomUUID());
+    const body = Buffer.from(JSON.stringify({
+      targetVolumeName: 'web_data_restore',
+      idempotencyKey: 'restore-body-binding',
+    }));
+    const req = {
+      authKind: 'session-cookie',
+      cookies: { sencho_token: 'cookie' },
+      headers: {},
+      method: 'POST',
+      path: '/recovery/points/5b1c/restore',
+      user: { username: TEST_USERNAME, role: 'admin', userId: adminUserId },
+      nodeId: currentNodeId,
+      proxyOperatorAssertion: true,
+    } as unknown as import('express').Request;
+
+    const minted = mintOperatorAssertion(req, {
+      method: 'POST',
+      forwardedUrl: '/api/recovery/points/5b1c/restore',
+      bodyRule: 'sha256',
+      rawBody: body,
+    });
+
+    expect(minted).not.toBeNull();
+    expect(minted!.claims.body_rule).toBe('sha256');
+    expect(minted!.claims.body_sha256).toBe(crypto.createHash('sha256').update(body).digest('hex'));
+  });
+});

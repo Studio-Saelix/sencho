@@ -1,16 +1,18 @@
 /**
- * The operator-sessions refusal set must stay in step with the routes the node
- * gates with `requireUserSession`. This scans the route sources and the mount
- * table in `index.ts` instead of trusting a hand-written list, so a new
- * session-gated route in a proxied router fails here until the classifier is
- * updated, while hub-only, exempt and non-session routes must stay unrefused.
+ * The literal administrative route table must stay in step with the routes the
+ * node actually gates. This scans the route sources and the mount table in
+ * `index.ts` instead of trusting two hand-written lists, so a new session-gated
+ * route in a proxied router fails here until the table is updated, a table
+ * entry that no route enforces fails here, and a gated route missing from the
+ * table fails here. Hub-only, exempt and non-session routes must stay
+ * unrefused.
  */
 import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
 import ts from 'typescript';
 import { isHubOnlyPath, isProxyExemptPath } from '../helpers/proxyExemptPaths';
-import { isOperatorSessionAdminRoute } from '../helpers/operatorSessionRoutes';
+import { adminRouteFor, normalizeAdminRoutePath, SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 
 const SRC = path.resolve(__dirname, '..');
 const ROUTES_DIR = path.join(SRC, 'routes');
@@ -133,6 +135,8 @@ function collect(source: ts.SourceFile, routers: Set<string>): {
  * images) is conditional, not a route-wide session gate, and must not be
  * treated as one.
  */
+const SESSION_GUARD_NAMES = ['requireUserSession', 'requireLocalUserSession'] as const;
+
 function hasTopLevelSessionGuard(handler: string): boolean {
   const bodyStart = handler.indexOf('{');
   if (bodyStart === -1) return false;
@@ -141,8 +145,13 @@ function hasTopLevelSessionGuard(handler: string): boolean {
     const char = handler[i];
     if (char === '{') depth += 1;
     else if (char === '}') depth -= 1;
-    else if (depth === 1 && handler.startsWith('requireUserSession', i)) {
-      return handler.slice(i + 'requireUserSession'.length).trimStart().startsWith('(');
+    else if (depth === 1) {
+      for (const name of SESSION_GUARD_NAMES) {
+        if (handler.startsWith(name, i)
+          && handler.slice(i + name.length).trimStart().startsWith('(')) {
+          return true;
+        }
+      }
     }
   }
   return false;
@@ -178,7 +187,10 @@ describe('operator-sessions route coverage', () => {
   const mounts = mountedRouters();
   const sessionFiles = fs.readdirSync(ROUTES_DIR)
     .filter((name) => name.endsWith('.ts'))
-    .filter((name) => fs.readFileSync(path.join(ROUTES_DIR, name), 'utf8').includes('requireUserSession'));
+    .filter((name) => {
+      const text = fs.readFileSync(path.join(ROUTES_DIR, name), 'utf8');
+      return text.includes('requireUserSession') || text.includes('requireLocalUserSession');
+    });
 
   const rows: CoverageRow[] = [];
   for (const file of sessionFiles) {
@@ -219,11 +231,12 @@ describe('operator-sessions route coverage', () => {
     expect(rows.filter((row) => !row.proxied && row.sessionGated).length).toBeGreaterThan(0);
   });
 
-  it('refuses exactly the proxied session-gated routes', () => {
+  it('classifies every proxied session-gated route exactly as the literal table does', () => {
     const mismatches: string[] = [];
     for (const row of rows) {
       const stripped = row.fullPath.replace(/^\/api(?=\/|$)/, '') || '/';
-      const caught = isOperatorSessionAdminRoute(row.method, stripped);
+      const entry = adminRouteFor(row.method, stripped);
+      const caught = entry?.decision === 'gated';
       const expected = row.proxied && row.sessionGated;
       if (caught !== expected) {
         mismatches.push(
@@ -234,5 +247,30 @@ describe('operator-sessions route coverage', () => {
       }
     }
     expect(mismatches).toEqual([]);
+  });
+
+  it('fails when a listed route is missing from the code gated set, and the reverse', () => {
+    const key = (method: string, fullPath: string): string =>
+      `${method.toUpperCase()} ${normalizeAdminRoutePath(fullPath.replace(/^\/api(?=\/|$)/, '') || '/')}`;
+    const sourceGated = new Set(
+      rows.filter((row) => row.proxied && row.sessionGated).map((row) => key(row.method, row.fullPath)),
+    );
+    const tableGated = new Set(
+      SESSION_GATED_ADMIN_ROUTES.map((entry) => `${entry.method} ${entry.path}`),
+    );
+    expect([...tableGated].filter((entry) => !sourceGated.has(entry))).toEqual([]);
+    expect([...sourceGated].filter((entry) => !tableGated.has(entry))).toEqual([]);
+  });
+
+  it('classifies every recovery route, gated or not', () => {
+    const recoveryRows = rows.filter((row) => row.file === 'recovery.ts');
+    expect(recoveryRows.length).toBeGreaterThan(0);
+    const unclassified = recoveryRows
+      .map((row) => `${row.method.toUpperCase()} ${row.fullPath.replace(/^\/api(?=\/|$)/, '') || '/'}`)
+      .filter((entry) => {
+        const [method, routePath] = entry.split(' ');
+        return adminRouteFor(method, routePath) === undefined;
+      });
+    expect(unclassified).toEqual([]);
   });
 });

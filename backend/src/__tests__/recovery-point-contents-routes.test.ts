@@ -438,7 +438,6 @@ describe('GET /api/recovery/points/:pointId/browse', () => {
         await request(app).get(download(pointId, '/notes.md')).set('Cookie', viewerCookie),
         await request(app).get(browse(pointId)).set(hop()),
         await request(app).get(browse(pointId)).set(hop()),
-        await request(app).get(download(pointId, '/notes.md')).set(hop()),
       ];
       for (const res of refusals) {
         expect(res.status).toBe(503);
@@ -448,6 +447,9 @@ describe('GET /api/recovery/points/:pointId/browse', () => {
         expect(res.body.error).toMatch(/try again/i);
         expect(res.body.error).not.toMatch(/not available/i);
       }
+      const relayedDownload = await request(app).get(download(pointId, '/notes.md')).set(hop());
+      expect(relayedDownload.status).toBe(403);
+      expect(relayedDownload.body.code).toBe('SESSION_REQUIRED');
       const head = await request(app).head(download(pointId, '/notes.md')).set('Cookie', viewerCookie);
       expect(head.status).toBe(503);
       expect(head.headers['retry-after']).toBe('5');
@@ -488,7 +490,6 @@ describe('who may read a point', () => {
       await request(app).get(download(pointId, '/notes.md')).set('Cookie', viewerCookie),
       await request(app).get(browse(pointId)).set(hop()),
       await request(app).get(browse(pointId)).set(hop()),
-      await request(app).get(download(pointId, '/notes.md')).set(hop()),
     ];
     for (const res of denials) {
       expect(res.status).toBe(403);
@@ -907,17 +908,18 @@ describe('a point\'s contents over the node proxy and the Pilot tunnel', () => {
     const local = await request(app).get(listing).set('Cookie', viewerCookie);
     expect(local.status).toBe(200);
     const localBody = await binary(request(app).get(download(pointId, '/notes.md')).set('Cookie', viewerCookie));
+    expect(localBody.status).toBe(200);
     const localMissing = await request(app).get(browse(pointId, '?path=/nope')).set('Cookie', viewerCookie);
 
     for (const scope of ['node_proxy'] as const) {
       const relayed = await request(app).get(listing).set(hop());
       expect(relayed.status, scope).toBe(200);
       expect(relayed.body, scope).toEqual(local.body);
-      const relayedBody = await binary(request(app).get(download(pointId, '/notes.md')).set(hop()));
-      expect(relayedBody.status, scope).toBe(200);
-      expect((relayedBody.body as Buffer).equals(localBody.body as Buffer), scope).toBe(true);
-      expect(relayedBody.headers['content-length'], scope).toBe(localBody.headers['content-length']);
-      expect(relayedBody.headers['content-disposition'], scope).toBe(localBody.headers['content-disposition']);
+      // A download over the hub is session-gated, so the relayed machine
+      // credential is refused rather than streaming the file.
+      const relayedBody = await request(app).get(download(pointId, '/notes.md')).set(hop());
+      expect(relayedBody.status, scope).toBe(403);
+      expect(relayedBody.body.code, scope).toBe('SESSION_REQUIRED');
       const relayedMissing = await request(app).get(browse(pointId, '?path=/nope')).set(hop());
       expect(relayedMissing.status, scope).toBe(localMissing.status);
       expect(relayedMissing.body, scope).toEqual(localMissing.body);

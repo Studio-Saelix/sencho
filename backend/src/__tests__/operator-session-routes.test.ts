@@ -9,6 +9,10 @@ import {
   operatorSessionsCacheKey,
   operatorSessionsRefusalMessage,
 } from '../helpers/operatorSessionRoutes';
+import {
+  ADMIN_ROUTE_TABLE,
+  SESSION_GATED_ADMIN_ROUTES,
+} from '../services/operatorAssertion/sessionGatedAdminRoutes';
 
 describe('isOperatorSessionAdminRoute', () => {
   it('matches the node-local settings writes', () => {
@@ -57,6 +61,75 @@ describe('isOperatorSessionAdminRoute', () => {
     expect(isOperatorSessionAdminRoute('GET', '/diagnostics/environment')).toBe(true);
     expect(isOperatorSessionAdminRoute('POST', '/diagnostics/environment')).toBe(false);
     expect(isOperatorSessionAdminRoute('GET', '/diagnostics/extra')).toBe(false);
+  });
+
+  it('matches the destructive recovery routes and leaves the deliberate reads alone', () => {
+    for (const [method, path] of [
+      ['POST', '/recovery/repository'],
+      ['POST', '/recovery/repository/check'],
+      ['PUT', '/recovery/settings'],
+      ['POST', '/recovery/retention/execute'],
+      ['POST', '/recovery/storage/points'],
+      ['POST', '/recovery/storage/roots/points'],
+      ['POST', '/recovery/points/5b1c/restore'],
+      ['POST', '/recovery/points/5b1c/restore/path'],
+      ['GET', '/recovery/points/5b1c/download'],
+      ['POST', '/recovery/points/5b1c/overwrite'],
+      ['POST', '/recovery/restores/3f4a/resolve'],
+      ['POST', '/recovery/operations/8f5f/cancel'],
+      ['POST', '/recovery/locks/release'],
+    ]) {
+      expect(isOperatorSessionAdminRoute(method, path), `${method} ${path}`).toBe(true);
+    }
+
+    // The preview is read-only and browse returns metadata and paths, not
+    // contents, so both keep the existing permission. A token can browse but
+    // cannot download or restore.
+    expect(isOperatorSessionAdminRoute('POST', '/recovery/points/5b1c/overwrite/preview')).toBe(false);
+    expect(isOperatorSessionAdminRoute('GET', '/recovery/points/5b1c/browse')).toBe(false);
+    expect(isOperatorSessionAdminRoute('GET', '/recovery/repository')).toBe(false);
+    expect(isOperatorSessionAdminRoute('GET', '/recovery/storage/abc/points')).toBe(false);
+    expect(isOperatorSessionAdminRoute('POST', '/recovery/points/5b1c/verify')).toBe(false);
+  });
+
+  it('matches security policy writes but not scans or status reads', () => {
+    for (const [method, path] of [
+      ['PUT', '/security/trivy-auto-update'],
+      ['PUT', '/security/cve-intel-enabled'],
+      ['PUT', '/security/deploy-block-honor-suppressions'],
+      ['PUT', '/security/evidence-policy'],
+      ['PUT', '/security/pre-deploy-scan-advisory'],
+      ['POST', '/security/policies'],
+      ['PUT', '/security/policies/7'],
+      ['DELETE', '/security/policies/7'],
+      ['POST', '/security/suppressions'],
+      ['PUT', '/security/suppressions/7'],
+      ['DELETE', '/security/suppressions/7'],
+      ['POST', '/security/misconfig-acks'],
+      ['PUT', '/security/misconfig-acks/7'],
+      ['DELETE', '/security/misconfig-acks/7'],
+    ]) {
+      expect(isOperatorSessionAdminRoute(method, path), `${method} ${path}`).toBe(true);
+    }
+
+    expect(isOperatorSessionAdminRoute('GET', '/security/policies')).toBe(false);
+    expect(isOperatorSessionAdminRoute('GET', '/security/suppressions')).toBe(false);
+    expect(isOperatorSessionAdminRoute('POST', '/security/scan')).toBe(false);
+    expect(isOperatorSessionAdminRoute('POST', '/security/trivy-install')).toBe(false);
+  });
+
+  it('keeps the literal table and the classifier in agreement, with one entry per route', () => {
+    const keys = new Set<string>();
+    for (const entry of ADMIN_ROUTE_TABLE) {
+      const key = `${entry.method} ${entry.path}`;
+      expect(keys.has(key), `duplicate table entry ${key}`).toBe(false);
+      keys.add(key);
+      expect(isOperatorSessionAdminRoute(entry.method, entry.path), key)
+        .toBe(entry.decision === 'gated');
+      if (entry.decision === 'gated') expect(entry.guard, key).toBeDefined();
+      else expect(entry.guard, key).toBeUndefined();
+    }
+    expect(SESSION_GATED_ADMIN_ROUTES.every((entry) => entry.decision === 'gated')).toBe(true);
   });
 
   it('leaves stack, container, fleet and volume reads alone', () => {

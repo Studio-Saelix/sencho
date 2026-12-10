@@ -12,7 +12,7 @@ A remote node is in one of these states for operator administration. The same ru
 | State | What it means |
 |---|---|
 | **Refused** | The node does not advertise `operator-sessions-v1`. The hub refuses the session-gated admin routes before forwarding, with `403 NODE_UPGRADE_REQUIRED` and the upgrade path. Stack and fleet reads keep working, and a proxy node's own UI works. A Pilot has no UI, so upgrading is its only path. |
-| **Administered** | The node advertises `operator-sessions-v1` and `operator-assertion-v1`, it has pinned this hub's operator key, and its installation identity is bound on the hub. It accepts a hub operator through a signed assertion, within that operator's hub role. A capable Pilot accepts operational settings, diagnostics and maintenance. |
+| **Administered** | The node advertises `operator-sessions-v1` and `operator-assertion-v1`, it has pinned this hub's operator key, and its installation identity is bound on the hub. It accepts a hub operator through a signed assertion, within that operator's hub role. A capable Pilot accepts operational settings, diagnostics, maintenance, recovery administration and security policy writes. |
 | **Local-only** | On every node, including a capable one, these surfaces belong to the instance and are refused to a hub operator: user management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation. A proxy node's own UI performs them; a Pilot cannot, because it has no local session. |
 | **Unpinned proxy node** | The node advertises `operator-sessions-v1` but not `operator-assertion-v1`. The hub does not mint, and the node returns its ordinary `SESSION_REQUIRED`. Pin the hub key on the node to move it to **Administered**. |
 
@@ -49,6 +49,22 @@ On an **Administered** node, the node applies the same permission checks to the 
 - **Stack and fleet reads** keep working on every node, whatever its state.
 
 The **Local-only** surfaces above are refused even to an Admin hub operator. They need a user signed in on the node itself: a proxy node's own UI performs them, and a Pilot has no local session with which to do them.
+
+## Recovery and security policy routes
+
+A person session is required for the destructive recovery and security actions, on a Pilot and on a proxy node alike:
+
+- restoring a point, including a single-path restore, and overwriting the live volume or directory;
+- creating a point, because it consumes repository space, and deleting points through retention;
+- provisioning or checking the recovery repository, changing retention settings, resolving a restore, cancelling an operation and releasing a stale lock;
+- downloading a file from a point, because a backup download is exfiltration reach for a long-lived token;
+- every security policy write: the scan policies, suppressions, misconfiguration acknowledgements and the deploy-gate toggles.
+
+A token can still read recovery metadata and browse a point's paths. Browse returns names, sizes and paths, not file contents, so it remains a read under the existing permission. The same token cannot download a point file and cannot restore one; a Full Admin token is refused at the hub before the hop with `403 SESSION_REQUIRED`, and the node refuses a direct call with the same code. A narrower token is refused by its existing scope check. The read-only overwrite preview also stays on the existing permission, because it writes nothing.
+
+A node below 0.98.7 does not enforce this boundary. A session-gated recovery or security route aimed at it is refused before the hop with `403 NODE_UPGRADE_REQUIRED`; upgrade the node, or use its own UI when it has one. A Pilot has no own UI, so upgrading is its only path.
+
+Every session-gated mutation carries a SHA-256 binding of its request body in the assertion. A session-gated mutation over a non-confidential proxy transport is refused with `403 OPERATOR_ASSERTION_TLS_REQUIRED` instead of being sent without that binding. A Pilot tunnel and a loopback target are already confidential.
 
 ## Pilot nodes
 

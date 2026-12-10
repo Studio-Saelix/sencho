@@ -49,6 +49,8 @@ import {
   isOperatorSessionAdminRoute,
   operatorSessionsCacheKey,
   operatorSessionsRefusalMessage,
+  OPERATOR_SESSION_REQUIRED_CODE,
+  OPERATOR_SESSION_REQUIRED_MESSAGE,
 } from '../helpers/operatorSessionRoutes';
 import { isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 import { hubImageUpdateJsonParser } from '../middleware/jsonParser';
@@ -833,6 +835,26 @@ export function createRemoteProxyMiddleware(): RequestHandler {
     const node = NodeRegistry.getInstance().getNode(req.nodeId);
     if (!node || node.type !== 'remote') {
       next();
+      return;
+    }
+
+    // A session-gated administrative route is never satisfied by an API token,
+    // a machine credential or a hub background call. Refuse it here, before any
+    // capability probe or hop, so the refusal is attributable on the hub and
+    // does not depend on the node's version. The node enforces the same set for
+    // a direct call; this is the boundary the operator actually reaches.
+    if (
+      isOperatorSessionAdminRoute(req.method, req.path)
+      && (req.apiTokenScope || req.machineAuthScope || req.hubBackgroundCall === true)
+    ) {
+      const summary = `Refused node administration: a machine credential or API token cannot use a session-gated route (${OPERATOR_SESSION_REQUIRED_CODE})`;
+      res.setHeader(REMOTE_READ_FAILURE_HEADER, 'session-required');
+      res.locals.auditSummary = summary;
+      res.status(403).json({
+        error: OPERATOR_SESSION_REQUIRED_MESSAGE,
+        code: OPERATOR_SESSION_REQUIRED_CODE,
+      });
+      recordRefusedAdminRead(req, res, summary);
       return;
     }
 
