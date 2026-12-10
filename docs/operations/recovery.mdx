@@ -143,6 +143,22 @@ See [Troubleshooting: remote node shows offline](/operations/troubleshooting#rem
 
 ---
 
+## Remote node administration stopped after a hub key change
+
+**Symptom:** A node that accepted delegated administration now answers `SESSION_REQUIRED`, `NODE_UPGRADE_REQUIRED`, `OPERATOR_KEY_RETIRED` or `OPERATOR_KEY_NOT_PINNED`, or a Pilot tunnel reports HTTP `409` (`identity_conflict`).
+
+**What to do:**
+
+1. Identify the state from the [mixed-fleet matrix](/operations/operator-administration#mixed-fleet-matrix). A key change can leave a node pinned to a retired key, a re-pin can be missing, and an installation identity change stops minting until it is confirmed.
+2. On the hub, read the active and retired key ids with `GET /api/operator-trust/hub-keys`, and the node's `bound`, `pending`, `reportedKeyIds` and `state` with `GET /api/nodes/{id}/operator-identity`.
+3. If a pending identity is recorded, confirm that exact value; a fresh probe is not a confirmation. See [Installation identity changes](/operations/operator-administration#installation-identity-changes).
+4. If the node holds a wrong, foreign or retired pin, repair it inside the agent container with the keyring command. Re-enrollment replaces the tunnel credential and does not clear the pin. See [Recover from a wrong, foreign or retired pin](/operations/operator-administration#recover-from-a-wrong-foreign-or-retired-pin).
+5. If the hub key store was restored or replaced, read [Recover after a key store restore or replacement](/operations/operator-administration#recover-after-a-key-store-restore-or-replacement) before re-pinning, because the trusted set may have changed with the restore.
+
+If the hub itself will not start, restore it first from [Restoring the hub operator key store](/operations/backup#restoring-the-hub-operator-key-store).
+
+---
+
 ## If none of this helps
 
 - Browse the full [Troubleshooting](/operations/troubleshooting) page for symptom-specific entries.

@@ -265,6 +265,14 @@ The tunnel JWT is bound to the control instance's JWT secret. If you restore the
 
 For the full Pilot Agent trust model (what the control instance trusts about the agent, what the agent trusts about the control instance, and what is not exposed inbound), see [Pilot Agent](/features/pilot-agent#security-and-trust-model).
 
+## Operator trust anchor
+
+Delegated operator administration has its own trust anchor, separate from the tunnel credential. The hub holds an Ed25519 operator-signing key. A node pins that key's public value, from a generated enrollment compose, from the existing-Pilot pin block, or on first use over a confidential tunnel. For each administrative request the hub signs a short-lived assertion, and for the tunnel it signs a handshake proof. The node verifies both against the key it has pinned. The key id and fingerprint are public values, and comparing them out of band is how an operator confirms that the node pinned the intended hub.
+
+The tunnel JWT is not that anchor. It is signed with the instance's `auth_jwt_secret`, which the agent does not hold, so the agent cannot verify the issuer of its own tunnel credential. Possessing the token proves that one was issued, not that the presenter is the hub. The pinned operator key and the signed handshake are the first mechanism the agent can check.
+
+The pin protects operator authority, not confidentiality. A plain tunnel still exposes the tunnel credential and the traffic to an on-path attacker. What the pin prevents is that attacker turning a captured machine credential into a person on the node. Where the traffic itself must be confidential, terminate TLS on the tunnel and let the keyring install on first use. See [Operator administration of remote nodes](/operations/operator-administration) for the mixed-fleet matrix and its known limits.
+
 ## Supply chain security
 
 Every Sencho release image ships a set of verifiable supply-chain artifacts:

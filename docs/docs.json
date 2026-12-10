@@ -359,7 +359,22 @@
               "PUT /api/nodes/{id}",
               "DELETE /api/nodes/{id}",
               "POST /api/nodes/{id}/test",
-              "GET /api/nodes/{id}/meta"
+              "GET /api/nodes/{id}/meta",
+              "GET /api/nodes/{id}/operator-pin",
+              "GET /api/nodes/{id}/operator-identity",
+              "POST /api/nodes/{id}/operator-identity/refresh"
+            ]
+          },
+          {
+            "group": "Operator Trust",
+            "pages": [
+              "GET /api/operator-trust/hub-key",
+              "GET /api/operator-trust/hub-keys",
+              "POST /api/operator-trust/hub-key/rotate",
+              "POST /api/operator-trust/hub-key/{kid}/retire",
+              "GET /api/operator-trust/trusted-hubs",
+              "POST /api/operator-trust/trusted-hubs",
+              "DELETE /api/operator-trust/trusted-hubs/{kid}"
             ]
           },
           {

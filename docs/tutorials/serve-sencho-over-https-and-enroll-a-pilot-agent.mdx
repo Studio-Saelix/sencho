@@ -183,6 +183,8 @@ It does not cover putting a reverse proxy in front of Sencho, which is [Put Senc
     <Frame>
       <img src="/images/tutorials/serve-sencho-over-https-and-enroll-a-pilot-agent/nodes-table-online.png" alt="Nodes table with the Local row and an edge-02 row. edge-02 is Remote, Pilot Agent, with Endpoint tunnel (seen just now) and an Online status." />
     </Frame>
+
+    A verified confidential tunnel is also the higher-assurance path for operator administration. A Pilot with no pinned hub operator key installs the keyring on first use over this `https://` connection, and the hub sends a signed handshake the agent can verify. The plain HTTP first-use path refuses that keyring instead. To pin an existing Pilot by hand, or to understand what each state allows, see [Pin an existing Pilot](/operations/operator-administration#pin-an-existing-pilot) and the [mixed-fleet matrix](/operations/operator-administration#mixed-fleet-matrix).
   </Step>
 </Steps>
 
