@@ -25,6 +25,7 @@
     "diagnostics": "node dist/cli/diagnostics.js",
     "validate-db": "node dist/cli/validateDb.js",
     "operator-key": "node dist/cli/operatorKey.js",
+    "operator-keyring": "node dist/cli/operatorKeyring.js",
     "backup-data": "node dist/cli/backupData.js"
   },
   "keywords": [],
