@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.98.6](https://github.com/Studio-Saelix/sencho/compare/v0.98.5...v0.98.6) (2026-12-10)
+
+
+### Added
+
+* **auth:** delegate operator authority to nodes with signed assertions ([#2433](https://github.com/Studio-Saelix/sencho/issues/2433)) ([f80a363](https://github.com/Studio-Saelix/sencho/commit/f80a363903d39d0029e9df96a2dd999a0b398321))
+* **pilot:** add per-node assisted legacy credential migration ([#2438](https://github.com/Studio-Saelix/sencho/issues/2438)) ([3d7d9c2](https://github.com/Studio-Saelix/sencho/commit/3d7d9c2dff261232af065af5a8fd9a71bdbd6955))
+* **pilot:** bulk out-of-band re-enrollment ([#2437](https://github.com/Studio-Saelix/sencho/issues/2437)) ([2f8ccb5](https://github.com/Studio-Saelix/sencho/commit/2f8ccb507addf2941cd9aefabd7d52d7cb12699c))
+* **system:** add a supported instance signing-secret rotation ([#2435](https://github.com/Studio-Saelix/sencho/issues/2435)) ([adac850](https://github.com/Studio-Saelix/sencho/commit/adac850cfdd1b7a807327f52339afa61c309a0f9))
+
+
+### Fixed
+
+* **auth:** separate machine credential purposes and require user sessions for administration ([#2423](https://github.com/Studio-Saelix/sencho/issues/2423)) ([7d77d83](https://github.com/Studio-Saelix/sencho/commit/7d77d83766f1f1dcb0b239f2638a5cf9867fe43c))
+* **auth:** sign the Pilot loopback path and refuse remote rotation selection ([#2440](https://github.com/Studio-Saelix/sencho/issues/2440)) ([3db2399](https://github.com/Studio-Saelix/sencho/commit/3db239998d094b801769b65eff6448c901a51000)), closes [#2433](https://github.com/Studio-Saelix/sencho/issues/2433)
+* **fleet:** clarify Pilot recovery and refresh enrollment status ([#2441](https://github.com/Studio-Saelix/sencho/issues/2441)) ([267b52e](https://github.com/Studio-Saelix/sencho/commit/267b52e1e59d9c7706416e789c9f5bfda26fa6c4))
+* **fleet:** fall back to legacy prune routes for unupgraded nodes ([#2430](https://github.com/Studio-Saelix/sencho/issues/2430)) ([41cff32](https://github.com/Studio-Saelix/sencho/commit/41cff32b7fdda39aec063d477d7a79c91652ee21))
+* **pilot:** authenticate the pilot bridge loopback listener ([#2431](https://github.com/Studio-Saelix/sencho/issues/2431)) ([128c5fd](https://github.com/Studio-Saelix/sencho/commit/128c5fd56025d0f90a0ea23a5797f668690cab75))
+* **proxy:** refuse session-gated administration to legacy nodes ([#2436](https://github.com/Studio-Saelix/sencho/issues/2436)) ([0790a8b](https://github.com/Studio-Saelix/sencho/commit/0790a8be3994885b1033d41ef7c317d51cc4d398))
+* **volumes:** enforce admin browsing and refuse Sencho's own volumes ([#2425](https://github.com/Studio-Saelix/sencho/issues/2425)) ([9a7c66e](https://github.com/Studio-Saelix/sencho/commit/9a7c66eb4ce16f7646ca29578404939dba9efb0a))
+
 ## [0.98.5](https://github.com/Studio-Saelix/sencho/compare/v0.98.4...v0.98.5) (2026-12-09)
 
 
