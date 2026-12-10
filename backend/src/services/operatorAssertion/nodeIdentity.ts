@@ -56,6 +56,11 @@ function keyringPath(dir = dataDir()): string {
   return path.join(operatorDir(dir), 'keyring.json');
 }
 
+/** The pin file this node reads, for the operator CLI and its output. */
+export function operatorKeyringPath(dir = dataDir()): string {
+  return keyringPath(dir);
+}
+
 function identityPath(dir = dataDir()): string {
   return path.join(operatorDir(dir), 'node-identity.json');
 }
@@ -246,11 +251,41 @@ export class NodeOperatorKeyring {
     writeJson(keyringPath(), state);
   }
 
-  /** Remove a pin, for the documented lost-key recovery path. */
-  public remove(kid: string): void {
+  /**
+   * Remove one pin, for the documented lost-key recovery path.
+   *
+   * Removal is fail-closed and never a fallback: after it the key id verifies
+   * nothing, and a node with no other trusted pin is unadministrable until a
+   * key is pinned locally. It deletes exactly the named record: a retirement
+   * stays terminal for every pin that remains, and no delivery can un-retire
+   * one. Re-adding a removed key is a new local action, not a fallback.
+   *
+   * Returns true when the pin was present and is now gone.
+   */
+  public remove(kid: string): boolean {
     const state = this.load();
-    state.keys = state.keys.filter((entry) => entry.kid !== kid);
+    const remaining = state.keys.filter((entry) => entry.kid !== kid);
+    if (remaining.length === state.keys.length) return false;
+    state.keys = remaining;
     writeJson(keyringPath(), state);
+    return true;
+  }
+
+  /**
+   * Remove every pin belonging to one hub instance, for a hub rebuild or a pin
+   * installed from the wrong hub. Returns the number of pins removed.
+   *
+   * The same fail-closed rule as `remove` applies: nothing is substituted, and
+   * removing the last trusted pin leaves the node unadministrable.
+   */
+  public removeInstance(hubInstanceId: string): number {
+    const state = this.load();
+    const remaining = state.keys.filter((entry) => entry.hubInstanceId !== hubInstanceId);
+    const removed = state.keys.length - remaining.length;
+    if (removed === 0) return 0;
+    state.keys = remaining;
+    writeJson(keyringPath(), state);
+    return removed;
   }
 
   /** Test-only and recovery use: drop every pin. */
