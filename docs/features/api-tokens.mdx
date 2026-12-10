@@ -256,6 +256,8 @@ curl -X PATCH \
 
 The route requires an Admin user signed in on that instance. API tokens, machine credentials and hub operators are refused. Enabling without `confirm: true` answers `400 CONFIRMATION_REQUIRED`. The response returns the token id, name, scope and the new `node_administration` state.
 
+Enabling is refused with `409` and one named code when the token cannot use the grant: a scope other than `full-admin` answers `NODE_ADMINISTRATION_REQUIRES_FULL_ADMIN`, a revoked token answers `NODE_ADMINISTRATION_TOKEN_REVOKED`, an expired token answers `NODE_ADMINISTRATION_TOKEN_EXPIRED`, and a token whose owner no longer has the Admin role answers `NODE_ADMINISTRATION_OWNER_NOT_ADMIN`. Clearing the grant stays allowed in every one of those states, so a stale grant can always be removed.
+
 Every change writes an audit row naming the acting administrator, the token id, the token name at the time and the new state. The token id is the identity, so a rename does not change attribution. The mint predicate re-reads the token row, the grant, the owner and the scope on every hop: revoking the token, clearing the grant, expiring it or demoting its owner stops the next hop. Only a `full-admin` token whose owner still has the Admin role can mint; a Read Only, Deploy Only or Observe Only token is never eligible.
 
 An enabled token reaches a node only when the node advertises `operator-assertion-v2`. A node that was just upgraded can be refused from the hub's cached capability result for up to three minutes with `403 OPERATOR_ASSERTION_V2_UNAVAILABLE` and a retry instruction. A connection test or a completed update clears the cache.

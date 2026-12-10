@@ -141,6 +141,42 @@ apiTokensRouter.patch('/:id/node-administration', authMiddleware, async (req: Re
     const apiToken = db.getApiTokenById(id);
     if (!apiToken) { res.status(404).json({ error: 'API token not found.' }); return; }
 
+    // The grant is only meaningful on a token that can mint: Full Admin scope,
+    // not revoked, not expired, and an owner who still has the Admin role.
+    // Clearing stays allowed in every state so an administrator can remove a
+    // stale grant from a token that can no longer use it.
+    if (enabled) {
+      if (apiToken.revoked_at) {
+        res.status(409).json({
+          error: 'This API token is revoked and cannot be granted node administration.',
+          code: 'NODE_ADMINISTRATION_TOKEN_REVOKED',
+        });
+        return;
+      }
+      if (apiToken.expires_at && apiToken.expires_at < Date.now()) {
+        res.status(409).json({
+          error: 'This API token has expired and cannot be granted node administration.',
+          code: 'NODE_ADMINISTRATION_TOKEN_EXPIRED',
+        });
+        return;
+      }
+      if (apiToken.scope !== 'full-admin') {
+        res.status(409).json({
+          error: 'Only a Full Admin API token can be granted node administration.',
+          code: 'NODE_ADMINISTRATION_REQUIRES_FULL_ADMIN',
+        });
+        return;
+      }
+      const owner = db.getUserById(apiToken.user_id);
+      if (!owner || owner.role !== 'admin') {
+        res.status(409).json({
+          error: 'The token owner no longer has the Admin role, so this token cannot be granted node administration.',
+          code: 'NODE_ADMINISTRATION_OWNER_NOT_ADMIN',
+        });
+        return;
+      }
+    }
+
     db.setApiTokenNodeAdministration(id, enabled);
     const state = enabled ? 'enabled' : 'disabled';
     db.insertAuditLog({

@@ -82,6 +82,10 @@ export const CAPABILITIES = [
   'operator-sessions-v1',
   // A node that verifies hub-delegated operator assertions from a pinned key.
   'operator-assertion-v1',
+  // A node that can parse the version 2 operator assertion claim set (v1 plus
+  // `cred` and `token_id`) and verify a hub-delegated token on the session-gated
+  // administrative routes. A hub never mints version 2 to a node without it.
+  'operator-assertion-v2',
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];

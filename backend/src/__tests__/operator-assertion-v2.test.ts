@@ -98,11 +98,17 @@ function listen(server: http.Server): Promise<number> {
 
 function createToken(
   scope: 'read-only' | 'deploy-only' | 'full-admin',
-  opts: { flag?: boolean; ownerId?: number; name?: string } = {},
+  opts: { flag?: boolean; ownerId?: number; name?: string; expiresAt?: number | null } = {},
 ): { raw: string; id: number; name: string } {
   const ownerId = opts.ownerId ?? adminUserId;
   const name = opts.name ?? `v2-${scope}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const raw = createTestApiToken({ db: DatabaseService, scope, userId: ownerId, name });
+  const raw = createTestApiToken({
+    db: DatabaseService,
+    scope,
+    userId: ownerId,
+    name,
+    expiresAt: opts.expiresAt ?? null,
+  });
   const row = db.getActiveApiTokenByNameAndUser(name, ownerId)!;
   if (opts.flag) db.setApiTokenNodeAdministration(row.id, true);
   return { raw, id: row.id, name };
@@ -335,6 +341,53 @@ describe('token node-administration API', () => {
     expect(disableRow).toBeDefined();
     expect(disableRow!.summary).toContain(`token_id=${token.id}`);
     expect(disableRow!.summary).toContain('renamed-bot');
+  });
+
+  it('refuses the grant on a token that cannot use it', async () => {
+    const readOnly = createToken('read-only', { name: 'read-only-grant' });
+    const scopeRes = await request(app)
+      .patch(`/api/api-tokens/${readOnly.id}/node-administration`)
+      .set('Cookie', adminCookie)
+      .send({ node_administration: true, confirm: true });
+    expect(scopeRes.status).toBe(409);
+    expect(scopeRes.body.code).toBe('NODE_ADMINISTRATION_REQUIRES_FULL_ADMIN');
+    expect(db.getApiTokenById(readOnly.id)!.node_administration).toBe(0);
+
+    const revoked = createToken('full-admin', { name: 'revoked-grant' });
+    db.revokeApiToken(revoked.id);
+    const revokedRes = await request(app)
+      .patch(`/api/api-tokens/${revoked.id}/node-administration`)
+      .set('Cookie', adminCookie)
+      .send({ node_administration: true, confirm: true });
+    expect(revokedRes.status).toBe(409);
+    expect(revokedRes.body.code).toBe('NODE_ADMINISTRATION_TOKEN_REVOKED');
+
+    const expired = createToken('full-admin', { name: 'expired-grant', expiresAt: Date.now() - 60_000 });
+    const expiredRes = await request(app)
+      .patch(`/api/api-tokens/${expired.id}/node-administration`)
+      .set('Cookie', adminCookie)
+      .send({ node_administration: true, confirm: true });
+    expect(expiredRes.status).toBe(409);
+    expect(expiredRes.body.code).toBe('NODE_ADMINISTRATION_TOKEN_EXPIRED');
+
+    const ownerId = db.addUser({ username: 'v2-former-admin', password_hash: 'x', role: 'admin' });
+    const demoted = createToken('full-admin', { name: 'demoted-owner-grant', ownerId });
+    db.getDb().prepare('UPDATE users SET role = ? WHERE id = ?').run('viewer', ownerId);
+    const demotedRes = await request(app)
+      .patch(`/api/api-tokens/${demoted.id}/node-administration`)
+      .set('Cookie', adminCookie)
+      .send({ node_administration: true, confirm: true });
+    expect(demotedRes.status).toBe(409);
+    expect(demotedRes.body.code).toBe('NODE_ADMINISTRATION_OWNER_NOT_ADMIN');
+
+    // Clearing remains possible on a token that cannot mint, so a stale grant
+    // can always be removed.
+    const clearRevoked = await request(app)
+      .patch(`/api/api-tokens/${revoked.id}/node-administration`)
+      .set('Cookie', adminCookie)
+      .send({ node_administration: false });
+    expect(clearRevoked.status).toBe(200);
+    expect(clearRevoked.body.node_administration).toBe(false);
   });
 
   it('is admin-only and refuses an API token', async () => {
