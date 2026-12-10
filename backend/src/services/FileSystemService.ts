@@ -2777,10 +2777,12 @@ export class FileSystemService {
   }
 
   /**
-   * Capture the current managed stack files (PROTECTED_STACK_FILES plus configured
-   * project env files) in memory and return a function that puts them back,
-   * faithfully (writing the captured contents and removing any managed file that
-   * did not exist when captured).
+   * Capture the protected stack files, configured project env files, and every
+   * file the current backup slot holds, then return a function that puts them
+   * back, faithfully (writing the captured contents and removing any file that
+   * did not exist when captured). The slot's own files are included because a
+   * restore writes every one of them into the stack, including a slot file
+   * outside the managed set.
    *
    * Used by the rollback route to undo a restored backup when the policy gate
    * blocks before the deploy commits: restoreStackFiles has already overwritten
@@ -2802,6 +2804,25 @@ export class FileSystemService {
       }
     } catch {
       // DB read failure: snapshot without project env files (safe fallback).
+    }
+
+    // The restore copies every file the backup slot holds, including one outside
+    // the managed set above (for example a project env file configured when the
+    // backup was taken). Capture those too, or a blocked rollback's undo leaves
+    // the restored copy in place instead of the file it overwrote. Resolve the
+    // slot against its root exactly as restoreStackFiles does.
+    const backupRoot = path.resolve(getBackupBaseDir());
+    const backupDir = path.resolve(backupRoot, String(this.nodeId), stackName);
+    if (!backupDir.startsWith(backupRoot + path.sep)) {
+      throw Object.assign(new Error('Path escapes backup directory'), { code: 'INVALID_PATH' });
+    }
+    try {
+      for (const item of await fsPromises.readdir(backupDir)) {
+        if (!BACKUP_MARKER_FILES.has(item)) files.add(item);
+      }
+    } catch (e: unknown) {
+      // No backup slot means no restore to undo; anything else is a real read failure.
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
     }
 
     for (const file of files) {

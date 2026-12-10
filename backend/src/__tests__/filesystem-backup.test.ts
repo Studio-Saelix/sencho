@@ -347,6 +347,40 @@ describe('FileSystemService backup location', () => {
     expect(await fsPromises.readFile(path.join(stackDir, 'compose.yaml'), 'utf-8')).toBe('name: current\n');
   });
 
+  it('snapshotStackFiles revert restores every file the backup restore overwrites', async () => {
+    const stackName = 'revert-slot-extra';
+    const stackDir = path.join(composeDir, stackName);
+    await fsPromises.mkdir(stackDir, { recursive: true });
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), 'name: target\n', 'utf-8');
+
+    const service = FileSystemService.getInstance();
+    await service.backupStackFiles(stackName);
+
+    // A slot file outside the managed set (a project env file configured when
+    // the backup was taken, or an older slot) is still copied back by restore.
+    const backupDir = path.join(dataDir, 'backups', '1', stackName);
+    await fsPromises.writeFile(path.join(backupDir, 'legacy.env'), 'TOKEN=backup\n', 'utf-8');
+    await fsPromises.writeFile(path.join(backupDir, 'fresh.env'), 'ADDED=backup\n', 'utf-8');
+
+    // Current state: a different compose, a different live legacy.env, and no
+    // fresh.env yet.
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), 'name: current\n', 'utf-8');
+    await fsPromises.writeFile(path.join(stackDir, 'legacy.env'), 'TOKEN=current\n', 'utf-8');
+
+    const revert = await service.snapshotStackFiles(stackName);
+    await service.restoreStackFiles(stackName);
+
+    expect(await fsPromises.readFile(path.join(stackDir, 'compose.yaml'), 'utf-8')).toBe('name: target\n');
+    expect(await fsPromises.readFile(path.join(stackDir, 'legacy.env'), 'utf-8')).toBe('TOKEN=backup\n');
+    expect(await fsPromises.readFile(path.join(stackDir, 'fresh.env'), 'utf-8')).toBe('ADDED=backup\n');
+
+    await revert();
+
+    expect(await fsPromises.readFile(path.join(stackDir, 'compose.yaml'), 'utf-8')).toBe('name: current\n');
+    expect(await fsPromises.readFile(path.join(stackDir, 'legacy.env'), 'utf-8')).toBe('TOKEN=current\n');
+    await expect(fsPromises.access(path.join(stackDir, 'fresh.env'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('restoreStackFiles leaves non-managed files untouched', async () => {
     const stackName = 'userdata';
     const stackDir = path.join(composeDir, stackName);
