@@ -6,7 +6,7 @@ description: Capture, verify, and restore the data inside a named Docker volume 
 A recovery point is a snapshot of the bytes inside one named Docker volume, or inside one directory a stack binds or keeps its source in, stored in a recovery repository on the node that holds that data. Sencho creates points, checks their integrity, and restores them into a new volume or back over the data they came from. This page covers the storage rules behind those actions and the HTTP calls that drive them.
 
 <Note>
-  Volume recovery points are managed through Sencho's API. The examples on this page use an API token created in **Settings > API Tokens**. See [API Overview](/api-reference/overview) for the token scopes, the base URL, and node routing. Every `GET` request, including status, points, browse, download, and operations, passes the scope check for a Read Only, Deploy Only, or Full Admin token; the role the token maps to still decides which records it may read. Every `POST` request needs a **Full Admin** token, including the overwrite preview that writes nothing, because the scope check decides by method: a Read Only or Deploy Only token is refused with `403 SCOPE_DENIED`. An Observe Only token is refused every recovery call.
+  Volume recovery points are managed through Sencho's API. The examples on this page use a signed-in session cookie, `sencho_token=$SENCHO_SESSION`. Reads may still use an API token created in **Settings > API Tokens**; see [API Overview](/api-reference/overview) for the token scopes, the base URL, and node routing. A token can read recovery metadata and browse a point's paths, but it cannot download a point file or restore one. The destructive calls require a person session: repository writes and checks, point creation, point deletion through retention, restore, overwrite, resolve, operation cancellation and lock release. A Full Admin token is refused those calls with `403 SESSION_REQUIRED` at the hub and on the node; a narrower token is refused by its existing scope check. A node below the release that enforces operator sessions is refused with `403 NODE_UPGRADE_REQUIRED`.
 </Note>
 
 ## Configuration recovery and data recovery are separate
@@ -153,7 +153,7 @@ Creating a point is a root capture of the whole volume. Everything except the ca
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/storage/points \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "volumeName": "web_data",
@@ -187,7 +187,7 @@ Poll the operation to follow it:
 
 ```bash
 curl https://your-sencho-instance:1852/api/recovery/operations/8f5f0a52-3a3e-4d78-9d55-5db0fbf0f0c7 \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 ```json
@@ -223,7 +223,7 @@ A directory is captured by the stack that declares it and the `rootId` the stora
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/storage/roots/points \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "stackName": "web",
@@ -245,7 +245,7 @@ A check that finds damage records a `mismatch`; one that cannot run records an `
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/verify \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "idempotencyKey": "verify-web-data-2026-10-31",
@@ -296,7 +296,7 @@ Any other `targetMode` is refused as an invalid request. Restoring over a point'
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/restore \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "targetVolumeName": "web_data_restore_20261031",
@@ -314,7 +314,7 @@ If the restore fails, Sencho removes only the volume it created, and only when i
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/restore/path \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "targetVolumeName": "web_db_restore_20261113",
@@ -353,7 +353,7 @@ Ask for the preview first. It writes nothing, changes nothing, and answers every
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/overwrite/preview \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```
@@ -390,7 +390,7 @@ Send the token back with the volume name typed out. Both must match the current 
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/overwrite \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "confirmationToken": "9f2c0f5e8a1d4b7c6e3a2f9b8d5c4e1a7b0f3d6c9e2a5b8f1c4d7e0a3b6c9f2d",
@@ -449,7 +449,7 @@ Two actions, both explicit and both recorded in the audit log:
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/restores/3f4a9c1e-7b2d-4e6a-8c5f-1d0e2b3a4c5d/resolve \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{ "action": "retry" }'
 ```
@@ -509,7 +509,7 @@ Each node writes points to one active recovery repository: a dedicated Docker vo
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/repository \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{ "idempotencyKey": "provision-repository-2026-10-31" }'
 ```
@@ -528,7 +528,7 @@ Repeating the request on a node whose repository was already made (it has a fing
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/repository \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{ "idempotencyKey": "replace-repository-2026-10-31", "replace": true }'
 ```
@@ -539,7 +539,7 @@ Read the repository's state:
 
 ```bash
 curl https://your-sencho-instance:1852/api/recovery/repository \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 ```json
@@ -656,13 +656,13 @@ Reading points requires read access to the stacks that use the volume or directo
 
 ## The HTTP surface
 
-Every request below takes a Bearer token and, for a remote node, the usual node routing. Most `GET` calls accept a Read Only, Deploy Only, or Full Admin token. The retention plan preview, the maintenance status, the retention settings read and the retention settings change, and the retention execution need a Full Admin token because they read or write system settings. The `POST` calls (repository, repository check, capture, verify, restore, overwrite, cancel, resolve, retention execution, and lock release) need a Full Admin token, and any other scope, Observe Only included, gets `403 SCOPE_DENIED` before the request reaches the route. The capture, verify, restore, overwrite, repository, repository check, and retention execution calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
+Every request below uses the session cookie and, for a remote node, the usual node routing. Reads also accept a Read Only, Deploy Only, or Full Admin API token; the role the token maps to still decides which records it may read. The destructive calls require a person session: repository, repository check, capture, restore, overwrite, cancel, resolve, retention execution, lock release and backup download. A Full Admin token gets `403 SESSION_REQUIRED` for those calls, not authority; a narrower token is refused by the existing scope check first. The read-only overwrite preview and point verification keep the existing permission, so a Full Admin token may still call them. The capture, verify, restore, overwrite, repository, repository check, and retention execution calls require an `idempotencyKey` of 1 to 200 characters. A new request answers `202`; a replay of the same key answers `200` with the operation it already created. Reusing a key for a different request is refused.
 
 ### Read this node's recovery status
 
 ```bash
 curl https://your-sencho-instance:1852/api/recovery/node \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 ```json
@@ -686,7 +686,7 @@ The descriptor also lists `restoreModes`, `pointReads`, `storageKinds` (`named_v
 
 ```bash
 curl "https://your-sencho-instance:1852/api/recovery/storage?stack=web" \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 ```json
@@ -750,7 +750,7 @@ Without `?stack=`, every volume on the node is considered, and only the director
 
 ```bash
 curl https://your-sencho-instance:1852/api/recovery/storage/d0b4e4c2-6a2e-4d31-9f3b-3f1d7a3c1b11/points \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 ```json
@@ -794,7 +794,7 @@ curl https://your-sencho-instance:1852/api/recovery/storage/d0b4e4c2-6a2e-4d31-9
 
 ```bash
 curl https://your-sencho-instance:1852/api/recovery/retention/plan \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 The plan answers whether retention would keep or remove each recorded point and why. It is a preview: it removes no point, deletes no snapshot, starts no helper and runs no restic command. The same evaluator answers an administrator's preview and the execution that follows, so the preview shows the decision the run will make for the same evidence.
@@ -807,7 +807,7 @@ The response has the policy, the active repository, the plan `digest`, one group
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/retention/execute \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{"idempotencyKey":"retention-2026-12-06","planDigest":"<the plan digest>"}'
 ```
@@ -820,7 +820,7 @@ A forget that leaves approved snapshots in place ends `partial` and does not pru
 
 ```bash
 curl https://your-sencho-instance:1852/api/recovery/maintenance \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 The answer is a read of the recovery machinery, not of a point, and it starts no helper and runs no restic command. It carries:
@@ -837,14 +837,14 @@ The route needs a Full Admin token because it names the repository locator and h
 
 ```bash
 curl https://your-sencho-instance:1852/api/recovery/settings \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 A first read answers the locked defaults without writing a row: retention off, cron `0 3 * * *` in UTC, an 85% capacity warning threshold, path points kept 14 days and capped at 100, root points 30 days and capped at 10, policy version 1. The response also carries the bounds and the row version.
 
 ```bash
 curl -X PUT https://your-sencho-instance:1852/api/recovery/settings \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "enabled": true,
@@ -866,7 +866,7 @@ A verification checks the repository but names a point. An empty repository stil
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/repository/check \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{"idempotencyKey":"check-repository-2026-12-06","method":"engine_check_metadata"}'
 ```
@@ -904,7 +904,7 @@ Two read calls answer what a point holds. Neither creates an operation, takes a 
 
 ```bash
 curl "https://your-sencho-instance:1852/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/browse?path=/etc" \
-  -H "Authorization: Bearer $SENCHO_TOKEN"
+  -H "Cookie: sencho_token=$SENCHO_SESSION"
 ```
 
 ```json
@@ -962,7 +962,7 @@ A stale lock means an interrupted operation may have left a restore half written
 
 ```bash
 curl -X POST https://your-sencho-instance:1852/api/recovery/locks/release \
-  -H "Authorization: Bearer $SENCHO_TOKEN" \
+  -H "Cookie: sencho_token=$SENCHO_SESSION" \
   -H "Content-Type: application/json" \
   -d '{
     "scope": "storage",
@@ -999,7 +999,7 @@ The preview needs the access that restoring the volume's stacks requires, and th
 
 ### Error responses
 
-Every error from these routes has the same shape, except the `403 SCOPE_DENIED` that an API token of the wrong scope gets before the request reaches a route: that body carries `error` and `code` only, with no `errorClass`. `code` is the upper-cased error class, so a client can switch on one field. A refusal can also carry a `reason`, a stable token for the specific cause: `engine_starting`, `repository_not_initialized`, `repository_replaced`, `generation_changed`, `confirmation_mismatch`, `wrong_route`, `no_fence`, `fence_released`, `point_not_readable`, `path_not_found`, `not_a_directory`, `unsupported_entry_type`, `read_capacity`, `path_mapping_unproven`, `nested_mount`, `unsupported_target`, `root_not_authorized`, or `plan_changed`.
+Every error from these routes has the same shape, except the `403 SCOPE_DENIED` that an API token of the wrong scope gets before the request reaches a route and the `403 SESSION_REQUIRED` that a token gets on a gated call: those bodies carry `error` and `code` only, with no `errorClass`. `code` is the upper-cased error class, so a client can switch on one field. A refusal can also carry a `reason`, a stable token for the specific cause: `engine_starting`, `repository_not_initialized`, `repository_replaced`, `generation_changed`, `confirmation_mismatch`, `wrong_route`, `no_fence`, `fence_released`, `point_not_readable`, `path_not_found`, `not_a_directory`, `unsupported_entry_type`, `read_capacity`, `path_mapping_unproven`, `nested_mount`, `unsupported_target`, `root_not_authorized`, or `plan_changed`.
 
 ```json
 {

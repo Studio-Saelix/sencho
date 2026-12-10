@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import { authMiddleware } from '../middleware/auth';
-import { requireAdmin } from '../middleware/tierGates';
+import { requireAdmin, requireUserSession } from '../middleware/tierGates';
 import { requirePermission } from '../middleware/permissions';
 import { trivyInstallLimiter } from '../middleware/rateLimiters';
 import TrivyService, { SbomFormat } from '../services/TrivyService';
@@ -292,6 +292,7 @@ securityRouter.post('/trivy-update', trivyInstallLimiter, authMiddleware, async 
 });
 
 securityRouter.put('/trivy-auto-update', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
   const enabled = req.body?.enabled === true;
   try {
@@ -308,6 +309,7 @@ securityRouter.put('/trivy-auto-update', authMiddleware, (req: Request, res: Res
 // background CveIntelService on each node reads its own local setting, so this
 // configures whichever node is active. Default on; off suits air-gapped hosts.
 securityRouter.put('/cve-intel-enabled', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
   const enabled = req.body?.enabled === true;
   try {
@@ -325,6 +327,7 @@ securityRouter.put('/cve-intel-enabled', authMiddleware, (req: Request, res: Res
 // Per-instance setting (not fleet-replicated): the gate runs on the node that
 // deploys, against that node's own replicated suppression copy. Default off.
 securityRouter.put('/deploy-block-honor-suppressions', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
   // Require an explicit boolean so a stringy `"1"` cannot silently disable the
   // gate (this toggle weakens a deploy block, so intent must be unambiguous).
@@ -367,6 +370,7 @@ securityRouter.get('/evidence-policy', authMiddleware, (req: Request, res: Respo
 });
 
 securityRouter.put('/evidence-policy', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
   // Deliberately NOT blocked on a replica. The gate runs on the node that
   // deploys, and this configures that node's own behavior, exactly like the
@@ -446,6 +450,7 @@ securityRouter.put('/evidence-policy', authMiddleware, (req: Request, res: Respo
 // before deploying. Visibility only: it never blocks (that is the
 // deploy-block policy). Per-instance, admin-only, all tiers. Default off.
 securityRouter.put('/pre-deploy-scan-advisory', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requireAdmin(req, res)) return;
   if (typeof req.body?.enabled !== 'boolean') {
     res.status(400).json({ error: 'enabled must be a boolean' });
@@ -1125,6 +1130,7 @@ securityRouter.get('/policies', authMiddleware, (req: Request, res: Response): v
 });
 
 securityRouter.post('/policies', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'security policies')) return;
   const { name, node_id, stack_pattern, max_severity, block_on_deploy, enabled, block_on_severity, block_on_kev, block_on_fixable } = req.body ?? {};
@@ -1175,6 +1181,7 @@ securityRouter.post('/policies', authMiddleware, (req: Request, res: Response): 
 });
 
 securityRouter.put('/policies/:id', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'security policies')) return;
   const id = Number(req.params.id);
@@ -1233,6 +1240,7 @@ securityRouter.put('/policies/:id', authMiddleware, (req: Request, res: Response
 });
 
 securityRouter.delete('/policies/:id', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'security policies')) return;
   const id = Number(req.params.id);
@@ -1254,6 +1262,7 @@ securityRouter.get('/suppressions', authMiddleware, (req: Request, res: Response
 });
 
 securityRouter.post('/suppressions', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'CVE suppressions')) return;
   const body = req.body ?? {};
@@ -1318,6 +1327,7 @@ securityRouter.post('/suppressions', authMiddleware, (req: Request, res: Respons
 });
 
 securityRouter.put('/suppressions/:id', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'CVE suppressions')) return;
   const id = Number(req.params.id);
@@ -1373,6 +1383,7 @@ securityRouter.put('/suppressions/:id', authMiddleware, (req: Request, res: Resp
 });
 
 securityRouter.delete('/suppressions/:id', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'CVE suppressions')) return;
   const id = Number(req.params.id);
@@ -1405,6 +1416,7 @@ securityRouter.get('/misconfig-acks', authMiddleware, (req: Request, res: Respon
 });
 
 securityRouter.post('/misconfig-acks', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'misconfig acknowledgements')) return;
   const body = req.body ?? {};
@@ -1461,6 +1473,7 @@ securityRouter.post('/misconfig-acks', authMiddleware, (req: Request, res: Respo
 });
 
 securityRouter.put('/misconfig-acks/:id', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'misconfig acknowledgements')) return;
   const id = Number(req.params.id);
@@ -1513,6 +1526,7 @@ securityRouter.put('/misconfig-acks/:id', authMiddleware, (req: Request, res: Re
 });
 
 securityRouter.delete('/misconfig-acks/:id', authMiddleware, (req: Request, res: Response): void => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePermission(req, res, 'stack:edit')) return;
   if (blockIfReplica(res, 'misconfig acknowledgements')) return;
   const id = Number(req.params.id);

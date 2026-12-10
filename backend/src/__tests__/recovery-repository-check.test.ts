@@ -171,19 +171,26 @@ describe('POST /api/recovery/repository/check', () => {
     expect(retried.status).toBe(202);
   });
 
-  it.each(['local', 'node_proxy'] as const)('answers the same over a %s transport', async (scope) => {
+  it('runs for a person session and refuses the node_proxy transport at the session boundary', async () => {
     seedRepository();
     service().markReadyForTests();
     fakeHelper(() => ({ exitCode: 0, stderrTail: '', aborted: false, killed: false }));
-    const req = request(app)
+
+    const local = await request(app)
       .post('/api/recovery/repository/check')
+      .set('Cookie', adminCookie)
       .send({ idempotencyKey: randomUUID() });
-    if (scope === 'local') req.set('Cookie', adminCookie);
-    else req.set('Authorization', `Bearer ${jwt.sign({ scope }, TEST_JWT_SECRET, { expiresIn: '1m' })}`).set(PROXY_ROLE_HEADER, 'admin');
-    const res = await req;
-    expect(res.status).toBe(202);
-    expect(res.body.operation).toMatchObject({ kind: 'repository_check', transport: scope });
+    expect(local.status).toBe(202);
+    expect(local.body.operation).toMatchObject({ kind: 'repository_check', transport: 'local' });
     await service().whenIdleForTests();
+
+    const relayed = await request(app)
+      .post('/api/recovery/repository/check')
+      .set('Authorization', `Bearer ${jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`)
+      .set(PROXY_ROLE_HEADER, 'admin')
+      .send({ idempotencyKey: randomUUID() });
+    expect(relayed.status).toBe(403);
+    expect(relayed.body.code).toBe('SESSION_REQUIRED');
   });
 
   it('answers 503 repository_unavailable when this node has no active repository', async () => {

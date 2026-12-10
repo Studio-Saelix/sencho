@@ -103,16 +103,11 @@ beforeEach(async () => {
   for (const id of userIds.values()) DatabaseService.getInstance().deleteRoleAssignmentsByUser(id);
 });
 
+// These two writes deliberately keep the existing permission: verification
+// writes integrity evidence only, and the overwrite preview writes nothing.
 const MUTATIONS: Array<[string, string]> = [
-  ['capture', '/api/recovery/storage/points'],
   ['verify', '/api/recovery/points/p1/verify'],
-  ['restore', '/api/recovery/points/p1/restore'],
   ['overwrite preview', '/api/recovery/points/p1/overwrite/preview'],
-  ['overwrite', '/api/recovery/points/p1/overwrite'],
-  ['resolve', '/api/recovery/restores/i1/resolve'],
-  ['cancel', '/api/recovery/operations/o1/cancel'],
-  ['lock release', '/api/recovery/locks/release'],
-  ['provisioning', '/api/recovery/repository'],
 ];
 
 describe('a node grant on a relayed recovery call', () => {
@@ -133,26 +128,26 @@ describe('a node grant on a relayed recovery call', () => {
       for (const user of ['relay-deployer', 'relay-auditor']) {
         await grant(user, 'node-admin', nodeId());
         hops = [];
-        const res = await request(app).post('/api/recovery/storage/points').set('Authorization', bearers.get(user)!)
+        const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearers.get(user)!)
           .set('x-node-id', String(nodeId())).send({});
         expect(res.status).toBe(202);
-        expect(hops.find((h) => h.url.startsWith('/api/recovery/storage/points'))?.role).toBe('node-admin');
+        expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role).toBe('node-admin');
       }
     });
 
     it(`over ${label}: forwards the user's own role when the grant carries no edit access`, async () => {
       await grant('relay-viewer', 'deployer', nodeId());
-      const res = await request(app).post('/api/recovery/storage/points').set('Authorization', bearers.get('relay-viewer')!)
+      const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearers.get('relay-viewer')!)
         .set('x-node-id', String(nodeId())).send({});
       expect(res.status).toBe(202);
-      expect(hops.find((h) => h.url.startsWith('/api/recovery/storage/points'))?.role).toBe('viewer');
+      expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role).toBe('viewer');
     });
 
     it(`over ${label}: forwards the user's own role without a grant`, async () => {
-      const res = await request(app).post('/api/recovery/storage/points').set('Authorization', bearers.get('relay-viewer')!)
+      const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearers.get('relay-viewer')!)
         .set('x-node-id', String(nodeId())).send({});
       expect(res.status).toBe(202);
-      expect(hops.find((h) => h.url.startsWith('/api/recovery/storage/points'))?.role).toBe('viewer');
+      expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role).toBe('viewer');
     });
 
     it(`over ${label}: reads are never elevated`, async () => {
@@ -166,10 +161,10 @@ describe('a node grant on a relayed recovery call', () => {
 
   it('forwards a node-scoped Admin grant as node-admin, never as admin', async () => {
     await grant('relay-viewer', 'admin', proxyNodeId);
-    const res = await request(app).post('/api/recovery/repository').set('Authorization', bearers.get('relay-viewer')!)
+    const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearers.get('relay-viewer')!)
       .set('x-node-id', String(proxyNodeId)).send({});
     expect(res.status).toBe(202);
-    expect(hops.find((h) => h.url.startsWith('/api/recovery/repository'))?.role).toBe('node-admin');
+    expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role).toBe('node-admin');
   });
 
   it('forwards a hub admin and a global node-admin as themselves on the repository call', async () => {
@@ -181,25 +176,25 @@ describe('a node grant on a relayed recovery call', () => {
       const row = db.getUserByUsername(name)!;
       const bearer = `Bearer ${jwt.sign({ username: name, role, tv: row.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
       hops = [];
-      const res = await request(app).post('/api/recovery/repository').set('Authorization', bearer)
+      const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearer)
         .set('x-node-id', String(proxyNodeId)).send({});
       expect(res.status, role).toBe(202);
-      expect(hops.find((h) => h.url.startsWith('/api/recovery/repository'))?.role, role).toBe(role);
+      expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role, role).toBe(role);
     }
   });
 
   it('does not carry a grant on another node to this one', async () => {
     await grant('relay-viewer', 'node-admin', otherNodeId);
-    const res = await request(app).post('/api/recovery/storage/points').set('Authorization', bearers.get('relay-viewer')!)
+    const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearers.get('relay-viewer')!)
       .set('x-node-id', String(proxyNodeId)).send({});
     expect(res.status).toBe(202);
-    expect(hops.find((h) => h.url.startsWith('/api/recovery/storage/points'))?.role).toBe('viewer');
+    expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role).toBe('viewer');
   });
 
   it('does not let a client choose the forwarded role', async () => {
-    const res = await request(app).post('/api/recovery/storage/points').set('Authorization', bearers.get('relay-viewer')!)
+    const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearers.get('relay-viewer')!)
       .set('x-node-id', String(proxyNodeId)).set(PROXY_ROLE_HEADER, 'node-admin').send({});
     expect(res.status).toBe(202);
-    expect(hops.find((h) => h.url.startsWith('/api/recovery/storage/points'))?.role).toBe('viewer');
+    expect(hops.find((h) => h.url.startsWith('/api/recovery/points/p1/verify'))?.role).toBe('viewer');
   });
 });

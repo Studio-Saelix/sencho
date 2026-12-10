@@ -60,6 +60,18 @@ function isPilotMode(): boolean {
 }
 
 /**
+ * The address the HTTP server binds in this mode.
+ *
+ * A Pilot has no UI and serves only its own agent over loopback. Binding the
+ * wildcard address there would put the node's administrative API on the
+ * container network, so pilot mode binds the IPv4 loopback literal and every
+ * other mode keeps the existing wildcard bind.
+ */
+export function pilotListenHost(isPilotAgent: boolean): string | undefined {
+  return isPilotAgent ? '127.0.0.1' : undefined;
+}
+
+/**
  * Pilot-agent hosts never run the first-run setup wizard, so the wizard
  * path that normally generates `auth_jwt_secret` (routes/auth.ts) never
  * fires. Without that secret, the agent-side loopback auth helper
@@ -546,7 +558,7 @@ export async function startServer(server: Server): Promise<void> {
   });
 
   const isPilotAgent = isPilotMode();
-  const listenHost = isPilotAgent ? '127.0.0.1' : undefined;
+  const listenHost = pilotListenHost(isPilotAgent);
 
   server.listen(PORT, listenHost, () => {
     const scheme = isNativeTlsEnabled() ? 'https' : 'http';
