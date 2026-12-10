@@ -29,7 +29,11 @@ import { BlueprintReconciler } from '../services/BlueprintReconciler';
 import { recordPlacementShift, snapshotPlacementWith } from '../services/gitops/nodePlacementProducers';
 import { projectCommittedRevisions } from '../helpers/gitopsResponse';
 import { assertSafeOutboundUrl, safeRemoteFetch, UnsafeOutboundTargetError } from '../utils/outboundTarget';
-import { mintPilotEnrollment as mintPilotEnrollmentForNode, mintPilotEnrollmentToken } from '../helpers/pilotEnrollment';
+import { mintPilotEnrollment as mintPilotEnrollmentForNode, mintPilotEnrollmentToken, pilotEnrollmentHubKey } from '../helpers/pilotEnrollment';
+import { buildHubOperatorEnv } from '../helpers/pilotEnrollmentCompose';
+import { assessOperatorPinRequest } from '../helpers/operatorPinBlock';
+import { deriveOperatorPinState } from '../services/operatorAssertion/pinStatus';
+import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 import { readPilotMigration, armPilotMigration } from '../services/PilotMigrationService';
 import { resolvePrimaryUrl } from '../helpers/primaryUrl';
 import { isArchiveStorableName } from '../services/cloudBackupArchive';
@@ -624,8 +628,80 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
 });
 
 /**
- * Read a node's bound and pending installation identities. The local
- * administrator sees the exact pending value before confirming it.
+ * The out-of-band pin block for one existing remote Pilot.
+ *
+ * Read-only. It renders the active hub operator key in the exact shape the
+ * agent's environment install consumes, so an operator can pin an existing
+ * Pilot without minting a fresh enrollment, closing a tunnel or changing the
+ * node row. A local node and a proxy node have no pin block: a local node is
+ * already local, and a proxy node pins through its own local trust route.
+ *
+ * The block is a rendering, not a trust anchor. `confidentialRequest` reports
+ * whether this request crossed a network in cleartext; a plain HTTP hub page is
+ * a convenience view and the warning says so.
+ */
+nodesRouter.get('/:id/operator-pin', (req: Request, res: Response): void => {
+  if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireLocalUserSession(req, res)) return;
+  const nodeIdRaw = req.params.id as string;
+  if (!requirePermission(req, res, 'node:manage', 'node', nodeIdRaw)) return;
+  const nodeId = parseNodeIdParam(nodeIdRaw, res);
+  if (nodeId === null) return;
+  const node = DatabaseService.getInstance().getNode(nodeId)!;
+  if (node.type !== 'remote') {
+    res.status(404).json({
+      error: 'The pin block applies to a remote Pilot node. This is the local node.',
+      code: 'NODE_PIN_NOT_PILOT',
+      reason: 'local_node',
+    });
+    return;
+  }
+  if (node.mode !== 'pilot_agent') {
+    res.status(404).json({
+      error: 'The pin block applies to a remote Pilot node. A proxy node pins the hub key on itself.',
+      code: 'NODE_PIN_NOT_PILOT',
+      reason: 'proxy_node',
+    });
+    return;
+  }
+
+  const key = pilotEnrollmentHubKey();
+  if (!key) {
+    res.status(500).json({
+      error: "Could not read this hub's operator key.",
+      code: 'HUB_OPERATOR_KEY_UNAVAILABLE',
+    });
+    return;
+  }
+  const environment = buildHubOperatorEnv({
+    instanceId: key.instanceId,
+    kid: key.kid,
+    publicKeyDerBase64: key.publicKeyDerBase64,
+    activatedAt: key.activatedAt,
+  });
+  const confidentiality = assessOperatorPinRequest({
+    socketEncrypted: (req.socket as { encrypted?: boolean } | undefined)?.encrypted === true,
+    forwardedProto: req.headers['x-forwarded-proto'] as string | undefined,
+    peerAddress: (req.socket as { remoteAddress?: string } | undefined)?.remoteAddress,
+  });
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    instanceId: key.instanceId,
+    kid: key.kid,
+    publicKeyPem: key.publicKeyPem,
+    fingerprint: key.fingerprint,
+    activatedAt: key.activatedAt,
+    environment: environment.values,
+    yamlLines: environment.yamlLines,
+    confidentialRequest: confidentiality.confidentialRequest,
+    warning: confidentiality.warning,
+  });
+});
+
+/**
+ * Read a node's bound and pending installation identities and the pin state
+ * derived from the key ids it last reported. The local administrator sees the
+ * exact pending value before confirming it.
  */
 nodesRouter.get('/:id/operator-identity', (req: Request, res: Response): void => {
   const nodeIdRaw = req.params.id as string;
@@ -634,11 +710,30 @@ nodesRouter.get('/:id/operator-identity', (req: Request, res: Response): void =>
   const nodeId = parseNodeIdParam(nodeIdRaw, res);
   if (nodeId === null) return;
   const node = DatabaseService.getInstance().getNode(nodeId)!;
+  const hub = HubOperatorKeyService.getInstance();
+  const active = hub.getActivePublicKey();
+  const keys = hub.listAllPublicKeys();
+  const reportedKeyIds = (node.operator_reported_key_ids ?? '')
+    .split(',')
+    .map((kid) => kid.trim())
+    .filter(Boolean);
+  const state = deriveOperatorPinState({
+    reportedKeyIds,
+    keys,
+    identityBound: Boolean(node.operator_installation_id),
+  });
+  res.set('Cache-Control', 'no-store');
   res.json({
     bound: node.operator_installation_id ?? null,
     boundAt: node.operator_identity_bound_at ?? null,
     pending: node.operator_pending_installation_id ?? null,
     pendingAt: node.operator_pending_identity_at ?? null,
+    reportedKeyIds,
+    reportedAt: node.operator_reported_at ?? null,
+    activeKid: active.kid,
+    activeFingerprint: active.fingerprint,
+    retiredKids: keys.filter((key) => key.retiredAt !== null).map((key) => key.kid),
+    state,
   });
 });
 
