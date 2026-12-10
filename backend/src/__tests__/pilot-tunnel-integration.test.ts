@@ -400,4 +400,78 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         expect(db.getNode(nodeId)?.operator_pending_installation_id).toBeNull();
         expect(mintOperatorAssertion(req, { method: 'GET', forwardedUrl: '/api/build-info', bodyRule: 'none' })).not.toBeNull();
     }, 15_000);
+
+    it('sends the keyring before any handshake to an old-pinned node and proves the new key on the next connect', async () => {
+        const oldKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+        const rotated = HubOperatorKeyService.getInstance().rotate();
+
+        // First connect reports only the old key id. The keyring arrives first,
+        // and on this non-confidential transport no unverifiable proof follows.
+        const first = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': oldKid,
+        });
+        await first.nextJsonFrame(); // hello
+        await first.nextJsonFrame(); // enroll_ack
+        const keyring = await first.nextJsonFrame();
+        expect(keyring.t).toBe('ctrl');
+        if (keyring.t !== 'ctrl') throw new Error('narrowing');
+        expect(keyring.op).toBe('operator_keyring');
+        const kids = (keyring.payload?.keys as Array<{ kid: string }>).map((key) => key.kid);
+        expect(kids).toEqual(expect.arrayContaining([oldKid, rotated.kid]));
+        const surprise = Promise.race([
+            first.nextJsonFrame(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+        ]);
+        await expect(surprise).resolves.toBeNull();
+        first.ws.close();
+        await first.closed;
+
+        // The node installed the new key on first use. On its next connect it
+        // reports the new id and receives the proof signed by that key.
+        const second = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': rotated.kid,
+        });
+        await second.nextJsonFrame(); // hello
+        await second.nextJsonFrame(); // enroll_ack
+        const proof = await second.nextJsonFrame();
+        expect(proof.t).toBe('ctrl');
+        if (proof.t !== 'ctrl') throw new Error('narrowing');
+        expect(proof.op).toBe('operator_handshake');
+        expect(proof.payload?.kid).toBe(rotated.kid);
+        second.ws.close();
+        await second.closed;
+    }, 15_000);
+
+    it('keeps a node whose only pin is retired reachable and sends it no unverifiable handshake', async () => {
+        const retiredKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+        HubOperatorKeyService.getInstance().rotate();
+        HubOperatorKeyService.getInstance().retire(retiredKid);
+
+        const tunnel = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': retiredKid,
+        });
+        await tunnel.nextJsonFrame(); // hello
+        await tunnel.nextJsonFrame(); // enroll_ack
+        const keyring = await tunnel.nextJsonFrame();
+        expect(keyring.t).toBe('ctrl');
+        if (keyring.t !== 'ctrl') throw new Error('narrowing');
+        expect(keyring.op).toBe('operator_keyring');
+        const surprise = Promise.race([
+            tunnel.nextJsonFrame(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+        ]);
+        await expect(surprise).resolves.toBeNull();
+
+        // The node stays reachable rather than being driven offline by a proof
+        // it cannot verify.
+        await vi.waitFor(
+            () => expect(PilotTunnelManager.getInstance().hasActiveTunnel(nodeId)).toBe(true),
+            { timeout: 2000 },
+        );
+        tunnel.ws.close();
+        await tunnel.closed;
+    }, 15_000);
 });

@@ -294,10 +294,15 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
             error: outcome.status === 503
               ? 'Operator assertion admission is temporarily unavailable'
               : 'Operator assertion rejected',
-            // A key id the node has not pinned is the rotation-gap case, named
-            // so an operator can tell it apart from a malformed or replayed
+            // A key id the node has not pinned is the rotation-gap case, and a
+            // key retired past its grace is the retirement case. Both are named
+            // so an operator can tell them apart from a malformed or replayed
             // assertion. Neither code changes the 403, and neither falls back.
-            code: outcome.reason === 'unknown_key' ? 'OPERATOR_KEY_NOT_PINNED' : outcome.code,
+            code: outcome.reason === 'unknown_key'
+              ? 'OPERATOR_KEY_NOT_PINNED'
+              : outcome.reason === 'retired_key'
+                ? 'OPERATOR_KEY_RETIRED'
+                : outcome.code,
           });
           return;
         }

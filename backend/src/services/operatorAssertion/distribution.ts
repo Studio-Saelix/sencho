@@ -1,6 +1,14 @@
-import { base64UrlDecode, base64UrlEncode, importPublicKey, keyIdForPublicKey, signEd25519, verifyEd25519 } from './crypto';
+import {
+  base64UrlDecode,
+  base64UrlEncode,
+  importPublicKey,
+  keyIdForPublicKey,
+  operatorRetirementBytes,
+  signEd25519,
+  verifyEd25519,
+} from './crypto';
 import crypto from 'crypto';
-import { HubOperatorKeyService } from './hubKey';
+import { HubOperatorKeyService, type HubKeyRetirementNotice } from './hubKey';
 import { NodeOperatorKeyring } from './nodeIdentity';
 import type { OperatorKeyPin } from './types';
 import type { ControlFrame } from '../../pilot/protocol';
@@ -31,8 +39,15 @@ export interface OperatorKeyringPayload {
   type: 'operator-keyring';
   instanceId: string;
   keys: OperatorKeyringEntry[];
-  /** One signature per non-retired key, all over the same canonical bytes. */
+  /** One signature per trusted key, all over the same canonical bytes. */
   signatures: Array<{ kid: string; signature: string }>;
+  /**
+   * One-time retirement proofs, each signed by the key it retires. Optional so
+   * an older hub payload stays exactly compatible, and an older agent ignores
+   * it. Retired keys are not in `keys`: they are never installed, trusted for a
+   * handshake, or allowed to sign a keyring.
+   */
+  retired?: HubKeyRetirementNotice[];
 }
 
 function canonicalEntries(entries: OperatorKeyringEntry[]): OperatorKeyringEntry[] {
@@ -66,11 +81,13 @@ export function buildOperatorKeyringPayload(): OperatorKeyringPayload {
     kid: entry.kid,
     signature: base64UrlEncode(signEd25519(canonical, entry.privateKeyPem)),
   }));
+  const retired = hub.getRetirementNotices();
   return {
     type: 'operator-keyring',
     instanceId: hub.getInstanceId(),
     keys,
     signatures,
+    ...(retired.length > 0 ? { retired } : {}),
   };
 }
 
@@ -88,7 +105,7 @@ export interface OperatorHandshakePayload {
 
 export type OperatorHandshakeResult =
   | { ok: true }
-  | { ok: false; reason: 'malformed' | 'unknown_key' | 'bad_signature' };
+  | { ok: false; reason: 'malformed' | 'unknown_key' | 'retired_key' | 'bad_signature' };
 
 /** The exact bytes the hub signs to prove possession at the tunnel handshake. */
 export function operatorHandshakeBytes(nonce: string, kid: string): string {
@@ -131,7 +148,11 @@ export function verifyOperatorHandshake(payload: unknown, nowMs = Date.now()): O
   ) {
     return { ok: false, reason: 'malformed' };
   }
-  const pin = NodeOperatorKeyring.getInstance().getPin(candidate.kid, nowMs);
+  const keyring = NodeOperatorKeyring.getInstance();
+  const pinState = keyring.getPinState(candidate.kid, nowMs);
+  if (pinState === 'retired') return { ok: false, reason: 'retired_key' };
+  if (pinState !== 'ok') return { ok: false, reason: 'unknown_key' };
+  const pin = keyring.getPin(candidate.kid, nowMs);
   if (!pin) return { ok: false, reason: 'unknown_key' };
   let signature: Buffer;
   try {
@@ -180,11 +201,33 @@ function parsePayload(value: unknown): OperatorKeyringPayload {
       activatedAt: entry.activatedAt,
     };
   });
+  const retiredRaw = payload.retired;
+  if (retiredRaw !== undefined && !Array.isArray(retiredRaw)) {
+    throw new Error('keyring payload retirement list is not an array');
+  }
+  const retired: HubKeyRetirementNotice[] = (retiredRaw ?? []).map((entry) => {
+    if (
+      !entry
+      || typeof entry.kid !== 'string'
+      || typeof entry.retiredAt !== 'number'
+      || !Number.isFinite(entry.retiredAt)
+      || entry.retiredAt <= 0
+      || typeof entry.signature !== 'string'
+      || entry.signature.length === 0
+    ) {
+      throw new Error('keyring payload holds a malformed retirement notice');
+    }
+    if (keys.some((key) => key.kid === entry.kid)) {
+      throw new Error('keyring payload retires a key it still trusts');
+    }
+    return { kid: entry.kid, retiredAt: entry.retiredAt, signature: entry.signature };
+  });
   return {
     type: 'operator-keyring',
     instanceId: payload.instanceId,
     keys: canonicalEntries(keys),
     signatures,
+    ...(retired.length > 0 ? { retired } : {}),
   };
 }
 
@@ -237,8 +280,9 @@ export function installOperatorKeyFromEnvironment(env: NodeJS.ProcessEnv = proce
 /**
  * Verify and install a distribution payload on this node.
  *
- * The keyring is only mutated after the signature verifies, so a failed payload
- * changes nothing.
+ * The keyring is mutated only by authenticated statements: retirement proofs
+ * are each signed by the key they retire, and the key set changes only after a
+ * keyring signature by an already-pinned key verifies.
  */
 export function installOperatorKeyring(
   payload: unknown,
@@ -263,6 +307,32 @@ export function installOperatorKeyring(
       return { ok: false, installed: 0, firstUse: false, reason: 'malformed' };
     }
   }
+
+  // A retirement proof is verified against the pin it names, so it applies even
+  // when the keyring above cannot be installed: that is the only-pin-retired
+  // node, which must still learn that its key is retired and stop advertising
+  // assertion capability. All proofs are checked before any is applied.
+  const retirementProofs: Array<{ kid: string; retiredAt: number }> = [];
+  for (const notice of parsed.retired ?? []) {
+    const pin = existingPins.find((entry) => entry.kid === notice.kid);
+    if (!pin) continue;
+    if (pin.hubInstanceId !== parsed.instanceId) continue;
+    let raw: Buffer;
+    try {
+      raw = base64UrlDecode(notice.signature);
+    } catch {
+      return { ok: false, installed: 0, firstUse: false, reason: 'bad_signature' };
+    }
+    if (!verifyEd25519(
+      operatorRetirementBytes(parsed.instanceId, notice.kid, notice.retiredAt),
+      raw,
+      pin.publicKeyPem,
+    )) {
+      return { ok: false, installed: 0, firstUse: false, reason: 'bad_signature' };
+    }
+    retirementProofs.push({ kid: notice.kid, retiredAt: notice.retiredAt });
+  }
+  for (const proof of retirementProofs) keyring.markRetired(proof.kid, proof.retiredAt);
 
   const canonical = canonicalKeyringBytes(parsed.keys);
   const keyById = new Map(parsed.keys.map((key) => [key.kid, key]));
@@ -324,6 +394,7 @@ export function installOperatorKeyring(
       publicKeyPem: entry.publicKeyPem,
       hubInstanceId: entry.hubInstanceId,
       activatedAt: entry.activatedAt,
+      retiredAt: null,
     };
     try {
       keyring.trust(pin);
@@ -334,5 +405,9 @@ export function installOperatorKeyring(
       return { ok: false, installed: 0, firstUse, reason: 'malformed' };
     }
   }
+  // A verified keyring is authoritative for the set of trusted keys. A pinned
+  // key it no longer carries was retired at the hub, so mark it retired at
+  // receipt. The assertion lifetime plus skew still lets in-flight work finish.
+  keyring.reconcileRetirement(parsed.instanceId, new Set(parsed.keys.map((entry) => entry.kid)), nowMs);
   return { ok: true, installed, firstUse };
 }

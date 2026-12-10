@@ -275,20 +275,27 @@ export async function handlePilotTunnel(
           .split(',')
           .map((kid) => kid.trim())
           .filter(Boolean);
-        const activeKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+        const hub = HubOperatorKeyService.getInstance();
+        const activeKid = hub.getActiveKeyId();
+        // A node can verify the proof when it already pins the active key, or
+        // when this transport is confidential and the keyring just sent is
+        // verifiable: first use with no pins, or an older trusted (not retired)
+        // pin that signed the keyring carrying the new key. A node that reports
+        // only untrusted or retired ids cannot verify the proof, so on a
+        // confidential transport it still receives the keyring but not the
+        // handshake. That keeps a retired-only node reachable for ordinary
+        // proxied work while it advertises no assertion capability.
+        const canVerifyHandshake = reportedKids.includes(activeKid)
+          || (tunnelConfidential
+            && (reportedKids.length === 0 || reportedKids.some((kid) => hub.isTrustedKeyId(kid))));
         if (!reportedKids.includes(activeKid)) {
           ws.send(encodePilotJsonFrame(buildOperatorKeyringFrame()));
         }
-        // Send the handshake only when the agent can verify it: it already
-        // pins the active key, or this transport is confidential so the
-        // keyring just sent can be installed on first use before the proof is
-        // checked. Without a pin for the active key on a non-confidential
-        // transport the proof fails with unknown_key, and the real agent
-        // closes the tunnel, taking an unadministrable node offline instead of
-        // leaving it with its ordinary session refusal. A node that still has
-        // no pin after this keyring advertises no assertion capability, so the
-        // hub never mints for it either way.
-        if (reportedKids.includes(activeKid) || tunnelConfidential) {
+        // Send the handshake only when the agent can verify it, after the
+        // keyring frame so a first-use or rollover install has already
+        // happened. Without that ordering the proof would fail with
+        // unknown_key, and the real agent would close the tunnel.
+        if (canVerifyHandshake) {
           ws.send(encodePilotJsonFrame(buildOperatorHandshakeFrame()));
         }
       }

@@ -3,20 +3,29 @@ import fs from 'fs';
 import path from 'path';
 import { CryptoService } from '../CryptoService';
 import {
+  base64UrlEncode,
   fingerprintForPublicKey,
   generateHubKey,
   importPublicKey,
   keyIdForPublicKey,
+  operatorRetirementBytes,
+  signEd25519,
 } from './crypto';
 
 /**
- * The hub's operator-signing keypair.
+ * The hub's operator-signing keypair store.
  *
  * Generated at first boot, one Ed25519 key, private key encrypted at rest with
  * the instance data key (`CryptoService`). The file lives in DATA_DIR beside
  * the encryption key, outside `global_settings` and outside every setting a
  * remote administrator can rewrite. No route returns it; the only public value
  * is the fingerprint, which is not a secret.
+ *
+ * A rollover keeps the previous key in the same store so an already-pinned node
+ * can verify the keyring with its pin, install the new key, and then verify a
+ * handshake signed by the new active key. Retirement removes a key from future
+ * signing and from the keyring payload; the retired public key is kept so an
+ * admin listing can still explain what happened.
  */
 
 const STORE_VERSION = 1;
@@ -30,6 +39,13 @@ interface StoredHubKey {
   createdAt: number;
   activatedAt: number;
   retiredAt: number | null;
+  /**
+   * One-time proof, signed by this key as it was retired. It lets a node whose
+   * only pin is this key learn that the key is retired even though the keyring
+   * it receives is signed by a key it does not trust yet. A retired key never
+   * produces another signature.
+   */
+  retirementSignature: string | null;
 }
 
 interface StoredHubKeyFile {
@@ -45,12 +61,28 @@ export interface HubKeyPublic {
   publicKeyPem: string;
   fingerprint: string;
   activatedAt: number;
+  retiredAt: number | null;
+}
+
+export interface HubKeyRetirementNotice {
+  kid: string;
+  retiredAt: number;
+  signature: string;
 }
 
 export interface HubKeySigningMaterial {
   kid: string;
   /** Used only by the assertion signer. Never logged, serialised or returned by a route. */
   privateKeyPem: string;
+}
+
+export type HubOperatorKeyErrorCode = 'unknown_key' | 'active_key' | 'last_trusted_key';
+
+export class HubOperatorKeyError extends Error {
+  constructor(public readonly code: HubOperatorKeyErrorCode, message: string) {
+    super(message);
+    this.name = 'HubOperatorKeyError';
+  }
 }
 
 function dataDir(): string {
@@ -99,14 +131,28 @@ function parseStore(raw: string): StoredHubKeyFile {
       || typeof key.privateKeyEnc !== 'string'
       || typeof key.createdAt !== 'number'
       || typeof key.activatedAt !== 'number'
+      || (key.retiredAt !== undefined && key.retiredAt !== null && typeof key.retiredAt !== 'number')
+      || (key.retirementSignature !== undefined
+        && key.retirementSignature !== null
+        && typeof key.retirementSignature !== 'string')
     ) {
       throw new Error('hub operator key store holds a malformed key');
     }
+    // A store written before rollover support has no retirement fields. Keep
+    // the same store version so an older binary can still read it, and
+    // normalise the rows the rest of the service handles.
+    if (key.retiredAt === undefined) key.retiredAt = null;
+    if (key.retirementSignature === undefined) key.retirementSignature = null;
   }
-  if (!parsed.keys.some((key) => key.kid === parsed.activeKid)) {
+  const file = parsed as StoredHubKeyFile;
+  if (!file.keys.some((key) => key.kid === file.activeKid)) {
     throw new Error('hub operator key store has no active key');
   }
-  return parsed as StoredHubKeyFile;
+  const active = file.keys.find((key) => key.kid === file.activeKid)!;
+  if (active.retiredAt !== null) {
+    throw new Error('hub operator key store has a retired active key');
+  }
+  return file;
 }
 
 export class HubOperatorKeyService {
@@ -147,11 +193,23 @@ export class HubOperatorKeyService {
         createdAt: now,
         activatedAt: now,
         retiredAt: null,
+        retirementSignature: null,
       }],
     };
     writeStore(file);
     this.state = file;
     return file;
+  }
+
+  private publicFor(stored: StoredHubKey, instanceId: string): HubKeyPublic {
+    return {
+      instanceId,
+      kid: stored.kid,
+      publicKeyPem: stored.publicKeyPem,
+      fingerprint: fingerprintForPublicKey(importPublicKey(stored.publicKeyPem)),
+      activatedAt: stored.activatedAt,
+      retiredAt: stored.retiredAt,
+    };
   }
 
   public getInstanceId(): string {
@@ -167,25 +225,25 @@ export class HubOperatorKeyService {
     const state = this.load();
     const stored = state.keys.find((key) => key.kid === state.activeKid);
     if (!stored) throw new Error('hub operator key store lost its active key');
-    return {
-      instanceId: state.instanceId,
-      kid: stored.kid,
-      publicKeyPem: stored.publicKeyPem,
-      fingerprint: fingerprintForPublicKey(importPublicKey(stored.publicKeyPem)),
-      activatedAt: stored.activatedAt,
-    };
+    return this.publicFor(stored, state.instanceId);
   }
 
-  /** Every public key a node may need, for distribution. Never includes a private key. */
+  /**
+   * Every trusted public key, for distribution. Retired keys are excluded: a
+   * node must not install one, and a keyring signed by one would contradict the
+   * retirement. Never includes a private key.
+   */
   public listPublicKeys(): HubKeyPublic[] {
     const state = this.load();
-    return state.keys.map((stored) => ({
-      instanceId: state.instanceId,
-      kid: stored.kid,
-      publicKeyPem: stored.publicKeyPem,
-      fingerprint: fingerprintForPublicKey(importPublicKey(stored.publicKeyPem)),
-      activatedAt: stored.activatedAt,
-    }));
+    return state.keys
+      .filter((stored) => stored.retiredAt === null)
+      .map((stored) => this.publicFor(stored, state.instanceId));
+  }
+
+  /** Every public key including retired ones, for a local admin listing only. */
+  public listAllPublicKeys(): HubKeyPublic[] {
+    const state = this.load();
+    return state.keys.map((stored) => this.publicFor(stored, state.instanceId));
   }
 
   public getFingerprint(kid?: string): string {
@@ -194,6 +252,75 @@ export class HubOperatorKeyService {
     const stored = state.keys.find((key) => key.kid === kid);
     if (!stored) throw new Error('unknown hub operator key id');
     return fingerprintForPublicKey(importPublicKey(stored.publicKeyPem));
+  }
+
+  /**
+   * Generate a new key and make it active. Older trusted keys stay in the store
+   * so a node pinned to one of them can verify the keyring that carries the new
+   * key, and so the keyring can still be signed by a key those nodes trust.
+   */
+  public rotate(now = Date.now()): HubKeyPublic {
+    const state = this.load();
+    let generated = generateHubKey();
+    while (state.keys.some((key) => key.kid === generated.kid)) generated = generateHubKey();
+    const stored: StoredHubKey = {
+      kid: generated.kid,
+      publicKeyPem: generated.publicKeyPem,
+      privateKeyEnc: CryptoService.getInstance().encrypt(generated.privateKeyPem),
+      createdAt: now,
+      activatedAt: now,
+      retiredAt: null,
+      retirementSignature: null,
+    };
+    state.keys.push(stored);
+    state.activeKid = stored.kid;
+    writeStore(state);
+    this.state = state;
+    return this.publicFor(stored, state.instanceId);
+  }
+
+  /**
+   * Retire a non-active key. It stops signing immediately, and a later keyring
+   * payload omits it. The active key can never be retired, so the store always
+   * keeps at least one trusted key.
+   */
+  public retire(kid: string, now = Date.now()): HubKeyPublic {
+    const state = this.load();
+    const stored = state.keys.find((key) => key.kid === kid);
+    if (!stored) throw new HubOperatorKeyError('unknown_key', 'unknown hub operator key id');
+    if (state.activeKid === kid) {
+      throw new HubOperatorKeyError('active_key', 'the active hub operator key cannot be retired');
+    }
+    if (stored.retiredAt !== null) return this.publicFor(stored, state.instanceId);
+    const trusted = state.keys.filter((key) => key.retiredAt === null);
+    if (trusted.length <= 1) {
+      throw new HubOperatorKeyError('last_trusted_key', 'the last trusted hub operator key cannot be retired');
+    }
+    const retirementSignature = base64UrlEncode(signEd25519(
+      operatorRetirementBytes(state.instanceId, kid, now),
+      CryptoService.getInstance().decrypt(stored.privateKeyEnc),
+    ));
+    stored.retiredAt = now;
+    stored.retirementSignature = retirementSignature;
+    writeStore(state);
+    this.state = state;
+    return this.publicFor(stored, state.instanceId);
+  }
+
+  /**
+   * One-time retirement proofs for the keys this hub has retired. Each proof is
+   * signed by the key it retires, so a node that pins only that key can still
+   * learn the retirement from an otherwise unverifiable keyring payload.
+   */
+  public getRetirementNotices(): HubKeyRetirementNotice[] {
+    const state = this.load();
+    return state.keys
+      .filter((key) => key.retiredAt !== null && typeof key.retirementSignature === 'string')
+      .map((key) => ({
+        kid: key.kid,
+        retiredAt: key.retiredAt as number,
+        signature: key.retirementSignature as string,
+      }));
   }
 
   /**
@@ -211,9 +338,9 @@ export class HubOperatorKeyService {
   }
 
   /**
-   * Every stored signing material, for keyring distribution. A rollover that
-   * would add a second key and retire the first is deliberately not in this
-   * slice: it needs a retirement window the node enforces, and slice 3 owns it.
+   * Every trusted signing material, for keyring distribution. A retired key is
+   * never included: it must not sign an assertion, a keyring or a handshake
+   * after retirement. The one-time retirement proof is created during `retire`.
    */
   public getSigningMaterials(): HubKeySigningMaterial[] {
     const state = this.load();
@@ -223,6 +350,11 @@ export class HubOperatorKeyService {
         kid: key.kid,
         privateKeyPem: CryptoService.getInstance().decrypt(key.privateKeyEnc),
       }));
+  }
+
+  /** Whether a key id is present and still trusted for signing. */
+  public isTrustedKeyId(kid: string): boolean {
+    return this.load().keys.some((key) => key.kid === kid && key.retiredAt === null);
   }
 
   /** Verify a stored public key still derives its recorded id. Used by the loader's callers in tests. */

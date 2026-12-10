@@ -590,20 +590,19 @@ describe('hub key trust routes', () => {
     expect(res.body.code).toBe('FINGERPRINT_MISMATCH');
   });
 
-  it('has no key-rollover endpoint and never exposes a private key', async () => {
-    // Rollover is slice 3: it needs a retirement window the node enforces.
-    // Keeping an endpoint that silently leaves the old key trusted would make
-    // a compromised key look revoked when it is not.
-    const rotate = await request(app)
-      .post('/api/operator-trust/hub-key/rotate')
-      .set('Cookie', adminCookie);
-    expect(rotate.status).toBe(404);
-
+  it('never exposes a private key from the key lifecycle routes', async () => {
     const key = await request(app)
       .get('/api/operator-trust/hub-key')
       .set('Cookie', adminCookie);
     expect(key.status).toBe(200);
     expect(JSON.stringify(key.body)).not.toMatch(/PRIVATE KEY/);
     expect(key.body.fingerprint).toMatch(/^SHA256:/);
+
+    const list = await request(app)
+      .get('/api/operator-trust/hub-keys')
+      .set('Cookie', adminCookie);
+    expect(list.status).toBe(200);
+    expect(JSON.stringify(list.body)).not.toMatch(/PRIVATE KEY|privateKey/);
+    expect(list.body.activeKid).toBe(key.body.kid);
   });
 });

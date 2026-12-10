@@ -4,16 +4,25 @@ import { authMiddleware } from '../middleware/auth';
 import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
 import { fingerprintForPublicKey, importPublicKey } from '../services/operatorAssertion/crypto';
-import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
+import {
+  HubOperatorKeyError,
+  HubOperatorKeyService,
+  type HubKeyPublic,
+} from '../services/operatorAssertion/hubKey';
+import { DatabaseService } from '../services/DatabaseService';
 
 /**
- * Local confirmation of a hub operator key on a proxy node.
+ * Hub operator key trust and lifecycle.
  *
- * A proxy node has no tunnel, so it receives the hub public key at registration
- * and its local administrator confirms the hub fingerprint before it is stored.
- * These routes require a person signed in on this instance: a hub operator
- * cannot install a key it chose, and there is no key delivery here from the hub
- * side.
+ * On a proxy node, the local administrator confirms the hub fingerprint before
+ * it is stored. A hub operator cannot install a key it chose, and there is no
+ * key delivery here from the hub side.
+ *
+ * The rollover and retirement routes are the control instance's own key
+ * lifecycle. They require a person signed in on the instance that receives the
+ * call, so a hub operator (a remote principal) and a machine credential are
+ * both refused by the local-session guard. No response, audit row or error ever
+ * carries private material: only the key id and the fingerprint are public.
  */
 export const operatorTrustRouter = Router();
 
@@ -31,6 +40,52 @@ const trustSchema = z.object({
   fingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{20,64}$/),
 });
 
+const retirementSchema = z.object({
+  confirm: z.literal(true),
+});
+
+const KID_PATTERN = /^hk_[0-9a-f]{32}$/;
+
+function publicKeyView(key: HubKeyPublic, activeKid: string): Record<string, unknown> {
+  return {
+    kid: key.kid,
+    publicKeyPem: key.publicKeyPem,
+    fingerprint: key.fingerprint,
+    activatedAt: key.activatedAt,
+    retiredAt: key.retiredAt,
+    active: key.kid === activeKid,
+  };
+}
+
+/**
+ * One audit row for a lifecycle action. It names the actor in the ordinary
+ * username column, and the key id and hub instance in the summary. It never
+ * includes a private key, a PEM or a fingerprint (the fingerprint is public but
+ * not needed to reconstruct the action, and the key id already identifies it).
+ */
+function recordKeyAudit(
+  req: Request,
+  res: Response,
+  action: 'rollover' | 'retire',
+  kid: string,
+  instanceId: string,
+): void {
+  try {
+    DatabaseService.getInstance().insertAuditLog({
+      timestamp: Date.now(),
+      username: req.user?.username ?? 'unknown',
+      method: req.method,
+      path: req.originalUrl,
+      status_code: res.statusCode,
+      node_id: null,
+      ip_address: req.ip || '',
+      summary: `operator_key.${action}: kid=${kid} instance=${instanceId}`,
+    });
+  } catch (error) {
+    console.warn('[OperatorTrust] Audit log write failed:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 operatorTrustRouter.get('/trusted-hubs', (req: Request, res: Response): void => {
   if (!guard(req, res)) return;
   const pins = NodeOperatorKeyring.getInstance().listPins().map((pin) => ({
@@ -38,6 +93,7 @@ operatorTrustRouter.get('/trusted-hubs', (req: Request, res: Response): void => 
     hubInstanceId: pin.hubInstanceId,
     fingerprint: fingerprintForPublicKey(importPublicKey(pin.publicKeyPem)),
     activatedAt: pin.activatedAt,
+    retiredAt: pin.retiredAt ?? null,
   }));
   res.json({ pins });
 });
@@ -63,6 +119,7 @@ operatorTrustRouter.post('/trusted-hubs', (req: Request, res: Response): void =>
       publicKeyPem: parsed.data.publicKeyPem,
       hubInstanceId: parsed.data.hubInstanceId,
       activatedAt: Date.now(),
+      retiredAt: null,
     });
     res.json({ success: true, fingerprint: actual });
   } catch (error) {
@@ -78,7 +135,7 @@ operatorTrustRouter.post('/trusted-hubs', (req: Request, res: Response): void =>
 operatorTrustRouter.delete('/trusted-hubs/:kid', (req: Request, res: Response): void => {
   if (!guard(req, res)) return;
   const kid = String(req.params.kid);
-  if (!/^hk_[0-9a-f]{32}$/.test(kid)) {
+  if (!KID_PATTERN.test(kid)) {
     res.status(400).json({ error: 'Unknown hub key id.', code: 'INVALID_HUB_KEY' });
     return;
   }
@@ -96,6 +153,7 @@ operatorTrustRouter.delete('/trusted-hubs/:kid', (req: Request, res: Response): 
 operatorTrustRouter.get('/hub-key', (req: Request, res: Response): void => {
   if (!guard(req, res)) return;
   const key = HubOperatorKeyService.getInstance().getActivePublicKey();
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     instanceId: key.instanceId,
     kid: key.kid,
@@ -103,4 +161,105 @@ operatorTrustRouter.get('/hub-key', (req: Request, res: Response): void => {
     fingerprint: key.fingerprint,
     activatedAt: key.activatedAt,
   });
+});
+
+/** Every operator key this instance holds, for a local administrator. Never private material. */
+operatorTrustRouter.get('/hub-keys', (req: Request, res: Response): void => {
+  if (!guard(req, res)) return;
+  const service = HubOperatorKeyService.getInstance();
+  const activeKid = service.getActiveKeyId();
+  const instanceId = service.getInstanceId();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    instanceId,
+    activeKid,
+    keys: service.listAllPublicKeys().map((key) => publicKeyView(key, activeKid)),
+  });
+});
+
+/**
+ * Generate a new operator key and make it active.
+ *
+ * Older trusted keys stay for verification and for signing the keyring, so a
+ * node that pins one of them can verify the keyring, install the new key, and
+ * verify the next handshake without a second enrollment. The response carries
+ * the new key id and fingerprint only.
+ */
+operatorTrustRouter.post('/hub-key/rotate', (req: Request, res: Response): void => {
+  if (!guard(req, res)) return;
+  try {
+    const service = HubOperatorKeyService.getInstance();
+    const key = service.rotate();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({
+      instanceId: key.instanceId,
+      kid: key.kid,
+      fingerprint: key.fingerprint,
+      activatedAt: key.activatedAt,
+    });
+    recordKeyAudit(req, res, 'rollover', key.kid, key.instanceId);
+  } catch {
+    // A bounded code only: a store error must not put a path or a key value in
+    // a response or a log line.
+    console.error('[OperatorTrust] Hub operator key rollover failed');
+    res.status(500).json({ error: 'Could not generate a new hub operator key.', code: 'HUB_KEY_ROTATION_FAILED' });
+  }
+});
+
+/**
+ * Retire a non-active operator key after an explicit confirmation.
+ *
+ * The key stops signing at once and is excluded from the keyring payload. It
+ * remains usable on nodes for assertions already minted before this moment,
+ * bounded by the assertion lifetime plus skew. The active key can never be
+ * retired, so the store always keeps at least one trusted key.
+ */
+operatorTrustRouter.post('/hub-key/:kid/retire', (req: Request, res: Response): void => {
+  if (!guard(req, res)) return;
+  const kid = String(req.params.kid);
+  if (!KID_PATTERN.test(kid)) {
+    res.status(404).json({ error: 'Unknown hub operator key id.', code: 'UNKNOWN_HUB_KEY' });
+    return;
+  }
+  const parsed = retirementSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Retiring a hub key requires explicit confirmation.',
+      code: 'CONFIRMATION_REQUIRED',
+    });
+    return;
+  }
+  try {
+    const service = HubOperatorKeyService.getInstance();
+    const key = service.retire(kid);
+    res.status(200).json({
+      success: true,
+      instanceId: key.instanceId,
+      kid: key.kid,
+      retiredAt: key.retiredAt,
+      activeKid: service.getActiveKeyId(),
+    });
+    recordKeyAudit(req, res, 'retire', key.kid, key.instanceId);
+  } catch (error) {
+    if (error instanceof HubOperatorKeyError) {
+      if (error.code === 'unknown_key') {
+        res.status(404).json({ error: 'Unknown hub operator key id.', code: 'UNKNOWN_HUB_KEY' });
+        return;
+      }
+      if (error.code === 'active_key') {
+        res.status(409).json({
+          error: 'The active hub operator key cannot be retired. Roll over to a new key, then retire this one.',
+          code: 'ACTIVE_HUB_KEY_CANNOT_BE_RETIRED',
+        });
+        return;
+      }
+      res.status(409).json({
+        error: 'The last trusted hub operator key cannot be retired.',
+        code: 'LAST_TRUSTED_HUB_KEY',
+      });
+      return;
+    }
+    console.error('[OperatorTrust] Hub operator key retirement failed');
+    res.status(500).json({ error: 'Could not retire the hub operator key.', code: 'HUB_KEY_RETIREMENT_FAILED' });
+  }
 });

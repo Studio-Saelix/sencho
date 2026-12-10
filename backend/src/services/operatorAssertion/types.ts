@@ -126,12 +126,20 @@ export interface OperatorKeyPin {
   hubInstanceId: string;
   /** Unix ms after which the node may use the key. Null while activation is pending. */
   activatedAt: number | null;
+  /**
+   * Unix ms at which the hub retired this key, once a verified keyring or a
+   * retirement proof has said so. Retirement is terminal. The key remains
+   * usable for the assertion lifetime plus skew measured from this time, then
+   * is refused with `retired_key`.
+   */
+  retiredAt?: number | null;
 }
 
 /** A refusal reason, always bounded so it is safe to log and return as a code. */
 export type OperatorAssertionFailure =
   | 'malformed'
   | 'unknown_key'
+  | 'retired_key'
   | 'bad_signature'
   | 'wrong_issuer'
   | 'wrong_audience'
