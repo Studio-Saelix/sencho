@@ -55,9 +55,12 @@ metaRouter.get('/meta', async (_req: Request, res: Response): Promise<void> => {
   res.json({
     version: getSenchoVersion(),
     // Operator assertions are advertised only once this node has a pinned hub
-    // key. Before that a minted assertion would be refused on every hop, so the
-    // hub must not mint at all; the node keeps its ordinary session refusal.
-    capabilities: NodeOperatorKeyring.getInstance().listPins().length > 0
+    // key that the hub may still sign with. Before that a minted assertion
+    // would be refused on every hop, so the hub must not mint at all; the node
+    // keeps its ordinary session refusal. A node whose only pin is retired
+    // advertises no assertion capability and stays reachable for ordinary
+    // proxied work until it is re-enrolled or re-pinned.
+    capabilities: NodeOperatorKeyring.getInstance().hasTrustedPin()
       ? getActiveCapabilities()
       : getActiveCapabilities().filter((capability) => capability !== OP_ASSERTION_CAPABILITY),
     startedAt: processStartedAt,

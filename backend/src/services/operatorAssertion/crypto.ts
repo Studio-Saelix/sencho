@@ -79,6 +79,18 @@ export function verifyEd25519(signingInput: string, signature: Buffer, publicKey
   }
 }
 
+/**
+ * The exact bytes a hub signs as the one-time proof that a key is retired.
+ *
+ * The proof is signed by the key it retires, so a node that pins only that key
+ * can verify it even when the keyring itself is signed by a key the node does
+ * not trust yet. It is never used to sign an assertion, a keyring or a
+ * handshake.
+ */
+export function operatorRetirementBytes(instanceId: string, kid: string, retiredAt: number): string {
+  return `sencho-operator-retirement\n${instanceId}\n${kid}\n${retiredAt}`;
+}
+
 /** Constant-time comparison for two equal-length hex strings. */
 export function safeEqualHex(left: string, right: string): boolean {
   if (left.length !== right.length) return false;

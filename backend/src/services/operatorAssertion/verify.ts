@@ -212,7 +212,15 @@ export function verifyInboundOperatorAssertion(req: Request, token: string, nowM
   try {
     // Signature, key id, fixed header and claim set, then the issuer carried by
     // the pinned key. An unknown kid never falls back to trying other keys.
-    ({ claims } = verifyOperatorAssertionSignature(token, (kid) => keyring.getPin(kid, nowMs)));
+    ({ claims } = verifyOperatorAssertionSignature(token, (kid) => {
+      const pinState = keyring.getPinState(kid, nowMs);
+      if (pinState === 'retired') {
+        // Named separately from an unknown id so an operator can tell a
+        // retirement gap from a malformed or foreign assertion.
+        throw new OperatorAssertionError('retired_key', 'assertion key id is retired');
+      }
+      return pinState === 'ok' ? keyring.getPin(kid, nowMs) : null;
+    }));
   } catch (error) {
     return refuse(asFailure(error));
   }

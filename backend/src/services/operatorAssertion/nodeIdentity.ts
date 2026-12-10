@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { importPublicKey, keyIdForPublicKey } from './crypto';
+import { OPERATOR_ASSERTION_SKEW_SECONDS, OPERATOR_ASSERTION_TTL_SECONDS } from './types';
 import type { OperatorKeyPin } from './types';
 
 /**
@@ -11,10 +12,26 @@ import type { OperatorKeyPin } from './types';
  * Both live on the node, in DATA_DIR, independent of the hub's registry id and
  * of the node's local row id. A Pilot keeps them across a delete and re-add
  * because they are files in its own volume, not rows in the hub database.
+ *
+ * A pin can be retired. Retirement is terminal: a key is never un-retired. The
+ * pin is kept for the assertion lifetime plus skew after the hub's retirement
+ * time, so an assertion already minted before the retirement still completes,
+ * and is refused after that bound.
  */
 
 const KEYRING_VERSION = 1;
 const IDENTITY_VERSION = 1;
+
+/**
+ * Retirement grace. The hub stops signing with a key when it is retired, so the
+ * only assertions that can still exist were minted before that moment and carry
+ * at most the fixed 60 second lifetime. The extra 30 second skew is the same
+ * allowance verification applies to `exp`. After this window a retired key is
+ * refused outright with `retired_key`.
+ */
+export const RETIRED_KEY_GRACE_MS = (OPERATOR_ASSERTION_TTL_SECONDS + OPERATOR_ASSERTION_SKEW_SECONDS) * 1000;
+
+export type OperatorKeyPinState = 'ok' | 'unknown' | 'retired' | 'not_yet_active';
 
 interface StoredKeyring {
   version: number;
@@ -72,9 +89,12 @@ function parseKeyring(raw: string): StoredKeyring {
       || typeof pin.publicKeyPem !== 'string'
       || typeof pin.hubInstanceId !== 'string'
       || (pin.activatedAt !== null && typeof pin.activatedAt !== 'number')
+      || (pin.retiredAt !== undefined && pin.retiredAt !== null && typeof pin.retiredAt !== 'number')
     ) {
       throw new Error('operator keyring holds a malformed pin');
     }
+    // Keyrings written before rollover support have no retirement marker.
+    if (pin.retiredAt === undefined) pin.retiredAt = null;
   }
   return parsed as StoredKeyring;
 }
@@ -105,21 +125,42 @@ export class NodeOperatorKeyring {
   }
 
   /**
+   * The state of a pin at a moment.
+   *
+   * A retired key is still usable for the assertion lifetime plus skew measured
+   * from the hub's retirement time, so in-flight work completes on the
+   * documented bound. After that it is `retired`, a named refusal, never a
+   * fallback to another key.
+   */
+  public getPinState(kid: string, nowMs = Date.now()): OperatorKeyPinState {
+    const pin = this.load().keys.find((entry) => entry.kid === kid);
+    if (!pin) return 'unknown';
+    if (pin.retiredAt !== null && pin.retiredAt !== undefined) {
+      if (nowMs > pin.retiredAt + RETIRED_KEY_GRACE_MS) return 'retired';
+    }
+    if (pin.activatedAt !== null && pin.activatedAt > nowMs) return 'not_yet_active';
+    return 'ok';
+  }
+
+  /**
    * The pinned key for a kid, or null.
    *
-   * Never falls back to trying another key: an unknown or not-yet-active kid is
-   * refused, which is what makes a retired key fail closed until rotation
-   * reaches this node.
+   * Never falls back to trying another key: an unknown, not-yet-active or
+   * retired-past-its-grace kid is refused, which is what makes a retired key
+   * fail closed until the node is re-enrolled or re-pinned.
    */
   public getPin(kid: string, nowMs = Date.now()): OperatorKeyPin | null {
-    const pin = this.load().keys.find((entry) => entry.kid === kid);
-    if (!pin) return null;
-    if (pin.activatedAt !== null && pin.activatedAt > nowMs) return null;
-    return pin;
+    if (this.getPinState(kid, nowMs) !== 'ok') return null;
+    return this.load().keys.find((entry) => entry.kid === kid) ?? null;
   }
 
   public hasPin(kid: string): boolean {
     return this.load().keys.some((entry) => entry.kid === kid);
+  }
+
+  /** Whether any pin is still trusted for a key the hub may sign with. */
+  public hasTrustedPin(): boolean {
+    return this.load().keys.some((entry) => entry.retiredAt === null || entry.retiredAt === undefined);
   }
 
   public listPins(): OperatorKeyPin[] {
@@ -127,10 +168,45 @@ export class NodeOperatorKeyring {
   }
 
   /**
+   * Mark a pin retired. Idempotent and terminal: a later delivery can never
+   * make a retired key trusted again. Returns true when the pin changed.
+   */
+  public markRetired(kid: string, retiredAt: number): boolean {
+    const state = this.load();
+    const pin = state.keys.find((entry) => entry.kid === kid);
+    if (!pin) return false;
+    if (pin.retiredAt !== null && pin.retiredAt !== undefined) return false;
+    pin.retiredAt = retiredAt;
+    writeJson(keyringPath(), state);
+    return true;
+  }
+
+  /**
+   * Apply a verified keyring's key set: every pinned key of the same hub that
+   * the payload no longer carries is retired at receipt time. A payload is
+   * authoritative only after its signature verified, so this cannot be driven
+   * by an unauthenticated frame. Pins from another hub instance are left alone.
+   */
+  public reconcileRetirement(
+    hubInstanceId: string,
+    trustedKids: ReadonlySet<string>,
+    nowMs = Date.now(),
+  ): number {
+    let changed = 0;
+    for (const pin of this.load().keys) {
+      if (pin.hubInstanceId !== hubInstanceId) continue;
+      if (pin.retiredAt !== null && pin.retiredAt !== undefined) continue;
+      if (trustedKids.has(pin.kid)) continue;
+      if (this.markRetired(pin.kid, nowMs)) changed += 1;
+    }
+    return changed;
+  }
+
+  /**
    * Install a hub public key. Idempotent for the same kid and key; a differing
    * key under a known kid is a conflict and is refused rather than overwritten,
    * because that is either a hub re-key impersonating the old id or a corrupted
-   * keyring.
+   * keyring. A retired pin is never made trusted again.
    */
   public trust(pin: OperatorKeyPin): void {
     if (!pin.kid || !pin.hubInstanceId || !pin.publicKeyPem) {
@@ -145,10 +221,19 @@ export class NodeOperatorKeyring {
       if (existing.publicKeyPem !== pin.publicKeyPem || existing.hubInstanceId !== pin.hubInstanceId) {
         throw new Error('operator key pin conflicts with the stored key for this id');
       }
+      let changed = false;
       if (existing.activatedAt === null && pin.activatedAt !== null) {
         existing.activatedAt = pin.activatedAt;
-        writeJson(keyringPath(), state);
+        changed = true;
       }
+      // Retirement is terminal. A payload that names a retired key cannot
+      // resurrect it, and a retirement marker on an incoming pin is applied.
+      if ((existing.retiredAt === null || existing.retiredAt === undefined)
+        && pin.retiredAt !== null && pin.retiredAt !== undefined) {
+        existing.retiredAt = pin.retiredAt;
+        changed = true;
+      }
+      if (changed) writeJson(keyringPath(), state);
       return;
     }
     state.keys.push({
@@ -156,6 +241,7 @@ export class NodeOperatorKeyring {
       publicKeyPem: pin.publicKeyPem,
       hubInstanceId: pin.hubInstanceId,
       activatedAt: pin.activatedAt,
+      retiredAt: pin.retiredAt ?? null,
     });
     writeJson(keyringPath(), state);
   }
