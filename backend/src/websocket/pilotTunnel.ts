@@ -275,10 +275,22 @@ export async function handlePilotTunnel(
           .split(',')
           .map((kid) => kid.trim())
           .filter(Boolean);
-        if (!reportedKids.includes(HubOperatorKeyService.getInstance().getActiveKeyId())) {
+        const activeKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+        if (!reportedKids.includes(activeKid)) {
           ws.send(encodePilotJsonFrame(buildOperatorKeyringFrame()));
         }
-        ws.send(encodePilotJsonFrame(buildOperatorHandshakeFrame()));
+        // Send the handshake only when the agent can verify it: it already
+        // pins the active key, or this transport is confidential so the
+        // keyring just sent can be installed on first use before the proof is
+        // checked. Without a pin for the active key on a non-confidential
+        // transport the proof fails with unknown_key, and the real agent
+        // closes the tunnel, taking an unadministrable node offline instead of
+        // leaving it with its ordinary session refusal. A node that still has
+        // no pin after this keyring advertises no assertion capability, so the
+        // hub never mints for it either way.
+        if (reportedKids.includes(activeKid) || tunnelConfidential) {
+          ws.send(encodePilotJsonFrame(buildOperatorHandshakeFrame()));
+        }
       }
     } catch {
       if (migrationDelivery) noteMigrationDeliveryFailed(decoded.nodeId!);
