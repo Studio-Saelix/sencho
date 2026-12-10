@@ -38,10 +38,6 @@ A Pilot that completed assisted credential migration still runs its existing age
 
 ### Pin an existing Pilot
 
-An existing Pilot with no pin does not need a fresh enrollment. Its tunnel credential is separate from the hub operator key, so a pin can be added to the existing `sencho-agent` compose and the container recreated without changing `pilot.jwt`, the node row or the installation identity.
-
-The pin is trustworthy only when at least one side of the comparison comes from a source that is authentic to the hub. A plain HTTP hub page is a convenience view, never that source: an on-path attacker can rewrite the block and a fingerprint that matches the substituted key. Use the hub host, a TLS session whose certificate you verified, or a fingerprint recorded at install time from one of those sources.
-
 ```text
 Can you read the hub key from the hub host or a verified TLS session?
   yes -> use the pin block. No re-enrollment.
@@ -50,6 +46,10 @@ Can you read the hub key from the hub host or a verified TLS session?
            no  -> Stop. The node stays reachable and unadministrable.
                   Do not pin from a plain HTTP page.
 ```
+
+If the only view of the hub is a plain HTTP hub page, the honest answer is TLS for the pin step or no administration. A page an on-path attacker can rewrite is not a trust anchor, and a comparison against a value from that same page proves nothing. Use the hub host, a TLS session whose certificate you verified, or a fingerprint recorded at install time from one of those sources.
+
+An existing Pilot with no pin does not need a fresh enrollment. Its tunnel credential is separate from the hub operator key, so a pin can be added to the existing `sencho-agent` compose and the container recreated without changing `pilot.jwt`, the node row or the installation identity.
 
 1. On the hub host, read the active key. This is the authentic local source when the hub UI is plain HTTP:
 
@@ -71,11 +71,11 @@ Can you read the hub key from the hub host or a verified TLS session?
 
    The route needs a user session on the hub with `node:manage`. API tokens, machine credentials and hub operators are refused. Only a remote Pilot node returns a block; the local node and a proxy node return `404` with `NODE_PIN_NOT_PILOT` and a `reason` of `local_node` or `proxy_node`. The response sets `Cache-Control: no-store` and never contains private material.
 
-   Compare the response `instanceId`, `kid` and `fingerprint` with step 1. Stop if any differ. The response copies the four values into `environment`, and `yamlLines` gives them already indented for a compose service.
+   The response is split by transport. A loopback request, or a verified confidential request through a trusted TLS proxy, returns the copyable material: `publicKeyPem`, `environment` with the four values, and `yamlLines` already indented for a compose service. Any other plain HTTP request returns only the informational view, `instanceId`, `kid`, `fingerprint`, `activatedAt`, `state`, `stateAsOf`, a `warning`, and `authority: hub_host_cli_or_file`; it returns no environment values, no key value and no YAML, so there is nothing to paste into a compose.
 
-   `confidentialRequest` is `true` when the request came over loopback or from a configured trusted TLS proxy with an `https` forwarded scheme. When it is `false`, the response carries a `warning`: the request crossed the network in cleartext, so this response is not a trust anchor. Do not use it as the only source; read the value on the hub host instead.
+   Compare the response `instanceId`, `kid` and `fingerprint` with step 1. Stop if any differ. If the response is the informational view, read the block on the hub host instead. The plain HTTP response is a hard refusal, not a warning you can accept.
 
-3. On the node host, add the four lines to the existing `sencho-agent` service. Keep `SENCHO_ENROLL_TOKEN` and `pilot.jwt` unchanged. The key is base64 SPKI DER, not PEM, and the response emits the exact value:
+3. On the node host, add the four lines to the existing `sencho-agent` service. Keep `SENCHO_ENROLL_TOKEN` and `pilot.jwt` unchanged. The key is base64 SPKI DER, not PEM, and the block emits the exact value:
 
    ```yaml
    environment:
@@ -107,7 +107,7 @@ Can you read the hub key from the hub host or a verified TLS session?
      -H "Cookie: sencho_token=$HUB_SESSION"
    ```
 
-   `reportedKeyIds` is what the node last reported on an authenticated connect, and `reportedAt` is when it did so. `activeKid` and `activeFingerprint` are the hub's current key, and `retiredKids` lists keys this hub has retired. `state` is advisory:
+   `reportedKeyIds` is what the node last reported on an authenticated connect, and `reportedAt` is when it did so. `activeKid` and `activeFingerprint` are the hub's current key, and `retiredKids` lists keys this hub has retired. `state` is advisory and describes the node as of the last connect, never a live capability probe:
 
    - `pinned`: the node reports a key this hub still trusts, and its installation identity is bound.
    - `unpinned`: the node reports no key ids.
@@ -115,7 +115,7 @@ Can you read the hub key from the hub host or a verified TLS session?
    - `foreign`: the node reports an id this hub does not know, which means a wrong hub or a substituted pin.
    - `identity_unbound`: the node reports a trusted key but no installation identity is bound, so the hub has no audience for an assertion.
 
-   The state is guidance, not the minting gate. The hub still mints only when the node's capability probe says it can verify an assertion.
+   The state is guidance, not the minting gate. The hub still mints only when the node's capability probe says it can verify an assertion, and the tunnel handshake decision reads the live connect header only. No minting, handshake or key-trust decision reads the stored report.
 
 7. Once the state reads `pinned`, remove the four lines from the compose and keep the block in your runbook. `DATA_DIR/operator/keyring.json` on the node is now the trust store, and the compose stays a bootstrap artifact. Keeping the lines would recreate a retired pin after a keyring restore.
 

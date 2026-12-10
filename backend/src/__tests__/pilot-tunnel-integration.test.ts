@@ -516,4 +516,53 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         second.ws.close();
         await second.closed;
     }, 15_000);
+
+    it('never uses the persisted reported ids for the handshake decision', async () => {
+        const db = DatabaseService.getInstance();
+        const activeKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+
+        // A stale or forged row says the node pins the active key, but this
+        // connect sends no live header. The hub must still send the keyring and
+        // no proof, because the persisted value is display only.
+        db.updateNode(nodeId, {
+            operator_reported_key_ids: activeKid,
+            operator_reported_at: Date.now(),
+        });
+        const first = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+        });
+        await first.nextJsonFrame(); // hello
+        await first.nextJsonFrame(); // enroll_ack
+        const keyring = await first.nextJsonFrame();
+        expect(keyring.t).toBe('ctrl');
+        if (keyring.t !== 'ctrl') throw new Error('narrowing');
+        expect(keyring.op).toBe('operator_keyring');
+        const surprise = Promise.race([
+            first.nextJsonFrame(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+        ]);
+        await expect(surprise).resolves.toBeNull();
+        first.ws.close();
+        await first.closed;
+
+        // A forged foreign row must not suppress the proof either: this
+        // connect's live header names the active key.
+        db.updateNode(nodeId, {
+            operator_reported_key_ids: `hk_${'0'.repeat(32)}`,
+            operator_reported_at: Date.now(),
+        });
+        const second = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': activeKid,
+        });
+        await second.nextJsonFrame(); // hello
+        await second.nextJsonFrame(); // enroll_ack
+        const proof = await second.nextJsonFrame();
+        expect(proof.t).toBe('ctrl');
+        if (proof.t !== 'ctrl') throw new Error('narrowing');
+        expect(proof.op).toBe('operator_handshake');
+        expect(proof.payload?.kid).toBe(activeKid);
+        second.ws.close();
+        await second.closed;
+    }, 15_000);
 });

@@ -7,6 +7,7 @@ import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
 import { enrollmentLimiter } from '../middleware/rateLimiters';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { DatabaseService } from '../services/DatabaseService';
+import type { Node } from '../services/DatabaseService';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { CacheService } from '../services/CacheService';
 import { REMOTE_META_NAMESPACE, invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
@@ -31,7 +32,7 @@ import { projectCommittedRevisions } from '../helpers/gitopsResponse';
 import { assertSafeOutboundUrl, safeRemoteFetch, UnsafeOutboundTargetError } from '../utils/outboundTarget';
 import { mintPilotEnrollment as mintPilotEnrollmentForNode, mintPilotEnrollmentToken, pilotEnrollmentHubKey } from '../helpers/pilotEnrollment';
 import { buildHubOperatorEnv } from '../helpers/pilotEnrollmentCompose';
-import { assessOperatorPinRequest } from '../helpers/operatorPinBlock';
+import { assessOperatorPinRequest, buildOperatorPinBlockResponse } from '../helpers/operatorPinBlock';
 import { deriveOperatorPinState } from '../services/operatorAssertion/pinStatus';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 import { readPilotMigration, armPilotMigration } from '../services/PilotMigrationService';
@@ -628,6 +629,39 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
 });
 
 /**
+ * The advisory pin status for one node, as of its last authenticated connect.
+ * Display only: no minting, handshake or key-trust decision reads this.
+ */
+function operatorPinStatusView(node: Node): {
+  reportedKeyIds: string[];
+  reportedAt: number | null;
+  activeKid: string;
+  activeFingerprint: string;
+  retiredKids: string[];
+  state: ReturnType<typeof deriveOperatorPinState>;
+} {
+  const hub = HubOperatorKeyService.getInstance();
+  const active = hub.getActivePublicKey();
+  const keys = hub.listAllPublicKeys();
+  const reportedKeyIds = (node.operator_reported_key_ids ?? '')
+    .split(',')
+    .map((kid) => kid.trim())
+    .filter(Boolean);
+  return {
+    reportedKeyIds,
+    reportedAt: node.operator_reported_at ?? null,
+    activeKid: active.kid,
+    activeFingerprint: active.fingerprint,
+    retiredKids: keys.filter((key) => key.retiredAt !== null).map((key) => key.kid),
+    state: deriveOperatorPinState({
+      reportedKeyIds,
+      keys,
+      identityBound: Boolean(node.operator_installation_id),
+    }),
+  };
+}
+
+/**
  * The out-of-band pin block for one existing remote Pilot.
  *
  * Read-only. It renders the active hub operator key in the exact shape the
@@ -636,9 +670,12 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
  * node row. A local node and a proxy node have no pin block: a local node is
  * already local, and a proxy node pins through its own local trust route.
  *
- * The block is a rendering, not a trust anchor. `confidentialRequest` reports
- * whether this request crossed a network in cleartext; a plain HTTP hub page is
- * a convenience view and the warning says so.
+ * The response is split by transport. Only a loopback request, or a verified
+ * confidential request through a trusted TLS proxy, gets the copyable material.
+ * Any other plain HTTP request gets only the informational view and a statement
+ * that this page is not a trust anchor. An operator who copies a substituted
+ * block from a tampered page and compares it with the agent log would otherwise
+ * compare two values from the same page and learn nothing.
  */
 nodesRouter.get('/:id/operator-pin', (req: Request, res: Response): void => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
@@ -679,29 +716,33 @@ nodesRouter.get('/:id/operator-pin', (req: Request, res: Response): void => {
     publicKeyDerBase64: key.publicKeyDerBase64,
     activatedAt: key.activatedAt,
   });
+  const status = operatorPinStatusView(node);
   const confidentiality = assessOperatorPinRequest({
     socketEncrypted: (req.socket as { encrypted?: boolean } | undefined)?.encrypted === true,
     forwardedProto: req.headers['x-forwarded-proto'] as string | undefined,
     peerAddress: (req.socket as { remoteAddress?: string } | undefined)?.remoteAddress,
   });
   res.set('Cache-Control', 'no-store');
-  res.json({
-    instanceId: key.instanceId,
-    kid: key.kid,
-    publicKeyPem: key.publicKeyPem,
-    fingerprint: key.fingerprint,
-    activatedAt: key.activatedAt,
-    environment: environment.values,
-    yamlLines: environment.yamlLines,
-    confidentialRequest: confidentiality.confidentialRequest,
-    warning: confidentiality.warning,
-  });
+  res.json(buildOperatorPinBlockResponse({
+    material: {
+      instanceId: key.instanceId,
+      kid: key.kid,
+      publicKeyPem: key.publicKeyPem,
+      fingerprint: key.fingerprint,
+      activatedAt: key.activatedAt,
+      environment: { ...environment.values },
+      yamlLines: environment.yamlLines,
+    },
+    confidentiality,
+    status: { state: status.state, stateAsOf: status.reportedAt },
+  }));
 });
 
 /**
  * Read a node's bound and pending installation identities and the pin state
  * derived from the key ids it last reported. The local administrator sees the
- * exact pending value before confirming it.
+ * exact pending value before confirming it. `state` is advisory and as of the
+ * last connect; minting still follows the live capability probe.
  */
 nodesRouter.get('/:id/operator-identity', (req: Request, res: Response): void => {
   const nodeIdRaw = req.params.id as string;
@@ -710,30 +751,19 @@ nodesRouter.get('/:id/operator-identity', (req: Request, res: Response): void =>
   const nodeId = parseNodeIdParam(nodeIdRaw, res);
   if (nodeId === null) return;
   const node = DatabaseService.getInstance().getNode(nodeId)!;
-  const hub = HubOperatorKeyService.getInstance();
-  const active = hub.getActivePublicKey();
-  const keys = hub.listAllPublicKeys();
-  const reportedKeyIds = (node.operator_reported_key_ids ?? '')
-    .split(',')
-    .map((kid) => kid.trim())
-    .filter(Boolean);
-  const state = deriveOperatorPinState({
-    reportedKeyIds,
-    keys,
-    identityBound: Boolean(node.operator_installation_id),
-  });
+  const status = operatorPinStatusView(node);
   res.set('Cache-Control', 'no-store');
   res.json({
     bound: node.operator_installation_id ?? null,
     boundAt: node.operator_identity_bound_at ?? null,
     pending: node.operator_pending_installation_id ?? null,
     pendingAt: node.operator_pending_identity_at ?? null,
-    reportedKeyIds,
-    reportedAt: node.operator_reported_at ?? null,
-    activeKid: active.kid,
-    activeFingerprint: active.fingerprint,
-    retiredKids: keys.filter((key) => key.retiredAt !== null).map((key) => key.kid),
-    state,
+    reportedKeyIds: status.reportedKeyIds,
+    reportedAt: status.reportedAt,
+    activeKid: status.activeKid,
+    activeFingerprint: status.activeFingerprint,
+    retiredKids: status.retiredKids,
+    state: status.state,
   });
 });
 

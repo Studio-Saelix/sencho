@@ -13,6 +13,10 @@ import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 import { buildHubOperatorEnv, buildPilotEnrollmentCompose } from '../helpers/pilotEnrollmentCompose';
+import {
+  OPERATOR_PIN_PLAIN_HTTP_WARNING,
+  buildOperatorPinBlockResponse,
+} from '../helpers/operatorPinBlock';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -100,6 +104,57 @@ describe('hub operator environment builder', () => {
   });
 });
 
+describe('pin block response by transport', () => {
+  const material = {
+    instanceId: '11111111-1111-4111-8111-111111111111',
+    kid: 'hk_0123456789abcdef0123456789abcdef',
+    publicKeyPem: '-----BEGIN PUBLIC KEY-----',
+    fingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    activatedAt: 1_735_689_600_000,
+    environment: {
+      SENCHO_HUB_OPERATOR_INSTANCE: '11111111-1111-4111-8111-111111111111',
+      SENCHO_HUB_OPERATOR_KID: 'hk_0123456789abcdef0123456789abcdef',
+      SENCHO_HUB_OPERATOR_KEY_B64: 'MCowBQYDK2VwAyEAexample',
+      SENCHO_HUB_OPERATOR_ACTIVATED_AT: '1735689600000',
+    },
+    yamlLines: ['      SENCHO_HUB_OPERATOR_KID: "hk_0123456789abcdef0123456789abcdef"'],
+  };
+  const status = { state: 'pinned', stateAsOf: 1_735_689_600_000 };
+
+  it('returns the copyable block only for a confidential request', () => {
+    const body = buildOperatorPinBlockResponse({
+      material,
+      confidentiality: { confidentialRequest: true, warning: null },
+      status,
+    });
+    expect(body.publicKeyPem).toBe(material.publicKeyPem);
+    expect(body.environment).toEqual(material.environment);
+    expect(body.yamlLines).toEqual(material.yamlLines);
+    expect(body.warning).toBeNull();
+    expect(body.state).toBe('pinned');
+    expect(body.stateAsOf).toBe(status.stateAsOf);
+  });
+
+  it('hard-refuses the copyable material on a plain request and leaves only the informational view', () => {
+    const body = buildOperatorPinBlockResponse({
+      material,
+      confidentiality: { confidentialRequest: false, warning: OPERATOR_PIN_PLAIN_HTTP_WARNING },
+      status,
+    });
+    expect(body).not.toHaveProperty('publicKeyPem');
+    expect(body).not.toHaveProperty('environment');
+    expect(body).not.toHaveProperty('yamlLines');
+    expect(body.instanceId).toBe(material.instanceId);
+    expect(body.kid).toBe(material.kid);
+    expect(body.fingerprint).toBe(material.fingerprint);
+    expect(body.activatedAt).toBe(material.activatedAt);
+    expect(body.state).toBe('pinned');
+    expect(body.stateAsOf).toBe(status.stateAsOf);
+    expect(body.authority).toBe('hub_host_cli_or_file');
+    expect(body.warning).toContain('plain HTTP hub page is not a trust anchor');
+  });
+});
+
 describe('GET /api/nodes/:id/operator-pin', () => {
   it('returns the active key, the shared environment values and no private material', async () => {
     const key = HubOperatorKeyService.getInstance().getActivePublicKey();
@@ -126,6 +181,8 @@ describe('GET /api/nodes/:id/operator-pin', () => {
     // A loopback request did not cross a network, so no warning is needed.
     expect(res.body.confidentialRequest).toBe(true);
     expect(res.body.warning).toBeNull();
+    expect(typeof res.body.state).toBe('string');
+    expect(res.body.stateAsOf).toBeNull();
 
     const stored = JSON.parse(fs.readFileSync(storeFile(), 'utf8')) as {
       keys: Array<{ privateKeyEnc: string }>;

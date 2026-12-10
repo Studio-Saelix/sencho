@@ -7,13 +7,14 @@ import { afterAll, beforeEach, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import fs from 'fs';
 import path from 'path';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_USERNAME } from './helpers/setupTestDb';
 import { deriveOperatorPinState } from '../services/operatorAssertion/pinStatus';
 
 let tmpDir: string;
 let app: import('express').Express;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
 let HubOperatorKeyService: typeof import('../services/operatorAssertion/hubKey').HubOperatorKeyService;
+let mintOperatorAssertion: typeof import('../services/operatorAssertion/mint').mintOperatorAssertion;
 let adminCookie: string;
 let boundPilotId: number;
 let unboundPilotId: number;
@@ -27,6 +28,7 @@ beforeAll(async () => {
   ({ app } = await import('../index'));
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ HubOperatorKeyService } = await import('../services/operatorAssertion/hubKey'));
+  ({ mintOperatorAssertion } = await import('../services/operatorAssertion/mint'));
   const db = DatabaseService.getInstance();
   boundPilotId = db.addNode({
     name: 'pin-status-bound',
@@ -143,6 +145,27 @@ describe('derived pin state', () => {
     expect(after.operator_reported_key_ids).toBe(before.operator_reported_key_ids);
     expect(after.operator_reported_at).toBe(before.operator_reported_at);
     expect(after.operator_installation_id).toBe(before.operator_installation_id);
+  });
+
+  it('does not let a forged or stale persisted report change minting', () => {
+    const db = DatabaseService.getInstance();
+    const admin = db.getUserByUsername(TEST_USERNAME)!;
+    const req = {
+      authKind: 'session-cookie',
+      cookies: { sencho_token: 'cookie' },
+      headers: {},
+      user: { username: admin.username, role: admin.role, userId: admin.id },
+      nodeId: boundPilotId,
+      proxyOperatorAssertion: true,
+    } as unknown as import('express').Request;
+    const binding = { method: 'GET', forwardedUrl: '/api/build-info', bodyRule: 'none' as const };
+    expect(mintOperatorAssertion(req, binding)).not.toBeNull();
+
+    db.updateNode(boundPilotId, {
+      operator_reported_key_ids: `hk_${'0'.repeat(32)}`,
+      operator_reported_at: Date.now(),
+    });
+    expect(mintOperatorAssertion(req, binding)).not.toBeNull();
   });
 });
 

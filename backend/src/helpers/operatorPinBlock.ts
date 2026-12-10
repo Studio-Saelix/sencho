@@ -15,7 +15,83 @@ import { isTrustedProxyPeer } from './trustedProxyCidrs';
  */
 export const OPERATOR_PIN_PLAIN_HTTP_WARNING =
   'This response was served over plain HTTP to a non-loopback client. A plain HTTP hub page is not a trust anchor. '
-  + 'Read the pin from the hub host with `node dist/cli/operatorKey.js show`, or from a TLS session whose certificate you verified, before installing it.';
+  + 'Read the pin on the hub host with `node dist/cli/operatorKey.js show`, from the host key store, or from a TLS session whose certificate you verified, before installing it.';
+
+export interface OperatorPinBlockMaterial {
+  instanceId: string;
+  kid: string;
+  publicKeyPem: string;
+  fingerprint: string;
+  activatedAt: number;
+  environment: Record<string, string>;
+  yamlLines: string[];
+}
+
+export interface OperatorPinBlockStatus {
+  state: string;
+  /** When the node last reported its key ids, the basis of `state`. */
+  stateAsOf: number | null;
+}
+
+export interface OperatorPinBlockResponse {
+  instanceId: string;
+  kid: string;
+  fingerprint: string;
+  activatedAt: number;
+  confidentialRequest: boolean;
+  warning: string | null;
+  state: string;
+  stateAsOf: number | null;
+  publicKeyPem?: string;
+  environment?: Record<string, string>;
+  yamlLines?: string[];
+  authority?: string;
+}
+
+/**
+ * Build the pin block response for the transport that served it.
+ *
+ * A confidential request gets everything needed to paste into the existing
+ * compose. Any other request gets only the informational view: no public key,
+ * no environment values and no YAML. That is a hard refusal of the copyable
+ * material, not a warning beside it. An operator who copied a substituted
+ * block from a tampered page and compared it with the agent log would see two
+ * values from the same page and the comparison would prove nothing.
+ */
+export function buildOperatorPinBlockResponse(input: {
+  material: OperatorPinBlockMaterial;
+  confidentiality: OperatorPinRequestConfidentiality;
+  status: OperatorPinBlockStatus;
+}): OperatorPinBlockResponse {
+  const { material, confidentiality, status } = input;
+  if (!confidentiality.confidentialRequest) {
+    return {
+      instanceId: material.instanceId,
+      kid: material.kid,
+      fingerprint: material.fingerprint,
+      activatedAt: material.activatedAt,
+      confidentialRequest: false,
+      warning: confidentiality.warning ?? OPERATOR_PIN_PLAIN_HTTP_WARNING,
+      authority: 'hub_host_cli_or_file',
+      state: status.state,
+      stateAsOf: status.stateAsOf,
+    };
+  }
+  return {
+    instanceId: material.instanceId,
+    kid: material.kid,
+    publicKeyPem: material.publicKeyPem,
+    fingerprint: material.fingerprint,
+    activatedAt: material.activatedAt,
+    environment: material.environment,
+    yamlLines: material.yamlLines,
+    confidentialRequest: true,
+    warning: null,
+    state: status.state,
+    stateAsOf: status.stateAsOf,
+  };
+}
+
 
 export interface OperatorPinRequestInput {
   socketEncrypted: boolean;
