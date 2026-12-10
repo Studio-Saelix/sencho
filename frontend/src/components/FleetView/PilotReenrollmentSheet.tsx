@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    AlertTriangle, CheckCircle2, Download, KeyRound, Loader2, ShieldAlert,
+    CheckCircle2, Download, KeyRound, Loader2, RefreshCw, ShieldAlert,
 } from 'lucide-react';
 import {
     Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle,
 } from '@/components/ui/sheet';
 import { Button } from '@/components/ui/button';
+import { ConfirmModal } from '@/components/ui/modal';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -15,6 +16,9 @@ import { toast } from '@/components/ui/toast-store';
 import { formatTimeAgo } from '@/lib/relativeTime';
 import { formatVersion } from '@/lib/version';
 import { PilotAssistedMigrationDialog } from './PilotAssistedMigrationDialog';
+
+const REFRESH_INTERVAL_MS = 3_000;
+const AUTO_REFRESH_WINDOW_MS = 15 * 60_000;
 
 type CredentialState = 'legacy' | 'pending' | 'verified' | 'failed' | 'offline' | 'not_applicable';
 type MigrationState = 'not_started' | 'armed' | 'accepted' | 'verified' | 'failed';
@@ -104,7 +108,7 @@ function stateDetail(row: CredentialRow): string | null {
     if (row.migration?.state === 'armed') return 'Assisted migration window is armed';
     if (row.migration?.state === 'accepted') return 'Legacy credential accepted; waiting for the new-credential reconnect';
     if (row.migration?.state === 'verified') return 'New credential exercised on a reconnect';
-    if (row.migration?.state === 'failed') return 'Assisted migration failed; use workflow B';
+    if (row.migration?.state === 'failed') return 'Assisted migration failed. Select this node and choose Re-enroll selected.';
     if (row.credential.state === 'pending' && row.credential.pendingReason === 'expired') return 'Token expired; generate a new one';
     if (row.credential.state === 'pending') return 'Token minted; apply it on the node';
     if (row.credential.state === 'legacy') return 'Pre-0.98.6 credential; migrate this node or re-enroll it';
@@ -124,23 +128,38 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
     const [loading, setLoading] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [selected, setSelected] = useState<Set<number>>(new Set());
+    const [confirmationTargets, setConfirmationTargets] = useState<Pick<CredentialRow, 'nodeId' | 'name'>[]>([]);
     const [confirmOpen, setConfirmOpen] = useState(false);
+    const confirmationTrigger = useRef<HTMLButtonElement>(null);
+    const loadSequence = useRef(0);
+    const readInFlight = useRef(false);
+    const [lastReadAt, setLastReadAt] = useState<number | null>(null);
+    const [refreshKey, setRefreshKey] = useState(0);
     const [confirmed, setConfirmed] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [result, setResult] = useState<BulkResponse | null>(null);
     const [migrationNode, setMigrationNode] = useState<CredentialRow | null>(null);
 
     const load = useCallback(async () => {
+        const sequence = ++loadSequence.current;
+        readInFlight.current = true;
         setLoading(true);
         setLoadError(null);
         try {
             const res = await apiFetch('/nodes/pilot/credentials', { localOnly: true });
             if (!res.ok) throw new Error('Failed to read Pilot credential state');
-            setRows(await res.json() as CredentialRow[]);
+            const nextRows = await res.json() as CredentialRow[];
+            if (sequence === loadSequence.current) {
+                setRows(nextRows);
+                setLastReadAt(Date.now());
+            }
         } catch (error) {
-            setLoadError((error as Error).message || 'Failed to read Pilot credential state');
+            if (sequence === loadSequence.current) setLoadError((error as Error).message || 'Failed to read Pilot credential state');
         } finally {
-            setLoading(false);
+            if (sequence === loadSequence.current) {
+                readInFlight.current = false;
+                setLoading(false);
+            }
         }
     }, []);
 
@@ -155,13 +174,34 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
             return;
         }
         void load();
+        return () => {
+            loadSequence.current++;
+            readInFlight.current = false;
+        };
     }, [open, load]);
+
+    const hasPendingWork = rows.some((row) => row.credential.state === 'pending'
+        || row.migration?.state === 'armed' || row.migration?.state === 'accepted');
+
+    useEffect(() => {
+        if (!open || !hasPendingWork) return;
+        const deadline = Date.now() + AUTO_REFRESH_WINDOW_MS;
+        const timer = setInterval(() => {
+            if (Date.now() >= deadline) {
+                clearInterval(timer);
+                return;
+            }
+            if (!readInFlight.current) void load();
+        }, REFRESH_INTERVAL_MS);
+        return () => clearInterval(timer);
+    }, [open, hasPendingWork, refreshKey, load]);
 
     const eligibleRows = useMemo(() => rows.filter((row) => row.credential.eligible), [rows]);
     const selectedRows = useMemo(() => eligibleRows.filter((row) => selected.has(row.nodeId)), [eligibleRows, selected]);
     const allEligibleSelected = eligibleRows.length > 0 && selectedRows.length === eligibleRows.length;
 
     const toggle = (nodeId: number) => {
+        if (confirmOpen || submitting) return;
         setSelected((current) => {
             const next = new Set(current);
             if (next.has(nodeId)) next.delete(nodeId);
@@ -171,24 +211,33 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
     };
 
     const toggleAll = () => {
+        if (confirmOpen || submitting) return;
         setSelected(allEligibleSelected ? new Set() : new Set(eligibleRows.map((row) => row.nodeId)));
     };
 
-    const routeToWorkflowB = (nodeId: number) => {
-        setMigrationNode(null);
-        setSelected(new Set([nodeId]));
+    const openConfirmation = (targets: Pick<CredentialRow, 'nodeId' | 'name'>[]) => {
         setConfirmed(false);
+        setConfirmationTargets(targets.map(({ nodeId, name }) => ({ nodeId, name })));
         setConfirmOpen(true);
     };
 
+    const routeToWorkflowB = (nodeId: number) => {
+        const target = rows.find((row) => row.nodeId === nodeId);
+        if (!target) return;
+        setMigrationNode(null);
+        setSelected(new Set([nodeId]));
+        openConfirmation([target]);
+    };
+
     const generate = async () => {
+        if (!confirmationTargets?.length || !confirmed || submitting) return;
         setSubmitting(true);
         try {
             const res = await apiFetch('/nodes/pilot/re-enroll', {
                 method: 'POST',
                 localOnly: true,
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ nodeIds: selectedRows.map((row) => row.nodeId), confirm: true }),
+                body: JSON.stringify({ nodeIds: confirmationTargets.map((row) => row.nodeId), confirm: true }),
             });
             const body = await res.json().catch(() => null) as BulkResponse & { error?: string } | null;
             if (!res.ok) throw new Error(body?.error ?? 'Failed to regenerate enrollment');
@@ -200,13 +249,16 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                 if (row.status === 'ineligible' || row.status === 'failed') nextSelected.add(row.nodeId);
             }
             setSelected(nextSelected);
-            await load();
+            setRefreshKey((value) => value + 1);
+            void load();
         } catch (error) {
             toast.error((error as Error).message || 'Failed to regenerate enrollment');
         } finally {
             setSubmitting(false);
         }
     };
+
+    const confirmationWarning = `Generating tokens disconnects ${confirmationTargets.length === 1 ? 'this 1 Pilot node' : `these ${confirmationTargets.length} Pilot nodes`} now. They stay offline until you apply the fresh token and redeploy each agent.`;
 
     const downloadExport = () => {
         if (!result) return;
@@ -229,7 +281,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
     };
 
     return (
-        <Sheet open={open} onOpenChange={onOpenChange}>
+        <Sheet open={open} onOpenChange={(next) => { if (!confirmOpen && !submitting) onOpenChange(next); }}>
             <SheetContent side="right" className="w-full sm:max-w-3xl overflow-y-auto">
                 <SheetHeader>
                     <SheetTitle className="flex items-center gap-2">
@@ -239,7 +291,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                     <SheetDescription>
                         Bulk re-enrollment regenerates one short-lived enrollment per selected Pilot and returns each token once.
                         A node becomes current only after it reconnects with the new generation; old credentials are never accepted.
-                        Workflow B re-enrolls out-of-band, through your own channel to each host.
+                        Deliver each enrollment token to its host through your trusted channel, then redeploy the Pilot agent.
                     </SheetDescription>
                 </SheetHeader>
 
@@ -261,7 +313,14 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                     )}
 
                     <div className="flex flex-wrap items-center gap-2">
-                        <Button variant="outline" size="sm" onClick={toggleAll} disabled={eligibleRows.length === 0}>
+                        <Button variant="outline" size="sm" disabled={loading} onClick={() => {
+                            setRefreshKey((value) => value + 1);
+                            void load();
+                        }}>
+                            <RefreshCw className={`w-3.5 h-3.5 mr-1.5${loading ? ' animate-spin' : ''}`} strokeWidth={1.5} />
+                            Refresh
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={toggleAll} disabled={eligibleRows.length === 0 || confirmOpen || submitting}>
                             {allEligibleSelected ? 'Clear selection' : 'Select all Pilots'}
                         </Button>
                         <span className="text-xs text-muted-foreground">
@@ -269,44 +328,18 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                         </span>
                         <Button
                             size="sm"
-                            className="ml-auto"
-                            disabled={selectedRows.length === 0 || submitting}
-                            onClick={() => { setConfirmed(false); setConfirmOpen(true); }}
+                            className="ml-auto aria-disabled:opacity-50"
+                            disabled={confirmOpen || submitting}
+                            aria-disabled={selectedRows.length === 0 || confirmOpen || submitting}
+                            ref={confirmationTrigger}
+                            onClick={() => { if (selectedRows.length > 0) openConfirmation(selectedRows); }}
                         >
                             <KeyRound className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
                             Re-enroll selected
                         </Button>
                     </div>
 
-                    {confirmOpen && (
-                        <div className="rounded-lg border border-warning/50 bg-warning/5 p-4 space-y-3" role="alertdialog" aria-label="Confirm bulk re-enrollment">
-                            <div className="flex items-start gap-2">
-                                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-warning" strokeWidth={1.5} />
-                                <div>
-                                    <p className="text-sm font-medium">
-                                        This is a secret for {selectedRows.length} node{selectedRows.length === 1 ? '' : 's'}.
-                                    </p>
-                                    <p className="text-xs text-muted-foreground mt-1">
-                                        Each token is shown once, is not logged or written to the audit, and replaces that node&apos;s
-                                        current enrollment. Send each one over your trusted channel and apply it on the host.
-                                    </p>
-                                </div>
-                            </div>
-                            <label className="flex items-center gap-2 text-sm">
-                                <Checkbox checked={confirmed} onCheckedChange={(value) => setConfirmed(value === true)} />
-                                I understand the tokens are shown once and must go over my trusted channel.
-                            </label>
-                            <div className="flex items-center gap-2 justify-end">
-                                <Button variant="ghost" size="sm" onClick={() => setConfirmOpen(false)} disabled={submitting}>Cancel</Button>
-                                <Button size="sm" onClick={() => { void generate(); }} disabled={!confirmed || submitting}>
-                                    {submitting ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : null}
-                                    Generate {selectedRows.length} token{selectedRows.length === 1 ? '' : 's'}
-                                </Button>
-                            </div>
-                        </div>
-                    )}
-
-                    {loading ? (
+                    {loading && rows.length === 0 ? (
                         <div className="flex items-center gap-2 text-sm text-muted-foreground">
                             <Loader2 className="w-4 h-4 animate-spin" /> Reading credential state…
                         </div>
@@ -319,7 +352,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                             <Checkbox
                                                 checked={allEligibleSelected}
                                                 onCheckedChange={toggleAll}
-                                                disabled={eligibleRows.length === 0}
+                                                disabled={eligibleRows.length === 0 || confirmOpen || submitting}
                                                 aria-label="Select all Pilot nodes"
                                             />
                                         </TableHead>
@@ -341,7 +374,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                                     <Checkbox
                                                         checked={selected.has(row.nodeId)}
                                                         onCheckedChange={() => toggle(row.nodeId)}
-                                                        disabled={!row.credential.eligible}
+                                                        disabled={!row.credential.eligible || confirmOpen || submitting}
                                                         aria-label={`Select ${row.name}`}
                                                     />
                                                 </TableCell>
@@ -368,7 +401,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                                     )}
                                                     {migrationState === 'failed' && (
                                                         <div className="text-xs text-destructive mt-1">
-                                                            Cannot re-arm; use workflow B
+                                                            Migration cannot be retried. Re-enroll this node with a fresh token.
                                                         </div>
                                                     )}
                                                     {row.credential.eligible && migrationState === 'not_started' && row.credential.state === 'legacy' && (
@@ -479,19 +512,51 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                         </div>
                     )}
 
+                    <p className="text-xs text-muted-foreground" role="status">
+                        Last read: {lastReadAt ? <time dateTime={new Date(lastReadAt).toISOString()}>{new Date(lastReadAt).toLocaleTimeString()}</time> : 'Not yet read'}.
+                        {' '}Automatic refresh pauses after 15 minutes. Refresh to check again.
+                    </p>
                     <p className="text-xs text-muted-foreground">
                         A token is verified only by the node reconnecting with that generation and the pilot-tunnel audience.
                         Adding a node back, or a health check, does not mark it current.
                     </p>
                 </div>
             </SheetContent>
+            <ConfirmModal
+                open={confirmOpen}
+                onOpenChange={(next) => { if (!next) setConfirmOpen(false); }}
+                kicker="Pilot credentials"
+                title="Confirm bulk re-enrollment"
+                description={confirmationWarning}
+                confirmLabel={`Generate ${confirmationTargets?.length ?? 0} token${confirmationTargets?.length === 1 ? '' : 's'}`}
+                confirmDisabled={!confirmed}
+                confirming={submitting}
+                onConfirm={generate}
+                onCloseAutoFocus={(event) => {
+                    event.preventDefault();
+                    confirmationTrigger.current?.focus();
+                }}
+            >
+                <p className="text-sm font-medium">{confirmationWarning}</p>
+                <p className="text-sm">
+                    Each token is shown once, is not logged or written to the audit, and replaces that node&apos;s
+                    current enrollment. Send each one over your trusted channel and apply it on the host.
+                </p>
+                <ul className="my-3 list-disc pl-5 text-sm">
+                    {confirmationTargets?.map((target) => <li key={target.nodeId}>{target.name}</li>)}
+                </ul>
+                <label className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={confirmed} onCheckedChange={(value) => setConfirmed(value === true)} disabled={submitting} />
+                    I understand the tokens are shown once and must go over my trusted channel.
+                </label>
+            </ConfirmModal>
             <PilotAssistedMigrationDialog
                 key={migrationNode?.nodeId ?? 'closed'}
                 open={migrationNode != null}
                 onOpenChange={(next) => { if (!next) setMigrationNode(null); }}
                 nodeId={migrationNode?.nodeId ?? null}
                 nodeName={migrationNode?.name ?? ''}
-                onChanged={() => { void load(); }}
+                onChanged={load}
                 onRouteToWorkflowB={routeToWorkflowB}
             />
         </Sheet>

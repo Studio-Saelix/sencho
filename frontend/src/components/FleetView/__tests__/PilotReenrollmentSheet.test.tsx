@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
@@ -79,6 +79,8 @@ beforeEach(() => {
     });
 });
 
+afterEach(() => { vi.useRealTimers(); });
+
 describe('PilotReenrollmentSheet', () => {
     it('lists every node, including offline and ineligible, with credential state, generation, last seen and agent version', async () => {
         render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
@@ -93,18 +95,18 @@ describe('PilotReenrollmentSheet', () => {
         expect(screen.getByText('Re-enrolled out-of-band')).toBeInTheDocument();
         expect(screen.getByText('deadbeef…')).toBeInTheDocument();
         expect(screen.getAllByText('v1.2.3').length).toBeGreaterThan(0);
-        // Workflow B is a credential state, not an identity assertion.
+        // Re-enrollment verifies the credential, not host identity.
         expect(screen.queryByText(/identity verified/i)).not.toBeInTheDocument();
     });
 
-    it('requires the secret-for-N-nodes confirmation before it sends, then shows results once', async () => {
+    it('requires confirmation of immediate disconnection before it sends, then shows results once', async () => {
         const user = userEvent.setup();
         render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
         await waitFor(() => expect(screen.getByText('waiting-edge')).toBeInTheDocument());
 
         await user.click(screen.getByLabelText('Select waiting-edge'));
         await user.click(screen.getByRole('button', { name: /re-enroll selected/i }));
-        expect(screen.getByText('This is a secret for 1 node.')).toBeInTheDocument();
+        expect(screen.getAllByText('Generating tokens disconnects this 1 Pilot node now. They stay offline until you apply the fresh token and redeploy each agent.').find((element) => !element.classList.contains('sr-only'))).toBeVisible();
         const generate = screen.getByRole('button', { name: /generate 1 token/i });
         expect(generate).toBeDisabled();
         expect(mockedFetch).not.toHaveBeenCalledWith('/nodes/pilot/re-enroll', expect.anything());
@@ -117,6 +119,7 @@ describe('PilotReenrollmentSheet', () => {
         expect(JSON.parse(String((post![1] as RequestInit).body))).toEqual({ nodeIds: [2], confirm: true });
         expect(screen.getByRole('button', { name: /export csv/i })).toBeInTheDocument();
         expect(screen.getByText(/secrets for 1 node/i)).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Re-enroll selected' })).toHaveFocus());
     });
 
     it('drops the one-time tokens when the sheet is closed', async () => {
@@ -134,4 +137,130 @@ describe('PilotReenrollmentSheet', () => {
         await waitFor(() => expect(screen.getByText('waiting-edge')).toBeInTheDocument());
         expect(screen.queryByText('one-time-token-value')).not.toBeInTheDocument();
     });
+    it('names all targets, traps focus, and dismisses only the confirmation with Escape or Cancel', async () => {
+        const user = userEvent.setup();
+        const onOpenChange = vi.fn();
+        render(<PilotReenrollmentSheet open onOpenChange={onOpenChange} />);
+        await screen.findByText('waiting-edge');
+        await user.click(screen.getByRole('button', { name: 'Select all Pilots' }));
+        const trigger = screen.getByRole('button', { name: 'Re-enroll selected' });
+        await user.click(trigger);
+
+        const dialog = screen.getByRole('alertdialog', { name: 'Confirm bulk re-enrollment' });
+        expect(within(dialog).getAllByText('Generating tokens disconnects these 3 Pilot nodes now. They stay offline until you apply the fresh token and redeploy each agent.').find((element) => !element.classList.contains('sr-only'))).toBeVisible();
+        expect(within(dialog).getByText(/replaces that node.s current enrollment/)).toBeInTheDocument();
+        expect(within(dialog).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['legacy-edge', 'waiting-edge', 'current-edge']);
+        expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+        for (let i = 0; i < 6; i++) {
+            await user.tab();
+            expect(dialog).toContainElement(document.activeElement as HTMLElement);
+        }
+        for (let i = 0; i < 6; i++) {
+            await user.tab({ shift: true });
+            expect(dialog).toContainElement(document.activeElement as HTMLElement);
+        }
+        expect(screen.getByLabelText('Select waiting-edge')).toBeDisabled();
+        expect(screen.getByLabelText('Select all Pilot nodes')).toBeDisabled();
+        await user.keyboard('{Escape}');
+        await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+        expect(onOpenChange).not.toHaveBeenCalled();
+        await waitFor(() => expect(trigger).toHaveFocus());
+
+        await user.click(trigger);
+        await user.click(screen.getByRole('button', { name: 'Cancel' }));
+        await waitFor(() => expect(trigger).toHaveFocus());
+        expect(onOpenChange).not.toHaveBeenCalled();
+        expect(mockedFetch).not.toHaveBeenCalledWith('/nodes/pilot/re-enroll', expect.anything());
+    });
+
+    it('generates for the acknowledged snapshot even if a refresh changes names and eligibility', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+        const user = userEvent.setup();
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('waiting-edge');
+        await user.click(screen.getByLabelText('Select waiting-edge'));
+        await user.click(screen.getByRole('button', { name: 'Re-enroll selected' }));
+        mockedFetch.mockImplementation((url: string) => {
+            if (url === '/nodes/pilot/credentials') return Promise.resolve(jsonResponse(200, rows.map((row) =>
+                row.nodeId === 2 ? { ...row, name: 'renamed-edge', credential: reading({ eligible: false }) } : row)));
+            return Promise.resolve(jsonResponse(200, bulkResponse));
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        const dialog = screen.getByRole('alertdialog');
+        expect(within(dialog).getByRole('listitem')).toHaveTextContent('waiting-edge');
+        expect(within(dialog).queryByText('renamed-edge')).not.toBeInTheDocument();
+        await user.click(within(dialog).getByLabelText(/I understand the tokens are shown once/));
+        await user.click(within(dialog).getByRole('button', { name: 'Generate 1 token' }));
+        const post = mockedFetch.mock.calls.find((call) => call[0] === '/nodes/pilot/re-enroll')!;
+        expect(JSON.parse(String((post[1] as RequestInit).body))).toEqual({ nodeIds: [2], confirm: true });
+    });
+
+    it('observes reconnects automatically and on Refresh while retaining the one-time result', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+        const user = userEvent.setup();
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('waiting-edge');
+        await user.click(screen.getByLabelText('Select waiting-edge'));
+        await user.click(screen.getByRole('button', { name: 'Re-enroll selected' }));
+        await user.click(screen.getByLabelText(/I understand the tokens are shown once/));
+        await user.click(screen.getByRole('button', { name: 'Generate 1 token' }));
+        await screen.findByText('one-time-token-value');
+        const firstRead = screen.getByRole('status').querySelector('time')!.dateTime;
+        mockedFetch.mockImplementation((url: string) => {
+            if (url === '/nodes/pilot/credentials') return Promise.resolve(jsonResponse(200, rows.map((row) =>
+                row.nodeId === 2 ? { ...row, status: 'online', credential: reading({ state: 'verified' }) } : row)));
+            return Promise.resolve(jsonResponse(404, {}));
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(screen.queryByText('Re-enrollment pending')).not.toBeInTheDocument();
+        expect(screen.getAllByText('Current credential')).toHaveLength(2);
+        expect(screen.getByText('one-time-token-value')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Export CSV' })).toBeInTheDocument();
+        expect(screen.getByRole('status').querySelector('time')!.dateTime).not.toBe(firstRead);
+        const readsAfterReconnect = mockedFetch.mock.calls.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+        expect(mockedFetch.mock.calls).toHaveLength(readsAfterReconnect);
+
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+        expect(mockedFetch.mock.calls).toHaveLength(readsAfterReconnect + 1);
+        expect(screen.getByText('one-time-token-value')).toBeInTheDocument();
+        const successfulRead = screen.getByRole('status').querySelector('time')!.dateTime;
+        mockedFetch.mockResolvedValue(jsonResponse(503, {}));
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+        expect(screen.getByText('Failed to read Pilot credential state')).toBeInTheDocument();
+        expect(screen.getByText('one-time-token-value')).toBeInTheDocument();
+        expect(screen.getByRole('status').querySelector('time')!.dateTime).toBe(successfulRead);
+    });
+
+    it('bounds pending refreshes and stops them when closed', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+        const user = userEvent.setup();
+        const view = render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('waiting-edge');
+        await act(async () => { await vi.advanceTimersByTimeAsync(15 * 60_000); });
+        const readsAtLimit = mockedFetch.mock.calls.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+        expect(mockedFetch.mock.calls).toHaveLength(readsAtLimit);
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+        const readsAfterManual = mockedFetch.mock.calls.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(mockedFetch.mock.calls).toHaveLength(readsAfterManual + 1);
+        view.rerender(<PilotReenrollmentSheet open={false} onOpenChange={() => {}} />);
+        const readsAtClose = mockedFetch.mock.calls.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+        expect(mockedFetch.mock.calls).toHaveLength(readsAtClose);
+    });
+
+    it.each(['armed', 'accepted'])('refreshes an open %s migration without a pending re-enrollment', async (state) => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+        mockedFetch.mockResolvedValue(jsonResponse(200, [{
+            ...rows[0], migration: { state, expiresAt: Date.now() + 60_000, failureReason: null, armBlockedReason: null },
+        }]));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('legacy-edge');
+        const initialReads = mockedFetch.mock.calls.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(mockedFetch.mock.calls).toHaveLength(initialReads + 1);
+    });
+
 });

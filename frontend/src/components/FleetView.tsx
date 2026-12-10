@@ -243,10 +243,11 @@ export function FleetView({
                                             variant="outline"
                                             size="sm"
                                             onClick={() => setPilotReenrollmentOpen(true)}
+                                            aria-label="Pilot credentials"
                                             className="h-9 gap-2"
                                         >
                                             <KeyRound className="w-4 h-4" strokeWidth={1.5} />
-                                            <span className="max-sm:hidden">Pilot credentials</span>
+                                            <span>Pilot credentials</span>
                                         </Button>
                                     </TooltipTrigger>
                                     <TooltipContent>Bulk Pilot re-enrollment</TooltipContent>

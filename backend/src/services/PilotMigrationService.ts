@@ -300,7 +300,7 @@ function armBlockedReason(
     }
     if (existing) {
         if (existing.state === 'verified') return 'This node has already completed assisted migration.';
-        if (existing.state === 'failed') return 'This migration failed. It cannot re-arm; use workflow B.';
+        if (existing.state === 'failed') return 'This migration failed and cannot be retried. Re-enroll this node with a fresh token from the control instance.';
         return 'A migration window is already open for this node.';
     }
     // A node enrolled after 0.98.6 that consumed the enrollment but never
@@ -433,7 +433,7 @@ export function armPilotMigration(input: ArmPilotMigrationInput): ArmPilotMigrat
             ok: false,
             status: 409,
             code: 'SIGNING_SECRET_UNVERIFIED',
-            error: 'The instance signing secret is not configured, so the legacy credential cannot be verified. This node cannot be migrated here; use workflow B.',
+            error: 'The instance signing secret is unavailable, so the old credential cannot be checked. Re-enroll this node with a fresh enrollment token.',
         };
     }
     const storedFingerprint = enrollment!.secret_fingerprint ?? null;
@@ -443,7 +443,7 @@ export function armPilotMigration(input: ArmPilotMigrationInput): ArmPilotMigrat
                 ok: false,
                 status: 409,
                 code: 'SIGNING_SECRET_CHANGED',
-                error: 'The instance signing secret has changed since this enrollment was issued, so the legacy credential can no longer verify. This node cannot be migrated here; use workflow B.',
+                error: 'The signing secret changed after this node enrolled, so its old credential is no longer valid. Re-enroll this node with a fresh token.',
             };
         }
     } else {
@@ -459,7 +459,7 @@ export function armPilotMigration(input: ArmPilotMigrationInput): ArmPilotMigrat
                 ok: false,
                 status: 409,
                 code: 'SIGNING_SECRET_CHANGED',
-                error: 'The instance signing secret changed after this enrollment was issued, so the legacy credential can no longer verify. This node cannot be migrated here; use workflow B.',
+                error: 'The signing secret changed after this node enrolled, so its old credential is no longer valid. Re-enroll this node with a fresh token.',
             };
         }
         try {

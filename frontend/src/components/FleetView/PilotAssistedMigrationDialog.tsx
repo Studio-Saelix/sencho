@@ -74,11 +74,11 @@ const STATE_LABEL: Record<MigrationState, string> = {
 };
 
 const FAILURE_TEXT: Record<string, string> = {
-    expired: 'The armed window expired before the node presented its legacy credential, so it cannot re-arm. If the instance signing secret changed or the instance was rebuilt, the legacy credential can no longer verify; use workflow B.',
-    timeout: 'The new credential was sent, but the node did not reconnect inside the window, so it is failed rather than pending. If the instance signing secret changed or the instance was rebuilt, the legacy credential can no longer verify; use workflow B.',
+    expired: 'The migration window expired before this node connected. Generate a new enrollment token in Fleet → Pilot credentials, deliver it through your trusted channel, and redeploy the agent.',
+    timeout: 'The node received a new credential but did not reconnect before the window closed. Re-enroll this node with a fresh token delivered through your trusted channel.',
     source_changed: 'The enrollment source changed while the window was open. The migration did not verify and cannot re-arm.',
-    signing_secret_changed: 'The instance signing secret changed, so the legacy credential can no longer verify. Use workflow B.',
-    delivery_failed: 'The new credential could not be delivered. Use workflow B.',
+    signing_secret_changed: 'The instance signing secret changed, so the old credential is no longer valid. Re-enroll this node with a fresh token from the control instance.',
+    delivery_failed: 'The new credential could not be delivered. Re-enroll this node with a fresh token from the control instance.',
 };
 
 const ACTION_LABEL: Record<MigrationEvent['action'], string> = {
@@ -133,6 +133,10 @@ export function PilotAssistedMigrationDialog({
     const [windowMinutes, setWindowMinutes] = useState(3);
     const [now, setNow] = useState(() => Date.now());
     const loadSeq = useRef(0);
+    const observedState = status?.migration.state;
+    useEffect(() => {
+        if (open && observedState) onChanged();
+    }, [open, observedState, onChanged]);
 
     const load = useCallback(async (silent = false) => {
         if (nodeId == null) return;
@@ -196,7 +200,6 @@ export function PilotAssistedMigrationDialog({
                 setStatus((current) => current ? { ...current, migration: body.migration! } : current);
             }
             toast.success('Migration window armed for this node.');
-            onChanged();
         } catch (error) {
             toast.error((error as Error).message || 'Failed to arm the migration');
         } finally {
@@ -306,7 +309,7 @@ export function PilotAssistedMigrationDialog({
                                 onCheckedChange={(value) => setRecoveryPath(value === true)}
                                 aria-label="Recovery path attestation"
                             />
-                            <span>I have an out-of-band recovery path (workflow B) for this node.</span>
+                            <span>I can access this host through a trusted channel and redeploy its Pilot agent with a fresh enrollment token if migration fails.</span>
                         </label>
                         <label className="flex items-start gap-2 text-sm">
                             <Checkbox
@@ -399,7 +402,7 @@ export function PilotAssistedMigrationDialog({
                             </p>
                         )}
                         <Button variant="outline" size="sm" onClick={() => nodeId != null && onRouteToWorkflowB(nodeId)}>
-                            Continue with workflow B
+                            Re-enroll this node
                         </Button>
                     </div>
                 )}
