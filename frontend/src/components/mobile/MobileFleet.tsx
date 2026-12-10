@@ -170,9 +170,11 @@ function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen, trustIn
             </Kicker>
           ) : null}
           <NodeReadinessBadge readiness={readiness} className="shrink-0" />
-          {trustIndicator}
           <NodeConnectionPin type={node.type} mode={mode} className="shrink-0" />
         </span>
+        {trustIndicator ? (
+          <span className="mt-1 flex w-full min-w-0">{trustIndicator}</span>
+        ) : null}
       </div>
       <div className="flex items-stretch divide-x divide-hairline border-t border-hairline">
         <StatCell label="stacks" value={`${node.stacks?.length ?? 0}`} />
