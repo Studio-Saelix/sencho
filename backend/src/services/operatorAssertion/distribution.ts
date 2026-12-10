@@ -232,6 +232,32 @@ function parsePayload(value: unknown): OperatorKeyringPayload {
   };
 }
 
+export interface NodeKeyringReport {
+  /** Pins this node still trusts for a signature. */
+  trustedKids: string[];
+  /** Pins this node holds but has marked retired. */
+  retiredKids: string[];
+}
+
+/**
+ * What this node tells the hub about its operator keyring on an authenticated
+ * connect.
+ *
+ * The trusted report drives keyring delivery: a retired pin is kept for the
+ * in-flight grace but is no longer trusted, so it is not in that set. The
+ * retired report is a separate disclosure so the hub can tell a truly pinless
+ * node, which may install on first use over a confidential transport, from a
+ * node whose only pins are retired, which must never receive a handshake. Both
+ * values are public key ids.
+ */
+export function buildNodeKeyringReport(): NodeKeyringReport {
+  const pins = NodeOperatorKeyring.getInstance().listPins();
+  return {
+    trustedKids: pins.filter((pin) => (pin.retiredAt ?? null) === null).map((pin) => pin.kid),
+    retiredKids: pins.filter((pin) => (pin.retiredAt ?? null) !== null).map((pin) => pin.kid),
+  };
+}
+
 export interface KeyringInstallResult {
   ok: boolean;
   installed: number;

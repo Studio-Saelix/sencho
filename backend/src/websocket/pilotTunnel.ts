@@ -259,6 +259,15 @@ export async function handlePilotTunnel(
   const reportedKids = reportedKidsHeader === undefined
     ? null
     : reportedKidsHeader.split(',').map((kid) => kid.trim()).filter(Boolean);
+  // Pins the node holds but has retired. A newer agent sends this even when it
+  // is empty, which tells the hub that an empty trusted report really means no
+  // pins. An older agent omits it and does not mark retirements, so it reports
+  // any retired pin as trusted and an empty trusted report there genuinely
+  // means no pins, which keeps the old first-use meaning.
+  const reportedRetiredKidsHeader = firstHeader(req.headers['x-sencho-keyring-retired-kids']);
+  const reportedRetiredKids = reportedRetiredKidsHeader === undefined
+    ? null
+    : reportedRetiredKidsHeader.split(',').map((kid) => kid.trim()).filter(Boolean);
 
   // One bounded warning per connect when the node names a key this hub does not
   // hold. The check is advisory and never changes the handshake or minting
@@ -312,17 +321,21 @@ export async function handlePilotTunnel(
         const hub = HubOperatorKeyService.getInstance();
         const activeKid = hub.getActiveKeyId();
         const trustedKids = hub.listPublicKeys().map((key) => key.kid);
+        const reportedTrustedKids = reportedKids ?? [];
+        const pinsRetiredOnly = reportedTrustedKids.length === 0 && (reportedRetiredKids?.length ?? 0) > 0;
         // A node can verify the proof when it already pins the active key, or
         // when this transport is confidential and the keyring just sent is
-        // verifiable: first use with no pins, or an older trusted (not retired)
-        // pin that signed the keyring carrying the new key. A node that reports
-        // only untrusted or retired ids cannot verify the proof, so on a
-        // confidential transport it still receives the keyring but not the
-        // handshake. That keeps a retired-only node reachable for ordinary
-        // proxied work while it advertises no assertion capability.
-        const canVerifyHandshake = (reportedKids ?? []).includes(activeKid)
+        // verifiable: first use with no pins at all, or an older trusted (not
+        // retired) pin that signed the keyring carrying the new key. A node
+        // whose only pins are retired can never verify the proof, on any
+        // transport: it still receives the keyring for the retirement notice,
+        // stays reachable, and advertises no assertion capability.
+        const holdsNoPins = reportedTrustedKids.length === 0
+          && (reportedRetiredKids === null || reportedRetiredKids.length === 0);
+        const canVerifyHandshake = !pinsRetiredOnly && (
+          reportedTrustedKids.includes(activeKid)
           || (tunnelConfidential
-            && ((reportedKids ?? []).length === 0 || (reportedKids ?? []).some((kid) => hub.isTrustedKeyId(kid))));
+            && (holdsNoPins || reportedTrustedKids.some((kid) => hub.isTrustedKeyId(kid)))));
         // A node that reports exactly the trusted set already holds every key
         // and every retirement notice, so it gets nothing. Any difference is
         // sent the keyring: a node missing the active key, a node still

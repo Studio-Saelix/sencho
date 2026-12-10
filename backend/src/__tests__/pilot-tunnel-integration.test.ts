@@ -27,11 +27,12 @@ import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { mintOperatorAssertion } from '../services/operatorAssertion/mint';
 import { forwardedUrlFor } from '../services/operatorAssertion/binding';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
-import { installOperatorKeyring } from '../services/operatorAssertion/distribution';
+import { buildNodeKeyringReport, installOperatorKeyring } from '../services/operatorAssertion/distribution';
 import { NodeInstallationIdentity, NodeOperatorKeyring, RETIRED_KEY_GRACE_MS } from '../services/operatorAssertion/nodeIdentity';
 import { signOperatorAssertion } from '../services/operatorAssertion/assertion';
 import { verifyInboundOperatorAssertion } from '../services/operatorAssertion/verify';
 import { OPERATOR_ASSERTION_HEADER, type OperatorAssertionClaims } from '../services/operatorAssertion/types';
+import { resetTrustedProxyBlockListCache } from '../helpers/trustedProxyCidrs';
 
 let tmpDir: string;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
@@ -207,6 +208,24 @@ function operatorVerificationRequest(): import('express').Request {
         originalUrl: '/api/build-info',
         path: '/api/build-info',
     } as unknown as import('express').Request;
+}
+
+/**
+ * Run a connect as a confidential transport, the same way a loopback trusted
+ * proxy presents `X-Forwarded-Proto: https`. The env and its memoized policy
+ * are restored afterwards.
+ */
+async function onConfidentialTransport<T>(run: () => Promise<T>): Promise<T> {
+    const previous = process.env.SENCHO_TRUSTED_PROXY_CIDRS;
+    process.env.SENCHO_TRUSTED_PROXY_CIDRS = '127.0.0.1/32';
+    resetTrustedProxyBlockListCache();
+    try {
+        return await run();
+    } finally {
+        if (previous === undefined) delete process.env.SENCHO_TRUSTED_PROXY_CIDRS;
+        else process.env.SENCHO_TRUSTED_PROXY_CIDRS = previous;
+        resetTrustedProxyBlockListCache();
+    }
 }
 
 describe('pilot tunnel handshake (in-process integration)', () => {
@@ -767,5 +786,85 @@ describe('pilot tunnel handshake (in-process integration)', () => {
 
         tunnel.ws.close();
         await tunnel.closed;
+    }, 15_000);
+
+    it('still sends the first-use handshake to a truly pinless agent on a confidential transport', async () => {
+        NodeOperatorKeyring.getInstance().clear();
+        const report = buildNodeKeyringReport();
+        expect(report.trustedKids).toEqual([]);
+        expect(report.retiredKids).toEqual([]);
+
+        await onConfidentialTransport(async () => {
+            const tunnel = await openTunnel(mintEnrollToken(), {
+                'x-sencho-supports-operator-assertion': '1',
+                'x-sencho-keyring-kids': report.trustedKids.join(','),
+                'x-sencho-keyring-retired-kids': report.retiredKids.join(','),
+                'x-forwarded-proto': 'https',
+            });
+            await tunnel.nextJsonFrame(); // hello
+            await tunnel.nextJsonFrame(); // enroll_ack
+            const keyring = await tunnel.nextJsonFrame();
+            expect(keyring.t).toBe('ctrl');
+            if (keyring.t !== 'ctrl') throw new Error('narrowing');
+            expect(keyring.op).toBe('operator_keyring');
+            const proof = await tunnel.nextJsonFrame();
+            expect(proof.t).toBe('ctrl');
+            if (proof.t !== 'ctrl') throw new Error('narrowing');
+            expect(proof.op).toBe('operator_handshake');
+            tunnel.ws.close();
+            await tunnel.closed;
+        });
+    }, 15_000);
+
+    it('keeps a retired-only filtered agent report on a confidential transport connected with no handshake', async () => {
+        const hub = HubOperatorKeyService.getInstance();
+        const keyring = NodeOperatorKeyring.getInstance();
+        const oldKey = hub.getActivePublicKey();
+
+        keyring.clear();
+        pinHubKey(oldKey);
+        hub.rotate();
+        const retired = hub.retire(oldKey.kid);
+        const retiredAt = retired.retiredAt as number;
+        // The real agent report after it has applied the retirement proof: the
+        // trusted report is empty and the retired disclosure names the pin.
+        keyring.markRetired(oldKey.kid, retiredAt);
+        const report = buildNodeKeyringReport();
+        expect(report.trustedKids).toEqual([]);
+        expect(report.retiredKids).toEqual([oldKey.kid]);
+
+        await onConfidentialTransport(async () => {
+            const tunnel = await openTunnel(mintEnrollToken(), {
+                'x-sencho-supports-operator-assertion': '1',
+                'x-sencho-keyring-kids': report.trustedKids.join(','),
+                'x-sencho-keyring-retired-kids': report.retiredKids.join(','),
+                'x-forwarded-proto': 'https',
+            });
+            await tunnel.nextJsonFrame(); // hello
+            await tunnel.nextJsonFrame(); // enroll_ack
+            const frame = await tunnel.nextJsonFrame();
+            expect(frame.t).toBe('ctrl');
+            if (frame.t !== 'ctrl') throw new Error('narrowing');
+            expect(frame.op).toBe('operator_keyring');
+            const notices = (frame.payload?.retired ?? []) as Array<{ kid: string; retiredAt: number }>;
+            expect(notices.find((entry) => entry.kid === oldKey.kid)?.retiredAt).toBe(retiredAt);
+
+            // Never a handshake the retired-only node cannot verify, even on a
+            // confidential transport where an empty trusted report used to be
+            // treated as first use.
+            const surprise = Promise.race([
+                tunnel.nextJsonFrame(),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+            ]);
+            await expect(surprise).resolves.toBeNull();
+
+            await vi.waitFor(
+                () => expect(PilotTunnelManager.getInstance().hasActiveTunnel(nodeId)).toBe(true),
+                { timeout: 2000 },
+            );
+            tunnel.ws.close();
+            await tunnel.closed;
+        });
+        keyring.clear();
     }, 15_000);
 });
