@@ -40,6 +40,8 @@ interface OverviewTabProps {
     onDeleteNode?: (node: Node) => void;
     onOpenMuteRulesWithPrefill?: (draft: MuteRuleDraft) => void;
     onOpenNodeDetails: (nodeId: number) => void;
+    /** Opens the remote-administration trust panel; only supplied with node:manage. */
+    onOpenRemoteAdministration?: (nodeId: number) => void;
     topologyMode: LayoutMode;
     onTopologyModeChange: (mode: LayoutMode) => void;
     topologyPositions: SavedPositions;
@@ -76,6 +78,7 @@ export function OverviewTab({
     onDeleteNode,
     onOpenMuteRulesWithPrefill,
     onOpenNodeDetails,
+    onOpenRemoteAdministration,
     topologyMode,
     onTopologyModeChange,
     topologyPositions,
@@ -156,6 +159,7 @@ export function OverviewTab({
                                     onDelete={onDeleteNode}
                                     onOpenMuteRulesWithPrefill={onOpenMuteRulesWithPrefill}
                                     onOpenDetails={onOpenNodeDetails}
+                                    onOpenRemoteAdministration={onOpenRemoteAdministration}
                                 />
                             ))}
                         </div>

@@ -8,6 +8,7 @@ import { useFleetTabLayout } from '@/hooks/use-fleet-tab-layout';
 import { ReconnectingOverlay } from './FleetView/ReconnectingOverlay';
 import { NodeUpdatesSheet } from './FleetView/NodeUpdatesSheet';
 import { NodeDetailsSheet } from './FleetView/NodeDetailsSheet';
+import { RemoteAdministrationSheet } from './FleetView/RemoteAdministrationSheet';
 import { LocalUpdateConfirmDialog } from './FleetView/LocalUpdateConfirmDialog';
 import { PilotReenrollmentSheet } from './FleetView/PilotReenrollmentSheet';
 import { OverviewTab } from './FleetView/OverviewTab';
@@ -89,7 +90,7 @@ export function FleetView({
         [can, isAdmin],
     );
     const canExportDossier = can('node:read') && can('stack:read');
-    const { hasCapability, nodes: registryNodes, isLoading: registryLoading, refreshNodes } = useNodes();
+    const { hasCapability, nodes: registryNodes, isLoading: registryLoading, refreshNodes, nodeMeta } = useNodes();
     const { experimental, experimentalReady } = useExperimental();
     const containerLabelsEnabled = hasCapability('container-label-inventory');
     // Visual fail-closed while /meta loads; permission gates still apply when on.
@@ -124,6 +125,11 @@ export function FleetView({
 
     const [initialUpdatesTab, setInitialUpdatesTab] = useState<'nodes' | 'changelog'>('nodes');
     const [detailsNodeId, setDetailsNodeId] = useState<number | null>(null);
+    const [remoteAdminNodeId, setRemoteAdminNodeId] = useState<number | null>(null);
+    const openRemoteAdministration = useCallback((nodeId: number) => {
+        setDetailsNodeId(null);
+        setRemoteAdminNodeId(nodeId);
+    }, []);
     const [pilotReenrollmentOpen, setPilotReenrollmentOpen] = useState(false);
     // Bumped by the toolbar Refresh so the Readiness tab re-checks alongside the overview.
     const [readinessRefreshKey, setReadinessRefreshKey] = useState(0);
@@ -306,6 +312,7 @@ export function FleetView({
                         onDeleteNode={openDelete}
                         onOpenMuteRulesWithPrefill={onOpenMuteRulesWithPrefill}
                         onOpenNodeDetails={setDetailsNodeId}
+                        onOpenRemoteAdministration={openRemoteAdministration}
                         nodeManagement={nodeManagement}
                         topologyMode={topology.prefs.mode}
                         onTopologyModeChange={topology.setMode}
@@ -407,6 +414,20 @@ export function FleetView({
                 onEdit={openEdit}
                 onDelete={openDelete}
                 onCordonChange={() => { void overview.fetchOverview(true); }}
+                onOpenRemoteAdministration={openRemoteAdministration}
+            />
+
+            <RemoteAdministrationSheet
+                open={remoteAdminNodeId !== null}
+                onOpenChange={(open) => { if (!open) setRemoteAdminNodeId(null); }}
+                node={remoteAdminNodeId !== null ? (overview.allNodes.find(n => n.id === remoteAdminNodeId) ?? null) : null}
+                canManage={remoteAdminNodeId !== null && can('node:manage', 'node', String(remoteAdminNodeId))}
+                version={remoteAdminNodeId !== null
+                    ? (overview.updateStatusMap.get(remoteAdminNodeId)?.version
+                        ?? registryNodes.find(n => n.id === remoteAdminNodeId)?.pilot_agent_version
+                        ?? null)
+                    : null}
+                capabilities={remoteAdminNodeId !== null ? (nodeMeta.get(remoteAdminNodeId)?.capabilities ?? null) : null}
             />
 
             <LocalUpdateConfirmDialog

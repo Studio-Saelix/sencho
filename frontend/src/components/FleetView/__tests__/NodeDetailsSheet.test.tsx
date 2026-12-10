@@ -255,6 +255,18 @@ describe('NodeDetailsSheet', () => {
       expect(screen.getByRole('button', { name: 'Delete node' })).toBeInTheDocument();
     });
 
+    it('offers Remote administration to a node manager on a remote node', async () => {
+      const onOpenRemoteAdministration = vi.fn();
+      render(<NodeDetailsSheet {...manage({ onOpenRemoteAdministration })} />);
+      await userEvent.click(screen.getByRole('button', { name: 'Remote administration' }));
+      expect(onOpenRemoteAdministration).toHaveBeenCalledWith(2);
+    });
+
+    it('hides Remote administration without node:manage', () => {
+      render(<NodeDetailsSheet {...manage({ canManageNode: false, onOpenRemoteAdministration: vi.fn() })} />);
+      expect(screen.queryByRole('button', { name: 'Remote administration' })).not.toBeInTheDocument();
+    });
+
     it('offers none of them to someone who cannot manage the node', () => {
       render(<NodeDetailsSheet {...manage({ canManageNode: false })} />);
       expect(screen.queryByRole('button', { name: 'Edit node' })).not.toBeInTheDocument();

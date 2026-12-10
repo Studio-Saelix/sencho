@@ -1,0 +1,694 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+    ArrowUpCircle,
+    Check,
+    Copy,
+    Loader2,
+    RefreshCw,
+    ShieldAlert,
+} from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { BusyButton } from '@/components/ui/busy-button';
+import { Button } from '@/components/ui/button';
+import { IconBusyButton } from '@/components/ui/icon-busy-button';
+import { Skeleton } from '@/components/ui/skeleton';
+import { StatusPath } from '@/components/ui/status-path';
+import { SheetSection, SystemSheet } from '@/components/ui/system-sheet';
+import { toast } from '@/components/ui/toast-store';
+import { useOperatorTrust } from '@/hooks/useOperatorTrust';
+import { apiFetch } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
+import {
+    MIN_OPERATOR_ADMIN_VERSION,
+    operatorPinEnvironmentLines,
+    operatorPinIsCopyable,
+    operatorTrustAnswer,
+    operatorTrustAsOf,
+    resolveOperatorTrustState,
+    type OperatorIdentityView,
+    type OperatorPinView,
+    type OperatorTrustStateId,
+} from '@/lib/operatorTrust';
+import { cn } from '@/lib/utils';
+
+const KICKER_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
+const ID_CLASS = 'break-all font-mono text-xs text-stat-value';
+const PHONE_TARGET_CLASS = 'max-md:min-h-11';
+
+export interface RemoteAdministrationNode {
+    id: number;
+    name: string;
+    type: 'local' | 'remote';
+    mode?: string;
+}
+
+export interface RemoteAdministrationSheetProps {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    node: RemoteAdministrationNode | null;
+    /** Matches the node:manage guard on both read and refresh routes. */
+    canManage: boolean;
+    /** The node's Sencho version, when Fleet already knows it. */
+    version?: string | null;
+    /** The node's advertised capabilities, when the metadata probe has run. */
+    capabilities?: readonly string[] | null;
+}
+
+interface IdentityResult {
+    tone: 'success' | 'error';
+    message: string;
+    installationId?: string | null;
+}
+
+function timestamp(value: number | null): string {
+    return value === null ? 'Not recorded' : new Date(value).toLocaleString();
+}
+
+function IdentityEvidence({ identity }: { identity: OperatorIdentityView }) {
+    const rows: Array<[string, string, boolean]> = [
+        ['Installation identity', identity.bound ?? 'Not bound', true],
+        ['Bound at', timestamp(identity.boundAt), false],
+        ['Pending identity', identity.pending ?? 'None', true],
+        ['Pending since', timestamp(identity.pendingAt), false],
+        ['Reported key ids', identity.reportedKeyIds.length > 0 ? identity.reportedKeyIds.join(', ') : 'None', true],
+        ['Reported at', timestamp(identity.reportedAt), false],
+        ['Active key id', identity.activeKid, true],
+        ['Active fingerprint', identity.activeFingerprint, true],
+        ['Retired key ids', identity.retiredKids.length > 0 ? identity.retiredKids.join(', ') : 'None', true],
+    ];
+    return (
+        <dl className="grid gap-1.5" data-testid="operator-trust-evidence">
+            {rows.map(([label, value, mono]) => (
+                <div key={label} className="grid grid-cols-[minmax(0,9rem)_minmax(0,1fr)] gap-2">
+                    <dt className={KICKER_CLASS}>{label}</dt>
+                    <dd className={mono ? ID_CLASS : 'text-xs text-stat-value'}>{value}</dd>
+                </div>
+            ))}
+        </dl>
+    );
+}
+
+function KeyFacts({ identity }: { identity: OperatorIdentityView }) {
+    return (
+        <dl className="space-y-2" data-testid="operator-key-facts">
+            <div>
+                <dt className={KICKER_CLASS}>Active key id</dt>
+                <dd className={ID_CLASS} data-testid="operator-active-kid">{identity.activeKid}</dd>
+            </div>
+            <div>
+                <dt className={KICKER_CLASS}>Active fingerprint</dt>
+                <dd className={ID_CLASS} data-testid="operator-active-fingerprint">{identity.activeFingerprint}</dd>
+            </div>
+        </dl>
+    );
+}
+
+function CopyButton({ text, label, testId }: { text: string; label: string; testId: string }) {
+    const [copied, setCopied] = useState(false);
+    const copy = async () => {
+        try {
+            await copyToClipboard(text);
+            setCopied(true);
+            toast.success(`${label} copied`);
+            window.setTimeout(() => setCopied(false), 1500);
+        } catch {
+            toast.error('Could not copy automatically. Select the values and copy them manually.');
+        }
+    };
+    return (
+        <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className={cn('gap-1.5', PHONE_TARGET_CLASS)}
+            onClick={() => void copy()}
+            data-testid={testId}
+        >
+            {copied
+                ? <Check className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />
+                : <Copy className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />}
+            {copied ? 'Copied' : label}
+        </Button>
+    );
+}
+
+function PinBlock({ pin }: { pin: OperatorPinView }) {
+    const environmentLines = useMemo(
+        () => (pin.environment ? operatorPinEnvironmentLines(pin.environment) : ''),
+        [pin.environment],
+    );
+    const yaml = useMemo(() => (pin.yamlLines ? pin.yamlLines.join('\n') : ''), [pin.yamlLines]);
+
+    if (!operatorPinIsCopyable(pin)) {
+        return (
+            <div
+                role="note"
+                data-testid="operator-pin-informational"
+                className="space-y-3 rounded-md border border-warning/40 bg-warning/[0.06] p-3"
+            >
+                <p className="font-mono text-[11px] leading-relaxed text-warning">
+                    {pin.warning ?? 'This response was served over plain HTTP. Read the pin on the hub host before installing it.'}
+                </p>
+                <div>
+                    <span className={KICKER_CLASS}>Authority</span>
+                    <p className="font-mono text-xs text-stat-value" data-testid="operator-pin-authority">
+                        {pin.authority ?? 'hub_host_cli_or_file'}
+                    </p>
+                </div>
+                <div>
+                    <span className={KICKER_CLASS}>Read the pin on the hub host</span>
+                    <pre className="mt-1 overflow-x-auto rounded-md border border-card-border bg-card px-3 py-2 font-mono text-[11px] text-stat-value" data-testid="operator-pin-cli">
+                        docker compose exec sencho node dist/cli/operatorKey.js show
+                    </pre>
+                </div>
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    This response carries no copyable environment values or YAML. Use the hub host or a verified TLS
+                    session; a page served over plain HTTP is not a trust anchor and a comparison against it proves nothing.
+                </p>
+            </div>
+        );
+    }
+
+    return (
+        <div className="space-y-4" data-testid="operator-pin-block">
+            <p className="text-xs leading-relaxed text-stat-value">
+                Add these four lines to the environment of the existing <code className="font-mono">sencho-agent</code> service.
+                Keep <code className="font-mono">SENCHO_ENROLL_TOKEN</code> and the existing <code className="font-mono">pilot.jwt</code> volume
+                unchanged. Then recreate the container with <code className="font-mono">docker compose up -d</code>.
+            </p>
+            <div className="rounded-md border border-card-border bg-card">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-card-border px-3 py-2">
+                    <span className={KICKER_CLASS}>Environment lines</span>
+                    <CopyButton
+                        text={environmentLines}
+                        label="Copy environment lines"
+                        testId="copy-operator-pin-environment"
+                    />
+                </div>
+                <pre className="overflow-x-auto px-3 py-2 font-mono text-[11px] leading-relaxed text-stat-value" data-testid="operator-pin-environment">
+                    {environmentLines}
+                </pre>
+            </div>
+            <div className="rounded-md border border-card-border bg-card">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-card-border px-3 py-2">
+                    <span className={KICKER_CLASS}>Compose YAML</span>
+                    <CopyButton text={yaml} label="Copy YAML" testId="copy-operator-pin-yaml" />
+                </div>
+                <pre className="overflow-x-auto px-3 py-2 font-mono text-[11px] leading-relaxed text-stat-value" data-testid="operator-pin-yaml">
+                    {yaml}
+                </pre>
+            </div>
+            <div>
+                <span className={KICKER_CLASS}>Compare with the agent log</span>
+                <p className="mt-1 break-all font-mono text-xs text-stat-value" data-testid="operator-pin-fingerprint">{pin.fingerprint}</p>
+                <p className="mt-1 text-xs leading-relaxed text-stat-subtitle">
+                    After the recreate, read the agent log line that starts with <code className="font-mono">Hub operator key pinned</code> and
+                    compare its fingerprint with this value. They must match exactly.
+                </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+                <Badge variant="outline" className="font-mono text-[10px]">instance {pin.instanceId}</Badge>
+                <Badge variant="outline" className="font-mono text-[10px]">kid {pin.kid}</Badge>
+            </div>
+            {pin.warning && (
+                <p className="text-xs text-warning" data-testid="operator-pin-warning">{pin.warning}</p>
+            )}
+        </div>
+    );
+}
+
+function PinResolution({
+    identity,
+    pin,
+    loading,
+    error,
+    onRetry,
+    isPilot,
+    state,
+}: {
+    identity: OperatorIdentityView;
+    pin: OperatorPinView | null;
+    loading: boolean;
+    error: string | null;
+    onRetry: () => void;
+    isPilot: boolean;
+    state: OperatorTrustStateId;
+}) {
+    return (
+        <SheetSection title={state === 'retired' ? 'Re-pin the node' : 'Resolve on the node'}>
+            <div className="space-y-4">
+                <p className="text-xs leading-relaxed text-stat-subtitle" data-testid="operator-pin-guidance">
+                    {state === 'retired'
+                        ? 'The node pins only a key this hub has retired. It must be re-pinned with the active key below before delegated administration can verify.'
+                        : 'The active hub key is the value the node needs. The tunnel credential is separate, so no re-enrollment is needed for a pin change.'}
+                </p>
+                <KeyFacts identity={identity} />
+                {!isPilot && (
+                    <div className="space-y-2 rounded-md border border-card-border bg-card px-3 py-3" data-testid="operator-pin-proxy">
+                        <p className="text-xs leading-relaxed text-stat-value">
+                            This is a proxy node, so it pins the hub key on itself rather than from this hub. Sign in on the
+                            node and add this hub key through its operator trust settings, then read this state again.
+                        </p>
+                        <p className="text-xs leading-relaxed text-stat-subtitle">
+                            The hub cannot install a pin on a proxy remotely, and this panel does not try to.
+                        </p>
+                    </div>
+                )}
+                {isPilot && loading && (
+                    <div className="space-y-2" data-testid="operator-pin-loading" aria-busy="true">
+                        <Skeleton className="h-4 w-40" />
+                        <Skeleton className="h-24 w-full" />
+                    </div>
+                )}
+                {isPilot && !loading && error && (
+                    <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-3" data-testid="operator-pin-error">
+                        <p className="text-xs text-destructive" role="alert">{error}</p>
+                        <IconBusyButton
+                            size="sm"
+                            variant="outline"
+                            icon={RefreshCw}
+                            label="Retry pin block"
+                            pending={loading}
+                            onClick={onRetry}
+                            className={PHONE_TARGET_CLASS}
+                        />
+                    </div>
+                )}
+                {isPilot && !loading && !error && pin && <PinBlock pin={pin} />}
+            </div>
+        </SheetSection>
+    );
+}
+
+function BindIdentity({
+    pending,
+    onSubmit,
+}: {
+    pending: boolean;
+    onSubmit: () => void;
+}) {
+    return (
+        <SheetSection title="Bind the installation identity">
+            <div className="space-y-3">
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    The hub reads this node&apos;s installation identity once and records it. That identity is the audience
+                    for every delegated action on this node, so nothing is minted without it.
+                </p>
+                <BusyButton
+                    pending={pending}
+                    busyLabel="Binding…"
+                    onClick={onSubmit}
+                    className={PHONE_TARGET_CLASS}
+                >
+                    Bind installation identity
+                </BusyButton>
+            </div>
+        </SheetSection>
+    );
+}
+
+function ConfirmPending({
+    identity,
+    pending,
+    onSubmit,
+}: {
+    identity: OperatorIdentityView;
+    pending: boolean;
+    onSubmit: () => void;
+}) {
+    return (
+        <SheetSection title="Confirm the recorded identity">
+            <div className="space-y-3">
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    The node presented a different installation identity. The hub recorded it and stopped minting until an
+                    operator agrees it is the expected value.
+                </p>
+                <div>
+                    <span className={KICKER_CLASS}>Recorded pending identity</span>
+                    <p className={ID_CLASS} data-testid="operator-pending-id">{identity.pending}</p>
+                    <p className="mt-1 text-xs text-stat-subtitle" data-testid="operator-pending-at">
+                        Recorded {timestamp(identity.pendingAt)}
+                    </p>
+                </div>
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    Confirmation means you agree this is the node you expect. The hub uses this recorded value, never a
+                    fresh probe, so a reconnect loop cannot walk a changed value in.
+                </p>
+                <BusyButton
+                    pending={pending}
+                    busyLabel="Confirming…"
+                    onClick={onSubmit}
+                    className={PHONE_TARGET_CLASS}
+                >
+                    Confirm installation identity
+                </BusyButton>
+            </div>
+        </SheetSection>
+    );
+}
+
+function IdentityResultNote({ result }: { result: IdentityResult | null }) {
+    if (!result) return null;
+    if (result.tone === 'error') {
+        return (
+            <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-xs text-destructive" data-testid="operator-identity-error">
+                {result.message}
+            </p>
+        );
+    }
+    return (
+        <p role="status" className="rounded-md border border-success/40 bg-success/[0.06] px-3 py-2 text-xs text-success" data-testid="operator-identity-result">
+            {result.message}
+        </p>
+    );
+}
+
+function ForeignResolution({ identity }: { identity: OperatorIdentityView }) {
+    return (
+        <SheetSection title="Remove the other pin on the node">
+            <div className="space-y-3">
+                <p className="text-xs leading-relaxed text-stat-value">
+                    This node reports a key id this hub does not know, so it trusts a different hub key or a substituted
+                    pin. The hub cannot remove that pin remotely.
+                </p>
+                <div>
+                    <span className={KICKER_CLASS}>Keys the node reported</span>
+                    <p className={ID_CLASS} data-testid="operator-foreign-ids">
+                        {identity.reportedKeyIds.length > 0 ? identity.reportedKeyIds.join(', ') : 'None'}
+                    </p>
+                </div>
+                <div>
+                    <span className={KICKER_CLASS}>On a proxy node</span>
+                    <p className="mt-1 text-xs leading-relaxed text-stat-subtitle">
+                        Sign in on the node, list its pins, then remove the one this hub does not know before adding this
+                        hub key again.
+                    </p>
+                    <pre className="mt-2 overflow-x-auto rounded-md border border-card-border bg-card px-3 py-2 font-mono text-[11px] leading-relaxed text-stat-value" data-testid="operator-foreign-cli">
+{`curl -s https://<node>/api/operator-trust/trusted-hubs \\
+  -H "Cookie: sencho_token=$NODE_SESSION"
+
+curl -X DELETE https://<node>/api/operator-trust/trusted-hubs/<foreign_kid> \\
+  -H "Cookie: sencho_token=$NODE_SESSION"`}
+                    </pre>
+                </div>
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    A Pilot has no local UI. Remove the foreign pin from <code className="font-mono">DATA_DIR/operator/keyring.json</code> on
+                    the node, or re-enroll it from a compose file generated by {MIN_OPERATOR_ADMIN_VERSION} or later, then read this state again.
+                </p>
+            </div>
+        </SheetSection>
+    );
+}
+
+function UpgradeResolution({ version }: { version?: string | null }) {
+    return (
+        <SheetSection title="Upgrade this node">
+            <div className="space-y-3">
+                <p className="text-xs leading-relaxed text-stat-value">
+                    This node does not advertise remote administration, so the hub refuses before it forwards any delegated
+                    action. A Pilot has no local UI, so upgrading is its only path.
+                </p>
+                {version && (
+                    <p className="font-mono text-xs text-stat-subtitle" data-testid="operator-too-old-version">
+                        Current version: {version}
+                    </p>
+                )}
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    Upgrade Sencho on the node to {MIN_OPERATOR_ADMIN_VERSION} or later, then reconnect. The probe is cached for
+                    a few minutes, so the new capability can take one more contact to appear.
+                </p>
+                <a
+                    href="https://docs.sencho.io/operations/upgrade"
+                    target="_blank"
+                    rel="noreferrer"
+                    className={cn(
+                        'inline-flex items-center gap-1.5 text-xs font-medium text-brand underline-offset-4 hover:underline',
+                        PHONE_TARGET_CLASS,
+                    )}
+                >
+                    <ArrowUpCircle className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />
+                    Upgrade guidance
+                </a>
+            </div>
+        </SheetSection>
+    );
+}
+
+function PinnedResolution({ identity }: { identity: OperatorIdentityView }) {
+    return (
+        <SheetSection title="Active key">
+            <div className="space-y-4">
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    This node and this hub agree on the active operator key, and the node&apos;s installation identity is bound.
+                    Administration is available within your hub role; this panel does not grant authority.
+                </p>
+                <KeyFacts identity={identity} />
+                <dl className="space-y-2">
+                    <div>
+                        <dt className={KICKER_CLASS}>Bound installation identity</dt>
+                        <dd className={ID_CLASS} data-testid="operator-bound-id">{identity.bound ?? 'Not bound'}</dd>
+                    </div>
+                    <div>
+                        <dt className={KICKER_CLASS}>Bound at</dt>
+                        <dd className="text-xs text-stat-value">{timestamp(identity.boundAt)}</dd>
+                    </div>
+                </dl>
+            </div>
+        </SheetSection>
+    );
+}
+
+async function readIdentityResponse(response: Response): Promise<{
+    error?: string;
+    code?: string;
+    installationId?: string;
+    confirmed?: boolean;
+}> {
+    try {
+        return await response.json() as {
+            error?: string;
+            code?: string;
+            installationId?: string;
+            confirmed?: boolean;
+        };
+    } catch {
+        return {};
+    }
+}
+
+/**
+ * The advisory trust and pin panel for one remote node.
+ *
+ * The panel reads the state the hub derives from the node's last authenticated
+ * connect and puts the resolving action next to the missing condition. It never
+ * implies the UI grants authority: the server enforces every gate, and the state
+ * is labelled advisory as of the last connect.
+ */
+export function RemoteAdministrationSheet({
+    open,
+    onOpenChange,
+    node,
+    canManage,
+    version,
+    capabilities,
+}: RemoteAdministrationSheetProps) {
+    const isPilot = node?.mode === 'pilot_agent';
+    const trust = useOperatorTrust({
+        nodeId: node?.id ?? null,
+        enabled: open && node !== null,
+        readPinBlock: isPilot,
+    });
+    const [actionPending, setActionPending] = useState<'bind' | 'confirm' | null>(null);
+    const [actionResult, setActionResult] = useState<IdentityResult | null>(null);
+
+    useEffect(() => {
+        setActionResult(null);
+        setActionPending(null);
+    }, [node?.id, open]);
+
+    if (!node) return null;
+
+    const state = trust.identity
+        ? resolveOperatorTrustState(trust.identity, { version, capabilities })
+        : null;
+    const answer = state ? operatorTrustAnswer({ state, version }) : null;
+    const stale = trust.error !== null && trust.identity !== null;
+    const asOf = trust.identity
+        ? operatorTrustAsOf(trust.identity.reportedAt)
+        : 'As of the last connect · not read yet';
+    const meta = `${node.type === 'remote' ? 'remote' : 'local'} · ${node.mode === 'pilot_agent' ? 'pilot agent' : 'proxy'} · advisory`;
+
+    const submitIdentity = async (body: Record<string, unknown>, kind: 'bind' | 'confirm') => {
+        setActionPending(kind);
+        setActionResult(null);
+        try {
+            const response = await apiFetch(`/nodes/${node.id}/operator-identity/refresh`, {
+                method: 'POST',
+                localOnly: true,
+                body: JSON.stringify(body),
+            });
+            const payload = await readIdentityResponse(response);
+            if (!response.ok) {
+                setActionResult({
+                    tone: 'error',
+                    message: payload.error ?? 'The installation identity change was refused.',
+                });
+                if (payload.code === 'NODE_IDENTITY_CHANGED' || payload.code === 'NODE_IDENTITY_CONFLICT') {
+                    await trust.reload();
+                }
+                return;
+            }
+            const installationId = typeof payload.installationId === 'string' ? payload.installationId : null;
+            setActionResult({
+                tone: 'success',
+                installationId,
+                message: installationId
+                    ? `Identity ${payload.confirmed === true ? 'confirmed' : 'bound'} to ${installationId}.`
+                    : 'The installation identity was updated.',
+            });
+            await trust.reload();
+        } catch (cause) {
+            setActionResult({
+                tone: 'error',
+                message: cause instanceof Error ? cause.message : 'The request failed.',
+            });
+        } finally {
+            setActionPending(null);
+        }
+    };
+
+    return (
+        <SystemSheet
+            open={open}
+            onOpenChange={onOpenChange}
+            crumb={['Fleet', 'Node', node.name]}
+            name="Remote administration"
+            meta={meta}
+            secondaryActions={[{
+                label: 'Refresh',
+                icon: RefreshCw,
+                onClick: () => { void trust.reload(); },
+                pending: trust.refreshing,
+                disabled: !canManage,
+            }]}
+            footerContext={asOf}
+            size="lg"
+        >
+            <div data-testid="remote-administration-sheet">
+                <SheetSection title="Administration state">
+                    {!trust.identity && trust.loading && (
+                        <StatusPath
+                            stages={[]}
+                            answer={{
+                                tone: 'neutral',
+                                status: 'loading',
+                                icon: Loader2,
+                                title: 'Reading administration state',
+                                line: 'Waiting for the hub to read this node identity. This is not an offline or unpinned state.',
+                            }}
+                        />
+                    )}
+                    {!trust.identity && !trust.loading && trust.error && (
+                        <StatusPath
+                            stages={[]}
+                            answer={{
+                                tone: 'destructive',
+                                status: 'load_failed',
+                                icon: ShieldAlert,
+                                title: 'Could not read administration state',
+                                line: trust.error,
+                                action: (
+                                    <IconBusyButton
+                                        size="sm"
+                                        variant="outline"
+                                        icon={RefreshCw}
+                                        label="Retry"
+                                        pending={trust.refreshing}
+                                        onClick={() => { void trust.reload(); }}
+                                        className={PHONE_TARGET_CLASS}
+                                    />
+                                ),
+                            }}
+                        />
+                    )}
+                    {trust.identity && answer && (
+                        <StatusPath
+                            stages={[]}
+                            answer={{
+                                ...answer,
+                                marker: stale ? 'stale' : undefined,
+                                detail: stale ? trust.error : undefined,
+                                action: stale ? (
+                                    <IconBusyButton
+                                        size="sm"
+                                        variant="outline"
+                                        icon={RefreshCw}
+                                        label="Retry"
+                                        pending={trust.refreshing}
+                                        onClick={() => { void trust.reload(); }}
+                                        className={PHONE_TARGET_CLASS}
+                                    />
+                                ) : undefined,
+                            }}
+                            proof={{
+                                label: 'Technical evidence',
+                                children: <IdentityEvidence identity={trust.identity} />,
+                            }}
+                        />
+                    )}
+                    <p className="mt-3 px-1 text-[11px] leading-relaxed text-stat-subtitle" data-testid="operator-trust-advisory">
+                        {asOf}. This state is advisory; the server enforces authority, and this panel never grants it.
+                    </p>
+                </SheetSection>
+
+                {actionResult && (
+                    <SheetSection title="Result">
+                        <IdentityResultNote result={actionResult} />
+                    </SheetSection>
+                )}
+
+                {trust.identity && state && canManage && (
+                    <>
+                        {(state === 'unpinned' || state === 'retired') && (
+                            <PinResolution
+                                identity={trust.identity}
+                                pin={trust.pin}
+                                loading={trust.pinLoading}
+                                error={trust.pinError}
+                                onRetry={() => { void trust.reloadPin(); }}
+                                isPilot={isPilot}
+                                state={state}
+                            />
+                        )}
+                        {state === 'identity_unbound' && (
+                            <BindIdentity
+                                pending={actionPending === 'bind'}
+                                onSubmit={() => { void submitIdentity({}, 'bind'); }}
+                            />
+                        )}
+                        {state === 'pending' && (
+                            <ConfirmPending
+                                identity={trust.identity}
+                                pending={actionPending === 'confirm'}
+                                onSubmit={() => { void submitIdentity({ confirm: true, installationId: trust.identity?.pending }, 'confirm'); }}
+                            />
+                        )}
+                        {state === 'foreign' && <ForeignResolution identity={trust.identity} />}
+                        {state === 'too_old' && <UpgradeResolution version={version} />}
+                        {state === 'pinned' && <PinnedResolution identity={trust.identity} />}
+                    </>
+                )}
+
+                {trust.identity && state && !canManage && (
+                    <SheetSection title="Read only">
+                        <p className="text-xs leading-relaxed text-stat-subtitle">
+                            Administration requires <code className="font-mono">node:manage</code> on this node. The state is shown
+                            for reference; no resolving action is offered.
+                        </p>
+                    </SheetSection>
+                )}
+            </div>
+        </SystemSheet>
+    );
+}
+
