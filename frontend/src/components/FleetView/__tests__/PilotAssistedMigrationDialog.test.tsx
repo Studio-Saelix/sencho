@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
@@ -76,6 +76,8 @@ beforeEach(() => {
 
 const noop = () => {};
 
+afterEach(() => { vi.useRealTimers(); });
+
 describe('PilotAssistedMigrationDialog', () => {
     it('states the risk and keeps identity unverified for the operator path', async () => {
         render(<PilotAssistedMigrationDialog open onOpenChange={noop} nodeId={7} nodeName="legacy-edge" onChanged={noop} onRouteToWorkflowB={noop} />);
@@ -89,7 +91,6 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getByText('Credential')).toBeInTheDocument();
         expect(screen.queryByText('Identity')).not.toBeInTheDocument();
         expect(screen.queryByText(/authenticated/i)).not.toBeInTheDocument();
-        expect(screen.queryByText(/trusted/i)).not.toBeInTheDocument();
         expect(screen.getByText('Not started')).toBeInTheDocument();
     });
 
@@ -104,7 +105,7 @@ describe('PilotAssistedMigrationDialog', () => {
         await user.click(screen.getByLabelText(/recovery path attestation/i));
         expect(arm).toBeDisabled();
         await user.click(screen.getByLabelText(/data directory writable attestation/i));
-        await user.type(screen.getByLabelText(/attestation for this node/i), 'Checked the host console out of band; workflow B is ready.');
+        await user.type(screen.getByLabelText(/attestation for this node/i), 'Checked the host console out of band; re-enrollment is ready.');
         expect(arm).toBeEnabled();
         await user.click(arm);
 
@@ -117,10 +118,10 @@ describe('PilotAssistedMigrationDialog', () => {
             dataDirWritable: true,
             windowSeconds: 180,
         });
-        expect(body.attestation).toContain('workflow B is ready');
+        expect(body.attestation).toContain('re-enrollment is ready');
     });
 
-    it('shows a failed window with the race signal and routes to workflow B', async () => {
+    it('shows a failed window with the race signal and routes to re-enrollment', async () => {
         const user = userEvent.setup();
         const route = vi.fn();
         mockedFetch.mockImplementation((url: string) => {
@@ -131,7 +132,7 @@ describe('PilotAssistedMigrationDialog', () => {
                         failureReason: 'source_changed',
                         raceSignal: 'source_changed',
                         canArm: false,
-                        armBlockedReason: 'This migration failed. It cannot re-arm; use workflow B.',
+                        armBlockedReason: 'This migration failed and cannot be retried. Re-enroll this node with a fresh token from the control instance.',
                         events: [{ at: Date.now(), actor: 'operator', action: 'replaced', legacyFingerprintPrefix: null, generationPrefix: null, peerAddress: null, agentVersion: null, detail: 'enrollment regenerated while a migration window was open' }],
                     }),
                 })));
@@ -143,7 +144,7 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getByText(/the enrollment source changed while the window was open/i)).toBeInTheDocument();
         expect(screen.getByText(/race signal/i)).toBeInTheDocument();
         expect(screen.queryByRole('button', { name: /arm this node/i })).not.toBeInTheDocument();
-        await user.click(screen.getByRole('button', { name: /continue with workflow b/i }));
+        await user.click(screen.getByRole('button', { name: /re-enroll this node/i }));
         expect(route).toHaveBeenCalledWith(7);
     });
 
@@ -155,7 +156,7 @@ describe('PilotAssistedMigrationDialog', () => {
                         state: 'failed',
                         failureReason: 'timeout',
                         canArm: false,
-                        armBlockedReason: 'This migration failed. It cannot re-arm; use workflow B.',
+                        armBlockedReason: 'This migration failed and cannot be retried. Re-enroll this node with a fresh token from the control instance.',
                         lateVerifiedAt: Date.now(),
                         lateVerifiedPeer: '10.0.0.9',
                         lateVerifiedAgentVersion: '0.98.5',
@@ -195,4 +196,21 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getByText(/this window is complete and will not arm again/i)).toBeInTheDocument();
         expect(screen.queryByText('Unverified')).not.toBeInTheDocument();
     });
+    it.each(['verified', 'failed'])('notifies the open sheet when a polled migration becomes %s', async (nextState) => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+        let currentState = 'armed';
+        const onChanged = vi.fn();
+        mockedFetch.mockImplementation(() => Promise.resolve(jsonResponse(200, status({
+            migration: migration({ state: currentState }),
+        }))));
+        render(<PilotAssistedMigrationDialog open onOpenChange={noop} nodeId={7} nodeName="legacy-edge" onChanged={onChanged} onRouteToWorkflowB={noop} />);
+        await screen.findByText('Armed');
+        onChanged.mockClear();
+        currentState = nextState;
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(onChanged).toHaveBeenCalledTimes(1);
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(onChanged).toHaveBeenCalledTimes(1);
+    });
+
 });

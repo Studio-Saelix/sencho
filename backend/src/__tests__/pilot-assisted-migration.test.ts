@@ -161,7 +161,7 @@ function arm(nodeId: number, overrides: Record<string, unknown> = {}) {
         .post(`/api/nodes/${nodeId}/pilot/migrate/arm`)
         .auth(admin, { type: 'bearer' })
         .send({
-            attestation: 'Out-of-band console confirms the host is not compromised; workflow B recovery path is ready.',
+            attestation: 'Out-of-band console confirms the host is not compromised; a recovery path is ready.',
             hostNotCompromised: true,
             recoveryPath: true,
             dataDirWritable: true,
@@ -186,7 +186,7 @@ async function migration(nodeId: number) {
     };
 }
 
-describe('assisted legacy migration (workflow A)', () => {
+describe('assisted legacy migration', () => {
     it('refuses a changed installation identity before the legacy claim and keeps the window armed', async () => {
         const node = await createLegacyNode();
         expect((await arm(node.id)).status).toBe(200);
@@ -216,7 +216,7 @@ describe('assisted legacy migration (workflow A)', () => {
         const armed = await arm(node.id);
         expect(armed.status).toBe(200);
         expect(armed.body.migration.state).toBe('armed');
-        expect(armed.body.migration.attestation).toContain('workflow B recovery path');
+        expect(armed.body.migration.attestation).toContain('a recovery path');
         expect(armed.body.migration.expiresAt).toBeGreaterThan(Date.now() + 150_000);
 
         const accepted = await legacyHandshake(node.legacyToken);
@@ -355,7 +355,7 @@ describe('assisted legacy migration (workflow A)', () => {
         const res = await arm(node.id);
         expect(res.status).toBe(409);
         expect(res.body.code).toBe('SIGNING_SECRET_CHANGED');
-        expect(res.body.error).toMatch(/workflow B/i);
+        expect(res.body.error).toMatch(/re-enroll this node with a fresh token/i);
         expect(DatabaseService.getInstance().getPilotMigration(node.id)).toBeUndefined();
     });
 
@@ -372,7 +372,7 @@ describe('assisted legacy migration (workflow A)', () => {
                 .post(`/api/nodes/${changed.id}/pilot/migrate/arm`)
                 .set('Cookie', cookie)
                 .send({
-                    attestation: 'Out-of-band evidence checked; workflow B recovery path is ready.',
+                    attestation: 'Out-of-band evidence checked; a recovery path is ready.',
                     hostNotCompromised: true,
                     recoveryPath: true,
                     dataDirWritable: true,
@@ -380,7 +380,7 @@ describe('assisted legacy migration (workflow A)', () => {
                 });
             expect(res.status).toBe(409);
             expect(res.body.code).toBe('SIGNING_SECRET_CHANGED');
-            expect(res.body.error).toMatch(/workflow B/i);
+            expect(res.body.error).toMatch(/re-enroll this node with a fresh token/i);
             expect(db.getPilotMigration(changed.id)).toBeUndefined();
             // A refused arm does not invent a fingerprint for an unverifiable row.
             expect(db.getPilotEnrollment(changed.id)!.secret_fingerprint).toBeNull();

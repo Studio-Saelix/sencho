@@ -219,6 +219,7 @@ interface ConfirmModalProps {
   confirmDisabled?: boolean;
   onConfirm: () => void | Promise<void>;
   onCancel?: () => void;
+  onCloseAutoFocus?: React.ComponentPropsWithoutRef<typeof AlertDialogContent>['onCloseAutoFocus'];
   children?: React.ReactNode;
 }
 
@@ -238,6 +239,7 @@ export function ConfirmModal({
   confirmDisabled = false,
   onConfirm,
   onCancel,
+  onCloseAutoFocus,
   children,
 }: ConfirmModalProps) {
   const Header = variant === 'destructive' ? ConfirmDestructiveHeader : ConfirmHeader;
@@ -253,7 +255,7 @@ export function ConfirmModal({
 
   return (
     <AlertDialog open={open} onOpenChange={handleOpenChange}>
-      <AlertDialogContent className={cn('flex max-h-[85dvh] flex-col p-0 gap-0 overflow-hidden border-card-border/60', SIZE_CLASS[size])}>
+      <AlertDialogContent onCloseAutoFocus={onCloseAutoFocus} className={cn('flex max-h-[85dvh] flex-col p-0 gap-0 overflow-hidden border-card-border/60', SIZE_CLASS[size])}>
         <Header kicker={kicker} title={title} description={description} />
         {children !== undefined && <ModalBody fill>{children}</ModalBody>}
         <ModalFooter
