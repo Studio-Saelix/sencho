@@ -17,7 +17,7 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET, loginAsTestAdmin } from './helpers/setupTestDb';
-import { generateApiToken } from '../utils/apiTokenFormat';
+import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
 
 let tmpDir: string;
@@ -97,21 +97,15 @@ function listen(server: http.Server): Promise<number> {
 }
 
 function createToken(
-  scope: 'observe-only' | 'read-only' | 'deploy-only' | 'full-admin',
+  scope: 'read-only' | 'deploy-only' | 'full-admin',
   opts: { flag?: boolean; ownerId?: number; name?: string } = {},
 ): { raw: string; id: number; name: string } {
-  const raw = generateApiToken();
+  const ownerId = opts.ownerId ?? adminUserId;
   const name = opts.name ?? `v2-${scope}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const id = db.addApiToken({
-    token_hash: crypto.createHash('sha256').update(raw).digest('hex'),
-    name,
-    scope,
-    user_id: opts.ownerId ?? adminUserId,
-    created_at: Date.now(),
-    expires_at: null,
-  });
-  if (opts.flag) db.setApiTokenNodeAdministration(id, true);
-  return { raw, id, name };
+  const raw = createTestApiToken({ db: DatabaseService, scope, userId: ownerId, name });
+  const row = db.getActiveApiTokenByNameAndUser(name, ownerId)!;
+  if (opts.flag) db.setApiTokenNodeAdministration(row.id, true);
+  return { raw, id: row.id, name };
 }
 
 function claimsFor(overrides: Record<string, unknown> = {}): Record<string, unknown> {
