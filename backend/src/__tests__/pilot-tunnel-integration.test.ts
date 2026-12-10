@@ -217,6 +217,43 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         await tunnel.closed;
     }, 10_000);
 
+    it('warns once when a node reports an operator key id the hub does not know', async () => {
+        // Make sure the store exists so the reported id is unknown rather than
+        // the store being absent.
+        HubOperatorKeyService.getInstance().getActiveKeyId();
+        const unknownKid = `hk_${'c'.repeat(32)}`;
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+            const enrollToken = mintEnrollToken();
+            const tunnel = await openTunnel(enrollToken, {
+                'x-sencho-supports-operator-assertion': '1',
+                'x-sencho-keyring-kids': unknownKid,
+            });
+
+            await tunnel.nextJsonFrame(); // hello
+            await tunnel.nextJsonFrame(); // enroll_ack
+            await vi.waitFor(
+                () => expect(
+                    warn.mock.calls.some((call) => String(call[0]).includes('HUB_OPERATOR_KEY_UNKNOWN')),
+                ).toBe(true),
+                { timeout: 2000 },
+            );
+
+            const lines = warn.mock.calls
+                .map((call) => String(call[0]))
+                .filter((line) => line.includes('HUB_OPERATOR_KEY_UNKNOWN'));
+            expect(lines).toHaveLength(1);
+            expect(lines[0]).toContain(`node ${nodeId}`);
+            expect(lines[0]).toContain(unknownKid);
+            expect(lines[0]).not.toMatch(/PRIVATE KEY|privateKeyEnc|privateKeyPem|enc:[0-9a-f]{16,}/);
+
+            tunnel.ws.close();
+            await tunnel.closed;
+        } finally {
+            warn.mockRestore();
+        }
+    }, 10_000);
+
     it('sends the hub handshake proof to an agent that already pins the active key', async () => {
         const enrollToken = mintEnrollToken();
         const activeKid = HubOperatorKeyService.getInstance().getActiveKeyId();

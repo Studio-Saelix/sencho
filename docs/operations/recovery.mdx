@@ -61,7 +61,7 @@ Every result that needs attention carries a specific fix rather than a generic e
    ```bash
    curl http://localhost:1852/api/health
    ```
-3. If the database is corrupted (for example after an interrupted disk write or a full disk), stop the container and restore `DATA_DIR` from your most recent backup, then start it again.
+3. If the database is corrupted (for example after an interrupted disk write or a full disk), stop the container and restore `DATA_DIR` from your most recent backup, then start it again. If the log names a corrupt or undecryptable hub operator key store, follow [Restoring the hub operator key store](/operations/backup#restoring-the-hub-operator-key-store) rather than deleting the file.
 
 Because your containers and compose files are independent of the Sencho process, none of this stops or changes your running stacks. A reinstall pointed at the same `DATA_DIR` and `COMPOSE_DIR` resumes with your settings and stacks in place.
 

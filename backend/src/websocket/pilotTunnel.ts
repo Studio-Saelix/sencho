@@ -21,6 +21,7 @@ import {
 } from '../services/PilotMigrationService';
 import { buildOperatorKeyringFrame, buildOperatorHandshakeFrame } from '../services/operatorAssertion/distribution';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
+import { warnOnUnknownReportedHubOperatorKeys } from '../services/operatorAssertion/reconcile';
 
 /** Diagnostic reject reason for Pilot agents (never required for enroll fallback). */
 type PilotRejectReason =
@@ -240,6 +241,15 @@ export async function handlePilotTunnel(
   const reportedKids = reportedKidsHeader === undefined
     ? null
     : reportedKidsHeader.split(',').map((kid) => kid.trim()).filter(Boolean);
+
+  // One bounded warning per connect when the node names a key this hub does not
+  // hold. The check is advisory and never changes the handshake or minting
+  // decision; a store error is logged without breaking the connect.
+  try {
+    warnOnUnknownReportedHubOperatorKeys(decoded.nodeId, reportedKids);
+  } catch (error) {
+    console.warn('[Pilot] Could not check the reported operator key ids:', getErrorMessage(error, 'unknown'));
+  }
 
   pilotTunnelWss.handleUpgrade(req, socket, head, async (ws) => {
     try {

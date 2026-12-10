@@ -53,6 +53,7 @@ import { NodeBootstrapOperationService } from '../services/nodeBootstrap/NodeBoo
 import { NodeReadinessService } from '../services/nodeBootstrap/NodeReadinessService';
 import { getErrorMessage } from '../utils/errors';
 import { getOrCreateSealingKey } from '../helpers/registryEnvelopeSeal';
+import { reconcileHubOperatorKeyAtStartup } from '../services/operatorAssertion/reconcile';
 
 function isPilotMode(): boolean {
   return process.env.SENCHO_MODE === 'pilot';
@@ -247,6 +248,14 @@ export async function startServer(server: Server): Promise<void> {
   }
 
   reconcilePilotComposeDir();
+
+  // A corrupt or undecryptable operator key store must stop the hub before it
+  // accepts traffic or mints: regenerating over it would replace the signing
+  // identity and invalidate every node pin. A restored or replaced store is
+  // reconciled here too, so its warning and audit row appear once, at boot.
+  // A Pilot agent never signs operator assertions, so it neither reads nor
+  // creates a hub key store.
+  if (!isPilotMode()) reconcileHubOperatorKeyAtStartup();
 
   try {
     console.log('Running stack migration check...');

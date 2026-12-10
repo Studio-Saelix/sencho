@@ -115,7 +115,7 @@ An existing Pilot with no pin does not need a fresh enrollment. Its tunnel crede
    - `foreign`: the node reports an id this hub does not know, which means a wrong hub or a substituted pin.
    - `identity_unbound`: the node reports a trusted key but no installation identity is bound, so the hub has no audience for an assertion.
 
-   The state is guidance, not the minting gate. The hub still mints only when the node's capability probe says it can verify an assertion, and the tunnel handshake decision reads the live connect header only. No minting, handshake or key-trust decision reads the stored report.
+   The state is guidance, not the minting gate. The hub still mints only when the node's capability probe says it can verify an assertion, and the tunnel handshake decision reads the live connect header only. No minting, handshake or key-trust decision reads the stored report. A connect that reports a key id this hub does not hold also writes one bounded `HUB_OPERATOR_KEY_UNKNOWN` warning with the node id and that id.
 
 7. Once the state reads `pinned`, remove the four lines from the compose and keep the block in your runbook. `DATA_DIR/operator/keyring.json` on the node is now the trust store, and the compose stays a bootstrap artifact. Keeping the lines would recreate a retired pin after a keyring restore.
 
@@ -266,6 +266,17 @@ A node keeps a retired key usable only for the assertion lifetime plus skew, 60 
 - An agent older than this release still installs the new key on a rollover, but it does not understand the retirement proof, so it does not enforce the retirement bound. Upgrade it, or re-pin it, before you retire a key for a compromise.
 
 The keys live in `DATA_DIR/operator/hub-key.json`. Private keys are encrypted with the instance data key, outside every setting a remote administrator can rewrite, and are backed up with the data directory. Losing the hub key remains a re-pin or re-enroll-every-node operation. No route, log, audit row or error returns private material. Rollover and retire each write an audit row with the actor, the key id, the hub instance and the time.
+
+### Recover after a key store restore or replacement
+
+The hub records the active key id it last ran with. On startup it compares that id with the store's active key:
+
+| Event | What the hub does | What the nodes do | What you do |
+|---|---|---|---|
+| Restored or replaced key store, database unchanged | Starts and resumes signing with the restored active key. It does not hold minting. It logs the `HUB_OPERATOR_KEY_RESTORED` warning and writes an `operator_key.restored_or_replaced` audit row naming the previous and active key ids. | Nodes pinned to the newer key stay fail-closed with `unknown_key` until they are re-pinned. Nodes pinned to the restored key work again. | If the restore was not intended, rotate to a fresh key now and re-pin the nodes. |
+| Key store corrupt or cannot be decrypted | Refuses to start with a named error and does not regenerate over the file. | The hub is offline, so no node is administered. | Restore `hub-key.json` with the `encryption.key` that encrypted it. If that key is gone, move the store aside to generate a new key and re-pin every node. |
+
+A key-store-only restore is a fleet trust event, not a silent repair. The warning and audit row are the hub's record of it; the recovery is a rotation and a re-pin when the change was not intended.
 
 ## Requirements and refusals
 

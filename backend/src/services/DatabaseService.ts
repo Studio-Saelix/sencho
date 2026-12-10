@@ -5463,6 +5463,22 @@ stmt.run('gitops_schema_version', '1');
     }
 
     /**
+     * The active hub operator key id the last boot ran with. Startup compares
+     * it with the store's active id to detect a key store that was restored or
+     * replaced. It lives in `system_state` because it is operational state, not
+     * user configuration, and it is recorded forward-only: a database from an
+     * older build has no row, and the first boot records the current id without
+     * warning.
+     */
+    public getRecordedHubOperatorKeyId(): string | null {
+        return this.getSystemState('hub_operator_key_id');
+    }
+
+    public setRecordedHubOperatorKeyId(kid: string): void {
+        this.setSystemState('hub_operator_key_id', kid);
+    }
+
+    /**
      * This installation's identity, generated once on first boot. Snapshot
      * provenance and the off-site object prefix both key off it, so a missing
      * value reads as 'unknown' rather than as "no identity".
