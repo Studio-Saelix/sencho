@@ -22,7 +22,7 @@ The hub probe is cached for three minutes, so a node that was just upgraded can 
 
 ## Mixed-fleet matrix
 
-Use this table when the hub and a node disagree, or when one side has changed. The capability that separates the states is `operator-assertion-v1`: a node advertises it only after it has pinned a usable hub operator key, and the hub mints an assertion only when the node also has a bound installation identity. `operator-sessions-v1` is the older gate: a node without it refuses the session-gated administrative routes, and the hub refuses the hop before forwarding. A node that advertises `operator-sessions-v1` but has no usable pin answers the ordinary `SESSION_REQUIRED`.
+Use this table when the hub and a node disagree, or when one side has changed. The capability that separates the states is `operator-assertion-v1`: a node advertises it only after it has pinned a usable hub operator key, and the hub mints an assertion only when the node also has a bound installation identity. `operator-sessions-v1` is the older gate: a node without it does not enforce the session boundary, so the hub refuses those routes before forwarding. A node that advertises `operator-sessions-v1` but has no usable pin answers the ordinary `SESSION_REQUIRED`.
 
 | State | What works | What is refused | What the operator does |
 |---|---|---|---|
@@ -37,7 +37,7 @@ Use this table when the hub and a node disagree, or when one side has changed. T
 | **An API-token proxy node.** The node credential is an opaque API token. | Machine operations and the proxy node's own UI. | Delegated administration, because an assertion cannot be presented beside an API token. The node answers `403 OPERATOR_ASSERTION_REJECTED`. | Replace the node credential with a node token, then pin and bind. See [Proxy nodes](#proxy-nodes). |
 | **The hub is down.** No instance is minting or forwarding. | Running stacks keep running. A proxy node's own UI and its local-only surfaces still work. | All delegated administration. Pilot tunnels are disconnected. | Restore the hub. See [Sencho itself won't start or is misbehaving](/operations/recovery#sencho-itself-wont-start-or-is-misbehaving) and [Restoring the hub operator key store](/operations/backup#restoring-the-hub-operator-key-store). |
 
-A rotation is not a node state. Any instance-local action requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY`; see [Instance-local surfaces and rotation](#instance-local-surfaces-and-rotation). A node whose pin names a key the hub does not hold is the foreign-pin case, not a fleet-version case; repair it with [Recover from a wrong, foreign or retired pin](#recover-from-a-wrong-foreign-or-retired-pin).
+A signing-secret rotation requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY`. Hub-only surfaces answer `403 HUB_ONLY_ENDPOINT`, and a node-local surface is routed to the selected node, which refuses a hub operator with `LOCAL_SESSION_REQUIRED`. A node whose pin names a key the hub does not hold is the foreign-pin case, not a fleet-version case; repair it with [Recover from a wrong, foreign or retired pin](#recover-from-a-wrong-foreign-or-retired-pin).
 
 ## What a hub operator may do
 

@@ -5869,12 +5869,24 @@ paths:
                     enum: [pinned, unpinned, retired, foreign, identity_unbound]
                   stateAsOf:
                     type: ["integer", "null"]
+        "400":
+          description: Invalid node id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
           description: The node is local or a proxy, so it has no Pilot pin block.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: The hub operator key could not be read.
           content:
             application/json:
               schema:
@@ -5927,6 +5939,12 @@ paths:
                   state:
                     type: string
                     enum: [pinned, unpinned, retired, foreign, identity_unbound]
+        "400":
+          description: Invalid node id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -5984,6 +6002,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "409":
           description: A pending value exists or another node already bound this identity.
           content:
@@ -6180,6 +6204,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           description: Unknown key id.
           content:
@@ -6188,6 +6216,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         "409":
           description: The key is active or is the last trusted key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: The key could not be retired.
           content:
             application/json:
               schema:
@@ -6275,6 +6309,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: This key id is already pinned with a different key.
           content:
@@ -6315,6 +6353,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   # ── Fleet ───────────────────────────────────────────────
   /api/fleet/overview:
