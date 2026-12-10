@@ -474,4 +474,95 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         tunnel.ws.close();
         await tunnel.closed;
     }, 15_000);
+
+    it('persists the key ids a node reports, keeps them after disconnect, and clears them when a later connect reports none', async () => {
+        const db = DatabaseService.getInstance();
+        const activeKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+        const startedAt = Date.now();
+
+        const first = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': activeKid,
+        });
+        await first.nextJsonFrame(); // hello
+        await first.nextJsonFrame(); // enroll_ack
+        await vi.waitFor(
+            () => expect(db.getNode(nodeId)?.operator_reported_key_ids).toBe(activeKid),
+            { timeout: 2000 },
+        );
+        const reportedAt = db.getNode(nodeId)?.operator_reported_at;
+        expect(typeof reportedAt).toBe('number');
+        expect(reportedAt!).toBeGreaterThanOrEqual(startedAt);
+
+        first.ws.close();
+        await first.closed;
+        await vi.waitFor(
+            () => expect(PilotTunnelManager.getInstance().hasActiveTunnel(nodeId)).toBe(false),
+            { timeout: 2000 },
+        );
+        // Kept after disconnect, matching the existing pilot_last_seen semantics.
+        expect(db.getNode(nodeId)?.operator_reported_key_ids).toBe(activeKid);
+
+        // An older agent sends no header. This connect reports nothing, so the
+        // stored display fields are cleared rather than left stale.
+        const second = await openTunnel(mintEnrollToken());
+        await second.nextJsonFrame(); // hello
+        await second.nextJsonFrame(); // enroll_ack
+        await vi.waitFor(
+            () => expect(db.getNode(nodeId)?.operator_reported_key_ids).toBeNull(),
+            { timeout: 2000 },
+        );
+        expect(db.getNode(nodeId)?.operator_reported_at).toBeNull();
+        second.ws.close();
+        await second.closed;
+    }, 15_000);
+
+    it('never uses the persisted reported ids for the handshake decision', async () => {
+        const db = DatabaseService.getInstance();
+        const activeKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+
+        // A stale or forged row says the node pins the active key, but this
+        // connect sends no live header. The hub must still send the keyring and
+        // no proof, because the persisted value is display only.
+        db.updateNode(nodeId, {
+            operator_reported_key_ids: activeKid,
+            operator_reported_at: Date.now(),
+        });
+        const first = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+        });
+        await first.nextJsonFrame(); // hello
+        await first.nextJsonFrame(); // enroll_ack
+        const keyring = await first.nextJsonFrame();
+        expect(keyring.t).toBe('ctrl');
+        if (keyring.t !== 'ctrl') throw new Error('narrowing');
+        expect(keyring.op).toBe('operator_keyring');
+        const surprise = Promise.race([
+            first.nextJsonFrame(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+        ]);
+        await expect(surprise).resolves.toBeNull();
+        first.ws.close();
+        await first.closed;
+
+        // A forged foreign row must not suppress the proof either: this
+        // connect's live header names the active key.
+        db.updateNode(nodeId, {
+            operator_reported_key_ids: `hk_${'0'.repeat(32)}`,
+            operator_reported_at: Date.now(),
+        });
+        const second = await openTunnel(mintEnrollToken(), {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': activeKid,
+        });
+        await second.nextJsonFrame(); // hello
+        await second.nextJsonFrame(); // enroll_ack
+        const proof = await second.nextJsonFrame();
+        expect(proof.t).toBe('ctrl');
+        if (proof.t !== 'ctrl') throw new Error('narrowing');
+        expect(proof.op).toBe('operator_handshake');
+        expect(proof.payload?.kid).toBe(activeKid);
+        second.ws.close();
+        await second.closed;
+    }, 15_000);
 });

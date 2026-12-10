@@ -618,6 +618,14 @@ export interface Node {
      */
     operator_pending_installation_id?: string | null;
     operator_pending_identity_at?: number | null;
+    /**
+     * The hub key ids the node last reported on an authenticated tunnel
+     * connect, comma separated, and when it reported them. Advisory display
+     * only: never an input to minting, and kept after disconnect like
+     * `pilot_last_seen`.
+     */
+    operator_reported_key_ids?: string | null;
+    operator_reported_at?: number | null;
     cordoned: boolean;
     cordoned_at: number | null;
     cordoned_reason: string | null;
@@ -3188,6 +3196,10 @@ export class DatabaseService {
         // is stopped while it is set; an operator confirms it explicitly.
         maybeAddCol('nodes', 'operator_pending_installation_id', 'TEXT');
         maybeAddCol('nodes', 'operator_pending_identity_at', 'INTEGER');
+        // The key ids a node last reported on an authenticated tunnel connect.
+        // Advisory display only; minting still follows the capability probe.
+        maybeAddCol('nodes', 'operator_reported_key_ids', 'TEXT');
+        maybeAddCol('nodes', 'operator_reported_at', 'INTEGER');
         // One installation identity can belong to one node row. A restored or
         // cloned node presenting an identity already bound elsewhere is refused
         // by this constraint as well as by the bind method.
@@ -7081,11 +7093,13 @@ stmt.run('gitops_schema_version', '1');
             operator_identity_bound_at: row.operator_identity_bound_at ?? null,
             operator_pending_installation_id: row.operator_pending_installation_id ?? null,
             operator_pending_identity_at: row.operator_pending_identity_at ?? null,
+            operator_reported_key_ids: row.operator_reported_key_ids ?? null,
+            operator_reported_at: row.operator_reported_at ?? null,
         };
     }
 
     private static readonly NODE_COLUMNS =
-        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, operator_installation_id, operator_identity_bound_at, operator_pending_installation_id, operator_pending_identity_at';
+        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, operator_installation_id, operator_identity_bound_at, operator_pending_installation_id, operator_pending_identity_at, operator_reported_key_ids, operator_reported_at';
 
     public getNodes(): Node[] {
         const stmt = this.db.prepare(`SELECT ${DatabaseService.NODE_COLUMNS} FROM nodes ORDER BY is_default DESC, name ASC`);
@@ -7329,6 +7343,8 @@ stmt.run('gitops_schema_version', '1');
         if (updates.pilot_credential_verified_at !== undefined) { fields.push('pilot_credential_verified_at = ?'); values.push(updates.pilot_credential_verified_at); }
         if (updates.pilot_credential_generation !== undefined) { fields.push('pilot_credential_generation = ?'); values.push(updates.pilot_credential_generation); }
         if (updates.pilot_reenrollment_requested_at !== undefined) { fields.push('pilot_reenrollment_requested_at = ?'); values.push(updates.pilot_reenrollment_requested_at); }
+        if (updates.operator_reported_key_ids !== undefined) { fields.push('operator_reported_key_ids = ?'); values.push(updates.operator_reported_key_ids); }
+        if (updates.operator_reported_at !== undefined) { fields.push('operator_reported_at = ?'); values.push(updates.operator_reported_at); }
 
         if (fields.length === 0) return;
 

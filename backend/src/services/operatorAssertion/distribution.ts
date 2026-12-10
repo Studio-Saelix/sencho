@@ -1,6 +1,7 @@
 import {
   base64UrlDecode,
   base64UrlEncode,
+  fingerprintForPublicKey,
   importPublicKey,
   keyIdForPublicKey,
   operatorRetirementBytes,
@@ -263,16 +264,39 @@ export function installOperatorKeyFromEnvironment(env: NodeJS.ProcessEnv = proce
     const der = Buffer.from(keyB64, 'base64');
     const publicKey = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
     const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const fingerprint = fingerprintForPublicKey(publicKey);
+    const keyring = NodeOperatorKeyring.getInstance();
+    const existingPins = keyring.listPins();
+    const addsKey = !existingPins.some((pin) => pin.kid === kid);
+    const otherHubInstances = [...new Set(
+      existingPins.filter((pin) => pin.hubInstanceId !== instanceId).map((pin) => pin.hubInstanceId),
+    )];
     const activatedAtRaw = Number(env.SENCHO_HUB_OPERATOR_ACTIVATED_AT);
-    NodeOperatorKeyring.getInstance().trust({
+    keyring.trust({
       kid,
       publicKeyPem,
       hubInstanceId: instanceId,
       activatedAt: Number.isFinite(activatedAtRaw) && activatedAtRaw > 0 ? activatedAtRaw : Date.now(),
     });
+    // The operator compares this line with the authentic hub-side value. The
+    // public key itself is never logged.
+    console.log(`[Pilot] Hub operator key pinned: kid=${kid} fingerprint=${fingerprint}`);
+    if (addsKey && otherHubInstances.length > 0) {
+      console.warn(
+        `[Pilot] Environment pin adds a second hub instance: existing=${otherHubInstances.join(',')} incoming=${instanceId}. `
+        + 'Both hubs remain trusted until a local action removes one.',
+      );
+    }
     return true;
   } catch (error) {
-    console.warn('[Pilot] Could not install the enrollment hub operator key:', error instanceof Error ? error.message : 'unknown');
+    const message = error instanceof Error ? error.message : 'unknown';
+    if (message.includes('conflicts with the stored key')) {
+      console.warn(
+        `[Pilot] Environment pin conflicts with an existing pin for kid=${kid}; the stored pin is kept.`,
+      );
+    } else {
+      console.warn('[Pilot] Could not install the enrollment hub operator key:', message);
+    }
     return false;
   }
 }

@@ -232,6 +232,15 @@ export async function handlePilotTunnel(
     peerAddress ?? undefined,
   );
 
+  // The key ids the node already trusts, as reported on this connect. The
+  // header is absent on an agent that does not support operator assertions, and
+  // empty when the node has no pins. Either way the report belongs to this
+  // connect: null means "not reported", an empty list means "no pins".
+  const reportedKidsHeader = firstHeader(req.headers['x-sencho-keyring-kids']);
+  const reportedKids = reportedKidsHeader === undefined
+    ? null
+    : reportedKidsHeader.split(',').map((kid) => kid.trim()).filter(Boolean);
+
   pilotTunnelWss.handleUpgrade(req, socket, head, async (ws) => {
     try {
       ws.send(encodePilotJsonFrame({
@@ -271,10 +280,6 @@ export async function handlePilotTunnel(
       // only over a confidential transport. The keyring frame is skipped when
       // the node already reports the active key id.
       if (firstHeader(req.headers['x-sencho-supports-operator-assertion']) === '1') {
-        const reportedKids = (firstHeader(req.headers['x-sencho-keyring-kids']) ?? '')
-          .split(',')
-          .map((kid) => kid.trim())
-          .filter(Boolean);
         const hub = HubOperatorKeyService.getInstance();
         const activeKid = hub.getActiveKeyId();
         // A node can verify the proof when it already pins the active key, or
@@ -285,10 +290,10 @@ export async function handlePilotTunnel(
         // confidential transport it still receives the keyring but not the
         // handshake. That keeps a retired-only node reachable for ordinary
         // proxied work while it advertises no assertion capability.
-        const canVerifyHandshake = reportedKids.includes(activeKid)
+        const canVerifyHandshake = (reportedKids ?? []).includes(activeKid)
           || (tunnelConfidential
-            && (reportedKids.length === 0 || reportedKids.some((kid) => hub.isTrustedKeyId(kid))));
-        if (!reportedKids.includes(activeKid)) {
+            && ((reportedKids ?? []).length === 0 || (reportedKids ?? []).some((kid) => hub.isTrustedKeyId(kid))));
+        if (!(reportedKids ?? []).includes(activeKid)) {
           ws.send(encodePilotJsonFrame(buildOperatorKeyringFrame()));
         }
         // Send the handshake only when the agent can verify it, after the
@@ -314,6 +319,17 @@ export async function handlePilotTunnel(
       );
       // Only a registered tunnel makes an earlier refusal history; one that hit the capacity limit did not connect.
       PilotEnrollmentAttempts.getInstance().clear(decoded.nodeId!);
+      // Persist the key ids this connect reported, for the hub's advisory pin
+      // state. The values stay on the row after disconnect, matching
+      // `pilot_last_seen`; a later connect that sends no header clears them.
+      try {
+        db.updateNode(decoded.nodeId!, {
+          operator_reported_key_ids: reportedKids === null ? null : reportedKids.join(','),
+          operator_reported_at: reportedKids === null ? null : Date.now(),
+        });
+      } catch (error) {
+        console.error('[Pilot] Failed to persist reported operator key ids:', getErrorMessage(error, 'unknown'));
+      }
       // Verification is this connection and nothing else: the credential the
       // hub just accepted carried the current generation and the pilot-tunnel
       // audience. Persist that so an offline node keeps reading as current.

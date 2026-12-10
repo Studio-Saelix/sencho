@@ -169,6 +169,14 @@ export class HubOperatorKeyService {
     HubOperatorKeyService.instance = null;
   }
 
+  /**
+   * Whether a key store already exists. Read-only commands use this so they
+   * never generate a first key in a directory that was not a hub.
+   */
+  public storeExists(): boolean {
+    return this.state !== null || fs.existsSync(storePath());
+  }
+
   private load(): StoredHubKeyFile {
     if (this.state) return this.state;
     const target = storePath();
