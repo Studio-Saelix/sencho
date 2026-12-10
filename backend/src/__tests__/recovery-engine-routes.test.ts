@@ -12,6 +12,7 @@ import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import { ROOT_COVERAGE_FRESHNESS_MS } from '../services/recovery/types';
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
@@ -1773,5 +1774,360 @@ describe('an overwrite is authorized against the stacks its fence stopped', () =
       expect(res.status).toBe(200);
       expect(res.body.operation).toMatchObject({ state: 'completion_unknown' });
     });
+  });
+});
+
+describe('GET /api/recovery/coverage', () => {
+  function observeStorage(locator: string) {
+    return identityStore.StorageIdentityStore.getInstance().observe({
+      ownerNodeKey: 'docker-engine:engine-routes',
+      kind: 'named_volume',
+      locator,
+      generationToken: 'tok',
+      dependents: [],
+    });
+  }
+
+  function seedRoot(storageId: string, repositoryId: string, completedAt = Date.now()): string {
+    const point = points.RecoveryPointStore.getInstance().begin({
+      kind: 'root',
+      storageId,
+      expectedGenerationToken: 'tok',
+      repositoryId,
+      trigger: 'manual',
+      actor: 'admin',
+      sourceOperationId: `op-${randomUUID()}`,
+      sourceNodeKey: 'docker-engine:engine-routes',
+      engineId: 'restic',
+    });
+    points.RecoveryPointStore.getInstance().finalize(point.id, {
+      status: 'succeeded',
+      evidence: {
+        snapshotId: `snap-${randomUUID()}`,
+        capture: { fileCount: 1, byteCount: 1, skippedCount: 0 },
+        exclusions: [],
+        consistency: 'unknown',
+      },
+    }, completedAt);
+    return point.id;
+  }
+
+  function verifyRepository(repositoryId: string): void {
+    points.RecoveryPointStore.getInstance().recordVerificationForRepository(
+      repositoryId, 'engine_check_metadata', 'verified', null,
+    );
+  }
+
+  it('is Protected when every qualifying root is fresh and verified', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    const repositoryId = seedRepository();
+    await stubDocker(['app_data']);
+    const storage = observeStorage('app_data');
+    seedRoot(storage.id, repositoryId);
+    verifyRepository(repositoryId);
+
+    const res = await request(app).get('/api/recovery/coverage').set('Cookie', adminCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).toMatchObject({
+      scope: 'node',
+      stackName: null,
+      freshnessMs: ROOT_COVERAGE_FRESHNESS_MS,
+      verdict: {
+        state: 'protected',
+        reason: 'all_roots_covered',
+        rootCount: 1,
+        qualifyingRootCount: 1,
+        coveredRootCount: 1,
+      },
+    });
+    const row = (res.body.storages as Array<Record<string, unknown>>).find((entry) => entry.locator === 'app_data');
+    expect(row).toMatchObject({
+      kind: 'named_volume',
+      storageId: storage.id,
+      verdict: 'protected',
+      reason: 'all_roots_covered',
+      reasons: ['covered'],
+      qualifyingRootCount: 1,
+      unsupported: false,
+      unknown: false,
+    });
+    expect(row!.freshness).toMatchObject({ windowMs: ROOT_COVERAGE_FRESHNESS_MS, fresh: true });
+    expect(typeof row!.lastVerifiedAt).toBe('number');
+    expect(row!.lastVerifiedPointAt).toBe((row!.freshness as Record<string, unknown>).coveringPointCompletedAt);
+    expect(row!.coveringPointId).toBe((row!.freshness as Record<string, unknown>).coveringPointId);
+    expect(typeof row!.coveringPointId).toBe('string');
+  });
+
+  it('reports a stack scope with its declared volume and the stack aggregate', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    const repositoryId = seedRepository();
+    await stubDocker(['app_data', 'other_data']);
+    const storage = observeStorage('app_data');
+    seedRoot(storage.id, repositoryId);
+    verifyRepository(repositoryId);
+    const stackDir = path.join(process.env.COMPOSE_DIR!, 'coverage-alpha');
+    fs.mkdirSync(stackDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(stackDir, 'compose.yaml'),
+      'services:\n  web:\n    image: nginx\n    volumes:\n      - app_data:/data\nvolumes:\n  app_data:\n    name: app_data\n',
+    );
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService, 'getInstance').mockReturnValue({
+      renderConfig: async (stackName: string) => ({
+        rendered: JSON.stringify({
+          name: stackName,
+          services: { web: { image: 'nginx', storageMounts: [] } },
+          networks: {},
+          volumes: { data: { name: 'app_data' } },
+        }),
+        stderr: '',
+        timedOut: false,
+      }),
+    } as never);
+    try {
+      const res = await request(app).get('/api/recovery/coverage?stack=coverage-alpha').set('Cookie', adminCookie);
+
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ scope: 'stack', stackName: 'coverage-alpha' });
+      const rows = res.body.storages as Array<Record<string, unknown>>;
+      expect(rows.find((row) => row.locator === 'app_data')).toMatchObject({ verdict: 'protected' });
+      // A volume another stack owns is not part of this stack's report.
+      expect(rows.find((row) => row.locator === 'other_data')).toBeUndefined();
+      expect(res.body.verdict.coveredRootCount).toBe(1);
+      expect(res.body.verdict.rootCount).toBe(rows.length);
+      // The stack's source directory has no point, so the covered volume alone
+      // cannot make the stack read protected.
+      expect(res.body.verdict.state).toBe('partially_protected');
+    } finally {
+      fs.rmSync(stackDir, { recursive: true, force: true });
+    }
+  });
+
+  it('is Partially protected when one root is stale', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    const repositoryId = seedRepository();
+    await stubDocker(['fresh_data', 'stale_data']);
+    const fresh = observeStorage('fresh_data');
+    const stale = observeStorage('stale_data');
+    seedRoot(fresh.id, repositoryId);
+    seedRoot(stale.id, repositoryId, Date.now() - ROOT_COVERAGE_FRESHNESS_MS - 60_000);
+    verifyRepository(repositoryId);
+
+    const res = await request(app).get('/api/recovery/coverage').set('Cookie', adminCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.body.verdict).toMatchObject({
+      state: 'partially_protected',
+      reason: 'some_roots_covered',
+      rootCount: 2,
+      qualifyingRootCount: 2,
+      coveredRootCount: 1,
+    });
+    const rows = res.body.storages as Array<Record<string, unknown>>;
+    expect(rows.find((entry) => entry.locator === 'fresh_data')).toMatchObject({ verdict: 'protected' });
+    const staleRow = rows.find((entry) => entry.locator === 'stale_data');
+    expect(staleRow).toMatchObject({ verdict: 'unprotected', reasons: ['stale'], unknown: false, unsupported: false });
+    expect((staleRow!.freshness as Record<string, unknown>).fresh).toBe(false);
+  });
+
+  it('is Unknown when a root has insufficient evidence', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
+      info: async () => ({ ID: 'engine-routes' }),
+      listVolumes: async () => ({
+        Volumes: [{ Name: 'broken_data', Driver: 'local', Labels: {}, CreatedAt: new Date().toISOString() }],
+      }),
+      listContainers: async () => [],
+      getVolume: () => ({
+        inspect: async () => { throw Object.assign(new Error('daemon unavailable'), { statusCode: 500 }); },
+      }),
+      getImage: () => ({ inspect: async () => ({ Id: 'sha256:helper' }) }),
+    } as unknown as import('dockerode'));
+
+    const res = await request(app).get('/api/recovery/coverage').set('Cookie', adminCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.body.verdict).toMatchObject({
+      state: 'unknown',
+      reason: 'root_evidence_unknown',
+      rootCount: 1,
+      qualifyingRootCount: 1,
+      coveredRootCount: 0,
+    });
+    expect(res.body.storages).toHaveLength(1);
+    expect(res.body.storages[0]).toMatchObject({
+      kind: 'named_volume',
+      locator: 'broken_data',
+      verdict: 'unknown',
+      reasons: ['identity_unknown'],
+      unknown: true,
+      unsupported: false,
+    });
+    // A failed inspect still names the volume the caller asked about.
+    expect(res.body.storages[0].storageKey).toEqual(expect.any(String));
+  });
+
+  it('is Unprotected when no root qualifies', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    await stubDocker(['sencho-recovery-unqualifying-g1']);
+
+    const res = await request(app).get('/api/recovery/coverage').set('Cookie', adminCookie);
+
+    expect(res.status).toBe(200);
+    expect(res.body.verdict).toMatchObject({
+      state: 'unprotected',
+      reason: 'no_root_covered',
+      rootCount: 1,
+      qualifyingRootCount: 0,
+      coveredRootCount: 0,
+    });
+    expect(res.body.storages[0]).toMatchObject({
+      kind: 'named_volume',
+      verdict: 'unprotected',
+      reasons: ['unsupported'],
+      qualifyingRootCount: 0,
+      unsupported: true,
+      unknown: false,
+    });
+    // An ineligible volume has no stored identity yet, but its name still names one.
+    expect(res.body.storages[0].storageKey).toEqual(expect.any(String));
+  });
+
+  it('answers 503 capability_unavailable on a node without volume protection', async () => {
+    const res = await request(app).get('/api/recovery/coverage').set('Cookie', adminCookie);
+
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({
+      errorClass: 'capability_unavailable',
+      code: 'CAPABILITY_UNAVAILABLE',
+    });
+    expect(res.body.storages).toBeUndefined();
+  });
+
+  it('refuses a caller without stack:read instead of returning an empty report', async () => {
+    const { ROLE_PERMISSIONS } = await import('../middleware/permissions');
+    const original = [...ROLE_PERMISSIONS.viewer];
+    ROLE_PERMISSIONS.viewer.splice(0, ROLE_PERMISSIONS.viewer.length, ...original.filter((action) => action !== 'stack:read'));
+    try {
+      const res = await request(app).get('/api/recovery/coverage?stack=alpha').set('Cookie', viewerCookie);
+      expect(res.status).toBe(403);
+      expect(res.body).toMatchObject({
+        errorClass: 'permission_denied',
+        code: 'PERMISSION_DENIED',
+      });
+      expect(res.body.storages).toBeUndefined();
+    } finally {
+      ROLE_PERMISSIONS.viewer.splice(0, ROLE_PERMISSIONS.viewer.length, ...original);
+    }
+  });
+
+  it('refuses a caller who may not read one storage identity instead of omitting it', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    const repositoryId = seedRepository();
+    await stubDocker(['detached_data']);
+    const storage = observeStorage('detached_data');
+    seedRoot(storage.id, repositoryId);
+    verifyRepository(repositoryId);
+
+    // The viewer reads stacks but not system settings. A volume with no stack
+    // depending on it now but with historical points needs that floor.
+    const denied = await request(app).get('/api/recovery/coverage').set('Cookie', viewerCookie);
+    expect(denied.status).toBe(403);
+    expect(denied.body).toMatchObject({ errorClass: 'permission_denied', code: 'PERMISSION_DENIED' });
+    expect(denied.body.storages).toBeUndefined();
+    expect((await request(app).get('/api/recovery/coverage').set('Cookie', adminCookie)).status).toBe(200);
+  });
+
+  it('refuses a stack-scoped caller when the storage also names another stack', async () => {
+    service().markReadyForTests();
+    await registerEngine();
+    await stubDocker(
+      ['app_data'],
+      { app_data: { 'com.docker.compose.project': 'coverage-beta' } },
+      [{
+        Labels: { 'com.docker.compose.project': 'coverage-beta', 'com.docker.compose.service': 'web' },
+        Mounts: [{ Type: 'volume', Name: 'app_data' }],
+      }],
+    );
+    const alphaDir = path.join(process.env.COMPOSE_DIR!, 'coverage-alpha');
+    const betaDir = path.join(process.env.COMPOSE_DIR!, 'coverage-beta');
+    fs.mkdirSync(alphaDir, { recursive: true });
+    fs.mkdirSync(betaDir, { recursive: true });
+    fs.writeFileSync(path.join(alphaDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    fs.writeFileSync(path.join(betaDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService, 'getInstance').mockReturnValue({
+      renderConfig: async (stackName: string) => ({
+        rendered: JSON.stringify({
+          name: stackName,
+          services: { web: { image: 'nginx', storageMounts: [] } },
+          networks: {},
+          volumes: { data: { name: 'app_data' } },
+        }),
+        stderr: '',
+        timedOut: false,
+      }),
+    } as never);
+    const scoped = await loginNewUser('coverage-scoped-alpha', 'viewer');
+    DatabaseService.getInstance().addRoleAssignment({
+      user_id: scoped.userId,
+      role: 'node-admin',
+      resource_type: 'stack',
+      resource_id: 'coverage-alpha',
+      node_id: nodeId,
+    });
+    const { ROLE_PERMISSIONS } = await import('../middleware/permissions');
+    const original = [...ROLE_PERMISSIONS.viewer];
+    ROLE_PERMISSIONS.viewer.splice(0, ROLE_PERMISSIONS.viewer.length, ...original.filter((action) => action !== 'stack:read'));
+    try {
+      const res = await request(app).get('/api/recovery/coverage?stack=coverage-alpha').set('Cookie', scoped.cookie);
+      expect(res.status).toBe(403);
+      expect(res.body).toMatchObject({ errorClass: 'permission_denied', code: 'PERMISSION_DENIED' });
+      expect(res.body.storages).toBeUndefined();
+
+      // Give the same caller the other dependent stack: the report is then allowed,
+      // so the refusal above came from the per-storage check, not another gate.
+      DatabaseService.getInstance().addRoleAssignment({
+        user_id: scoped.userId,
+        role: 'node-admin',
+        resource_type: 'stack',
+        resource_id: 'coverage-beta',
+        node_id: nodeId,
+      });
+      const allowed = await request(app).get('/api/recovery/coverage?stack=coverage-alpha').set('Cookie', scoped.cookie);
+      expect(allowed.status).toBe(200);
+      expect(allowed.body.storages.length).toBeGreaterThan(0);
+    } finally {
+      ROLE_PERMISSIONS.viewer.splice(0, ROLE_PERMISSIONS.viewer.length, ...original);
+      fs.rmSync(alphaDir, { recursive: true, force: true });
+      fs.rmSync(betaDir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers 409 update_required when the node contract is older', async () => {
+    const capabilityModule = await import('../services/recovery/capability');
+    const spy = vi.spyOn(capabilityModule, 'getLocalVolumeProtectionStatus').mockReturnValue({
+      capability: 'volume-protection-v1',
+      version: 1,
+      state: 'update_required',
+      reason: 'node_contract_older',
+    });
+    try {
+      const res = await request(app).get('/api/recovery/coverage').set('Cookie', adminCookie);
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ errorClass: 'update_required', code: 'UPDATE_REQUIRED' });
+      expect(res.body.storages).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

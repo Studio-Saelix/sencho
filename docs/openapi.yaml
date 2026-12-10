@@ -2365,6 +2365,110 @@ components:
           type: string
           enum: [inaccessible]
 
+    RecoveryStorageCoverage:
+      type: object
+      description: |
+        One storage identity's coverage, judged by the same evaluator the aggregate uses.
+        `verdict` is that identity's own state; `reasons` lists every root reason the
+        evaluator kept for it. `qualifyingRootCount` excludes roots that cannot be
+        protected at all, so an unsupported identity reports zero while still appearing.
+      required: [kind, storageId, storageKey, locator, rootId, role, stackName, verdict, reason, reasons, freshness, lastVerifiedAt, lastVerifiedPointAt, lastPointCompletedAt, coveringPointId, qualifyingRootCount, unsupported, unknown]
+      properties:
+        kind:
+          type: string
+          enum: [named_volume, bind_root]
+        storageId: { type: ["string", "null"] }
+        storageKey: { type: ["string", "null"] }
+        locator:
+          type: ["string", "null"]
+          description: The volume name, or the directory's host path or label.
+        rootId: { type: ["string", "null"] }
+        role:
+          type: ["string", "null"]
+          enum: [stack_source, bind, null]
+        stackName: { type: ["string", "null"] }
+        verdict:
+          type: string
+          enum: [protected, partially_protected, unprotected, unknown]
+        reason:
+          type: string
+          enum: [all_roots_covered, some_roots_covered, no_root_covered, capability_unavailable, capability_update_required, capability_unknown, no_qualifying_storage, root_evidence_unknown]
+        reasons:
+          type: array
+          items:
+            type: string
+            enum: [covered, no_point, in_progress, completion_unknown, stale, partial_point, failed_only, unverified, integrity_mismatch, older_generation, unsupported, inaccessible, identity_unknown, evidence_inconsistent]
+        freshness:
+          type: object
+          required: [windowMs, evaluatedAt, fresh, coveringPointId, coveringPointCompletedAt, coveringPointVerifiedAt, expiresAt]
+          properties:
+            windowMs:
+              type: integer
+              description: The evaluator's root-coverage freshness window.
+            evaluatedAt: { type: integer }
+            fresh:
+              type: boolean
+              description: True only when this identity's verdict is `protected`.
+            coveringPointId: { type: ["string", "null"] }
+            coveringPointCompletedAt: { type: ["integer", "null"] }
+            coveringPointVerifiedAt: { type: ["integer", "null"] }
+            expiresAt:
+              type: ["integer", "null"]
+              description: The covering point's completion time plus the freshness window.
+        lastVerifiedAt:
+          type: ["integer", "null"]
+          description: |
+            The newest successful verification among the points whose latest verification
+            verified. A point whose latest check is a mismatch or error does not contribute.
+        lastVerifiedPointAt:
+          type: ["integer", "null"]
+          description: The completion time of that point.
+        lastPointCompletedAt:
+          type: ["integer", "null"]
+          description: The completion time of the newest point of this identity.
+        coveringPointId: { type: ["string", "null"] }
+        qualifyingRootCount:
+          type: integer
+          description: Roots of this identity that can be protected, i.e. not `unsupported`.
+        unsupported: { type: boolean }
+        unknown: { type: boolean }
+
+    RecoveryCoverageReport:
+      type: object
+      required: [scope, stackName, evaluatedAt, freshnessMs, verdict, storages]
+      properties:
+        scope:
+          type: string
+          enum: [stack, node]
+        stackName: { type: ["string", "null"] }
+        evaluatedAt: { type: integer }
+        freshnessMs: { type: integer }
+        verdict:
+          type: object
+          description: |
+            The aggregate for the scope: the stack's own verdict when `?stack=` is set, or
+            the whole node's verdict otherwise. It is not a second evaluator; it is the same
+            `evaluateCoverage` call over the rows in `storages`.
+          required: [state, reason, rootCount, qualifyingRootCount, coveredRootCount]
+          properties:
+            state:
+              type: string
+              enum: [protected, partially_protected, unprotected, unknown]
+            reason:
+              type: string
+              enum: [all_roots_covered, some_roots_covered, no_root_covered, capability_unavailable, capability_update_required, capability_unknown, no_qualifying_storage, root_evidence_unknown]
+            rootCount:
+              type: integer
+              description: Every root the evaluator considered, including unsupported ones.
+            qualifyingRootCount:
+              type: integer
+              description: Roots that can be protected, i.e. not `unsupported`.
+            coveredRootCount: { type: integer }
+        storages:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecoveryStorageCoverage"
+
     RecoveryRepositoryInfo:
       type: object
       required: [locator, fingerprint, secretState, createdAt, lastCheck]
@@ -8159,6 +8263,62 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RecoveryMaintenanceAccepted"
+        "400":
+          $ref: "#/components/responses/RecoveryBadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/RecoveryForbidden"
+        "409":
+          $ref: "#/components/responses/RecoveryConflict"
+        "503":
+          $ref: "#/components/responses/RecoveryUnavailable"
+        "500":
+          $ref: "#/components/responses/RecoveryInternalError"
+
+  /api/recovery/coverage:
+    get:
+      operationId: getRecoveryCoverage
+      tags: [Recovery]
+      summary: Report recovery coverage per storage identity
+      description: |
+        Reads the storage a stack depends on, or every volume on the node when no stack is
+        named, and answers the canonical coverage verdict for each storage identity plus an
+        aggregate. With `?stack=`, the roots are that stack's declared volumes, its own
+        source directory and every directory it binds, the same scope the storage listing
+        uses; the caller needs `stack:read` on the stack and on every dependent storage. The
+        aggregate is then the stack's own verdict. Without it, every volume and every host
+        directory with a recorded identity is considered, and the aggregate is node-wide
+        rather than a stack's.
+
+        The evaluator is the only source of a verdict: `protected`, `partially_protected`,
+        `unprotected` and `unknown` are its states, and each identity's `reasons` are its
+        root reasons. `qualifyingRootCount` excludes roots that cannot be protected at all,
+        while `rootCount` keeps them in the denominator, so a stack whose only storage is
+        unsupported reads `unprotected` with zero qualifying roots. A root whose identity or
+        evidence could not be established keeps the verdict `unknown` instead of dropping out.
+
+        The read holds no cache and starts no helper. A node that cannot protect volumes
+        answers `503 capability_unavailable`; a node whose contract is too old answers
+        `409 update_required`. A caller who may not read every dependent storage gets the
+        ordinary forbidden answer, never a report that omits that storage.
+      parameters:
+        - $ref: "#/components/parameters/nodeId"
+        - name: stack
+          in: query
+          required: false
+          description: |
+            One stack directory name. Omit for the node-wide report. A repeated parameter or
+            a name that is not a valid stack name answers `400`.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Per-identity coverage and, for a stack scope, its aggregate verdict.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryCoverageReport"
         "400":
           $ref: "#/components/responses/RecoveryBadRequest"
         "401":

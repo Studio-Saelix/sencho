@@ -112,6 +112,7 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'GET', path: '/recovery/settings', decision: 'existing-permission', note: 'Retention settings read.' },
   { method: 'GET', path: '/recovery/retention/plan', decision: 'existing-permission', note: 'Retention plan preview, which changes nothing.' },
   { method: 'GET', path: '/recovery/storage', decision: 'existing-permission', note: 'Storage coverage read.' },
+  { method: 'GET', path: '/recovery/coverage', decision: 'existing-permission', note: 'Coverage read for a stack or the node.' },
   { method: 'GET', path: '/recovery/storage/:storageId/points', decision: 'existing-permission', note: 'Point listing read.' },
   { method: 'POST', path: '/recovery/points/:pointId/verify', decision: 'existing-permission', note: 'Verification writes integrity evidence only and does not delete or restore data.' },
   { method: 'GET', path: '/recovery/points/:pointId/browse', decision: 'existing-permission', note: 'Browse returns metadata and path listings, never file contents. A token can browse but cannot download or restore.' },

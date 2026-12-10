@@ -84,11 +84,17 @@ import {
   parsePointPath,
 } from '../services/recovery/pointContents';
 import type {
+  CoverageReason,
+  CoverageState,
+  IntegrityVerification,
   RecoveryErrorClass,
   RecoveryOperation,
+  RecoveryPoint,
   RootCoverageReason,
   StorageDependent,
   StorageIdentity,
+  StorageKind,
+  VolumeProtectionStatus,
 } from '../services/recovery/types';
 import { errorMessageForLog, sanitizeForLog } from '../utils/safeLog';
 import DockerController from '../services/DockerController';
@@ -593,18 +599,8 @@ recoveryRouter.post('/retention/execute', handle(async (req, res) => {
 
 // --- Storage ----------------------------------------------------------------
 
-/**
- * Which roots this node can protect, and whether each one is covered.
- *
- * With `?stack=`, the roots are that stack's declared volumes and the caller
- * needs `stack:read` on it. Without it, every volume on the node is considered
- * and each root is authorized against its own dependents.
- *
- * A root the caller may not read is reported as `inaccessible` with its name
- * withheld, and it still counts against the verdict: an unreadable root must
- * never make a partially protected stack read as protected.
- */
-recoveryRouter.get('/storage', handle(async (req, res) => {
+/** The stack a listing names, or '' for the node-wide listing. */
+function storageStackOf(req: Request): string {
   // `?stack=` is one stack name. A repeated parameter (an array), a non-string
   // and a name that is not a stack directory name are refused instead of being
   // ignored, which would list every volume, or sent on to Compose, which would
@@ -613,17 +609,49 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
   if (rawStack !== undefined && typeof rawStack !== 'string') throw new RecoveryError('invalid_request');
   const stackName = typeof rawStack === 'string' ? rawStack.trim() : '';
   if (stackName && !isValidStackName(stackName)) throw new RecoveryError('invalid_request');
-  if (stackName) {
-    if (!requireRecoveryPermission(req, res, 'stack:read', 'stack', stackName)) return;
-  } else if (!requireRecoveryPermission(req, res, 'stack:read')) {
-    return;
-  }
+  return stackName;
+}
 
+/** One root's evidence, kept with the identity a coverage row is built from. */
+interface StorageRootEvidence {
+  input: RootCoverageInput;
+  kind: StorageKind;
+  storageKey: string | null;
+  storageId: string | null;
+  locator: string | null;
+  rootId: string | null;
+  role: 'stack_source' | 'bind' | null;
+  stackName: string | null;
+  authorized: boolean;
+}
+
+interface StorageRootRead {
+  roots: unknown[];
+  evidence: StorageRootEvidence[];
+  capability: VolumeProtectionStatus;
+  now: number;
+}
+
+/**
+ * Which roots this node can protect, and whether each one is covered. The
+ * listing and the coverage report share this read, so both answer from the same
+ * evidence and neither decides protection for itself.
+ *
+ * With `?stack=`, the roots are that stack's declared volumes and the caller
+ * needs `stack:read` on it. Without it, every volume on the node is considered
+ * and each root is authorized against its own dependents.
+ */
+async function readStorageRoots(
+  req: Request,
+  stackName: string,
+  capability?: VolumeProtectionStatus,
+  nameUnknownVolume = false,
+): Promise<StorageRootRead> {
   const nodeId = req.nodeId;
   const docker = DockerController.getInstance(nodeId).getDocker();
   const ownerNodeKey = await ownerNodeKeyFor(nodeId, docker);
   const knownStackNames = await knownStacksFor(nodeId);
-  const status = getLocalVolumeProtectionStatus();
+  const status = capability ?? getLocalVolumeProtectionStatus();
 
   // A stack that does not exist declares nothing: an empty answer, not an error.
   const names = stackName
@@ -646,7 +674,15 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
       // inspect that failed, not a volume without evidence: the root stays in the
       // answer as unknown, so the verdict cannot read Protected from the others.
       console.warn('[Recovery] Could not inspect volume %s:', sanitizeForLog(name), errorMessageForLog(err));
-      roots.push({ kind: 'named_volume', access: 'unknown' });
+      roots.push({
+        kind: 'named_volume',
+        // The caller already passed the scope check: a node-wide listing needs
+        // global `stack:read`, and a stack listing is that stack's own model.
+        // The coverage report keeps the name so the row can still be tied to
+        // the volume the caller named; the storage listing omits it as before.
+        ...(nameUnknownVolume ? { volumeName: name } : {}),
+        access: 'unknown',
+      });
       coverageInputs.push({ storage: null, access: 'unknown', points: [], verifications: new Map() });
       continue;
     }
@@ -741,8 +777,267 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
   roots.push(...fs.roots);
   coverageInputs.push(...fs.coverageInputs);
 
-  const verdict = evaluateCoverage({ volumeProtection: status.state, roots: coverageInputs, now });
-  res.json({ roots, verdict, capability: status, ...(stackName ? {} : { fsRootsScope: 'recorded_only' }) });
+  return {
+    roots,
+    evidence: storageRootEvidence(roots, coverageInputs, ownerNodeKey),
+    capability: status,
+    now,
+  };
+}
+
+/**
+ * The identity behind each root row, aligned with the coverage inputs the same
+ * read produced. A root with no stored identity keeps the key its name derives,
+ * so a volume or directory that has no point yet still has one identity; a root
+ * the caller may not read keeps `authorized` false.
+ */
+function storageRootEvidence(
+  roots: readonly unknown[],
+  inputs: readonly RootCoverageInput[],
+  ownerNodeKey: string,
+): StorageRootEvidence[] {
+  return roots.map((row, index) => {
+    const root = row as {
+      kind?: StorageKind;
+      volumeName?: string;
+      label?: string | null;
+      hostPath?: string | null;
+      storageId?: string | null;
+      rootId?: string | null;
+      role?: 'stack_source' | 'bind' | null;
+      stackName?: string | null;
+      access?: string;
+    };
+    const storageId = root.storageId ?? null;
+    const identity = storageId ? StorageIdentityStore.getInstance().getById(storageId) : null;
+    const input = inputs[index];
+    if (!input) throw new Error('storage root evidence is out of step with its coverage input');
+    const derivedKey = root.kind === 'bind_root'
+      ? (root.hostPath
+        ? deriveStorageKey(getRecoveryAuthorityId(), ownerNodeKey, 'bind_root', canonicalizeLocator('bind_root', root.hostPath))
+        : null)
+      : (root.volumeName
+        ? deriveStorageKey(getRecoveryAuthorityId(), ownerNodeKey, 'named_volume', root.volumeName)
+        : null);
+    return {
+      input,
+      kind: root.kind === 'bind_root' ? 'bind_root' : 'named_volume',
+      storageKey: identity?.storageKey ?? derivedKey,
+      storageId,
+      locator: root.volumeName ?? root.label ?? root.hostPath ?? null,
+      rootId: root.rootId ?? null,
+      role: root.role ?? null,
+      stackName: root.stackName ?? null,
+      authorized: root.access !== 'inaccessible',
+    };
+  });
+}
+
+/**
+ * Which roots this node can protect, and whether each one is covered. With
+ * `?stack=`, the roots are that stack's declared volumes and the caller needs
+ * `stack:read` on it. Without it, every volume on the node is considered and
+ * each root is authorized against its own dependents.
+ *
+ * A root the caller may not read is reported as `inaccessible` with its name
+ * withheld, and it still counts against the verdict: an unreadable root must
+ * never make a partially protected stack read as protected.
+ */
+recoveryRouter.get('/storage', handle(async (req, res) => {
+  const stackName = storageStackOf(req);
+  if (stackName) {
+    if (!requireRecoveryPermission(req, res, 'stack:read', 'stack', stackName)) return;
+  } else if (!requireRecoveryPermission(req, res, 'stack:read')) {
+    return;
+  }
+  const read = await readStorageRoots(req, stackName);
+  const verdict = evaluateCoverage({
+    volumeProtection: read.capability.state,
+    roots: read.evidence.map((root) => root.input),
+    now: read.now,
+  });
+  res.json({
+    roots: read.roots,
+    verdict,
+    capability: read.capability,
+    ...(stackName ? {} : { fsRootsScope: 'recorded_only' }),
+  });
+}));
+
+/** One storage identity's coverage, evaluated by the same rules as the aggregate. */
+interface StorageCoverageRow {
+  kind: StorageKind;
+  storageId: string | null;
+  storageKey: string | null;
+  locator: string | null;
+  rootId: string | null;
+  role: 'stack_source' | 'bind' | null;
+  stackName: string | null;
+  verdict: CoverageState;
+  reason: CoverageReason;
+  reasons: RootCoverageReason[];
+  freshness: {
+    windowMs: number;
+    evaluatedAt: number;
+    fresh: boolean;
+    coveringPointId: string | null;
+    coveringPointCompletedAt: number | null;
+    coveringPointVerifiedAt: number | null;
+    expiresAt: number | null;
+  };
+  lastVerifiedAt: number | null;
+  lastVerifiedPointAt: number | null;
+  lastPointCompletedAt: number | null;
+  coveringPointId: string | null;
+  qualifyingRootCount: number;
+  unsupported: boolean;
+  unknown: boolean;
+}
+
+/** One row per storage identity, each judged by `evaluateCoverage` on its own. */
+function storageCoverageRows(
+  evidence: readonly StorageRootEvidence[],
+  capability: VolumeProtectionStatus,
+  now: number,
+): StorageCoverageRow[] {
+  const groups = new Map<string, StorageRootEvidence[]>();
+  evidence.forEach((root, index) => {
+    // No identity means no shared key: that root is its own storage.
+    const key = root.storageKey ?? `root:${index}`;
+    const group = groups.get(key);
+    if (group) group.push(root);
+    else groups.set(key, [root]);
+  });
+
+  const rows: StorageCoverageRow[] = [];
+  for (const group of groups.values()) {
+    const first = group[0];
+    const verdict = evaluateCoverage({
+      volumeProtection: capability.state,
+      roots: group.map((root) => root.input),
+      now,
+    });
+    const points = new Map<string, RecoveryPoint>();
+    const verifications = new Map<string, readonly IntegrityVerification[]>();
+    for (const root of group) {
+      for (const point of root.input.points) points.set(point.id, point);
+      for (const [pointId, rowsForPoint] of root.input.verifications) verifications.set(pointId, rowsForPoint);
+    }
+
+    const coveringPointId = verdict.roots.find((root) => root.coveringPointId !== null)?.coveringPointId ?? null;
+    const coveringPoint = coveringPointId ? points.get(coveringPointId) ?? null : null;
+    const coveringCompletedAt = coveringPoint?.completedAt ?? null;
+    let lastVerifiedAt: number | null = null;
+    let lastVerifiedPointAt: number | null = null;
+    let lastPointCompletedAt: number | null = null;
+    for (const point of points.values()) {
+      if (point.completedAt !== null && (lastPointCompletedAt === null || point.completedAt > lastPointCompletedAt)) {
+        lastPointCompletedAt = point.completedAt;
+      }
+      const verification = verifications.get(point.id)?.[0];
+      if (verification?.result !== 'verified') continue;
+      if (lastVerifiedAt === null || verification.verifiedAt > lastVerifiedAt) {
+        lastVerifiedAt = verification.verifiedAt;
+        lastVerifiedPointAt = point.completedAt;
+      }
+    }
+
+    rows.push({
+      kind: first.kind,
+      storageId: group.find((root) => root.storageId !== null)?.storageId ?? null,
+      storageKey: first.storageKey,
+      locator: group.find((root) => root.locator !== null)?.locator ?? null,
+      rootId: group.find((root) => root.rootId !== null)?.rootId ?? null,
+      role: group.find((root) => root.role !== null)?.role ?? null,
+      stackName: group.find((root) => root.stackName !== null)?.stackName ?? null,
+      verdict: verdict.state,
+      reason: verdict.reason,
+      reasons: [...new Set(verdict.roots.map((root) => root.reason))],
+      freshness: {
+        windowMs: ROOT_COVERAGE_FRESHNESS_MS,
+        evaluatedAt: now,
+        fresh: verdict.state === 'protected',
+        coveringPointId,
+        coveringPointCompletedAt: coveringCompletedAt,
+        coveringPointVerifiedAt: coveringPointId ? verifications.get(coveringPointId)?.[0]?.verifiedAt ?? null : null,
+        expiresAt: coveringCompletedAt === null ? null : coveringCompletedAt + ROOT_COVERAGE_FRESHNESS_MS,
+      },
+      lastVerifiedAt,
+      lastVerifiedPointAt,
+      lastPointCompletedAt,
+      coveringPointId,
+      qualifyingRootCount: verdict.roots.filter((root) => root.reason !== 'unsupported').length,
+      unsupported: verdict.roots.some((root) => root.reason === 'unsupported'),
+      unknown: verdict.state === 'unknown',
+    });
+  }
+  return rows;
+}
+
+/**
+ * The volume-protection capability this read needs, refused in the same shape
+ * the neighbouring recovery routes use. `update_required` is a contract skew;
+ * every other non-available state is the node's own capacity or setup. A reason
+ * is attached only when the shared refusal grammar has one for it.
+ */
+function requireVolumeProtection(): VolumeProtectionStatus {
+  const capability = getLocalVolumeProtectionStatus();
+  if (capability.state === 'update_required') throw new RecoveryError('update_required');
+  if (capability.state !== 'available') {
+    switch (capability.reason) {
+      case 'engine_starting':
+      case 'repository_not_initialized':
+        throw new RecoveryError('capability_unavailable', { reason: capability.reason });
+      default:
+        throw new RecoveryError('capability_unavailable');
+    }
+  }
+  return capability;
+}
+
+/**
+ * The Recovery coverage report: one read of the evaluator, per storage identity
+ * and for the stack when the scope names one. No cache, no fan-out, no writes.
+ *
+ * A node that cannot protect volumes answers with the capability refusal its
+ * neighbouring routes use instead of an empty report. A caller who may not read
+ * every dependent storage gets the ordinary forbidden answer, never a report
+ * that silently leaves that storage out.
+ */
+recoveryRouter.get('/coverage', handle(async (req, res) => {
+  const stackName = storageStackOf(req);
+  if (stackName) {
+    if (!requireRecoveryPermission(req, res, 'stack:read', 'stack', stackName)) return;
+  } else if (!requireRecoveryPermission(req, res, 'stack:read')) {
+    return;
+  }
+
+  const capability = requireVolumeProtection();
+  const read = await readStorageRoots(req, stackName, capability, true);
+  if (read.evidence.some((root) => !root.authorized)) {
+    sendRecoveryError(res, 'permission_denied');
+    return;
+  }
+  const verdict = evaluateCoverage({
+    volumeProtection: capability.state,
+    roots: read.evidence.map((root) => root.input),
+    now: read.now,
+  });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    scope: stackName ? 'stack' : 'node',
+    stackName: stackName || null,
+    evaluatedAt: read.now,
+    freshnessMs: ROOT_COVERAGE_FRESHNESS_MS,
+    verdict: {
+      state: verdict.state,
+      reason: verdict.reason,
+      rootCount: verdict.roots.length,
+      qualifyingRootCount: verdict.roots.filter((root) => root.reason !== 'unsupported').length,
+      coveredRootCount: verdict.roots.filter((root) => root.reason === 'covered').length,
+    },
+    storages: storageCoverageRows(read.evidence, capability, read.now),
+  });
 }));
 
 /**
