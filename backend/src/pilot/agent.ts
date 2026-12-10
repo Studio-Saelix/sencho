@@ -31,8 +31,13 @@ import { sanitizeForLog } from '../utils/safeLog';
 import { httpUrlToWs } from '../utils/wsUrl';
 import { isDebugEnabled } from '../utils/debug';
 import { startWsHeartbeat } from '../utils/wsHeartbeat';
-import { NodeInstallationIdentity, NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
-import { installOperatorKeyFromEnvironment, installOperatorKeyring, verifyOperatorHandshake } from '../services/operatorAssertion/distribution';
+import { NodeInstallationIdentity } from '../services/operatorAssertion/nodeIdentity';
+import {
+    buildNodeKeyringReport,
+    installOperatorKeyFromEnvironment,
+    installOperatorKeyring,
+    verifyOperatorHandshake,
+} from '../services/operatorAssertion/distribution';
 
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
@@ -252,6 +257,13 @@ export class PilotAgent {
         if (this.shuttingDown) return;
 
         const wsUrl = httpUrlToWs(this.options.primaryUrl) + '/api/pilot/tunnel';
+        // Which hub keys this node trusts, and which it holds but has retired.
+        // The trusted set drives keyring delivery: once a retirement has been
+        // applied the report matches the hub's trusted set and the hub sends the
+        // keyring only when something is actually new. The retired disclosure
+        // keeps a retired-only node distinct from a truly pinless one, so the
+        // hub never sends it a handshake it cannot verify.
+        const keyringReport = buildNodeKeyringReport();
         const ws = new WebSocket(wsUrl, {
             headers: {
                 Authorization: `Bearer ${this.token}`,
@@ -260,9 +272,8 @@ export class PilotAgent {
                 // authenticated connect. The hub binds it on the first one and
                 // refuses a later value that differs.
                 'x-sencho-installation-id': NodeInstallationIdentity.getInstance().getInstallationId(),
-                // Which hub keys this node already trusts, so the hub can see
-                // whether a rotation has reached it.
-                'x-sencho-keyring-kids': NodeOperatorKeyring.getInstance().listPins().map((pin) => pin.kid).join(','),
+                'x-sencho-keyring-kids': keyringReport.trustedKids.join(','),
+                'x-sencho-keyring-retired-kids': keyringReport.retiredKids.join(','),
                 // This agent understands the keyring control frame. Older agents
                 // omit it and the hub sends nothing extra they would ignore.
                 'x-sencho-supports-operator-assertion': '1',
