@@ -5831,7 +5831,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [instanceId, kid, fingerprint, activatedAt, confidentialRequest]
+                required: [instanceId, kid, fingerprint, activatedAt, confidentialRequest, state, stateAsOf]
                 properties:
                   instanceId:
                     type: string
@@ -5852,8 +5852,10 @@ paths:
                     additionalProperties:
                       type: string
                   yamlLines:
-                    type: string
+                    type: array
                     description: Present only in the copyable view, already indented for a compose service.
+                    items:
+                      type: string
                   confidentialRequest:
                     type: boolean
                   warning:
