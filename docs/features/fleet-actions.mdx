@@ -162,7 +162,7 @@ Upgrade the control instance before its nodes. While a node still runs a version
 
 Once a proxy-mode remote runs 0.98.6 or later, pruning it needs a node token on that node's row. A stored API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Until the node is upgraded, the fallback still serves an older node that holds an API token when the internal route answers `404`, so replace that credential with a node token in **Settings → Nodes** before you upgrade the node. A `403` or `500` is not a missing route and is reported rather than retried on the legacy path. Pilot nodes use their tunnel credential and need no change.
 
-Upgrade the control instance before its nodes. An older hub does not know the internal route and cannot delegate your session, so a node that already runs 0.98.6 refuses its session-gated prune call with `SESSION_REQUIRED` until the hub is upgraded.
+The fallback is a hub-side compatibility path. An older hub does not know the internal route and cannot delegate your session, so a node that already runs 0.98.6 refuses its session-gated prune call with `SESSION_REQUIRED` until the hub is upgraded.
 
 ### Read post-prune outcomes
 
