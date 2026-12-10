@@ -25,6 +25,7 @@ import { attachUpgrade } from '../websocket/upgradeHandler';
 import { decodeJsonFrame, type JsonFrame, PROTOCOL_VERSION } from '../pilot/protocol';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { mintOperatorAssertion } from '../services/operatorAssertion/mint';
+import { forwardedUrlFor } from '../services/operatorAssertion/binding';
 
 let tmpDir: string;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
@@ -266,6 +267,26 @@ describe('pilot tunnel handshake (in-process integration)', () => {
 
         second.ws.close();
         await second.closed;
+    }, 10_000);
+
+    it('signs the path the node receives, not the Pilot bridge secret base path', async () => {
+        const enrollToken = mintEnrollToken();
+        const tunnel = await openTunnel(enrollToken);
+        await tunnel.nextJsonFrame(); // hello
+        await tunnel.nextJsonFrame(); // enroll_ack
+        const loopback = PilotTunnelManager.getInstance().getLoopbackUrl(nodeId);
+        expect(loopback).toBeTruthy();
+        // The loopback URL carries the per-boot bridge secret as its first
+        // path segment; the agent strips it before the node sees the request.
+        const req = {
+            url: '/settings?limit=2',
+            path: '/settings',
+            headers: {},
+            proxyTarget: { apiUrl: loopback!, apiToken: '', trustedLoopback: true },
+        } as unknown as import('express').Request;
+        expect(forwardedUrlFor(req)).toBe('/api/settings?limit=2');
+        tunnel.ws.close();
+        await tunnel.closed;
     }, 10_000);
 
     it('stops minting for a changed installation identity across reconnects and binds only after confirmation', async () => {
