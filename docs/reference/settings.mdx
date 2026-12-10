@@ -49,9 +49,9 @@ Click **Filter** at the top of the sidebar, or press `Ctrl+K` / `⌘K` while the
 
 ### Node scope
 
-For node-scoped sections the masthead replaces the **SCOPE** pill with a **NODE** pill showing the active node name. Switch the active node from the top bar's **Switch node** button. Editing its per-node settings then needs a session on that node.
+For node-scoped sections the masthead replaces the **SCOPE** pill with a **NODE** pill showing the active node name. Switch the active node from the top bar's **Switch node** button. Editing its per-node settings needs a person authorized on that node. A capable node with a pinned hub key and a bound installation identity accepts the hub operator's delegated authority within their role; an older, unpinned or unbound node does not.
 
-Changing node-local settings, managing users, reading diagnostics and running node-local maintenance on a remote node now need a session on that node. A proxy-mode node can be signed into, so open its own URL and sign in to use them. A Pilot node serves no UI and cannot be signed into, so in this version those actions are not available from the control instance. Use proxy mode for a node whose settings, users or diagnostics you need to manage. A proxy-mode node that predates this boundary is refused those actions from the control instance with `403 NODE_UPGRADE_REQUIRED`, naming the node, until it is upgraded; signing in on that node's own UI still works. Settings reads still work from the control instance.
+A node that advertises `operator-sessions-v1`, has pinned this hub's key, and has a bound installation identity accepts operational settings, diagnostics and maintenance from the control instance, including on a Pilot. Node-scoped settings need `node:manage`; diagnostics and maintenance are admin-only. User management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation stay local to the node: use a proxy node's own UI, and a Pilot has no local session for them. A node without `operator-sessions-v1` is refused those admin routes from the control instance with `403 NODE_UPGRADE_REQUIRED`, naming the node, until it is upgraded; a proxy node's own UI still works. An unpinned proxy node, or one with no bound identity, answers the ordinary `SESSION_REQUIRED`. Settings reads still work from the control instance. See [Operator administration of remote nodes](/operations/operator-administration).
 
 If settings for the active node fail to load, Sencho shows an error and keeps Save unavailable until an authoritative load for that node succeeds.
 
@@ -222,7 +222,7 @@ Create and manage user accounts with role-based access. The masthead publishes a
 | **Admin** | Community | Full access to all features |
 | **Viewer** | Community | Read-only access to stacks and nodes |
 | **Deployer** | Community | Can view stacks and trigger deployments |
-| **Node Admin** | Community | Full stack and node management, including the permission to change node-scoped operational Settings; changing them on a remote node also needs a session on that node |
+| **Node Admin** | Community | Full stack and node management, including the permission to change node-scoped operational Settings; a capable node with a pinned hub key and a bound installation identity accepts the hub operator's delegated authority within their role |
 | **Auditor** | Community | Read-only plus audit log access |
 
 See [RBAC & User Management](/features/rbac) for details on what each role can access.
@@ -691,7 +691,22 @@ Checks what deployments depend on: the Docker engine, the Compose plugin, the co
 | Action | Description |
 |--------|-------------|
 | **Reset interface preferences** | Restores every appearance and navigation preference to their defaults for your account and clears the browser-local editor toggles, then reloads the page. Use this if a display setting wedges the layout. |
+| **Rotate signing secret** | Replaces this instance's signing key with a new 64-hex value, after confirmation. Admin-only, and it must be performed by a user signed in on this instance: a hub operator, an API token or a node credential cannot do it. |
 | **Recovery guide** | Opens the step-by-step recovery guide at docs.sencho.io. |
+
+### Signing-secret rotation
+
+**Rotate signing secret** rotates the instance signing key (`auth_jwt_secret`) only. It does not rotate the hub operator key used for delegated administration, and hub operator key rollover is not part of this release. The rotation applies to the instance you are signed in on: a rotation requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY` and changes nothing; remove the node selection to rotate the instance you are signed in on. A hub rebuilt into a fresh data directory has a new operator key as well: a proxy node must pin it again and re-bind its installation identity, and a Pilot receives it on re-enrollment.
+
+The value is never returned, logged or included in an error, and a failed write leaves the old secret in place. A successful rotation has these consequences:
+
+- Every user is signed out for new requests. An open console or exec WebSocket authenticated with an old session keeps working until it closes.
+- Node tokens this instance issued are invalid. Replace them on the parent hub that manages this instance as a node. A node token for a proxy-mode remote is issued by that remote and is unaffected. A live mesh stream authenticated with an old node token keeps working until it closes.
+- Pilot tunnel credentials are invalid for the next handshake, live Pilot tunnels close immediately, and every Pilot must re-enroll. Workflow B is the recovery path. Workflow A cannot succeed after the secret changes, because the legacy credential no longer verifies; the action refuses rather than appearing to work.
+- Registry delivery and image-update attestations signed with the old secret are invalidated and re-issued automatically on next use.
+- Opaque API tokens are database rows and are unaffected.
+
+A restore carries whatever secret the backup holds. A backup made before a rotation restores the old value, so a restore is not containment for an exposed key.
 
 ### Command-line recovery
 

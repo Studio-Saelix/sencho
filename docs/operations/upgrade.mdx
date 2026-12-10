@@ -34,11 +34,47 @@ Sencho applies any necessary database migrations automatically on startup. Datab
 
 ## Upgrading to 0.98.6
 
-0.98.6 separates the credentials machines use from user sign-ins and requires a signed-in user for node-local administration. Upgrade the control instance first, then its nodes. Some of the changes fail closed, so an action that worked on 0.98.5 can be refused until the matching step below is done.
+0.98.6 separates the credentials machines use from user sign-ins, delegates a hub operator's authority to a capable node, and changes how a Pilot reconnects when its tunnel credential is refused. Upgrade the control instance first, then its nodes. Some of the changes fail closed, so an action that worked on 0.98.5 can be refused until the matching step below is done.
+
+### Upgrade order
+
+1. **Upgrade the control instance.** It gains the hub operator signing key, mints a signed assertion for a signed-in operator's hop, refuses session-gated administration to a node that does not enforce it, and falls back to a legacy prune route when an older node has no internal one. The hub operator key is generated at first boot. It is a different key from the instance signing secret and is not replaced by the rotation action below.
+2. **Rotate the instance signing secret first if it may have been exposed.** Rotation closes every live Pilot tunnel and invalidates the old Pilot credential, so the re-enrollment in the next step is required either way. After a rotation, workflow A cannot verify the legacy credential and refuses; use workflow B. See [Replace exposed credentials](#replace-exposed-credentials).
+3. **Re-enroll every Pilot once.** An existing Pilot is offline from the moment its control instance reaches 0.98.6 until it re-enrolls. Workflow B is the default and the recovery path; workflow A is an optional per-node risk acceptance. Workflow A moves the credential but leaves the 0.98.5 agent image in place, so that Pilot keeps answering `403 NODE_UPGRADE_REQUIRED` for delegated administration until the agent is upgraded. A 0.98.6-generated compose file carries the pin; a bulk token alone does not, and the upgraded agent obtains the pin on first use only over a confidential tunnel. See [Re-enroll every Pilot once](#re-enroll-every-pilot-once).
+4. **Replace the prune credential on each proxy node before upgrading it.** If fleet prune to that node uses a stored API token, replace it with a node token while the node still runs the older release. See [Fleet pruning needs a node token](#fleet-pruning-needs-a-node-token).
+5. **Upgrade the nodes one at a time.** Stack, fleet, container and volume reads keep working from the control instance throughout. A new node accepts delegated operator administration only once the control instance can mint for it; an older hub cannot.
+6. **Pin the hub key and bind the installation identity on each upgraded proxy node.** A Pilot receives the key with a 0.98.6-generated enrollment. A proxy node that existed before 0.98.6 has no recorded identity, so pinning the key alone still answers `SESSION_REQUIRED`; bind it with the identity refresh route. See [Capability and pin states](#capability-and-pin-states).
+
+### Mixed-version behaviour
+
+A fleet is normally mixed while you work through the order above. These are the pairings and what each one does.
+
+| Control instance | Node | What happens |
+|---|---|---|
+| 0.98.6 | Older node | Session-gated administration from the hub is refused before forwarding, with `403 NODE_UPGRADE_REQUIRED` naming the node and the upgrade or own-UI path. Stack and fleet reads keep working, including a proxy node's own UI. A Pilot has no UI. Fleet prune falls back to the node's legacy prune route when the internal route answers `404`. |
+| Older | 0.98.6 | The node refuses the forwarded machine credential itself on the session-gated routes, with the ordinary `SESSION_REQUIRED`. The older hub does not mint an assertion, so it cannot delegate your session. Upgrade the control instance first. |
+| 0.98.6 | 0.98.6, capable, pinned and bound | The hub operator is accepted within their hub role for operational settings, diagnostics and maintenance, on a Proxy or a Pilot. |
+| 0.98.6 | 0.98.6, capable and pinned but identity unbound | The hub has no audience to put in the assertion and does not mint, so the node answers `SESSION_REQUIRED`. Bind the identity with the refresh route. |
+| 0.98.6 | 0.98.6, capable but unpinned proxy | The node advertises `operator-sessions-v1` but not `operator-assertion-v1`. The hub does not mint, and the node answers `SESSION_REQUIRED`. Pin the hub key on the node. |
+
+An old node that already holds a stored API token keeps serving fleet prune through the fallback. A new node does not: once it runs 0.98.6, the internal prune route accepts only the control instance's own background call and refuses an API token with `403 HUB_BACKGROUND_REQUIRED`, while the session-gated legacy route refuses a machine credential. Replace the credential with a node token before you upgrade the node.
+
+### Capability and pin states
+
+Two capabilities describe operator administration:
+
+- `operator-sessions-v1` means the node gates node-local settings writes, users, maintenance mutations, diagnostics and environment behind a genuine person. The hub refuses those routes to a node without it instead of forwarding an admin machine credential.
+- `operator-assertion-v1` means the node verifies a hub operator assertion against a pinned hub key. The hub refuses to mint for a node without it, and the node keeps its own older restriction instead of acting on a forwarded role header.
+
+A node advertises `operator-assertion-v1` only after the hub key is pinned. There are three pin sources: the enrollment payload in a compose file generated by 0.98.6; the operator keyring frame over an authenticated tunnel, where a first use is accepted only on a confidential transport; and a local confirmation on a proxy node through `POST /api/operator-trust/trusted-hubs`. A Pilot has no local UI, so it uses the first two. A bulk token delivered without a generated compose file is not a pin: a 0.98.6 agent installs the keyring on first use over a confidential tunnel, and on plain HTTP the keyring is refused and the tunnel closes.
+
+Pinning is necessary but not sufficient. The hub also needs the node's bound installation identity to use as the assertion audience. A proxy node that existed before 0.98.6 has no recorded identity, so pinning alone leaves it answering the ordinary `SESSION_REQUIRED`; bind it with `POST /api/nodes/{id}/operator-identity/refresh`. The generic refusal covers both an unpinned key and an unbound identity and does not say which is missing. Pin the key and bind the identity as described in [Operator administration of remote nodes](/operations/operator-administration).
 
 ### Replace exposed credentials
 
 0.98.6 provides a supported rotation for `auth_jwt_secret`. An administrator signed in on the instance opens **Settings → Recovery → Rotate signing secret** and confirms the action. Sencho generates a new 64-hex secret and writes it atomically to the same `global_settings` row, records an audit entry naming the operator and the action, and returns the consequences rather than the value. If the write fails, the old secret stays in place and the action returns an error; the secret is never returned, logged, or included in an error.
+
+This rotates the instance signing key only. It does not rotate the hub operator key used for delegated administration, and hub operator key rollover is not part of this release. The rotation applies to the instance you are signed in on: a rotation requested with a remote node selected is refused with `409 CONTROL_INSTANCE_ONLY` and changes nothing; remove the node selection to rotate the instance you are signed in on. If the instance is rebuilt into a fresh data directory, the hub operator key is new as well: a proxy node must pin the new key again and re-bind its installation identity, and a Pilot must re-enroll to receive it.
 
 The secret is generated at first-run setup and stored in `sencho.db`, so recreating the container against the same data directory keeps the existing secret, and restoring this deployment's own backup keeps its secret; a backup from another instance carries that instance's secret. A restore is not containment: a backup made before a rotation restores the old value.
 
@@ -48,17 +84,25 @@ Rotating the secret has these consequences:
 
 - **Sessions:** every user is signed out for new requests. An open console or exec WebSocket authenticated with an old session keeps working until it closes.
 - **Node tokens this instance issued:** they are invalid. Replace them where they are used: on the parent hub that manages this instance as a node. A node token for a proxy-mode remote is issued by that remote and is unaffected. A live mesh stream authenticated with an old node token keeps working until it closes.
-- **Pilot tunnel credentials:** they are invalid for the next handshake, live Pilot tunnels are closed during the rotation, and every Pilot must re-enroll.
+- **Pilot tunnel credentials:** they are invalid for the next handshake, live Pilot tunnels are closed during the rotation, and every Pilot must re-enroll. Workflow B is the recovery path. Workflow A cannot succeed after the secret changes: the legacy credential was signed with the old secret and no longer verifies, so the action refuses instead of appearing to work.
 - **Registry delivery and image-update attestations:** attestations signed with the old secret are invalidated. Each is re-issued automatically on next use, with no operator action.
 - **Opaque `sen_sk_` API tokens:** they are database rows, so they survive the change and remain valid until revoked or expired.
+
+A rotation is not a substitute for replacing a specific credential. It invalidates everything signed with the instance key, so it is the right action when that key may have been exposed. When only one user session, API token or Pilot credential may have been exposed, replace that credential as described above.
 
 ### Re-enroll every Pilot once
 
 After the control instance reaches 0.98.6, every existing Pilot node is offline from that moment until its re-enrollment is done. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node, rather than leaving Pilots unreachable while you work through them.
 
-Alternatively, one node at a time can use **Assisted legacy credential migration** from **Fleet → Pilot credentials**. It accepts one legacy handshake inside a short, attested window and hands the new credential to whichever agent presents the old one first. That is a risk acceptance: a copied credential can win, the real agent can be locked out, and a failed reconnect means manual recovery. The account below is the out-of-band path and remains the recovery route. See [Pilot Agent · Assisted legacy credential migration](/features/pilot-agent#assisted-legacy-credential-migration-workflow-a).
+Workflow B is the default and the recovery path: bulk, just-in-time enrollment tokens that you apply through your own trusted channel. Workflow A is optional, one node at a time, from **Fleet → Pilot credentials → Migrate**. It accepts one legacy handshake inside a short, attested window and hands the new credential to whichever agent presents the old one first. That is an explicit risk acceptance, never identity verification: a copied credential can win, the real agent can be locked out, and a failed reconnect means manual recovery through workflow B. Use it only for a node where you have out-of-band assurance that the host is not compromised and a recovery path exists. See [Pilot Agent · Assisted legacy credential migration](/features/pilot-agent#assisted-legacy-credential-migration-workflow-a).
+
+Only Pilots are migratable. A legacy proxy node is not: upgrade it, pin the hub key on it, and bind its installation identity, then its own UI and delegated administration are available.
+
+Workflow A moves the credential only. The agent image stays at 0.98.5, so it neither advertises `operator-sessions-v1` nor understands the keyring frame. Delegated administration is therefore refused with `403 NODE_UPGRADE_REQUIRED` until you upgrade the agent. After the upgrade, the pin comes from a compose file generated by 0.98.6 or from first use over a confidential tunnel. A bulk token alone does not carry it, and on plain HTTP the first-use keyring is refused and the tunnel closes.
 
 For a fleet, use the bulk action: open **Fleet → Pilot credentials** as an administrator, select the Pilot nodes that need a fresh enrollment, and choose **Re-enroll selected**. Confirm the warning that the result is a secret for that many nodes. The control instance mints one short-lived enrollment per selected node at that moment and returns each token once in the response. Export the table to CSV or copy the tokens, then deliver each one to its host over the operator's own trusted channel and apply it through your normal tooling: set `SENCHO_ENROLL_TOKEN` in the `sencho-agent` compose file and run `docker compose up -d` on that host.
+
+The bulk path returns tokens, not compose files, so it does not carry the hub operator key. A 0.98.6 agent installs the keyring on first use over HTTPS or WSS; on plain HTTP the first-use keyring is refused and the tunnel closes. Use the single-node generated compose file when you need the pin in place before the first connection.
 
 The tokens are not written to logs, the audit log, or the database, and the response is the only place they appear. The audit records that a generation happened, for which nodes, by whom and when. An old tunnel credential is never accepted: a node becomes **Current credential** only after it reconnects with the new enrollment generation and audience, and the Fleet column stays actionable while it does not. See [Pilot Agent · Re-enrollment](/features/pilot-agent#re-enrollment).
 
@@ -68,13 +112,21 @@ The same action is available one node at a time from **Settings → Nodes → Ed
 
 ### Fleet pruning needs a node token
 
-Upgrade the control instance before its nodes. While a node still runs a version without the internal prune routes, the hub falls back to that node's older prune path, so fleet prune keeps working during the window.
+Upgrade the control instance before its nodes. While a node still runs a version without the internal prune routes, the hub falls back to that node's older prune path when the internal route answers `404`, so fleet prune keeps working during the window. A `403` or `500` is not a missing route and is reported as an error rather than retried on the legacy path.
 
-Once a proxy-mode remote runs 0.98.6 or later, fleet pruning to it needs a node token on that node's row. A stored admin API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Until the node is upgraded, the fallback still serves an older node that holds an API token, so replace that credential with a node token in **Settings → Nodes** before you upgrade the node. Pilot nodes use their tunnel credential and need no change.
+Once a proxy-mode remote runs 0.98.6 or later, fleet pruning to it needs a node token on that node's row. A stored API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Until the node is upgraded, the fallback still serves an older node that holds an API token, so replace that credential with a node token in **Settings → Nodes** before you upgrade the node. Pilot nodes use their tunnel credential and need no change.
+
+The fallback is a hub-side compatibility path. An older hub does not know the internal route and cannot delegate your session, so a node that already runs 0.98.6 refuses its session-gated prune call with `SESSION_REQUIRED` until the control instance is upgraded.
 
 ### Remote node settings, users, diagnostics and maintenance
 
-Changing node-local settings, managing users, reading diagnostics and running node-local maintenance now require a session on the node. A hub role does not provide one, including Admin and Node Admin, because the control instance forwards a machine credential rather than your session. In proxy mode, open the node's own URL and sign in to change its settings, manage users, read diagnostics or run maintenance. A Pilot node serves no UI and cannot be signed into, so those actions are not available from the control instance in this version. Use proxy mode for a node whose settings, users or diagnostics you need to manage. Stack and fleet reads keep working, and a proxy-mode node that predates this boundary is refused those actions from the control instance with `403 NODE_UPGRADE_REQUIRED`, naming the node, until it is upgraded, while signing in on the node's own UI still works. See [Multi-Node Management · What Settings apply per node](/features/multi-node#what-settings-apply-per-node).
+Node-local administration is delegated, not unrestricted. On a node that advertises `operator-sessions-v1`, has pinned this hub's operator key, and has its installation identity bound, the hub signs a short-lived assertion for your signed-in request, and the node accepts you as a hub operator within your hub role. That covers operational settings, diagnostics and maintenance, including on a Pilot, which has no UI of its own.
+
+The node applies the same permission checks to that operator as to a local user: operational node-scoped settings need `node:manage`, instance-scoped settings need `system:settings`, and diagnostics and maintenance mutations are admin-only.
+
+The surfaces that belong to the instance stay local even on a capable node: user management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation. Those need a user signed in on the node itself. Use a proxy node's own UI for them; a Pilot cannot do them from the hub.
+
+Stack and fleet reads keep working everywhere. A node without `operator-sessions-v1` is refused those admin routes from the control instance with `403 NODE_UPGRADE_REQUIRED`, naming the node, while a proxy node's own UI still works and a Pilot must be upgraded. An unpinned proxy node advertises `operator-sessions-v1` but not `operator-assertion-v1`; a pinned proxy node without a bound identity has both but no audience. In either case the hub does not mint and the node answers the ordinary `SESSION_REQUIRED`. See [Operator administration of remote nodes](/operations/operator-administration) and [Multi-Node Management · What Settings apply per node](/features/multi-node#what-settings-apply-per-node).
 
 ### Named-volume browsing
 
