@@ -4,6 +4,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.98.6](https://github.com/Studio-Saelix/sencho/compare/v0.98.5...v0.98.6) (2026-12-10)
+
+
+### Highlights
+
+<!-- highlights-hash: 7c8298e140fe537c -->
+
+Machine credentials no longer stand in for a person. Node-local administration now requires a signed-in operator, and the hub refuses those routes to a node that does not enforce it instead of forwarding an admin credential. Named-volume browsing is admin-only and refuses Sencho's own volumes, including for administrators. The Pilot tunnel's loopback bridge now requires a per-boot secret before it forwards anything onto the tunnel.
+
+Remote administration is delegated rather than withheld. A node that advertises operator sessions, has pinned the hub key, and has a bound installation identity accepts a hub operator's signed assertion within their hub role. On a capable pinned and bound node, operational settings, diagnostics and maintenance work from the control instance, including on a Pilot. Node-scoped settings need node:manage; diagnostics and maintenance are admin-only. User management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation stay local to the instance, so a Pilot cannot perform them. A proxy node that is unpinned, or pinned but has no bound identity, answers the ordinary session refusal until both are done; the refusal does not name which is missing.
+
+The release adds a supported rotation for the instance signing secret. It signs users out, invalidates node tokens this instance issued and Pilot tunnel credentials, and closes live Pilot tunnels, so every Pilot must re-enroll. It does not rotate the hub operator key, and opaque API tokens survive because they are database rows. The rotation applies to the instance you are signed in on: a rotation requested with a remote node selected is refused with 409 CONTROL_INSTANCE_ONLY and changes nothing; remove the node selection to rotate the instance you are signed in on. When the secret changes, assisted credential migration cannot succeed because the legacy credential no longer verifies, so bulk re-enrollment is the recovery path.
+
+Pilot migration is operational continuity, not a security mitigation. Only Pilots are migratable. Bulk re-enrollment is the default and recovery path: just-in-time enrollment tokens delivered through your own trusted channel. Assisted credential migration is optional, one node at a time, an explicit risk acceptance for a node with out-of-band assurance and a recovery path; it never verifies identity, and a copied credential can win. Assisted credential migration moves the credential but leaves the 0.98.5 agent image in place, so delegated administration stays refused until the agent is upgraded and pinned.
+
+Every existing Pilot is offline from the moment its hub is upgraded until it re-enrolls once, so plan the upgrade window to cover the control instance and each Pilot. Upgrade the control instance first, then re-enroll every Pilot once with a fresh token, then upgrade the nodes one at a time. Replace an API token with a node token on each proxy node before upgrading it if fleet prune uses that credential, then pin the hub key and bind the installation identity on each upgraded proxy node. A Pilot that completed assisted credential migration stays on the 0.98.5 agent until it is upgraded, so it answers `NODE_UPGRADE_REQUIRED`; an upgraded agent needs a pin from a 0.98.6-generated compose file or a first use over a confidential tunnel. An old node is refused session-gated administration from a new hub; a new node refuses the forwarded machine credential itself when the hub is old.
+
+Fleet handling is more forgiving during mixed-version rollouts: prune operations fall back to legacy routes for nodes that have not been upgraded, and Pilot recovery and enrollment status reporting are clearer.
+
+### Added
+
+* **auth:** delegate operator authority to nodes with signed assertions ([#2433](https://github.com/Studio-Saelix/sencho/issues/2433)) ([f80a363](https://github.com/Studio-Saelix/sencho/commit/f80a363903d39d0029e9df96a2dd999a0b398321))
+* **pilot:** add per-node assisted legacy credential migration ([#2438](https://github.com/Studio-Saelix/sencho/issues/2438)) ([3d7d9c2](https://github.com/Studio-Saelix/sencho/commit/3d7d9c2dff261232af065af5a8fd9a71bdbd6955))
+* **pilot:** bulk out-of-band re-enrollment ([#2437](https://github.com/Studio-Saelix/sencho/issues/2437)) ([2f8ccb5](https://github.com/Studio-Saelix/sencho/commit/2f8ccb507addf2941cd9aefabd7d52d7cb12699c))
+* **system:** add a supported instance signing-secret rotation ([#2435](https://github.com/Studio-Saelix/sencho/issues/2435)) ([adac850](https://github.com/Studio-Saelix/sencho/commit/adac850cfdd1b7a807327f52339afa61c309a0f9))
+
+
+### Fixed
+
+* **auth:** separate machine credential purposes and require user sessions for administration ([#2423](https://github.com/Studio-Saelix/sencho/issues/2423)) ([7d77d83](https://github.com/Studio-Saelix/sencho/commit/7d77d83766f1f1dcb0b239f2638a5cf9867fe43c))
+* **auth:** sign the Pilot loopback path and refuse remote rotation selection ([#2440](https://github.com/Studio-Saelix/sencho/issues/2440)) ([3db2399](https://github.com/Studio-Saelix/sencho/commit/3db239998d094b801769b65eff6448c901a51000)), closes [#2433](https://github.com/Studio-Saelix/sencho/issues/2433)
+* **fleet:** clarify Pilot recovery and refresh enrollment status ([#2441](https://github.com/Studio-Saelix/sencho/issues/2441)) ([267b52e](https://github.com/Studio-Saelix/sencho/commit/267b52e1e59d9c7706416e789c9f5bfda26fa6c4))
+* **fleet:** fall back to legacy prune routes for unupgraded nodes ([#2430](https://github.com/Studio-Saelix/sencho/issues/2430)) ([41cff32](https://github.com/Studio-Saelix/sencho/commit/41cff32b7fdda39aec063d477d7a79c91652ee21))
+* **pilot:** authenticate the pilot bridge loopback listener ([#2431](https://github.com/Studio-Saelix/sencho/issues/2431)) ([128c5fd](https://github.com/Studio-Saelix/sencho/commit/128c5fd56025d0f90a0ea23a5797f668690cab75))
+* **proxy:** refuse session-gated administration to legacy nodes ([#2436](https://github.com/Studio-Saelix/sencho/issues/2436)) ([0790a8b](https://github.com/Studio-Saelix/sencho/commit/0790a8be3994885b1033d41ef7c317d51cc4d398))
+* **volumes:** enforce admin browsing and refuse Sencho's own volumes ([#2425](https://github.com/Studio-Saelix/sencho/issues/2425)) ([9a7c66e](https://github.com/Studio-Saelix/sencho/commit/9a7c66eb4ce16f7646ca29578404939dba9efb0a))
+
 ## [0.98.5](https://github.com/Studio-Saelix/sencho/compare/v0.98.4...v0.98.5) (2026-12-09)
 
 
