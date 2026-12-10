@@ -86,6 +86,26 @@ function recordKeyAudit(
   }
 }
 
+/**
+ * Record the active key id and trusted set after a lifecycle action. Without
+ * this, the next boot would mistake an intentional rollover or retirement for a
+ * restored store: a rollover changes the active id, and a retirement changes the
+ * trusted set, so both sides must move together.
+ */
+function recordKeyIdentity(service: HubOperatorKeyService): void {
+  try {
+    DatabaseService.getInstance().recordHubOperatorKeyIdentity(
+      service.getActiveKeyId(),
+      service.getTrustedKeySet(),
+    );
+  } catch (error) {
+    console.warn(
+      '[OperatorTrust] Could not record the hub operator key state:',
+      error instanceof Error ? error.message : 'unknown',
+    );
+  }
+}
+
 operatorTrustRouter.get('/trusted-hubs', (req: Request, res: Response): void => {
   if (!guard(req, res)) return;
   const pins = NodeOperatorKeyring.getInstance().listPins().map((pin) => ({
@@ -190,14 +210,10 @@ operatorTrustRouter.post('/hub-key/rotate', (req: Request, res: Response): void 
   try {
     const service = HubOperatorKeyService.getInstance();
     const key = service.rotate();
-    // An intentional rollover moves the id the hub last ran with. Without this,
-    // the next boot would mistake the new active key for a restored store and
-    // warn on a change the operator made on purpose.
-    try {
-      DatabaseService.getInstance().setRecordedHubOperatorKeyId(key.kid);
-    } catch (error) {
-      console.warn('[OperatorTrust] Could not record the new hub operator key id:', error instanceof Error ? error.message : 'unknown');
-    }
+    // An intentional rollover moves both the active id and the trusted set the
+    // hub last ran with. Without this, the next boot would mistake the new key
+    // for a restored store and warn on a change the operator made on purpose.
+    recordKeyIdentity(service);
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
       instanceId: key.instanceId,
@@ -240,6 +256,11 @@ operatorTrustRouter.post('/hub-key/:kid/retire', (req: Request, res: Response): 
   try {
     const service = HubOperatorKeyService.getInstance();
     const key = service.retire(kid);
+    // A retirement shrinks the trusted set without changing the active id. The
+    // next boot must see the recorded set as already updated, or it would warn
+    // about an intentional retirement and, worse, miss a restore that brings the
+    // retired key back before that boot.
+    recordKeyIdentity(service);
     res.status(200).json({
       success: true,
       instanceId: key.instanceId,

@@ -9,6 +9,7 @@ import {
   importPublicKey,
   keyIdForPublicKey,
   operatorRetirementBytes,
+  sha256Hex,
   signEd25519,
 } from './crypto';
 
@@ -53,6 +54,27 @@ interface StoredHubKeyFile {
   instanceId: string;
   activeKid: string;
   keys: StoredHubKey[];
+}
+
+/**
+ * The trusted key set as the hub last recorded it: a stable, order-independent
+ * identity (a hash of the sorted non-retired key ids) plus the ids themselves
+ * so a warning can name what changed. A retired key is not part of it, so a
+ * restore that brings one back changes the identity.
+ */
+export interface HubOperatorKeySet {
+  hash: string;
+  kids: string[];
+}
+
+export function hubOperatorKeySet(
+  keys: ReadonlyArray<{ kid: string; retiredAt: number | null }>,
+): HubOperatorKeySet {
+  const kids = keys
+    .filter((key) => key.retiredAt === null)
+    .map((key) => key.kid)
+    .sort();
+  return { hash: sha256Hex(kids.join('\n')), kids };
 }
 
 export interface HubKeyPublic {
@@ -262,6 +284,19 @@ export class HubOperatorKeyService {
   public validateAtStartup(): void {
     const state = this.load();
     for (const key of state.keys) {
+      // A stored public key must derive the id recorded beside it. Otherwise a
+      // substituted-but-valid PEM would boot and serve a key that no node can
+      // pin, which is a corrupt store, not a working one. The check reads only;
+      // the file is never rewritten.
+      if (!HubOperatorKeyService.matchesKid(key.publicKeyPem, key.kid)) {
+        throw new HubOperatorKeyStoreError(
+          'HUB_OPERATOR_KEY_STORE_CORRUPT',
+          corruptStoreMessage(
+            storePath(),
+            `the stored public key for ${key.kid} does not derive that key id`,
+          ),
+        );
+      }
       if (key.retiredAt !== null) continue;
       try {
         CryptoService.getInstance().decrypt(key.privateKeyEnc);
@@ -291,6 +326,15 @@ export class HubOperatorKeyService {
 
   public getActiveKeyId(): string {
     return this.load().activeKid;
+  }
+
+  /**
+   * The trusted (non-retired) key set, with a stable order-independent identity.
+   * Startup compares it with the set the last boot recorded so a restore that
+   * brings back a retired key is detected even when the active id is unchanged.
+   */
+  public getTrustedKeySet(): HubOperatorKeySet {
+    return hubOperatorKeySet(this.load().keys);
   }
 
   /** The active public key, safe to hand to an enrollment payload or a node UI. */
@@ -435,7 +479,7 @@ export class HubOperatorKeyService {
     return this.load().keys.some((key) => key.kid === kid);
   }
 
-  /** Verify a stored public key still derives its recorded id. Used by the loader's callers in tests. */
+  /** Verify a stored public key derives its recorded id. Startup uses this to refuse a substituted key. */
   public static matchesKid(publicKeyPem: string, kid: string): boolean {
     try {
       return keyIdForPublicKey(importPublicKey(publicKeyPem)) === kid;

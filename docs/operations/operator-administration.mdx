@@ -265,18 +265,18 @@ A node keeps a retired key usable only for the assertion lifetime plus skew, 60 
 - Rollover reaches a node only on its next authenticated tunnel connect. Retire a key only after the nodes that must keep working have connected once since the rollover; each tunnel connect reports the key ids the node already trusts.
 - An agent older than this release still installs the new key on a rollover, but it does not understand the retirement proof, so it does not enforce the retirement bound. Upgrade it, or re-pin it, before you retire a key for a compromise.
 
-The keys live in `DATA_DIR/operator/hub-key.json`. Private keys are encrypted with the instance data key, outside every setting a remote administrator can rewrite, and are backed up with the data directory. Losing the hub key remains a re-pin or re-enroll-every-node operation. No route, log, audit row or error returns private material. Rollover and retire each write an audit row with the actor, the key id, the hub instance and the time.
+The keys live in `DATA_DIR/operator/hub-key.json`. Private keys are encrypted with the instance data key, outside every setting a remote administrator can rewrite, and are backed up with the data directory. Losing the hub key remains a re-pin or re-enroll-every-node operation. No route, log, audit row or error returns private material. Rollover and retire each write an audit row with the actor, the key id, the hub instance and the time. They also record the new active key and trusted key set, so the next startup does not treat an intentional rollover or retirement as a restored store.
 
 ### Recover after a key store restore or replacement
 
-The hub records the active key id it last ran with. On startup it compares that id with the store's active key:
+The hub records the active key id and the trusted key set it last ran with. On startup it compares both with the store:
 
 | Event | What the hub does | What the nodes do | What you do |
 |---|---|---|---|
-| Restored or replaced key store, database unchanged | Starts and resumes signing with the restored active key. It does not hold minting. It logs the `HUB_OPERATOR_KEY_RESTORED` warning and writes an `operator_key.restored_or_replaced` audit row naming the previous and active key ids. | Nodes pinned to the newer key stay fail-closed with `unknown_key` until they are re-pinned. Nodes pinned to the restored key work again. | If the restore was not intended, rotate to a fresh key now and re-pin the nodes. |
-| Key store corrupt or cannot be decrypted | Refuses to start with a named error and does not regenerate over the file. | The hub is offline, so no node is administered. | Restore `hub-key.json` with the `encryption.key` that encrypted it. If that key is gone, move the store aside to generate a new key and re-pin every node. |
+| Restored or replaced key store, database unchanged | Starts and resumes signing with the restored active key and trusted set. It does not hold minting. It logs `HUB_OPERATOR_KEY_RESTORED` when the active key changed, `HUB_OPERATOR_KEY_SET_RESTORED` when only the trusted set changed, or one combined `HUB_OPERATOR_KEY_RESTORED` line when both changed. It writes one audit row, `operator_key.restored_or_replaced` or `operator_key.set_restored_or_replaced`, naming the previous and current active key ids and trusted sets. | Nodes pinned to the newer key stay fail-closed with `unknown_key` until they are re-pinned. A restored trusted set can make a retired key trusted again until it is retired again. Nodes pinned to the restored key work again. | If the restore was not intended, rotate to a fresh key now, retire any key that should not be trusted, and re-pin the nodes. |
+| Key store corrupt, cannot be decrypted, or holds a public key that does not derive its recorded id | Refuses to start with a named error and does not regenerate over the file. | The hub is offline, so no node is administered. | Restore `hub-key.json` with the `encryption.key` that encrypted it. If that key is gone, move the store aside to generate a new key and re-pin every node. |
 
-A key-store-only restore is a fleet trust event, not a silent repair. The warning and audit row are the hub's record of it; the recovery is a rotation and a re-pin when the change was not intended.
+A key-store-only restore is a fleet trust event, not a silent repair. Both the active key change and a trusted-set change are detected, warned and audited. That includes a backup restored after a rollover but before a retirement, which brings the retired key back while the active key is unchanged. The warning and audit row are the hub's record of it; the recovery is a rotation and a re-pin when the change was not intended.
 
 ## Requirements and refusals
 
