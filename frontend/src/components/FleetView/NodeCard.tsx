@@ -3,7 +3,7 @@ import { NodeReadinessBadge } from '../nodes/NodeReadinessBadge';
 import {
     Server, Cpu, MemoryStick, HardDrive, ChevronDown, ChevronRight,
     Layers, WifiOff, AlertTriangle, Download, Loader2,
-    MoreVertical, Ban, Pencil, Trash2, Info, FlaskConical,
+    MoreVertical, Ban, Pencil, Trash2, Info, FlaskConical, ShieldCheck,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge, badgeVariants } from '@/components/ui/badge';
@@ -28,6 +28,7 @@ import { NodeCordonModal } from './NodeCordonModal';
 import { UpdateStatusBadge } from './UpdateStatusBadge';
 import { PinnedUpdateBadge } from './PinnedUpdateBadge';
 import { NodeConnectionPin } from './NodeConnectionPin';
+import { OperatorTrustIndicator } from './OperatorTrustIndicator';
 import { StackSection } from './NodeCardStackList';
 import { openGitOpsWorkplace } from '@/components/gitops/portfolio/portfolioNavigation';
 import type { Label as StackLabel } from '../label-types';
@@ -54,6 +55,8 @@ export interface NodeCardProps {
     onOpenMuteRulesWithPrefill?: (draft: MuteRuleDraft) => void;
     /** Opens the read-only Node details sheet. Available to any role that can see the card. */
     onOpenDetails?: (nodeId: number) => void;
+    /** Opens the remote-administration trust panel. Only supplied where node:manage can use it. */
+    onOpenRemoteAdministration?: (nodeId: number) => void;
 }
 
 // --- Sub-Components ---
@@ -71,14 +74,14 @@ function UsageBar({ percent, color }: { percent: number; color: string }) {
 
 // --- Main Export ---
 
-export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateStatus, onUpdate, updatingNodeId, onRetryUpdate, onDismissUpdate, onCordonChange, onEdit, onDelete, onOpenMuteRulesWithPrefill, onOpenDetails }: NodeCardProps) {
+export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateStatus, onUpdate, updatingNodeId, onRetryUpdate, onDismissUpdate, onCordonChange, onEdit, onDelete, onOpenMuteRulesWithPrefill, onOpenDetails, onOpenRemoteAdministration }: NodeCardProps) {
     const [expanded, setExpanded] = useState(false);
     const [stacks, setStacks] = useState<string[] | null>(node.stacks);
     const [loadingStacks, setLoadingStacks] = useState(false);
     const [cordonModalOpen, setCordonModalOpen] = useState(false);
 
     const { isAdmin, can } = useAuth();
-    const { nodes: registryNodes } = useNodes();
+    const { nodes: registryNodes, nodeMeta } = useNodes();
     const registryNode = registryNodes.find(n => n.id === node.id);
     const isLastLocal = registryNode?.type === 'local' && registryNodes.filter(n => n.type === 'local').length <= 1;
     const canManageNode = can('node:manage', 'node', String(node.id));
@@ -86,6 +89,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
     const canDelete = Boolean(canManageNode && onDelete && registryNode && !registryNode.is_default && !isLastLocal);
     // Cordon is permission-gated only (node:manage), matching the backend route guard.
     const canCordon = canManageNode;
+    const canOpenRemoteAdministration = Boolean(canManageNode && node.type === 'remote' && onOpenRemoteAdministration);
     const nodeMuteActions = useNodeMuteActions(
         node.id,
         node.name,
@@ -95,7 +99,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
     // node:read gate that already governs Fleet card visibility), so the kebab
     // itself is no longer conditional. This flag now only decides whether the
     // manage items (which stay node:manage-gated) render below the separator.
-    const hasManageMenuItems = canEdit || canDelete || canCordon || (nodeMuteActions.canMute && Boolean(onOpenMuteRulesWithPrefill));
+    const hasManageMenuItems = canEdit || canDelete || canCordon || canOpenRemoteAdministration || (nodeMuteActions.canMute && Boolean(onOpenMuteRulesWithPrefill));
 
     const isOnline = node.status === 'online';
     const readiness = registryNode?.readiness ?? null;
@@ -159,6 +163,12 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                 </DropdownMenuItem>
                             )}
                             {onOpenDetails && hasManageMenuItems && <DropdownMenuSeparator />}
+                            {canOpenRemoteAdministration && onOpenRemoteAdministration && (
+                                <DropdownMenuItem onSelect={() => onOpenRemoteAdministration(node.id)}>
+                                    <ShieldCheck className="w-3.5 h-3.5 mr-2" strokeWidth={1.5} />
+                                    Remote administration
+                                </DropdownMenuItem>
+                            )}
                             {canEdit && registryNode && (
                                 <DropdownMenuItem onSelect={() => onEdit!(registryNode)}>
                                     <Pencil className="w-3.5 h-3.5 mr-2" />
@@ -202,6 +212,15 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                     <Badge variant="outline" size="compact" className="font-mono tabular-nums">
                                         {formattedVersion}
                                     </Badge>
+                                )}
+                                {canOpenRemoteAdministration && onOpenRemoteAdministration && (
+                                    <OperatorTrustIndicator
+                                        nodeId={node.id}
+                                        enabled
+                                        version={updateStatus?.version ?? registryNode?.pilot_agent_version ?? null}
+                                        capabilities={nodeMeta?.get(node.id)?.capabilities ?? null}
+                                        onOpen={onOpenRemoteAdministration}
+                                    />
                                 )}
                                 {updateStatus?.updateStatus && (
                                     <UpdateStatusBadge

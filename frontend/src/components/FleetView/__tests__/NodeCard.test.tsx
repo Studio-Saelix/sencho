@@ -120,6 +120,26 @@ describe('NodeCard', () => {
     expect(onOpenDetails).toHaveBeenCalledWith(2);
   });
 
+  it('offers Remote administration from the node actions for a remote node:manage user', async () => {
+    const can = vi.fn((action: string) => action === 'node:manage');
+    const onOpenRemoteAdministration = vi.fn();
+    useAuthMock.mockReturnValue({ isAdmin: false, can });
+    render(<NodeCard {...baseProps(onlineNode())} onOpenRemoteAdministration={onOpenRemoteAdministration} />);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(await screen.findByText('Remote administration'));
+    expect(onOpenRemoteAdministration).toHaveBeenCalledWith(2);
+  });
+
+  it('hides Remote administration from a user lacking node:manage', async () => {
+    useAuthMock.mockReturnValue({ isAdmin: false, can: vi.fn(() => false) });
+    render(<NodeCard {...baseProps(onlineNode())} onOpenRemoteAdministration={vi.fn()} />);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    expect(await screen.findByText('Node details')).toBeInTheDocument();
+    expect(screen.queryByText('Remote administration')).not.toBeInTheDocument();
+  });
+
   it('shows Node details ahead of the manage items for a node:manage user', async () => {
     const can = vi.fn((action: string) => action === 'node:manage');
     useAuthMock.mockReturnValue({ isAdmin: false, can });

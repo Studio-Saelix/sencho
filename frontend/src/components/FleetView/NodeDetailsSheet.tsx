@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Cpu, MemoryStick, HardDrive, Globe, Monitor, Terminal, Ban, Pencil, KeyRound, Network } from 'lucide-react';
+import { Cpu, MemoryStick, HardDrive, Globe, Monitor, Terminal, Ban, Pencil, KeyRound, Network, ShieldCheck } from 'lucide-react';
 import { SystemSheet, SheetSection, type SystemSheetAction } from '@/components/ui/system-sheet';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -29,6 +29,8 @@ interface NodeDetailsSheetProps {
     onDelete?: (node: Node) => void;
     /** Runs after a cordon or uncordon; its presence is what offers the Cordon action. */
     onCordonChange?: () => void;
+    /** Opens the remote-administration trust panel; only supplied with node:manage. */
+    onOpenRemoteAdministration?: (nodeId: number) => void;
 }
 
 // A small nice-to-have translation for the most operator-relevant capability
@@ -67,6 +69,7 @@ function Field({ label, children, span }: { label: string; children: ReactNode; 
 export function NodeDetailsSheet({
     open, onOpenChange, node, registryNode, updateStatus, networkingSignal,
     canManageNode, onOpenNetworking, onEdit, onDelete, onCordonChange,
+    onOpenRemoteAdministration,
 }: NodeDetailsSheetProps) {
     const { nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
     const [capabilitiesExpanded, setCapabilitiesExpanded] = useState(false);
@@ -115,6 +118,13 @@ export function NodeDetailsSheet({
     const isLastLocal = registryNode?.type === 'local' && registryNodes.filter(n => n.type === 'local').length <= 1;
     const canDelete = Boolean(canManageNode && onDelete && registryNode && !registryNode.is_default && !isLastLocal);
     const secondaryActions: SystemSheetAction[] = [];
+    if (canManageNode && node.type === 'remote' && onOpenRemoteAdministration) {
+        secondaryActions.push({
+            label: 'Remote administration',
+            icon: ShieldCheck,
+            onClick: () => onOpenRemoteAdministration(node.id),
+        });
+    }
     if (canManageNode && onCordonChange) {
         secondaryActions.push({
             label: node.cordoned ? 'Uncordon node' : 'Cordon node',

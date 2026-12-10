@@ -11,11 +11,13 @@ import { cn, formatBytes } from '@/lib/utils';
 import { fleetSecondsToMs, getNodeCpuUsage, getNodeMemUsage, getNodeMemUsed, getNodeMemTotal, getNodeDisk, isCritical } from '@/components/FleetView/nodeUtils';
 import { ShowUsageLink } from '@/components/ui/show-usage-link';
 import { NodeDetailsSheet } from '@/components/FleetView/NodeDetailsSheet';
+import { RemoteAdministrationSheet } from '@/components/FleetView/RemoteAdministrationSheet';
 import { LocalUpdateConfirmDialog } from '@/components/FleetView/LocalUpdateConfirmDialog';
 import { ReconnectingOverlay } from '@/components/FleetView/ReconnectingOverlay';
 import { useFleetUpdateStatus } from '@/components/FleetView/hooks/useFleetUpdateStatus';
 import type { FleetNode, NodeUpdateStatus } from '@/components/FleetView/types';
 import { NodeConnectionPin } from '@/components/FleetView/NodeConnectionPin';
+import { OperatorTrustIndicator } from '@/components/FleetView/OperatorTrustIndicator';
 import { nodeConnection } from '@/components/FleetView/nodeConnection';
 import { NodeReadinessBadge } from '@/components/nodes/NodeReadinessBadge';
 import { useExperimental } from '@/hooks/useExperimental';
@@ -116,7 +118,7 @@ function nodeExceptions(node: FleetNode): NodeException[] {
   return exceptions;
 }
 
-function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen }: { node: FleetNode; mode: string | undefined; readiness: Node['readiness']; isActive: boolean; isDevImage: boolean; onOpen: () => void }) {
+function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen, trustIndicator }: { node: FleetNode; mode: string | undefined; readiness: Node['readiness']; isActive: boolean; isDevImage: boolean; onOpen: () => void; trustIndicator?: ReactNode }) {
   const tone = nodeTone(node);
   const cardOnline = node.status === 'online';
   const cardCpu = cardOnline ? getNodeCpuUsage(node) : null;
@@ -168,6 +170,7 @@ function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen }: { nod
             </Kicker>
           ) : null}
           <NodeReadinessBadge readiness={readiness} className="shrink-0" />
+          {trustIndicator}
           <NodeConnectionPin type={node.type} mode={mode} className="shrink-0" />
         </span>
       </div>
@@ -236,6 +239,7 @@ function NodeDetail({
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [remoteAdminOpen, setRemoteAdminOpen] = useState(false);
 
   const tone = nodeTone(node);
   const online = node.status === 'online';
@@ -360,6 +364,18 @@ function NodeDetail({
         node={node}
         registryNode={registryNode}
         canManageNode={canCordon}
+        onOpenRemoteAdministration={() => {
+          setDetailsOpen(false);
+          setRemoteAdminOpen(true);
+        }}
+      />
+
+      <RemoteAdministrationSheet
+        open={remoteAdminOpen}
+        onOpenChange={setRemoteAdminOpen}
+        node={node}
+        canManage={canCordon}
+        version={registryNode?.pilot_agent_version ?? null}
       />
     </div>
   );
@@ -367,8 +383,8 @@ function NodeDetail({
 
 export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: MobileFleetProps) {
   const { nodes, loading, lastSyncAt, refetch } = useMobileFleet();
-  const { activeNode, nodes: registryNodes } = useNodes();
-  const { isAdmin } = useAuth();
+  const { activeNode, nodes: registryNodes, nodeMeta } = useNodes();
+  const { isAdmin, can } = useAuth();
   const { experimental, experimentalReady } = useExperimental();
   // Bootstrap is experimental: the desktop entry and this pointer share the gate.
   const showBootstrapHint = experimentalReady && experimental;
@@ -495,6 +511,7 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
               {nodes.map(node => {
                 const nodeUpdateStatus = updateStatusByNodeId.get(node.id);
                 const registryNode = registryNodes.find(n => n.id === node.id);
+                const canManageTrust = node.type === 'remote' && can('node:manage', 'node', String(node.id));
                 return (
                   <div key={node.id} className="flex flex-col gap-2.5">
                     <NodeCard
@@ -504,6 +521,16 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
                       isActive={activeNode?.id === node.id}
                       isDevImage={Boolean(nodeUpdateStatus?.isDevImage)}
                       onOpen={() => setSelectedId(node.id)}
+                      trustIndicator={canManageTrust ? (
+                        <OperatorTrustIndicator
+                          nodeId={node.id}
+                          enabled
+                          interactive={false}
+                          version={nodeUpdateStatus?.version ?? registryNode?.pilot_agent_version ?? null}
+                          capabilities={nodeMeta?.get(node.id)?.capabilities ?? null}
+                          onOpen={() => {}}
+                        />
+                      ) : null}
                     />
                     {node.status === 'online' && nodeUpdateStatus?.devBuildUpdateAvailable && !nodeUpdateStatus.updateStatus && isAdmin && (
                       <DevBuildUpdateAction
