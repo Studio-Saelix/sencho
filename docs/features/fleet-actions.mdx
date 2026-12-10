@@ -160,7 +160,9 @@ Local plan enumeration has an eight-second Docker-daemon timeout. Real local exe
 
 Upgrade the control instance before its nodes. While a node still runs a version without the internal prune routes, the hub falls back to that node's older prune path, so fleet prune keeps working during the window.
 
-Once a proxy-mode remote runs 0.98.6 or later, pruning it needs a node token on that node's row. A stored admin API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Until the node is upgraded, the fallback still serves an older node that holds an API token, so replace that credential with a node token in **Settings → Nodes** before you upgrade the node. Pilot nodes use their tunnel credential and need no change.
+Once a proxy-mode remote runs 0.98.6 or later, pruning it needs a node token on that node's row. A stored API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`, because the internal prune route accepts only the control instance's own background call. Until the node is upgraded, the fallback still serves an older node that holds an API token when the internal route answers `404`, so replace that credential with a node token in **Settings → Nodes** before you upgrade the node. A `403` or `500` is not a missing route and is reported rather than retried on the legacy path. Pilot nodes use their tunnel credential and need no change.
+
+Upgrade the control instance before its nodes. An older hub does not know the internal route and cannot delegate your session, so a node that already runs 0.98.6 refuses its session-gated prune call with `SESSION_REQUIRED` until the hub is upgraded.
 
 ### Read post-prune outcomes
 
@@ -177,7 +179,7 @@ If a remote reports only its reclaimed total, the node shows that total without 
 | Requirement | Why it matters |
 |---|---|
 | **Configured remote nodes in Settings → Nodes** | Stop and Prune iterate the configured node list; Label stacks iterates whichever nodes you select stacks on. Stop and Label stacks report an unreachable node without blocking other nodes. Prune excludes it from the reviewed plan and rejects execution if its reachability later changes. |
-| **A node token on every proxy-mode remote you prune once it runs 0.98.6 or later** | On a proxy-mode remote at 0.98.6 or later, fleet pruning runs as the control instance's own background call, so the node row must hold a node token. A stored admin API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`. Replace it with a node token in **Settings → Nodes** before upgrading that node; until then, the fallback still serves an older node that holds an API token and fleet prune keeps working. Pilot nodes use their tunnel credential and need no change. |
+| **A node token on every proxy-mode remote you prune once it runs 0.98.6 or later** | On a proxy-mode remote at 0.98.6 or later, fleet pruning runs as the control instance's own background call, so the node row must hold a node token. A stored API token is refused from that version on with `403 HUB_BACKGROUND_REQUIRED`. Replace it with a node token in **Settings → Nodes** before upgrading that node; until then, the fallback still serves an older node that holds an API token when the internal route answers `404`, and fleet prune keeps working. A `403` or `500` is reported rather than retried on the legacy path. Pilot nodes use their tunnel credential and need no change. |
 | **Labels you intend to target** | Stop stacks by label and its autocomplete depend on stack labels existing on at least one node; Label stacks depends on at least one stack label existing anywhere in the fleet. See [Stack Labels](/features/stack-labels) for the authoring flow. |
 
 ## Behaviour and lifecycle

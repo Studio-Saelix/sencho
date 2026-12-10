@@ -1,13 +1,28 @@
 ---
 title: "Operator administration of remote nodes"
-description: "How a hub administrator acts as themselves on a Pilot or proxy node, and how each node confirms the hub key."
+description: "How a hub administrator acts as themselves on a Pilot or proxy node, what each node accepts, and which surfaces stay local."
 ---
 
 Sencho lets a signed-in hub administrator act on a remote node as themselves, with the role their hub account actually has. The hub signs a short-lived assertion for each request, and the node verifies it against a hub key it has already pinned. The node credential alone never becomes a person.
 
+## The state model
+
+A remote node is in one of these states for operator administration. The same rules apply to a Proxy and a Pilot, except where a Pilot has no local UI.
+
+| State | What it means |
+|---|---|
+| **Refused** | The node does not advertise `operator-sessions-v1`. The hub refuses the session-gated admin routes before forwarding, with `403 NODE_UPGRADE_REQUIRED` and the upgrade path. Stack and fleet reads keep working, and a proxy node's own UI works. A Pilot has no UI, so upgrading is its only path. |
+| **Administered** | The node advertises `operator-sessions-v1` and `operator-assertion-v1`, and it has pinned this hub's operator key. It accepts a hub operator through a signed assertion, within that operator's hub role. A capable Pilot accepts operational settings, diagnostics and maintenance. |
+| **Local-only** | On every node, including a capable one, these surfaces belong to the instance and are refused to a hub operator: user management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation. A proxy node's own UI performs them; a Pilot cannot, because it has no local session. |
+| **Unpinned proxy node** | The node advertises `operator-sessions-v1` but not `operator-assertion-v1`. The hub does not mint, and the node returns its ordinary `SESSION_REQUIRED`. Pin the hub key on the node to move it to **Administered**. |
+
+The hub probe is cached for three minutes, so a node that was just upgraded can still be refused until the cache expires; the node's connection test, or a Fleet refresh after its update completes, clears it.
+
 ## Pilot nodes
 
-A Pilot receives the hub public key in its enrollment payload, before its first connection, so there is no local step. The agent verifies the keyring over the authenticated tunnel and verifies a fresh handshake proof from the hub on every connect.
+A Pilot receives the hub public key in its enrollment payload, before its first connection, so there is no local pin step. The agent verifies the keyring over the authenticated tunnel and verifies a fresh handshake proof from the hub on every connect.
+
+Once pinned, a capable Pilot accepts hub operator administration for operational settings, diagnostics and maintenance. It does not accept the local-only surfaces above: user management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation need a user signed in on the node, and a Pilot has no local users or UI.
 
 If a Pilot reports a different installation identity, the hub records it as pending and **stops minting** for that node. A reconnect cannot rebind it. Review the pending value and confirm it on the hub:
 
@@ -39,7 +54,7 @@ A proxy node has no tunnel, so two confirmations are needed.
    }
    ```
 
-   The request needs a user session on the proxy node itself. A hub operator cannot install a key it chose.
+   The request needs a user session on the proxy node itself. A hub operator cannot install a key it chose. There is no UI for this call. Until it is made, the node advertises `operator-sessions-v1` without `operator-assertion-v1`, the hub does not mint, and administration from the hub answers the node's ordinary `SESSION_REQUIRED`. That generic refusal does not name the missing pin.
 
 2. **Bind the node's installation identity.** Registration reads it from the node's `/api/meta`. If the node was offline then, or it reports a changed value, use `POST /api/nodes/{id}/operator-identity/refresh` on the hub, then confirm the pending value as above.
 
@@ -49,5 +64,4 @@ A proxy node has no tunnel, so two confirmations are needed.
 - A node advertises operator assertions only after it has a pinned hub key. Before the pin the hub does not mint, so session-gated administration answers with the node's ordinary session refusal instead of a stream of `OPERATOR_KEY_NOT_PINNED` errors. Confirm the key as above.
 - A changed installation identity stops minting until an operator confirms the recorded value.
 - A retried mutating request that reuses its `Idempotency-Key` returns the first outcome for ten minutes. The store is in process, so a retry after a node restart is a new operation.
-
-Key rollover and revocation are not part of this release. Rotating the hub key would leave the old key trusted, so no rollover endpoint is exposed until a retirement window is enforced on the node.
+- Hub operator key rollover and revocation are not part of this release. Rotating the hub key would leave the old key trusted, so no rollover endpoint is exposed until a retirement window is enforced on the node. The supported **Rotate signing secret** action rotates the instance signing secret, not this key. A hub rebuilt into a fresh data directory has a new operator key: a proxy node must pin it again, and a Pilot must re-enroll to receive it.
