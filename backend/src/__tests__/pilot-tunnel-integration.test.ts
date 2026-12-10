@@ -26,6 +26,7 @@ import { decodeJsonFrame, type JsonFrame, PROTOCOL_VERSION } from '../pilot/prot
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { mintOperatorAssertion } from '../services/operatorAssertion/mint';
 import { forwardedUrlFor } from '../services/operatorAssertion/binding';
+import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 
 let tmpDir: string;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
@@ -109,7 +110,7 @@ function mintEnrollToken(): string {
  * Open a real ws client to the test server's pilot tunnel endpoint and
  * return a reader that surfaces decoded JSON frames in arrival order.
  */
-async function openTunnel(token: string): Promise<{
+async function openTunnel(token: string, extraHeaders: Record<string, string> = {}): Promise<{
     ws: WebSocket;
     nextJsonFrame: () => Promise<JsonFrame>;
     closed: Promise<void>;
@@ -118,6 +119,7 @@ async function openTunnel(token: string): Promise<{
         headers: {
             Authorization: `Bearer ${token}`,
             'x-sencho-agent-version': 'integration-test/1.0',
+            ...extraHeaders,
         },
     });
 
@@ -180,6 +182,57 @@ describe('pilot tunnel handshake (in-process integration)', () => {
         // time we have the enroll_ack frame the registration has landed.
         expect(PilotTunnelManager.getInstance().hasActiveTunnel(nodeId)).toBe(true);
 
+        tunnel.ws.close();
+        await tunnel.closed;
+    }, 10_000);
+
+    it('does not send an unverifiable handshake to an unpinned agent on a non-confidential tunnel', async () => {
+        const enrollToken = mintEnrollToken();
+        const tunnel = await openTunnel(enrollToken, {
+            'x-sencho-supports-operator-assertion': '1',
+        });
+
+        await tunnel.nextJsonFrame(); // hello
+        await tunnel.nextJsonFrame(); // enroll_ack
+        const keyring = await tunnel.nextJsonFrame();
+        expect(keyring.t).toBe('ctrl');
+        if (keyring.t !== 'ctrl') throw new Error('narrowing');
+        expect(keyring.op).toBe('operator_keyring');
+
+        // The agent has no pin, so a proof would fail with unknown_key and the
+        // real agent would close the tunnel. Nothing must arrive here.
+        const surprise = Promise.race([
+            tunnel.nextJsonFrame(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+        ]);
+        await expect(surprise).resolves.toBeNull();
+
+        // The node stays reachable and simply advertises no assertion
+        // capability; it is not driven offline.
+        await vi.waitFor(
+            () => expect(PilotTunnelManager.getInstance().hasActiveTunnel(nodeId)).toBe(true),
+            { timeout: 2000 },
+        );
+        tunnel.ws.close();
+        await tunnel.closed;
+    }, 10_000);
+
+    it('sends the hub handshake proof to an agent that already pins the active key', async () => {
+        const enrollToken = mintEnrollToken();
+        const activeKid = HubOperatorKeyService.getInstance().getActiveKeyId();
+        const tunnel = await openTunnel(enrollToken, {
+            'x-sencho-supports-operator-assertion': '1',
+            'x-sencho-keyring-kids': activeKid,
+        });
+
+        await tunnel.nextJsonFrame(); // hello
+        await tunnel.nextJsonFrame(); // enroll_ack
+        const proof = await tunnel.nextJsonFrame();
+        expect(proof.t).toBe('ctrl');
+        if (proof.t !== 'ctrl') throw new Error('narrowing');
+        // A keyring is skipped because the node already reports the active key.
+        expect(proof.op).toBe('operator_handshake');
+        expect(proof.payload?.kid).toBe(activeKid);
         tunnel.ws.close();
         await tunnel.closed;
     }, 10_000);
