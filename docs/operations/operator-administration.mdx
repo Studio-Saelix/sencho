@@ -236,6 +236,16 @@ An existing Pilot with no pin does not need a fresh enrollment. Its tunnel crede
 
 Re-enrollment is for a credential change, not for a pin. If only the pin is missing, use this block. Re-enrollment replaces the tunnel credential and does not clear a wrong pin from `keyring.json`.
 
+### Fallback: verified TLS and first-use install
+
+If you cannot read the hub key from an authentic hub-side source, use verified TLS on the tunnel instead. Change the existing Pilot's `SENCHO_PRIMARY_URL` from `http://` to `https://` (the agent dials `wss://`), keep the existing `pilot.jwt`, and recreate the container. When the tunnel credential is current, no new enrollment token, node row or installation identity is needed. The keyring installs on the first confidential connection, the hub sends a handshake the agent can verify, and the node can move to `pinned` once its installation identity is bound.
+
+For a private CA, mount the CA bundle into the agent and set `SENCHO_PILOT_CA_FILE`. Obtain the bundle from the hub host, for example the file named by `SENCHO_TLS_CA_FILE` on a hub with native TLS, or from a TLS session whose certificate you verified. Do not copy it from a plain HTTP page. A substituted CA lets the agent trust a different server, and the on-path attacker who can rewrite the page can also rewrite the bundle.
+
+If a TLS-terminating proxy sits in front of the hub, the hub trusts the forwarded `https` scheme only from a peer listed in `SENCHO_TRUSTED_PROXY_CIDRS`. A proxy peer outside that list is treated as plain: the agent may have TLS to the proxy, but the hub sees an ordinary HTTP request, refuses the first-use keyring, sends no handshake proof, and the node stays connected and unadministrable. Add the proxy address or network to `SENCHO_TRUSTED_PROXY_CIDRS` and restart the hub before relying on first use. See [Reverse proxy setup](/getting-started/configuration#reverse-proxy-setup).
+
+On the confidential transport the agent logs the same install line as step 4. Compare it with the hub value from step 1, then check the node state as in step 6. This path also makes the tunnel confidential, so it is the higher-assurance choice when you can expose the hub over TLS, even temporarily.
+
 ### Recover from a wrong, foreign or retired pin
 
 A pin that names the wrong key, another hub's key or a retired key cannot be repaired remotely. The hub has no anchor to re-pin the node, and re-enrollment does not clear the keyring: a fresh token replaces the tunnel credential and leaves the stored pin in place. The only local repair path is the keyring command inside the agent container, over the container exec boundary. It opens no port, adds no local user and starts no listener, and the agent already mounts the Docker socket, so it adds no privilege.
@@ -257,6 +267,8 @@ docker exec sencho-agent node dist/cli/operatorKeyring.js remove-instance 111111
 Compare the `show` output with the authentic hub-side value from `node dist/cli/operatorKey.js show` on the hub host. A pin whose `hubInstanceId` is not your hub, or whose fingerprint does not appear in the hub's key list, is the one to remove.
 
 If the pin came from the `SENCHO_HUB_OPERATOR_*` environment of the agent compose, the remove command prints a `WARNING` that names the variable still supplying it. Remove that variable from the compose environment as well. Otherwise the next container recreate silently re-installs the pin and the repair appears to undo itself.
+
+Retirement is terminal. Removing a pin does not retire or un-retire another pin, and a key the hub has retired is not made usable again by reinstalling it. The next authenticated connect delivers the retirement proof again.
 
 Removal is fail-closed and never a fallback. A removed pin cannot verify a handshake or an assertion, and the node does not try another key in its place. If no trusted pin remains, the node stays reachable and unadministrable until you pin a key from an authentic hub-side value, as in the steps above. Removing the last trusted pin is therefore a deliberate outage of operator administration, not a way to make the node trust the hub that happens to be connected.
 
@@ -413,7 +425,7 @@ A key-store-only restore is a fleet trust event, not a silent repair. Both the a
 - **The assertion and idempotency stores are in process on the node.** A restart clears the replay window, so a retry with the same `Idempotency-Key` is a new operation, and the signature, lifetime and request-binding checks still apply. Do not rely on the idempotency key across a node restart.
 - **Administrative reads are audited on the node with bounded retention.** The node's own audit log records the hub operator and the path, and follows that node's Data Retention setting. The hub records the mutating request and a correlation id, not a copy of the node's read rows.
 - **Demotion or removal stops new assertions, but not one already minted.** A minted assertion keeps the role it carries until its 60 second lifetime ends. There is no revocation call that shortens that bound, so treat a role change as effective within it.
-- **A plain tunnel protects operator authority, not confidentiality.** The pin stops an on-path attacker from turning a machine credential into a person. It does not hide the tunnel credential or the traffic from a passive attacker.
+- **A plain tunnel protects operator authority, not confidentiality.** The pin stops an on-path attacker from turning a machine credential into a person. It does not hide the long-lived tunnel credential (365 days by default) or the traffic from a passive attacker.
 - **A key the node never pinned, or one the hub retired, never falls back.** The node refuses the assertion with `403 OPERATOR_KEY_NOT_PINNED` or, after the retirement grace, `403 OPERATOR_KEY_RETIRED`. Neither refusal tries another key in place.
 
 ## Requirements and refusals
