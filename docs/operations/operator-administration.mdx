@@ -42,11 +42,50 @@ A signing-secret rotation requested with a remote node selected is refused with 
 
 ## What a hub operator may do
 
-On an **Administered** node, the node applies the same permission checks to the hub operator that it applies to a local user:
+On an **Administered** node, the node applies the same role and scoped-permission checks to the hub operator that it applies to a local user. The assertion carries the hub account's role and any node-scoped grant on that node; it never adds a permission the account does not hold. The node answers the same named refusal a local user would receive.
 
-- **Operational node-scoped settings** need `node:manage` on the node. Instance-scoped settings need `system:settings`.
-- **Diagnostics and maintenance mutations** are admin-only, so they need the Admin role.
-- **Stack and fleet reads** keep working on every node, whatever its state.
+| Surface | Permission on the node | Who may write | Refusal when the role lacks it |
+|---|---|---|---|
+| Node-scoped operational settings | `node:manage` | Admin, or Node Admin including a Node Admin grant scoped to that node | `403 PERMISSION_DENIED` |
+| Instance-scoped settings | `system:settings` | Admin only | `403 PERMISSION_DENIED` |
+| Maintenance mutations | Admin role | Admin only | `403 ADMIN_REQUIRED` |
+| Authentication-changing settings | `system:settings` and a local session | A user signed in on the node itself | `403 LOCAL_SESSION_REQUIRED`, including for an Admin hub operator |
+| Diagnostics | Admin role, through a person session | Admin only | `403 ADMIN_REQUIRED` |
+| Stack and fleet reads | The matching read permission | Every role with that permission | `403 PERMISSION_DENIED` |
+
+Diagnostics and the environment report are reads, but the node requires a person session and the Admin role for them, so a Node Admin, Deployer, Viewer or Auditor is refused `403 ADMIN_REQUIRED`.
+
+### Settings sections and their permission
+
+The node-scoped sections an operator with `node:manage` may write are:
+
+- **Host Alerts**: `host_cpu_limit`, `host_ram_limit`, `host_disk_limit`, `host_alerts_enabled` and `host_alert_suppression_mins`.
+- **Container Alerts**: `global_crash`.
+- **Docker & Storage**: `docker_janitor_gb` and `prune_on_update`.
+- **Stacks** deploy guardrails: `health_gate_enabled`, `health_gate_window_seconds`, `env_block_deploy_on_missing_required`, `auto_create_missing_external_networks`, `recovery_retention_days` and `recovery_max_generations`.
+- **App Store**: `template_registry_url`.
+- **Channels** delivery retries: `notification_dispatch_retries`.
+
+The instance-scoped keys below need `system:settings`, so a Node Admin, Deployer, Viewer or Auditor is refused `403 PERMISSION_DENIED` even when the write reaches a capable node:
+
+- **Data Retention**: `metrics_retention_hours`, `log_retention_days`, `audit_retention_days`, `scan_history_per_image_limit` and `prune_orphaned_scans`.
+- **Fleet**: `mesh_auto_recreate` and `snapshot_documentation`.
+- **Developer Diagnostics**: `developer_mode`.
+- **GitOps** drift and history: `gitops_artifact_retry_interval_mins` and `gitops_history_retention_days`.
+- **Image update checks** sidebar indicator: `image_update_sidebar_indicators`.
+- **Session refresh**: `session_sliding_refresh`. This one also needs a user signed in on the node, so a hub operator is refused `403 LOCAL_SESSION_REQUIRED` after the role check passes.
+
+### Maintenance mutations
+
+These Docker storage and rollback mutations are admin-only on the node. A Node Admin, Deployer, Viewer or Auditor is refused `403 ADMIN_REQUIRED`, whatever the node's state:
+
+- `POST /api/system/prune/orphans` and `POST /api/system/prune/system`.
+- `POST /api/system/images/delete`.
+- `POST /api/system/volumes/delete`.
+- `POST /api/system/networks/delete` and `POST /api/system/networks` (create).
+- `POST /api/system/rollback/generations/{id}/release`.
+
+The refusals above are role refusals. A credential that is not a person session, or a Full Admin API token without the node-administration grant, is refused earlier with `403 SESSION_REQUIRED`. A node below the supporting version answers `403 NODE_UPGRADE_REQUIRED` before the hop, an unpinned or unbound node answers `403 SESSION_REQUIRED`, and a plain-HTTP network proxy hop answers `403 OPERATOR_ASSERTION_TLS_REQUIRED`.
 
 The **Local-only** surfaces above are refused even to an Admin hub operator. They need a user signed in on the node itself: a proxy node's own UI performs them, and a Pilot has no local session with which to do them.
 
@@ -81,7 +120,7 @@ A person session, or a Full Admin API token an administrator has enabled for nod
 - downloading a file from a point, because a backup download is exfiltration reach for a long-lived token;
 - every security policy write: the scan policies, suppressions, misconfiguration acknowledgements and the deploy-gate toggles.
 
-A token can still read recovery metadata and browse a point's paths. Browse returns names, sizes and paths, not file contents, so it remains a read under the existing permission. The same token cannot download a point file and cannot restore one; a Full Admin token is refused at the hub before the hop with `403 SESSION_REQUIRED`, and the node refuses a direct call with the same code. A narrower token is refused by its existing scope check. The read-only overwrite preview also stays on the existing permission, because it writes nothing.
+A token can still read recovery metadata and browse a point's paths. Browse returns names, sizes and paths, not file contents, so it remains a read under the existing permission. The same token cannot download a point file and cannot restore one. A Full Admin token without the node-administration grant is refused at the hub before the hop with `403 SESSION_REQUIRED`, and the node refuses a direct call with the same code. Only enabling the grant on that token lets it use these routes, and only on a node that advertises `operator-assertion-v2`. A narrower token is refused by its existing scope check. The read-only overwrite preview also stays on the existing permission, because it writes nothing.
 
 A node below 0.98.7 does not enforce this boundary. A session-gated recovery or security route aimed at it is refused before the hop with `403 NODE_UPGRADE_REQUIRED`; upgrade the node, or use its own UI when it has one. A Pilot has no own UI, so upgrading is its only path.
 
