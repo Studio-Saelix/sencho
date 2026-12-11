@@ -82,6 +82,28 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('PilotReenrollmentSheet', () => {
+    it.each([
+        'Waiting for reconnect', 'Current credential', 'Older credential', 'Failed', 'Offline', 'Not a Pilot',
+        'Not started', 'Migration started', 'New credential sent', 'Credential confirmed',
+    ])('keeps the "%s" badge label on one line', async (label) => {
+        mockedFetch.mockResolvedValue(jsonResponse(200, [
+            ...rows.map((row, index) => ({
+                ...row,
+                migration: { state: ['not_started', 'armed', 'verified', 'accepted'][index] },
+            })),
+            { ...rows[0], nodeId: 5, name: 'failed-edge', credential: reading({ state: 'failed' }), migration: { state: 'failed' } },
+            { ...rows[0], nodeId: 6, name: 'offline-edge', credential: reading({ state: 'offline' }) },
+        ]));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('waiting-edge');
+
+        // jsdom has no layout engine; assert the no-wrap contract here and
+        // verify text/border geometry in a browser against the production CSS.
+        for (const badge of screen.getAllByText(label)) {
+            expect(badge).toHaveClass('whitespace-nowrap');
+        }
+    });
+
     it('lists every node, including offline and ineligible, with credential state, generation, last seen and agent version', async () => {
         render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
         await waitFor(() => expect(screen.getByText('legacy-edge')).toBeInTheDocument());

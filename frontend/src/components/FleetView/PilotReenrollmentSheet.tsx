@@ -394,7 +394,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                                         </div>
                                                     </TableCell>
                                                     <TableCell>
-                                                        <Badge variant={STATE_TONE[row.credential.state]} size="compact">
+                                                        <Badge variant={STATE_TONE[row.credential.state]} size="compact" className="whitespace-nowrap">
                                                             {STATE_LABELS[row.credential.state]}
                                                         </Badge>
                                                         {detail && <div className="text-xs text-muted-foreground mt-1">{detail}</div>}
@@ -410,7 +410,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                                         )}
                                                     </TableCell>
                                                     <TableCell>
-                                                        <Badge variant={MIGRATION_TONE[migrationState]} size="compact">
+                                                        <Badge variant={MIGRATION_TONE[migrationState]} size="compact" className="whitespace-nowrap">
                                                             {MIGRATION_LABEL[migrationState]}
                                                         </Badge>
                                                         {migrationState === 'armed' && row.migration?.expiresAt && (
