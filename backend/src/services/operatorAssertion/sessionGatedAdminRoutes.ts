@@ -2,8 +2,8 @@
  * The literal administrative route table.
  *
  * This is the one source of truth for which node routes require a signed-in
- * person session. The hub's refusal and mint gates read it, and the node guard
- * is tested against it in
+ * person session, and which credential may use a gated route. The hub's refusal
+ * and mint gates read it, and the node guard is tested against it in
  * `backend/src/__tests__/operator-session-route-coverage.test.ts`.
  *
  * Paths are post-`/api` strip, as the remote proxy sees them. A `:name` segment
@@ -11,9 +11,13 @@
  * segments and a trailing slash are normalised before matching, because an
  * upstream proxy or a browser may resolve them before the request arrives.
  *
- * A gated entry is refused to a machine credential, an API token, a background
- * caller and a relayed call. A `local-user-session` entry is additionally
- * refused to a hub operator: it belongs to the instance itself.
+ * A gated entry is refused to a machine credential, a background caller and a
+ * relayed call. Its `credential` is explicit: `person-only` refuses every API
+ * token, grant or no grant; `person-or-granted-token` accepts a Full Admin token
+ * an administrator has explicitly enabled for node administration. There is no
+ * default, so a new entry has to state which side it is on. A
+ * `local-user-session` entry is additionally refused to a hub operator: it
+ * belongs to the instance itself.
  *
  * The table also records the deliberate non-gated recovery decisions, so a
  * later change to one of them has to edit this table rather than quietly widen
@@ -25,37 +29,54 @@ export type AdminRouteGuard = 'user-session' | 'local-user-session';
 
 export type AdminRouteDecision = 'gated' | 'existing-permission';
 
-export interface AdminRouteEntry {
+/**
+ * Which credential a gated route accepts.
+ *
+ * `person-only` is the fail-closed side: a signed-in person session is the only
+ * credential, and an API token with the node-administration grant is refused.
+ * `person-or-granted-token` is the settings, maintenance and diagnostics side:
+ * either a person session or a granted Full Admin token may use it.
+ */
+export type AdminRouteCredential = 'person-only' | 'person-or-granted-token';
+
+interface AdminRouteBase {
   /** Method the route is mounted with. `HEAD` is matched as `GET`. */
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   /** Post-`/api` path pattern. */
   path: string;
-  decision: AdminRouteDecision;
-  /** Present only for a gated entry. */
-  guard?: AdminRouteGuard;
   /** Why the route is in the table, in one plain sentence. */
   note: string;
 }
+
+export interface ExistingPermissionAdminRouteEntry extends AdminRouteBase {
+  decision: 'existing-permission';
+  guard?: undefined;
+  credential?: undefined;
+}
+
+export interface GatedAdminRouteEntry extends AdminRouteBase {
+  decision: 'gated';
+  guard: AdminRouteGuard;
+  credential: AdminRouteCredential;
+}
+
+export type AdminRouteEntry = ExistingPermissionAdminRouteEntry | GatedAdminRouteEntry;
 
 /**
  * Every route whose authority is a person session, plus the recovery routes
  * that deliberately keep the existing permission check.
  *
- * Existing `operatorSessionRoutes` set:
- *   - settings writes
- *   - every users route, including reads (local session)
- *   - maintenance mutations
- *   - diagnostics and the environment report
+ * Settings, maintenance and diagnostics are `person-or-granted-token`: the
+ * grant was built for them.
  *
- * Destructive subset added in 0.98.7, all gated:
+ * Destructive recovery and security writes are `person-only`, grant or no
+ * grant:
  *   - recovery repository writes and repository checks
- *   - recovery restore, path restore and overwrite
- *   - recovery point deletion through retention execution
- *   - recovery point creation and verification evidence that consumes
- *     repository space
+ *   - retention settings and retention execution
+ *   - recovery point creation, restore, path restore, overwrite and download
  *   - recovery intent resolution, operation cancellation and lock release
- *   - backup download, which is exfiltration reach for a long-lived token
- *   - security policy writes outside recovery
+ *   - every security policy write, including the scanner install and update
+ *     routes
  *
  * Deliberately not gated:
  *   - the read-only overwrite preview
@@ -64,46 +85,46 @@ export interface AdminRouteEntry {
  */
 export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   // --- Operational settings -------------------------------------------------
-  { method: 'POST', path: '/settings', decision: 'gated', guard: 'user-session', note: 'Operational settings write.' },
-  { method: 'PATCH', path: '/settings', decision: 'gated', guard: 'user-session', note: 'Bulk operational settings write.' },
+  { method: 'POST', path: '/settings', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Operational settings write.' },
+  { method: 'PATCH', path: '/settings', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Bulk operational settings write.' },
 
   // --- User management (instance-local) -------------------------------------
-  { method: 'GET', path: '/users', decision: 'gated', guard: 'local-user-session', note: 'Lists local accounts.' },
-  { method: 'POST', path: '/users', decision: 'gated', guard: 'local-user-session', note: 'Creates a local account.' },
-  { method: 'PUT', path: '/users/:id', decision: 'gated', guard: 'local-user-session', note: 'Changes a local account.' },
-  { method: 'DELETE', path: '/users/:id', decision: 'gated', guard: 'local-user-session', note: 'Deletes a local account.' },
-  { method: 'POST', path: '/users/:id/mfa/reset', decision: 'gated', guard: 'local-user-session', note: 'Resets a local account second factor.' },
-  { method: 'GET', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', note: 'Reads local role assignments.' },
-  { method: 'POST', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', note: 'Grants a local role assignment.' },
-  { method: 'DELETE', path: '/users/:id/roles/:assignId', decision: 'gated', guard: 'local-user-session', note: 'Revokes a local role assignment.' },
+  { method: 'GET', path: '/users', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Lists local accounts.' },
+  { method: 'POST', path: '/users', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Creates a local account.' },
+  { method: 'PUT', path: '/users/:id', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Changes a local account.' },
+  { method: 'DELETE', path: '/users/:id', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Deletes a local account.' },
+  { method: 'POST', path: '/users/:id/mfa/reset', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Resets a local account second factor.' },
+  { method: 'GET', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Reads local role assignments.' },
+  { method: 'POST', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Grants a local role assignment.' },
+  { method: 'DELETE', path: '/users/:id/roles/:assignId', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Revokes a local role assignment.' },
 
   // --- Maintenance mutations ------------------------------------------------
-  { method: 'POST', path: '/system/prune/orphans', decision: 'gated', guard: 'user-session', note: 'Prunes orphaned resources.' },
-  { method: 'POST', path: '/system/prune/system', decision: 'gated', guard: 'user-session', note: 'Prunes the system image store.' },
-  { method: 'POST', path: '/system/images/delete', decision: 'gated', guard: 'user-session', note: 'Deletes an image.' },
-  { method: 'POST', path: '/system/rollback/generations/:id/release', decision: 'gated', guard: 'user-session', note: 'Releases a rollback generation.' },
-  { method: 'POST', path: '/system/volumes/delete', decision: 'gated', guard: 'user-session', note: 'Deletes a volume.' },
-  { method: 'POST', path: '/system/networks/delete', decision: 'gated', guard: 'user-session', note: 'Deletes a network.' },
-  { method: 'POST', path: '/system/networks', decision: 'gated', guard: 'user-session', note: 'Creates a network.' },
+  { method: 'POST', path: '/system/prune/orphans', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Prunes orphaned resources.' },
+  { method: 'POST', path: '/system/prune/system', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Prunes the system image store.' },
+  { method: 'POST', path: '/system/images/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Deletes an image.' },
+  { method: 'POST', path: '/system/rollback/generations/:id/release', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Releases a rollback generation.' },
+  { method: 'POST', path: '/system/volumes/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Deletes a volume.' },
+  { method: 'POST', path: '/system/networks/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Deletes a network.' },
+  { method: 'POST', path: '/system/networks', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Creates a network.' },
 
   // --- Diagnostics ----------------------------------------------------------
-  { method: 'GET', path: '/diagnostics', decision: 'gated', guard: 'user-session', note: 'Reads node diagnostics.' },
-  { method: 'GET', path: '/diagnostics/environment', decision: 'gated', guard: 'user-session', note: 'Reads the node environment report.' },
+  { method: 'GET', path: '/diagnostics', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Reads node diagnostics.' },
+  { method: 'GET', path: '/diagnostics/environment', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Reads the node environment report.' },
 
-  // --- Recovery: gated writes and exfiltration-reach reads ------------------
-  { method: 'POST', path: '/recovery/repository', decision: 'gated', guard: 'user-session', note: 'Provisioning or replacing the recovery repository is a repository write.' },
-  { method: 'POST', path: '/recovery/repository/check', decision: 'gated', guard: 'user-session', note: 'A repository-wide check is a repository write and takes the repository lock.' },
-  { method: 'PUT', path: '/recovery/settings', decision: 'gated', guard: 'user-session', note: 'Retention settings decide which points are deleted, so this is gated as a repository write.' },
-  { method: 'POST', path: '/recovery/retention/execute', decision: 'gated', guard: 'user-session', note: 'A retention run deletes points, so a token must not start one.' },
-  { method: 'POST', path: '/recovery/storage/points', decision: 'gated', guard: 'user-session', note: 'Creating a point consumes repository space.' },
-  { method: 'POST', path: '/recovery/storage/roots/points', decision: 'gated', guard: 'user-session', note: 'Creating a directory point consumes repository space.' },
-  { method: 'POST', path: '/recovery/points/:pointId/restore', decision: 'gated', guard: 'user-session', note: 'Restoring a point is destructive to the target data.' },
-  { method: 'POST', path: '/recovery/points/:pointId/restore/path', decision: 'gated', guard: 'user-session', note: 'Restoring one path is the same destructive restore authority.' },
-  { method: 'GET', path: '/recovery/points/:pointId/download', decision: 'gated', guard: 'user-session', note: 'A backup download is exfiltration reach for a long-lived token even though it is a read.' },
-  { method: 'POST', path: '/recovery/points/:pointId/overwrite', decision: 'gated', guard: 'user-session', note: 'An overwrite replaces the live volume or directory.' },
-  { method: 'POST', path: '/recovery/restores/:intentId/resolve', decision: 'gated', guard: 'user-session', note: 'Resolving an overwrite completes or rolls back the overwrite.' },
-  { method: 'POST', path: '/recovery/operations/:id/cancel', decision: 'gated', guard: 'user-session', note: 'A token must not start or stop a restore.' },
-  { method: 'POST', path: '/recovery/locks/release', decision: 'gated', guard: 'user-session', note: 'Releasing a stale volume lock reopens review of a possibly half-written restore.' },
+  // --- Recovery: person-only destructive writes and exfiltration-reach reads -
+  { method: 'POST', path: '/recovery/repository', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Provisioning or replacing the recovery repository is a repository write.' },
+  { method: 'POST', path: '/recovery/repository/check', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A repository-wide check is a repository write and takes the repository lock.' },
+  { method: 'PUT', path: '/recovery/settings', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Retention settings decide which points are deleted, so this is gated as a repository write.' },
+  { method: 'POST', path: '/recovery/retention/execute', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A retention run deletes points, so a token must not start one.' },
+  { method: 'POST', path: '/recovery/storage/points', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Creating a point consumes repository space.' },
+  { method: 'POST', path: '/recovery/storage/roots/points', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Creating a directory point consumes repository space.' },
+  { method: 'POST', path: '/recovery/points/:pointId/restore', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Restoring a point is destructive to the target data.' },
+  { method: 'POST', path: '/recovery/points/:pointId/restore/path', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Restoring one path is the same destructive restore authority.' },
+  { method: 'GET', path: '/recovery/points/:pointId/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A backup download is exfiltration reach for a long-lived token even though it is a read.' },
+  { method: 'POST', path: '/recovery/points/:pointId/overwrite', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'An overwrite replaces the live volume or directory.' },
+  { method: 'POST', path: '/recovery/restores/:intentId/resolve', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Resolving an overwrite completes or rolls back the overwrite.' },
+  { method: 'POST', path: '/recovery/operations/:id/cancel', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A token must not start or stop a restore.' },
+  { method: 'POST', path: '/recovery/locks/release', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Releasing a stale volume lock reopens review of a possibly half-written restore.' },
 
   // --- Recovery: deliberately left on the existing permission --------------
   { method: 'GET', path: '/recovery/node', decision: 'existing-permission', note: 'Node recovery metadata read.' },
@@ -118,21 +139,24 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'POST', path: '/recovery/points/:pointId/overwrite/preview', decision: 'existing-permission', note: 'The overwrite preview is read-only: no row, no Docker mutation and no writing helper, so it stays on the existing permission.' },
   { method: 'GET', path: '/recovery/operations/:id', decision: 'existing-permission', note: 'Operation status read.' },
 
-  // --- Security policy writes outside recovery -----------------------------
-  { method: 'PUT', path: '/security/trivy-auto-update', decision: 'gated', guard: 'user-session', note: 'Changes the scanner update policy.' },
-  { method: 'PUT', path: '/security/cve-intel-enabled', decision: 'gated', guard: 'user-session', note: 'Changes outbound vulnerability intelligence policy.' },
-  { method: 'PUT', path: '/security/deploy-block-honor-suppressions', decision: 'gated', guard: 'user-session', note: 'Changes whether accepted findings may stop blocking a deploy.' },
-  { method: 'PUT', path: '/security/evidence-policy', decision: 'gated', guard: 'user-session', note: 'Changes what the pre-deploy gate may do when evidence is missing.' },
-  { method: 'PUT', path: '/security/pre-deploy-scan-advisory', decision: 'gated', guard: 'user-session', note: 'Changes the pre-deploy security advisory policy.' },
-  { method: 'POST', path: '/security/policies', decision: 'gated', guard: 'user-session', note: 'Creates a scan policy.' },
-  { method: 'PUT', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', note: 'Changes a scan policy.' },
-  { method: 'DELETE', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', note: 'Deletes a scan policy.' },
-  { method: 'POST', path: '/security/suppressions', decision: 'gated', guard: 'user-session', note: 'Accepts a vulnerability risk.' },
-  { method: 'PUT', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', note: 'Changes a vulnerability risk acceptance.' },
-  { method: 'DELETE', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', note: 'Withdraws a vulnerability risk acceptance.' },
-  { method: 'POST', path: '/security/misconfig-acks', decision: 'gated', guard: 'user-session', note: 'Acknowledges a misconfiguration finding.' },
-  { method: 'PUT', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', note: 'Changes a misconfiguration acknowledgement.' },
-  { method: 'DELETE', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', note: 'Withdraws a misconfiguration acknowledgement.' },
+  // --- Security policy writes outside recovery, all person-only --------------
+  { method: 'PUT', path: '/security/trivy-auto-update', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes the scanner update policy.' },
+  { method: 'PUT', path: '/security/cve-intel-enabled', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes outbound vulnerability intelligence policy.' },
+  { method: 'PUT', path: '/security/deploy-block-honor-suppressions', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes whether accepted findings may stop blocking a deploy.' },
+  { method: 'PUT', path: '/security/evidence-policy', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes what the pre-deploy gate may do when evidence is missing.' },
+  { method: 'PUT', path: '/security/pre-deploy-scan-advisory', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes the pre-deploy security advisory policy.' },
+  { method: 'POST', path: '/security/policies', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Creates a scan policy.' },
+  { method: 'PUT', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes a scan policy.' },
+  { method: 'DELETE', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Deletes a scan policy.' },
+  { method: 'POST', path: '/security/suppressions', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Accepts a vulnerability risk.' },
+  { method: 'PUT', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes a vulnerability risk acceptance.' },
+  { method: 'DELETE', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Withdraws a vulnerability risk acceptance.' },
+  { method: 'POST', path: '/security/misconfig-acks', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Acknowledges a misconfiguration finding.' },
+  { method: 'PUT', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes a misconfiguration acknowledgement.' },
+  { method: 'DELETE', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Withdraws a misconfiguration acknowledgement.' },
+  { method: 'POST', path: '/security/trivy-install', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Installs the vulnerability scanner on this node, which is a security write.' },
+  { method: 'DELETE', path: '/security/trivy-install', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Removes the vulnerability scanner from this node, which is a security write.' },
+  { method: 'POST', path: '/security/trivy-update', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Updates the vulnerability scanner on this node, which is a security write.' },
 ];
 
 const ROUTE_MATCHERS = ADMIN_ROUTE_TABLE.map((entry) => {
@@ -162,11 +186,42 @@ export function adminRouteFor(method: string, requestPath: string): AdminRouteEn
   return ROUTE_MATCHERS.find(({ entry, regex }) => entry.method === verb && regex.test(normalized))?.entry;
 }
 
+/**
+ * The post-`/api` path of a request, whether it came through the hub (already
+ * stripped) or reached a node route handler (where `originalUrl` still carries
+ * the mount prefix). The query is dropped before matching.
+ */
+export function adminRoutePathForRequest(req: {
+  originalUrl?: string;
+  baseUrl?: string;
+  path?: string;
+}): string {
+  const raw = req.originalUrl ?? `${req.baseUrl ?? ''}${req.path ?? ''}`;
+  const withoutQuery = raw.split('?')[0];
+  return normalizeAdminRoutePath(withoutQuery.replace(/^\/api(?=\/|$)/, '') || '/');
+}
+
 /** Whether this request is one of the session-gated node administration routes. */
 export function isSessionGatedAdminRoute(method: string, requestPath: string): boolean {
   return adminRouteFor(method, requestPath)?.decision === 'gated';
 }
 
+/** Whether a gated route accepts a granted API token as well as a person. */
+export function isGrantedTokenAdminRoute(method: string, requestPath: string): boolean {
+  const entry = adminRouteFor(method, requestPath);
+  return entry?.decision === 'gated' && entry.credential === 'person-or-granted-token';
+}
+
+/** Whether a gated route is person-only, refusing every API token. */
+export function isPersonOnlyAdminRoute(method: string, requestPath: string): boolean {
+  const entry = adminRouteFor(method, requestPath);
+  return entry?.decision === 'gated' && entry.credential === 'person-only';
+}
+
 /** The gated entries only. */
-export const SESSION_GATED_ADMIN_ROUTES: readonly AdminRouteEntry[] =
-  ADMIN_ROUTE_TABLE.filter((entry) => entry.decision === 'gated');
+export const SESSION_GATED_ADMIN_ROUTES: readonly GatedAdminRouteEntry[] =
+  ADMIN_ROUTE_TABLE.filter((entry): entry is GatedAdminRouteEntry => entry.decision === 'gated');
+
+/** The person-only entries only. */
+export const PERSON_ONLY_ADMIN_ROUTES: readonly GatedAdminRouteEntry[] =
+  SESSION_GATED_ADMIN_ROUTES.filter((entry) => entry.credential === 'person-only');

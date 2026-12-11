@@ -11,6 +11,7 @@ import {
 } from '../helpers/operatorSessionRoutes';
 import {
   ADMIN_ROUTE_TABLE,
+  PERSON_ONLY_ADMIN_ROUTES,
   SESSION_GATED_ADMIN_ROUTES,
 } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 
@@ -108,6 +109,9 @@ describe('isOperatorSessionAdminRoute', () => {
       ['POST', '/security/misconfig-acks'],
       ['PUT', '/security/misconfig-acks/7'],
       ['DELETE', '/security/misconfig-acks/7'],
+      ['POST', '/security/trivy-install'],
+      ['DELETE', '/security/trivy-install'],
+      ['POST', '/security/trivy-update'],
     ]) {
       expect(isOperatorSessionAdminRoute(method, path), `${method} ${path}`).toBe(true);
     }
@@ -115,7 +119,8 @@ describe('isOperatorSessionAdminRoute', () => {
     expect(isOperatorSessionAdminRoute('GET', '/security/policies')).toBe(false);
     expect(isOperatorSessionAdminRoute('GET', '/security/suppressions')).toBe(false);
     expect(isOperatorSessionAdminRoute('POST', '/security/scan')).toBe(false);
-    expect(isOperatorSessionAdminRoute('POST', '/security/trivy-install')).toBe(false);
+    expect(isOperatorSessionAdminRoute('GET', '/security/trivy-status')).toBe(false);
+    expect(isOperatorSessionAdminRoute('GET', '/security/trivy-update-check')).toBe(false);
   });
 
   it('keeps the literal table and the classifier in agreement, with one entry per route', () => {
@@ -126,10 +131,37 @@ describe('isOperatorSessionAdminRoute', () => {
       keys.add(key);
       expect(isOperatorSessionAdminRoute(entry.method, entry.path), key)
         .toBe(entry.decision === 'gated');
-      if (entry.decision === 'gated') expect(entry.guard, key).toBeDefined();
-      else expect(entry.guard, key).toBeUndefined();
+      if (entry.decision === 'gated') {
+        expect(entry.guard, key).toBeDefined();
+        // Every gated entry states its credential side explicitly; none may
+        // rely on an absent field reading as the permissive side.
+        expect(['person-only', 'person-or-granted-token'], key).toContain(entry.credential);
+      } else {
+        expect(entry.guard, key).toBeUndefined();
+        expect(entry.credential, key).toBeUndefined();
+      }
     }
     expect(SESSION_GATED_ADMIN_ROUTES.every((entry) => entry.decision === 'gated')).toBe(true);
+    expect(PERSON_ONLY_ADMIN_ROUTES.every((entry) => entry.credential === 'person-only')).toBe(true);
+  });
+
+  it('classifies destructive recovery and every security write as person-only', () => {
+    for (const entry of SESSION_GATED_ADMIN_ROUTES) {
+      if (entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/')) {
+        expect(entry.credential, `${entry.method} ${entry.path}`).toBe('person-only');
+      } else if (entry.guard === 'user-session') {
+        expect(entry.credential, `${entry.method} ${entry.path}`).toBe('person-or-granted-token');
+      }
+    }
+    // The three scanner routes the release audit named are in the table now.
+    for (const [method, path] of [
+      ['POST', '/security/trivy-install'],
+      ['DELETE', '/security/trivy-install'],
+      ['POST', '/security/trivy-update'],
+    ]) {
+      expect(PERSON_ONLY_ADMIN_ROUTES.some((entry) => entry.method === method && entry.path === path), `${method} ${path}`)
+        .toBe(true);
+    }
   });
 
   it('leaves stack, container, fleet and volume reads alone', () => {

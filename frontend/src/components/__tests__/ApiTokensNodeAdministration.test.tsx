@@ -128,13 +128,14 @@ describe('ApiTokensSection node administration', () => {
         const dialog = await screen.findByRole('alertdialog');
         expect(within(dialog).getByRole('heading', { name: 'Enable node administration' })).toBeInTheDocument();
         expect(dialog).toHaveTextContent(
-            /will be able to administer remote nodes on a capable node: change settings, run maintenance, restore recovery data, and write security policy, within the operator session boundary/,
+            /will be able to administer remote nodes on a capable node: change settings, run maintenance and read diagnostics, within the operator session boundary/,
         );
+        expect(dialog).toHaveTextContent(/does not cover restore or security policy/i);
         expect(dialog).toHaveTextContent(
             /still cannot manage users, API tokens, secrets, host bootstrap or signing-key rotation/,
         );
         expect(dialog).toHaveTextContent(
-            /Browsing recovery metadata and point paths stays readable without this grant; downloading a backup and restoring one do not until it is enabled/,
+            /Browsing recovery metadata and point paths stays readable without this grant/,
         );
         expect(dialog).toHaveTextContent('TOKEN 1');
         expect(mockedFetch.mock.calls.filter(([, init]) => (init as { method?: string } | undefined)?.method === 'PATCH')).toHaveLength(0);
@@ -178,8 +179,9 @@ describe('ApiTokensSection node administration', () => {
         const dialog = await screen.findByRole('alertdialog');
         expect(within(dialog).getByRole('heading', { name: 'Clear node administration' })).toBeInTheDocument();
         expect(dialog).toHaveTextContent(
-            /can no longer change settings, run maintenance, restore recovery data, or write security policy on a remote node/,
+            /can no longer change settings, run maintenance or read diagnostics on a remote node/,
         );
+        expect(dialog).toHaveTextContent(/Restore and security policy writes were never part of the grant/);
         await user.click(within(dialog).getByRole('button', { name: 'Clear grant' }));
 
         await waitFor(() => expect(mockedToast.success).toHaveBeenCalledWith('Node administration cleared for admin-token.'));

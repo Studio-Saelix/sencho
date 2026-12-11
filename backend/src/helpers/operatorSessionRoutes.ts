@@ -18,7 +18,11 @@
  * listing routes are deliberately absent: they keep working on older nodes.
  */
 import { createHash } from 'crypto';
-import { isSessionGatedAdminRoute } from '../services/operatorAssertion/sessionGatedAdminRoutes';
+import {
+  isGrantedTokenAdminRoute,
+  isPersonOnlyAdminRoute,
+  isSessionGatedAdminRoute,
+} from '../services/operatorAssertion/sessionGatedAdminRoutes';
 
 /** The stable refusal code for a non-person credential on a session-gated route. */
 export const OPERATOR_SESSION_REQUIRED_CODE = 'SESSION_REQUIRED';
@@ -26,6 +30,15 @@ export const OPERATOR_SESSION_REQUIRED_CODE = 'SESSION_REQUIRED';
 /** The plain message an operator sees when a token hits the session boundary. */
 export const OPERATOR_SESSION_REQUIRED_MESSAGE =
   'This administrative action requires a signed-in person session, or an API token an administrator has explicitly enabled for node administration. This credential is not authorized; sign in on the hub and retry.';
+
+/**
+ * The plain message for a route where the grant does not help. It names the
+ * missing credential rather than reusing the broader session message, because
+ * telling a token holder to enable the grant would send them down a path that
+ * can never work here.
+ */
+export const OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE =
+  'This destructive recovery or security action requires a signed-in person session. An API token is not accepted here, even one an administrator has enabled for node administration; sign in on the hub and retry.';
 
 /** Cache namespace for the per-target operator-sessions capability answer. */
 export const OPERATOR_SESSIONS_CACHE_NAMESPACE = 'operator-sessions';
@@ -60,6 +73,16 @@ export function operatorSessionsCacheKey(
  */
 export function isOperatorSessionAdminRoute(method: string, requestPath: string): boolean {
   return isSessionGatedAdminRoute(method, requestPath);
+}
+
+/** Whether the node-administration grant may be used on this route. */
+export function isOperatorGrantedTokenAdminRoute(method: string, requestPath: string): boolean {
+  return isGrantedTokenAdminRoute(method, requestPath);
+}
+
+/** Whether this route is person-only, refusing every API token. */
+export function isOperatorPersonOnlyAdminRoute(method: string, requestPath: string): boolean {
+  return isPersonOnlyAdminRoute(method, requestPath);
 }
 
 /**

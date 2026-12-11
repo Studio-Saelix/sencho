@@ -81,9 +81,9 @@ function formatRelative(ts: number): string {
  * recovery boundary it does not change while the grant is off.
  */
 const NODE_ADMIN_ENABLE_WARNING = [
-    'will be able to administer remote nodes on a capable node: change settings, run maintenance, restore recovery data, and write security policy, within the operator session boundary.',
-    'It still cannot manage users, API tokens, secrets, host bootstrap or signing-key rotation.',
-    'Browsing recovery metadata and point paths stays readable without this grant; downloading a backup and restoring one do not until it is enabled.',
+    'will be able to administer remote nodes on a capable node: change settings, run maintenance and read diagnostics, within the operator session boundary.',
+    'It does not cover restore or security policy. Restoring a point, overwriting a volume, retention, a backup download and every security policy write stay person-session-only and refuse an API token even with this grant.',
+    'It still cannot manage users, API tokens, secrets, host bootstrap or signing-key rotation. Browsing recovery metadata and point paths stays readable without this grant.',
 ];
 
 const NODE_ADMIN_REASON = 'Only a Full Admin token can administer nodes.';
@@ -530,10 +530,10 @@ export function ApiTokensSection() {
                     onCloseAutoFocus={restoreNodeAdminFocus}
                 >
                     <p className="text-sm text-stat-subtitle">
-                        Removes remote administration from <span className="font-medium text-stat-value">{clearNodeAdminTarget?.name}</span> on the next request. It keeps its Full Admin scope on this instance and can no longer change settings, run maintenance, restore recovery data, or write security policy on a remote node.
+                        Removes remote administration from <span className="font-medium text-stat-value">{clearNodeAdminTarget?.name}</span> on the next request. It keeps its Full Admin scope on this instance and can no longer change settings, run maintenance or read diagnostics on a remote node.
                     </p>
                     <p className="text-xs text-stat-subtitle">
-                        Browsing recovery metadata stays readable; downloading a backup and restoring one stop working.
+                        Restore and security policy writes were never part of the grant, so they stay person-session-only. Browsing recovery metadata stays readable.
                     </p>
                 </ConfirmModal>
             </div>

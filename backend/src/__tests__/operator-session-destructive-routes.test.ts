@@ -11,7 +11,7 @@
  * bytes on a confidential transport, and is refused with the TLS-specific code
  * on a non-confidential one.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import http from 'http';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
@@ -19,6 +19,7 @@ import crypto from 'crypto';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
 import { SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
+import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { OPERATOR_SESSION_REQUIRED_CODE } from '../helpers/operatorSessionRoutes';
 
 let tmpDir: string;
@@ -38,10 +39,19 @@ const currentHops: Array<{ method: string; url: string }> = [];
 
 const TEST_API_TOKEN = 'sen_sk_Zfnz38vFCBCTAAcu2lU64s83Dic1HgApF5Z9WZO9VJgAlL6Ny';
 const TEST_API_TOKEN_HASH = '2c19ca3138ca64d101368834ca23fc14255eb6cbf3a7a08f4437edd55c2fdd5a';
+const GRANTED_TOKEN_NAME = 'destructive-route-granted-test';
 
 const NEWLY_GATED = SESSION_GATED_ADMIN_ROUTES.filter(
   (entry) => entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/'),
 );
+
+// The scanner install and update routes reach the installer, so their person
+// session proves the guard by the route's own 409 instead of being sent here.
+const PERSON_SESSION_REACHABLE = NEWLY_GATED.filter(
+  (entry) => !entry.path.startsWith('/security/trivy-'),
+);
+
+let grantedApiToken: string;
 
 function concretePath(pattern: string): string {
   return pattern
@@ -109,6 +119,15 @@ beforeAll(async () => {
     expires_at: null,
   });
 
+  grantedApiToken = createTestApiToken({
+    db: DatabaseService,
+    scope: 'full-admin',
+    userId: adminUserId,
+    name: GRANTED_TOKEN_NAME,
+  });
+  const grantedRow = db.getActiveApiTokenByNameAndUser(GRANTED_TOKEN_NAME, adminUserId)!;
+  db.setApiTokenNodeAdministration(grantedRow.id, true);
+
   const login = await request(app)
     .post('/api/auth/login')
     .send({ username: TEST_USERNAME, password: TEST_PASSWORD });
@@ -137,14 +156,19 @@ function apiToken(): string {
   return `Bearer ${TEST_API_TOKEN}`;
 }
 
+function grantedToken(): string {
+  return `Bearer ${grantedApiToken}`;
+}
+
 async function callRoute(
   entry: { method: string; path: string },
-  auth: { token?: boolean; cookie?: string; nodeId?: number },
+  auth: { token?: boolean; granted?: boolean; cookie?: string; nodeId?: number },
 ): Promise<request.Response> {
   const call = (request(app) as unknown as Record<string, (url: string) => request.Test>)[entry.method.toLowerCase()](
     withQuery(entry, fullPath(entry)),
   );
   if (auth.token) call.set('Authorization', apiToken());
+  if (auth.granted) call.set('Authorization', grantedToken());
   if (auth.cookie) call.set('Cookie', auth.cookie);
   if (auth.nodeId !== undefined) call.set('x-node-id', String(auth.nodeId));
   return call.send({});
@@ -161,13 +185,35 @@ describe('the node refuses a non-person credential directly', () => {
     },
   );
 
-  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+  it.each(PERSON_SESSION_REACHABLE.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
     'lets a person session reach %s',
     async (_name, entry) => {
       const res = await callRoute(entry, { cookie: adminCookie });
       expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
     },
   );
+
+  it('lets a person session reach the scanner install, remove and update routes', async () => {
+    const { default: TrivyService } = await import('../services/TrivyService');
+    const getSource = vi.spyOn(TrivyService.getInstance(), 'getSource');
+    try {
+      // The source is chosen so each route answers its own 409 before touching
+      // the installer, which still proves the session guard let it through.
+      getSource.mockReturnValue('managed');
+      const install = await request(app).post('/api/security/trivy-install').set('Cookie', adminCookie).send({});
+      expect(install.status).toBe(409);
+
+      getSource.mockReturnValue('none');
+      const remove = await request(app).delete('/api/security/trivy-install').set('Cookie', adminCookie).send({});
+      expect(remove.status).toBe(409);
+
+      getSource.mockReturnValue('none');
+      const update = await request(app).post('/api/security/trivy-update').set('Cookie', adminCookie).send({});
+      expect(update.status).toBe(409);
+    } finally {
+      getSource.mockRestore();
+    }
+  });
 
   it('refuses a background backup with the named code, not a 500', async () => {
     // The shape a scheduler or another machine writer would send. The gate must
@@ -239,6 +285,49 @@ describe('the deliberately ungated recovery reads stay reachable', () => {
 
     expect(res.status).toBe(403);
     expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+});
+
+describe('a granted full-admin token is refused on every person-only route', () => {
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token at the node on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(res.body.error).toMatch(/even one an administrator has enabled/i);
+    },
+  );
+
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token at the hub before the hop on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true, nodeId: currentNodeId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(res.body.error).toMatch(/even one an administrator has enabled/i);
+      expect(currentHops).toEqual([]);
+    },
+  );
+
+  it('refuses an ungranted admin token on each scanner route', async () => {
+    for (const [method, path] of [
+      ['POST', '/security/trivy-install'],
+      ['DELETE', '/security/trivy-install'],
+      ['POST', '/security/trivy-update'],
+    ] as const) {
+      const res = await (request(app) as unknown as Record<string, (url: string) => request.Test>)[method.toLowerCase()](
+        `/api${path}`,
+      )
+        .set('Authorization', apiToken())
+        .send({});
+      expect(res.status, `${method} ${path}`).toBe(403);
+      expect(res.body.code, `${method} ${path}`).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    }
   });
 });
 

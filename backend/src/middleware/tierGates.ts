@@ -1,6 +1,11 @@
 import type { Request, Response } from 'express';
 import { LicenseService } from '../services/LicenseService';
 import type { LicenseTier } from '../services/license-types';
+import { adminRouteFor, adminRoutePathForRequest } from '../services/operatorAssertion/sessionGatedAdminRoutes';
+import {
+  OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE,
+  OPERATOR_SESSION_REQUIRED_MESSAGE,
+} from '../helpers/operatorSessionRoutes';
 
 // Tier-based route guards. Each returns true when the request may proceed and
 // false after sending the appropriate 403 response. Callers MUST check the
@@ -34,26 +39,48 @@ export const requireAdmin = (req: Request, res: Response): boolean => {
 };
 
 /**
- * Require a genuine signed-in person. Rejects opaque API tokens
- * (`req.apiTokenScope`) and machine credentials (`req.machineAuthScope`), which
- * authMiddleware maps to role 'admin' with userId 0.
+ * Require a genuine signed-in person, or a granted token on a route that allows
+ * one. Rejects opaque API tokens (`req.apiTokenScope`) and machine credentials
+ * (`req.machineAuthScope`), which authMiddleware maps to role 'admin' with
+ * userId 0.
  *
  * A hub operator admitted by a verified assertion is a person, just one who is
  * signed in on the hub rather than on this instance, so the guard accepts that
  * principal by type. A version 2 assertion may instead carry an API token an
- * administrator explicitly enabled for node administration, so this guard means
- * "a person or an explicitly enabled token" within the session-gated route set,
- * never on an instance-local surface. It never accepts a bare negative or zero
- * id: the type is set only after signature, audience, lifetime, binding, replay
- * and, for a token, the node's version 2 capability check pass.
+ * administrator explicitly enabled for node administration. That token is
+ * accepted only on a `person-or-granted-token` entry of the literal route table;
+ * on a `person-only` entry, and on any route the table does not classify, it is
+ * refused. The route is read from `originalUrl`, so the decision is the same
+ * inside a mounted router as it is at the top level. The principal type is set
+ * only after signature, audience, lifetime, binding, replay and, for a token,
+ * the node's version 2 capability check pass.
  */
 export const requireUserSession = (req: Request, res: Response): boolean => {
+  const entry = adminRouteFor(req.method, adminRoutePathForRequest(req));
+  const personOnly = entry?.decision === 'gated' && entry.credential === 'person-only';
+  const refusal = personOnly
+    ? OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE
+    : OPERATOR_SESSION_REQUIRED_MESSAGE;
+
   if (req.apiTokenScope || req.machineAuthScope || !req.user) {
-    return deny(res, 'SESSION_REQUIRED', 'This action requires a signed-in user session.');
+    return deny(res, 'SESSION_REQUIRED', refusal);
   }
-  if (req.user.principalType === 'hub_operator') return true;
+  if (req.user.principalType === 'hub_operator') {
+    // A token assertion carries the same hub_operator principal type as a
+    // session assertion, so the credential field is what separates them. A
+    // token on a person-only route, or on a route the table does not classify,
+    // is refused rather than defaulting to the permissive side.
+    if (req.operatorPrincipal?.credential === 'api_token') {
+      const acceptsGrantedToken = entry?.decision === 'gated'
+        && entry.credential === 'person-or-granted-token';
+      if (!acceptsGrantedToken) {
+        return deny(res, 'SESSION_REQUIRED', OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE);
+      }
+    }
+    return true;
+  }
   if (req.user.userId === 0 || req.user.userId < 0) {
-    return deny(res, 'SESSION_REQUIRED', 'This action requires a signed-in user session.');
+    return deny(res, 'SESSION_REQUIRED', refusal);
   }
   return true;
 };

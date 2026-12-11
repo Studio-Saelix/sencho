@@ -12,7 +12,12 @@ import path from 'path';
 import { describe, expect, it } from 'vitest';
 import ts from 'typescript';
 import { isHubOnlyPath, isProxyExemptPath } from '../helpers/proxyExemptPaths';
-import { adminRouteFor, normalizeAdminRoutePath, SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
+import {
+  adminRouteFor,
+  normalizeAdminRoutePath,
+  PERSON_ONLY_ADMIN_ROUTES,
+  SESSION_GATED_ADMIN_ROUTES,
+} from '../services/operatorAssertion/sessionGatedAdminRoutes';
 
 const SRC = path.resolve(__dirname, '..');
 const ROUTES_DIR = path.join(SRC, 'routes');
@@ -260,6 +265,71 @@ describe('operator-sessions route coverage', () => {
     );
     expect([...tableGated].filter((entry) => !sourceGated.has(entry))).toEqual([]);
     expect([...sourceGated].filter((entry) => !tableGated.has(entry))).toEqual([]);
+  });
+
+  it('gives every gated entry an explicit credential and agrees with the node guards', async () => {
+    const { requireLocalUserSession, requireUserSession } = await import('../middleware/tierGates');
+
+    expect(PERSON_ONLY_ADMIN_ROUTES.length).toBeGreaterThan(0);
+    expect(SESSION_GATED_ADMIN_ROUTES.every((entry) => entry.credential === 'person-only'
+      || entry.credential === 'person-or-granted-token')).toBe(true);
+
+    for (const entry of SESSION_GATED_ADMIN_ROUTES) {
+      const key = `${entry.method} ${entry.path}`;
+      const tokenRes = {
+        statusCode: 0,
+        body: undefined as unknown,
+        status(code: number) { this.statusCode = code; return this; },
+        json(payload: unknown) { this.body = payload; return this; },
+      };
+      const tokenReq = {
+        method: entry.method,
+        originalUrl: `/api${entry.path}`,
+        path: entry.path,
+        headers: {},
+        // Exactly the principal a verified version 2 token assertion builds.
+        user: {
+          username: 'hub-operator',
+          role: 'admin',
+          userId: -1,
+          principalType: 'hub_operator',
+        },
+        operatorPrincipal: { credential: 'api_token', tokenId: 7 },
+      } as unknown as import('express').Request;
+      const guard = entry.guard === 'local-user-session' ? requireLocalUserSession : requireUserSession;
+      const allowed = guard(tokenReq, tokenRes as unknown as import('express').Response);
+      const expected = entry.guard === 'user-session'
+        && entry.credential === 'person-or-granted-token';
+      expect(allowed, `${key} token guard`).toBe(expected);
+      if (!allowed) {
+        expect((tokenRes.body as { code?: string }).code, `${key} token refusal`).toBe(
+          entry.guard === 'local-user-session' ? 'LOCAL_SESSION_REQUIRED' : 'SESSION_REQUIRED',
+        );
+        if (entry.credential === 'person-only' && entry.guard === 'user-session') {
+          expect((tokenRes.body as { error?: string }).error, `${key} names the missing credential`)
+            .toMatch(/signed-in person session/i);
+        }
+      }
+
+      // A person session keeps working on every user-session entry, including
+      // the destructive ones. A local-user-session entry is refused because it
+      // is instance-local, not because of this boundary.
+      const personRes = {
+        statusCode: 0,
+        body: undefined as unknown,
+        status(code: number) { this.statusCode = code; return this; },
+        json(payload: unknown) { this.body = payload; return this; },
+      };
+      const personReq = {
+        method: entry.method,
+        originalUrl: `/api${entry.path}`,
+        path: entry.path,
+        headers: {},
+        user: { username: 'local-admin', role: 'admin', userId: 5 },
+      } as unknown as import('express').Request;
+      expect(requireUserSession(personReq, personRes as unknown as import('express').Response), `${key} person guard`)
+        .toBe(true);
+    }
   });
 
   it('classifies every recovery route, gated or not', () => {
