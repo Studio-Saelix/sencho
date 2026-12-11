@@ -5992,6 +5992,43 @@ describe('DockerController - up project claim', () => {
     });
   });
 
+  it('refuses an up when a running container still claims a removed folder', async () => {
+    allStacksRef.current = ['shop'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    // The original folder was removed outside Sencho, but its container still
+    // runs under the project name this stack is about to use.
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    mockDocker.listContainers.mockResolvedValue([
+      containerFrom('c1', 'shop', '/srv/hand-made-shop'),
+    ]);
+
+    const result = await DockerController.getInstance(1).upProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has a running container from a folder that no longer exists (hand-made-shop)',
+    });
+  });
+
+  it('allows an up when the container from a removed folder has stopped', async () => {
+    allStacksRef.current = ['shop'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    mockDocker.listContainers.mockResolvedValue([
+      { ...containerFrom('c1', 'shop', '/srv/hand-made-shop'), State: 'exited' },
+    ]);
+
+    const result = await DockerController.getInstance(1).upProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
   it('allows an up on a container the stack already owns', async () => {
     allStacksRef.current = ['shop'];
     vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
