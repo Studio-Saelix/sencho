@@ -12,9 +12,9 @@
 
 ## Linked Issue
 
-<!-- Fixes #123 for a complete fix, Refs #123 for a partial one. External contributors must link an issue. -->
+<!-- Public GitHub issues, discussions or pull requests only. Fixes #123 for a complete fix, Refs #123 for a partial one. Do not cite a private tracker identifier, the tracker name or its host. Write "No public issue" when there is none. External contributors must link an issue. -->
 
-Fixes #
+No public issue
 
 ## Visual Proof
 
