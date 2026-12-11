@@ -4,6 +4,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.98.7](https://github.com/Studio-Saelix/sencho/compare/v0.98.6...v0.98.7) (2026-12-11)
+
+
+### Highlights
+
+<!-- highlights-hash: 413f9b64ff29813e -->
+
+Remote node administration now has a proper trust model. Fleet gains node diagnostics and a trust panel for remote administration, and API tokens can carry a node administration grant backed by v2 assertions. Destructive recovery and security writes stay person-only, so a token alone cannot perform them. The same person session is required to export data: stack file content, stack file download and bulk download, the audit-log export, and cloud backup download, upload, config, import, recover and delete.
+
+Operator key handling is stricter. Hub operator keys can be rolled over and retired, and Pilot shows a pin block and pin status. Corrupt hub key stores are refused, trusted-set restores are detected and audited, and assertion capabilities are withheld when no trusted pin is present. Key retirements now reach healthy nodes, and an unpinned agent stays connected while operator reads are audited. An agent older than this release installs a new hub key when the key is rolled over, but it does not enforce the retirement bound, so upgrade or re-pin it before retiring a key for a compromise. A plain tunnel protects operator authority, not confidentiality.
+
+There is a local agent keyring repair command in the CLI for when an agent's keys need fixing in place. The bundled docker CLI, Compose plugin and restic now carry the fixed compression library, so hosts do not need a Docker upgrade for that fix. Pilot recovery text is now plainer, shared controls are larger, and the Pilot credential and migration screens line up with the design system, with credential badges kept inside their borders.
+
+### Added
+
+* **auth:** add hub operator key rollover and retirement ([#2447](https://github.com/Studio-Saelix/sencho/issues/2447)) ([934b82f](https://github.com/Studio-Saelix/sencho/commit/934b82f22894611f90bceb26cf31fd8f762d5763))
+* **cli:** add local agent keyring repair command ([#2450](https://github.com/Studio-Saelix/sencho/issues/2450)) ([4871712](https://github.com/Studio-Saelix/sencho/commit/4871712deafeccf6b549b09b0fdfe4b1b6699eab))
+* **fleet:** add node diagnostics for remote nodes ([#2464](https://github.com/Studio-Saelix/sencho/issues/2464)) ([f03fa1e](https://github.com/Studio-Saelix/sencho/commit/f03fa1eb59957af5e6957832845f8e82ac36db37))
+* **fleet:** add remote administration trust panel ([#2449](https://github.com/Studio-Saelix/sencho/issues/2449)) ([3975e78](https://github.com/Studio-Saelix/sencho/commit/3975e782acf7f2e09f88e62b64c79687c63e39c3))
+* **operator:** add token node-administration grant and v2 assertions ([#2456](https://github.com/Studio-Saelix/sencho/issues/2456)) ([85e9aac](https://github.com/Studio-Saelix/sencho/commit/85e9aac86a521fdb3a7b87bf36f8ba10b2e314d8))
+* **operator:** require a person session for destructive recovery and security writes ([#2455](https://github.com/Studio-Saelix/sencho/issues/2455)) ([62931d7](https://github.com/Studio-Saelix/sencho/commit/62931d70243260b147301deb6a64e262f14692f7))
+* **pilot:** add hub operator pin block and pin status ([#2448](https://github.com/Studio-Saelix/sencho/issues/2448)) ([a9e4dc4](https://github.com/Studio-Saelix/sencho/commit/a9e4dc4822fc7ef6a1b3082b5d415426f379e8d9))
+* **settings:** add node administration control to API tokens ([#2459](https://github.com/Studio-Saelix/sencho/issues/2459)) ([d74cdec](https://github.com/Studio-Saelix/sencho/commit/d74cdec3daf74a581a4f7262b12b88b5a7a5c444))
+* **ui:** plain-language Pilot recovery and larger shared controls ([#2461](https://github.com/Studio-Saelix/sencho/issues/2461)) ([868247e](https://github.com/Studio-Saelix/sencho/commit/868247e8c818136abc8f03ccd4f05ee6a0b1500a))
+
+
+### Fixed
+
+* **docker:** raise the compress floor to v1.20.2 in the app and helper images ([#2468](https://github.com/Studio-Saelix/sencho/issues/2468)) ([ef14ce5](https://github.com/Studio-Saelix/sencho/commit/ef14ce5fdb66837e9c89c940007799594794786b))
+* **fleet:** align Pilot credential and migration UI with the design system ([#2462](https://github.com/Studio-Saelix/sencho/issues/2462)) ([f54a777](https://github.com/Studio-Saelix/sencho/commit/f54a77725a211948f41aedf406afbe2b2f574d3d))
+* **fleet:** keep Pilot credential badges inside their border ([#2442](https://github.com/Studio-Saelix/sencho/issues/2442)) ([6ac2f44](https://github.com/Studio-Saelix/sencho/commit/6ac2f443f28f2a0f79ec567664bc5e37eefca0a7))
+* **operator-keys:** detect trusted-set restores and validate stored keys ([#2452](https://github.com/Studio-Saelix/sencho/issues/2452)) ([2337259](https://github.com/Studio-Saelix/sencho/commit/2337259f2699d960344f5c9f68d04ceec749406f))
+* **operator-keys:** refuse corrupt hub key stores and audit restores ([#2451](https://github.com/Studio-Saelix/sencho/issues/2451)) ([26d066e](https://github.com/Studio-Saelix/sencho/commit/26d066e6b160d99f2f1bba62ee1e958d63fe6168))
+* **operator:** keep destructive recovery and security writes person-only ([#2469](https://github.com/Studio-Saelix/sencho/issues/2469)) ([f37ae80](https://github.com/Studio-Saelix/sencho/commit/f37ae8084b0ec242662bd40110f0d95ce2ff0d8f))
+* **operator:** withhold both assertion capabilities without a trusted pin ([#2470](https://github.com/Studio-Saelix/sencho/issues/2470)) ([d53c92b](https://github.com/Studio-Saelix/sencho/commit/d53c92b710356cf174311b4ae56ed68bb825fc79))
+* **pilot:** deliver key retirements to healthy nodes ([#2454](https://github.com/Studio-Saelix/sencho/issues/2454)) ([d8583e8](https://github.com/Studio-Saelix/sencho/commit/d8583e8c0f361773f7692e22e16c9b8dd5c1d55e))
+* **pilot:** keep an unpinned agent connected and audit operator reads ([#2445](https://github.com/Studio-Saelix/sencho/issues/2445)) ([fb1c726](https://github.com/Studio-Saelix/sencho/commit/fb1c7264946af25d84cb57dc6056e3872e291805))
+
 ## [0.98.6](https://github.com/Studio-Saelix/sencho/compare/v0.98.5...v0.98.6) (2026-12-10)
 
 
