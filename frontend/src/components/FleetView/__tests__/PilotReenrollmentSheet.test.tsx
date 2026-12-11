@@ -196,7 +196,7 @@ describe('PilotReenrollmentSheet', () => {
         // The legacy row opens the migration dialog from the same verb that commits it.
         await user.click(migrate);
         const migrationDialog = await screen.findByRole('dialog', { name: /move this node to a new pilot credential/i });
-        expect(within(migrationDialog).getByRole('button', { name: /start migration/i })).toBeInTheDocument();
+        expect(within(migrationDialog).getByRole('button', { name: /migrate credential/i })).toBeInTheDocument();
     });
 
     it('offers Re-enroll directly on a row whose migration failed instead of a generic Open', async () => {

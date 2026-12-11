@@ -85,7 +85,7 @@ afterEach(() => { vi.useRealTimers(); });
 describe('PilotAssistedMigrationDialog', () => {
     it('states the risk and keeps identity unverified for the operator path', async () => {
         renderDialog();
-        await waitFor(() => expect(screen.getAllByText('legacy-edge is being moved off an older Pilot credential. You are accepting a risk, not removing it.').length).toBeGreaterThan(0));
+        await waitFor(() => expect(screen.getAllByText('legacy-edge is being moved off an older Pilot credential. You are accepting a risk, not removing it.')).toHaveLength(1));
         expect(screen.getByText(/whichever agent presents the old credential first/i)).toBeInTheDocument();
         expect(screen.getByText(/a copied credential can win/i)).toBeInTheDocument();
         expect(screen.getByText(/a failed reconnect means manual recovery/i)).toBeInTheDocument();
@@ -111,7 +111,7 @@ describe('PilotAssistedMigrationDialog', () => {
         renderDialog();
         await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
 
-        const migrate = screen.getByRole('button', { name: /start migration/i });
+        const migrate = screen.getByRole('button', { name: /migrate credential/i });
         expect(migrate).toBeDisabled();
         await user.click(screen.getByLabelText(/host evidence confirmation/i));
         await user.click(screen.getByLabelText(/recovery path confirmation/i));
@@ -167,7 +167,7 @@ describe('PilotAssistedMigrationDialog', () => {
         await user.click(screen.getByLabelText(/recovery path confirmation/i));
         await user.click(screen.getByLabelText(/data directory writable confirmation/i));
         await user.type(screen.getByLabelText(/what you checked/i), 'Checked the host console out of band.');
-        await user.click(screen.getByRole('button', { name: /start migration/i }));
+        await user.click(screen.getByRole('button', { name: /migrate credential/i }));
 
         await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/nodes/7/pilot/migrate/arm', expect.anything()));
         const call = mockedFetch.mock.calls.find((entry) => entry[0] === '/nodes/7/pilot/migrate/arm')!;
@@ -246,7 +246,7 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getByText(/this node's enrollment changed while the migration was open/i)).toBeInTheDocument();
         expect(screen.getByText(/check whether the node was re-enrolled elsewhere/i)).toBeInTheDocument();
         expect(screen.queryByText(/race signal/i)).not.toBeInTheDocument();
-        expect(screen.queryByRole('button', { name: /start migration/i })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /migrate credential/i })).not.toBeInTheDocument();
         await user.click(screen.getByRole('button', { name: /re-enroll this node/i }));
         expect(route).toHaveBeenCalledWith(7);
     });
@@ -306,8 +306,8 @@ describe('PilotAssistedMigrationDialog', () => {
     it('puts the commit action in the footer only, with the one-node and time hint', async () => {
         renderDialog();
         await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
-        expect(screen.getAllByRole('button', { name: /start migration/i })).toHaveLength(1);
-        expect(screen.getByRole('button', { name: /start migration/i })).toHaveClass('bg-brand');
+        expect(screen.getAllByRole('button', { name: /migrate credential/i })).toHaveLength(1);
+        expect(screen.getByRole('button', { name: /migrate credential/i })).toHaveClass('bg-brand');
         expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
         expect(screen.getByText('ONE NODE AT A TIME')).toBeInTheDocument();
         expect(screen.getByText('3 min allowed')).toBeInTheDocument();

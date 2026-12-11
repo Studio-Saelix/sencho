@@ -375,7 +375,7 @@ export function PilotAssistedMigrationDialog({
                         Move this node to a new Pilot credential
                     </span>
                 )}
-                description={`${nodeName} is being moved off an older Pilot credential. You are accepting a risk, not removing it.`}
+                description={`${nodeName} Pilot credential migration.`}
             />
             <ModalBody>
                 <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">
@@ -516,7 +516,7 @@ export function PilotAssistedMigrationDialog({
                         onClick={() => { void arm(); }}
                     >
                         {submitting ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />}
-                        Start migration
+                        Migrate credential
                     </Button>
                 ) : (
                     <Button variant="outline" size="sm" className={PHONE_TARGET_CLASS} onClick={close}>
