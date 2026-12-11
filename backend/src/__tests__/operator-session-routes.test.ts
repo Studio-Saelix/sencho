@@ -11,6 +11,7 @@ import {
 } from '../helpers/operatorSessionRoutes';
 import {
   ADMIN_ROUTE_TABLE,
+  adminRouteFor,
   PERSON_ONLY_ADMIN_ROUTES,
   SESSION_GATED_ADMIN_ROUTES,
 } from '../services/operatorAssertion/sessionGatedAdminRoutes';
@@ -121,6 +122,17 @@ describe('isOperatorSessionAdminRoute', () => {
     expect(isOperatorSessionAdminRoute('POST', '/security/scan')).toBe(false);
     expect(isOperatorSessionAdminRoute('GET', '/security/trivy-status')).toBe(false);
     expect(isOperatorSessionAdminRoute('GET', '/security/trivy-update-check')).toBe(false);
+
+    // The allow side is pinned explicitly, not left implicit.
+    for (const path of [
+      '/security/policies',
+      '/security/scans',
+      '/security/scans/42',
+      '/security/scans/42/sarif',
+      '/security/vex/export',
+    ]) {
+      expect(adminRouteFor('GET', path)?.decision, path).toBe('existing-permission');
+    }
   });
 
   it('keeps the literal table and the classifier in agreement, with one entry per route', () => {

@@ -3,6 +3,8 @@ import { LicenseService } from '../services/LicenseService';
 import type { LicenseTier } from '../services/license-types';
 import { adminRouteFor, adminRoutePathForRequest } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 import {
+  OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
+  OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE,
   OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE,
   OPERATOR_SESSION_REQUIRED_MESSAGE,
 } from '../helpers/operatorSessionRoutes';
@@ -57,13 +59,17 @@ export const requireAdmin = (req: Request, res: Response): boolean => {
  */
 export const requireUserSession = (req: Request, res: Response): boolean => {
   const entry = adminRouteFor(req.method, adminRoutePathForRequest(req));
+  const localOnly = entry?.decision === 'gated' && entry.guard === 'local-user-session';
   const personOnly = entry?.decision === 'gated' && entry.credential === 'person-only';
-  const refusal = personOnly
-    ? OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE
-    : OPERATOR_SESSION_REQUIRED_MESSAGE;
+  const refusalCode = localOnly ? OPERATOR_LOCAL_SESSION_REQUIRED_CODE : 'SESSION_REQUIRED';
+  const refusal = localOnly
+    ? OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE
+    : personOnly
+      ? OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE
+      : OPERATOR_SESSION_REQUIRED_MESSAGE;
 
   if (req.apiTokenScope || req.machineAuthScope || !req.user) {
-    return deny(res, 'SESSION_REQUIRED', refusal);
+    return deny(res, refusalCode, refusal);
   }
   if (req.user.principalType === 'hub_operator') {
     // A token assertion carries the same hub_operator principal type as a
@@ -74,13 +80,17 @@ export const requireUserSession = (req: Request, res: Response): boolean => {
       const acceptsGrantedToken = entry?.decision === 'gated'
         && entry.credential === 'person-or-granted-token';
       if (!acceptsGrantedToken) {
-        return deny(res, 'SESSION_REQUIRED', OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE);
+        return deny(
+          res,
+          localOnly ? OPERATOR_LOCAL_SESSION_REQUIRED_CODE : 'SESSION_REQUIRED',
+          localOnly ? OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE : OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE,
+        );
       }
     }
     return true;
   }
   if (req.user.userId === 0 || req.user.userId < 0) {
-    return deny(res, 'SESSION_REQUIRED', refusal);
+    return deny(res, refusalCode, refusal);
   }
   return true;
 };
@@ -95,13 +105,13 @@ export const requireUserSession = (req: Request, res: Response): boolean => {
  */
 export const requireLocalUserSession = (req: Request, res: Response): boolean => {
   if (req.apiTokenScope || !req.user) {
-    return deny(res, 'LOCAL_SESSION_REQUIRED', 'This action requires a user session on this instance.');
+    return deny(res, OPERATOR_LOCAL_SESSION_REQUIRED_CODE, OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE);
   }
   if (req.user.principalType === 'hub_operator') {
-    return deny(res, 'LOCAL_SESSION_REQUIRED', 'This action must be performed by a user signed in on this node.');
+    return deny(res, OPERATOR_LOCAL_SESSION_REQUIRED_CODE, OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE);
   }
   if (req.user.userId <= 0) {
-    return deny(res, 'LOCAL_SESSION_REQUIRED', 'This action requires a user session on this instance.');
+    return deny(res, OPERATOR_LOCAL_SESSION_REQUIRED_CODE, OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE);
   }
   return true;
 };

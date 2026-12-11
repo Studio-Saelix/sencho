@@ -132,6 +132,9 @@ describe('ApiTokensSection node administration', () => {
         );
         expect(dialog).toHaveTextContent(/does not cover restore or security policy/i);
         expect(dialog).toHaveTextContent(
+            /Trivy auto-update switch is part of security policy; installing, updating or removing the scanner binary is separate scanner management/i,
+        );
+        expect(dialog).toHaveTextContent(
             /still cannot manage users, API tokens, secrets, host bootstrap or signing-key rotation/,
         );
         expect(dialog).toHaveTextContent(

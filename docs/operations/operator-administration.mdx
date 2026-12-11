@@ -118,7 +118,8 @@ A signed-in person session is required for the destructive recovery and security
 - creating a point, because it consumes repository space, and deleting points through retention;
 - provisioning or checking the recovery repository, changing retention settings, resolving a restore, cancelling an operation and releasing a stale lock;
 - downloading a file from a point, because a backup download is exfiltration reach for a long-lived token;
-- every security policy write: the scan policies, suppressions, misconfiguration acknowledgements, the deploy-gate toggles, and the scanner install, removal and update routes.
+- every security policy write: the scan policies, suppressions, misconfiguration acknowledgements, the deploy-gate toggles, and the Trivy auto-update and CVE-intelligence switches;
+- vulnerability-scanner management, separately from the policy switch: installing, updating or removing the scanner binary.
 
 A token can still read recovery metadata and browse a point's paths. Browse returns names, sizes and paths, not file contents, so it remains a read under the existing permission. The same token cannot download a point file and cannot restore one; a Full Admin token, granted or not, is refused at the hub before the hop with `403 SESSION_REQUIRED`, and the node refuses a direct call with the same code. The refusal names the missing person session, not a missing grant. A narrower token is refused by its existing scope check. The read-only overwrite preview also stays on the existing permission, because it writes nothing.
 

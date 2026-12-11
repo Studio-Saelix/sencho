@@ -9,19 +9,64 @@
  * Paths are post-`/api` strip, as the remote proxy sees them. A `:name` segment
  * matches exactly one non-empty path segment. Case, repeated slashes, dot
  * segments and a trailing slash are normalised before matching, because an
- * upstream proxy or a browser may resolve them before the request arrives.
+ * upstream proxy or a browser may resolve them before the request arrives. The
+ * matcher also decodes percent-encoding for classification only; the request is
+ * forwarded unchanged.
+ *
+ * ## Classification basis
+ *
+ * Person-only means the request does one of these, and each row carries the one
+ * that applies:
+ *
+ *   1. It destroys or overwrites durable data: restore over live data, restore a
+ *      path, overwrite files, delete a recovery point.
+ *   2. It exports a copy of data for use outside the instance: the backup
+ *      download, `GET /recovery/points/:pointId/download`, is the export in this
+ *      delegated administration set. The security scan-result exports
+ *      `GET /security/scans/:scanId/sarif` and `GET /security/vex/export` are
+ *      pinned below as existing permission because they are read projections of
+ *      scan results and published policy decisions, not a copy of durable data.
+ *      Other download endpoints outside this delegated set keep their existing
+ *      role permission and are not in this table: `GET /audit-log/export`,
+ *      `GET /scheduled-tasks/:id/runs/export`,
+ *      `GET /stacks/:stackName/files/download`,
+ *      `GET /stacks/:stackName/files/bulk-download`,
+ *      `GET /stacks/:stackName/backup`,
+ *      `GET /cloud-backup/object/:keyB64/download` and its POST form.
+ *   3. It runs a data-destroying maintenance action by hand: a manual retention
+ *      run.
+ *   4. It changes the node's security posture: the security policy writes and
+ *      vulnerability-scanner management.
+ *
+ * Existing permission, stated plainly: reads that change nothing, export no
+ * copy for use outside the instance, and return no credential material keep
+ * their role permission even when the response is revealing, such as storage
+ * identity or which roots are protected. Creating new durable state, as in a
+ * deploy, a volume create or a file write, does not by itself make a route
+ * person-only, so those stay at role permission.
+ *
+ * Separately, and not a stricter shade of person-only: routes whose response
+ * carries credential or key material are never delegated at all. They stay
+ * instance-local, use `local-user-session`, and refuse a hub operator or API
+ * token outright.
+ *
+ * The backup download is both a read and person-only. It is the row that shows
+ * why the export clause is separate from the read clause: an ordinary read is
+ * not person-only merely because it returns bytes, but a copy of the backup data
+ * leaving the instance is.
+ *
+ * ## Route notes
  *
  * A gated entry is refused to a machine credential, a background caller and a
  * relayed call. Its `credential` is explicit: `person-only` refuses every API
  * token, grant or no grant; `person-or-granted-token` accepts a Full Admin token
  * an administrator has explicitly enabled for node administration. There is no
- * default, so a new entry has to state which side it is on. A
- * `local-user-session` entry is additionally refused to a hub operator: it
- * belongs to the instance itself.
+ * default, so a new entry has to state which side it is on.
  *
- * The table also records the deliberate non-gated recovery decisions, so a
+ * The table also records the deliberate existing-permission decisions, so a
  * later change to one of them has to edit this table rather than quietly widen
- * the boundary.
+ * the boundary. `GET /recovery/coverage`, when a branch mounts it, is an
+ * existing-permission read: it changes nothing and returns no bytes.
  */
 import nodePath from 'path';
 
@@ -139,6 +184,13 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'POST', path: '/recovery/points/:pointId/overwrite/preview', decision: 'existing-permission', note: 'The overwrite preview is read-only: no row, no Docker mutation and no writing helper, so it stays on the existing permission.' },
   { method: 'GET', path: '/recovery/operations/:id', decision: 'existing-permission', note: 'Operation status read.' },
 
+  // --- Security reads that stay on the existing permission -------------------
+  { method: 'GET', path: '/security/policies', decision: 'existing-permission', note: 'Reads the scan policies as they stand; changes nothing and returns no credential material.' },
+  { method: 'GET', path: '/security/scans', decision: 'existing-permission', note: 'Lists scan results; exports no copy for use outside the instance.' },
+  { method: 'GET', path: '/security/scans/:scanId', decision: 'existing-permission', note: 'Reads one scan result; exports no copy for use outside the instance.' },
+  { method: 'GET', path: '/security/scans/:scanId/sarif', decision: 'existing-permission', note: 'Projects one scan result as SARIF; a read projection of scan results, not a copy of durable backup data.' },
+  { method: 'GET', path: '/security/vex/export', decision: 'existing-permission', note: 'Projects the published policy decisions as OpenVEX; changes nothing and exports no durable data copy.' },
+
   // --- Security policy writes outside recovery, all person-only --------------
   { method: 'PUT', path: '/security/trivy-auto-update', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes the scanner update policy.' },
   { method: 'PUT', path: '/security/cve-intel-enabled', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes outbound vulnerability intelligence policy.' },
@@ -178,12 +230,28 @@ function routeVerb(method: string): string {
   return upper === 'HEAD' ? 'GET' : upper;
 }
 
-/** The literal table entry for this method and path, gated or not. */
+/**
+ * The literal table entry for this method and path, gated or not.
+ *
+ * Percent-encoding is decoded for the classification only. The request itself
+ * is never rewritten: the hub refuses a gated route before the hop and passes a
+ * legitimate request through with its original bytes. Without this, an encoded
+ * form such as `/%72ecovery/points/1/restore` would not be classified at the
+ * hub, and a 0.98.5 node has no session backstop of its own.
+ */
 export function adminRouteFor(method: string, requestPath: string): AdminRouteEntry | undefined {
   if (typeof method !== 'string' || typeof requestPath !== 'string') return undefined;
   const verb = routeVerb(method);
-  const normalized = normalizeAdminRoutePath(requestPath);
-  return ROUTE_MATCHERS.find(({ entry, regex }) => entry.method === verb && regex.test(normalized))?.entry;
+  const candidates = [normalizeAdminRoutePath(requestPath)];
+  try {
+    const decoded = normalizeAdminRoutePath(decodeURIComponent(requestPath));
+    if (!candidates.includes(decoded)) candidates.push(decoded);
+  } catch {
+    // A malformed escape is not a decoded path; match only the raw form.
+  }
+  return ROUTE_MATCHERS.find(({ entry, regex }) => (
+    entry.method === verb && candidates.some((candidate) => regex.test(candidate))
+  ))?.entry;
 }
 
 /**

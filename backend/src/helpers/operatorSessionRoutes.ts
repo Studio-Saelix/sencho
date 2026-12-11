@@ -19,6 +19,7 @@
  */
 import { createHash } from 'crypto';
 import {
+  adminRouteFor,
   isGrantedTokenAdminRoute,
   isPersonOnlyAdminRoute,
   isSessionGatedAdminRoute,
@@ -26,6 +27,9 @@ import {
 
 /** The stable refusal code for a non-person credential on a session-gated route. */
 export const OPERATOR_SESSION_REQUIRED_CODE = 'SESSION_REQUIRED';
+
+/** The stable refusal code for a credential that can never be delegated. */
+export const OPERATOR_LOCAL_SESSION_REQUIRED_CODE = 'LOCAL_SESSION_REQUIRED';
 
 /** The plain message an operator sees when a token hits the session boundary. */
 export const OPERATOR_SESSION_REQUIRED_MESSAGE =
@@ -39,6 +43,13 @@ export const OPERATOR_SESSION_REQUIRED_MESSAGE =
  */
 export const OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE =
   'This destructive recovery or security action requires a signed-in person session. An API token is not accepted here, even one an administrator has enabled for node administration; sign in on the hub and retry.';
+
+/**
+ * The plain message for an instance-local route. The action can never be
+ * delegated, so the text must not advertise the node-administration grant.
+ */
+export const OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE =
+  'This action belongs to the instance and must be performed by a user signed in on this node. A hub operator or API token can never be delegated here; sign in on this node and retry.';
 
 /** Cache namespace for the per-target operator-sessions capability answer. */
 export const OPERATOR_SESSIONS_CACHE_NAMESPACE = 'operator-sessions';
@@ -83,6 +94,12 @@ export function isOperatorGrantedTokenAdminRoute(method: string, requestPath: st
 /** Whether this route is person-only, refusing every API token. */
 export function isOperatorPersonOnlyAdminRoute(method: string, requestPath: string): boolean {
   return isPersonOnlyAdminRoute(method, requestPath);
+}
+
+/** Whether this route belongs to the instance and is never delegated. */
+export function isOperatorLocalSessionAdminRoute(method: string, requestPath: string): boolean {
+  const entry = adminRouteFor(method, requestPath);
+  return entry?.decision === 'gated' && entry.guard === 'local-user-session';
 }
 
 /**

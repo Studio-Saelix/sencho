@@ -18,9 +18,12 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
-import { SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
+import { ADMIN_ROUTE_TABLE, adminRouteFor, SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
-import { OPERATOR_SESSION_REQUIRED_CODE } from '../helpers/operatorSessionRoutes';
+import {
+  OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
+  OPERATOR_SESSION_REQUIRED_CODE,
+} from '../helpers/operatorSessionRoutes';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -51,12 +54,20 @@ const PERSON_SESSION_REACHABLE = NEWLY_GATED.filter(
   (entry) => !entry.path.startsWith('/security/trivy-'),
 );
 
+// The published allow side: every read the announcement leaves open to a token
+// is pinned in the table as existing permission.
+const EXISTING_PERMISSION = ADMIN_ROUTE_TABLE.filter(
+  (entry) => entry.decision === 'existing-permission'
+    && (entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/')),
+);
+
 let grantedApiToken: string;
 
 function concretePath(pattern: string): string {
   return pattern
     .replace(':pointId', '5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44')
     .replace(':intentId', '3f4a9c1e-7b2d-4e6a-8c5f-1d0e2b3a4c5d')
+    .replace(':scanId', '42')
     .replace(':id', '42')
     .replace(':storageId', 'storage-1');
 }
@@ -97,7 +108,7 @@ beforeAll(async () => {
   adminUserId = db.getUserByUsername(TEST_USERNAME)!.id;
 
   legacyServer = remote(['fleet', 'stacks', 'cross-node-rbac'], legacyHops);
-  currentServer = remote(['fleet', 'stacks', 'cross-node-rbac', 'operator-sessions-v1'], currentHops);
+  currentServer = remote(['fleet', 'stacks', 'cross-node-rbac', 'operator-sessions-v1', 'volume-protection-v1'], currentHops);
   const legacyPort = await listen(legacyServer);
   const currentPort = await listen(currentServer);
 
@@ -328,6 +339,106 @@ describe('a granted full-admin token is refused on every person-only route', () 
       expect(res.status, `${method} ${path}`).toBe(403);
       expect(res.body.code, `${method} ${path}`).toBe(OPERATOR_SESSION_REQUIRED_CODE);
     }
+  });
+});
+
+describe('the allow side stays existing permission', () => {
+  // Reads that can answer from the test node without seeded recovery data.
+  const DATA_DEPENDENT = new Set([
+    '/recovery/storage/:storageId/points',
+    '/recovery/points/:pointId/verify',
+    '/recovery/points/:pointId/browse',
+    '/recovery/points/:pointId/overwrite/preview',
+    '/recovery/operations/:id',
+    '/security/scans/:scanId',
+    '/security/scans/:scanId/sarif',
+  ]);
+
+  it.each(EXISTING_PERMISSION
+    .filter((entry) => !DATA_DEPENDENT.has(entry.path))
+    .map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'lets an ungranted full-admin token answer 200 on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { token: true });
+      expect(res.status).toBe(200);
+    },
+  );
+
+  it.each(EXISTING_PERMISSION
+    .filter((entry) => DATA_DEPENDENT.has(entry.path))
+    .map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'lets an ungranted full-admin token reach %s rather than refusing it at the boundary',
+    async (_name, entry) => {
+      // These need a storage identity, a point or an operation to answer 200.
+      // A 400 or 503 is the route's own data/capability answer, not the session
+      // boundary; an ungranted token must not get SESSION_REQUIRED here.
+      const res = await callRoute(entry, { token: true });
+      expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.code).not.toBe(OPERATOR_LOCAL_SESSION_REQUIRED_CODE);
+    },
+  );
+
+  it('pins the policy list and scan-result reads as existing permission', () => {
+    for (const [method, path] of [
+      ['GET', '/security/policies'],
+      ['GET', '/security/scans'],
+      ['GET', '/security/scans/42'],
+    ] as const) {
+      expect(adminRouteFor(method, path)?.decision, `${method} ${path}`).toBe('existing-permission');
+    }
+  });
+});
+
+describe('instance-local routes use their own refusal', () => {
+  it.each([
+    ['ungranted token', { token: true }],
+    ['granted token', { granted: true }],
+  ] as const)('refuses a %s with LOCAL_SESSION_REQUIRED and no grant offer', async (_name, auth) => {
+    const res = await callRoute({ method: 'GET', path: '/users' }, { ...auth, nodeId: currentNodeId });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_LOCAL_SESSION_REQUIRED_CODE);
+    expect(res.body.error).toMatch(/belongs to the instance/i);
+    expect(res.body.error).not.toMatch(/enabled for node administration/i);
+    expect(currentHops).toEqual([]);
+  });
+});
+
+describe('percent-encoded paths are classified at the hub', () => {
+  it('refuses an encoded gated path before the hop', async () => {
+    // A 0.98.5 node has no session backstop, so the hub's classification is
+    // the only boundary for this request. It must not fall through to the node.
+    const res = await request(app)
+      .post('/api/%72ecovery/points/%31/restore')
+      .set('Authorization', grantedToken())
+      .set('x-node-id', String(currentNodeId))
+      .send({});
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    expect(currentHops).toEqual([]);
+  });
+
+  it('refuses an encoded gated path for a person session aimed at a legacy node', async () => {
+    const res = await request(app)
+      .post('/api/%72ecovery/points/%31/restore')
+      .set('Cookie', adminCookie)
+      .set('x-node-id', String(legacyNodeId))
+      .send({});
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('NODE_UPGRADE_REQUIRED');
+    expect(legacyHops).toEqual([]);
+  });
+
+  it('forwards a legitimate encoded non-gated path unchanged', async () => {
+    const res = await request(app)
+      .get('/api/stacks/example%2Dstack')
+      .set('Authorization', grantedToken())
+      .set('x-node-id', String(currentNodeId));
+
+    expect(res.status).toBe(200);
+    expect(currentHops).toEqual([{ method: 'GET', url: '/api/stacks/example%2Dstack' }]);
   });
 });
 

@@ -10,8 +10,11 @@ import { probeTargetCapability } from '../../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../../helpers/remoteCapabilities';
 import {
   isOperatorGrantedTokenAdminRoute,
+  isOperatorLocalSessionAdminRoute,
   isOperatorPersonOnlyAdminRoute,
   isOperatorSessionAdminRoute,
+  OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
+  OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE,
   OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE,
   OPERATOR_SESSION_REQUIRED_CODE,
   OPERATOR_SESSION_REQUIRED_MESSAGE,
@@ -404,12 +407,17 @@ export async function prepareOperatorAssertionHop(
     // expired or cleared). Refuse rather than let the hop fall back to the
     // machine credential on a route the token was selected for.
     if (req.apiTokenScope && isOperatorSessionAdminRoute(req.method, req.path)) {
+      const localOnly = isOperatorLocalSessionAdminRoute(req.method, req.path);
       const personOnly = isOperatorPersonOnlyAdminRoute(req.method, req.path);
       res.status(403).json({
-        error: personOnly
-          ? OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE
-          : OPERATOR_SESSION_REQUIRED_MESSAGE,
-        code: OPERATOR_SESSION_REQUIRED_CODE,
+        error: localOnly
+          ? OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE
+          : personOnly
+            ? OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE
+            : OPERATOR_SESSION_REQUIRED_MESSAGE,
+        code: localOnly
+          ? OPERATOR_LOCAL_SESSION_REQUIRED_CODE
+          : OPERATOR_SESSION_REQUIRED_CODE,
       });
       return false;
     }
