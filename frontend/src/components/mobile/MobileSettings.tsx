@@ -67,7 +67,7 @@ export function MobileSettings({
         </div>
         <div
           className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-4 pb-8 pt-4 flex flex-col gap-6"
-          style={supportCardVisible ? { paddingBottom: 'calc(1rem + 17rem)' } : undefined}
+          data-testid="mobile-settings-section"
         >
           <SettingsSectionContent
             sectionId={activeSection}
@@ -76,6 +76,9 @@ export function MobileSettings({
             quickLinkCandidates={quickLinkCandidates}
             defaultQuickLinkEligibility={defaultQuickLinkEligibility}
           />
+          {supportCardVisible && (
+            <div aria-hidden data-testid="support-card-scroll-reserve" className="h-[17rem] shrink-0" />
+          )}
         </div>
       </div>
     );
@@ -92,7 +95,7 @@ export function MobileSettings({
       />
       <div
         className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-[14px] [&>*+*]:mt-[14px]"
-        style={supportCardVisible ? { paddingBottom: 'calc(1rem + 17rem)' } : undefined}
+        data-testid="mobile-settings-list"
       >
         {groups.map(group => (
           <div
@@ -118,6 +121,9 @@ export function MobileSettings({
             ))}
           </div>
         ))}
+        {supportCardVisible && (
+          <div aria-hidden data-testid="support-card-scroll-reserve" className="h-[17rem] shrink-0" />
+        )}
       </div>
     </div>
   );

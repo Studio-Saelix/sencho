@@ -1,9 +1,10 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { monacoDompurifyAlias } from './monacoDompurifyAlias.ts';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [monacoDompurifyAlias(), react()],
   define: {
     __APP_VERSION__: JSON.stringify('0.0.0-test'),
   },

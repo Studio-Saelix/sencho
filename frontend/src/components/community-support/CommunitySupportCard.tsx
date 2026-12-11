@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { ExternalLink, Star, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -73,6 +73,16 @@ export function CommunitySupportCard() {
     void recordOpen();
   }, [recordOpen]);
 
+  // Escape acts only while focus is inside the card, so a click on the card's
+  // text must put focus on the card itself. Controls keep their own focus: a
+  // click on a button or link must not be pulled back to the region.
+  const handleCardClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target.closest('a, button, input, select, textarea, [role="button"], [contenteditable="true"]')) return;
+    cardRef.current?.focus();
+  }, []);
+
   // Escape dismisses only while focus is inside the card. A global listener
   // used to close it when Escape closed another surface, losing the prompt the
   // operator never answered.
@@ -100,9 +110,11 @@ export function CommunitySupportCard() {
       aria-labelledby={titleId}
       aria-live="polite"
       aria-busy={pending}
+      tabIndex={0}
+      onClick={handleCardClick}
       data-testid="community-support-card"
       data-sn-glass="panel"
-      className="fixed bottom-4 right-4 z-40 w-[calc(100%-2rem)] max-w-sm animate-fade-up border border-glass-border border-t-[color:var(--glass-border)] bg-popover/95 !shadow-none ring-1 ring-glass-border backdrop-blur-[10px] backdrop-saturate-[1.15] drop-shadow-xl transition-colors hover:border-t-[color:var(--glass-border)] max-md:bottom-[calc(var(--sn-mobile-tabbar-h)_+_env(safe-area-inset-bottom)_+_0.75rem)] max-md:left-0 max-md:right-0 max-md:w-full max-md:max-w-none"
+      className="fixed bottom-4 right-4 z-40 w-[calc(100%-2rem)] max-w-sm animate-fade-up border border-glass-border border-t-[color:var(--glass-border)] bg-popover/95 !shadow-none ring-1 ring-glass-border backdrop-blur-[10px] backdrop-saturate-[1.15] drop-shadow-xl transition-colors hover:border-t-[color:var(--glass-border)] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:bottom-[calc(var(--sn-mobile-tabbar-h)_+_env(safe-area-inset-bottom)_+_0.75rem)] max-md:left-0 max-md:right-0 max-md:w-full max-md:max-w-none"
     >
       <div className="p-5">
         <div className="flex items-start justify-between gap-3">

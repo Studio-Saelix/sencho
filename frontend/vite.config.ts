@@ -5,6 +5,7 @@ import { visualizer } from 'rollup-plugin-visualizer'
 import { createHash } from 'crypto'
 import { readFileSync, readdirSync, writeFileSync } from 'fs'
 import path from 'path'
+import { monacoDompurifyAlias } from './monacoDompurifyAlias.ts'
 
 const rootPkg = JSON.parse(readFileSync(path.resolve(__dirname, '../package.json'), 'utf-8'));
 
@@ -116,6 +117,7 @@ function pwaShellServiceWorker(): PluginOption {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
+    monacoDompurifyAlias(),
     react(),
     tailwindcss(),
     pwaShellServiceWorker(),

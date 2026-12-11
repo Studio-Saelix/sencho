@@ -28,6 +28,7 @@ import { SettingsSidebar } from './SettingsSidebar';
 import { SettingsSectionContent } from './SettingsSectionContent';
 import { MastheadStatsProvider, useMastheadStatsValue } from './MastheadStatsContext';
 import { useSettingsVisibility } from './useSettingsVisibility';
+import { useSupportCardVisibleForLayout } from '../community-support/useSupportCardVisibleForLayout';
 import type { NavDestination } from '@/lib/navigation/appNavRegistry';
 import type { ActiveView } from '@/lib/router/routeTypes';
 
@@ -61,6 +62,11 @@ function SettingsPageInner({
     const { activeNode } = useNodes();
     const visibility = useSettingsVisibility();
     const { permissionsStatus } = useAuth();
+    // The support card is fixed over the bottom of the panel. Reserve its
+    // height inside the section's scroll content so the last control can be
+    // scrolled clear; a spacer adds scroll room that padding on the outer
+    // workspace did not, because that padding shortened this h-full page.
+    const supportCardVisible = useSupportCardVisibleForLayout();
 
     // Mobile master/detail: below md the nav rail and the section content cannot
     // sit side by side, so the rail is a full-screen list and choosing a section
@@ -167,6 +173,7 @@ function SettingsPageInner({
     return (
         <div
             className="h-full overflow-auto p-6 flex flex-col gap-4 min-w-0"
+            data-testid="settings-page"
             onKeyDown={handleKeyDown}
         >
             <PageMasthead
@@ -204,6 +211,7 @@ function SettingsPageInner({
                         block
                         viewportRef={contentViewportRef}
                         className="flex-1 min-w-0"
+                        data-testid="settings-section-scroll"
                         onScrollCapture={saveScrollPosition}
                     >
                         <div className="px-7 pt-6 pb-8 flex flex-col gap-6 min-w-0">
@@ -217,6 +225,13 @@ function SettingsPageInner({
                                 quickLinkCandidates={quickLinkCandidates}
                                 defaultQuickLinkEligibility={defaultQuickLinkEligibility}
                             />
+                            {supportCardVisible && (
+                                <div
+                                    aria-hidden
+                                    data-testid="support-card-scroll-reserve"
+                                    className="h-[17rem] shrink-0"
+                                />
+                            )}
                         </div>
                     </ScrollArea>
                 </div>
