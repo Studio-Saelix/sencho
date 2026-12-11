@@ -814,6 +814,7 @@ export function EditorView(props: EditorViewProps) {
                                 <StackFileExplorer
                                     stackName={stackName}
                                     canEdit={can('stack:edit', 'stack', stackName, activeNode?.id)}
+                                    isAdmin={isAdmin}
                                     isDarkMode={isDarkMode}
                                     onNavigateToCompose={() => setActiveTab('compose')}
                                     onNavigateToEnv={() => setActiveTab('env')}

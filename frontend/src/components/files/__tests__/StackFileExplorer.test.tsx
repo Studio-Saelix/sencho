@@ -21,6 +21,7 @@ const h = vi.hoisted(() => ({
   copyMock: vi.fn<(stack: string, from: string, to: string, rootId?: string) => Promise<void>>(),
   listMock: vi.fn<(stack: string, dir: string, rootId?: string) => Promise<FileEntry[]>>(),
   listRootsMock: vi.fn<() => Promise<import('@/lib/stackFilesApi').FileRoot[]>>(async () => []),
+  listOwnedVolumesMock: vi.fn<() => Promise<Set<string>>>(async () => new Set()),
   bulkDeleteMock: vi.fn<(stack: string, paths: string[], rootId?: string) => Promise<{ deleted: string[]; failed: { path: string; error: string }[] }>>(),
   bulkMoveMock: vi.fn<(stack: string, from: string[], toDir: string, rootId?: string) => Promise<{ moved: string[]; failed: { path: string; error: string }[] }>>(),
   bulkDownloadMock: vi.fn<(stack: string, paths: string[], rootId?: string) => Promise<Response>>(),
@@ -62,6 +63,10 @@ vi.mock('@/lib/stackFilesApi', () => ({
 }));
 
 vi.mock('@/lib/download', () => ({ downloadBlob: vi.fn() }));
+
+vi.mock('@/lib/volumeInventory', () => ({
+  listSenchoOwnedVolumeNames: h.listOwnedVolumesMock,
+}));
 
 vi.mock('@/components/ui/toast-store', () => ({
   toast: { error: h.toastError, success: h.toastSuccess, loading: vi.fn(() => 'id'), dismiss: vi.fn() },
@@ -441,6 +446,138 @@ describe('StackFileExplorer bulk selection', () => {
     expect(screen.getByText('2 selected')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Clear selection' }));
     expect(screen.queryByText('2 selected')).not.toBeInTheDocument();
+  });
+});
+
+describe('StackFileExplorer root visibility by role', () => {
+  const stackSourceRoot: FileRoot = {
+    id: 'stack-source',
+    kind: 'stack-source',
+    label: 'Stack source',
+    hostPathOrName: '',
+    mounts: [],
+    readonly: false,
+    accessible: true,
+    browsable: true,
+    writable: true,
+    chmodable: true,
+    dangerous: false,
+    managedSourceOverlap: false,
+    warning: null,
+    backend: 'fs',
+  };
+
+  function root(over: Pick<FileRoot, 'id' | 'kind'> & Partial<FileRoot>): FileRoot {
+    return {
+      label: over.id,
+      hostPathOrName: over.id,
+      mounts: [],
+      readonly: false,
+      accessible: true,
+      browsable: true,
+      writable: true,
+      chmodable: over.kind !== 'volume',
+      dangerous: false,
+      managedSourceOverlap: false,
+      warning: null,
+      backend: over.kind === 'volume' ? 'helper' : 'fs',
+      ...over,
+    };
+  }
+
+  const openVolume = root({ id: 'volume-open', kind: 'volume', hostPathOrName: 'app-config', label: 'App config' });
+  const ownVolume = root({ id: 'volume-own', kind: 'volume', hostPathOrName: 'sencho-data', label: 'Sencho data' });
+  const bindRoot = root({ id: 'bind-config', kind: 'bind', hostPathOrName: '/srv/app/config', label: 'Bind config' });
+
+  function renderExplorer(isAdmin: boolean) {
+    return render(
+      <StackFileExplorer stackName="my-stack" canEdit isAdmin={isAdmin} isDarkMode={false} />,
+    );
+  }
+
+  async function expectSelectedRoot(rootId: string): Promise<void> {
+    await waitFor(() => expect(screen.getByTestId('tree-root').textContent).toBe(`my-stack:${rootId}`));
+  }
+
+  async function rootOptionLabels(): Promise<string[]> {
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('combobox', { name: 'File root' }));
+    const options = await screen.findAllByRole('option');
+    return options.map((option) => (option.textContent ?? '').trim());
+  }
+
+  beforeEach(() => {
+    h.listRootsMock.mockReset();
+    h.listOwnedVolumesMock.mockReset().mockResolvedValue(new Set());
+  });
+
+  it('offers an admin the named volumes that are not Sencho\'s own', async () => {
+    h.listRootsMock.mockResolvedValue([stackSourceRoot, ownVolume, openVolume]);
+    h.listOwnedVolumesMock.mockResolvedValue(new Set(['sencho-data']));
+
+    renderExplorer(true);
+
+    await expectSelectedRoot('volume-open');
+    expect(await rootOptionLabels()).toEqual(['App config', 'Stack source']);
+    expect(h.listOwnedVolumesMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer Sencho\'s own volume to an admin', async () => {
+    h.listRootsMock.mockResolvedValue([stackSourceRoot, ownVolume]);
+    h.listOwnedVolumesMock.mockResolvedValue(new Set(['sencho-data']));
+
+    renderExplorer(true);
+
+    await expectSelectedRoot('stack-source');
+    expect(await rootOptionLabels()).toEqual(['Stack source']);
+  });
+
+  it('does not offer named volumes to a non-admin', async () => {
+    h.listRootsMock.mockResolvedValue([stackSourceRoot, openVolume]);
+
+    renderExplorer(false);
+
+    await expectSelectedRoot('stack-source');
+    expect(await rootOptionLabels()).toEqual(['Stack source']);
+    expect(h.listOwnedVolumesMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps bind roots available to a non-admin', async () => {
+    h.listRootsMock.mockResolvedValue([stackSourceRoot, openVolume, bindRoot]);
+
+    renderExplorer(false);
+
+    await expectSelectedRoot('bind-config');
+    expect(await rootOptionLabels()).toEqual(['Bind config', 'Stack source']);
+  });
+
+  it('keeps bind roots and the stack source available to an admin', async () => {
+    h.listRootsMock.mockResolvedValue([stackSourceRoot, bindRoot, openVolume]);
+
+    renderExplorer(true);
+
+    await expectSelectedRoot('bind-config');
+    expect(await rootOptionLabels()).toEqual(['Bind config', 'App config', 'Stack source']);
+  });
+
+  it('keeps the stack source when the only volume is Sencho\'s own', async () => {
+    h.listRootsMock.mockResolvedValue([stackSourceRoot, ownVolume]);
+    h.listOwnedVolumesMock.mockResolvedValue(new Set(['sencho-data']));
+
+    renderExplorer(true);
+
+    await expectSelectedRoot('stack-source');
+    expect(await rootOptionLabels()).toEqual(['Stack source']);
+  });
+
+  it('offers no named volume when the owned-volume read fails', async () => {
+    h.listRootsMock.mockResolvedValue([stackSourceRoot, openVolume]);
+    h.listOwnedVolumesMock.mockRejectedValue(new Error('inventory unavailable'));
+
+    renderExplorer(true);
+
+    await expectSelectedRoot('stack-source');
+    expect(await rootOptionLabels()).toEqual(['Stack source']);
   });
 });
 
