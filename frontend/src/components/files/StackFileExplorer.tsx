@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrig
 import { toast } from '@/components/ui/toast-store';
 import { downloadStackFile, listStackDirectory, listFileRoots, renameStackPath, copyStackFile, relPathParentDir, nextDuplicateName, isProtectedRootRelPath, normalizeSelection, bulkDeleteStackPaths, bulkMoveStackPaths, bulkDownloadStackFiles, STACK_SOURCE_ROOT_ID } from '@/lib/stackFilesApi';
 import { downloadBlob } from '@/lib/download';
+import { listSenchoOwnedVolumeNames } from '@/lib/volumeInventory';
 import { FileTree } from './FileTree';
 import { FileViewer } from './FileViewer';
 import { FileUploadDropzone } from './FileUploadDropzone';
@@ -21,6 +22,7 @@ import type { PendingAuthoredReveal } from '@/lib/authoredLocation';
 interface StackFileExplorerProps {
   stackName: string;
   canEdit: boolean;
+  isAdmin?: boolean;
   isDarkMode: boolean;
   onNavigateToCompose?: () => void;
   onNavigateToEnv?: () => void;
@@ -99,9 +101,28 @@ function rootOptionLabel(root: FileRoot): string {
   return `${primary}${count}${ro}`;
 }
 
+/**
+ * The roots this account may be offered. Stack-source and bind roots are always
+ * available. A named-volume root is admin-only, and Sencho's own volumes are
+ * never offered to anyone; `null` means the owned-volume set is not known yet,
+ * so every named volume stays out (fail closed).
+ */
+function offeredFileRoots(
+  roots: FileRoot[],
+  isAdmin: boolean,
+  senchoOwnedVolumeNames: ReadonlySet<string> | null,
+): FileRoot[] {
+  return roots.filter((root) => {
+    if (root.kind !== 'volume') return true;
+    if (!isAdmin || senchoOwnedVolumeNames === null) return false;
+    return !senchoOwnedVolumeNames.has(root.hostPathOrName);
+  });
+}
+
 export function StackFileExplorer({
   stackName,
   canEdit,
+  isAdmin = false,
   isDarkMode,
   onNavigateToCompose,
   onNavigateToEnv,
@@ -192,6 +213,9 @@ export function StackFileExplorer({
   // ── file roots (Volumes + Stack source) ──
   const [roots, setRoots] = useState<FileRoot[]>([STACK_SOURCE_FALLBACK]);
   const [selectedRootId, setSelectedRootId] = useState<string>(STACK_SOURCE_ROOT_ID);
+  // Null until the owned-volume read settles. A named volume is not offered
+  // before then, so an own volume can never flash into the selector.
+  const [senchoOwnedVolumeNames, setSenchoOwnedVolumeNames] = useState<ReadonlySet<string> | null>(null);
   // When a root switch is requested while the viewer has unsaved edits, hold it
   // here until the user confirms or cancels in the guard modal.
   const [pendingRootId, setPendingRootId] = useState<string | null>(null);
@@ -207,11 +231,15 @@ export function StackFileExplorer({
   // that arrives afterwards must not replace that explicit choice.
   const rootChosenRef = useRef(false);
 
-  const selectedRoot = useMemo(
-    () => roots.find((r) => r.id === selectedRootId) ?? STACK_SOURCE_FALLBACK,
-    [roots, selectedRootId],
+  const visibleRoots = useMemo(
+    () => offeredFileRoots(roots, isAdmin, senchoOwnedVolumeNames),
+    [roots, isAdmin, senchoOwnedVolumeNames],
   );
-  const volumeRoots = useMemo(() => roots.filter((r) => r.kind !== 'stack-source'), [roots]);
+  const selectedRoot = useMemo(
+    () => visibleRoots.find((r) => r.id === selectedRootId) ?? STACK_SOURCE_FALLBACK,
+    [visibleRoots, selectedRootId],
+  );
+  const mountRoots = useMemo(() => visibleRoots.filter((r) => r.kind !== 'stack-source'), [visibleRoots]);
   const isStackSource = selectedRoot.kind === 'stack-source';
   // Edits are allowed only when the user can edit AND the selected root is writable.
   const rootCanEdit = canEdit && selectedRoot.writable;
@@ -288,33 +316,57 @@ export function StackFileExplorer({
     setPendingSelection(null);
     setRoots([STACK_SOURCE_FALLBACK]);
     setSelectedRootId(STACK_SOURCE_ROOT_ID);
+    setSenchoOwnedVolumeNames(null);
     setPendingRootId(null);
     setSelectedPaths(new Set());
     rootChosenRef.current = false;
   }, [stackName]);
 
-  // Discover the stack's file roots and default to the first browsable volume
-  // root when one exists, otherwise the stack source.
+  // Discover the stack's file roots and default to the first browsable root
+  // this account may open. The owned-volume set is read alongside the roots so
+  // the default never lands on a named volume that is about to be removed.
   useEffect(() => {
     let cancelled = false;
-    listFileRoots(stackName)
-      .then((fetched) => {
+    const ownedVolumeNames = isAdmin
+      ? listSenchoOwnedVolumeNames().catch(() => null)
+      : Promise.resolve<ReadonlySet<string>>(new Set());
+    Promise.all([listFileRoots(stackName), ownedVolumeNames])
+      .then(([fetched, owned]) => {
         if (cancelled) return;
         const list = fetched.length ? fetched : [STACK_SOURCE_FALLBACK];
+        setSenchoOwnedVolumeNames(owned);
         setRoots(list);
         // A location the operator already opened owns the selection; the late
         // root list must not redirect a completed source reveal to a volume.
         if (rootChosenRef.current) return;
-        const defaultVolume = list.find((r) => r.kind !== 'stack-source' && r.browsable);
+        const defaultVolume = offeredFileRoots(list, isAdmin, owned)
+          .find((r) => r.kind !== 'stack-source' && r.browsable);
         setSelectedRootId(defaultVolume?.id ?? STACK_SOURCE_ROOT_ID);
       })
       .catch(() => {
         if (cancelled) return;
         setRoots([STACK_SOURCE_FALLBACK]);
+        setSenchoOwnedVolumeNames(null);
         if (!rootChosenRef.current) setSelectedRootId(STACK_SOURCE_ROOT_ID);
       });
     return () => { cancelled = true; };
-  }, [stackName]);
+  }, [stackName, isAdmin]);
+
+  // A role change or a refreshed owned-volume set can remove the selected root.
+  // Fall back to the stack source rather than browsing a root the account no
+  // longer has.
+  useEffect(() => {
+    if (selectedRootId === STACK_SOURCE_ROOT_ID) return;
+    if (visibleRoots.some((r) => r.id === selectedRootId)) return;
+    // The root list and the role can settle after a selection was made; falling
+    // back here is the one place that reacts to a root disappearing.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setSelectedRootId(STACK_SOURCE_ROOT_ID);
+    setSelectedPath(null);
+    setSelectedEntry(null);
+    setCurrentDir('');
+    setSelectedPaths(new Set());
+  }, [visibleRoots, selectedRootId]);
 
   const refresh = useCallback(() => setRefreshKey((k) => k + 1), []);
 
@@ -652,10 +704,10 @@ export function StackFileExplorer({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {volumeRoots.length > 0 && (
+              {mountRoots.length > 0 && (
                 <SelectGroup>
                   <SelectLabel className="text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">Volumes</SelectLabel>
-                  {volumeRoots.map((r) => (
+                  {mountRoots.map((r) => (
                     <SelectItem key={r.id} value={r.id} disabled={!r.browsable} className="text-xs font-mono">
                       {rootOptionLabel(r)}{r.browsable ? '' : ' (unavailable)'}
                     </SelectItem>
@@ -674,7 +726,7 @@ export function StackFileExplorer({
               <span>{selectedRoot.warning}</span>
             </p>
           )}
-          {volumeRoots.length === 0 && (
+          {mountRoots.length === 0 && (
             <p className="text-[10px] text-stat-subtitle italic">
               No browsable stack volumes detected. Sencho can only browse mounted folders declared by this stack.
             </p>
