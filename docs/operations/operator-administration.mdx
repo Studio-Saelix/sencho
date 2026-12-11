@@ -50,7 +50,10 @@ On an **Administered** node, the node applies the same role and scoped-permissio
 | Instance-scoped settings | `system:settings` | Admin only | `403 PERMISSION_DENIED` |
 | Maintenance mutations | Admin role | Admin only | `403 ADMIN_REQUIRED` |
 | Authentication-changing settings | `system:settings` and a local session | A user signed in on the node itself | `403 LOCAL_SESSION_REQUIRED`, including for an Admin hub operator |
-| Diagnostics, stack reads and fleet reads | The matching read permission | Every role with that permission | `403 PERMISSION_DENIED` |
+| Diagnostics | Admin role, through a person session | Admin only | `403 ADMIN_REQUIRED` |
+| Stack and fleet reads | The matching read permission | Every role with that permission | `403 PERMISSION_DENIED` |
+
+Diagnostics and the environment report are reads, but the node requires a person session and the Admin role for them, so a Node Admin, Deployer, Viewer or Auditor is refused `403 ADMIN_REQUIRED`.
 
 ### Settings sections and their permission
 
