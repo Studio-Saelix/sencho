@@ -7,7 +7,7 @@ import SelfUpdateService from '../services/SelfUpdateService';
 import SelfIdentityService from '../services/SelfIdentityService';
 import { ImageOperationService } from '../services/ImageOperationService';
 import { NodeInstallationIdentity, NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
-import { OP_ASSERTION_CAPABILITY } from '../services/operatorAssertion/capability';
+import { OP_ASSERTION_CAPABILITY, OP_ASSERTION_V2_CAPABILITY } from '../services/operatorAssertion/capability';
 
 // Captured at boot. Exposed via /api/health and /api/meta so the Fleet update
 // overlay can distinguish a brand-new process from the old one still mid-pull.
@@ -58,11 +58,15 @@ metaRouter.get('/meta', async (_req: Request, res: Response): Promise<void> => {
     // key that the hub may still sign with. Before that a minted assertion
     // would be refused on every hop, so the hub must not mint at all; the node
     // keeps its ordinary session refusal. A node whose only pin is retired
-    // advertises no assertion capability and stays reachable for ordinary
-    // proxied work until it is re-enrolled or re-pinned.
+    // advertises neither the version 1 nor the version 2 assertion capability
+    // and stays reachable for ordinary proxied work until it is re-enrolled or
+    // re-pinned.
     capabilities: NodeOperatorKeyring.getInstance().hasTrustedPin()
       ? getActiveCapabilities()
-      : getActiveCapabilities().filter((capability) => capability !== OP_ASSERTION_CAPABILITY),
+      : getActiveCapabilities().filter(
+        (capability) => capability !== OP_ASSERTION_CAPABILITY
+          && capability !== OP_ASSERTION_V2_CAPABILITY,
+      ),
     startedAt: processStartedAt,
     experimental: process.env.SENCHO_EXPERIMENTAL === 'true',
     // The node's per-installation identity, so a hub can bind it when a proxy
