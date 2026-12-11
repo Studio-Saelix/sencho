@@ -206,6 +206,46 @@ describe('MobileFleet node identity', () => {
     expect(screen.queryByText('Pilot')).not.toBeInTheDocument();
   });
 
+  it('makes the phone trust chip an interactive sibling that opens the same administration sheet', async () => {
+    const proxy = edge({ id: 2, name: 'Edge', mode: 'proxy' });
+    useNodesMock.mockReturnValue({
+      nodes: [proxy],
+      activeNode: null,
+      nodeMeta: new Map([[2, {
+        version: '0.98.7',
+        capabilities: ['operator-sessions-v1', 'operator-assertion-v1'],
+        fetchedAt: Date.now(),
+      }]]),
+      refreshNodeMeta: vi.fn(),
+      hasCapability: vi.fn(() => false),
+    });
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url === '/fleet/overview') return okJson([proxy]);
+      if (url === '/fleet/update-status') return okJson({ nodes: [] });
+      if (url === '/nodes/2/operator-identity') {
+        return okJson({
+          bound: 'installation-1', boundAt: 1, pending: null, pendingAt: null,
+          reportedKeyIds: [], reportedAt: null,
+          activeKid: 'hk_0123456789abcdef0123456789abcdef',
+          activeFingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          retiredKids: [], state: 'unpinned',
+        });
+      }
+      return okJson({});
+    });
+    render(<MobileFleet headerActions={null} onInspectNode={vi.fn()} onInspectStack={vi.fn()} />);
+
+    await screen.findByTestId('operator-trust-indicator');
+    await waitFor(() => expect(screen.getByTestId('operator-trust-indicator')).toHaveAttribute('data-state', 'pinned'));
+    const chip = screen.getByTestId('operator-trust-indicator');
+    expect(chip.tagName).toBe('BUTTON');
+    const cardButton = screen.getByRole('button', { name: /Edge/ });
+    expect(cardButton.contains(chip)).toBe(false);
+
+    fireEvent.click(chip);
+    expect(await screen.findByText('Remote administration')).toBeInTheDocument();
+  });
+
   it('shows the readiness badge for a bootstrapped node that has not passed its check', async () => {
     useNodesMock.mockReturnValue({
       nodes: [{

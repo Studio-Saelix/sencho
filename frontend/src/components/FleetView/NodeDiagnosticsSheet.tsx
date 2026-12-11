@@ -236,7 +236,7 @@ export function NodeDiagnosticsSheet({
     const isRemote = node?.type === 'remote';
     const nodeId = node?.id ?? null;
     const capabilityBlocker = node
-        ? nodeDiagnosticsBlocker({ isAdmin, version, capabilities, identity: null })
+        ? nodeDiagnosticsBlocker({ isAdmin, version, capabilities, mode: node.mode, identity: null })
         : null;
     const shouldReadIdentity = Boolean(open && isRemote && isAdmin && capabilityBlocker === null);
     const trust = useOperatorTrust({
@@ -309,7 +309,7 @@ export function NodeDiagnosticsSheet({
     }, [nodeId, isRemote]);
 
     const blocker = node
-        ? nodeDiagnosticsBlocker({ isAdmin, version, capabilities, identity: trust.identity })
+        ? nodeDiagnosticsBlocker({ isAdmin, version, capabilities, mode: node.mode, identity: trust.identity })
         : null;
     const ready = Boolean(open && isRemote && isAdmin && blocker === null && trust.identity !== null);
 

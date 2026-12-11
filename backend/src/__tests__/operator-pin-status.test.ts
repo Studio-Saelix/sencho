@@ -69,7 +69,7 @@ async function readStatus(nodeId: number): Promise<Record<string, unknown>> {
 }
 
 describe('derived pin state', () => {
-  it('reads an empty report as unpinned and still returns the hub view', async () => {
+  it('reads an empty Pilot report as unpinned and still returns the hub view', async () => {
     DatabaseService.getInstance().updateNode(boundPilotId, {
       operator_reported_key_ids: '',
       operator_reported_at: null,

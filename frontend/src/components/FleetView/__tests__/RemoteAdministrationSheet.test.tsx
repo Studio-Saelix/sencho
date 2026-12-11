@@ -162,12 +162,55 @@ describe('RemoteAdministrationSheet', () => {
         expect(screen.getByRole('link', { name: 'Upgrade guidance' })).toHaveAttribute('href', 'https://docs.sencho.io/operations/upgrade');
     });
 
-    it('tells a proxy node to pin itself without asking the hub for a pin block', async () => {
+    it('tells a proxy node to pin through its own API and never names a trust settings UI', async () => {
         reads(UNPINNED);
-        renderPanel({ node: { ...NODE, mode: 'proxy' } });
-        await waitFor(() => expect(screen.getByTestId('status-answer')).toHaveAttribute('data-state', 'unpinned'));
-        expect(await screen.findByTestId('operator-pin-proxy')).toHaveTextContent(/pins the hub key on itself/);
+        renderPanel({ node: { ...NODE, mode: 'proxy' }, capabilities: null });
+        await waitFor(() => expect(screen.getByTestId('status-answer')).toHaveAttribute('data-state', 'unknown'));
+        const proxy = await screen.findByTestId('operator-pin-proxy');
+        expect(proxy).toHaveTextContent(/local administrator on the node posts the active hub key/);
+        expect(proxy).toHaveTextContent('/api/operator-trust/trusted-hubs');
+        expect(proxy).not.toHaveTextContent(/trust settings/i);
+        expect(screen.queryByTestId('operator-pin-block')).not.toBeInTheDocument();
         expect(apiFetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/nodes/7/operator-pin');
+    });
+
+    it('renders a proxy with the capability advertised as admin ready, not unpinned', async () => {
+        reads(identity({ reportedKeyIds: [], state: 'unpinned' }));
+        renderPanel({
+            node: { ...NODE, mode: 'proxy' },
+            capabilities: ['operator-sessions-v1', 'operator-assertion-v1'],
+        });
+        await waitFor(() => expect(screen.getByTestId('status-answer')).toHaveAttribute('data-state', 'pinned'));
+        expect(screen.getByTestId('status-answer')).toHaveTextContent('Administration available within your role');
+        expect(screen.queryByText('Hub key not pinned')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('operator-pin-proxy')).not.toBeInTheDocument();
+    });
+
+    it('keeps the compose pin block for a Pilot and does not offer the proxy API path', async () => {
+        reads(UNPINNED, PIN_COPYABLE);
+        renderPanel();
+        await screen.findByTestId('operator-pin-block');
+        expect(screen.getByTestId('operator-pin-block')).toHaveTextContent(/sencho-agent/);
+        expect(screen.queryByTestId('operator-pin-proxy')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('operator-pin-proxy-cli')).not.toBeInTheDocument();
+    });
+
+    it('offers a verify verb that says the state waits for an agent reconnect', async () => {
+        reads(UNPINNED, PIN_COPYABLE);
+        renderPanel();
+        const verify = await screen.findByTestId('operator-pin-verify');
+        expect(verify).toHaveTextContent(/changes only when the agent reconnects and reports the key/);
+        const button = within(verify).getByRole('button', { name: 'Verify pin' });
+        apiFetchMock.mockClear();
+        await userEvent.click(button);
+        await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/nodes/7/operator-identity', { localOnly: true }));
+    });
+
+    it('opens on the pin step when the Fleet chip asked for it', async () => {
+        reads(UNPINNED, PIN_COPYABLE);
+        renderPanel({ focusPinOnOpen: true });
+        await waitFor(() => expect(screen.getByTestId('operator-pin-step')).toHaveFocus());
+        expect(screen.getByTestId('operator-pin-environment')).toBeInTheDocument();
     });
 
     it('keeps loading honest: it is not offline and not unpinned', async () => {

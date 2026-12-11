@@ -12,8 +12,12 @@ import { formatVersion } from '@/lib/version';
 /** The advisory pin state the hub derives from the key ids a node last reported. */
 export type OperatorPinState = 'pinned' | 'unpinned' | 'retired' | 'foreign' | 'identity_unbound';
 
-/** The state the panel shows. `pending` outranks the derived pin state and `too_old` outranks both. */
-export type OperatorTrustStateId = OperatorPinState | 'pending' | 'too_old';
+/**
+ * The state the panel shows. `pending` outranks the derived pin state and
+ * `too_old` outranks both. `unknown` and `unavailable` are for a proxy node,
+ * whose truth is the capability probe rather than a key-id report.
+ */
+export type OperatorTrustStateId = OperatorPinState | 'pending' | 'too_old' | 'unknown' | 'unavailable';
 
 export interface OperatorIdentityView {
     bound: string | null;
@@ -46,6 +50,8 @@ export interface OperatorPinView {
 /** A node too old to advertise remote administration. The docs name 0.98.6 as the first release. */
 export const MIN_OPERATOR_ADMIN_VERSION = '0.98.6';
 export const OPERATOR_SESSIONS_CAPABILITY = 'operator-sessions-v1';
+/** A node advertises this only while it holds a trusted hub pin. Minting uses it as the gate. */
+export const OPERATOR_ASSERTION_CAPABILITY = 'operator-assertion-v1';
 
 export const OPERATOR_TRUST_LABEL: Record<OperatorTrustStateId, string> = {
     pinned: 'Admin ready',
@@ -55,6 +61,8 @@ export const OPERATOR_TRUST_LABEL: Record<OperatorTrustStateId, string> = {
     retired: 'Key retired',
     foreign: 'Foreign key',
     too_old: 'Upgrade needed',
+    unknown: 'Trust unknown',
+    unavailable: 'Admin unavailable',
 };
 
 export const OPERATOR_TRUST_TONE: Record<OperatorTrustStateId, Extract<StatusTone, 'success' | 'warning' | 'destructive'>> = {
@@ -65,6 +73,8 @@ export const OPERATOR_TRUST_TONE: Record<OperatorTrustStateId, Extract<StatusTon
     retired: 'warning',
     foreign: 'destructive',
     too_old: 'warning',
+    unknown: 'warning',
+    unavailable: 'warning',
 };
 
 export type OperatorTrustBadgeVariant = 'success' | 'warning' | 'destructive';
@@ -77,6 +87,8 @@ export const OPERATOR_TRUST_BADGE_VARIANT: Record<OperatorTrustStateId, Operator
     retired: 'warning',
     foreign: 'destructive',
     too_old: 'warning',
+    unknown: 'warning',
+    unavailable: 'warning',
 };
 
 type Semver = readonly [number, number, number];
@@ -117,12 +129,45 @@ export function operatorNodeTooOld(input: {
     return compareSemver(version, parseSemver(MIN_OPERATOR_ADMIN_VERSION)!) < 0;
 }
 
-/** Resolve the seven display states from the advisory identity plus the node's version/capabilities. */
+/**
+ * Resolve a proxy node from the capability probe, not from reported key ids.
+ *
+ * A proxy has no tunnel, so its key-id report is always empty and can never
+ * prove a pin. The fact the hub actually holds is whether the node advertises
+ * `operator-assertion-v1`, which `/api/meta` withholds until the node holds a
+ * trusted pin. Minting uses that same fact. A missing capability report stays
+ * unknown: it is not evidence that the pin is missing.
+ */
+function resolveProxyTrustState(
+    identity: OperatorIdentityView,
+    capabilities: readonly string[] | null | undefined,
+): OperatorTrustStateId {
+    // A pending identity is a known change and must be confirmed even when the
+    // capability report is missing.
+    if (identity.pending) return 'pending';
+    if (!Array.isArray(capabilities) || capabilities.length === 0) return 'unknown';
+    if (!capabilities.includes(OPERATOR_ASSERTION_CAPABILITY)) return 'unavailable';
+    // The capability says the node holds a trusted pin. The binding still
+    // decides whether the hub may mint for it.
+    if (!identity.bound) return 'identity_unbound';
+    return 'pinned';
+}
+
+/**
+ * Resolve the display state from the advisory identity plus the node's
+ * version/capabilities. A proxy node ignores the pin state derived from key-id
+ * reports, because it never has a tunnel to report them.
+ */
 export function resolveOperatorTrustState(
     identity: OperatorIdentityView,
-    input: { version?: string | null; capabilities?: readonly string[] | null } = {},
+    input: {
+        version?: string | null;
+        capabilities?: readonly string[] | null;
+        mode?: string | null;
+    } = {},
 ): OperatorTrustStateId {
     if (operatorNodeTooOld(input)) return 'too_old';
+    if (input.mode === 'proxy') return resolveProxyTrustState(identity, input.capabilities);
     if (identity.pending) return 'pending';
     return identity.state;
 }
@@ -194,6 +239,22 @@ export function operatorTrustAnswer({ state, version }: OperatorTrustAnswerInput
                 line: version
                     ? `This node runs ${formatVersion(version)} and does not advertise remote administration. Upgrade it to ${MIN_OPERATOR_ADMIN_VERSION} or later, then reconnect.`
                     : `This node does not advertise remote administration. Upgrade it to ${MIN_OPERATOR_ADMIN_VERSION} or later, then reconnect.`,
+            };
+        case 'unknown':
+            return {
+                tone: 'warning',
+                status: 'unknown',
+                icon: ShieldQuestion,
+                title: 'Administration state unknown',
+                line: 'The hub has not read this node capability report, so it cannot tell whether delegated administration works. Read the node capabilities again.',
+            };
+        case 'unavailable':
+            return {
+                tone: 'warning',
+                status: 'unavailable',
+                icon: ShieldQuestion,
+                title: 'Delegated administration unavailable',
+                line: 'This node does not advertise operator-assertion-v1, so the hub cannot administer it. Pin this hub key on the node through its local operator trust API, then reconnect.',
             };
     }
 }

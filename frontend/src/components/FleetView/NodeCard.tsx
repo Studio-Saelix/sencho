@@ -81,7 +81,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
     const [cordonModalOpen, setCordonModalOpen] = useState(false);
 
     const { isAdmin, can } = useAuth();
-    const { nodes: registryNodes, nodeMeta } = useNodes();
+    const { nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
     const registryNode = registryNodes.find(n => n.id === node.id);
     const isLastLocal = registryNode?.type === 'local' && registryNodes.filter(n => n.type === 'local').length <= 1;
     const canManageNode = can('node:manage', 'node', String(node.id));
@@ -219,6 +219,10 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                         enabled
                                         version={updateStatus?.version ?? registryNode?.pilot_agent_version ?? null}
                                         capabilities={nodeMeta?.get(node.id)?.capabilities ?? null}
+                                        mode={registryNode?.mode ?? node.mode ?? null}
+                                        onLoadCapabilities={refreshNodeMeta
+                                            ? () => { void refreshNodeMeta(node.id); }
+                                            : undefined}
                                         onOpen={onOpenRemoteAdministration}
                                     />
                                 )}

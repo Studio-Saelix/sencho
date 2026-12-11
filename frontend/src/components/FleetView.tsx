@@ -126,10 +126,11 @@ export function FleetView({
 
     const [initialUpdatesTab, setInitialUpdatesTab] = useState<'nodes' | 'changelog'>('nodes');
     const [detailsNodeId, setDetailsNodeId] = useState<number | null>(null);
-    const [remoteAdminNodeId, setRemoteAdminNodeId] = useState<number | null>(null);
-    const openRemoteAdministration = useCallback((nodeId: number) => {
+    const [remoteAdmin, setRemoteAdmin] = useState<{ nodeId: number; focusPin: boolean } | null>(null);
+    const remoteAdminNodeId = remoteAdmin?.nodeId ?? null;
+    const openRemoteAdministration = useCallback((nodeId: number, intent?: 'pin') => {
         setDetailsNodeId(null);
-        setRemoteAdminNodeId(nodeId);
+        setRemoteAdmin({ nodeId, focusPin: intent === 'pin' });
     }, []);
     const [diagnosticsNodeId, setDiagnosticsNodeId] = useState<number | null>(null);
     const openNodeDiagnostics = useCallback((nodeId: number) => {
@@ -426,7 +427,7 @@ export function FleetView({
 
             <RemoteAdministrationSheet
                 open={remoteAdminNodeId !== null}
-                onOpenChange={(open) => { if (!open) setRemoteAdminNodeId(null); }}
+                onOpenChange={(open) => { if (!open) setRemoteAdmin(null); }}
                 node={remoteAdminNodeId !== null ? (overview.allNodes.find(n => n.id === remoteAdminNodeId) ?? null) : null}
                 canManage={remoteAdminNodeId !== null && can('node:manage', 'node', String(remoteAdminNodeId))}
                 version={remoteAdminNodeId !== null
@@ -435,6 +436,10 @@ export function FleetView({
                         ?? null)
                     : null}
                 capabilities={remoteAdminNodeId !== null ? (nodeMeta.get(remoteAdminNodeId)?.capabilities ?? null) : null}
+                onRefreshCapabilities={remoteAdminNodeId !== null
+                    ? () => { void refreshNodeMeta(remoteAdminNodeId, true); }
+                    : undefined}
+                focusPinOnOpen={remoteAdmin?.focusPin ?? false}
             />
 
             <NodeDiagnosticsSheet
