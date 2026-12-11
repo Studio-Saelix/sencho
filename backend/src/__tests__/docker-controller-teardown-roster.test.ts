@@ -17,6 +17,7 @@ const { mockDocker, composeDirRef, removedRef } = vi.hoisted(() => ({
     listVolumes: vi.fn(),
     listContainers: vi.fn().mockResolvedValue([]),
     getVolume: vi.fn(),
+    getContainer: vi.fn(),
     modem: { dial: vi.fn() },
   },
   composeDirRef: { current: '' },
@@ -44,6 +45,7 @@ vi.mock('../services/DatabaseService', () => ({
 }));
 
 import DockerController from '../services/DockerController';
+import { CacheService } from '../services/CacheService';
 
 const COPY = 'name: shared\nservices:\n  web:\n    image: alpine\n';
 
@@ -108,8 +110,36 @@ describe('DockerController - fail-closed teardown roster', () => {
       removed: 0,
       remaining: ['shared_data'],
       reason: 'unreadable-stack',
+      unreadableStack: 'original',
     });
     expect(removedRef.current).toEqual([]);
+  });
+
+  it('refuses a volume teardown before stopping when another folder cannot be read', async () => {
+    await write('copy', 'compose.yaml', COPY);
+    await write('original', 'compose.yaml', COPY);
+    await fs.chmod(path.join(composeDirRef.current, 'original'), 0o000);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim(
+      'copy',
+      'shared',
+      { requireVolumeAttribution: true },
+    );
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'an unreadable stack (original) may claim the Compose project',
+    });
+  });
+
+  it('still allows a plain teardown beside a folder it cannot read', async () => {
+    await write('copy', 'compose.yaml', COPY);
+    await write('original', 'compose.yaml', COPY);
+    await fs.chmod(path.join(composeDirRef.current, 'original'), 0o000);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('copy', 'shared');
+
+    expect(result).toEqual({ safe: true });
   });
 
   it('keeps a COMPOSE_FILE-only holder volume when a catalogued copy is deleted with volumes', async () => {
@@ -123,6 +153,7 @@ describe('DockerController - fail-closed teardown roster', () => {
       removed: 0,
       remaining: ['shared_data'],
       reason: 'unreadable-stack',
+      unreadableStack: 'holder',
     });
     expect(removedRef.current).toEqual([]);
   });
@@ -152,5 +183,55 @@ describe('DockerController - fail-closed teardown roster', () => {
 
     expect(result).toEqual({ removed: 1, remaining: [] });
     expect(removedRef.current).toEqual(['shared_data']);
+  });
+
+  it('identifies stacks through a symlinked compose root in the sidebar statuses', async () => {
+    const root = composeDirRef.current;
+    const realRoot = path.join(root, 'real');
+    const linkRoot = path.join(root, 'link');
+    const put = async (stack: string, file: string, body: string) => {
+      await fs.mkdir(path.join(realRoot, stack), { recursive: true });
+      await fs.writeFile(path.join(realRoot, stack, file), body, 'utf8');
+    };
+    await put('empty-stack', 'compose.yaml', 'services:\n  web:\n    image: alpine\n');
+    await put('empty-stack', '.env', 'COMPOSE_PROJECT_NAME=\n');
+    await put('shop-a', 'compose.yaml', 'name: shop\nservices:\n  web:\n    image: alpine\n');
+    await put('shop-b', 'compose.yaml', 'name: shop\nservices:\n  web:\n    image: alpine\n');
+    await put('broken-stack', 'compose.yaml', 'services: [\n');
+    await fs.symlink(realRoot, linkRoot);
+    composeDirRef.current = linkRoot;
+    CacheService.getInstance().flush();
+
+    const running = (id: string, project: string, dir: string) => ({
+      Id: id,
+      Names: [`/${id}`],
+      State: 'running',
+      Status: 'Up',
+      Created: 1000,
+      Labels: {
+        'com.docker.compose.project': project,
+        'com.docker.compose.project.working_dir': dir,
+        'com.docker.compose.project.config_files': `${dir}/compose.yaml`,
+      },
+    });
+    mockDocker.getContainer.mockReturnValue({
+      inspect: vi.fn().mockResolvedValue({ State: { StartedAt: '2026-06-09T12:00:00.000Z' } }),
+    });
+    mockDocker.listContainers.mockResolvedValue([
+      running('empty-c1', 'empty-stack', path.join(realRoot, 'empty-stack')),
+      running('shop-a-c1', 'shop', path.join(realRoot, 'shop-a')),
+      running('broken-c1', 'broken-stack', path.join(realRoot, 'broken-stack')),
+    ]);
+
+    const result = await DockerController.getInstance(1).getBulkStackStatuses([
+      'empty-stack', 'shop-a', 'shop-b', 'broken-stack',
+    ]);
+
+    // Compose records the resolved folder in its labels while the node stores a
+    // symlinked compose_dir. The sidebar must still find each running stack.
+    expect(result['empty-stack'].status).toBe('running');
+    expect(result['shop-a'].status).toBe('running');
+    expect(result['shop-b'].status).toBe('unknown');
+    expect(result['broken-stack'].status).toBe('running');
   });
 });

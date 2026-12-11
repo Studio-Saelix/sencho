@@ -3499,7 +3499,26 @@ paths:
                     type: string
                     enum: [recovery_volume_protected]
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: >
+            The delete failed. When the code is `volume_cleanup_failed`, the
+            stack's volumes could not be removed and its files were kept so the
+            volumes stay attributable; `keptVolumes` names them. Any other body
+            is a generic failure.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                    enum: [volume_cleanup_failed]
+                  keptVolumes:
+                    type: array
+                    items:
+                      type: string
 
   /api/stacks/{stackName}/envs:
     get:

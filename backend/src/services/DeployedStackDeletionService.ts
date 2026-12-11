@@ -74,6 +74,8 @@ export type DeleteDeployedStackResult =
       code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'volume_cleanup_failed' | 'project_claim_conflict' | 'data_restore' | 'failed';
       error: string;
       existingAction?: string;
+      /** Volume names kept on the node when the cleanup could not remove them. */
+      keptVolumes?: string[];
     };
 
 type DirProbe = { kind: 'absent' } | { kind: 'present' } | { kind: 'error'; error: string };
@@ -407,12 +409,15 @@ export class DeployedStackDeletionService {
       // a volume to; the cleanup would guess the folder name and could remove a
       // differently started project's volume.
       if (intent.prune_volumes_requested === 1 && !stackDirAbsent) {
-        const cleanupCause = (reason: string | undefined): string => {
+        const cleanupCause = (reason: string | undefined, unreadableStack: string | undefined): string => {
           switch (reason) {
             case 'identity-unreadable': return 'its Compose identity could not be read';
             case 'ambiguous-project': return 'more than one stack claims its Compose project';
             case 'other-stack': return 'its Compose project belongs to another stack';
-            case 'unreadable-stack': return 'another unreadable stack may claim its Compose project';
+            case 'unreadable-stack':
+              return unreadableStack
+                ? `the stack folder "${unreadableStack}" cannot be read; fix or remove it and retry`
+                : 'another unreadable stack may claim its Compose project';
             case 'roster-unreadable': return 'the stack roster could not be read';
             case 'daemon-refused': return 'the daemon refused a volume removal';
             default: return 'the volume list or its usage could not be read';
@@ -420,10 +425,12 @@ export class DeployedStackDeletionService {
         };
         let remaining: string[] = [];
         let reason: string | undefined;
+        let unreadableStack: string | undefined;
         try {
           const cleanup = await DockerController.getInstance(nodeId).pruneVolumesForDeletedStack(stackName);
           remaining = cleanup.remaining;
           reason = cleanup.reason;
+          unreadableStack = cleanup.unreadableStack;
         } catch (pruneErr) {
           remaining = ['unknown'];
           reason = undefined;
@@ -440,7 +447,8 @@ export class DeployedStackDeletionService {
           return {
             ok: false,
             code: 'volume_cleanup_failed',
-            error: `The stack "${stackName}" has volumes that could not be removed because ${cleanupCause(reason)}. Its files were kept so the volumes stay attributable; delete it again after fixing the cause.`,
+            error: `The stack "${stackName}" has volumes that could not be removed because ${cleanupCause(reason, unreadableStack)}. Its files were kept so the volumes stay attributable; delete it again after fixing the cause.`,
+            keptVolumes: remaining,
           };
         }
       }

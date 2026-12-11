@@ -3640,6 +3640,41 @@ describe('ComposeService - downStack', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
+  it('checks volume attribution before stopping a volume teardown', async () => {
+    setupAutoCloseSpawn();
+    mockTeardownProjectClaim.mockResolvedValueOnce({
+      safe: false,
+      reason: 'an unreadable stack (broken) may claim the Compose project',
+    });
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+
+    await expect(svc.downStack('my-stack', { removeVolumes: true })).rejects.toMatchObject({
+      name: 'ComposeProjectClaimError',
+      code: 'project_claim_conflict',
+    });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
+      'my-stack',
+      'my-stack',
+      { requireVolumeAttribution: true },
+    );
+  });
+
+  it('does not require volume attribution for a plain teardown', async () => {
+    setupAutoCloseSpawn();
+    const svc = ComposeService.getInstance(1);
+    stubRenderedVolumes(svc, ['my-stack_data']);
+
+    await svc.downStack('my-stack');
+
+    expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
+      'my-stack',
+      'my-stack',
+      { requireVolumeAttribution: false },
+    );
+  });
+
   it('writes the snapshot under Sencho data with owner-only permissions and removes it after the down', async () => {
     setupAutoCloseSpawn();
 

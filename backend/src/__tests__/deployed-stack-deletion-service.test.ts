@@ -423,6 +423,45 @@ describe('DeployedStackDeletionService when the Docker endpoint guard refuses th
     prune.mockRestore();
   });
 
+  it('names the unreadable folder that blocked volume cleanup and returns the kept volume names', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const stackName = 'volume-blocked-stack';
+    const dir = path.join(process.env.COMPOSE_DIR!, stackName);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
+    const down = vi.spyOn(ComposeService.prototype, 'downStack').mockResolvedValue(undefined);
+    const prune = vi.spyOn(DockerController.prototype, 'pruneVolumesForDeletedStack')
+      .mockResolvedValue({
+        removed: 0,
+        remaining: ['volume-blocked-stack_data'],
+        reason: 'unreadable-stack',
+        unreadableStack: 'broken-peer',
+      });
+
+    const result = await DeployedStackDeletionService.getInstance().deleteDeployedStack({
+      nodeId: NODE,
+      stackName,
+      pruneVolumes: true,
+      actor: 'tester',
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'volume_cleanup_failed',
+      keptVolumes: ['volume-blocked-stack_data'],
+    });
+    const error = (result as { error: string }).error;
+    expect(error).toContain('the stack folder "broken-peer" cannot be read');
+    expect(error).toContain('fix or remove it and retry');
+    // The public message names the stack folder, never its absolute host path.
+    expect(error).not.toContain(process.env.COMPOSE_DIR!);
+    expect(fs.existsSync(path.join(dir, 'compose.yaml'))).toBe(true);
+    down.mockRestore();
+    prune.mockRestore();
+  });
+
   it('warns about a failed teardown with line breaks and credentials removed', async () => {
     const { ComposeService } = await import('../services/ComposeService');
     const stackName = 'warn-stack';

@@ -1580,6 +1580,74 @@ class DockerController {
   }
 
   /**
+   * The shared fail-closed rule for a teardown that removes volumes: the
+   * deleted stack's own identity must be readable, its project must not be
+   * claimed by another stack, and no other stack on the teardown roster may be
+   * unreadable. The same answer decides the pre-flight refusal and the cleanup,
+   * so a delete never stops containers and only then keeps them for a cause it
+   * could have named before touching anything.
+   *
+   * The unreadable folder is returned by name, never as an absolute path, so a
+   * public response can say which folder to fix.
+   */
+  private async volumeCleanupClaim(
+    stackName: string,
+    project: string,
+    identity?: { project: string | null; unknown: boolean },
+  ): Promise<
+    | { safe: true }
+    | {
+        safe: false;
+        reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable';
+        unreadableStack?: string;
+      }
+  > {
+    const baseDir = this.composeBaseDir();
+    let roster: { stacks: string[]; unreadable: string[] };
+    try {
+      roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
+    } catch {
+      // Without a complete roster the project claim cannot be checked.
+      return { safe: false, reason: 'roster-unreadable' };
+    }
+    const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
+    if (index.ambiguousProjects.has(project)) {
+      return { safe: false, reason: 'ambiguous-project' };
+    }
+    const owner = index.projectToStack.get(project);
+    if (owner !== undefined && owner !== stackName) {
+      return { safe: false, reason: 'other-stack' };
+    }
+    const ownIdentity = identity ?? await readComposeProjectIdentity(stackName, this.nodeId, baseDir);
+    if (ownIdentity.unknown) {
+      return { safe: false, reason: 'identity-unreadable' };
+    }
+    // The teardown roster keeps a folder it cannot read instead of dropping it,
+    // because its authored text may still claim this project. Name the first
+    // such folder so the operator can fix that one.
+    const unknownStacks = new Set(index.unknownStacks);
+    for (const folder of roster.unreadable) unknownStacks.add(folder);
+    const unreadableStack = [...unknownStacks].find((name) => name !== stackName);
+    if (unreadableStack) {
+      return { safe: false, reason: 'unreadable-stack', unreadableStack };
+    }
+    return { safe: true };
+  }
+
+  /** Operator-readable reason for a refused volume cleanup claim. */
+  private static volumeCleanupClaimReason(
+    claim: { reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable'; unreadableStack?: string },
+  ): string {
+    switch (claim.reason) {
+      case 'identity-unreadable': return 'its Compose identity could not be read';
+      case 'ambiguous-project': return 'the Compose project is claimed by more than one stack';
+      case 'other-stack': return 'the Compose project belongs to another stack';
+      case 'unreadable-stack': return `an unreadable stack (${claim.unreadableStack ?? 'unknown'}) may claim the Compose project`;
+      case 'roster-unreadable': return 'the stack roster could not be read';
+    }
+  }
+
+  /**
    * Remove the unused volumes that belong to one stack being deleted. This is
    * the cleanup after `down --volumes`, so a volume the stack no longer
    * declares is still removable by the stack's own project label.
@@ -1594,6 +1662,8 @@ class DockerController {
     removed: number;
     remaining: string[];
     reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'daemon-refused';
+    /** The folder name whose unreadable identity blocks the cleanup, when one can be named. */
+    unreadableStack?: string;
   }> {
     const baseDir = this.composeBaseDir();
     const identity = await readComposeProjectIdentity(stackName, this.nodeId, baseDir);
@@ -1613,37 +1683,19 @@ class DockerController {
     // The teardown roster, not the ordinary stack list: the ordinary list
     // silently drops a folder it cannot read, which is exactly the folder whose
     // project and volumes this cleanup must not attribute to the stack being
-    // deleted. A COMPOSE_FILE-only holder is on the roster too.
-    let roster: { stacks: string[]; unreadable: string[] };
-    try {
-      roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
-    } catch {
-      // Without a complete roster the project claim cannot be checked. Keep any
-      // volume that would have been removed and let the operator retry.
-      if (forProject.length === 0) return { removed: 0, remaining: [] };
-      return { removed: 0, remaining: forProject.map((vol) => vol.Name), reason: 'roster-unreadable' };
-    }
-    const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
-    const unknownStacks = new Set(index.unknownStacks);
-    for (const folder of roster.unreadable) unknownStacks.add(folder);
-
-    const ambiguous = index.ambiguousProjects.has(project);
-    const owner = index.projectToStack.get(project);
-    const foreign = owner !== undefined && owner !== stackName;
-    let reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | null =
-      ambiguous ? 'ambiguous-project' : foreign ? 'other-stack' : identity.unknown ? 'identity-unreadable' : null;
-    if (reason === null && [...unknownStacks].some((s) => s !== stackName)) {
-      // Fail closed: another stack's identity cannot be read, so its authored
-      // text is not consulted and no form of claim has to be recognised. The
-      // deleted stack's leftover volumes stay and are reported, and a retry
-      // finishes once every stack on the node is readable.
-      reason = 'unreadable-stack';
-    }
-    if (reason !== null) {
+    // deleted. A COMPOSE_FILE-only holder is on the roster too. The same rule
+    // decides the delete's pre-flight refusal.
+    const claim = await this.volumeCleanupClaim(stackName, project, identity);
+    if (!claim.safe) {
       // Nothing needs removal when `down --volumes` already cleared every
       // volume for this project; only report a failure when some remain.
       if (forProject.length === 0) return { removed: 0, remaining: [] };
-      return { removed: 0, remaining: forProject.map((vol) => vol.Name), reason };
+      return {
+        removed: 0,
+        remaining: forProject.map((vol) => vol.Name),
+        reason: claim.reason,
+        ...(claim.unreadableStack ? { unreadableStack: claim.unreadableStack } : {}),
+      };
     }
 
     const usage = await this.volumeUsageOrThrow();
@@ -1720,10 +1772,16 @@ class DockerController {
    * containers wherever they were started from. The strict roster is used so an
    * unreadable directory, which could hide a claim, refuses rather than
    * narrowing the evidence.
+   *
+   * A teardown that removes volumes also requires every volume to stay
+   * attributable after the down. `requireVolumeAttribution` applies the same
+   * fail-closed rule the cleanup uses, before anything is stopped, so an
+   * unreadable peer cannot turn a completed teardown into a kept-file failure.
    */
   public async teardownProjectClaim(
     stackName: string,
     project: string,
+    options: { requireVolumeAttribution?: boolean } = {},
   ): Promise<{ safe: boolean; reason?: string }> {
     let roster: { stacks: string[]; unreadable: string[] };
     try {
@@ -1821,6 +1879,12 @@ class DockerController {
     const blocker = await this.unreadableStackClaimingProject(index.unknownStacks, stackName, project);
     if (blocker) {
       return { safe: false, reason: `an unreadable stack (${blocker}) may claim the Compose project` };
+    }
+    if (options.requireVolumeAttribution) {
+      const volumeClaim = await this.volumeCleanupClaim(stackName, project);
+      if (!volumeClaim.safe) {
+        return { safe: false, reason: DockerController.volumeCleanupClaimReason(volumeClaim) };
+      }
     }
     return { safe: true };
   }

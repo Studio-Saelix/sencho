@@ -5270,6 +5270,7 @@ describe('DockerController - deleted stack volume cleanup', () => {
       removed: 0,
       remaining: ['healthy_old'],
       reason: 'unreadable-stack',
+      unreadableStack: 'badyaml',
     });
     expect(removed).toEqual([]);
   });
