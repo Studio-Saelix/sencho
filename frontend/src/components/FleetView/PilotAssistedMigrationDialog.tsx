@@ -76,7 +76,7 @@ const STATE_LABEL: Record<MigrationState, string> = {
 const FAILURE_TEXT: Record<string, string> = {
     expired: 'The allowed time ran out before this node connected. Generate a new enrollment token in Fleet → Pilot credentials, deliver it through your trusted channel, and redeploy the agent.',
     timeout: 'The node received a new credential but did not reconnect before the allowed time ended. Re-enroll this node with a fresh token delivered through your trusted channel.',
-    source_changed: 'This node\'s enrollment changed after the new credential was accepted but before the node reconnected. The migration did not finish and cannot be restarted. Check whether the node was re-enrolled elsewhere, then re-enroll it with a fresh token.',
+    source_changed: 'This node\'s enrollment changed while the migration was open, before the node finished reconnecting. The migration did not finish and cannot be restarted. Check whether the node was re-enrolled elsewhere, then re-enroll it with a fresh token.',
     signing_secret_changed: 'The control instance\'s signing secret changed, so the old credential is no longer valid. Re-enroll this node with a fresh token from the control instance.',
     delivery_failed: 'The new credential could not be delivered. Re-enroll this node with a fresh token from the control instance.',
 };
@@ -252,7 +252,7 @@ export function PilotAssistedMigrationDialog({
                     </div>
                     <div className="rounded-lg border p-3">
                         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <Clock3 className="w-3.5 h-3.5" strokeWidth={1.5} /> Credential accepted
+                            <Clock3 className="w-3.5 h-3.5" strokeWidth={1.5} /> Migration
                         </div>
                         <div className="mt-1 text-sm font-medium">{STATE_LABEL[state]}</div>
                         {state === 'armed' && status?.migration.expiresAt && (
@@ -410,9 +410,11 @@ export function PilotAssistedMigrationDialog({
                     <details className="min-w-0 rounded-md border px-3 py-2 text-xs text-muted-foreground">
                         <summary className="cursor-pointer select-none max-md:min-h-11">Diagnostic proof</summary>
                         {status.migration.legacyFingerprintPrefix && (
-                            <p className="mt-2 font-mono break-all">
-                                Old credential {status.migration.legacyFingerprintPrefix}…
-                                {status.migration.newGenerationPrefix ? ` · new credential ${status.migration.newGenerationPrefix}…` : ''}
+                            <p className="mt-2 font-mono break-words">
+                                Old credential <span className="break-all">{status.migration.legacyFingerprintPrefix}…</span>
+                                {status.migration.newGenerationPrefix ? (
+                                    <> · new credential <span className="break-all">{status.migration.newGenerationPrefix}…</span></>
+                                ) : null}
                             </p>
                         )}
                         {status.migration.lateVerifiedAt && (

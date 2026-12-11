@@ -108,6 +108,9 @@ describe('PilotReenrollmentSheet', () => {
         }, {
             ...rows[1],
             credential: reading({ state: 'failed', lastFailure: { reason: 'legacy token iat did not match', at: Date.now() } }),
+        }, {
+            ...rows[2],
+            migration: { state: 'not_started', expiresAt: null, failureReason: null, armBlockedReason: null },
         }]));
         render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
 
@@ -117,6 +120,9 @@ describe('PilotReenrollmentSheet', () => {
         expect(screen.getByText('A node becomes current only after it reconnects with the new credential. Adding a node back, or a health check, does not mark it current.')).toBeInTheDocument();
         expect(screen.queryByText(/legacy token iat did not match/i)).not.toBeVisible();
         expect(screen.getByText(/last refusal legacy token iat did not match/i)).toBeInTheDocument();
+        const proof = screen.getByText('Diagnostic proof').closest('details')!;
+        expect(within(proof).getByText(/legacy-edge/)).toBeInTheDocument();
+        expect(within(proof).queryByText(/current-edge/)).not.toBeInTheDocument();
     });
 
     it('requires confirmation of immediate disconnection before it sends, then shows results once', async () => {

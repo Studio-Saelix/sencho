@@ -64,6 +64,18 @@ describe('SystemSheet header targets', () => {
     expect(close.className).toContain('max-md:min-h-11');
     expect(close.className).toContain('max-md:min-w-11');
   });
+
+  it('reserves room below md for the larger close target and hides the ESC keycap', () => {
+    render(
+      <SystemSheet open onOpenChange={vi.fn()} crumb={['Stack', 'web']} name="web">
+        body
+      </SystemSheet>,
+    );
+
+    const band = screen.getByRole('navigation', { name: 'Sheet location' }).closest('div');
+    expect(band?.className).toContain('max-md:pr-20');
+    expect(screen.getByText('ESC').className).toContain('max-md:hidden');
+  });
 });
 
 describe('SystemSheet breadcrumb', () => {

@@ -148,8 +148,9 @@ describe('PilotAssistedMigrationDialog', () => {
         });
         render(<PilotAssistedMigrationDialog open onOpenChange={noop} nodeId={7} nodeName="legacy-edge" onChanged={noop} onRouteToWorkflowB={route} />);
         await waitFor(() => expect(screen.getAllByText('Failed').length).toBeGreaterThan(0));
-        expect(screen.getByText(/this node's enrollment changed after the new credential was accepted/i)).toBeInTheDocument();
+        expect(screen.getByText(/this node's enrollment changed while the migration was open/i)).toBeInTheDocument();
         expect(screen.getByText(/check whether the node was re-enrolled elsewhere/i)).toBeInTheDocument();
+        expect(screen.getByText('Migration')).toBeInTheDocument();
         expect(screen.queryByText(/race signal/i)).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: /start migration/i })).not.toBeInTheDocument();
         await user.click(screen.getByRole('button', { name: /re-enroll this node/i }));

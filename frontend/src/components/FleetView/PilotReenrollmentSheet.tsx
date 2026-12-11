@@ -199,7 +199,8 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
     const eligibleRows = useMemo(() => rows.filter((row) => row.credential.eligible), [rows]);
     const selectedRows = useMemo(() => eligibleRows.filter((row) => selected.has(row.nodeId)), [eligibleRows, selected]);
     const diagnosticRows = useMemo(
-        () => rows.filter((row) => row.credential.lastFailure || row.migration),
+        () => rows.filter((row) => row.credential.lastFailure
+            || (row.migration && row.migration.state !== 'not_started')),
         [rows],
     );
     const allEligibleSelected = eligibleRows.length > 0 && selectedRows.length === eligibleRows.length;
