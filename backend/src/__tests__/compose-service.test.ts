@@ -20,6 +20,8 @@ const {
   mockGetContainersByStack, mockGetLegacyOrphanContainersByStack, mockRemoveContainers, mockListContainers,
   mockNoEnvTeardownProjectIsSafe,
   mockTeardownProjectClaim,
+  mockUpProjectClaim,
+  mockReadComposeProjectIdentity,
   mockContainerInspect, mockContainerLogs, mockImageInspect,
   mockGetRegistries, mockResolveDockerConfig,
   mockBackupStackFiles, mockRestoreStackFiles,
@@ -69,6 +71,8 @@ const {
   mockGetContainersByStack: vi.fn().mockResolvedValue([]),
   mockNoEnvTeardownProjectIsSafe: vi.fn().mockResolvedValue({ safe: true }),
   mockTeardownProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
+  mockUpProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
+  mockReadComposeProjectIdentity: vi.fn().mockResolvedValue({ project: null, unknown: true }),
   mockGetLegacyOrphanContainersByStack: vi.fn().mockResolvedValue([]),
   mockRemoveContainers: vi.fn().mockResolvedValue([]),
   mockListContainers: vi.fn().mockResolvedValue([]),
@@ -210,6 +214,7 @@ vi.mock('../services/DockerController', () => ({
       getContainersByStack: mockGetContainersByStack,
       noEnvTeardownProjectIsSafe: mockNoEnvTeardownProjectIsSafe,
       teardownProjectClaim: mockTeardownProjectClaim,
+      upProjectClaim: mockUpProjectClaim,
       getLegacyOrphanContainersByStack: mockGetLegacyOrphanContainersByStack,
       classifyLegacyOrphansForUpdate: mockClassifyLegacyOrphansForUpdate,
       removeContainers: mockRemoveContainers,
@@ -227,6 +232,11 @@ vi.mock('../services/DockerController', () => ({
       }),
     }),
   },
+}));
+
+vi.mock('../services/composeIdentity', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/composeIdentity')>()),
+  readComposeProjectIdentity: (...args: unknown[]) => mockReadComposeProjectIdentity(...args),
 }));
 
 vi.mock('../services/DatabaseService', () => ({
@@ -428,6 +438,8 @@ beforeEach(() => {
   mockResolveDockerConfig.mockResolvedValue({ config: { auths: {} }, warnings: [] });
   mockGetBindMounts.mockResolvedValue(null);
   mockEvaluateDockerEndpointGuard.mockResolvedValue(null);
+  mockReadComposeProjectIdentity.mockResolvedValue({ project: null, unknown: true });
+  mockUpProjectClaim.mockResolvedValue({ safe: true });
   mockLoadStackBuildServices.mockResolvedValue([]);
   mockAssertComposeInputs.mockResolvedValue(undefined);
   mockResolveMissingExternalNetworks.mockResolvedValue({
@@ -1244,9 +1256,45 @@ describe('ComposeService - authoredComposeArgs mesh override', () => {
   });
 });
 
-// ── deployStack ────────────────────────────────────────────────────────
+// ── deployStack and updateStack project ownership ─────────────────────
 
+describe('ComposeService - same-named Compose project', () => {
+  it.each([
+    ['deployStack', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
+    ['updateStack', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true)],
+  ])('refuses %s before Compose runs when the project is running from another folder', async (_label, run) => {
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      reason: 'the Compose project has a container running from another folder (/opt/stacks/shop-copy)',
+    });
 
+    await expect(run(ComposeService.getInstance(1))).rejects.toMatchObject({
+      name: 'ComposeProjectClaimError',
+      code: 'project_claim_conflict',
+    });
+
+    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('runs deploy when only this folder uses the project', async () => {
+    mockSpawn.mockImplementation(() => {
+      const proc = createMockProcess();
+      Promise.resolve().then(() => proc.emit('close', 0));
+      return proc;
+    });
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+
+    const promise = ComposeService.getInstance(1).deployStack('my-stack');
+    await vi.advanceTimersByTimeAsync(3100);
+
+    await expect(promise).resolves.toMatchObject({ recoveryId: null });
+    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+  });
+});
+
+describe('ComposeService - deployStack', () => {
   it('fails closed when a mesh-enabled stack cannot generate its override', async () => {
     mockIsMeshStackEnabled.mockReturnValue(true);
     mockEnsureStackOverride.mockRejectedValue(new Error('mesh override write failed'));
@@ -1256,7 +1304,6 @@ describe('ComposeService - authoredComposeArgs mesh override', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
-describe('ComposeService - deployStack', () => {
   it('blocks a pilot deploy with relative binds before replacing containers when path mapping differs', async () => {
     process.env.SENCHO_MODE = 'pilot';
     const composeDir = path.resolve('/test/compose');

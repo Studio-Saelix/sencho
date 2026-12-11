@@ -26,6 +26,9 @@ vi.mock('../services/NodeRegistry', () => ({
     getInstance: () => ({
       getComposeDir: () => mockState.composeDir,
       getDefaultNodeId: () => 1,
+      // The up-ownership guard reads the container list before Compose runs;
+      // these cases are about the fence, so the node has no containers.
+      getDocker: () => ({ listContainers: async () => [] }),
     }),
   },
 }));

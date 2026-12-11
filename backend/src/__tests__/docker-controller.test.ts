@@ -5798,6 +5798,104 @@ describe('DockerController - teardown project claim', () => {
   });
 });
 
+describe('DockerController - up project claim', () => {
+  beforeEach(() => {
+    mockDocker.listContainers.mockReset();
+    mockDocker.listContainers.mockResolvedValue([]);
+    composeDirRef.current = '/test/compose';
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const containerFrom = (id: string, project: string, dir: string) => ({
+    Id: id,
+    Names: [`/${id}`],
+    State: 'running',
+    Status: 'Up',
+    Labels: {
+      'com.docker.compose.project': project,
+      'com.docker.compose.project.working_dir': dir,
+      'com.docker.compose.project.config_files': `${dir}/compose.yaml`,
+    },
+  });
+
+  it('refuses an up when the project runs from another stack folder', async () => {
+    allStacksRef.current = ['shop', 'copy'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      if (file.endsWith('/copy/compose.yaml')) return 'name: copy\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    // The copy was started outside Sencho with its own -p, so its container
+    // carries the authored project name of the stack being updated.
+    mockDocker.listContainers.mockResolvedValue([
+      containerFrom('c1', 'shop', '/test/compose/copy'),
+    ]);
+
+    const result = await DockerController.getInstance(1).upProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has a container started from another stack folder (copy)',
+    });
+  });
+
+  it('refuses an up when a same-named project still runs from an outside folder', async () => {
+    allStacksRef.current = ['shop'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    vi.spyOn(fs, 'stat').mockResolvedValue({ isDirectory: () => true } as never);
+    mockDocker.listContainers.mockResolvedValue([
+      containerFrom('c1', 'shop', '/srv/hand-made-shop'),
+    ]);
+
+    const result = await DockerController.getInstance(1).upProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has a container running from another folder (/srv/hand-made-shop)',
+    });
+  });
+
+  it('allows an up on a container the stack already owns', async () => {
+    allStacksRef.current = ['shop'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([
+      containerFrom('c1', 'shop', '/test/compose/shop'),
+    ]);
+
+    const result = await DockerController.getInstance(1).upProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('refuses an up on a project two stacks both declare', async () => {
+    allStacksRef.current = ['shop', 'copy'];
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.endsWith('/shop/compose.yaml') || file.endsWith('/copy/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).upProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project is claimed by more than one stack',
+    });
+  });
+});
+
 describe('DockerController - getBulkStackStatuses with an unestablished project', () => {
   beforeEach(() => {
     CacheService.getInstance().flush();

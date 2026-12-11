@@ -30,7 +30,7 @@ import {
 import { deriveStackExposure } from './preflight/exposure';
 import { assertPolicyAllows, type UpdatePolicyResult } from './updatePolicy';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
-import { normalizeComposeProjectName } from './composeIdentity';
+import { normalizeComposeProjectName, readComposeProjectIdentity, type ComposeIdentity } from './composeIdentity';
 
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
@@ -164,7 +164,7 @@ export class ComposeDownFailedError extends Error {
   }
 }
 
-/** A teardown refused because its Compose project is claimed by another stack. */
+/** A stack action refused because its Compose project is claimed by another stack. */
 export class ComposeProjectClaimError extends Error {
   readonly code = 'project_claim_conflict' as const;
   constructor(message: string) {
@@ -840,6 +840,31 @@ export class ComposeService {
   ): Promise<void> {
     const refusal = await this.evaluateHookVolumeCleanup(stackName, cleanup, render);
     if (refusal) throw new SecretVolumeProtectedError(refusal);
+  }
+
+  /**
+   * Refuse an `up` that would replace another stack's running container. The
+   * project is the one Compose resolves from the authored invocation, and the
+   * containers it belongs to are identified by the project plus working-dir and
+   * config-file labels, never by the authored name alone. An identity Sencho
+   * cannot establish is left to the Docker endpoint guard, which already refused
+   * the operation before this ran.
+   */
+  private async assertUpProjectClaimSafe(stackName: string): Promise<void> {
+    let identity: ComposeIdentity;
+    try {
+      identity = await readComposeProjectIdentity(stackName, this.nodeId);
+    } catch {
+      return;
+    }
+    if (identity.unknown || !identity.project) return;
+    const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, identity.project);
+    if (!claim.safe) {
+      throw new ComposeProjectClaimError(
+        `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
+        + 'Nothing was started or replaced; give one stack its own Compose project name or stop the other stack, then try again.',
+      );
+    }
   }
 
   /**
@@ -2499,6 +2524,10 @@ export class ComposeService {
     // Compose's reconciliation purges retained pre_start hook containers with
     // their volumes for a service with no replica left to survive the plan.
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
+    // An `up` matches containers by project label, so a project another folder
+    // also claims would have its container replaced by this one. Refuse before
+    // any network, image, or container is touched.
+    await this.assertUpProjectClaimSafe(stackName);
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -3653,6 +3682,10 @@ export class ComposeService {
     // Compose's reconciliation purges retained pre_start hook containers with
     // their volumes for a service with no replica left to survive the plan.
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
+    // The update's `up --remove-orphans` acts on the whole Compose project, so
+    // a same-named project running from another folder would be replaced while
+    // this stack's images are pulled. Refuse before the capture and the pulls.
+    await this.assertUpProjectClaimSafe(stackName);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const debug = isDebugEnabled();
