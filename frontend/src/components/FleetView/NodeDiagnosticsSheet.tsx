@@ -62,6 +62,13 @@ function responseFailure(response: Response, fallback: string): Promise<ReadFail
         .catch(() => ({ message: fallback }));
 }
 
+function causeMessage(cause: unknown, fallback: string): string {
+    if (!(cause instanceof Error)) return fallback;
+    return cause.message === 'Unauthorized'
+        ? 'The request was refused as unauthorized. Sign in on the hub again, then retry.'
+        : cause.message;
+}
+
 function HealthValue({ health, children }: { health: 'ok' | 'warn' | 'error'; children: ReactNode }) {
     const Icon = health === 'ok' ? Check : health === 'warn' ? AlertTriangle : X;
     return (
@@ -274,7 +281,7 @@ export function NodeDiagnosticsSheet({
             setReport(sanitizeDiagnosticsReport(await response.json()));
         } catch (cause) {
             setReport(null);
-            setReportError(cause instanceof Error ? cause.message : 'The node diagnostics report could not be read.');
+            setReportError(causeMessage(cause, 'The node diagnostics report could not be read.'));
         } finally {
             setReportLoading(false);
         }
@@ -295,7 +302,7 @@ export function NodeDiagnosticsSheet({
             setEnvironment(sanitizeEnvironmentReport(await response.json()));
         } catch (cause) {
             setEnvironment(null);
-            setEnvironmentError(cause instanceof Error ? cause.message : 'The node environment report could not be read.');
+            setEnvironmentError(causeMessage(cause, 'The node environment report could not be read.'));
         } finally {
             setEnvironmentLoading(false);
         }

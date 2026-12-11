@@ -69,6 +69,7 @@ function renderSheet(overrides: Partial<React.ComponentProps<typeof NodeDiagnost
             isAdmin
             version="0.98.7"
             capabilities={PINNED_CAPABILITIES}
+            onRetryCapabilities={vi.fn()}
             {...overrides}
         />,
     );
@@ -112,6 +113,7 @@ describe('NodeDiagnosticsSheet', () => {
 
         await waitFor(() => expect(screen.getByTestId('status-answer')).toHaveAttribute('data-state', 'unpinned'));
         expect(screen.getByTestId('status-answer')).toHaveTextContent('Hub key not pinned');
+        expect(screen.queryByRole('button', { name: /read capabilities again/i })).not.toBeInTheDocument();
         expect(apiFetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/diagnostics');
         expect(apiFetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/diagnostics/environment');
     });
@@ -127,7 +129,11 @@ describe('NodeDiagnosticsSheet', () => {
         renderSheet();
 
         await waitFor(() => expect(screen.getByTestId('status-answer')).toHaveAttribute('data-state', 'identity_unbound'));
-        expect(screen.getByTestId('status-answer')).toHaveTextContent('Installation identity not bound');
+        const answer = screen.getByTestId('status-answer');
+        expect(answer).toHaveTextContent('Installation identity not bound');
+        expect(answer).toHaveTextContent('Open Remote administration for this node, bind the installation identity, then retry.');
+        expect(answer).not.toHaveTextContent('below');
+        expect(screen.queryByRole('button', { name: /read capabilities again/i })).not.toBeInTheDocument();
         expect(apiFetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/diagnostics');
     });
 
@@ -140,6 +146,7 @@ describe('NodeDiagnosticsSheet', () => {
         expect(answer).toHaveAttribute('data-state', 'legacy');
         expect(answer).toHaveTextContent('Node upgrade required');
         expect(answer).toHaveTextContent('0.98.6 or later');
+        expect(screen.queryByRole('button', { name: /read capabilities again/i })).not.toBeInTheDocument();
         expect(apiFetchMock).not.toHaveBeenCalled();
     });
 
@@ -152,6 +159,23 @@ describe('NodeDiagnosticsSheet', () => {
         expect(answer).toHaveAttribute('data-state', 'capability');
         expect(answer).toHaveTextContent('operator-assertion-v1');
         expect(answer).toHaveTextContent('Upgrade Sencho on the node');
+        expect(screen.getByRole('button', { name: /read capabilities again/i })).toBeInTheDocument();
+        expect(apiFetchMock).not.toHaveBeenCalled();
+    });
+
+    it('offers a capability re-read when the node capability report is missing', () => {
+        const onRetryCapabilities = vi.fn();
+        apiFetchMock.mockImplementation(() => json(200, REPORT));
+
+        renderSheet({ capabilities: [], onRetryCapabilities });
+
+        const answer = screen.getByTestId('status-answer');
+        expect(answer).toHaveAttribute('data-state', 'capability_unknown');
+        expect(answer).toHaveTextContent('Node capabilities not read');
+        const retry = screen.getByRole('button', { name: /read capabilities again/i });
+        expect(retry.className).toContain('max-md:min-h-11');
+        retry.click();
+        expect(onRetryCapabilities).toHaveBeenCalledTimes(1);
         expect(apiFetchMock).not.toHaveBeenCalled();
     });
 

@@ -102,7 +102,7 @@ export function nodeDiagnosticsBlocker({
             kind: 'capability',
             title: 'Node upgrade required',
             line: `This node does not advertise ${NODE_DIAGNOSTICS_CAPABILITY}, so it cannot verify delegated diagnostics. Upgrade Sencho on the node to ${MIN_OPERATOR_ADMIN_VERSION} or later, pin this hub operator key, then reconnect.`,
-            retry: false,
+            retry: true,
         };
     }
 
@@ -116,8 +116,12 @@ export function nodeDiagnosticsBlocker({
         kind: 'trust',
         state,
         title: answer.title,
-        line: answer.line,
-        retry: true,
+        line: state === 'identity_unbound'
+            ? 'Open Remote administration for this node, bind the installation identity, then retry.'
+            : answer.line,
+        // A retry only re-reads the capability report. It cannot bind, pin or
+        // confirm anything, so a trust refusal points at the real action instead.
+        retry: false,
     };
 }
 

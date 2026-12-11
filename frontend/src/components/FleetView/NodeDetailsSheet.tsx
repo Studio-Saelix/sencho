@@ -359,7 +359,7 @@ export function NodeDetailsSheet({
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="gap-1.5"
+                            className="gap-1.5 max-md:min-h-11 max-md:min-w-11"
                             onClick={() => onOpenNodeDiagnostics(node.id)}
                         >
                             <Activity className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />

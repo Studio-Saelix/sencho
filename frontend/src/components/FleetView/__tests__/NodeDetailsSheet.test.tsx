@@ -123,7 +123,10 @@ describe('NodeDetailsSheet', () => {
     const user = userEvent.setup();
     render(<NodeDetailsSheet {...baseProps({ onOpenNodeDiagnostics })} />);
 
-    await user.click(screen.getByRole('button', { name: /node diagnostics/i }));
+    const button = screen.getByRole('button', { name: /node diagnostics/i });
+    expect(button.className).toContain('max-md:min-h-11');
+    expect(button.className).toContain('max-md:min-w-11');
+    await user.click(button);
 
     expect(onOpenNodeDiagnostics).toHaveBeenCalledWith(2);
   });
