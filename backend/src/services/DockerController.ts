@@ -1866,7 +1866,7 @@ class DockerController {
     stackName: string,
     project: string,
     options: { requireVolumeAttribution?: boolean } = {},
-  ): Promise<{ safe: boolean; reason?: string }> {
+  ): Promise<{ safe: boolean; reason?: string; remedy?: string }> {
     let roster: { stacks: string[]; unreadable: string[] };
     try {
       roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
@@ -1892,6 +1892,8 @@ class DockerController {
     const absDirToStack = DockerController.buildAbsDirMap(allStackNames, baseDirForProject);
     const allContainers = await this.docker.listContainers({ all: true }) as Array<{
       State?: string;
+      Id?: string;
+      Names?: string[];
       Labels?: Record<string, string>;
     }>;
     // A container started from this stack folder under a different project
@@ -1918,6 +1920,22 @@ class DockerController {
       const directory = DockerController.stackForPathLabels(labels, absDirToStack);
       if (directory.contradiction) continue;
       if (directory.stack !== null && directory.stack !== stackName) {
+        // A one-off `run` container is a transient member of the project it
+        // names, not a deployment of the folder it was started from: an
+        // explicit project name records that folder only as where the command
+        // ran. A stopped one is a leftover nothing is using, so it must not
+        // make the project undeletable; the delete's own `down --remove-orphans`
+        // removes it. A running one is a live command, so refuse and name it.
+        if (DockerController.isComposeOneOff(labels)) {
+          if (container.State === 'running') {
+            return {
+              safe: false,
+              reason: `the Compose project has a running one-off container (${DockerController.containerDisplayName(container)}) started from another stack folder (${directory.stack})`,
+              remedy: 'stop or remove that one-off container',
+            };
+          }
+          continue;
+        }
         return {
           safe: false,
           reason: `the Compose project has containers in another stack folder (${directory.stack})`,
@@ -5152,6 +5170,25 @@ class DockerController {
         return key === root || key.startsWith(root + path.sep);
       }),
     );
+  }
+
+  /**
+   * A `docker compose run` container, which Compose treats apart from the
+   * service replicas of a deployed stack: a plain `down` does not list it and
+   * a `--remove-orphans` down removes it with the project. Its project label
+   * still names the project it belongs to; the working folder records only
+   * where the command ran.
+   */
+  private static isComposeOneOff(labels: Record<string, string> | undefined): boolean {
+    return labels?.['com.docker.compose.oneoff'] === 'True';
+  }
+
+  /** A container's name without Docker's leading slash, or its id when it has none. */
+  private static containerDisplayName(container: { Id?: string; Names?: string[] }): string {
+    const name = (container.Names ?? [])
+      .map((entry) => entry.replace(/^\//, ''))
+      .find((entry) => entry.length > 0);
+    return name ?? container.Id ?? 'unknown';
   }
 
   private static containerHasStackDirEvidence(

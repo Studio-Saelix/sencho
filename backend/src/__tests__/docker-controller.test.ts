@@ -5579,6 +5579,90 @@ describe('DockerController - teardown project claim', () => {
     });
   });
 
+  it('allows a delete when a stopped one-off of the project was started from another stack folder', async () => {
+    allStacksRef.current = ['shop', 'original'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/original/compose.yaml')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      State: 'exited',
+      Names: ['/shop_web_run_1a2b'],
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.oneoff': 'True',
+        'com.docker.compose.project.working_dir': '/test/compose/original',
+        'com.docker.compose.project.config_files': '/test/compose/original/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1)
+      .teardownProjectClaim('shop', 'shop', { requireVolumeAttribution: true });
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('names a running one-off of the project started from another stack folder', async () => {
+    allStacksRef.current = ['shop', 'original'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      if (file.includes('/original/compose.yaml')) return 'services:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      State: 'running',
+      Names: ['/shop_web_run_1a2b'],
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.oneoff': 'True',
+        'com.docker.compose.project.working_dir': '/test/compose/original',
+        'com.docker.compose.project.config_files': '/test/compose/original/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has a running one-off container (shop_web_run_1a2b) started from another stack folder (original)',
+      remedy: 'stop or remove that one-off container',
+    });
+  });
+
+  it('still allows a delete when the one-off belongs to the folder being deleted', async () => {
+    allStacksRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      State: 'exited',
+      Names: ['/shop_web_run_1a2b'],
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.oneoff': 'True',
+        'com.docker.compose.project.working_dir': '/test/compose/shop',
+        'com.docker.compose.project.config_files': '/test/compose/shop/compose.yaml',
+      },
+    }]);
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
   it('sees a stack folder through a symlinked compose root', async () => {
     // COMPOSE_DIR is a symlink; Compose records the resolved path in the labels.
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sencho-symlink-claim-'));
