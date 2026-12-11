@@ -40,6 +40,13 @@ updates:
     labels:
       - "dependencies"
     open-pull-requests-limit: 10
+    # motion 15 re-exports framer-motion through its react entry, so the bundle
+    # budget keyed on node_modules/motion misses it and the preload chunk
+    # overruns. Keep major 15 out of the grouped PR until the chunk mapping is
+    # changed to cover it.
+    ignore:
+      - dependency-name: "motion"
+        versions: ["15.x"]
     groups:
       all-npm-frontend:
         applies-to: version-updates
