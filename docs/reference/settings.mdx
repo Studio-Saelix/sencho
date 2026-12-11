@@ -51,7 +51,7 @@ Click **Filter** at the top of the sidebar, or press `Ctrl+K` / `⌘K` while the
 
 For node-scoped sections the masthead replaces the **SCOPE** pill with a **NODE** pill showing the active node name. Switch the active node from the top bar's **Switch node** button. Editing its per-node settings needs a person authorized on that node. A capable node with a pinned hub key and a bound installation identity accepts the hub operator's delegated authority within their role; an older, unpinned or unbound node does not.
 
-A node that advertises `operator-sessions-v1`, has pinned this hub's key, and has a bound installation identity accepts operational settings, diagnostics and maintenance from the control instance, including on a Pilot. Node-scoped settings need `node:manage`; diagnostics and maintenance are admin-only. User management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation stay local to the node: use a proxy node's own UI, and a Pilot has no local session for them. A node without `operator-sessions-v1` is refused those admin routes from the control instance with `403 NODE_UPGRADE_REQUIRED`, naming the node, until it is upgraded; a proxy node's own UI still works. An unpinned proxy node, or one with no bound identity, answers the ordinary `SESSION_REQUIRED`. Settings reads still work from the control instance. See [Operator administration of remote nodes](/operations/operator-administration).
+A node that advertises `operator-sessions-v1`, has pinned this hub's key, and has a bound installation identity accepts operational settings, diagnostics and maintenance from the control instance, including on a Pilot. Node-scoped settings need `node:manage`; instance-scoped settings need `system:settings`; diagnostics and maintenance mutations need the Admin role. A role that lacks the permission is refused `403 PERMISSION_DENIED` for a settings key and `403 ADMIN_REQUIRED` for a maintenance mutation. User management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation stay local to the node: use a proxy node's own UI, and a Pilot has no local session for them. A node without `operator-sessions-v1` is refused those admin routes from the control instance with `403 NODE_UPGRADE_REQUIRED`, naming the node, until it is upgraded; a proxy node's own UI still works. An unpinned proxy node, or one with no bound identity, answers the ordinary `SESSION_REQUIRED`. Settings reads still work from the control instance. A Full Admin API token has no access to these session-gated writes until an administrator enables node administration on it and the node advertises `operator-assertion-v2`; without the grant the hub refuses it with `403 SESSION_REQUIRED`. See [Operator administration of remote nodes](/operations/operator-administration) for the per-section boundary.
 
 If settings for the active node fail to load, Sencho shows an error and keeps Save unavailable until an authoritative load for that node succeeds.
 
@@ -465,7 +465,7 @@ Quick reference:
 
 Configure external destinations for alert notifications. Five agent types are available on separate tabs: **Discord**, **Slack**, **Webhook**, **Apprise**, and **ntfy**. The masthead publishes a **CHANNELS** pill showing how many agents are enabled (for example, `2/5`).
 
-Below the channel tabs, **Delivery retries** (admin-only) sets how many extra in-process attempts (0 to 3, default 0) this node makes after a transient channel failure, with a fixed one-second delay between attempts. There is no durable queue; ambiguous network failures can produce duplicate notifications.
+Below the channel tabs, **Delivery retries** (needs `node:manage`) sets how many extra in-process attempts (0 to 3, default 0) this node makes after a transient channel failure, with a fixed one-second delay between attempts. There is no durable queue; ambiguous network failures can produce duplicate notifications.
 
 For each agent:
 
@@ -774,7 +774,7 @@ If there are no unsaved changes the modal is skipped and the save proceeds immed
 
 ### Deploy Guardrails
 
-**Scope:** Per-node (saved on the active node, admin-only)
+**Scope:** Per-node (saved on the active node, needs `node:manage`)
 
 <Frame>
   <img src="/images/settings/settings-stacks-guardrails.png" alt="Stacks section showing the Deploy Guardrails subsection with health gate and env-var block controls" />
