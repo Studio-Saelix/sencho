@@ -1811,6 +1811,87 @@ class DockerController {
   }
 
   /**
+   * Whether an `up` for this stack can run under its rendered Compose project
+   * without replacing another stack's running container.
+   *
+   * A Compose project name is not unique to a folder: two folders can author
+   * the same top-level `name:`, and a project started elsewhere can carry the
+   * same name. `docker compose up --remove-orphans` matches containers by
+   * project label, so it would stop and recreate a same-named foreign
+   * container. A project claimed by another stack, or a container carrying the
+   * project but started from another folder, refuses before Compose runs.
+   * Unlike a teardown, a container this folder holds under a different project
+   * is not a reason to refuse: an `up` does not stop it.
+   */
+  public async upProjectClaim(
+    stackName: string,
+    project: string,
+  ): Promise<{ safe: boolean; reason?: string }> {
+    let stackNames: string[];
+    try {
+      stackNames = await FileSystemService.getInstance(this.nodeId).getStacks();
+    } catch {
+      return { safe: false, reason: 'the stack folders could not be listed' };
+    }
+    const baseDir = this.composeBaseDir();
+    const normalizedProject = normalizeComposeProjectName(project);
+    if (!normalizedProject) {
+      return { safe: false, reason: 'the Compose project name is empty' };
+    }
+    const index = await DockerController.buildOwnershipIndex(stackNames, baseDir, this.nodeId);
+    if (index.ambiguousProjects.has(normalizedProject)) {
+      return { safe: false, reason: 'the Compose project is claimed by more than one stack' };
+    }
+    const owner = index.projectToStack.get(normalizedProject);
+    if (owner && owner !== stackName) {
+      return { safe: false, reason: `the Compose project belongs to another stack (${owner})` };
+    }
+
+    const ownDir = path.join(baseDir, stackName);
+    const absDirToStack = DockerController.buildAbsDirMap(stackNames, baseDir);
+    let containers: Array<{ Labels?: Record<string, string> }>;
+    try {
+      containers = await this.docker.listContainers({ all: true }) as Array<{
+        Labels?: Record<string, string>;
+      }>;
+    } catch {
+      return { safe: false, reason: 'the containers on this node could not be listed' };
+    }
+    for (const container of containers) {
+      const labels = container.Labels ?? {};
+      const claimed = labels['com.docker.compose.project'];
+      if (!claimed || normalizeComposeProjectName(claimed) !== normalizedProject) continue;
+      const paths = DockerController.stackForPathLabels(labels, absDirToStack);
+      if (paths.contradiction) {
+        return {
+          safe: false,
+          reason: 'a container of the Compose project has path labels that disagree',
+        };
+      }
+      if (paths.stack === stackName) continue;
+      if (paths.stack !== null) {
+        return {
+          safe: false,
+          reason: `the Compose project has a container started from another stack folder (${paths.stack})`,
+        };
+      }
+      if (DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
+      // A container of this project that still records a live folder outside
+      // this stack's own is a same-named project running elsewhere. A folder
+      // that no longer exists is a moved or renamed stack, which an `up` may
+      // legitimately adopt.
+      const foreignWorkingDir = await DockerController.existingForeignWorkingDir(labels, ownDir);
+      if (foreignWorkingDir !== null) {
+        return {
+          safe: false,
+          reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
+        };
+      }
+    }
+    return { safe: true };
+  }
+
+  /**
    * The first unreadable stack whose text resolves to this project, or null.
    * A folder name, a top-level `name:`, and `COMPOSE_PROJECT_NAME` in its
    * `.env` are resolved with that stack's `.env` and the process environment.

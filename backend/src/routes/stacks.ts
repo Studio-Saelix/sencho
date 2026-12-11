@@ -11,7 +11,7 @@ import multer from 'multer';
 import { FileSystemService, isComposeBasename } from '../services/FileSystemService';
 import { StackFileRootsService, STACK_SOURCE_ROOT_ID, stackSourceFileRoot, type StackFileRoot } from '../services/StackFileRootsService';
 import { FileRootGateway } from '../services/FileRootGateway';
-import { ComposeService, getComposeRollbackInfo } from '../services/ComposeService';
+import { ComposeService, ComposeProjectClaimError, getComposeRollbackInfo } from '../services/ComposeService';
 import { StackUpdateOrchestrator, shortImageId, type OrchestratorResult } from '../services/StackUpdateOrchestrator';
 import {
   resolveUpdatePolicy,
@@ -2614,6 +2614,13 @@ stacksRouter.post('/:stackName/deploy', async (req: Request, res: Response) => {
       if (!res.headersSent) res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE, failureClass: 'pre_mutation' });
       return;
     }
+    // A same-named Compose project running from another folder: the refusal
+    // came before any container was replaced, so answer it like the delete
+    // path's claim refusal instead of a failed deploy.
+    if (error instanceof ComposeProjectClaimError) {
+      if (!res.headersSent) res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      return;
+    }
     console.error('[Stacks] Deploy failed: %s', sanitizeForLog(stackName), errorMessageForLog(error));
     if (sendIfDockerEndpointProtected(res, error)) return;
     if (sendIfSecretVolumeProtected(res, error)) return;
@@ -3570,6 +3577,12 @@ stacksRouter.post('/:stackName/update', async (req: Request, res: Response) => {
       if (!res.headersSent) res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE });
       return;
     }
+    // The project is also a foreign stack's: the refusal came before the
+    // capture and the pulls, so no image or container was touched.
+    if (error instanceof ComposeProjectClaimError) {
+      if (!res.headersSent) res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      return;
+    }
     console.error('[Stacks] Update failed: %s', sanitizeForLog(stackName), error);
     if (sendIfDockerEndpointProtected(res, error)) return;
     if (sendIfSecretVolumeProtected(res, error)) return;
@@ -3932,6 +3945,19 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
         }
       }
       sendIfSecretVolumeProtected(res, error);
+      return;
+    }
+    if (error instanceof ComposeProjectClaimError) {
+      // Refused before compose ran, so the restored files are put back.
+      if (revertRestore) {
+        try {
+          await revertRestore();
+        } catch (revertError) {
+          console.error('[Stacks] Failed to revert files after a refused rollback: %s', sanitizeForLog(stackName), revertError);
+          notifyActionFailure('rollback', stackName, revertError, req.user?.username ?? 'system');
+        }
+      }
+      if (!res.headersSent) res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
       return;
     }
     const { isMissingExternalNetworksError } = await import('../services/network/missingExternalNetworksError');
