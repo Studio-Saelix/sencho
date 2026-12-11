@@ -5,11 +5,32 @@ name: Build and Publish Docker Image
 # Integration images for pre-release testing are built on every push to main by
 # docker-dev.yml and published as ghcr.io/studio-saelix/sencho-dev:dev; nothing
 # here runs for those. Keep release artifacts out of the dev path and vice versa.
+#
+# A workflow_dispatch with sign_only true is a separate, inert path: it signs and
+# attests digests that are already published and attaches their SBOM/VEX files to
+# an existing GitHub Release. It never builds, retags, pushes or moves an image.
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      sign_only:
+        description: 'Sign and attest already-published digests without rebuilding or pushing'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Existing release tag to attach SBOM and VEX assets to, for example v0.98.7'
+        type: string
+        required: false
+      app_digest:
+        description: 'Published app image digest (sha256:...)'
+        type: string
+        required: false
+      helper_digest:
+        description: 'Published recovery helper digest (sha256:...)'
+        type: string
+        required: false
 
 concurrency:
   # Ref-scoped so two different release tags (e.g. v0.86.4 and v0.86.5) cannot
@@ -21,6 +42,10 @@ concurrency:
 jobs:
   push_to_registry:
     name: Push Docker image to Docker Hub and GHCR
+    # A sign-only dispatch must never rebuild or push. Every other event,
+    # including a tag push and a normal workflow_dispatch, runs this job exactly
+    # as before.
+    if: github.event_name != 'workflow_dispatch' || inputs.sign_only != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN live in the `production` environment,
@@ -357,3 +382,128 @@ jobs:
             sbom.cdx.json
             sbom.spdx.json
             security/vex/sencho.openvex.json
+
+  sign_published_digests:
+    name: Sign and attest published digests
+    # Inert unless a maintainer dispatches the workflow with sign_only true.
+    # This job adds signatures and attestations to digests that already exist
+    # and uploads SBOM/VEX files to an existing GitHub Release. It never runs a
+    # build, retags an image, pushes an image or moves a digest.
+    if: github.event_name == 'workflow_dispatch' && inputs.sign_only == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      # Required to upload assets to the existing GitHub Release.
+      contents: write
+      # Required for cosign keyless signing and attestations via GitHub OIDC.
+      id-token: write
+      # Required to push signatures and attestations to the GHCR package.
+      packages: write
+    steps:
+      - name: Validate sign-only inputs
+        # Digests and the release tag are user input on a dispatch. Reject
+        # anything that is not a lowercase sha256 digest or a v* tag before a
+        # value reaches cosign, syft or gh.
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          APP_DIGEST: ${{ inputs.app_digest }}
+          HELPER_DIGEST: ${{ inputs.helper_digest }}
+        run: |
+          set -euo pipefail
+          for value in "$APP_DIGEST" "$HELPER_DIGEST"; do
+            if ! [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "FAILED: app_digest and helper_digest must match sha256:<64 lowercase hex characters>"
+              exit 1
+            fi
+          done
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9A-Za-z._+-]+$ ]]; then
+            echo "FAILED: release_tag must be a v* tag, for example v0.98.7"
+            exit 1
+          fi
+
+      - name: Check out the repo
+        # The dispatched ref supplies security/vex/sencho.openvex.json and the
+        # workflow itself. A dispatch on a ref the production environment does
+        # not allow still fails later when its credentials are resolved.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        # Same pinned installer as the publish job above.
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Install syft
+        # Same pinned action commit as the publish job's SBOM step.
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # same pin as the publish job
+
+      - name: Sign the published digests in both registries
+        # Signatures are pushed to both registries, so both must be logged in.
+        # No image is built, tagged or pushed here.
+        env:
+          APP_DIGEST: ${{ inputs.app_digest }}
+          HELPER_DIGEST: ${{ inputs.helper_digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes \
+            "saelix/sencho@${APP_DIGEST}" \
+            "ghcr.io/studio-saelix/sencho@${APP_DIGEST}" \
+            "saelix/sencho-recovery-helper@${HELPER_DIGEST}" \
+            "ghcr.io/studio-saelix/sencho-recovery-helper@${HELPER_DIGEST}"
+
+      - name: Generate CycloneDX SBOM
+        env:
+          APP_DIGEST: ${{ inputs.app_digest }}
+        run: |
+          set -euo pipefail
+          syft "saelix/sencho@${APP_DIGEST}" -o cyclonedx-json=sbom.cdx.json
+
+      - name: Generate SPDX SBOM
+        env:
+          APP_DIGEST: ${{ inputs.app_digest }}
+        run: |
+          set -euo pipefail
+          syft "saelix/sencho@${APP_DIGEST}" -o spdx-json=sbom.spdx.json
+
+      - name: Attest SBOMs and VEX with cosign (keyless)
+        env:
+          APP_DIGEST: ${{ inputs.app_digest }}
+        run: |
+          set -euo pipefail
+          for IMAGE_REF in \
+            "saelix/sencho@${APP_DIGEST}" \
+            "ghcr.io/studio-saelix/sencho@${APP_DIGEST}"
+          do
+            cosign attest --yes --predicate sbom.cdx.json --type cyclonedx "${IMAGE_REF}"
+            cosign attest --yes --predicate sbom.spdx.json --type spdxjson "${IMAGE_REF}"
+            cosign attest --yes --predicate security/vex/sencho.openvex.json --type openvex "${IMAGE_REF}"
+          done
+
+      - name: Upload SBOM and VEX to GitHub Release
+        # The release already exists. --clobber makes a rerun replace the same
+        # three assets instead of failing on an existing asset name.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            sbom.cdx.json \
+            sbom.spdx.json \
+            security/vex/sencho.openvex.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
