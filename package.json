@@ -29,11 +29,11 @@
   },
   "homepage": "https://github.com/studio-saelix/sencho#readme",
   "devDependencies": {
-    "@commitlint/cli": "^21.2.4",
+    "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^21.0.2",
-    "@playwright/test": "^1.65.1",
+    "@playwright/test": "^1.65.2",
     "husky": "^9.1.7",
-    "js-yaml": "^5.5.0",
+    "js-yaml": "^5.5.1",
     "otplib": "^13.6.0"
   }
 }
