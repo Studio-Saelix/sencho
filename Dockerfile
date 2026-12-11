@@ -107,9 +107,10 @@ RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
 # SemVer compliance requirements. We copy vendor.mod -> go.mod, drop the
 # committed vendor tree, bump golang.org/x/net to v0.62.0, golang.org/x/text
 # to v0.43.0, google.golang.org/grpc to v1.83.2,
-# github.com/moby/go-archive to v0.3.0, and github.com/go-jose/go-jose/v4 to
-# v4.1.6, and build with -mod=mod so the patched modules are resolved from the
-# module proxy. x/net v0.53.0 is flagged for six HIGH advisories
+# github.com/moby/go-archive to v0.3.0, github.com/go-jose/go-jose/v4 to
+# v4.1.6, and github.com/klauspost/compress to v1.20.2, and build with
+# -mod=mod so the patched modules are resolved from the module proxy. x/net
+# v0.53.0 is flagged for six HIGH advisories
 # (CVE-2026-25680, -25681, -27136, -39821, -42502, -42506; x/net/html parsing
 # and x/net/idna). x/net v0.55.0 is flagged for
 # CVE-2026-46600 (dnsmessage denial of service), and v0.58.0 for
@@ -123,6 +124,7 @@ RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
 # (HIGH), where a crafted tar archive can write outside the extraction
 # directory. go-jose v4.1.4 is flagged for CVE-2026-116587 (HIGH), where
 # crafted RSA parameters in a JWK make key validation consume cubic CPU time.
+# compress v1.18.7 is flagged for CVE-2026-116591 (HIGH), fixed in v1.20.2.
 # Removing vendor/ keeps -mod=mod from reading the stale copy, and
 # avoids `go mod tidy` (which does not run cleanly against docker/cli's
 # vendor.mod manifest). This stage now fetches modules at build time rather
@@ -158,7 +160,8 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
            golang.org/x/text@v0.43.0 \
            google.golang.org/grpc@v1.83.2 \
            github.com/moby/go-archive@v0.3.0 \
-           github.com/go-jose/go-jose/v4@v4.1.6 && \
+           github.com/go-jose/go-jose/v4@v4.1.6 \
+           github.com/klauspost/compress@v1.20.2 && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build \
       -mod=mod \
       -ldflags "-extldflags=-static \
@@ -196,7 +199,7 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
 # statement now records the fix (status: fixed) instead of a not_affected
 # triage.
 #
-# Four floors remain, because v5.6.0 still resolves earlier versions of them:
+# Five floors remain, because v5.6.0 still resolves earlier versions of them:
 # golang.org/x/net v0.62.0, from v0.58.0, for CVE-2026-46600 (dnsmessage denial
 # of service), CVE-2026-78669 (HTTP/2 SETTINGS-flood denial of service) and
 # CVE-2026-78661 (x/net/html denial of service on crafted input);
@@ -206,7 +209,8 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
 # requires exactly those x/text and x/crypto minimums, which is why those three
 # move together. github.com/containerd/containerd/v2 v2.4.2, from v2.4.1, is for
 # CVE-2026-95839 (image-triggered daemon crash via a malformed digest in a
-# subject-annotated descriptor).
+# subject-annotated descriptor). github.com/klauspost/compress v1.20.2, from
+# v1.20.0, is for CVE-2026-116591 (HIGH).
 # Base image pinned by digest (same image as cli-builder above) so both
 # source builds share an identical, immutable Go toolchain.
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS compose-builder
@@ -228,17 +232,19 @@ WORKDIR /src/docker-compose
 
 RUN mkdir -p /build
 
-# Carry four floors above what v5.6.0 resolves: golang.org/x/net v0.62.0
+# Carry five floors above what v5.6.0 resolves: golang.org/x/net v0.62.0
 # (CVE-2026-46600, CVE-2026-78669, CVE-2026-78661), golang.org/x/text v0.43.0
-# (CVE-2026-56852), golang.org/x/crypto v0.58.0 (CVE-2026-56854), and
-# github.com/containerd/containerd/v2 v2.4.2 (CVE-2026-95839). x/net
+# (CVE-2026-56852), golang.org/x/crypto v0.58.0 (CVE-2026-56854),
+# github.com/containerd/containerd/v2 v2.4.2 (CVE-2026-95839), and
+# github.com/klauspost/compress v1.20.2 (CVE-2026-116591). x/net
 # v0.62.0's own go.mod requires those exact x/text and x/crypto minimums.
 # Every other floor this stage used to carry is now resolved by the tag itself.
 RUN --mount=type=cache,id=go-mod,sharing=locked,target=/go/pkg/mod \
     go get golang.org/x/text@v0.43.0 \
            golang.org/x/net@v0.62.0 \
            golang.org/x/crypto@v0.58.0 \
-           github.com/containerd/containerd/v2@v2.4.2 && \
+           github.com/containerd/containerd/v2@v2.4.2 \
+           github.com/klauspost/compress@v1.20.2 && \
     go mod tidy
 
 # Build target is ./cmd (the package main with plugin.Run), per docker/compose's
