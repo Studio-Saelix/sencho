@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.98.7](https://github.com/Studio-Saelix/sencho/compare/v0.98.6...v0.98.7) (2026-12-11)
 
 
+### Highlights
+
+<!-- highlights-hash: 413f9b64ff29813e -->
+
+Remote node administration now has a proper trust model. Fleet gains node diagnostics and a trust panel for remote administration, and API tokens can carry a node administration grant backed by v2 assertions. Destructive recovery and security writes stay person-only, so a token alone cannot perform them.
+
+Operator key handling is stricter. Hub operator keys can be rolled over and retired, and Pilot shows a pin block and pin status. Corrupt hub key stores are refused, trusted-set restores are detected and audited, and assertion capabilities are withheld when no trusted pin is present. Key retirements now reach healthy nodes, and an unpinned agent stays connected while operator reads are audited.
+
+There is a local agent keyring repair command in the CLI for when an agent's keys need fixing in place. The app and helper images raise the compress floor to v1.20.2. Pilot recovery text is now plainer, shared controls are larger, and the Pilot credential and migration screens line up with the design system, with credential badges kept inside their borders.
+
 ### Added
 
 * **auth:** add hub operator key rollover and retirement ([#2447](https://github.com/Studio-Saelix/sencho/issues/2447)) ([934b82f](https://github.com/Studio-Saelix/sencho/commit/934b82f22894611f90bceb26cf31fd8f762d5763))
