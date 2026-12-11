@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && node scripts/check-shipped-dompurify.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "pretest": "node ../scripts/check-preference-parity.mjs",

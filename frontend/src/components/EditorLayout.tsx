@@ -136,9 +136,11 @@ export default function EditorLayout() {
   const { isAdmin, can, permissions, permissionsStatus } = useAuth();
   const { status: trivy } = useTrivyStatus();
   const { runWithLog, panelState, logRows, healthGate } = useDeployFeedback();
-  // The card is fixed over the bottom-right corner, where a long settings page
-  // puts its Save button. Reserve its height in the scroll area while it shows
-  // so the last control stays reachable.
+  // Every desktop view except Settings still reserves the card's height on the
+  // workspace: this scroll container is the page for ordinary views, and for a
+  // self-scrolling view such as Resources it shortens the page so its last
+  // rows end above the card. Settings is excluded because it reserves inside
+  // its own section scroll, which keeps the panel height SEN-1205 fixed.
   const supportCardVisible = useSupportCardVisibleForLayout();
 
   // The last live output line captured for a stack while its deploy-feedback
@@ -1694,7 +1696,9 @@ export default function EditorLayout() {
         <div
           key={activeView}
           className="flex-1 overflow-y-auto p-6 max-md:p-4 animate-fade-up"
-          style={supportCardVisible ? { paddingBottom: 'calc(1.5rem + 17rem)' } : undefined}
+          style={supportCardVisible && activeView !== 'settings'
+            ? { paddingBottom: 'calc(1.5rem + 17rem)' }
+            : undefined}
         >
           <ViewRouter
             activeView={activeView}

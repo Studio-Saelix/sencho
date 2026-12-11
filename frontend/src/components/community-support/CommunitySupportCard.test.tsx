@@ -349,6 +349,37 @@ describe('CommunitySupportCard dismiss actions', () => {
     expect(card()).not.toBeNull();
   });
 
+  it('takes focus when its body is clicked, then Escape dismisses it', async () => {
+    renderCard({ initial: makeState(), dismiss: suppressedState({ promptCount: 1, revision: 3 }) });
+    const region = await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
+
+    fireEvent.click(within(region).getByText(/Sencho is built in the open/i));
+
+    expect(region).toHaveFocus();
+    fireEvent.keyDown(region, { key: 'Escape' });
+
+    await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/community-support/dismiss', expect.objectContaining({
+      method: 'POST',
+      localOnly: true,
+    })));
+    await screen.findByText('suppressed:1');
+    expect(card()).toBeNull();
+  });
+
+  it('keeps focus on a control clicked inside the card', async () => {
+    renderCard({ initial: makeState(), later: activeState({ revision: 3 }) });
+    const region = await screen.findByTestId('community-support-card');
+    await waitForActivePrompt();
+    const later = within(region).getByRole('button', { name: 'Maybe later' });
+    later.focus();
+
+    fireEvent.click(later);
+
+    expect(later).toHaveFocus();
+    expect(region).not.toHaveFocus();
+  });
+
   it('the close control calls dismiss', async () => {
     renderCard({ initial: makeState(), dismiss: suppressedState({ promptCount: 1, revision: 3 }) });
     await screen.findByTestId('community-support-card');
@@ -484,6 +515,7 @@ describe('CommunitySupportCard accessibility', () => {
     const region = await screen.findByRole('region', { name: 'Support Sencho' });
 
     expect(document.activeElement).toBe(before);
+    expect(region).toHaveAttribute('tabindex', '0');
     expect(within(region).getByRole('link', { name: /Open on GitHub/i })).toBeInTheDocument();
     expect(within(region).getByRole('button', { name: 'Maybe later' })).toBeInTheDocument();
     expect(within(region).getByRole('button', { name: "Don't show again" })).toBeInTheDocument();

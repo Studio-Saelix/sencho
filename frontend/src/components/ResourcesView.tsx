@@ -1517,7 +1517,10 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
     }
 
     return (
-        <div className="p-6 h-full overflow-auto text-foreground flex flex-col gap-6 animate-in fade-in-0 duration-300">
+        <div
+            data-testid="resources-page"
+            className="p-6 h-full overflow-auto text-foreground flex flex-col gap-6 animate-in fade-in-0 duration-300"
+        >
             <PageMasthead
                 kicker={`resources · ${activeNode?.name ?? 'local'}`}
                 state={mastheadModel.state}
