@@ -4857,7 +4857,9 @@ class DockerController {
    * live project somewhere else, even when that folder holds no Compose file
    * any more (the file was renamed or deleted, or the project was started
    * outside the compose root). A path that no longer exists names a moved or
-   * renamed folder, which is not a competitor for the project name.
+   * renamed folder, which is not a competitor for the project name. When a
+   * config file inside the stack folder establishes the stack's own project,
+   * an outside project directory is not a competitor either.
    */
   private static async existingForeignWorkingDir(
     labels: Record<string, string>,
@@ -4865,23 +4867,14 @@ class DockerController {
   ): Promise<string | null> {
     const workingDir = labels['com.docker.compose.project.working_dir'];
     if (!workingDir || !path.isAbsolute(workingDir)) return null;
-    const own = path.resolve(stackDir);
-    const ownDirs = [own];
-    const ownReal = DockerController.realPathOrNull(own);
-    if (ownReal !== null && ownReal !== own) ownDirs.push(ownReal);
-    const keyOf = (value: string) =>
-      process.platform === 'win32' ? value.toLowerCase() : value;
-    const isOwn = (candidate: string): boolean => {
-      const key = keyOf(candidate);
-      return ownDirs.some((dir) => {
-        const base = keyOf(dir);
-        return key === base || key.startsWith(base + path.sep);
-      });
-    };
     const lexical = path.resolve(workingDir);
-    if (isOwn(lexical)) return null;
+    if (DockerController.pathIsWithin(lexical, stackDir)) return null;
     const real = DockerController.realPathOrNull(lexical);
-    if (real !== null && isOwn(real)) return null;
+    if (real !== null && DockerController.pathIsWithin(real, stackDir)) return null;
+    // `--project-directory` may point outside the stack folder while `-f`
+    // still names the stack's own Compose file. That file is the project's
+    // identity, so the outside project directory is not another live copy.
+    if (DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
     const target = real ?? lexical;
     try {
       const stat = await fs.stat(target);
@@ -4890,6 +4883,48 @@ class DockerController {
       return null;
     }
     return null;
+  }
+
+  /**
+   * True when a recorded Compose config file names this stack folder or a path
+   * below it. A stack started with `--project-directory` elsewhere still keeps
+   * its own Compose file in the stack folder, which establishes the project.
+   */
+  private static containerConfigFilesInStack(
+    labels: Record<string, string>,
+    stackDir: string,
+  ): boolean {
+    const configFiles = labels['com.docker.compose.project.config_files'];
+    if (!configFiles) return false;
+    const workingDir = labels['com.docker.compose.project.working_dir'];
+    for (const file of configFiles.split(',')) {
+      const trimmed = file.trim();
+      if (!trimmed) continue;
+      const resolved = DockerController.resolvePathLabel(trimmed, workingDir);
+      if (resolved !== null && DockerController.pathIsWithin(resolved, stackDir)) return true;
+    }
+    return false;
+  }
+
+  /** True when `candidate` is `dir` or below it, following a symlink. */
+  private static pathIsWithin(candidate: string, dir: string): boolean {
+    const keyOf = (value: string) =>
+      process.platform === 'win32' ? value.toLowerCase() : value;
+    const resolvedDir = path.resolve(dir);
+    const dirs = [resolvedDir];
+    const dirReal = DockerController.realPathOrNull(resolvedDir);
+    if (dirReal !== null && dirReal !== resolvedDir) dirs.push(dirReal);
+    const resolved = path.resolve(candidate);
+    const candidates = [resolved];
+    const real = DockerController.realPathOrNull(resolved);
+    if (real !== null && real !== resolved) candidates.push(real);
+    return candidates.some((cand) =>
+      dirs.some((base) => {
+        const key = keyOf(cand);
+        const root = keyOf(base);
+        return key === root || key.startsWith(root + path.sep);
+      }),
+    );
   }
 
   private static containerHasStackDirEvidence(

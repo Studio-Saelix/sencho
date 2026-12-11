@@ -5664,6 +5664,68 @@ describe('DockerController - teardown project claim', () => {
     }
   });
 
+  it('allows a stack whose project directory is outside its folder but whose config file is its own', async () => {
+    allStacksRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    // `docker compose --project-directory /srv/project-dir -p shop
+    // -f /test/compose/shop/compose.yaml up -d` records the outside project
+    // directory, but the file that defines the project is the stack's own.
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': '/srv/project-dir',
+        'com.docker.compose.project.config_files': '/test/compose/shop/compose.yaml',
+      },
+    }]);
+    vi.spyOn(fs, 'stat').mockImplementation(async (target) => {
+      if (String(target) === '/srv/project-dir') {
+        return { isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>;
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({ safe: true });
+  });
+
+  it('still refuses a project directory outside the stack when its config file is not the stack\'s own', async () => {
+    allStacksRef.current = ['shop'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/shop/compose.yaml')) {
+        return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      Labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': '/srv/project-dir',
+        'com.docker.compose.project.config_files': '/srv/project-dir/compose.yaml',
+      },
+    }]);
+    vi.spyOn(fs, 'stat').mockImplementation(async (target) => {
+      if (String(target) === '/srv/project-dir') {
+        return { isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>;
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has a container running from another folder (/srv/project-dir)',
+    });
+  });
+
   it('ignores an unreadable non-stack folder that names no claim', async () => {
     allStacksRef.current = ['shop'];
     unreadableRef.current = ['lost+found'];
