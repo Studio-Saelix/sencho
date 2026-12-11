@@ -16,6 +16,9 @@ import { NodeDiagnosticsSheet } from '@/components/FleetView/NodeDiagnosticsShee
 import { LocalUpdateConfirmDialog } from '@/components/FleetView/LocalUpdateConfirmDialog';
 import { ReconnectingOverlay } from '@/components/FleetView/ReconnectingOverlay';
 import { useFleetUpdateStatus } from '@/components/FleetView/hooks/useFleetUpdateStatus';
+import { usePilotAttention } from '@/components/FleetView/hooks/usePilotAttention';
+import { PilotAttentionLine } from '@/components/FleetView/PilotAttentionLine';
+import { PilotReenrollmentSheet } from '@/components/FleetView/PilotReenrollmentSheet';
 import type { FleetNode, NodeUpdateStatus } from '@/components/FleetView/types';
 import { NodeConnectionPin } from '@/components/FleetView/NodeConnectionPin';
 import { OperatorTrustIndicator } from '@/components/FleetView/OperatorTrustIndicator';
@@ -229,6 +232,7 @@ function NodeDetail({
   onInspectNode,
   onInspectStack,
   onCordonChange,
+  onTrustChange,
 }: {
   node: FleetNode;
   now: number;
@@ -236,6 +240,8 @@ function NodeDetail({
   onInspectNode: (nodeId: number) => void;
   onInspectStack: (nodeId: number, stackName: string) => void;
   onCordonChange: () => void;
+  /** A pin was installed or verified while this node's panel was open. */
+  onTrustChange?: () => void;
 }) {
   const { can, isAdmin } = useAuth();
   const { nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
@@ -392,7 +398,10 @@ function NodeDetail({
 
       <RemoteAdministrationSheet
         open={remoteAdminOpen}
-        onOpenChange={setRemoteAdminOpen}
+        onOpenChange={(open) => {
+          setRemoteAdminOpen(open);
+          if (!open) onTrustChange?.();
+        }}
         node={node}
         canManage={canCordon}
         version={registryNode?.pilot_agent_version ?? null}
@@ -411,7 +420,10 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
   // Bootstrap is experimental: the desktop entry and this pointer share the gate.
   const showBootstrapHint = experimentalReady && experimental;
   const updateStatus = useFleetUpdateStatus();
+  const pilotAttention = usePilotAttention(isAdmin);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [pilotReenrollmentOpen, setPilotReenrollmentOpen] = useState(false);
+  const [pilotReenrollmentScope, setPilotReenrollmentScope] = useState<number[] | null>(null);
   const [remoteAdmin, setRemoteAdmin] = useState<{ nodeId: number; focusPin: boolean } | null>(null);
   const remoteAdminNodeId = remoteAdmin?.nodeId ?? null;
   const [now, setNow] = useState(() => Date.now());
@@ -462,6 +474,14 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
         targetVersion={confirmStatus?.latestVersion}
         isDevImage={confirmStatus?.isDevImage}
       />
+      <PilotReenrollmentSheet
+        open={pilotReenrollmentOpen}
+        onOpenChange={(open) => {
+          setPilotReenrollmentOpen(open);
+          if (!open) void pilotAttention.refresh();
+        }}
+        scopeNodeIds={pilotReenrollmentScope}
+      />
     </>
   );
 
@@ -472,10 +492,14 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
         <NodeDetail
           node={selected}
           now={now}
-          onBack={() => setSelectedId(null)}
+          onBack={() => {
+            setSelectedId(null);
+            void pilotAttention.refresh();
+          }}
           onInspectNode={onInspectNode}
           onInspectStack={onInspectStack}
           onCordonChange={() => void refetch()}
+          onTrustChange={() => void pilotAttention.refresh()}
         />
         {overlays}
       </>
@@ -518,6 +542,13 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
         />
 
         <div className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-[14px] [&>*+*]:mt-[14px]">
+          <PilotAttentionLine
+            count={pilotAttention.count}
+            onOpen={() => {
+              setPilotReenrollmentScope(pilotAttention.needingAction.map((row) => row.nodeId));
+              setPilotReenrollmentOpen(true);
+            }}
+          />
           <div className="flex items-stretch divide-x divide-hairline overflow-hidden rounded-[12px] border border-card-border border-t-card-border-top bg-card shadow-card-bevel">
             <StatCell label="running" value={`${running}`} />
             <StatCell label="cpu" value={avgCpu !== null ? `${avgCpu.toFixed(0)}%` : '--'} />
@@ -581,7 +612,12 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
       </div>
       <RemoteAdministrationSheet
         open={remoteAdminNodeId !== null}
-        onOpenChange={(open) => { if (!open) setRemoteAdmin(null); }}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRemoteAdmin(null);
+            void pilotAttention.refresh();
+          }
+        }}
         node={remoteAdminNodeId !== null ? (nodes.find(n => n.id === remoteAdminNodeId) ?? null) : null}
         canManage={remoteAdminNodeId !== null && can('node:manage', 'node', String(remoteAdminNodeId))}
         version={remoteAdminNodeId !== null

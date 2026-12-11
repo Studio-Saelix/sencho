@@ -10,6 +10,13 @@ const mocks = vi.hoisted(() => ({
   auth: { isAdmin: true, can: () => true as boolean },
   experimental: true,
   experimentalReady: true,
+  pilotAttention: {
+    rows: [] as unknown[],
+    needingAction: [] as Array<{ nodeId: number }>,
+    count: 0,
+    loading: false,
+    refresh: vi.fn(),
+  },
 }));
 
 vi.mock('@/hooks/useExperimental', () => ({
@@ -72,6 +79,7 @@ vi.mock('../FleetView/hooks/useFleetOverview', () => ({
   }),
 }));
 vi.mock('../FleetView/hooks/useFleetPolling', () => ({ useFleetPolling: () => {} }));
+vi.mock('../FleetView/hooks/usePilotAttention', () => ({ usePilotAttention: () => mocks.pilotAttention }));
 vi.mock('../FleetView/hooks/useFleetDossierExport', () => ({ useFleetDossierExport: () => ({ exporting: false, exportDossier: vi.fn() }) }));
 vi.mock('@/hooks/useTopologyPreferences', () => ({ useTopologyPreferences: () => ({ prefs: { mode: 'hub', positions: {} }, setMode: vi.fn(), setPositions: vi.fn() }) }));
 vi.mock('@/hooks/useFleetReadiness', () => ({}));
@@ -103,7 +111,8 @@ vi.mock('../FleetView/OverviewTab', () => ({
 vi.mock('../FleetView/ReconnectingOverlay', () => ({ ReconnectingOverlay: () => null }));
 vi.mock('../FleetView/NodeUpdatesSheet', () => ({ NodeUpdatesSheet: () => null }));
 vi.mock('../FleetView/PilotReenrollmentSheet', () => ({
-  PilotReenrollmentSheet: ({ open }: { open: boolean }) => open ? <div data-testid="pilot-credentials-sheet" /> : null,
+  PilotReenrollmentSheet: ({ open, scopeNodeIds }: { open: boolean; scopeNodeIds?: readonly number[] | null }) =>
+    open ? <div data-testid="pilot-credentials-sheet" data-scope={(scopeNodeIds ?? []).join(',')} /> : null,
 }));
 vi.mock('../FleetView/LocalUpdateConfirmDialog', () => ({ LocalUpdateConfirmDialog: () => null }));
 vi.mock('../FleetView/NodeDetailsSheet', () => ({ NodeDetailsSheet: () => null }));
@@ -139,6 +148,7 @@ describe('FleetView node management', () => {
     mocks.auth = { isAdmin: true, can: () => true };
     mocks.experimental = true;
     mocks.experimentalReady = true;
+    mocks.pilotAttention = { rows: [], needingAction: [], count: 0, loading: false, refresh: vi.fn() };
   });
 
   it('opens the existing Add node modal in place instead of navigating to Settings', async () => {
@@ -216,5 +226,33 @@ describe('FleetView node management', () => {
     expect(mocks.nodeManagement?.canConnectExisting).toBe(true);
     expect(screen.getByRole('button', { name: 'call-connect' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'call-updates' })).toBeInTheDocument();
+  });
+
+  it('renders no Pilot attention line when the count is zero', () => {
+    renderFleet();
+    expect(screen.queryByTestId('pilot-attention-line')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Re-enrol or pin' })).toBeNull();
+  });
+
+  it('opens Pilot credentials scoped to the nodes named on the Overview line', async () => {
+    const user = userEvent.setup();
+    mocks.pilotAttention = {
+      rows: [],
+      needingAction: [{ nodeId: 4 }, { nodeId: 9 }],
+      count: 2,
+      loading: false,
+      refresh: vi.fn(),
+    };
+    renderFleet();
+    expect(screen.getByRole('status')).toHaveTextContent('2 Pilot nodes need re-enrolment or a key pin.');
+    await user.click(screen.getByRole('button', { name: 'Re-enrol or pin' }));
+    expect(screen.getByTestId('pilot-credentials-sheet')).toHaveAttribute('data-scope', '4,9');
+  });
+
+  it('opens the whole Pilot credentials sheet from the node management menu', async () => {
+    const user = userEvent.setup();
+    renderFleet();
+    await user.click(screen.getByRole('button', { name: 'call-credentials' }));
+    expect(screen.getByTestId('pilot-credentials-sheet')).toHaveAttribute('data-scope', '');
   });
 });

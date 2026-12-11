@@ -33,7 +33,7 @@ import { assertSafeOutboundUrl, safeRemoteFetch, UnsafeOutboundTargetError } fro
 import { mintPilotEnrollment as mintPilotEnrollmentForNode, mintPilotEnrollmentToken, pilotEnrollmentHubKey } from '../helpers/pilotEnrollment';
 import { buildHubOperatorEnv } from '../helpers/pilotEnrollmentCompose';
 import { assessOperatorPinRequest, buildOperatorPinBlockResponse } from '../helpers/operatorPinBlock';
-import { deriveOperatorPinState } from '../services/operatorAssertion/pinStatus';
+import { deriveOperatorPinState, type OperatorPinKeyView } from '../services/operatorAssertion/pinStatus';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 import { readPilotMigration, armPilotMigration } from '../services/PilotMigrationService';
 import { resolvePrimaryUrl } from '../helpers/primaryUrl';
@@ -149,6 +149,12 @@ function csvCell(value: string): string {
  * sheet. Read-only: no token, no hash, only the generation prefix and state.
  * Admin only, matching the button that opens the sheet: this is credential
  * administration state, not a general fleet read.
+ *
+ * The pin state is the same advisory value `GET /:id/operator-identity`
+ * derives, included here so the Fleet overview can count nodes that need
+ * attention without one operator-identity request per node. It is null for a
+ * row this workflow does not apply to, exactly like the credential reading's
+ * `eligible`: a local node and an API proxy have no Pilot pin to act on.
  */
 nodesRouter.get('/pilot/credentials', (req: Request, res: Response) => {
   if (!requireLocalUserSession(req, res)) return;
@@ -157,6 +163,19 @@ nodesRouter.get('/pilot/credentials', (req: Request, res: Response) => {
   try {
     const now = Date.now();
     const nodes = DatabaseService.getInstance().getNodes();
+    const pilotNodes = nodes.filter((node) => node.type === 'remote' && node.mode === 'pilot_agent');
+    // One key list for the whole response: the store is the authority, and
+    // reading it per node would repeat the same key decoding for every row.
+    // A store that cannot be read leaves the pin reading null rather than
+    // failing the credential table the sheet already serves.
+    let hubKeys: ReturnType<HubOperatorKeyService['listAllPublicKeys']> | null = null;
+    if (pilotNodes.length > 0) {
+      try {
+        hubKeys = HubOperatorKeyService.getInstance().listAllPublicKeys();
+      } catch (error) {
+        console.error('Failed to read hub operator keys for Pilot pin state:', error);
+      }
+    }
     res.json(nodes.map((node) => ({
       nodeId: node.id,
       name: node.name,
@@ -165,6 +184,9 @@ nodesRouter.get('/pilot/credentials', (req: Request, res: Response) => {
       status: node.status,
       credential: readPilotCredential(node, now),
       migration: readPilotMigration(node, now),
+      operatorPin: hubKeys !== null && node.type === 'remote' && node.mode === 'pilot_agent'
+        ? operatorPinReading(node, hubKeys)
+        : null,
     })));
   } catch (error) {
     console.error('Failed to read Pilot credential state:', error);
@@ -628,6 +650,35 @@ nodesRouter.post('/:id/pilot/enroll', enrollmentLimiter, async (req: Request, re
   }
 });
 
+function operatorReportedKeyIds(node: Node): string[] {
+  return (node.operator_reported_key_ids ?? '')
+    .split(',')
+    .map((kid) => kid.trim())
+    .filter(Boolean);
+}
+
+/**
+ * The advisory pin state for a row, from the key ids the node last reported
+ * and the hub's key list. The credentials payload and the identity route share
+ * this derivation so the Fleet line cannot disagree with the node panel.
+ */
+function operatorPinReading(
+  node: Node,
+  keys: readonly OperatorPinKeyView[],
+): {
+  state: ReturnType<typeof deriveOperatorPinState>;
+  reportedAt: number | null;
+} {
+  return {
+    state: deriveOperatorPinState({
+      reportedKeyIds: operatorReportedKeyIds(node),
+      keys,
+      identityBound: Boolean(node.operator_installation_id),
+    }),
+    reportedAt: node.operator_reported_at ?? null,
+  };
+}
+
 /**
  * The advisory pin status for one node, as of its last authenticated connect.
  * Display only: no minting, handshake or key-trust decision reads this.
@@ -643,21 +694,14 @@ function operatorPinStatusView(node: Node): {
   const hub = HubOperatorKeyService.getInstance();
   const active = hub.getActivePublicKey();
   const keys = hub.listAllPublicKeys();
-  const reportedKeyIds = (node.operator_reported_key_ids ?? '')
-    .split(',')
-    .map((kid) => kid.trim())
-    .filter(Boolean);
+  const reading = operatorPinReading(node, keys);
   return {
-    reportedKeyIds,
-    reportedAt: node.operator_reported_at ?? null,
+    reportedKeyIds: operatorReportedKeyIds(node),
+    reportedAt: reading.reportedAt,
     activeKid: active.kid,
     activeFingerprint: active.fingerprint,
     retiredKids: keys.filter((key) => key.retiredAt !== null).map((key) => key.kid),
-    state: deriveOperatorPinState({
-      reportedKeyIds,
-      keys,
-      identityBound: Boolean(node.operator_installation_id),
-    }),
+    state: reading.state,
   };
 }
 

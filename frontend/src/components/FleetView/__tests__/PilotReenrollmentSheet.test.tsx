@@ -123,6 +123,15 @@ describe('PilotReenrollmentSheet', () => {
         expect(screen.queryByText(/pilot-tunnel audience/i)).not.toBeInTheDocument();
     });
 
+    it('lists only the nodes in the requested scope and says what it is showing', async () => {
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} scopeNodeIds={[1, 3]} />);
+        await screen.findByText('legacy-edge');
+        expect(screen.getByText('current-edge')).toBeInTheDocument();
+        expect(screen.queryByText('waiting-edge')).not.toBeInTheDocument();
+        expect(screen.queryByText('central')).not.toBeInTheDocument();
+        expect(screen.getByTestId('pilot-credentials-scope')).toHaveTextContent('Showing the 2 Pilot nodes that need re-enrolment or a key pin.');
+    });
+
     it('uses operator wording for the migration states and keeps raw detail in diagnostic proof', async () => {
         mockedFetch.mockResolvedValue(jsonResponse(200, [{
             ...rows[0],
