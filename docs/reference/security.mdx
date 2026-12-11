@@ -271,7 +271,7 @@ Delegated operator administration has its own trust anchor, separate from the tu
 
 The tunnel JWT is not that anchor. It is signed with the instance's `auth_jwt_secret`, which the agent does not hold, so the agent cannot verify the issuer of its own tunnel credential. Possessing the token proves that one was issued, not that the presenter is the hub. The pinned operator key and the signed handshake are the first mechanism the agent can check.
 
-The pin protects operator authority, not confidentiality. A plain tunnel still exposes the tunnel credential and the traffic to an on-path attacker. What the pin prevents is that attacker turning a captured machine credential into a person on the node. Where the traffic itself must be confidential, terminate TLS on the tunnel and let the keyring install on first use. See [Operator administration of remote nodes](/operations/operator-administration) for the mixed-fleet matrix and its known limits.
+The pin protects operator authority, not confidentiality. A plain tunnel still exposes the long-lived tunnel credential and the traffic to an on-path attacker. What the pin prevents is that attacker turning a captured machine credential into a person on the node. Where the traffic itself must be confidential, terminate TLS on the tunnel and let the keyring install on first use. The certificate or private CA bundle that makes that transport confidential must also come from the hub host or a verified session, not from the plain channel. See [Operator administration of remote nodes](/operations/operator-administration) for the mixed-fleet matrix and its known limits.
 
 ## Supply chain security
 

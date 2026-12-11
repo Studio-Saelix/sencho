@@ -232,7 +232,7 @@ Enrollment is rate-limited to 10 requests per minute per operator (per source IP
 
 ### TLS
 
-The agent dials `wss://` when `SENCHO_PRIMARY_URL` is `https://`. Certificate validation is on by default against the system trust store. There is no flag to disable verification; that would defeat the credential model. For internal CAs, mount your bundle into the agent container and set `SENCHO_PILOT_CA_FILE` to the in-container path. When the control instance uses native TLS with `SENCHO_TLS_CA_FILE` set, enrollment already includes that bind-mount. See [Self-signed control-instance TLS certificates](#self-signed-control-instance-tls-certificates) below for a worked example.
+The agent dials `wss://` when `SENCHO_PRIMARY_URL` is `https://`. Certificate validation is on by default against the system trust store. There is no flag to disable verification; that would defeat the credential model. For internal CAs, mount your bundle into the agent container and set `SENCHO_PILOT_CA_FILE` to the in-container path. Get that bundle from the control instance host or from a TLS session whose certificate you verified, not from a plain HTTP page. When the control instance uses native TLS with `SENCHO_TLS_CA_FILE` set, enrollment already includes that bind-mount. See [Self-signed control-instance TLS certificates](#self-signed-control-instance-tls-certificates) below for a worked example.
 
 ### Trust boundaries
 
