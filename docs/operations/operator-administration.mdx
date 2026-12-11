@@ -50,6 +50,27 @@ On an **Administered** node, the node applies the same permission checks to the 
 
 The **Local-only** surfaces above are refused even to an Admin hub operator. They need a user signed in on the node itself: a proxy node's own UI performs them, and a Pilot has no local session with which to do them.
 
+## Node diagnostics
+
+A remote node's details sheet offers **Node diagnostics**. The action reads the same recovery report and environment checks the hub shows for itself, using `GET /api/diagnostics` and `GET /api/diagnostics/environment` through the hub proxy. The node id is sent only when the node advertises `operator-assertion-v1` and the hub has a usable operator session for it, so the request reaches the node as a delegated administrator rather than the hub.
+
+The hub's own diagnostics does not move. **Settings > Recovery** still reads `/api/diagnostics` and `/api/diagnostics/environment` with no node id, even while a remote node is selected, because its purpose is to diagnose the hub. Opening the hub's diagnostics is unchanged.
+
+The panel states the missing condition instead of a generic failure:
+
+| What the panel finds | What it shows | What the operator does |
+|---|---|---|
+| The signed-in account is not an Admin | **Administrator role required**. No diagnostics request is sent. | Ask an Admin to run it. Diagnostics is admin-only on every node. |
+| The node does not advertise `operator-sessions-v1` | **Node upgrade required**, naming the release to install. No diagnostics request is sent. | Upgrade Sencho on the node, then reconnect. |
+| The node does not advertise `operator-assertion-v1` | **Node upgrade required**, naming the capability and the pin. No diagnostics request is sent. | Upgrade the node, pin this hub's operator key, then reconnect. |
+| The node is unpinned, retired or pinned to another hub key | The named pin state, with the resolving step. No diagnostics request is sent. | Pin or re-pin the node with the active hub key. |
+| The installation identity is not bound | **Installation identity not bound**. No diagnostics request is sent. | Bind the installation identity on the hub. |
+| A changed identity is waiting for confirmation | The named pending state. No diagnostics request is sent. | Review the recorded value and confirm it only if it is the node you expect. |
+| The hub cannot read the node capabilities | **Node capabilities not read**, with a retry. No diagnostics request is sent. | Retry the capability read after the node reconnects. |
+| Either node read fails | The failed section says what the node or hub reported, with a retry. A successful section stays visible. | Retry the failed read. A transport failure is not reported as an empty or healthy report. |
+
+Both node reports are read-only. The hub reads the node's report through the existing proxy and assertion, so no new route, guard or assertion behaviour is involved. Neither response renders a secret: the diagnostics config block is limited to the safe keys and the page drops secret-shaped values before display, so no `auth_jwt_secret`, `encryption.key`, `pilot.jwt`, hub operator key or `SENCHO_HUB_OPERATOR_*` value reaches the screen.
+
 ## Recovery and security policy routes
 
 A person session, or a Full Admin API token an administrator has enabled for node administration, is required for the destructive recovery and security actions on a Pilot and on a proxy node alike:

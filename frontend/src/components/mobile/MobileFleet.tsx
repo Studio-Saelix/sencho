@@ -12,6 +12,7 @@ import { fleetSecondsToMs, getNodeCpuUsage, getNodeMemUsage, getNodeMemUsed, get
 import { ShowUsageLink } from '@/components/ui/show-usage-link';
 import { NodeDetailsSheet } from '@/components/FleetView/NodeDetailsSheet';
 import { RemoteAdministrationSheet } from '@/components/FleetView/RemoteAdministrationSheet';
+import { NodeDiagnosticsSheet } from '@/components/FleetView/NodeDiagnosticsSheet';
 import { LocalUpdateConfirmDialog } from '@/components/FleetView/LocalUpdateConfirmDialog';
 import { ReconnectingOverlay } from '@/components/FleetView/ReconnectingOverlay';
 import { useFleetUpdateStatus } from '@/components/FleetView/hooks/useFleetUpdateStatus';
@@ -234,14 +235,15 @@ function NodeDetail({
   onInspectStack: (nodeId: number, stackName: string) => void;
   onCordonChange: () => void;
 }) {
-  const { can } = useAuth();
-  const { nodes: registryNodes } = useNodes();
+  const { can, isAdmin } = useAuth();
+  const { nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
   const registryNode = registryNodes.find(n => n.id === node.id) ?? null;
   const canCordon = can('node:manage', 'node', String(node.id));
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [remoteAdminOpen, setRemoteAdminOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
 
   const tone = nodeTone(node);
   const online = node.status === 'online';
@@ -370,6 +372,20 @@ function NodeDetail({
           setDetailsOpen(false);
           setRemoteAdminOpen(true);
         }}
+        onOpenNodeDiagnostics={() => {
+          setDetailsOpen(false);
+          setDiagnosticsOpen(true);
+        }}
+      />
+
+      <NodeDiagnosticsSheet
+        open={diagnosticsOpen}
+        onOpenChange={setDiagnosticsOpen}
+        node={node}
+        isAdmin={isAdmin}
+        version={registryNode?.pilot_agent_version ?? null}
+        capabilities={nodeMeta.get(node.id)?.capabilities ?? null}
+        onRetryCapabilities={() => { void refreshNodeMeta(node.id, true); }}
       />
 
       <RemoteAdministrationSheet
