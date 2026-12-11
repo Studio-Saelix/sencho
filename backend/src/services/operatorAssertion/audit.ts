@@ -63,6 +63,9 @@ export const operatorReadAudit: RequestHandler = (req: Request, res: Response, n
   res.on('finish', () => {
     try {
       const operatorName = principal?.username ?? req.user?.username ?? 'unknown';
+      const hubTokenId = !principal && req.proxyOperatorAssertion === true && req.apiTokenId
+        ? String(req.apiTokenId)
+        : null;
       DatabaseService.getInstance().insertAuditLog({
         timestamp: Date.now(),
         username: operatorName,
@@ -82,6 +85,14 @@ export const operatorReadAudit: RequestHandler = (req: Request, res: Response, n
         operator_id: principal ? String(principal.userId) : null,
         operator_hub_instance: principal?.hubInstanceId ?? null,
         correlation_id: principal?.correlationId ?? req.operatorCorrelationId,
+        // A version 2 token hop names the credential and the token row id on
+        // both the hub and the node row. The hub also records the name it held
+        // at the time; a later rename does not change the id.
+        operator_credential: principal?.credential ?? (hubTokenId ? 'api_token' : null),
+        operator_token_id: principal?.tokenId !== undefined && principal?.tokenId !== null
+          ? String(principal.tokenId)
+          : hubTokenId,
+        operator_token_name: hubTokenId ? req.operatorTokenName ?? null : null,
       });
     } catch (error) {
       console.error('[OperatorAudit] Failed to write operator read:', error instanceof Error ? error.message : 'unknown');

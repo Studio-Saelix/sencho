@@ -106,6 +106,12 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
 
   res.on('finish', () => {
     try {
+      // A hub-side version 2 token hop: the token row id and name are
+      // attribution for the row this hub writes. Read at finish because the
+      // proxy sets the mint flags after this middleware is entered.
+      const hubTokenId = !operator && req.proxyOperatorAssertion === true && req.apiTokenId
+        ? String(req.apiTokenId)
+        : null;
       if (isDebugEnabled()) {
         console.log(`[Audit:diag] ${sanitizeForLog(req.method)} /api${sanitizeForLog(apiPath)} by=${sanitizeForLog(username)} status=${res.statusCode} node=${nodeId ?? 'local'} ip=${sanitizeForLog(ip)}`);
       }
@@ -130,6 +136,11 @@ export const auditLog: RequestHandler = (req: Request, res: Response, next: Next
         operator_id: operator ? String(operator.userId) : null,
         operator_hub_instance: operator?.hubInstanceId ?? null,
         correlation_id: operator?.correlationId ?? req.operatorCorrelationId ?? null,
+        operator_credential: operator?.credential ?? (hubTokenId ? 'api_token' : null),
+        operator_token_id: operator?.tokenId !== undefined && operator?.tokenId !== null
+          ? String(operator.tokenId)
+          : hubTokenId,
+        operator_token_name: hubTokenId ? req.operatorTokenName ?? null : null,
       });
     } catch (err) {
       console.error('[Audit] Failed to write audit log:', err);
