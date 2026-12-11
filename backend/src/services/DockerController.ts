@@ -1648,7 +1648,7 @@ class DockerController {
     // stack that carried the same project, so deleting this folder's project
     // with volumes must keep it. A folder whose creation time cannot be read
     // leaves the volume unattributable and is handled by the rules above.
-    const stackCreatedMs = await DockerController.stackDirectoryCreatedMs(path.join(baseDir, stackName));
+    const stackCreatedMs = await DockerController.stackDirectoryCreatedMs(baseDir, stackName);
     if (stackCreatedMs !== null) {
       let volumes: Array<{ Name?: string; CreatedAt?: string; Labels?: Record<string, string> | null }>;
       try {
@@ -1703,9 +1703,15 @@ class DockerController {
    * to the epoch, so the inode change time is used instead. Null when neither
    * can be read, so callers do not treat an unknown age as evidence.
    */
-  private static async stackDirectoryCreatedMs(stackDir: string): Promise<number | null> {
+  private static async stackDirectoryCreatedMs(baseDir: string, stackName: string): Promise<number | null> {
+    // Canonical inline barrier at the fs sink: CodeQL does not credit the
+    // wrapped containment helper, and the stack name reaches this path from a
+    // request. A path outside the compose root is not a stack folder.
+    const baseResolved = path.resolve(baseDir);
+    const resolved = path.resolve(baseResolved, stackName);
+    if (!resolved.startsWith(baseResolved + path.sep)) return null;
     try {
-      const stat = await fs.stat(stackDir);
+      const stat = await fs.stat(resolved);
       if (Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0) return stat.birthtimeMs;
       if (Number.isFinite(stat.ctimeMs) && stat.ctimeMs > 0) return stat.ctimeMs;
       return null;
