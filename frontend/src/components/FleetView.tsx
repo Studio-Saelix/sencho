@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { RefreshCw, FileDown, KeyRound } from 'lucide-react';
+import { RefreshCw, FileDown } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { FleetMasthead } from './fleet/FleetMasthead';
 import { FleetTabStrip } from './fleet/FleetTabStrip';
@@ -201,9 +201,11 @@ export function FleetView({
     const nodeManagement = useMemo(() => ({
         canConnectExisting: isAdmin || canManageFleet,
         canBootstrapServer,
+        canOpenPilotCredentials: isAdmin,
         checkingUpdates: updateStatus.checkingUpdates,
         onConnectExisting: openCreate,
         onBootstrapServer: () => setBootstrapOpen(true),
+        onOpenPilotCredentials: () => setPilotReenrollmentOpen(true),
         onCheckUpdates: updateStatus.checkUpdates,
     }), [isAdmin, canManageFleet, canBootstrapServer, updateStatus.checkingUpdates, openCreate, updateStatus.checkUpdates]);
 
@@ -248,25 +250,6 @@ export function FleetView({
                                 <TooltipContent>Refresh</TooltipContent>
                             </Tooltip>
                         </TooltipProvider>
-                        {isAdmin && (
-                            <TooltipProvider>
-                                <Tooltip>
-                                    <TooltipTrigger asChild>
-                                        <Button
-                                            variant="outline"
-                                            size="sm"
-                                            onClick={() => setPilotReenrollmentOpen(true)}
-                                            aria-label="Pilot credentials"
-                                            className="h-9 gap-2 max-md:min-h-11"
-                                        >
-                                            <KeyRound className="w-4 h-4" strokeWidth={1.5} />
-                                            <span>Pilot credentials</span>
-                                        </Button>
-                                    </TooltipTrigger>
-                                    <TooltipContent>Bulk Pilot re-enrollment</TooltipContent>
-                                </Tooltip>
-                            </TooltipProvider>
-                        )}
                         {canExportDossier && (
                             <TooltipProvider>
                                 <Tooltip>

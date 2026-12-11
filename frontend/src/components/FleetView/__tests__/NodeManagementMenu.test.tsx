@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { NodeManagementMenu } from '../NodeManagementMenu';
 import type { NodeManagementActions } from '../types';
@@ -8,22 +8,42 @@ function actions(overrides: Partial<NodeManagementActions> = {}): NodeManagement
   return {
     canConnectExisting: true,
     canBootstrapServer: true,
+    canOpenPilotCredentials: true,
     checkingUpdates: false,
     onConnectExisting: vi.fn(),
     onBootstrapServer: vi.fn(),
+    onOpenPilotCredentials: vi.fn(),
     onCheckUpdates: vi.fn(),
     ...overrides,
   };
 }
 
 describe('NodeManagementMenu', () => {
-  it('shows one trigger with both sections and all three items', async () => {
+  it('shows one trigger with both sections and all four items', async () => {
     const user = userEvent.setup();
     render(<NodeManagementMenu actions={actions()} />);
     await user.click(screen.getByRole('button', { name: 'Node management' }));
     expect(screen.getByRole('menu')).toBeInTheDocument();
     expect(screen.getByText('Onboarding')).toBeInTheDocument();
     expect(screen.getByText('Maintenance')).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /Connect existing node/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /Bootstrap new Linux server/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /Pilot credentials/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /Node updates/ })).toBeInTheDocument();
+  });
+
+  it('puts Pilot credentials under Onboarding and only shows it to an admin', async () => {
+    const user = userEvent.setup();
+    const adminView = render(<NodeManagementMenu actions={actions()} />);
+    await user.click(screen.getByRole('button', { name: 'Node management' }));
+    const onboarding = screen.getByRole('group', { name: 'Onboarding' });
+    expect(within(onboarding).getByRole('menuitem', { name: /Pilot credentials/ })).toBeInTheDocument();
+
+    adminView.unmount();
+    render(<NodeManagementMenu actions={actions({ canOpenPilotCredentials: false })} />);
+    await user.click(screen.getByRole('button', { name: 'Node management' }));
+    expect(screen.queryByRole('menuitem', { name: /Pilot credentials/ })).not.toBeInTheDocument();
+    expect(screen.getByText('Onboarding')).toBeInTheDocument();
     expect(screen.getByRole('menuitem', { name: /Connect existing node/ })).toBeInTheDocument();
     expect(screen.getByRole('menuitem', { name: /Bootstrap new Linux server/ })).toBeInTheDocument();
     expect(screen.getByRole('menuitem', { name: /Node updates/ })).toBeInTheDocument();
@@ -43,6 +63,10 @@ describe('NodeManagementMenu', () => {
     expect(props.onBootstrapServer).toHaveBeenCalledTimes(1);
 
     await user.click(screen.getByRole('button', { name: 'Node management' }));
+    await user.click(screen.getByRole('menuitem', { name: /Pilot credentials/ }));
+    expect(props.onOpenPilotCredentials).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Node management' }));
     await user.click(screen.getByRole('menuitem', { name: /Node updates/ }));
     expect(props.onCheckUpdates).toHaveBeenCalledTimes(1);
   });
@@ -57,7 +81,7 @@ describe('NodeManagementMenu', () => {
 
   it('hides the whole Onboarding section when neither onboarding action is available', async () => {
     const user = userEvent.setup();
-    render(<NodeManagementMenu actions={actions({ canConnectExisting: false, canBootstrapServer: false })} />);
+    render(<NodeManagementMenu actions={actions({ canConnectExisting: false, canBootstrapServer: false, canOpenPilotCredentials: false })} />);
     await user.click(screen.getByRole('button', { name: 'Node management' }));
     expect(screen.queryByText('Onboarding')).not.toBeInTheDocument();
     expect(screen.getByText('Maintenance')).toBeInTheDocument();

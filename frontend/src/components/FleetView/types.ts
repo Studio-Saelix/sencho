@@ -142,9 +142,12 @@ export interface NodeManagementActions {
     canConnectExisting: boolean;
     /** Visible to admins while the experimental discovery flag is on. */
     canBootstrapServer: boolean;
+    /** Visible to admins: the other half of onboarding a Pilot. */
+    canOpenPilotCredentials: boolean;
     /** Locks the update item while a check is in flight. */
     checkingUpdates: boolean;
     onConnectExisting: () => void;
     onBootstrapServer: () => void;
+    onOpenPilotCredentials: () => void;
     onCheckUpdates: () => void;
 }

@@ -94,6 +94,7 @@ vi.mock('../FleetView/OverviewTab', () => ({
       <div data-testid="overview-tab">
         {nodeManagement.canConnectExisting && <button type="button" onClick={nodeManagement.onConnectExisting}>call-connect</button>}
         {nodeManagement.canBootstrapServer && <button type="button" onClick={nodeManagement.onBootstrapServer}>call-bootstrap</button>}
+        {nodeManagement.canOpenPilotCredentials && <button type="button" onClick={nodeManagement.onOpenPilotCredentials}>call-credentials</button>}
         <button type="button" onClick={nodeManagement.onCheckUpdates}>call-updates</button>
       </div>
     );
@@ -101,6 +102,9 @@ vi.mock('../FleetView/OverviewTab', () => ({
 }));
 vi.mock('../FleetView/ReconnectingOverlay', () => ({ ReconnectingOverlay: () => null }));
 vi.mock('../FleetView/NodeUpdatesSheet', () => ({ NodeUpdatesSheet: () => null }));
+vi.mock('../FleetView/PilotReenrollmentSheet', () => ({
+  PilotReenrollmentSheet: ({ open }: { open: boolean }) => open ? <div data-testid="pilot-credentials-sheet" /> : null,
+}));
 vi.mock('../FleetView/LocalUpdateConfirmDialog', () => ({ LocalUpdateConfirmDialog: () => null }));
 vi.mock('../FleetView/NodeDetailsSheet', () => ({ NodeDetailsSheet: () => null }));
 vi.mock('../FleetSnapshots', () => ({ default: () => null }));
@@ -189,5 +193,28 @@ describe('FleetView node management', () => {
     renderFleet();
     expect(mocks.nodeManagement?.canBootstrapServer).toBe(false);
     expect(screen.queryByRole('button', { name: 'call-bootstrap' })).toBeNull();
+  });
+
+  it('moves Pilot credentials out of the header band and opens the existing sheet', async () => {
+    const user = userEvent.setup();
+    renderFleet();
+    expect(screen.queryByRole('button', { name: 'Pilot credentials' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Export Dossier' })).toBeInTheDocument();
+    expect(mocks.nodeManagement?.canOpenPilotCredentials).toBe(true);
+    expect(screen.queryByTestId('pilot-credentials-sheet')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'call-credentials' }));
+    expect(screen.getByTestId('pilot-credentials-sheet')).toBeInTheDocument();
+  });
+
+  it('hides Pilot credentials from a node-admin who is not an admin but keeps the menu actions intact', () => {
+    mocks.auth = { isAdmin: false, can: (action?: string) => action === 'node:manage' };
+    renderFleet();
+    expect(mocks.nodeManagement?.canOpenPilotCredentials).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Pilot credentials' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'call-credentials' })).toBeNull();
+    expect(mocks.nodeManagement?.canConnectExisting).toBe(true);
+    expect(screen.getByRole('button', { name: 'call-connect' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'call-updates' })).toBeInTheDocument();
   });
 });
