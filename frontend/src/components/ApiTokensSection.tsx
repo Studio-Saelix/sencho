@@ -459,7 +459,7 @@ export function ApiTokensSection() {
                                     onChange={(next) => handleNodeAdministrationToggle(token, next)}
                                     aria-label={`Node administration for ${token.name}`}
                                     aria-describedby={token.scope !== 'full-admin' ? `node-admin-reason-${token.id}` : undefined}
-                                    className="min-h-9 touch-manipulation"
+                                    className="min-h-11 touch-manipulation"
                                 />
                             </div>
                             {token.scope !== 'full-admin' && (
