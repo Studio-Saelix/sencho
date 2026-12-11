@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Cpu, MemoryStick, HardDrive, Globe, Monitor, Terminal, Ban, Pencil, KeyRound, Network, ShieldCheck } from 'lucide-react';
+import { Cpu, MemoryStick, HardDrive, Globe, Monitor, Terminal, Ban, Pencil, KeyRound, Network, ShieldCheck, Activity } from 'lucide-react';
 import { SystemSheet, SheetSection, type SystemSheetAction } from '@/components/ui/system-sheet';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { NodeLabelPicker } from '@/components/blueprints/NodeLabelPicker';
 import { useNodes, type Node } from '@/context/NodeContext';
@@ -31,6 +32,8 @@ interface NodeDetailsSheetProps {
     onCordonChange?: () => void;
     /** Opens the remote-administration trust panel; only supplied with node:manage. */
     onOpenRemoteAdministration?: (nodeId: number) => void;
+    /** Opens the read-only diagnostics panel for a remote node. */
+    onOpenNodeDiagnostics?: (nodeId: number) => void;
 }
 
 // A small nice-to-have translation for the most operator-relevant capability
@@ -69,7 +72,7 @@ function Field({ label, children, span }: { label: string; children: ReactNode; 
 export function NodeDetailsSheet({
     open, onOpenChange, node, registryNode, updateStatus, networkingSignal,
     canManageNode, onOpenNetworking, onEdit, onDelete, onCordonChange,
-    onOpenRemoteAdministration,
+    onOpenRemoteAdministration, onOpenNodeDiagnostics,
 }: NodeDetailsSheetProps) {
     const { nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
     const [capabilitiesExpanded, setCapabilitiesExpanded] = useState(false);
@@ -345,6 +348,26 @@ export function NodeDetailsSheet({
                     <Skeleton className="h-4 w-40" />
                 )}
             </SheetSection>
+
+            {node.type === 'remote' && onOpenNodeDiagnostics && (
+                <SheetSection title="Diagnostics">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <p className="max-w-[34ch] text-xs leading-relaxed text-stat-subtitle">
+                            Read the node recovery report and environment checks through the hub operator assertion.
+                        </p>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="gap-1.5"
+                            onClick={() => onOpenNodeDiagnostics(node.id)}
+                        >
+                            <Activity className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />
+                            Node diagnostics
+                        </Button>
+                    </div>
+                </SheetSection>
+            )}
 
             <SheetSection title="Governance">
                 <div className="space-y-3">

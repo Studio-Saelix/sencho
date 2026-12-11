@@ -118,6 +118,29 @@ describe('NodeDetailsSheet', () => {
     expect(screen.queryByText(/eyJ|Bearer /)).not.toBeInTheDocument();
   });
 
+  it('offers Node diagnostics for a remote node and opens the panel', async () => {
+    const onOpenNodeDiagnostics = vi.fn();
+    const user = userEvent.setup();
+    render(<NodeDetailsSheet {...baseProps({ onOpenNodeDiagnostics })} />);
+
+    await user.click(screen.getByRole('button', { name: /node diagnostics/i }));
+
+    expect(onOpenNodeDiagnostics).toHaveBeenCalledWith(2);
+  });
+
+  it('does not offer Node diagnostics for the local hub node', () => {
+    render(
+      <NodeDetailsSheet
+        {...baseProps({
+          node: fleetNode({ type: 'local' }),
+          registryNode: registryNode({ type: 'local' }),
+          onOpenNodeDiagnostics: vi.fn(),
+        })}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /node diagnostics/i })).not.toBeInTheDocument();
+  });
+
   it('reuses the existing networking handler instead of rendering networking detail inline', async () => {
     const onOpenNetworking = vi.fn();
     const user = userEvent.setup();
