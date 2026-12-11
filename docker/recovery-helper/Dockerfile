@@ -38,7 +38,8 @@ RUN git init --quiet . \
 # that resolution carries a HIGH finding this image would otherwise ship. The
 # versions match the floors the main Dockerfile already carries where they
 # overlap, so one triage covers both binaries:
-#   github.com/klauspost/compress v1.18.7  CVE-2026-63209 (dictionary integer overflow)
+#   github.com/klauspost/compress v1.20.2  CVE-2026-116591 (fixed in v1.20.2);
+#                                          v1.18.7 also carried CVE-2026-63209 (dictionary integer overflow)
 #   golang.org/x/crypto v0.58.0            CVE-2026-56854 (ssh source-address bypass)
 #   golang.org/x/net v0.62.0               CVE-2026-46600, CVE-2026-78669, CVE-2026-78661 (dnsmessage, http2, html DoS)
 #   golang.org/x/text v0.43.0              CVE-2026-56851, CVE-2026-56852 (slice, UTF-8 DoS)
@@ -47,7 +48,7 @@ RUN git init --quiet . \
 # three move together.
 # `go mod tidy` drops any floor restic does not actually import, so the binary
 # gains no module it did not already have.
-RUN go get github.com/klauspost/compress@v1.18.7 \
+RUN go get github.com/klauspost/compress@v1.20.2 \
            golang.org/x/crypto@v0.58.0 \
            golang.org/x/net@v0.62.0 \
            golang.org/x/text@v0.43.0 \
