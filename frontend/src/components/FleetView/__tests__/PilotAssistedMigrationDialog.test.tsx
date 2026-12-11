@@ -98,6 +98,14 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getByText('Not started')).toBeInTheDocument();
     });
 
+    it('gives the dialog close control a phone-sized target', async () => {
+        renderDialog();
+        await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
+        const close = screen.getByRole('button', { name: 'Close' });
+        expect(close.className).toContain('max-md:min-h-11');
+        expect(close.className).toContain('max-md:min-w-11');
+    });
+
     it('requires the per-node attestation, recovery path and writable-data confirmation before arming', async () => {
         const user = userEvent.setup();
         renderDialog();
