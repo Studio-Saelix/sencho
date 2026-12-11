@@ -9,6 +9,9 @@ name: Build and Publish Docker Image
 # A workflow_dispatch with sign_only true is a separate, inert path: it signs and
 # attests digests that are already published and attaches their SBOM/VEX files to
 # an existing GitHub Release. It never builds, retags, pushes or moves an image.
+# A tag push whose name ends in -signonly is inert as well: that tag exists only
+# to give the sign-only dispatch a ref the production environment allows, so its
+# push must not publish, sign or push anything.
 on:
   push:
     tags:
@@ -17,6 +20,10 @@ on:
     inputs:
       sign_only:
         description: 'Sign and attest already-published digests without rebuilding or pushing'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'With sign_only, validate and print the resolved ref, event, environment and inputs, then stop before signing'
         type: boolean
         default: false
       release_tag:
@@ -43,9 +50,13 @@ jobs:
   push_to_registry:
     name: Push Docker image to Docker Hub and GHCR
     # A sign-only dispatch must never rebuild or push. Every other event,
-    # including a tag push and a normal workflow_dispatch, runs this job exactly
-    # as before.
-    if: github.event_name != 'workflow_dispatch' || inputs.sign_only != true
+    # including a normal tag push and a normal workflow_dispatch, runs this job
+    # exactly as before. The one exception is a tag whose name ends in
+    # -signonly: it exists only to host the sign-only dispatch, so its own tag
+    # push must be inert.
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.sign_only != true)
+      && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && endsWith(github.ref_name, '-signonly'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN live in the `production` environment,
@@ -422,7 +433,33 @@ jobs:
             exit 1
           fi
 
+      - name: Report dry-run inputs
+        # Nothing is signed in a dry run. Every later step is conditioned on
+        # dry_run being false, so this report is the last thing the job does.
+        if: inputs.dry_run == true
+        env:
+          JOB_ENVIRONMENT: production
+          RESOLVED_REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          SIGN_ONLY: ${{ inputs.sign_only }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          APP_DIGEST: ${{ inputs.app_digest }}
+          HELPER_DIGEST: ${{ inputs.helper_digest }}
+        run: |
+          set -euo pipefail
+          echo "DRY RUN: no signature, SBOM, attestation or release asset will be written."
+          echo "resolved ref: $RESOLVED_REF"
+          echo "event name: $EVENT_NAME"
+          echo "environment: $JOB_ENVIRONMENT"
+          echo "input sign_only: $SIGN_ONLY"
+          echo "input dry_run: $DRY_RUN"
+          echo "input release_tag: $RELEASE_TAG"
+          echo "input app_digest: $APP_DIGEST"
+          echo "input helper_digest: $HELPER_DIGEST"
+
       - name: Check out the repo
+        if: inputs.dry_run != true
         # The dispatched ref supplies security/vex/sencho.openvex.json and the
         # workflow itself. A dispatch on a ref the production environment does
         # not allow still fails later when its credentials are resolved.
@@ -431,12 +468,14 @@ jobs:
           ref: ${{ github.ref }}
 
       - name: Log in to Docker Hub
+        if: inputs.dry_run != true
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry
+        if: inputs.dry_run != true
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
@@ -444,14 +483,17 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install cosign
+        if: inputs.dry_run != true
         # Same pinned installer as the publish job above.
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Install syft
+        if: inputs.dry_run != true
         # Same pinned action commit as the publish job's SBOM step.
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # same pin as the publish job
 
       - name: Sign the published digests in both registries
+        if: inputs.dry_run != true
         # Signatures are pushed to both registries, so both must be logged in.
         # No image is built, tagged or pushed here.
         env:
@@ -466,6 +508,7 @@ jobs:
             "ghcr.io/studio-saelix/sencho-recovery-helper@${HELPER_DIGEST}"
 
       - name: Generate CycloneDX SBOM
+        if: inputs.dry_run != true
         env:
           APP_DIGEST: ${{ inputs.app_digest }}
         run: |
@@ -473,6 +516,7 @@ jobs:
           syft "saelix/sencho@${APP_DIGEST}" -o cyclonedx-json=sbom.cdx.json
 
       - name: Generate SPDX SBOM
+        if: inputs.dry_run != true
         env:
           APP_DIGEST: ${{ inputs.app_digest }}
         run: |
@@ -480,6 +524,7 @@ jobs:
           syft "saelix/sencho@${APP_DIGEST}" -o spdx-json=sbom.spdx.json
 
       - name: Attest SBOMs and VEX with cosign (keyless)
+        if: inputs.dry_run != true
         env:
           APP_DIGEST: ${{ inputs.app_digest }}
         run: |
@@ -494,6 +539,7 @@ jobs:
           done
 
       - name: Upload SBOM and VEX to GitHub Release
+        if: inputs.dry_run != true
         # The release already exists. --clobber makes a rerun replace the same
         # three assets instead of failing on an existing asset name.
         env:
