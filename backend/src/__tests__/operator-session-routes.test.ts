@@ -157,13 +157,15 @@ describe('isOperatorSessionAdminRoute', () => {
     expect(PERSON_ONLY_ADMIN_ROUTES.every((entry) => entry.credential === 'person-only')).toBe(true);
   });
 
-  it('classifies destructive recovery and every security write as person-only', () => {
+  it('classifies destructive recovery, security and egress as person-only', () => {
     for (const entry of SESSION_GATED_ADMIN_ROUTES) {
-      if (entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/')) {
-        expect(entry.credential, `${entry.method} ${entry.path}`).toBe('person-only');
-      } else if (entry.guard === 'user-session') {
-        expect(entry.credential, `${entry.method} ${entry.path}`).toBe('person-or-granted-token');
-      }
+      const granted = entry.guard === 'user-session'
+        && (entry.path === '/settings'
+          || entry.path.startsWith('/system/')
+          || entry.path === '/diagnostics'
+          || entry.path === '/diagnostics/environment');
+      expect(entry.credential, `${entry.method} ${entry.path}`)
+        .toBe(granted ? 'person-or-granted-token' : 'person-only');
     }
     // The three scanner routes the release audit named are in the table now.
     for (const [method, path] of [

@@ -16,6 +16,8 @@ import http from 'http';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
 import { ADMIN_ROUTE_TABLE, adminRouteFor, SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
@@ -61,6 +63,14 @@ const EXISTING_PERMISSION = ADMIN_ROUTE_TABLE.filter(
     && (entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/')),
 );
 
+const EXPORT_GATED = SESSION_GATED_ADMIN_ROUTES.filter(
+  (entry) => entry.path.startsWith('/stacks/')
+    || entry.path.startsWith('/audit-log/')
+    || entry.path.startsWith('/cloud-backup/'),
+);
+
+const EXPORT_HOP_GATED = EXPORT_GATED.filter((entry) => entry.path.startsWith('/stacks/'));
+
 let grantedApiToken: string;
 
 function concretePath(pattern: string): string {
@@ -68,6 +78,8 @@ function concretePath(pattern: string): string {
     .replace(':pointId', '5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44')
     .replace(':intentId', '3f4a9c1e-7b2d-4e6a-8c5f-1d0e2b3a4c5d')
     .replace(':scanId', '42')
+    .replace(':stackName', 'web')
+    .replace(':keyB64', 'a2V5')
     .replace(':id', '42')
     .replace(':storageId', 'storage-1');
 }
@@ -102,6 +114,9 @@ async function listen(server: http.Server): Promise<number> {
 
 beforeAll(async () => {
   tmpDir = await setupTestDb();
+  const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
+  fs.mkdirSync(stackDir, { recursive: true });
+  fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  app:\n    image: nginx:alpine\n');
   ({ app } = await import('../index'));
   const { DatabaseService } = await import('../services/DatabaseService');
   db = DatabaseService.getInstance();
@@ -173,13 +188,14 @@ function grantedToken(): string {
 
 async function callRoute(
   entry: { method: string; path: string },
-  auth: { token?: boolean; granted?: boolean; cookie?: string; nodeId?: number },
+  auth: { token?: boolean; granted?: boolean; machine?: boolean; cookie?: string; nodeId?: number },
 ): Promise<request.Response> {
   const call = (request(app) as unknown as Record<string, (url: string) => request.Test>)[entry.method.toLowerCase()](
     withQuery(entry, fullPath(entry)),
   );
   if (auth.token) call.set('Authorization', apiToken());
   if (auth.granted) call.set('Authorization', grantedToken());
+  if (auth.machine) call.set('Authorization', machineAuth);
   if (auth.cookie) call.set('Cookie', auth.cookie);
   if (auth.nodeId !== undefined) call.set('x-node-id', String(auth.nodeId));
   return call.send({});
@@ -389,6 +405,72 @@ describe('the allow side stays existing permission', () => {
   });
 });
 
+describe('the allow side for exports and non-egress cloud work', () => {
+  it('lets a token list stack files but not read or download their bytes', async () => {
+    const listing = await request(app)
+      .get('/api/stacks/web/files')
+      .set('Authorization', apiToken());
+    expect(listing.status).toBe(200);
+
+    for (const url of [
+      '/api/stacks/web/files/content?path=compose.yaml',
+      '/api/stacks/web/files/download?path=compose.yaml',
+      '/api/stacks/web/files/bulk-download?path=compose.yaml',
+    ]) {
+      const res = await request(app).get(url).set('Authorization', apiToken());
+      expect(res.status, url).toBe(403);
+      expect(res.body.code, url).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    }
+  });
+
+  it('lets a token create a stack backup on the node while the cloud upload stays person-only', async () => {
+    const backup = await request(app)
+      .post('/api/stacks/web/backup')
+      .set('Authorization', apiToken())
+      .send({});
+    expect(backup.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+
+    const upload = await request(app)
+      .post('/api/cloud-backup/upload/1')
+      .set('Authorization', apiToken())
+      .send({});
+    expect(upload.status).toBe(403);
+    expect(upload.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+
+  it('lets a token provision a target and read cloud status', async () => {
+    const { CloudBackupService } = await import('../services/CloudBackupService');
+    const { LicenseService } = await import('../services/LicenseService');
+    const svc = CloudBackupService.getInstance();
+    const tier = vi.spyOn(LicenseService.getInstance(), 'getTier').mockReturnValue('paid');
+    const provision = vi.spyOn(svc, 'provisionSenchoCloudBackup')
+      .mockResolvedValue({ success: true, quotaBytes: 1024 });
+    const test = vi.spyOn(svc, 'testConnection').mockResolvedValue({ success: true });
+    try {
+      const provisioned = await request(app)
+        .post('/api/cloud-backup/provision')
+        .set('Authorization', apiToken())
+        .send({});
+      expect(provisioned.status).toBe(200);
+
+      const tested = await request(app)
+        .post('/api/cloud-backup/test')
+        .set('Authorization', apiToken())
+        .send({});
+      expect(tested.status).toBe(200);
+
+      const status = await request(app)
+        .get('/api/cloud-backup/status/1')
+        .set('Authorization', apiToken());
+      expect(status.status).toBe(200);
+    } finally {
+      provision.mockRestore();
+      test.mockRestore();
+      tier.mockRestore();
+    }
+  });
+});
+
 describe('instance-local routes use their own refusal', () => {
   it.each([
     ['ungranted token', { token: true }],
@@ -439,6 +521,51 @@ describe('percent-encoded paths are classified at the hub', () => {
 
     expect(res.status).toBe(200);
     expect(currentHops).toEqual([{ method: 'GET', url: '/api/stacks/example%2Dstack' }]);
+  });
+});
+
+describe('the owner-published export and restore set is person-only', () => {
+  it.each(EXPORT_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token on the local control instance at %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(res.body.error).toMatch(/even one an administrator has enabled/i);
+    },
+  );
+
+  it.each(EXPORT_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a bare node credential at %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { machine: true });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+    },
+  );
+
+  it.each(EXPORT_HOP_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token at the hub before the hop on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true, nodeId: currentNodeId });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(currentHops).toEqual([]);
+    },
+  );
+
+  it('lets a person session reach stack file content and the audit export', async () => {
+    const content = await request(app)
+      .get('/api/stacks/web/files/content?path=compose.yaml')
+      .set('Cookie', adminCookie);
+    expect(content.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+
+    const audit = await request(app)
+      .get('/api/audit-log/export')
+      .set('Cookie', adminCookie);
+    expect(audit.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
   });
 });
 

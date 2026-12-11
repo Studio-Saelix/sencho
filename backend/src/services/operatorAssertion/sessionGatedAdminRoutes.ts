@@ -20,19 +20,24 @@
  *
  *   1. It destroys or overwrites durable data: restore over live data, restore a
  *      path, overwrite files, delete a recovery point.
- *   2. It exports a copy of data for use outside the instance: the backup
- *      download, `GET /recovery/points/:pointId/download`, is the export in this
- *      delegated administration set. The security scan-result exports
+ *   2. It exports a copy of data for use outside the instance. The exports are
+ *      named individually: `GET /recovery/points/:pointId/download`,
+ *      `GET /stacks/:stackName/files/content`,
+ *      `GET /stacks/:stackName/files/download`,
+ *      `GET /stacks/:stackName/files/bulk-download`,
+ *      `GET /audit-log/export`, `GET /cloud-backup/object/:keyB64/download`,
+ *      `POST /cloud-backup/object/:keyB64/download` and
+ *      `POST /cloud-backup/upload/:id`. `PUT /cloud-backup/config` is in the
+ *      same set because a token that can repoint the target turns an upload into
+ *      an exfiltration path. The cloud import and recover routes,
+ *      `POST /cloud-backup/object/:keyB64/import` and
+ *      `POST /cloud-backup/recover`, write data back over the instance and are
+ *      person-only as restores. `DELETE /cloud-backup/object/:keyB64` destroys
+ *      a stored cloud object and is person-only with the destructive group.
+ *      The security scan-result projections
  *      `GET /security/scans/:scanId/sarif` and `GET /security/vex/export` are
  *      pinned below as existing permission because they are read projections of
  *      scan results and published policy decisions, not a copy of durable data.
- *      Other download endpoints outside this delegated set keep their existing
- *      role permission and are not in this table: `GET /audit-log/export`,
- *      `GET /scheduled-tasks/:id/runs/export`,
- *      `GET /stacks/:stackName/files/download`,
- *      `GET /stacks/:stackName/files/bulk-download`,
- *      `GET /stacks/:stackName/backup`,
- *      `GET /cloud-backup/object/:keyB64/download` and its POST form.
  *   3. It runs a data-destroying maintenance action by hand: a manual retention
  *      run.
  *   4. It changes the node's security posture: the security policy writes and
@@ -183,6 +188,30 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'GET', path: '/recovery/points/:pointId/browse', decision: 'existing-permission', note: 'Browse returns metadata and path listings, never file contents. A token can browse but cannot download or restore.' },
   { method: 'POST', path: '/recovery/points/:pointId/overwrite/preview', decision: 'existing-permission', note: 'The overwrite preview is read-only: no row, no Docker mutation and no writing helper, so it stays on the existing permission.' },
   { method: 'GET', path: '/recovery/operations/:id', decision: 'existing-permission', note: 'Operation status read.' },
+
+  // --- Stack files, audit export and cloud backup: person-only egress/restores -
+  { method: 'GET', path: '/stacks/:stackName/files/content', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Reads file bytes out of a stack; the response is a copy of data leaving the instance.' },
+  { method: 'GET', path: '/stacks/:stackName/files/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Downloads file bytes out of a stack; the response is a copy of data leaving the instance.' },
+  { method: 'GET', path: '/stacks/:stackName/files/bulk-download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Packages selected stack files into an archive and sends it out of the instance.' },
+  { method: 'GET', path: '/audit-log/export', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Exports the audit log as a file; the response is a copy of data leaving the instance.' },
+  { method: 'GET', path: '/cloud-backup/object/:keyB64/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Downloads a cloud backup archive; the response is a copy of data leaving the instance.' },
+  { method: 'POST', path: '/cloud-backup/object/:keyB64/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Downloads and decrypts a cloud backup archive; the response is a copy of data leaving the instance.' },
+  { method: 'POST', path: '/cloud-backup/object/:keyB64/import', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Imports a cloud archive back into this instance; this is a restore over live state.' },
+  { method: 'POST', path: '/cloud-backup/recover', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Recovers another installation\'s cloud archive; this is a restore over live state.' },
+  { method: 'POST', path: '/cloud-backup/upload/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Sends a local backup to the configured cloud target; this is data leaving the instance.' },
+  { method: 'PUT', path: '/cloud-backup/config', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Names the cloud target and can set auto_upload; a token that can repoint it turns upload into exfiltration.' },
+  { method: 'DELETE', path: '/cloud-backup/object/:keyB64', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Deletes a stored cloud backup object; it may be the only copy, so this destroys durable data.' },
+
+  // --- Allow side: ordinary reads and non-egress writes ----------------------
+  { method: 'GET', path: '/stacks/:stackName/files', decision: 'existing-permission', note: 'Lists stack files and metadata; returns no file bytes.' },
+  { method: 'POST', path: '/stacks/:stackName/backup', decision: 'existing-permission', note: 'Creates a stack backup archive on the node; it moves no data out of the instance.' },
+  { method: 'GET', path: '/stacks/:stackName/backup', decision: 'existing-permission', note: 'Returns stack backup metadata, not bytes or an archive.' },
+  { method: 'POST', path: '/cloud-backup/test', decision: 'existing-permission', note: 'Checks connectivity to the configured target; it moves no data and writes nothing.' },
+  { method: 'POST', path: '/cloud-backup/provision', decision: 'existing-permission', note: 'Provisions the vendor-issued Sencho Cloud vault and switches the active provider; it cannot name an endpoint and moves no data.' },
+  { method: 'GET', path: '/cloud-backup/usage', decision: 'existing-permission', note: 'Reads cloud usage; it exports no copy and returns no credential material.' },
+  { method: 'GET', path: '/cloud-backup/snapshots', decision: 'existing-permission', note: 'Lists cloud snapshots; it exports no copy and returns no credential material.' },
+  { method: 'GET', path: '/cloud-backup/recovery-archives', decision: 'existing-permission', note: 'Lists recovery archives; it exports no copy and returns no credential material.' },
+  { method: 'GET', path: '/cloud-backup/status/:id', decision: 'existing-permission', note: 'Reads upload status; it exports no copy and returns no credential material.' },
 
   // --- Security reads that stay on the existing permission -------------------
   { method: 'GET', path: '/security/policies', decision: 'existing-permission', note: 'Reads the scan policies as they stand; changes nothing and returns no credential material.' },

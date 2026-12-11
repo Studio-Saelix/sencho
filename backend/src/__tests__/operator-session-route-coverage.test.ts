@@ -242,12 +242,20 @@ describe('operator-sessions route coverage', () => {
       const stripped = row.fullPath.replace(/^\/api(?=\/|$)/, '') || '/';
       const entry = adminRouteFor(row.method, stripped);
       const caught = entry?.decision === 'gated';
-      const expected = row.proxied && row.sessionGated;
-      if (caught !== expected) {
+      if (row.proxied) {
+        if (caught !== row.sessionGated) {
+          mismatches.push(
+            `${row.file}: ${row.method.toUpperCase()} ${row.fullPath} -> `
+            + `${caught ? 'refused' : 'allowed'}, expected ${row.sessionGated ? 'refused' : 'allowed'} `
+            + `(proxied, ${row.sessionGated ? 'session-gated' : 'not session-gated'})`,
+          );
+        }
+      } else if (caught && !row.sessionGated) {
+        // A hub-only table entry may only describe a route that really guards
+        // itself locally; it is never satisfied by the hop gate.
         mismatches.push(
           `${row.file}: ${row.method.toUpperCase()} ${row.fullPath} -> `
-          + `${caught ? 'refused' : 'allowed'}, expected ${expected ? 'refused' : 'allowed'} `
-          + `(${row.proxied ? 'proxied' : 'not proxied'}, ${row.sessionGated ? 'session-gated' : 'not session-gated'})`,
+          + 'refused by the table but not session-gated locally (not proxied)',
         );
       }
     }
@@ -260,10 +268,13 @@ describe('operator-sessions route coverage', () => {
     const sourceGated = new Set(
       rows.filter((row) => row.proxied && row.sessionGated).map((row) => key(row.method, row.fullPath)),
     );
+    const locallyGated = new Set(
+      rows.filter((row) => row.sessionGated).map((row) => key(row.method, row.fullPath)),
+    );
     const tableGated = new Set(
       SESSION_GATED_ADMIN_ROUTES.map((entry) => `${entry.method} ${entry.path}`),
     );
-    expect([...tableGated].filter((entry) => !sourceGated.has(entry))).toEqual([]);
+    expect([...tableGated].filter((entry) => !sourceGated.has(entry) && !locallyGated.has(entry))).toEqual([]);
     expect([...sourceGated].filter((entry) => !tableGated.has(entry))).toEqual([]);
   });
 

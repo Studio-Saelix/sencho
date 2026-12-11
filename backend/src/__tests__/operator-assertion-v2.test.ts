@@ -166,12 +166,14 @@ function concretePath(pattern: string): string {
     .replace(':pointId', '5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44')
     .replace(':intentId', '3f4a9c1e-7b2d-4e6a-8c5f-1d0e2b3a4c5d')
     .replace(':scanId', '42')
+    .replace(':stackName', 'web')
+    .replace(':keyB64', 'a2V5')
     .replace(':id', '42')
     .replace(':storageId', 'storage-1');
 }
 
 const PERSON_ONLY_DESTRUCTIVE = PERSON_ONLY_ADMIN_ROUTES.filter(
-  (entry) => entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/'),
+  (entry) => entry.guard === 'user-session',
 );
 
 function verifyToken(token: string, overrides: Record<string, unknown> = {}) {

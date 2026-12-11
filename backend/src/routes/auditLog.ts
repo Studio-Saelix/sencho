@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { DatabaseService, AUDIT_ANOMALY_HISTORY_CAP } from '../services/DatabaseService';
 import { annotateEntries, computeAuditStats, HISTORY_WINDOW_MS } from '../services/AuditAnomalyService';
-import { requirePaid, effectiveTier } from '../middleware/tierGates';
+import { requirePaid, effectiveTier, requireUserSession } from '../middleware/tierGates';
 import { requirePermission } from '../middleware/permissions';
 import { isDebugEnabled } from '../utils/debug';
 import { escapeCsvField } from '../utils/csv';
@@ -78,6 +78,7 @@ auditLogRouter.get('/stats', async (req: Request, res: Response): Promise<void> 
 });
 
 auditLogRouter.get('/export', async (req: Request, res: Response): Promise<void> => {
+  if (!requireUserSession(req, res)) return;
   if (!requirePaid(req, res)) return;
   if (!requirePermission(req, res, 'system:audit')) return;
 

@@ -79,7 +79,7 @@ import { DeployedStackDeletionService } from '../services/DeployedStackDeletionS
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
 import { requirePermission, checkPermission } from '../middleware/permissions';
-import { requireAdmin } from '../middleware/tierGates';
+import { requireAdmin, requireUserSession } from '../middleware/tierGates';
 import { NotificationService, type NotificationCategory } from '../services/NotificationService';
 import { StackOpLockService, type StackOpAction } from '../services/StackOpLockService';
 import { StackOpMetricsService, type StackOpAction as StackMetricAction } from '../services/StackOpMetricsService';
@@ -4515,6 +4515,7 @@ stacksRouter.get('/:stackName/files', fileOp(async (req: Request, res: Response)
 }));
 
 stacksRouter.get('/:stackName/files/content', fileOp(async (req: Request, res: Response) => {
+  if (!requireUserSession(req, res)) return;
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:read', 'stack', stackName)) return;
   const relPath = getRelPath(req);
@@ -4553,6 +4554,7 @@ stacksRouter.get('/:stackName/files/content', fileOp(async (req: Request, res: R
 }));
 
 stacksRouter.get('/:stackName/files/download', fileOp(async (req: Request, res: Response) => {
+  if (!requireUserSession(req, res)) return;
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:read', 'stack', stackName)) return;
   const relPath = getRelPath(req);
@@ -5269,6 +5271,7 @@ stacksRouter.post('/:stackName/files/bulk-move', fileOp(async (req: Request, res
 }));
 
 stacksRouter.get('/:stackName/files/bulk-download', fileOp(async (req: Request, res: Response) => {
+  if (!requireUserSession(req, res)) return;
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:read', 'stack', stackName)) return;
   const raw = req.query.path;

@@ -130,7 +130,8 @@ describe('ApiTokensSection node administration', () => {
         expect(dialog).toHaveTextContent(
             /will be able to administer remote nodes on a capable node: change settings, run maintenance and read diagnostics, within the operator session boundary/,
         );
-        expect(dialog).toHaveTextContent(/does not cover restore or security policy/i);
+        expect(dialog).toHaveTextContent(/does not cover restore, exports or security policy/i);
+        expect(dialog).toHaveTextContent(/stack file content and downloads, the audit-log export, cloud backup download\/upload\/config\/import\/recover\/delete/i);
         expect(dialog).toHaveTextContent(
             /Trivy auto-update switch is part of security policy; installing, updating or removing the scanner binary is separate scanner management/i,
         );
