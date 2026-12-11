@@ -223,6 +223,27 @@ describe('refused stack: Delete never orphans running containers', () => {
     spy.mockRestore();
   });
 
+  it('answers volume_cleanup_failed with its code and the kept volume names', async () => {
+    const { DeployedStackDeletionService } = await import('../services/DeployedStackDeletionService');
+    const spy = vi.spyOn(DeployedStackDeletionService.getInstance(), 'deleteDeployedStack')
+      .mockResolvedValue({
+        ok: false,
+        code: 'volume_cleanup_failed',
+        error: 'The stack "refused" has volumes that could not be removed because the daemon refused a volume removal.',
+        keptVolumes: ['refused_data', 'refused_cache'],
+      });
+
+    const res = await request(app).delete('/api/stacks/refused?pruneVolumes=true').set('Cookie', authCookie);
+
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({
+      error: 'The stack "refused" has volumes that could not be removed because the daemon refused a volume removal.',
+      code: 'volume_cleanup_failed',
+      keptVolumes: ['refused_data', 'refused_cache'],
+    });
+    spy.mockRestore();
+  });
+
   it('answers a refused Blueprint withdraw with 409 project_claim_conflict', async () => {
     const { DeployedStackDeletionService } = await import('../services/DeployedStackDeletionService');
     const spy = vi.spyOn(DeployedStackDeletionService.getInstance(), 'deleteDeployedStack')

@@ -4340,7 +4340,11 @@ export class ComposeService {
       // A project name claimed twice would make Compose stop the project's
       // containers wherever they run, including a copied stack's live original.
       // Refuse before anything is stopped.
-      const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(stackName, project);
+      const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
+        stackName,
+        project,
+        { requireVolumeAttribution: options?.removeVolumes === true },
+      );
       if (!claim.safe) {
         throw new ComposeProjectClaimError(
           `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; fix the cause and try again.`,
