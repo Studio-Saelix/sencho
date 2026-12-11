@@ -82,6 +82,9 @@ vi.mock('../FleetView/hooks/useFleetOverview', () => ({
 }));
 
 vi.mock('../FleetView/hooks/useFleetPolling', () => ({ useFleetPolling: () => {} }));
+vi.mock('../FleetView/hooks/usePilotAttention', () => ({
+  usePilotAttention: () => ({ rows: [], needingAction: [], count: 0, loading: false, refresh: vi.fn() }),
+}));
 vi.mock('../FleetView/hooks/useFleetDossierExport', () => ({
   useFleetDossierExport: () => ({ exporting: false, exportDossier: vi.fn() }),
 }));

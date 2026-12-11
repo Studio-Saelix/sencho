@@ -12,6 +12,8 @@ import { RemoteAdministrationSheet } from './FleetView/RemoteAdministrationSheet
 import { NodeDiagnosticsSheet } from './FleetView/NodeDiagnosticsSheet';
 import { LocalUpdateConfirmDialog } from './FleetView/LocalUpdateConfirmDialog';
 import { PilotReenrollmentSheet } from './FleetView/PilotReenrollmentSheet';
+import { PilotAttentionLine } from './FleetView/PilotAttentionLine';
+import { usePilotAttention } from './FleetView/hooks/usePilotAttention';
 import { OverviewTab } from './FleetView/OverviewTab';
 import { useFleetPreferences } from './FleetView/hooks/useFleetPreferences';
 import { useFleetUpdateStatus } from './FleetView/hooks/useFleetUpdateStatus';
@@ -138,6 +140,10 @@ export function FleetView({
         setDiagnosticsNodeId(nodeId);
     }, []);
     const [pilotReenrollmentOpen, setPilotReenrollmentOpen] = useState(false);
+    // Null is the ordinary menu entry: the sheet lists every node. A count
+    // from the Overview line opens it narrowed to the nodes that need action.
+    const [pilotReenrollmentScope, setPilotReenrollmentScope] = useState<number[] | null>(null);
+    const pilotAttention = usePilotAttention(isAdmin);
     // Bumped by the toolbar Refresh so the Readiness tab re-checks alongside the overview.
     const [readinessRefreshKey, setReadinessRefreshKey] = useState(0);
     // Owned here, not by the tab, so the check runs while Fleet opens and a
@@ -205,7 +211,10 @@ export function FleetView({
         checkingUpdates: updateStatus.checkingUpdates,
         onConnectExisting: openCreate,
         onBootstrapServer: () => setBootstrapOpen(true),
-        onOpenPilotCredentials: () => setPilotReenrollmentOpen(true),
+        onOpenPilotCredentials: () => {
+            setPilotReenrollmentScope(null);
+            setPilotReenrollmentOpen(true);
+        },
         onCheckUpdates: updateStatus.checkUpdates,
     }), [isAdmin, canManageFleet, canBootstrapServer, updateStatus.checkingUpdates, openCreate, updateStatus.checkUpdates]);
 
@@ -238,6 +247,7 @@ export function FleetView({
                                         icon={RefreshCw}
                                         onClick={() => {
                                             void overview.fetchOverview(true);
+                                            void pilotAttention.refresh();
                                             // Overview refreshes skip the fleet-wide readiness fan-out;
                                             // returning to the tab re-checks a stale result instead.
                                             if (activeTab === 'readiness') setReadinessRefreshKey(key => key + 1);
@@ -273,6 +283,13 @@ export function FleetView({
                 </div>
 
                 <TabsContent value="overview">
+                    <PilotAttentionLine
+                        count={pilotAttention.count}
+                        onOpen={() => {
+                            setPilotReenrollmentScope(pilotAttention.needingAction.map((row) => row.nodeId));
+                            setPilotReenrollmentOpen(true);
+                        }}
+                    />
                     <OverviewTab
                         loading={loading}
                         nodes={overview.nodes}
@@ -389,7 +406,11 @@ export function FleetView({
 
             <PilotReenrollmentSheet
                 open={pilotReenrollmentOpen}
-                onOpenChange={setPilotReenrollmentOpen}
+                onOpenChange={(open) => {
+                    setPilotReenrollmentOpen(open);
+                    if (!open) void pilotAttention.refresh();
+                }}
+                scopeNodeIds={pilotReenrollmentScope}
             />
 
             <NodeDetailsSheet
@@ -410,7 +431,14 @@ export function FleetView({
 
             <RemoteAdministrationSheet
                 open={remoteAdminNodeId !== null}
-                onOpenChange={(open) => { if (!open) setRemoteAdmin(null); }}
+                onOpenChange={(open) => {
+                    if (!open) {
+                        setRemoteAdmin(null);
+                        // A pin is installed on the node and confirmed here, so
+                        // re-read the fleet count rather than wait for a reload.
+                        void pilotAttention.refresh();
+                    }
+                }}
                 node={remoteAdminNodeId !== null ? (overview.allNodes.find(n => n.id === remoteAdminNodeId) ?? null) : null}
                 canManage={remoteAdminNodeId !== null && can('node:manage', 'node', String(remoteAdminNodeId))}
                 version={remoteAdminNodeId !== null

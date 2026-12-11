@@ -120,9 +120,15 @@ function stateDetail(row: CredentialRow): string | null {
 interface PilotReenrollmentSheetProps {
     open: boolean;
     onOpenChange: (open: boolean) => void;
+    /**
+     * Narrow the table to these nodes while the sheet is open. The Fleet
+     * overview line passes the nodes it counted; the node management menu
+     * omits it so the sheet still lists every node.
+     */
+    scopeNodeIds?: readonly number[] | null;
 }
 
-export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollmentSheetProps) {
+export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null }: PilotReenrollmentSheetProps) {
     const [rows, setRows] = useState<CredentialRow[]>([]);
     const [loading, setLoading] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
@@ -195,12 +201,17 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
         return () => clearInterval(timer);
     }, [open, hasPendingWork, refreshKey, load]);
 
-    const eligibleRows = useMemo(() => rows.filter((row) => row.credential.eligible), [rows]);
+    const scopedRows = useMemo(() => {
+        if (scopeNodeIds === null) return rows;
+        const scope = new Set(scopeNodeIds);
+        return rows.filter((row) => scope.has(row.nodeId));
+    }, [rows, scopeNodeIds]);
+    const eligibleRows = useMemo(() => scopedRows.filter((row) => row.credential.eligible), [scopedRows]);
     const selectedRows = useMemo(() => eligibleRows.filter((row) => selected.has(row.nodeId)), [eligibleRows, selected]);
     const diagnosticRows = useMemo(
-        () => rows.filter((row) => row.credential.lastFailure
+        () => scopedRows.filter((row) => row.credential.lastFailure
             || (row.migration && row.migration.state !== 'not_started')),
-        [rows],
+        [scopedRows],
     );
     const allEligibleSelected = eligibleRows.length > 0 && selectedRows.length === eligibleRows.length;
 
@@ -329,6 +340,13 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                         Deliver each enrollment token to its host through your trusted channel, then redeploy the Pilot agent.
                     </p>
 
+                    {scopeNodeIds !== null && (
+                        <p className="text-xs text-muted-foreground" data-testid="pilot-credentials-scope">
+                            Showing the {scopedRows.length} Pilot {scopedRows.length === 1 ? 'node' : 'nodes'} that need
+                            re-enrolment or a key pin.
+                        </p>
+                    )}
+
                     <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">
                         <div className="flex items-start gap-2">
                             <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-warning" strokeWidth={1.5} />
@@ -345,8 +363,8 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                         </div>
                     )}
 
-                    <SheetSection title="Credential state" meta={`${rows.length} node${rows.length === 1 ? '' : 's'}`}>
-                        {loading && rows.length === 0 ? (
+                    <SheetSection title="Credential state" meta={`${scopedRows.length} node${scopedRows.length === 1 ? '' : 's'}`}>
+                        {loading && scopedRows.length === 0 ? (
                             <div className="flex items-center gap-2 text-sm text-muted-foreground">
                                 <Loader2 className="w-4 h-4 animate-spin" /> Reading credential state…
                             </div>
@@ -373,7 +391,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                         </TableRow>
                                     </TableHeader>
                                     <TableBody>
-                                        {rows.map((row) => {
+                                        {scopedRows.map((row) => {
                                             const detail = stateDetail(row);
                                             const migrationState = row.migration?.state ?? 'not_started';
                                             return (
@@ -466,10 +484,10 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                                 </TableRow>
                                             );
                                         })}
-                                        {rows.length === 0 && (
+                                        {scopedRows.length === 0 && (
                                             <TableRow>
                                                 <TableCell colSpan={7} className="text-sm text-muted-foreground text-center py-6">
-                                                    No nodes configured.
+                                                    {scopeNodeIds === null ? 'No nodes configured.' : 'No Pilot nodes in this scope need action.'}
                                                 </TableCell>
                                             </TableRow>
                                         )}
