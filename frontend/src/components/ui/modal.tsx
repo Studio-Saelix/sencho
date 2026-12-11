@@ -89,7 +89,7 @@ function HeaderShell({
 }: HeaderShellProps) {
   const v = HEADER_VARIANT[variant];
   return (
-    <div className="relative shrink-0 border-b border-card-border/60 px-6 pt-6 pb-4 pr-12">
+    <div className="relative shrink-0 border-b border-card-border/60 px-6 pt-6 pb-4 pr-12 max-md:pr-24">
       <span aria-hidden className={cn('absolute inset-y-0 left-0 w-[3px]', v.rail)} />
       <div className={cn(KICKER_CLASS, 'truncate', v.kicker)} title={kicker}>
         {kicker}

@@ -175,6 +175,12 @@ describe('HeaderShell title wrapping contract', () => {
     expect(screen.getByRole('heading', { name: 'x'.repeat(200) })).toHaveClass('break-words');
   });
 
+  it('reserves room for the 44px close target below md', () => {
+    renderHeaderInModal('default', LONG_WORD_TITLE);
+    const header = screen.getByRole('heading', { name: LONG_WORD_TITLE }).closest('div');
+    expect(header?.className).toContain('max-md:pr-24');
+  });
+
   it('leaves a normal short title on the standard contract', () => {
     renderHeaderInConfirm('default', 'Confirm?');
     expectWordWrap(screen.getByRole('heading', { name: 'Confirm?' }));

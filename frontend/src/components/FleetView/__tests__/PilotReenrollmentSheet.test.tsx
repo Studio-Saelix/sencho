@@ -115,7 +115,7 @@ describe('PilotReenrollmentSheet', () => {
         render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
 
         await screen.findByText('legacy-edge');
-        expect(screen.getByText('Waiting for reconnect')).toBeInTheDocument();
+        expect(screen.getByText('Migration started')).toBeInTheDocument();
         expect(screen.getByText(/waiting for this node to reconnect with the new credential/i)).toBeInTheDocument();
         expect(screen.getByText('A node becomes current only after it reconnects with the new credential. Adding a node back, or a health check, does not mark it current.')).toBeInTheDocument();
         expect(screen.queryByText(/legacy token iat did not match/i)).not.toBeVisible();
@@ -123,6 +123,20 @@ describe('PilotReenrollmentSheet', () => {
         const proof = screen.getByText('Diagnostic proof').closest('details')!;
         expect(within(proof).getByText(/legacy-edge/)).toBeInTheDocument();
         expect(within(proof).queryByText(/current-edge/)).not.toBeInTheDocument();
+    });
+
+    it('distinguishes a started migration from a pending credential in the same row', async () => {
+        mockedFetch.mockResolvedValue(jsonResponse(200, [{
+            ...rows[0],
+            credential: reading({ state: 'pending' }),
+            migration: { state: 'armed', expiresAt: Date.now() + 60_000, failureReason: null, armBlockedReason: null },
+        }]));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+
+        await screen.findByText('legacy-edge');
+        expect(screen.getByText('Migration started')).toBeInTheDocument();
+        expect(screen.getByText('Waiting for reconnect')).toBeInTheDocument();
+        expect(screen.getByText(/waiting for this node to reconnect with the new credential/i)).toBeInTheDocument();
     });
 
     it('requires confirmation of immediate disconnection before it sends, then shows results once', async () => {

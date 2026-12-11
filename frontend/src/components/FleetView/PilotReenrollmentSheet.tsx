@@ -89,7 +89,7 @@ const STATE_TONE: Record<CredentialState, 'secondary' | 'outline' | 'destructive
 
 const MIGRATION_LABEL: Record<MigrationState, string> = {
     not_started: 'Not started',
-    armed: 'Waiting for reconnect',
+    armed: 'Migration started',
     accepted: 'New credential sent',
     verified: 'Credential confirmed',
     failed: 'Failed',
