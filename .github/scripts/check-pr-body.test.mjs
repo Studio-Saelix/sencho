@@ -74,6 +74,58 @@ function run(visualProof) {
   return runBody(body(visualProof));
 }
 
+function privateFailure(line, kind) {
+  return (
+    `private-tracker-reference-in-pr-body: the body cites the private tracker at line ${line} (${kind}). ` +
+    'Remove every private tracker identifier, the tracker name and its host from the whole body; ' +
+    'the Linked Issue section names only public GitHub issues, discussions or pull requests ' +
+    'and reads "No public issue" when there is none.\n'
+  );
+}
+
+describe('Private tracker references', () => {
+  it('rejects an issue identifier outside the Linked Issue section', () => {
+    const result = runBody(
+      body('No visual proof: tests').replace(
+        'What changed.',
+        'Follow-up from SEN-1234.',
+      ),
+    );
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, privateFailure(5, 'issue identifier'));
+  });
+
+  it('rejects the tracker name in the Linked Issue section', () => {
+    const result = runBody(
+      body('No visual proof: tests').replace('Fixes #1', 'Tracked in Miotsu'),
+    );
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, privateFailure(11, 'tracker name'));
+  });
+
+  it('rejects the tracker host inside an HTML comment', () => {
+    const result = runBody(
+      body('No visual proof: tests').replace(
+        'What changed.',
+        '<!-- See miotsu.saelix.com -->',
+      ),
+    );
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, privateFailure(5, 'tracker host'));
+  });
+
+  it('accepts "No public issue" when there is no public issue', () => {
+    const result = runBody(
+      body('No visual proof: tests').replace('Fixes #1', 'No public issue'),
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+});
+
 describe('Visual Proof comments', () => {
   it('accepts a markdown image outside a comment', () => {
     const result = run('![Card](https://example.com/card.png)');

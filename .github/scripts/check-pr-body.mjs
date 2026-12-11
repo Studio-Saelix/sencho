@@ -55,6 +55,55 @@ if (problems.length > 0) {
   process.exit(1);
 }
 
+// A public pull request body names only public GitHub threads. The private
+// tracker's issue identifiers, product name and host must stay out of the whole
+// body, not only the Linked Issue section. Each rule reports the kind of hit
+// and its line, never the matched text, so the failure itself stays public.
+const TRACKER_HOST = 'miotsu.saelix.com';
+const TRACKER_NAME = /\bmiotsu\b/i;
+const TRACKER_IDENTIFIER = /\bSEN-\d+\b/i;
+
+// Compare whole host labels instead of searching inside the line. A URL or a
+// prose sentence can carry the host as its own token, including under a
+// hyphenated or dotted prefix, without a substring match that would also
+// accept an unrelated suffix.
+function citesTrackerHost(line) {
+  for (const token of line.toLowerCase().split(/[^a-z0-9.-]+/)) {
+    const at = token.length - TRACKER_HOST.length;
+    if (at < 0 || token.slice(at) !== TRACKER_HOST) continue;
+    if (at === 0 || token[at - 1] === '.' || token[at - 1] === '-') {
+      return true;
+    }
+  }
+  return false;
+}
+
+const trackerHits = [];
+for (const [index, line] of lines.entries()) {
+  const kinds = [];
+  if (citesTrackerHost(line)) {
+    kinds.push('tracker host');
+  } else if (TRACKER_NAME.test(line)) {
+    kinds.push('tracker name');
+  }
+  if (TRACKER_IDENTIFIER.test(line)) {
+    kinds.push('issue identifier');
+  }
+  if (kinds.length > 0) {
+    trackerHits.push(`line ${index + 1} (${kinds.join(', ')})`);
+  }
+}
+
+if (trackerHits.length > 0) {
+  console.error(
+    `private-tracker-reference-in-pr-body: the body cites the private tracker at ${trackerHits.join('; ')}. ` +
+      'Remove every private tracker identifier, the tracker name and its host from the whole body; ' +
+      'the Linked Issue section names only public GitHub issues, discussions or pull requests ' +
+      'and reads "No public issue" when there is none.',
+  );
+  process.exit(1);
+}
+
 // The Visual Proof section must carry an attachment or the explicit fallback.
 // A sentence describing a screenshot tells a reviewer nothing they can check.
 const visualProofAt = lines.findIndex(
