@@ -73,7 +73,7 @@ describe('RecoverySection: rotate the instance signing secret', () => {
         await renderReady(() => jsonResponse(200, { success: true, consequences: [] }));
         const user = userEvent.setup();
 
-        await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
+        await user.click(screen.getByRole('button', { name: 'Rotate signing secret' }));
 
         expect(await screen.findByText('Rotate the signing secret?')).toBeInTheDocument();
         for (const consequence of SIGNING_SECRET_ROTATION_CONSEQUENCES) {
@@ -104,7 +104,7 @@ describe('RecoverySection: rotate the instance signing secret', () => {
         await renderReady(() => jsonResponse(500, { error: 'Failed to rotate the instance signing secret.' }));
         const user = userEvent.setup();
 
-        await user.click(screen.getByRole('button', { name: 'Rotate secret' }));
+        await user.click(screen.getByRole('button', { name: 'Rotate signing secret' }));
         await user.type(screen.getByLabelText('Type ROTATE to confirm'), 'ROTATE');
         await user.click(screen.getByRole('button', { name: 'Rotate signing secret' }));
 

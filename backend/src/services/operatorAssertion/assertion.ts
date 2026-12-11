@@ -10,9 +10,11 @@ import {
   OPERATOR_ASSERTION_SKEW_SECONDS,
   OPERATOR_ASSERTION_TTL_SECONDS,
   OPERATOR_ASSERTION_TYP,
-  OPERATOR_CLAIM_KEYS,
+  OPERATOR_CLAIM_KEYS_V1,
+  OPERATOR_CLAIM_KEYS_V2,
   OperatorAssertionError,
   type OperatorAssertionClaims,
+  type OperatorCredential,
   type OperatorKeyPin,
   type OperatorStackEvidence,
 } from './types';
@@ -81,12 +83,28 @@ function validateNodeEvidence(value: unknown): OperatorAssertionClaims['node_evi
   });
 }
 
-function validateClaims(payload: Record<string, unknown>): OperatorAssertionClaims {
-  const expected = [...OPERATOR_CLAIM_KEYS].sort();
+function isCredential(value: unknown): value is OperatorCredential {
+  return value === 'session' || value === 'api_token';
+}
+
+/**
+ * Which fixed claim set this payload carries: version 1 (a session) or version
+ * 2 (a session or an explicitly enabled token). Anything else, including a
+ * version 1 set with a stray `token_id`, is refused rather than coerced.
+ */
+function claimVersion(payload: Record<string, unknown>): 1 | 2 {
   const actual = Object.keys(payload).sort();
-  if (expected.length !== actual.length || expected.some((key, index) => key !== actual[index])) {
-    bad('bad_claims', 'claim set is not the fixed set');
-  }
+  const matches = (keys: readonly string[]): boolean => {
+    const expected = [...keys].sort();
+    return expected.length === actual.length && expected.every((key, index) => key === actual[index]);
+  };
+  if (matches(OPERATOR_CLAIM_KEYS_V1)) return 1;
+  if (matches(OPERATOR_CLAIM_KEYS_V2)) return 2;
+  bad('bad_claims', 'claim set is not a fixed set');
+}
+
+function validateClaims(payload: Record<string, unknown>): OperatorAssertionClaims {
+  const version = claimVersion(payload);
 
   const iss = boundedString(payload.iss, 'iss');
   const kid = boundedString(payload.kid, 'kid');
@@ -133,7 +151,7 @@ function validateClaims(payload: Record<string, unknown>): OperatorAssertionClai
     bad('bad_claims', 'lifetime is not the fixed assertion lifetime');
   }
 
-  return {
+  const claims: OperatorAssertionClaims = {
     iss,
     kid,
     aud,
@@ -152,9 +170,34 @@ function validateClaims(payload: Record<string, unknown>): OperatorAssertionClai
     exp: exp as number,
     corr,
   };
+
+  if (version === 2) {
+    const cred = payload.cred;
+    if (!isCredential(cred)) bad('bad_claims', 'cred is unknown');
+    const tokenId = payload.token_id;
+    if (cred === 'api_token') {
+      // A token id is the token row identity, so it is a positive decimal
+      // string and never a number the JSON parser could have rounded.
+      if (typeof tokenId !== 'string' || !/^[1-9][0-9]*$/.test(tokenId)) {
+        bad('bad_claims', 'token_id must be the token row id on a token assertion');
+      }
+      claims.cred = cred;
+      claims.token_id = tokenId;
+    } else {
+      if (tokenId !== null) bad('bad_claims', 'token_id must be null on a session assertion');
+      claims.cred = cred;
+      claims.token_id = null;
+    }
+  }
+
+  return claims;
 }
 
-/** Serialise claims in the fixed order. Used only on the minting side. */
+/**
+ * Serialise claims in the fixed order. Used only on the minting side.
+ * `cred` is present only on a version 2 assertion, and `token_id` travels with
+ * it so a node can always tell a session from a token by the claim set itself.
+ */
 function serialiseClaims(claims: OperatorAssertionClaims): string {
   const ordered: OperatorAssertionClaims = {
     iss: claims.iss,
@@ -175,6 +218,10 @@ function serialiseClaims(claims: OperatorAssertionClaims): string {
     exp: claims.exp,
     corr: claims.corr,
   };
+  if (claims.cred !== undefined) {
+    ordered.cred = claims.cred;
+    ordered.token_id = claims.token_id ?? null;
+  }
   return JSON.stringify(ordered);
 }
 

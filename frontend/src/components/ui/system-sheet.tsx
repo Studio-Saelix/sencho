@@ -29,6 +29,8 @@ export interface SystemSheetAction {
    * being swapped for a spinner). The label stays caller-owned.
    */
   pending?: boolean;
+  /** Extra classes on the button, e.g. the brand fill for the sheet's commit action. */
+  className?: string;
 }
 
 export interface SystemSheetTab {
@@ -49,6 +51,8 @@ export interface SystemSheetProps {
 
   // Toolbar band (omit entirely when no actions provided)
   primaryAction?: SystemSheetAction;
+  /** Return focus to the commit action after an outside confirmation it opened closes. */
+  primaryActionRef?: React.Ref<HTMLButtonElement>;
   secondaryActions?: SystemSheetAction[];
   destructiveAction?: SystemSheetAction;
 
@@ -92,6 +96,7 @@ export function SystemSheet({
   name,
   meta,
   primaryAction,
+  primaryActionRef,
   secondaryActions,
   destructiveAction,
   tabs,
@@ -131,6 +136,7 @@ export function SystemSheet({
         {hasToolbar && (
           <ToolbarBand
             primary={primaryAction}
+            primaryRef={primaryActionRef}
             secondaries={secondaryActions}
             destructive={destructiveAction}
           />
@@ -231,14 +237,15 @@ function CloseSlot({ onDismiss }: { onDismiss: () => void }) {
 
 interface ToolbarBandProps {
   primary?: SystemSheetAction;
+  primaryRef?: React.Ref<HTMLButtonElement>;
   secondaries?: SystemSheetAction[];
   destructive?: SystemSheetAction;
 }
 
-function ToolbarBand({ primary, secondaries, destructive }: ToolbarBandProps) {
+function ToolbarBand({ primary, primaryRef, secondaries, destructive }: ToolbarBandProps) {
   return (
     <div className="bg-popover/95 backdrop-blur-md flex items-center gap-2 border-b border-card-border/60 px-6 py-3" data-sn-glass="panel">
-      {primary && <ToolbarActionButton action={primary} />}
+      {primary && <ToolbarActionButton action={primary} buttonRef={primaryRef} />}
       {secondaries?.map((action, idx) => (
         <ToolbarActionButton key={idx} action={action} variant="outline" />
       ))}
@@ -254,22 +261,24 @@ function ToolbarBand({ primary, secondaries, destructive }: ToolbarBandProps) {
   );
 }
 
-function ToolbarActionButton({ action, variant, className }: {
+function ToolbarActionButton({ action, variant, className, buttonRef }: {
   action: SystemSheetAction;
   variant?: 'outline' | 'ghost';
   className?: string;
+  buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
   const pending = action.pending ?? false;
   const { showBusy } = useVisualBusy(pending);
   const Icon = action.icon;
   return (
     <Button
+      ref={buttonRef}
       size="sm"
       variant={variant}
       onClick={action.onClick}
       disabled={action.disabled || pending}
       aria-busy={pending || undefined}
-      className={cn('gap-1.5 max-md:min-h-11', className)}
+      className={cn('gap-1.5 max-md:min-h-11', className, action.className)}
     >
       {Icon && <Icon className={cn('h-3.5 w-3.5', showBusy && 'animate-spin')} strokeWidth={1.5} />}
       {action.label}

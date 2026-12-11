@@ -5,9 +5,21 @@ import { hasRelayedCallMarker } from '../license-headers';
 import { DatabaseService } from '../DatabaseService';
 import type { Node } from '../DatabaseService';
 import type { ProxyTarget } from '../NodeRegistry';
+import { CacheService } from '../CacheService';
 import { probeTargetCapability } from '../../helpers/remoteCapabilities';
-import { isOperatorSessionAdminRoute } from '../../helpers/operatorSessionRoutes';
-import { OP_ASSERTION_CAPABILITY } from './capability';
+import type { RemoteCapabilityProbe } from '../../helpers/remoteCapabilities';
+import {
+  isOperatorSessionAdminRoute,
+  OPERATOR_SESSION_REQUIRED_CODE,
+  OPERATOR_SESSION_REQUIRED_MESSAGE,
+} from '../../helpers/operatorSessionRoutes';
+import { isApiTokenNodeAdministrationEnabled } from '../apiTokenNodeAdministration';
+import { REMOTE_READ_FAILURE_HEADER } from '../../proxy/interactiveRemoteRead';
+import {
+  OP_ASSERTION_CAPABILITY,
+  OP_ASSERTION_V2_CACHE_NAMESPACE,
+  OP_ASSERTION_V2_CAPABILITY,
+} from './capability';
 import { buildClaimBinding, bodyRuleFor, forwardedUrlFor, OPERATOR_ASSERTION_BODY_LIMIT_BYTES } from './binding';
 import { signOperatorAssertion } from './assertion';
 import { HubOperatorKeyService } from './hubKey';
@@ -18,9 +30,11 @@ import crypto from 'crypto';
  * Hub-side minting.
  *
  * One predicate, one call site. The predicate is about the *credential*: a
- * cookie session belonging to a real hub user, and nothing else. Support,
- * transport, audience and binding are separate decisions layered on top, so a
- * change to one cannot quietly widen who may mint.
+ * cookie session belonging to a real hub user, or an API token an administrator
+ * has explicitly enabled for node administration with a full-admin scope and a
+ * live admin owner. Support, transport, audience, route and binding are separate
+ * decisions layered on top, so a change to one cannot quietly widen who may
+ * mint.
  */
 
 export type MintRefusal =
@@ -34,28 +48,83 @@ export type MintRefusal =
   | 'no_installation_identity'
   | 'unsupported_node'
   | 'insecure_transport'
-  | 'no_body_buffer';
+  | 'no_body_buffer'
+  | 'token_missing'
+  | 'token_flag_off'
+  | 'token_scope'
+  | 'token_owner'
+  | 'not_gated_route';
+
+/** Which credential authorizes this hop. */
+export type MintCredential =
+  | { kind: 'session' }
+  | { kind: 'api_token'; tokenId: number; tokenName: string };
 
 export type MintPredicate =
-  | { ok: true; user: { userId: number; username: string; role: string } }
+  | { ok: true; user: { userId: number; username: string; role: string }; credential: MintCredential }
   | { ok: false; reason: MintRefusal };
+
+/**
+ * The token half of the minting predicate.
+ *
+ * Every clause is re-read from the token row and the owner row at mint time, so
+ * a revoked or expired token, a cleared flag, a renamed token or a demoted owner
+ * stops the next hop. A row that cannot be read refuses rather than falling back
+ * to the token's scope or to the request's earlier auth result.
+ */
+function evaluateApiTokenMint(req: Request): MintPredicate {
+  if (!isOperatorSessionAdminRoute(req.method, req.path)) {
+    return { ok: false, reason: 'not_gated_route' };
+  }
+  if (typeof req.apiTokenId !== 'number' || !Number.isSafeInteger(req.apiTokenId) || req.apiTokenId <= 0) {
+    return { ok: false, reason: 'token_missing' };
+  }
+
+  let row;
+  try {
+    row = DatabaseService.getInstance().getApiTokenById(req.apiTokenId);
+  } catch {
+    return { ok: false, reason: 'token_missing' };
+  }
+  if (!row) return { ok: false, reason: 'token_missing' };
+  if (row.revoked_at) return { ok: false, reason: 'token_missing' };
+  if (row.expires_at && row.expires_at < Date.now()) return { ok: false, reason: 'token_missing' };
+  if (row.scope !== 'full-admin') return { ok: false, reason: 'token_scope' };
+  // A NULL or missing flag is off, never on.
+  if (!isApiTokenNodeAdministrationEnabled(row)) return { ok: false, reason: 'token_flag_off' };
+
+  let owner;
+  try {
+    owner = DatabaseService.getInstance().getUserById(row.user_id);
+  } catch {
+    return { ok: false, reason: 'token_owner' };
+  }
+  if (!owner || owner.role !== 'admin') return { ok: false, reason: 'token_owner' };
+
+  return {
+    ok: true,
+    user: { userId: owner.id, username: owner.username, role: owner.role },
+    credential: { kind: 'api_token', tokenId: row.id, tokenName: row.name },
+  };
+}
 
 /**
  * The minting predicate from the design, asserted in one place.
  *
- * A cookie session is required by credential kind, not by "a token arrived over
- * HTTP": an API token, a machine credential, a relayed call, a background call
- * and an unauthenticated request all fail, so no long-lived credential can ever
- * become operator authority. The resolved principal must still be a hub user
- * row, re-read here so a deleted or replaced account cannot be minted for from
- * a stale request object.
+ * A cookie session is the baseline credential, not "a request arrived over
+ * HTTP": a machine credential, a relayed call, a background call and an
+ * unauthenticated request all fail. An API token is eligible only on the
+ * session-gated administrative route set, with the explicit flag, a full-admin
+ * scope and a live admin owner. The resolved principal is always re-read here,
+ * so a deleted or replaced account cannot be minted for from a stale request
+ * object.
  */
 export function evaluateMintPredicate(req: Request): MintPredicate {
-  if (req.authKind !== 'session-cookie') return { ok: false, reason: 'not_cookie_session' };
-  if (req.apiTokenScope) return { ok: false, reason: 'api_token' };
   if (req.machineAuthScope) return { ok: false, reason: 'machine_credential' };
   if (req.hubBackgroundCall === true) return { ok: false, reason: 'background_call' };
   if (hasRelayedCallMarker(req.headers)) return { ok: false, reason: 'relayed_marker' };
+  if (req.apiTokenScope) return evaluateApiTokenMint(req);
+  if (req.authKind !== 'session-cookie') return { ok: false, reason: 'not_cookie_session' };
   if (!req.user || req.user.principalType === 'hub_operator' || req.user.userId <= 0) {
     return { ok: false, reason: 'no_hub_user' };
   }
@@ -67,7 +136,11 @@ export function evaluateMintPredicate(req: Request): MintPredicate {
   if (!row || row.username !== req.user.username) {
     return { ok: false, reason: 'no_hub_user' };
   }
-  return { ok: true, user: { userId: row.id, username: row.username, role: row.role } };
+  return {
+    ok: true,
+    user: { userId: row.id, username: row.username, role: row.role },
+    credential: { kind: 'session' },
+  };
 }
 
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
@@ -107,6 +180,13 @@ export function mintOperatorAssertion(
   if (req.proxyOperatorAssertion !== true) return null;
   const predicate = evaluateMintPredicate(req);
   if (!predicate.ok) return null;
+
+  const credential = predicate.credential;
+  // The route predicate is the single decision point for version 2. A token
+  // hop that was selected outside it (or a session hop marked version 2) is a
+  // refusal, never a downgrade to a version 1 token assertion.
+  if (credential.kind === 'api_token' && req.proxyOperatorAssertionVersion !== 2) return null;
+  if (credential.kind === 'api_token' && !isOperatorSessionAdminRoute(req.method, req.path)) return null;
 
   const db = DatabaseService.getInstance();
   const node = db.getNode(req.nodeId);
@@ -155,6 +235,13 @@ export function mintOperatorAssertion(
     exp: now + 60,
     corr: crypto.randomUUID(),
   };
+  if (credential.kind === 'api_token') {
+    // A version 2 assertion always carries the credential kind and the row id.
+    // `sub` stays the owner user id, so the person accountable is never lost.
+    claims.cred = 'api_token';
+    claims.token_id = String(credential.tokenId);
+    req.operatorTokenName = credential.tokenName;
+  }
 
   let token: string;
   try {
@@ -199,6 +286,44 @@ export function resetOperatorAssertionSupportCacheForTest(): void {
 }
 
 /**
+ * How long a node's version 2 capability answer is reused. The answer is read
+ * from the node's own /api/meta; a node that has just been upgraded can keep
+ * answering "v1 only" until this window expires, which is why the refusal below
+ * gives the operator a retry instruction rather than a generic failure.
+ */
+export const OPERATOR_ASSERTION_V2_CACHE_TTL_MS = 3 * 60 * 1000;
+
+function v2SupportCacheKey(node: Node, target: ProxyTarget): string {
+  const fingerprint = crypto.createHash('sha256')
+    .update(`${target.apiUrl}|${target.trustedLoopback ? 'loopback' : 'network'}`)
+    .digest('hex');
+  return `${OP_ASSERTION_V2_CACHE_NAMESPACE}:${node.id}:${fingerprint}`;
+}
+
+/**
+ * The node's answer for whether it can parse the version 2 claim set, cached for
+ * the metadata TTL. An unreachable answer is never cached: an outage is not a
+ * capability verdict.
+ */
+export async function probeOperatorAssertionV2Support(
+  node: Node,
+  target: ProxyTarget,
+): Promise<RemoteCapabilityProbe> {
+  const cache = CacheService.getInstance();
+  const key = v2SupportCacheKey(node, target);
+  const cached = cache.get<RemoteCapabilityProbe>(key);
+  if (cached) return cached;
+  const probe = await probeTargetCapability(target, OP_ASSERTION_V2_CAPABILITY);
+  if (probe.kind !== 'unreachable') cache.set(key, probe, OPERATOR_ASSERTION_V2_CACHE_TTL_MS);
+  return probe;
+}
+
+/** Test-only: forget cached version 2 capability answers. */
+export function resetOperatorAssertionV2SupportCacheForTest(): void {
+  CacheService.getInstance().invalidateNamespace(OP_ASSERTION_V2_CACHE_NAMESPACE);
+}
+
+/**
  * Whether the hop's transport protects the assertion. HTTPS/WSS is the network
  * rule; a Pilot loopback and a loopback proxy target are local and carry no
  * network transit, the same trust boundary as the bridge.
@@ -231,9 +356,24 @@ export function isConfidentialOperatorTarget(target: ProxyTarget): boolean {
  * gate.
  */
 export function operatorSessionPlainHttpRefusal(req: Request, node: Node, target: ProxyTarget): boolean {
-  if (!req.user || req.apiTokenScope || req.machineAuthScope) return false;
+  // An API token that passed the node-administration predicate is treated like
+  // a person session here: its assertion carries the same body binding, so a
+  // plain-HTTP proxy hop would expose it. A token that did not pass never
+  // reaches this check.
+  if (!req.user || req.machineAuthScope) return false;
   if (node.mode === 'pilot_agent' || isConfidentialOperatorTarget(target)) return false;
   return isOperatorSessionAdminRoute(req.method, req.path);
+}
+
+/**
+ * Named refusal for a flagged token whose target cannot yet take a version 2
+ * assertion. The capability answer is cached, so an operator who has just
+ * upgraded the node can see this until the cache window expires.
+ */
+export const OPERATOR_ASSERTION_V2_UNAVAILABLE_CODE = 'OPERATOR_ASSERTION_V2_UNAVAILABLE';
+
+export function operatorAssertionV2UnavailableMessage(nodeName: string): string {
+  return `Remote node "${nodeName}" does not advertise operator-assertion-v2, or has no bound installation identity, so this API token's node administration cannot be delegated to it yet. A node that was just upgraded can be refused for up to three minutes while the capability answer is cached; retry after that, and if it persists upgrade the node or bind its installation identity.`;
 }
 
 export async function prepareOperatorAssertionHop(
@@ -243,8 +383,81 @@ export async function prepareOperatorAssertionHop(
   target: ProxyTarget,
 ): Promise<boolean> {
   req.proxyOperatorAssertion = false;
+  req.proxyOperatorAssertionVersion = undefined;
   const predicate = evaluateMintPredicate(req);
-  if (!predicate.ok) return true;
+  if (!predicate.ok) {
+    // A token that reached this point passed the gate, so a predicate failure
+    // here means the row changed between the two reads (revoked, demoted,
+    // expired or cleared). Refuse rather than let the hop fall back to the
+    // machine credential on a route the token was selected for.
+    if (req.apiTokenScope && isOperatorSessionAdminRoute(req.method, req.path)) {
+      res.status(403).json({
+        error: OPERATOR_SESSION_REQUIRED_MESSAGE,
+        code: OPERATOR_SESSION_REQUIRED_CODE,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  if (predicate.credential.kind === 'api_token') {
+    // The #2455 gate has already narrowed this to a flagged full-admin token on
+    // a session-gated route. Version 2 is the only shape that may carry it.
+    if (operatorSessionPlainHttpRefusal(req, node, target)) {
+      res.setHeader(REMOTE_READ_FAILURE_HEADER, 'operator-tls-required');
+      res.status(403).json({
+        error: 'Operator administration of this node requires HTTPS. Use an HTTPS node URL or a Pilot tunnel.',
+        code: 'OPERATOR_ASSERTION_TLS_REQUIRED',
+      });
+      return false;
+    }
+    if (!isConfidentialOperatorTarget(target)) {
+      // A Pilot loopback target is confidential by construction; anything else
+      // on a clear transport is refused above.
+      res.setHeader(REMOTE_READ_FAILURE_HEADER, 'operator-tls-required');
+      res.status(403).json({
+        error: 'Operator administration of this node requires HTTPS. Use an HTTPS node URL or a Pilot tunnel.',
+        code: 'OPERATOR_ASSERTION_TLS_REQUIRED',
+      });
+      return false;
+    }
+    if (!node.operator_installation_id) {
+      res.setHeader(REMOTE_READ_FAILURE_HEADER, 'operator-v2-unavailable');
+      res.locals.auditSummary = `Refused node administration: "${node.name}" has no bound installation identity (${OPERATOR_ASSERTION_V2_UNAVAILABLE_CODE})`;
+      res.status(403).json({
+        error: operatorAssertionV2UnavailableMessage(node.name),
+        code: OPERATOR_ASSERTION_V2_UNAVAILABLE_CODE,
+        retryable: true,
+      });
+      return false;
+    }
+
+    const probe = await probeOperatorAssertionV2Support(node, target);
+    if (probe.kind === 'unreachable') {
+      res.setHeader(REMOTE_READ_FAILURE_HEADER, 'unverified');
+      res.status(503).json({
+        error: `Remote node "${node.name}" did not answer its capability check for operator-assertion-v2. Check that it is online, then retry.`,
+        code: probe.detail === 'transport_failure' ? 'remote_unreachable' : 'remote_unverified',
+        retryable: true,
+      });
+      return false;
+    }
+    if (probe.kind === 'unsupported') {
+      res.setHeader(REMOTE_READ_FAILURE_HEADER, 'operator-v2-unavailable');
+      res.locals.auditSummary = `Refused node administration: "${node.name}" does not advertise operator-assertion-v2 (${OPERATOR_ASSERTION_V2_UNAVAILABLE_CODE})`;
+      res.status(403).json({
+        error: operatorAssertionV2UnavailableMessage(node.name),
+        code: OPERATOR_ASSERTION_V2_UNAVAILABLE_CODE,
+        retryable: true,
+      });
+      return false;
+    }
+
+    req.proxyOperatorAssertion = true;
+    req.proxyOperatorAssertionVersion = 2;
+    return true;
+  }
+
   if (operatorSessionPlainHttpRefusal(req, node, target)) {
     res.status(403).json({
       error: 'Operator administration of this node requires HTTPS. Use an HTTPS node URL or a Pilot tunnel.',
@@ -258,6 +471,7 @@ export async function prepareOperatorAssertionHop(
   const supported = await supportsOperatorAssertion(node, target);
   if (!supported) return true;
   req.proxyOperatorAssertion = true;
+  req.proxyOperatorAssertionVersion = 1;
   return true;
 }
 

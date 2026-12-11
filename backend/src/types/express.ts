@@ -11,6 +11,8 @@ declare global {
       user?: import('../middleware/permissions').PermissionSubject;
       nodeId: number;
       apiTokenScope?: ApiTokenScope;
+      /** The validated API token row id, for attribution and the node-administration grant. */
+      apiTokenId?: number;
       /** Active API token resolved by the rate limiter's key generator (which runs before auth), memoized so `authMiddleware` reuses it without a second DB lookup. Set only for a request bearing a real, non-revoked, non-expired API token. */
       _apiToken?: ApiToken;
       rawBody?: Buffer;
@@ -55,6 +57,14 @@ declare global {
        * passed, so `prepareHopHeaders` may mint. Set after the capability probe.
        */
       proxyOperatorAssertion?: boolean;
+      /**
+       * Hub-side: which assertion shape this hop will mint. Version 1 is the
+       * existing session assertion; version 2 adds `cred` and `token_id` and is
+       * minted only for an explicitly enabled token on a session-gated route.
+       */
+      proxyOperatorAssertionVersion?: 1 | 2;
+      /** The token name at the time of a v2 token hop, for hub-side attribution. */
+      operatorTokenName?: string;
       /**
        * True only under machine auth when no forwarded role header arrived:
        * the hub's own background call, never a user request it proxied.

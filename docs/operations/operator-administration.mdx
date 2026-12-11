@@ -12,7 +12,7 @@ A remote node is in one of these states for operator administration. The same ru
 | State | What it means |
 |---|---|
 | **Refused** | The node does not advertise `operator-sessions-v1`. The hub refuses the session-gated admin routes before forwarding, with `403 NODE_UPGRADE_REQUIRED` and the upgrade path. Stack and fleet reads keep working, and a proxy node's own UI works. A Pilot has no UI, so upgrading is its only path. |
-| **Administered** | The node advertises `operator-sessions-v1` and `operator-assertion-v1`, it has pinned this hub's operator key, and its installation identity is bound on the hub. It accepts a hub operator through a signed assertion, within that operator's hub role. A capable Pilot accepts operational settings, diagnostics, maintenance, recovery administration and security policy writes. |
+| **Administered** | The node advertises `operator-sessions-v1` and `operator-assertion-v1`, it has pinned this hub's operator key, and its installation identity is bound on the hub. It accepts a hub operator through a signed assertion, within that operator's hub role. A capable Pilot accepts operational settings, diagnostics, maintenance, recovery administration and security policy writes. A Full Admin token an administrator has explicitly enabled for node administration uses the same route set when the node also advertises `operator-assertion-v2`. |
 | **Local-only** | On every node, including a capable one, these surfaces belong to the instance and are refused to a hub operator: user management, API token management, authentication-changing settings, sealed secrets and provider credentials, host bootstrap, and signing-secret rotation. A proxy node's own UI performs them; a Pilot cannot, because it has no local session. |
 | **Unpinned proxy node** | The node advertises `operator-sessions-v1` but not `operator-assertion-v1`. The hub does not mint, and the node returns its ordinary `SESSION_REQUIRED`. Pin the hub key on the node to move it to **Administered**. |
 
@@ -52,7 +52,7 @@ The **Local-only** surfaces above are refused even to an Admin hub operator. The
 
 ## Recovery and security policy routes
 
-A person session is required for the destructive recovery and security actions, on a Pilot and on a proxy node alike:
+A person session, or a Full Admin API token an administrator has enabled for node administration, is required for the destructive recovery and security actions on a Pilot and on a proxy node alike:
 
 - restoring a point, including a single-path restore, and overwriting the live volume or directory;
 - creating a point, because it consumes repository space, and deleting points through retention;
@@ -65,6 +65,20 @@ A token can still read recovery metadata and browse a point's paths. Browse retu
 A node below 0.98.7 does not enforce this boundary. A session-gated recovery or security route aimed at it is refused before the hop with `403 NODE_UPGRADE_REQUIRED`; upgrade the node, or use its own UI when it has one. A Pilot has no own UI, so upgrading is its only path.
 
 Every session-gated mutation carries a SHA-256 binding of its request body in the assertion. A session-gated mutation over a non-confidential proxy transport is refused with `403 OPERATOR_ASSERTION_TLS_REQUIRED` instead of being sent without that binding. A Pilot tunnel and a loopback target are already confidential.
+
+## API tokens enabled for node administration
+
+A Full Admin API token can reach the same session-gated administration as a person, but only after an administrator explicitly enables node administration on that token. The grant is off by default, including for every token that existed before this release, so upgrading does not give any existing token this reach. A token with the grant off behaves exactly as it did before.
+
+On a capable node, an enabled token can change operational settings, run maintenance, restore recovery data, and write security policy. The route set is the same literal session-gated set the hub applies to a person: settings writes, diagnostics and environment reads, maintenance mutations, the destructive recovery writes and the backup download, and security policy writes. Stack, container, fleet, volume and recovery metadata reads are not in that set and keep their existing behavior for every token.
+
+A token that has not been enabled cannot download a backup or restore one. It can still read recovery metadata and browse a point's paths, because browse returns names, sizes and paths rather than file contents. Enabling the token adds the download and restore reach on a capable node; clearing the grant removes it on the next request.
+
+The grant is managed through the token API with an administrator session on the instance that owns the token. Enabling is the destructive direction and requires an explicit confirmation. Every change writes an audit row naming the acting administrator, the token id, the token name at the time, and the new state. The token id is the identity, so renaming the token does not change attribution.
+
+Minting is re-checked on every hop: the token row, the grant, the owner and the token scope are read again, with no cache beyond the request. Revoking the token, clearing the grant, expiring the token or demoting its owner stops the next hop. Only a token with the `full-admin` scope whose owner still has the Admin role can be enabled for this reach; a Read Only, Deploy Only or Observe Only token never mints. Enabling is refused with a named `409` code for a token that cannot use the grant: `NODE_ADMINISTRATION_REQUIRES_FULL_ADMIN`, `NODE_ADMINISTRATION_TOKEN_REVOKED`, `NODE_ADMINISTRATION_TOKEN_EXPIRED` or `NODE_ADMINISTRATION_OWNER_NOT_ADMIN`. Clearing the grant stays allowed in any of those states.
+
+The token hop mints `operator-assertion-v2`, which the node must advertise. A node that has just been upgraded can still answer from the hub's cached capability result for up to three minutes. That refusal is the named code `OPERATOR_ASSERTION_V2_UNAVAILABLE` with a retry instruction; retry after the window, and if it persists upgrade the node or bind its installation identity. A node connection test or a completed update clears the cached answer. A node that advertises only `operator-assertion-v1` is never sent a version 2 assertion.
 
 ## Pilot nodes
 

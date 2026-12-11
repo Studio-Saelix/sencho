@@ -25,7 +25,7 @@ export const OPERATOR_SESSION_REQUIRED_CODE = 'SESSION_REQUIRED';
 
 /** The plain message an operator sees when a token hits the session boundary. */
 export const OPERATOR_SESSION_REQUIRED_MESSAGE =
-  'This administrative action requires a signed-in person session. An API token or machine credential cannot be used; sign in on the hub and retry.';
+  'This administrative action requires a signed-in person session, or an API token an administrator has explicitly enabled for node administration. This credential is not authorized; sign in on the hub and retry.';
 
 /** Cache namespace for the per-target operator-sessions capability answer. */
 export const OPERATOR_SESSIONS_CACHE_NAMESPACE = 'operator-sessions';

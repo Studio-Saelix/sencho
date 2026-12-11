@@ -909,6 +909,12 @@ components:
           type: ["integer", "null"]
         last_used_at:
           type: ["integer", "null"]
+        node_administration:
+          type: boolean
+          description: |
+            Whether an administrator has explicitly enabled this Full Admin token
+            for node administration on capable remote nodes. Default false. A
+            token with it off behaves as it did before the grant existed.
 
     FleetNodeOverview:
       type: object
@@ -5318,6 +5324,79 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: setApiTokenNodeAdministration
+      tags: [API Tokens]
+      summary: Set or clear the node-administration grant
+      description: |
+        Enables or clears the explicit node-administration grant on one Full Admin
+        token. The grant is off by default and lets the token reach the
+        session-gated administrative routes on a remote node that advertises
+        `operator-assertion-v2`. Enabling requires `confirm: true`; clearing does
+        not. Only a Full Admin token that is not revoked or expired and whose
+        owner still has the Admin role can be enabled; clearing stays allowed in
+        every state so a stale grant can always be removed. Every change writes an
+        audit row naming the acting administrator, the token id, the token name at
+        the time and the new state. Requires an Admin user signed in on the
+        instance that owns the token; API tokens, machine credentials and hub
+        operators are refused.
+      parameters:
+        - $ref: "#/components/parameters/idPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [node_administration]
+              properties:
+                node_administration:
+                  type: boolean
+                confirm:
+                  type: boolean
+                  description: Required and must be `true` when enabling the grant.
+      responses:
+        "200":
+          description: The grant was changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, scope, node_administration]
+                properties:
+                  id:
+                    type: integer
+                  name:
+                    type: string
+                  scope:
+                    type: string
+                    enum: [observe-only, read-only, deploy-only, full-admin]
+                  node_administration:
+                    type: boolean
+        "400":
+          description: Invalid token ID, a non-boolean value, or a missing confirmation when enabling.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: |
+            The token cannot use the grant. One named code per case:
+            `NODE_ADMINISTRATION_REQUIRES_FULL_ADMIN`,
+            `NODE_ADMINISTRATION_TOKEN_REVOKED`,
+            `NODE_ADMINISTRATION_TOKEN_EXPIRED`, or
+            `NODE_ADMINISTRATION_OWNER_NOT_ADMIN`. Clearing the grant is not
+            refused by this case.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "500":
           $ref: "#/components/responses/InternalError"
 

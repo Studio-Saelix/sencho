@@ -838,24 +838,34 @@ export function createRemoteProxyMiddleware(): RequestHandler {
       return;
     }
 
-    // A session-gated administrative route is never satisfied by an API token,
-    // a machine credential or a hub background call. Refuse it here, before any
-    // capability probe or hop, so the refusal is attributable on the hub and
-    // does not depend on the node's version. The node enforces the same set for
-    // a direct call; this is the boundary the operator actually reaches.
-    if (
-      isOperatorSessionAdminRoute(req.method, req.path)
-      && (req.apiTokenScope || req.machineAuthScope || req.hubBackgroundCall === true)
-    ) {
-      const summary = `Refused node administration: a machine credential or API token cannot use a session-gated route (${OPERATOR_SESSION_REQUIRED_CODE})`;
-      res.setHeader(REMOTE_READ_FAILURE_HEADER, 'session-required');
-      res.locals.auditSummary = summary;
-      res.status(403).json({
-        error: OPERATOR_SESSION_REQUIRED_MESSAGE,
-        code: OPERATOR_SESSION_REQUIRED_CODE,
-      });
-      recordRefusedAdminRead(req, res, summary);
-      return;
+    // A session-gated administrative route is never satisfied by a machine
+    // credential, a hub background call, or a token that an administrator has
+    // not explicitly enabled. Refuse those here, before any capability probe or
+    // hop, so the refusal is attributable on the hub and does not depend on the
+    // node's version. The node enforces the same set for a direct call; this is
+    // the boundary the operator actually reaches.
+    //
+    // The carve-out is deliberate: a token with the node-administration flag,
+    // a full-admin scope and a live admin owner passes this gate so the hop can
+    // mint a version 2 assertion. The route table remains the single route
+    // predicate; this check only decides whether the credential is allowed to
+    // reach the mint path.
+    if (isOperatorSessionAdminRoute(req.method, req.path)) {
+      const tokenEligible = req.apiTokenScope ? evaluateMintPredicate(req).ok : false;
+      const refused = req.machineAuthScope
+        || req.hubBackgroundCall === true
+        || (req.apiTokenScope !== undefined && !tokenEligible);
+      if (refused) {
+        const summary = `Refused node administration: a machine credential or an API token without the node-administration grant cannot use a session-gated route (${OPERATOR_SESSION_REQUIRED_CODE})`;
+        res.setHeader(REMOTE_READ_FAILURE_HEADER, 'session-required');
+        res.locals.auditSummary = summary;
+        res.status(403).json({
+          error: OPERATOR_SESSION_REQUIRED_MESSAGE,
+          code: OPERATOR_SESSION_REQUIRED_CODE,
+        });
+        recordRefusedAdminRead(req, res, summary);
+        return;
+      }
     }
 
     const target = NodeRegistry.getInstance().getProxyTarget(req.nodeId);

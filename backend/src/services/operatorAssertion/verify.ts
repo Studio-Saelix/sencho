@@ -15,6 +15,8 @@ import { checkAssertionLifetime, verifyOperatorAssertionSignature } from './asse
 import { verifyClaimBinding } from './binding';
 import { NodeInstallationIdentity, NodeOperatorKeyring } from './nodeIdentity';
 import { getOperatorJtiStore } from './jtiStore';
+import { getActiveCapabilities } from '../CapabilityRegistry';
+import { OP_ASSERTION_V2_CAPABILITY } from './capability';
 import {
   OPERATOR_ASSERTION_HEADER,
   OPERATOR_USER_ID,
@@ -161,6 +163,11 @@ export function applyOperatorPrincipal(req: Request, claims: OperatorAssertionCl
   if (!Number.isSafeInteger(hubUserId) || hubUserId <= 0) {
     throw new OperatorAssertionError('bad_claims', 'subject is not a hub user id');
   }
+  const credential = claims.cred ?? 'session';
+  const tokenId = credential === 'api_token' && claims.token_id ? Number(claims.token_id) : null;
+  if (credential === 'api_token' && (!Number.isSafeInteger(tokenId) || (tokenId as number) <= 0)) {
+    throw new OperatorAssertionError('bad_claims', 'token id is not a token row id');
+  }
 
   req.user = {
     username: claims.username,
@@ -177,6 +184,8 @@ export function applyOperatorPrincipal(req: Request, claims: OperatorAssertionCl
     keyId: claims.kid,
     jti: claims.jti,
     correlationId: claims.corr,
+    credential,
+    tokenId,
   };
   req.operatorPrincipal = principal;
   req.operatorCorrelationId = claims.corr;
@@ -228,6 +237,13 @@ export function verifyInboundOperatorAssertion(req: Request, token: string, nowM
   try {
     if (claims.aud !== installationId) {
       throw new OperatorAssertionError('wrong_audience', 'assertion audience is another node');
+    }
+    // A token assertion is version 2 by shape. This node accepts it only while
+    // it advertises the capability it told the hub about. A node that has it
+    // switched off refuses rather than acting on a shape it did not advertise.
+    if (claims.cred === 'api_token'
+      && !getActiveCapabilities().includes(OP_ASSERTION_V2_CAPABILITY)) {
+      throw new OperatorAssertionError('bad_claims', 'node does not advertise operator-assertion-v2');
     }
     checkAssertionLifetime(claims, nowMs);
 

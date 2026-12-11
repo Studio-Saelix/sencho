@@ -4,6 +4,7 @@ import { invalidateNodeNetworkingAggregate } from '../services/network/networkin
 import { stackReadinessSummaryKey } from '../services/readiness/stackReadinessSummary';
 import { clearRouteKeyCacheForNode } from '../services/senchoRouteKeyCache';
 import { OPERATOR_SESSIONS_CACHE_NAMESPACE } from './operatorSessionRoutes';
+import { OP_ASSERTION_V2_CACHE_NAMESPACE } from '../services/operatorAssertion/capability';
 
 export const REMOTE_META_NAMESPACE = 'remote-meta';
 
@@ -52,4 +53,6 @@ export function invalidateRemoteMetaCache(nodeId: number): void {
   const cache = CacheService.getInstance();
   cache.invalidate(`${REMOTE_META_NAMESPACE}:${nodeId}`);
   cache.invalidateNamespace(OPERATOR_SESSIONS_CACHE_NAMESPACE);
+  // The version 2 assertion answer is keyed by the exact hop target too.
+  cache.invalidateNamespace(OP_ASSERTION_V2_CACHE_NAMESPACE);
 }

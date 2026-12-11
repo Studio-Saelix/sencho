@@ -250,7 +250,7 @@ export function FleetView({
                                             size="sm"
                                             onClick={() => setPilotReenrollmentOpen(true)}
                                             aria-label="Pilot credentials"
-                                            className="h-9 gap-2"
+                                            className="h-9 gap-2 max-md:min-h-11"
                                         >
                                             <KeyRound className="w-4 h-4" strokeWidth={1.5} />
                                             <span>Pilot credentials</span>

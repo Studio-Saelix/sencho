@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Combobox } from '@/components/ui/combobox';
 import { ConfirmModal } from '@/components/ui/modal';
+import { TogglePill } from '@/components/ui/toggle-pill';
 import { toast } from '@/components/ui/toast-store';
 import { apiFetch } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
@@ -23,6 +24,18 @@ interface ApiTokenListItem {
     last_used_at: number | null;
     expires_at: number | null;
     revoked_at: number | null;
+    /**
+     * Explicit grant that lets a Full Admin token act on a capable remote node.
+     * Missing on older instances reads as off, which is the safe default.
+     */
+    node_administration?: boolean;
+}
+
+interface NodeAdministrationState {
+    id: number;
+    name: string;
+    scope: string;
+    node_administration: boolean;
 }
 
 const SCOPE_LABELS: Record<string, string> = {
@@ -62,6 +75,44 @@ function formatRelative(ts: number): string {
     return formatDate(ts);
 }
 
+/**
+ * The plain-words warning shown before the grant is enabled. It names what the
+ * token gains, the instance-local surfaces it still cannot reach, and the
+ * recovery boundary it does not change while the grant is off.
+ */
+const NODE_ADMIN_ENABLE_WARNING = [
+    'will be able to administer remote nodes on a capable node: change settings, run maintenance, restore recovery data, and write security policy, within the operator session boundary.',
+    'It still cannot manage users, API tokens, secrets, host bootstrap or signing-key rotation.',
+    'Browsing recovery metadata and point paths stays readable without this grant; downloading a backup and restoring one do not until it is enabled.',
+];
+
+const NODE_ADMIN_REASON = 'Only a Full Admin token can administer nodes.';
+
+interface ApiErrorBody {
+    error?: unknown;
+    code?: unknown;
+}
+
+/**
+ * Turn the grant endpoint's refusal into the message the admin sees. The server
+ * message wins when it exists, then the named 400 and 403 cases, so a refusal
+ * always says what happened and that nothing changed.
+ */
+async function describeNodeAdministrationError(res: Response, enabling: boolean): Promise<string> {
+    const body = await res.json().catch(() => null) as ApiErrorBody | null;
+    if (typeof body?.error === 'string' && body.error.trim()) return body.error;
+    if (res.status === 403) {
+        return 'You need an administrator session on this instance to change node administration. Nothing changed.';
+    }
+    if (res.status === 400 && body?.code === 'CONFIRMATION_REQUIRED') {
+        return 'Enabling node administration requires an explicit confirmation. Nothing changed.';
+    }
+    if (res.status === 404) return 'API token not found. Nothing changed.';
+    return enabling
+        ? 'Failed to enable node administration. Nothing changed.'
+        : 'Failed to clear node administration. Nothing changed.';
+}
+
 export function ApiTokensSection() {
     const [tokens, setTokens] = useState<ApiTokenListItem[]>([]);
     const [loading, setLoading] = useState(true);
@@ -70,6 +121,10 @@ export function ApiTokensSection() {
     const [newToken, setNewToken] = useState<{ id: number; token: string } | null>(null);
     const [revokeTarget, setRevokeTarget] = useState<ApiTokenListItem | null>(null);
     const [loadError, setLoadError] = useState(false);
+    const [nodeAdminTarget, setNodeAdminTarget] = useState<ApiTokenListItem | null>(null);
+    const [clearNodeAdminTarget, setClearNodeAdminTarget] = useState<ApiTokenListItem | null>(null);
+    const [nodeAdminPending, setNodeAdminPending] = useState(false);
+    const lastNodeAdminControlId = useRef<number | null>(null);
 
     const [formName, setFormName] = useState('');
     const [formScope, setFormScope] = useState('read-only');
@@ -148,6 +203,79 @@ export function ApiTokensSection() {
                 toast.error(err?.error || err?.message || 'Failed to revoke token.');
             }
         } catch { toast.error('Network error.'); }
+    };
+
+    /**
+     * Change the node-administration grant and reflect only what the server
+     * confirmed. A failed response leaves the row exactly as it was, so a
+     * refused or unreachable request can never look like a granted authority.
+     */
+    const setNodeAdministration = async (token: ApiTokenListItem, enable: boolean): Promise<boolean> => {
+        setNodeAdminPending(true);
+        try {
+            const res = await apiFetch(`/api-tokens/${token.id}/node-administration`, {
+                method: 'PATCH',
+                localOnly: true,
+                body: JSON.stringify(
+                    enable
+                        ? { node_administration: true, confirm: true }
+                        : { node_administration: false },
+                ),
+            });
+            if (!res.ok) {
+                toast.error(await describeNodeAdministrationError(res, enable));
+                return false;
+            }
+            const data = await res.json().catch(() => null) as NodeAdministrationState | null;
+            const next = typeof data?.node_administration === 'boolean' ? data.node_administration : enable;
+            setTokens(prev => prev.map(t => (
+                t.id === token.id ? { ...t, node_administration: next } : t
+            )));
+            toast.success(
+                next
+                    ? `Node administration enabled for ${token.name}.`
+                    : `Node administration cleared for ${token.name}.`,
+            );
+            return true;
+        } catch {
+            toast.error('Network error. Node administration was not changed.');
+            return false;
+        } finally {
+            setNodeAdminPending(false);
+        }
+    };
+
+    const handleNodeAdministrationToggle = (token: ApiTokenListItem, next: boolean) => {
+        // A non-full-admin token is never eligible; the disabled control and its
+        // reason are the explanation, so a stray activation must not open a
+        // confirmation the server would refuse.
+        if (token.scope !== 'full-admin') return;
+        // Remember which row opened the confirmation so Escape and Cancel
+        // return focus to its control rather than dropping it on the body.
+        lastNodeAdminControlId.current = token.id;
+        if (next) setNodeAdminTarget(token);
+        else setClearNodeAdminTarget(token);
+    };
+
+    const restoreNodeAdminFocus = (event: Event) => {
+        event.preventDefault();
+        const id = lastNodeAdminControlId.current;
+        if (id === null) return;
+        document.getElementById(`node-admin-control-${id}`)?.focus();
+    };
+
+    const handleEnableNodeAdministration = async () => {
+        if (!nodeAdminTarget) return;
+        const target = nodeAdminTarget;
+        const saved = await setNodeAdministration(target, true);
+        if (saved) setNodeAdminTarget(null);
+    };
+
+    const handleClearNodeAdministration = async () => {
+        if (!clearNodeAdminTarget) return;
+        const target = clearNodeAdminTarget;
+        const saved = await setNodeAdministration(target, false);
+        if (saved) setClearNodeAdminTarget(null);
     };
 
     const activeTokens = tokens.filter(t => !t.revoked_at).length;
@@ -292,6 +420,9 @@ export function ApiTokensSection() {
                                 <Badge variant={SCOPE_BADGE_VARIANT[token.scope] || 'default'} className="text-[10px] shrink-0">
                                     {SCOPE_LABELS[token.scope] || token.scope}
                                 </Badge>
+                                {token.node_administration && (
+                                    <Badge variant="warning" size="compact">NODE ADMIN</Badge>
+                                )}
                             </div>
                             <Button
                                 variant="ghost"
@@ -316,6 +447,27 @@ export function ApiTokensSection() {
                                 </span>
                             )}
                         </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-card-border/60 pt-3">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">
+                                    Node administration
+                                </span>
+                                <TogglePill
+                                    id={`node-admin-control-${token.id}`}
+                                    checked={!!token.node_administration}
+                                    disabled={token.scope !== 'full-admin'}
+                                    onChange={(next) => handleNodeAdministrationToggle(token, next)}
+                                    aria-label={`Node administration for ${token.name}`}
+                                    aria-describedby={token.scope !== 'full-admin' ? `node-admin-reason-${token.id}` : undefined}
+                                    className="min-h-11 touch-manipulation"
+                                />
+                            </div>
+                            {token.scope !== 'full-admin' && (
+                                <p id={`node-admin-reason-${token.id}`} className="text-xs text-stat-subtitle">
+                                    {NODE_ADMIN_REASON} This token is {SCOPE_LABELS[token.scope] || token.scope}.
+                                </p>
+                            )}
+                        </div>
                     </div>
                 ))}
 
@@ -336,6 +488,52 @@ export function ApiTokensSection() {
                 >
                     <p className="text-sm text-stat-subtitle">
                         Invalidates <span className="font-medium text-stat-value">{revokeTarget?.name}</span> immediately. Any pipelines or scripts using this token will stop working.
+                    </p>
+                </ConfirmModal>
+
+                <ConfirmModal
+                    open={nodeAdminTarget !== null}
+                    onOpenChange={(open) => { if (!open) setNodeAdminTarget(null); }}
+                    size="md"
+                    kicker="API TOKEN · NODE ADMINISTRATION"
+                    title="Enable node administration"
+                    description="Grant this Full Admin token remote node administration on a capable node."
+                    confirmLabel="Enable node administration"
+                    busyConfirmLabel="Enabling"
+                    confirming={nodeAdminPending}
+                    hint={nodeAdminTarget ? `TOKEN ${nodeAdminTarget.id}` : undefined}
+                    onConfirm={handleEnableNodeAdministration}
+                    onCloseAutoFocus={restoreNodeAdminFocus}
+                >
+                    <div className="space-y-3">
+                        <p className="text-sm text-stat-subtitle">
+                            <span className="font-medium text-stat-value">{nodeAdminTarget?.name}</span>{' '}
+                            {NODE_ADMIN_ENABLE_WARNING[0]}
+                        </p>
+                        <p className="text-sm text-stat-subtitle">{NODE_ADMIN_ENABLE_WARNING[1]}</p>
+                        <p className="text-sm text-stat-subtitle">{NODE_ADMIN_ENABLE_WARNING[2]}</p>
+                    </div>
+                </ConfirmModal>
+
+                <ConfirmModal
+                    open={clearNodeAdminTarget !== null}
+                    onOpenChange={(open) => { if (!open) setClearNodeAdminTarget(null); }}
+                    size="md"
+                    kicker="API TOKEN · CLEAR NODE ADMINISTRATION"
+                    title="Clear node administration"
+                    description="Remove remote node administration from this token."
+                    confirmLabel="Clear grant"
+                    busyConfirmLabel="Clearing"
+                    confirming={nodeAdminPending}
+                    hint={clearNodeAdminTarget ? `TOKEN ${clearNodeAdminTarget.id}` : undefined}
+                    onConfirm={handleClearNodeAdministration}
+                    onCloseAutoFocus={restoreNodeAdminFocus}
+                >
+                    <p className="text-sm text-stat-subtitle">
+                        Removes remote administration from <span className="font-medium text-stat-value">{clearNodeAdminTarget?.name}</span> on the next request. It keeps its Full Admin scope on this instance and can no longer change settings, run maintenance, restore recovery data, or write security policy on a remote node.
+                    </p>
+                    <p className="text-xs text-stat-subtitle">
+                        Browsing recovery metadata stays readable; downloading a backup and restoring one stop working.
                     </p>
                 </ConfirmModal>
             </div>
