@@ -1593,7 +1593,7 @@ class DockerController {
   public async pruneVolumesForDeletedStack(stackName: string): Promise<{
     removed: number;
     remaining: string[];
-    reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'daemon-refused';
+    reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'daemon-refused';
   }> {
     const baseDir = this.composeBaseDir();
     const identity = await readComposeProjectIdentity(stackName, this.nodeId, baseDir);
@@ -1602,8 +1602,6 @@ class DockerController {
       throw new Error(`Could not establish the Compose project of "${stackName}".`);
     }
 
-    const allStackNames = await FileSystemService.getInstance(this.nodeId).getStacks();
-    const index = await DockerController.buildOwnershipIndex(allStackNames, baseDir, this.nodeId);
     const listed = await this.docker.listVolumes();
     const volumes = (this.validateApiData<{ Volumes?: Array<{
       Name: string;
@@ -1612,12 +1610,29 @@ class DockerController {
     const forProject = volumes.filter((vol): vol is { Name: string; Labels?: Record<string, string> | null } =>
       Boolean(vol.Name) && vol.Labels?.['com.docker.compose.project'] === project);
 
+    // The teardown roster, not the ordinary stack list: the ordinary list
+    // silently drops a folder it cannot read, which is exactly the folder whose
+    // project and volumes this cleanup must not attribute to the stack being
+    // deleted. A COMPOSE_FILE-only holder is on the roster too.
+    let roster: { stacks: string[]; unreadable: string[] };
+    try {
+      roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
+    } catch {
+      // Without a complete roster the project claim cannot be checked. Keep any
+      // volume that would have been removed and let the operator retry.
+      if (forProject.length === 0) return { removed: 0, remaining: [] };
+      return { removed: 0, remaining: forProject.map((vol) => vol.Name), reason: 'roster-unreadable' };
+    }
+    const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
+    const unknownStacks = new Set(index.unknownStacks);
+    for (const folder of roster.unreadable) unknownStacks.add(folder);
+
     const ambiguous = index.ambiguousProjects.has(project);
     const owner = index.projectToStack.get(project);
     const foreign = owner !== undefined && owner !== stackName;
     let reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | null =
       ambiguous ? 'ambiguous-project' : foreign ? 'other-stack' : identity.unknown ? 'identity-unreadable' : null;
-    if (reason === null && index.unknownStacks.some((s) => s !== stackName)) {
+    if (reason === null && [...unknownStacks].some((s) => s !== stackName)) {
       // Fail closed: another stack's identity cannot be read, so its authored
       // text is not consulted and no form of claim has to be recognised. The
       // deleted stack's leftover volumes stay and are reported, and a retry

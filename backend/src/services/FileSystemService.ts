@@ -890,9 +890,40 @@ export class FileSystemService {
   }
 
   /**
+   * Whether a folder with no standard Compose filename is still a stack because
+   * its environment selects the Compose files through a non-empty
+   * `COMPOSE_FILE`. An unreadable or invalid selection is `unknown`: the folder
+   * may hold a claim this roster cannot see. The selection reader is the same
+   * one deploy and identity use, so a form it honours (a project env file, a
+   * `COMPOSE_PATH_SEPARATOR`, an interpolation) is not guessed here.
+   */
+  private async teardownComposeFileSelection(stackName: string): Promise<'stack' | 'not-stack' | 'unknown'> {
+    const { composeFileEnvVarSelection } = await import('../utils/authoredComposeArgs');
+    try {
+      const selection = await composeFileEnvVarSelection(stackName, this.nodeId);
+      if (selection.kind === 'absent') return 'not-stack';
+      if (selection.kind !== 'value') return 'unknown';
+      const entries = selection.value
+        .split(selection.pathSeparator)
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '');
+      return entries.length > 0 ? 'stack' : 'not-stack';
+    } catch (err) {
+      if (isDataRestoreFenceError(err)) throw err;
+      return 'unknown';
+    }
+  }
+
+  /**
    * The stack roster plus the entries that could not be checked. A destructive
    * caller can then decide per unreadable entry instead of one unreadable
    * non-stack folder (lost+found, a data directory) blocking every operation.
+   *
+   * A folder with no standard Compose filename is still a stack when its `.env`
+   * selects the files through `COMPOSE_FILE`. It is a claim on the project and
+   * its volumes, so a teardown roster that omitted it could attribute those
+   * volumes to another stack being deleted. A selection that cannot be read is
+   * unreadable, not absent, for the same reason.
    */
   async listStacksForTeardown(): Promise<{ stacks: string[]; unreadable: string[] }> {
     const items = await fsPromises.readdir(this.baseDir, { withFileTypes: true });
@@ -902,7 +933,13 @@ export class FileSystemService {
       if (!item.isDirectory() || !item.name || typeof item.name !== 'string') continue;
       const stackDir = path.join(this.baseDir, item.name);
       try {
-        if (await this.hasComposeFile(stackDir)) stacks.push(item.name);
+        if (await this.hasComposeFile(stackDir)) {
+          stacks.push(item.name);
+          continue;
+        }
+        const selection = await this.teardownComposeFileSelection(item.name);
+        if (selection === 'stack') stacks.push(item.name);
+        else if (selection === 'unknown') unreadable.push(item.name);
       } catch (err) {
         if (isDataRestoreFenceError(err)) {
           if (await this.wasStack(item.name, stackDir)) stacks.push(item.name);

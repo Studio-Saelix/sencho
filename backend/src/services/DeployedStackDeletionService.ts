@@ -413,6 +413,7 @@ export class DeployedStackDeletionService {
             case 'ambiguous-project': return 'more than one stack claims its Compose project';
             case 'other-stack': return 'its Compose project belongs to another stack';
             case 'unreadable-stack': return 'another unreadable stack may claim its Compose project';
+            case 'roster-unreadable': return 'the stack roster could not be read';
             case 'daemon-refused': return 'the daemon refused a volume removal';
             default: return 'the volume list or its usage could not be read';
           }
