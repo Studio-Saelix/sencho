@@ -70,8 +70,8 @@ interface BulkResponse {
 }
 
 const STATE_LABELS: Record<CredentialState, string> = {
-    legacy: 'Legacy credential',
-    pending: 'Re-enrollment pending',
+    legacy: 'Older credential',
+    pending: 'Waiting for reconnect',
     verified: 'Current credential',
     failed: 'Failed',
     offline: 'Offline',
@@ -89,9 +89,9 @@ const STATE_TONE: Record<CredentialState, 'secondary' | 'outline' | 'destructive
 
 const MIGRATION_LABEL: Record<MigrationState, string> = {
     not_started: 'Not started',
-    armed: 'Armed',
-    accepted: 'Accepted',
-    verified: 'Credential verified',
+    armed: 'Migration started',
+    accepted: 'New credential sent',
+    verified: 'Credential confirmed',
     failed: 'Failed',
 };
 
@@ -104,16 +104,16 @@ const MIGRATION_TONE: Record<MigrationState, 'secondary' | 'outline' | 'destruct
 };
 
 function stateDetail(row: CredentialRow): string | null {
-    if (row.migration?.state === 'armed') return 'Assisted migration window is armed';
-    if (row.migration?.state === 'accepted') return 'Legacy credential accepted; waiting for the new-credential reconnect';
-    if (row.migration?.state === 'verified') return 'New credential exercised on a reconnect';
-    if (row.migration?.state === 'failed') return 'Assisted migration failed. Re-enroll this node with a fresh token.';
+    if (row.migration?.state === 'armed') return 'Waiting for this node to reconnect with the new credential';
+    if (row.migration?.state === 'accepted') return 'New credential sent; waiting for the node to reconnect';
+    if (row.migration?.state === 'verified') return 'New credential confirmed on reconnect';
+    if (row.migration?.state === 'failed') return 'Migration failed. Re-enroll this node with a fresh token.';
     if (row.credential.state === 'pending' && row.credential.pendingReason === 'expired') return 'Token expired; generate a new one';
-    if (row.credential.state === 'pending') return 'Token minted; apply it on the node';
-    if (row.credential.state === 'legacy') return 'Pre-0.98.6 credential; migrate this node or re-enroll it';
-    if (row.credential.state === 'failed') return row.credential.lastFailure ? `Last refusal: ${row.credential.lastFailure.reason.replace(/_/g, ' ')}` : 'Last attempt failed';
+    if (row.credential.state === 'pending') return 'Token generated; apply it on the node';
+    if (row.credential.state === 'legacy') return 'Older credential; migrate this node or re-enroll it';
+    if (row.credential.state === 'failed') return 'The last attempt was refused. Re-enroll this node with a fresh token.';
     if (row.credential.state === 'offline') return 'Current credential, node not connected';
-    if (row.credential.state === 'verified') return 'Re-enrolled out-of-band';
+    if (row.credential.state === 'verified') return 'Re-enrolled outside this screen';
     return null;
 }
 
@@ -197,6 +197,11 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
 
     const eligibleRows = useMemo(() => rows.filter((row) => row.credential.eligible), [rows]);
     const selectedRows = useMemo(() => eligibleRows.filter((row) => selected.has(row.nodeId)), [eligibleRows, selected]);
+    const diagnosticRows = useMemo(
+        () => rows.filter((row) => row.credential.lastFailure
+            || (row.migration && row.migration.state !== 'not_started')),
+        [rows],
+    );
     const allEligibleSelected = eligibleRows.length > 0 && selectedRows.length === eligibleRows.length;
 
     const toggle = (nodeId: number) => {
@@ -319,8 +324,8 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
             >
                 <div className="space-y-4">
                     <p className="text-sm text-muted-foreground">
-                        Bulk re-enrollment regenerates one short-lived enrollment per selected Pilot and returns each token once.
-                        A node becomes current only after it reconnects with the new generation; old credentials are never accepted.
+                        Bulk re-enrollment generates one one-time enrollment token per selected Pilot and returns each token once.
+                        A node becomes current only after it reconnects with the new credential; old credentials are never accepted.
                         Deliver each enrollment token to its host through your trusted channel, then redeploy the Pilot agent.
                     </p>
 
@@ -362,7 +367,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                             <TableHead>Node</TableHead>
                                             <TableHead>Credential</TableHead>
                                             <TableHead>Migration</TableHead>
-                                            <TableHead>Generation</TableHead>
+                                            <TableHead>Credential ID</TableHead>
                                             <TableHead>Last seen</TableHead>
                                             <TableHead>Agent</TableHead>
                                         </TableRow>
@@ -531,16 +536,35 @@ export function PilotReenrollmentSheet({ open, onOpenChange }: PilotReenrollment
                                 </Table>
                             </div>
                             <p className="text-xs text-muted-foreground">
-                                Each token expires 15 minutes after generation. A node that does not reconnect stays pending until you
+                                Each token expires 15 minutes after it is created. A node that does not reconnect stays pending until you
                                 generate again; use the credential column to see what still needs attention.
                             </p>
                         </div>
                     )}
 
                     <p className="text-xs text-muted-foreground">
-                        A token is verified only by the node reconnecting with that generation and the pilot-tunnel audience.
+                        A node becomes current only after it reconnects with the new credential.
                         Adding a node back, or a health check, does not mark it current.
                     </p>
+                    {diagnosticRows.length > 0 && (
+                        <details className="text-xs text-muted-foreground">
+                            <summary className="cursor-pointer select-none max-md:min-h-11">Diagnostic proof</summary>
+                            <ul className="mt-2 space-y-1 font-mono break-words">
+                                {diagnosticRows.map((row) => (
+                                    <li key={row.nodeId}>
+                                        {row.name}: credential {row.credential.state}
+                                        {row.credential.generationPrefix ? <> <span className="break-all">{row.credential.generationPrefix}…</span></> : ''}
+                                        {row.credential.lastFailure
+                                            ? ` · last refusal ${row.credential.lastFailure.reason} at ${new Date(row.credential.lastFailure.at).toLocaleString()}`
+                                            : ''}
+                                        {row.migration
+                                            ? ` · migration ${row.migration.state}${row.migration.failureReason ? ` (${row.migration.failureReason})` : ''}`
+                                            : ''}
+                                    </li>
+                                ))}
+                            </ul>
+                        </details>
+                    )}
                 </div>
             </SystemSheet>
             <ConfirmModal

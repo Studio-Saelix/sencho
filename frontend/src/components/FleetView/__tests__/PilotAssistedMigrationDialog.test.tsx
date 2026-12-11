@@ -85,31 +85,39 @@ afterEach(() => { vi.useRealTimers(); });
 describe('PilotAssistedMigrationDialog', () => {
     it('states the risk and keeps identity unverified for the operator path', async () => {
         renderDialog();
-        await waitFor(() => expect(screen.getAllByText('legacy-edge is being moved from a legacy Pilot credential. This is a risk acceptance, not a mitigation.').length).toBeGreaterThan(0));
+        await waitFor(() => expect(screen.getAllByText('legacy-edge is being moved off an older Pilot credential. You are accepting a risk, not removing it.')).toHaveLength(1));
         expect(screen.getByText(/whichever agent presents the old credential first/i)).toBeInTheDocument();
         expect(screen.getByText(/a copied credential can win/i)).toBeInTheDocument();
         expect(screen.getByText(/a failed reconnect means manual recovery/i)).toBeInTheDocument();
         expect(screen.getByText(/the agent data directory must be writable/i)).toBeInTheDocument();
         expect(screen.getAllByText(/a restart with an unwritten token locks the node out/i).length).toBeGreaterThan(0);
         expect(screen.getByText(/unverified/i)).toBeInTheDocument();
-        expect(screen.getByText(/an operator assertion is not identity verification/i)).toBeInTheDocument();
+        expect(screen.getByText(/this confirmation does not verify who controls the host/i)).toBeInTheDocument();
         expect(screen.queryByText('Identity')).not.toBeInTheDocument();
         expect(screen.queryByText(/authenticated/i)).not.toBeInTheDocument();
         expect(screen.getByText('Not started')).toBeInTheDocument();
     });
 
+    it('gives the dialog close control a phone-sized target', async () => {
+        renderDialog();
+        await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
+        const close = screen.getByRole('button', { name: 'Close' });
+        expect(close.className).toContain('max-md:min-h-11');
+        expect(close.className).toContain('max-md:min-w-11');
+    });
+
     it('requires the per-node attestation, recovery path and writable-data confirmation before arming', async () => {
         const user = userEvent.setup();
         renderDialog();
-        await waitFor(() => expect(screen.getByText('Attest before arming')).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
 
         const migrate = screen.getByRole('button', { name: /migrate credential/i });
         expect(migrate).toBeDisabled();
-        await user.click(screen.getByLabelText(/host evidence attestation/i));
-        await user.click(screen.getByLabelText(/recovery path attestation/i));
+        await user.click(screen.getByLabelText(/host evidence confirmation/i));
+        await user.click(screen.getByLabelText(/recovery path confirmation/i));
         expect(migrate).toBeDisabled();
-        await user.click(screen.getByLabelText(/data directory writable attestation/i));
-        await user.type(screen.getByLabelText(/attestation for this node/i), 'Checked the host console out of band; re-enrollment is ready.');
+        await user.click(screen.getByLabelText(/data directory writable confirmation/i));
+        await user.type(screen.getByLabelText(/what you checked/i), 'Checked the host console out of band; re-enrollment is ready.');
         expect(migrate).toBeEnabled();
         await user.click(migrate);
 
@@ -128,37 +136,37 @@ describe('PilotAssistedMigrationDialog', () => {
     it('keeps the window override behind a closed Advanced configuration disclosure', async () => {
         const user = userEvent.setup();
         renderDialog();
-        await waitFor(() => expect(screen.getByText('Attest before arming')).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
 
         const advanced = screen.getByRole('button', { name: /advanced configuration/i });
         expect(advanced).toHaveAttribute('aria-expanded', 'false');
-        expect(screen.queryByRole('radiogroup', { name: /migration window/i })).not.toBeInTheDocument();
+        expect(screen.queryByRole('radiogroup', { name: /time allowed/i })).not.toBeInTheDocument();
         // The default is not called out while the override is closed.
         expect(advanced).toHaveTextContent(/advanced configuration/i);
-        expect(advanced).not.toHaveTextContent(/min window/i);
+        expect(advanced).not.toHaveTextContent(/min allowed/i);
 
         await user.click(advanced);
         expect(advanced).toHaveAttribute('aria-expanded', 'true');
-        const group = screen.getByRole('radiogroup', { name: /migration window/i });
+        const group = screen.getByRole('radiogroup', { name: /time allowed/i });
         expect(group).toBeInTheDocument();
         await user.click(screen.getByRole('radio', { name: '5 min' }));
         await user.click(advanced);
 
         // Re-collapsed, the non-default choice is still visible on the trigger.
         expect(advanced).toHaveAttribute('aria-expanded', 'false');
-        expect(advanced).toHaveTextContent('5 min window');
+        expect(advanced).toHaveTextContent('5 min allowed');
     });
 
     it('sends the window chosen behind the Advanced configuration disclosure', async () => {
         const user = userEvent.setup();
         renderDialog();
-        await waitFor(() => expect(screen.getByText('Attest before arming')).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
         await user.click(screen.getByRole('button', { name: /advanced configuration/i }));
         await user.click(screen.getByRole('radio', { name: '5 min' }));
-        await user.click(screen.getByLabelText(/host evidence attestation/i));
-        await user.click(screen.getByLabelText(/recovery path attestation/i));
-        await user.click(screen.getByLabelText(/data directory writable attestation/i));
-        await user.type(screen.getByLabelText(/attestation for this node/i), 'Checked the host console out of band.');
+        await user.click(screen.getByLabelText(/host evidence confirmation/i));
+        await user.click(screen.getByLabelText(/recovery path confirmation/i));
+        await user.click(screen.getByLabelText(/data directory writable confirmation/i));
+        await user.type(screen.getByLabelText(/what you checked/i), 'Checked the host console out of band.');
         await user.click(screen.getByRole('button', { name: /migrate credential/i }));
 
         await waitFor(() => expect(mockedFetch).toHaveBeenCalledWith('/nodes/7/pilot/migrate/arm', expect.anything()));
@@ -194,23 +202,27 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getAllByTestId('pilot-migration-answer')).toHaveLength(1);
         expect(screen.queryAllByTestId('status-answer')).toHaveLength(0);
         // Verification appears once, in the Answer; the path only carries the stage word.
-        expect(screen.getAllByText('Verified')).toHaveLength(1);
+        expect(screen.getAllByText('New credential confirmed')).toHaveLength(1);
         expect(screen.queryByText('Credential accepted')).not.toBeInTheDocument();
         expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'online');
         expect(screen.getByTestId('status-stage-credential')).toHaveAttribute('data-state', 'verified');
 
-        const evidence = screen.getByRole('button', { name: /evidence/i });
+        const evidence = screen.getByRole('button', { name: /diagnostic proof/i });
         expect(evidence).toHaveAttribute('aria-expanded', 'false');
-        expect(screen.queryByText(/attestation recorded by/i)).not.toBeInTheDocument();
-        expect(screen.queryByText('New credential exercised on reconnect')).not.toBeInTheDocument();
+        expect(screen.queryByText(/confirmation recorded by/i)).not.toBeInTheDocument();
+        expect(screen.queryByText('New credential confirmed on reconnect')).not.toBeInTheDocument();
 
         await user.click(evidence);
-        expect(screen.getByText(/attestation recorded by/i)).toBeInTheDocument();
-        expect(screen.getByText(/new generation 2e6d40aa/i)).toBeInTheDocument();
-        expect(screen.getByText('New credential exercised on reconnect')).toBeInTheDocument();
+        expect(screen.getByText(/confirmation recorded by/i)).toBeInTheDocument();
+        const fingerprint = screen.getByText((_, element) => element?.tagName === 'P'
+            && /Old credential 4b1f9c02/i.test(element.textContent ?? ''));
+        expect(fingerprint).toHaveClass('break-words');
+        expect(fingerprint.querySelector('.break-all')).toHaveTextContent('4b1f9c02');
+        expect(fingerprint).toHaveTextContent(/new credential 2e6d40aa/i);
+        expect(screen.getByText('New credential confirmed on reconnect')).toBeInTheDocument();
     });
 
-    it('shows a failed window with the race signal and routes to re-enrollment', async () => {
+    it('shows a failed migration with the enrollment change and routes to re-enrollment', async () => {
         const user = userEvent.setup();
         const route = vi.fn();
         mockedFetch.mockImplementation((url: string) => {
@@ -231,14 +243,16 @@ describe('PilotAssistedMigrationDialog', () => {
         renderDialog(route);
         await waitFor(() => expect(screen.getAllByText('Failed').length).toBeGreaterThan(0));
         expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'failed');
-        expect(screen.getByText(/the enrollment source changed while the window was open/i)).toBeInTheDocument();
-        expect(screen.getByText(/race signal/i)).toBeInTheDocument();
+        expect(screen.getByText(/this node's enrollment changed while the migration was open/i)).toBeInTheDocument();
+        expect(screen.getByText(/check whether the node was re-enrolled elsewhere/i)).toBeInTheDocument();
+        expect(screen.queryByText(/race signal/i)).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: /migrate credential/i })).not.toBeInTheDocument();
         await user.click(screen.getByRole('button', { name: /re-enroll this node/i }));
         expect(route).toHaveBeenCalledWith(7);
     });
 
-    it('shows a late reconnect after a failed window without reviving the row', async () => {
+    it('shows a late reconnect after a failed migration without reviving the row', async () => {
+        const user = userEvent.setup();
         mockedFetch.mockImplementation((url: string) => {
             if (url === '/nodes/7/pilot/migrate') {
                 return Promise.resolve(jsonResponse(200, status({
@@ -257,13 +271,15 @@ describe('PilotAssistedMigrationDialog', () => {
         });
         renderDialog();
         await waitFor(() => expect(screen.getAllByText('Failed').length).toBeGreaterThan(0));
-        expect(screen.getByText(/after the window closed/i)).toBeInTheDocument();
-        expect(screen.getByText(/remains failed/i)).toBeInTheDocument();
+        expect(screen.getByText(/after the allowed time ended/i)).toBeInTheDocument();
+        expect(screen.getByText(/record stays failed/i)).toBeInTheDocument();
+        expect(screen.getByText(/peer and agent details are in diagnostic proof/i)).toBeInTheDocument();
+        await user.click(screen.getByRole('button', { name: /diagnostic proof/i }));
         expect(screen.getByText(/10\.0\.0\.9/)).toBeInTheDocument();
         expect(screen.getByText(/0\.98\.5/)).toBeInTheDocument();
     });
 
-    it('reports verified only for a reconnect with the new credential', async () => {
+    it('reports confirmed only for a reconnect with the new credential', async () => {
         mockedFetch.mockImplementation((url: string) => {
             if (url === '/nodes/7/pilot/migrate') {
                 return Promise.resolve(jsonResponse(200, status({
@@ -281,20 +297,20 @@ describe('PilotAssistedMigrationDialog', () => {
             return Promise.resolve(jsonResponse(404, {}));
         });
         renderDialog();
-        await waitFor(() => expect(screen.getByText('Verified')).toBeInTheDocument());
-        expect(screen.getByText(/the new credential was exercised on a reconnect/i)).toBeInTheDocument();
-        expect(screen.getByText(/this window is complete and will not arm again/i)).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByText('New credential confirmed')).toBeInTheDocument());
+        expect(screen.getByText(/the node reconnected with the new credential/i)).toBeInTheDocument();
+        expect(screen.getByText(/this migration is complete and cannot be started again/i)).toBeInTheDocument();
         expect(screen.queryByText(/unverified/i)).not.toBeInTheDocument();
     });
 
-    it('puts the commit action in the footer only, with the one-node and window hint', async () => {
+    it('puts the commit action in the footer only, with the one-node and time hint', async () => {
         renderDialog();
-        await waitFor(() => expect(screen.getByText('Attest before arming')).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText('Confirm before starting')).toBeInTheDocument());
         expect(screen.getAllByRole('button', { name: /migrate credential/i })).toHaveLength(1);
         expect(screen.getByRole('button', { name: /migrate credential/i })).toHaveClass('bg-brand');
         expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
         expect(screen.getByText('ONE NODE AT A TIME')).toBeInTheDocument();
-        expect(screen.getByText('3 min window')).toBeInTheDocument();
+        expect(screen.getByText('3 min allowed')).toBeInTheDocument();
     });
 
     it.each(['verified', 'failed'])('notifies the open sheet when a polled migration becomes %s', async (nextState) => {
@@ -305,7 +321,7 @@ describe('PilotAssistedMigrationDialog', () => {
             migration: migration({ state: currentState }),
         }))));
         render(<PilotAssistedMigrationDialog open onOpenChange={noop} nodeId={7} nodeName="legacy-edge" onChanged={onChanged} onRouteToWorkflowB={noop} />);
-        await screen.findByText('Armed');
+        await screen.findByText('Waiting for reconnect');
         onChanged.mockClear();
         currentState = nextState;
         await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });

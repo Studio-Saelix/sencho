@@ -88,15 +88,55 @@ describe('PilotReenrollmentSheet', () => {
         expect(screen.getByText('waiting-edge')).toBeInTheDocument();
         expect(screen.getByText('current-edge')).toBeInTheDocument();
         expect(screen.getByText('central')).toBeInTheDocument();
-        expect(screen.getByText('Legacy credential')).toBeInTheDocument();
-        expect(screen.getByText('Re-enrollment pending')).toBeInTheDocument();
+        expect(screen.getByText('Older credential')).toBeInTheDocument();
+        expect(screen.getByText('Waiting for reconnect')).toBeInTheDocument();
         expect(screen.getByText('Current credential')).toBeInTheDocument();
         expect(screen.getByText('Not a Pilot')).toBeInTheDocument();
-        expect(screen.getByText('Re-enrolled out-of-band')).toBeInTheDocument();
+        expect(screen.getByText('Re-enrolled outside this screen')).toBeInTheDocument();
         expect(screen.getByText('deadbeef…')).toBeInTheDocument();
         expect(screen.getAllByText('v1.2.3').length).toBeGreaterThan(0);
+        expect(screen.getByText('Credential ID')).toBeInTheDocument();
         // Re-enrollment verifies the credential, not host identity.
         expect(screen.queryByText(/identity verified/i)).not.toBeInTheDocument();
+        expect(screen.queryByText(/pilot-tunnel audience/i)).not.toBeInTheDocument();
+    });
+
+    it('uses operator wording for the migration states and keeps raw detail in diagnostic proof', async () => {
+        mockedFetch.mockResolvedValue(jsonResponse(200, [{
+            ...rows[0],
+            migration: { state: 'armed', expiresAt: Date.now() + 60_000, failureReason: null, armBlockedReason: null },
+        }, {
+            ...rows[1],
+            credential: reading({ state: 'failed', lastFailure: { reason: 'legacy token iat did not match', at: Date.now() } }),
+        }, {
+            ...rows[2],
+            migration: { state: 'not_started', expiresAt: null, failureReason: null, armBlockedReason: null },
+        }]));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+
+        await screen.findByText('legacy-edge');
+        expect(screen.getByText('Migration started')).toBeInTheDocument();
+        expect(screen.getByText(/waiting for this node to reconnect with the new credential/i)).toBeInTheDocument();
+        expect(screen.getByText('A node becomes current only after it reconnects with the new credential. Adding a node back, or a health check, does not mark it current.')).toBeInTheDocument();
+        expect(screen.queryByText(/legacy token iat did not match/i)).not.toBeVisible();
+        expect(screen.getByText(/last refusal legacy token iat did not match/i)).toBeInTheDocument();
+        const proof = screen.getByText('Diagnostic proof').closest('details')!;
+        expect(within(proof).getByText(/legacy-edge/)).toBeInTheDocument();
+        expect(within(proof).queryByText(/current-edge/)).not.toBeInTheDocument();
+    });
+
+    it('distinguishes a started migration from a pending credential in the same row', async () => {
+        mockedFetch.mockResolvedValue(jsonResponse(200, [{
+            ...rows[0],
+            credential: reading({ state: 'pending' }),
+            migration: { state: 'armed', expiresAt: Date.now() + 60_000, failureReason: null, armBlockedReason: null },
+        }]));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+
+        await screen.findByText('legacy-edge');
+        expect(screen.getByText('Migration started')).toBeInTheDocument();
+        expect(screen.getByText('Waiting for reconnect')).toBeInTheDocument();
+        expect(screen.getByText(/waiting for this node to reconnect with the new credential/i)).toBeInTheDocument();
     });
 
     it('requires confirmation of immediate disconnection before it sends, then shows results once', async () => {
@@ -169,7 +209,7 @@ describe('PilotReenrollmentSheet', () => {
 
         // The legacy row opens the migration dialog from the same verb that commits it.
         await user.click(migrate);
-        const migrationDialog = await screen.findByRole('dialog', { name: /assisted legacy credential migration/i });
+        const migrationDialog = await screen.findByRole('dialog', { name: /move this node to a new pilot credential/i });
         expect(within(migrationDialog).getByRole('button', { name: /migrate credential/i })).toBeInTheDocument();
     });
 
@@ -280,7 +320,7 @@ describe('PilotReenrollmentSheet', () => {
             return Promise.resolve(jsonResponse(404, {}));
         });
         await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-        expect(screen.queryByText('Re-enrollment pending')).not.toBeInTheDocument();
+        expect(screen.queryByText('Waiting for reconnect')).not.toBeInTheDocument();
         expect(screen.getAllByText('Current credential')).toHaveLength(2);
         expect(screen.getByText('one-time-token-value')).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Export CSV' })).toBeInTheDocument();

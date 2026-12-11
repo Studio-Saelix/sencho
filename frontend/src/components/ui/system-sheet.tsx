@@ -174,10 +174,10 @@ interface SheetHeaderBandProps {
 function SheetHeaderBand({ crumb, name, meta, onDismiss }: SheetHeaderBandProps) {
   const lastIdx = crumb.length - 1;
   return (
-    <div className="relative bg-popover/95 backdrop-blur-md border-b border-card-border/60 px-6 pt-5 pb-4 pr-14" data-sn-glass="panel">
+    <div className="relative bg-popover/95 backdrop-blur-md border-b border-card-border/60 px-6 pt-5 pb-4 pr-14 max-md:pr-20" data-sn-glass="panel">
       <span aria-hidden className="absolute inset-y-0 left-0 w-[2px] bg-brand" />
 
-      {/* pr-7 on top of the band's pr-14 clears the absolute ESC + close slot (about 81 px from the edge). */}
+      {/* Below md the ESC keycap is hidden and the band reserves 80 px, clear of the 44 px close target; above md pr-7 plus pr-14 clears the ESC + close slot. */}
       <nav aria-label="Sheet location" className={cn(CRUMB_CLASS, 'flex flex-wrap items-center gap-x-1.5 gap-y-1.5 pr-7 leading-none')}>
         {crumb.map((segment, idx) => {
           const isFirst = idx === 0;
@@ -219,7 +219,7 @@ function CloseSlot({ onDismiss }: { onDismiss: () => void }) {
     <div className="absolute right-4 top-4 flex items-center gap-1.5">
       <span
         aria-hidden
-        className="font-mono text-[9px] tracking-[0.18em] uppercase border border-card-border rounded px-1.5 py-0.5 text-stat-subtitle leading-none"
+        className="font-mono text-[9px] tracking-[0.18em] uppercase border border-card-border rounded px-1.5 py-0.5 text-stat-subtitle leading-none max-md:hidden"
       >
         ESC
       </span>
@@ -227,7 +227,7 @@ function CloseSlot({ onDismiss }: { onDismiss: () => void }) {
         type="button"
         onClick={onDismiss}
         aria-label="Close"
-        className="inline-flex items-center justify-center h-6 w-6 rounded-sm text-stat-subtitle hover:text-stat-value hover:bg-glass-highlight transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+        className="inline-flex items-center justify-center h-6 w-6 rounded-sm text-stat-subtitle hover:text-stat-value hover:bg-glass-highlight transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50 max-md:min-h-11 max-md:min-w-11"
       >
         <X className="h-4 w-4" strokeWidth={1.5} />
       </button>
@@ -278,7 +278,7 @@ function ToolbarActionButton({ action, variant, className, buttonRef }: {
       onClick={action.onClick}
       disabled={action.disabled || pending}
       aria-busy={pending || undefined}
-      className={cn('gap-1.5', className, action.className)}
+      className={cn('gap-1.5 max-md:min-h-11', className, action.className)}
     >
       {Icon && <Icon className={cn('h-3.5 w-3.5', showBusy && 'animate-spin')} strokeWidth={1.5} />}
       {action.label}

@@ -74,25 +74,25 @@ interface MigrationStatusResponse {
 }
 
 const FAILURE_TEXT: Record<string, string> = {
-    expired: 'The migration window expired before this node connected. Generate a new enrollment token in Fleet → Pilot credentials, deliver it through your trusted channel, and redeploy the agent.',
-    timeout: 'The node received a new credential but did not reconnect before the window closed. Re-enroll this node with a fresh token delivered through your trusted channel.',
-    source_changed: 'The enrollment source changed while the window was open. The migration did not verify and cannot re-arm.',
-    signing_secret_changed: 'The instance signing secret changed, so the old credential is no longer valid. Re-enroll this node with a fresh token from the control instance.',
+    expired: 'The allowed time ran out before this node connected. Generate a new enrollment token in Fleet → Pilot credentials, deliver it through your trusted channel, and redeploy the agent.',
+    timeout: 'The node received a new credential but did not reconnect before the allowed time ended. Re-enroll this node with a fresh token delivered through your trusted channel.',
+    source_changed: 'This node\'s enrollment changed while the migration was open, before the node finished reconnecting. The migration did not finish and cannot be restarted. Check whether the node was re-enrolled elsewhere, then re-enroll it with a fresh token.',
+    signing_secret_changed: 'The control instance\'s signing secret changed, so the old credential is no longer valid. Re-enroll this node with a fresh token from the control instance.',
     delivery_failed: 'The new credential could not be delivered. Re-enroll this node with a fresh token from the control instance.',
 };
 
 const ACTION_LABEL: Record<MigrationEvent['action'], string> = {
-    arm: 'Window armed',
-    accept: 'Legacy credential accepted',
+    arm: 'Migration started',
+    accept: 'Old credential accepted',
     send: 'New credential sent',
-    verify: 'New credential exercised on reconnect',
-    fail: 'Window failed',
-    replaced: 'Source replaced',
+    verify: 'New credential confirmed on reconnect',
+    fail: 'Migration failed',
+    replaced: 'Enrollment changed',
     refused: 'Refused',
 };
 
 function remainingLabel(expiresAt: number | null, now: number): string {
-    if (!expiresAt) return 'No window';
+    if (!expiresAt) return 'No time limit';
     const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
     return `${remaining}s left`;
 }
@@ -201,13 +201,13 @@ export function PilotAssistedMigrationDialog({
                 }),
             });
             const body = await res.json().catch(() => null) as { migration?: MigrationReading; error?: string } | null;
-            if (!res.ok) throw new Error(body?.error ?? 'Failed to arm the migration');
+            if (!res.ok) throw new Error(body?.error ?? 'Failed to start the migration');
             if (body?.migration) {
                 setStatus((current) => current ? { ...current, migration: body.migration! } : current);
             }
-            toast.success('Migration window armed for this node.');
+            toast.success('Migration started for this node.');
         } catch (error) {
-            toast.error((error as Error).message || 'Failed to arm the migration');
+            toast.error((error as Error).message || 'Failed to start the migration');
         } finally {
             setSubmitting(false);
         }
@@ -230,8 +230,8 @@ export function PilotAssistedMigrationDialog({
                 return {
                     tone: 'warning' as StatusTone,
                     status: state,
-                    title: 'Armed',
-                    line: 'Waiting for this node to present its legacy credential. The first one to present it receives the new credential; a second legacy handshake is refused.',
+                    title: 'Waiting for reconnect',
+                    line: 'Waiting for this node to reconnect. The first agent that presents the old credential receives the new one; a second attempt with the old credential is refused.',
                     detail: migration?.expiresAt
                         ? `Expires ${new Date(migration.expiresAt).toLocaleTimeString()} · ${remainingLabel(migration.expiresAt, now)}`
                         : null,
@@ -240,8 +240,8 @@ export function PilotAssistedMigrationDialog({
                 return {
                     tone: 'brand' as StatusTone,
                     status: state,
-                    title: 'Legacy credential accepted',
-                    line: 'The legacy credential was accepted and the new credential was sent. Sending it is not success: the node must reconnect with the new audience and generation before this reads verified.',
+                    title: 'New credential sent',
+                    line: 'The old credential was accepted and the new credential was sent. This is not finished: the node must reconnect with the new credential before the migration is confirmed.',
                     detail: migration?.acceptedPeer
                         ? `Accepted peer ${migration.acceptedPeer}${migration.acceptedAgentVersion ? ` · agent ${migration.acceptedAgentVersion}` : ''}`
                         : null,
@@ -250,8 +250,8 @@ export function PilotAssistedMigrationDialog({
                 return {
                     tone: 'success' as StatusTone,
                     status: state,
-                    title: 'Verified',
-                    line: 'The new credential was exercised on a reconnect. This window is complete and will not arm again.',
+                    title: 'New credential confirmed',
+                    line: 'The node reconnected with the new credential. This migration is complete and cannot be started again.',
                     detail: migration?.verifiedPeer
                         ? `Peer ${migration.verifiedPeer}${migration.verifiedAgentVersion ? ` · agent ${migration.verifiedAgentVersion}` : ''}`
                         : null,
@@ -261,7 +261,7 @@ export function PilotAssistedMigrationDialog({
                     tone: 'destructive' as StatusTone,
                     status: state,
                     title: 'Failed',
-                    line: FAILURE_TEXT[migration?.failureReason ?? ''] ?? 'This migration failed and cannot re-arm.',
+                    line: FAILURE_TEXT[migration?.failureReason ?? ''] ?? 'This migration failed and cannot be restarted.',
                     detail: null,
                     action: reenrollAction,
                 };
@@ -271,7 +271,7 @@ export function PilotAssistedMigrationDialog({
                     tone: 'neutral' as StatusTone,
                     status: 'not_started',
                     title: 'Not started',
-                    line: 'No migration window is open for this node yet. Attest below, then start the migration.',
+                    line: 'No migration is open for this node yet. Confirm below, then start the migration.',
                     detail: null,
                 };
         }
@@ -291,12 +291,14 @@ export function PilotAssistedMigrationDialog({
             tone: credentialVerified ? 'success' : 'warning',
             word: credentialVerified ? 'verified' : 'unverified',
             status: credentialVerified ? 'verified' : 'unverified',
-            line: credentialVerified ? undefined : 'An operator assertion is not identity verification.',
+            line: credentialVerified ? undefined : 'This confirmation does not verify who controls the host.',
         },
     ];
 
     const hasEvidence = Boolean(migration?.attestation)
         || Boolean(migration?.legacyFingerprintPrefix)
+        || Boolean(migration?.newGenerationPrefix)
+        || Boolean(migration?.lateVerifiedAt)
         || (migration?.events.length ?? 0) > 0;
 
     const evidence = (
@@ -304,15 +306,25 @@ export function PilotAssistedMigrationDialog({
             {migration?.attestation && (
                 <div className="rounded-md border border-card-border bg-card/40 p-3 text-sm">
                     <div className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">
-                        Attestation recorded by {migration.authorizedBy ?? 'an operator'}
+                        Confirmation recorded by {migration.authorizedBy ?? 'an operator'}
                     </div>
                     <p className="mt-1 whitespace-pre-wrap break-words">{migration.attestation}</p>
                 </div>
             )}
             {(migration?.legacyFingerprintPrefix || migration?.newGenerationPrefix) && (
-                <p className="font-mono text-xs text-stat-subtitle">
-                    {migration.legacyFingerprintPrefix ? `Legacy fingerprint ${migration.legacyFingerprintPrefix}…` : ''}
-                    {migration.newGenerationPrefix ? `${migration.legacyFingerprintPrefix ? ' · ' : ''}new generation ${migration.newGenerationPrefix}…` : ''}
+                <p className="font-mono text-xs text-stat-subtitle break-words">
+                    {migration.legacyFingerprintPrefix ? (
+                        <>Old credential <span className="break-all">{migration.legacyFingerprintPrefix}…</span></>
+                    ) : ''}
+                    {migration.newGenerationPrefix ? (
+                        <>{migration.legacyFingerprintPrefix ? ' · ' : ''}new credential <span className="break-all">{migration.newGenerationPrefix}…</span></>
+                    ) : ''}
+                </p>
+            )}
+            {migration?.lateVerifiedAt && (
+                <p className="font-mono text-xs text-stat-subtitle break-words">
+                    late reconnect peer {migration.lateVerifiedPeer ?? 'unknown'}
+                    {migration.lateVerifiedAgentVersion ? ` · agent ${migration.lateVerifiedAgentVersion}` : ''}
                 </p>
             )}
             {(migration?.events.length ?? 0) > 0 && (
@@ -360,10 +372,10 @@ export function PilotAssistedMigrationDialog({
                 title={(
                     <span className="flex items-center gap-2">
                         <ShieldAlert className="h-5 w-5 shrink-0" strokeWidth={1.5} aria-hidden />
-                        Assisted legacy credential migration
+                        Move this node to a new Pilot credential
                     </span>
                 )}
-                description={`${nodeName} legacy Pilot credential migration.`}
+                description={`${nodeName} Pilot credential migration.`}
             />
             <ModalBody>
                 <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">
@@ -371,7 +383,7 @@ export function PilotAssistedMigrationDialog({
                         <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-warning" strokeWidth={1.5} />
                         <div className="space-y-1">
                             <p>
-                                {nodeName} is being moved from a legacy Pilot credential. This is a risk acceptance, not a mitigation.
+                                {nodeName} is being moved off an older Pilot credential. You are accepting a risk, not removing it.
                             </p>
                             <p>The new credential goes to whichever agent presents the old credential first.</p>
                             <p>A copied credential can win, and the real agent can then be locked out.</p>
@@ -391,22 +403,21 @@ export function PilotAssistedMigrationDialog({
                 <StatusPath
                     answer={{ ...answer, 'data-testid': 'pilot-migration-answer' }}
                     stages={stages}
-                    proof={hasEvidence ? { label: 'Evidence', children: evidence } : undefined}
+                    proof={hasEvidence ? { label: 'Diagnostic proof', children: evidence } : undefined}
                     data-testid="pilot-migration-status"
                 />
 
-                {state === 'failed' && migration?.raceSignal && (
+                {state === 'failed' && migration?.raceSignal && migration.failureReason !== 'source_changed' && (
                     <p className="text-sm text-destructive">
-                        A replacement event was recorded between acceptance and verification. Treat this as a race signal.
+                        The node&apos;s enrollment changed after the new credential was accepted but before the node
+                        reconnected. Check whether the node was re-enrolled elsewhere, then re-enroll it with a fresh token.
                     </p>
                 )}
 
                 {state === 'failed' && migration?.lateVerifiedAt && (
                     <p className="text-xs text-muted-foreground">
-                        The new credential was exercised on a reconnect after the window closed; the migration record
-                        remains failed.
-                        {migration.lateVerifiedPeer ? ` Peer ${migration.lateVerifiedPeer}.` : ''}
-                        {migration.lateVerifiedAgentVersion ? ` Agent ${migration.lateVerifiedAgentVersion}.` : ''}
+                        The new credential was confirmed on a reconnect after the allowed time ended; the migration
+                        record stays failed. Peer and agent details are in Diagnostic proof.
                     </p>
                 )}
 
@@ -414,23 +425,23 @@ export function PilotAssistedMigrationDialog({
                     <div className="space-y-4">
                         <div className="flex items-center gap-1.5 text-sm font-medium">
                             <ShieldOff className="h-4 w-4 text-warning" strokeWidth={1.5} aria-hidden />
-                            Attest before arming
+                            Confirm before starting
                         </div>
                         <label className="flex items-start gap-2 text-sm">
                             <Checkbox
                                 checked={hostNotCompromised}
                                 onCheckedChange={(value) => setHostNotCompromised(value === true)}
                                 className="max-md:h-11 max-md:w-11"
-                                aria-label="Host evidence attestation"
+                                aria-label="Host evidence confirmation"
                             />
-                            <span>I have out-of-band evidence that this host is not compromised.</span>
+                            <span>I have evidence from outside this instance that this host is not compromised.</span>
                         </label>
                         <label className="flex items-start gap-2 text-sm">
                             <Checkbox
                                 checked={recoveryPath}
                                 onCheckedChange={(value) => setRecoveryPath(value === true)}
                                 className="max-md:h-11 max-md:w-11"
-                                aria-label="Recovery path attestation"
+                                aria-label="Recovery path confirmation"
                             />
                             <span>I can access this host through a trusted channel and redeploy its Pilot agent with a fresh enrollment token if migration fails.</span>
                         </label>
@@ -439,38 +450,38 @@ export function PilotAssistedMigrationDialog({
                                 checked={dataDirWritable}
                                 onCheckedChange={(value) => setDataDirWritable(value === true)}
                                 className="max-md:h-11 max-md:w-11"
-                                aria-label="Data directory writable attestation"
+                                aria-label="Data directory writable confirmation"
                             />
                             <span>The agent data directory is writable. A restart with an unwritten token locks the node out.</span>
                         </label>
                         <div className="space-y-2">
-                            <Label htmlFor="pilot-migration-attestation">Attestation for this node</Label>
+                            <Label htmlFor="pilot-migration-attestation">What you checked</Label>
                             <textarea
                                 id="pilot-migration-attestation"
                                 className={TEXTAREA_CLASS}
                                 value={attestation}
                                 onChange={(event) => setAttestation(event.target.value)}
-                                placeholder="What out-of-band evidence did you check, and how would you recover this node?"
+                                placeholder="What evidence did you check separately, and how would you recover this node?"
                             />
                         </div>
                         <Disclosure
                             label="Advanced configuration"
                             variant="row"
-                            meta={windowMinutes !== DEFAULT_WINDOW_MINUTES ? `${windowMinutes} min window` : undefined}
+                            meta={windowMinutes !== DEFAULT_WINDOW_MINUTES ? `${windowMinutes} min allowed` : undefined}
                             data-testid="pilot-migration-advanced"
                             contentTestId="pilot-migration-advanced-content"
                         >
                             <div className="space-y-2">
-                                <Label id="pilot-migration-window-label">Migration window</Label>
+                                <Label id="pilot-migration-window-label">Time allowed</Label>
                                 <SegmentedControl
                                     value={String(windowMinutes)}
                                     options={WINDOW_OPTIONS}
                                     onChange={(value) => setWindowMinutes(Number(value))}
-                                    ariaLabel="Migration window"
+                                    ariaLabel="Time allowed"
                                     className="max-md:[&>button]:min-h-11"
                                 />
                                 <p className="text-xs text-muted-foreground">
-                                    The window starts when the migration is armed and closes automatically. Three minutes is the default.
+                                    The time starts when the migration starts and ends automatically. Three minutes is the default.
                                 </p>
                             </div>
                         </Disclosure>
@@ -491,7 +502,7 @@ export function PilotAssistedMigrationDialog({
             </ModalBody>
             <ModalFooter
                 hint={state === 'not_started' ? 'ONE NODE AT A TIME' : undefined}
-                hintAccent={state === 'not_started' ? `${windowMinutes} min window` : undefined}
+                hintAccent={state === 'not_started' ? `${windowMinutes} min allowed` : undefined}
                 secondary={state === 'not_started' ? (
                     <Button variant="outline" size="sm" className={PHONE_TARGET_CLASS} onClick={close}>
                         Cancel

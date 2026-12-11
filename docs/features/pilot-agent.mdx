@@ -195,6 +195,8 @@ If the agent container is destroyed before its first successful connect, the enr
 
 A fresh 15-minute token is issued and the previous tunnel (if any) is closed immediately so the new agent replaces it cleanly.
 
+These credential surfaces — **Fleet → Pilot credentials**, the assisted migration dialog and re-enrollment — run in the control instance's desktop layout. The mobile app's fleet view does not carry them in this release.
+
 When you upgrade the control instance to 0.98.6, every existing Pilot is offline from that moment until it re-enrolls once. The tunnel credential issued by an earlier version is refused in this version, and there is no compatibility window. Plan an upgrade window that covers the control instance and each Pilot node.
 
 Migration is operational continuity, not a security mitigation, and it never verifies the identity of the host. Re-enrollment with a fresh token is the default recovery method: the instance mints short-lived enrollment tokens and you deliver each one over your own trusted channel. Assisted credential migration is an optional action for one node at a time, for a node where you accept the risk explicitly and have out-of-band assurance plus a recovery path. Only Pilots are migratable; a legacy proxy node is upgraded and its hub key pinned instead.

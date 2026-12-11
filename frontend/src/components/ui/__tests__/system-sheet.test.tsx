@@ -51,6 +51,33 @@ describe('SystemSheet toolbar busy feedback', () => {
   });
 });
 
+describe('SystemSheet header targets', () => {
+  it('grows the toolbar action and close control to 44px on a phone', () => {
+    render(
+      <SystemSheet open onOpenChange={vi.fn()} crumb={['Stack', 'web']} name="web" secondaryActions={[{ label: 'Refresh', onClick: vi.fn() }]}>
+        body
+      </SystemSheet>,
+    );
+
+    expect(screen.getByRole('button', { name: 'Refresh' }).className).toContain('max-md:min-h-11');
+    const close = screen.getByRole('button', { name: 'Close' });
+    expect(close.className).toContain('max-md:min-h-11');
+    expect(close.className).toContain('max-md:min-w-11');
+  });
+
+  it('reserves room below md for the larger close target and hides the ESC keycap', () => {
+    render(
+      <SystemSheet open onOpenChange={vi.fn()} crumb={['Stack', 'web']} name="web">
+        body
+      </SystemSheet>,
+    );
+
+    const band = screen.getByRole('navigation', { name: 'Sheet location' }).closest('div');
+    expect(band?.className).toContain('max-md:pr-20');
+    expect(screen.getByText('ESC').className).toContain('max-md:hidden');
+  });
+});
+
 describe('SystemSheet breadcrumb', () => {
   it('wraps a long breadcrumb and keeps it clear of the ESC keycap instead of running under it', () => {
     render(
