@@ -1598,7 +1598,7 @@ class DockerController {
     | { safe: true }
     | {
         safe: false;
-        reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack';
+        reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack' | 'volume-before-stack' | 'volume-list-unreadable';
         unreadableStack?: string;
       }
   > {
@@ -1643,6 +1643,32 @@ class DockerController {
     if (ownIdentity.unknown) {
       return { safe: false, reason: 'identity-unreadable' };
     }
+    // A volume created before this stack folder cannot have been created by
+    // this folder's deployments. It is the leftover of a removed or renamed
+    // stack that carried the same project, so deleting this folder's project
+    // with volumes must keep it. A folder whose creation time cannot be read
+    // leaves the volume unattributable and is handled by the rules above.
+    const stackCreatedMs = await DockerController.stackDirectoryCreatedMs(baseDir, stackName);
+    if (stackCreatedMs !== null) {
+      let volumes: Array<{ Name?: string; CreatedAt?: string; Labels?: Record<string, string> | null }>;
+      try {
+        const listed = await this.docker.listVolumes();
+        volumes = (this.validateApiData<{
+          Volumes?: Array<{ Name?: string; CreatedAt?: string; Labels?: Record<string, string> | null }>;
+        }>(listed)).Volumes ?? [];
+      } catch {
+        return { safe: false, reason: 'volume-list-unreadable' };
+      }
+      const olderVolume = volumes.find((vol) =>
+        typeof vol.Name === 'string'
+        && vol.Name !== ''
+        && vol.Labels?.['com.docker.compose.project'] === project
+        && DockerController.volumeCreatedBeforeDirectory(vol.CreatedAt, stackCreatedMs),
+      );
+      if (olderVolume) {
+        return { safe: false, reason: 'volume-before-stack' };
+      }
+    }
     // The teardown roster keeps a folder it cannot read instead of dropping it,
     // because its authored text may still claim this project. Name the first
     // such folder so the operator can fix that one.
@@ -1657,7 +1683,7 @@ class DockerController {
 
   /** Operator-readable reason for a refused volume cleanup claim. */
   private static volumeCleanupClaimReason(
-    claim: { reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack'; unreadableStack?: string },
+    claim: { reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack' | 'volume-before-stack' | 'volume-list-unreadable'; unreadableStack?: string },
   ): string {
     switch (claim.reason) {
       case 'identity-unreadable': return 'its Compose identity could not be read';
@@ -1666,7 +1692,43 @@ class DockerController {
       case 'unreadable-stack': return `an unreadable stack (${claim.unreadableStack ?? 'unknown'}) may claim the Compose project`;
       case 'roster-unreadable': return 'the stack roster could not be read';
       case 'container-outside-stack': return 'a running container of the Compose project was started from a folder that no longer exists';
+      case 'volume-before-stack': return 'a volume of the Compose project was created before this stack folder and may belong to another stack';
+      case 'volume-list-unreadable': return 'the volumes on this node could not be listed';
     }
+  }
+
+  /**
+   * The wall-clock creation time of a stack folder. `birthtime` is the first
+   * choice; a filesystem that does not record it reports zero or a time equal
+   * to the epoch, so the inode change time is used instead. Null when neither
+   * can be read, so callers do not treat an unknown age as evidence.
+   */
+  private static async stackDirectoryCreatedMs(baseDir: string, stackName: string): Promise<number | null> {
+    // Canonical inline barrier at the fs sink: CodeQL does not credit the
+    // wrapped containment helper, and the stack name reaches this path from a
+    // request. A path outside the compose root is not a stack folder.
+    const baseResolved = path.resolve(baseDir);
+    const resolved = path.resolve(baseResolved, stackName);
+    if (!resolved.startsWith(baseResolved + path.sep)) return null;
+    try {
+      const stat = await fs.stat(resolved);
+      if (Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0) return stat.birthtimeMs;
+      if (Number.isFinite(stat.ctimeMs) && stat.ctimeMs > 0) return stat.ctimeMs;
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Whether a volume's creation time is strictly before the folder that would
+   * own it. A missing, zero or same-second timestamp proves nothing, matching
+   * the prune plan's freshness rule: only a real earlier second is evidence.
+   */
+  private static volumeCreatedBeforeDirectory(createdAt: string | undefined, directoryCreatedMs: number): boolean {
+    const createdSecond = volumeCreationSecond(createdAt);
+    if (createdSecond === null) return false;
+    return createdSecond < Math.floor(directoryCreatedMs / 1000);
   }
 
   /**
@@ -1683,7 +1745,7 @@ class DockerController {
   public async pruneVolumesForDeletedStack(stackName: string): Promise<{
     removed: number;
     remaining: string[];
-    reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack' | 'daemon-refused';
+    reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack' | 'volume-before-stack' | 'volume-list-unreadable' | 'daemon-refused';
     /** The folder name whose unreadable identity blocks the cleanup, when one can be named. */
     unreadableStack?: string;
   }> {

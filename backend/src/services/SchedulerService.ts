@@ -572,6 +572,12 @@ export class SchedulerService {
             'restart',
             'system',
             async () => {
+                // A restart through the Engine API is already scoped to the
+                // containers this folder owns, but a shared Compose project is
+                // ambiguous enough that the scheduled action refuses before it
+                // touches anything, naming the claim conflict in run history.
+                await ComposeService.getInstance(task.node_id!)
+                    .assertStackActionProjectClaimSafe(task.target_id!, 'restart');
                 const docker = DockerController.getInstance(task.node_id!);
                 const containers = await docker.getContainersByStack(task.target_id!);
                 if (!containers || containers.length === 0) {

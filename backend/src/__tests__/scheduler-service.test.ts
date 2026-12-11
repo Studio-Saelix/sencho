@@ -30,6 +30,7 @@ const {
   mockDeleteScheduledTask,
   mockGetMatchingPolicy,
   mockRunCommand,
+  mockAssertStackActionProjectClaimSafe,
   mockDeployStack,
   mockBackupStackFiles,
   mockCaptureCurrentBackup,
@@ -87,6 +88,7 @@ const {
   mockDeleteScheduledTask: vi.fn(),
   mockGetMatchingPolicy: vi.fn().mockReturnValue(null),
   mockRunCommand: vi.fn().mockResolvedValue(undefined),
+  mockAssertStackActionProjectClaimSafe: vi.fn().mockResolvedValue(undefined),
   mockDeployStack: vi.fn().mockResolvedValue(undefined),
   mockBackupStackFiles: vi.fn().mockResolvedValue(undefined),
   mockCaptureCurrentBackup: vi.fn().mockResolvedValue({ id: 'gen-1' }),
@@ -181,6 +183,7 @@ vi.mock('../services/ComposeService', () => ({
       renderConfig: mockRenderConfig,
       updateStack: mockUpdateStack,
       runCommand: mockRunCommand,
+      assertStackActionProjectClaimSafe: mockAssertStackActionProjectClaimSafe,
       deployStack: mockDeployStack,
     }),
   },
@@ -670,6 +673,38 @@ describe('SchedulerService - executeRestart', () => {
     expect(mockRestartContainer).toHaveBeenCalledWith('c1', { endpointGuard: 'batch-checked' });
   });
 
+  it('refuses a scheduled restart when the Compose project is claimed twice', async () => {
+    mockGetScheduledTask.mockReturnValue({
+      id: 66,
+      name: 'restart-shared-project',
+      action: 'restart',
+      cron_expression: '*/5 * * * *',
+      enabled: true,
+      target_id: 'my-stack',
+      node_id: 1,
+      created_by: 'admin',
+      last_status: null,
+    });
+    mockAssertStackActionProjectClaimSafe.mockRejectedValueOnce(
+      Object.assign(
+        new Error('Sencho cannot restart "my-stack" because the Compose project is claimed by more than one stack. Nothing was stopped.'),
+        { code: 'project_claim_conflict' },
+      ),
+    );
+
+    await SchedulerService.getInstance().triggerTask(66, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(mockAssertStackActionProjectClaimSafe).toHaveBeenCalledWith('my-stack', 'restart');
+    expect(mockRestartContainer).not.toHaveBeenCalled();
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        status: 'failure',
+        error: expect.stringContaining('claimed by more than one stack'),
+      }),
+    );
+  });
+
   it('ends the gate of every named service, not just the first', async () => {
     // The task restarts both services' containers, so both of their gates are
     // judging containers that are about to be replaced. Scoping the supersede to
@@ -1105,6 +1140,38 @@ describe('SchedulerService - executeUpdate', () => {
       nodeId: 1,
       stackName: 'web-app',
     }));
+  });
+
+  it('reports a scheduled auto-update refused because the Compose project is claimed twice', async () => {
+    mockGetScheduledTask.mockReturnValue({
+      id: 83,
+      name: 'update-shared-project',
+      action: 'update',
+      cron_expression: '0 4 * * *',
+      enabled: true,
+      target_id: 'web-app',
+      node_id: 1,
+      created_by: 'admin',
+      last_status: null,
+    });
+    mockGetContainersByStack.mockResolvedValue([{ Id: 'c1', Image: 'nginx:latest' }]);
+    mockCheckImage.mockResolvedValue({ hasUpdate: true, digestUpdate: true });
+    mockUpdateStack.mockRejectedValueOnce(
+      Object.assign(
+        new Error('Sencho cannot run this operation on "web-app" because the Compose project is claimed by more than one stack.'),
+        { code: 'project_claim_conflict' },
+      ),
+    );
+
+    await SchedulerService.getInstance().triggerTask(83, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(mockUpdateStack).toHaveBeenCalled();
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        output: expect.stringContaining('claimed by more than one stack'),
+      }),
+    );
   });
 
   it('refuses a scheduled update whose compose file a data restore is overwriting before the gate runs', async () => {

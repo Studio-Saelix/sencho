@@ -140,6 +140,19 @@ describe('refused stack: operations that need Compose to read it say why', () =>
     expect(dispatchAlert).toHaveBeenCalled();
   });
 
+  it('POST /down answers 409 project_claim_conflict when the project is claimed twice', async () => {
+    const { ComposeProjectClaimError } = await import('../services/ComposeService');
+    mocks.runDown.mockRejectedValueOnce(new ComposeProjectClaimError(
+      'Sencho cannot take down "refused" because the Compose project is claimed by more than one stack. Nothing was stopped.',
+    ));
+
+    const res = await request(app).post('/api/stacks/refused/down').set('Cookie', authCookie);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('project_claim_conflict');
+    expect(res.body.error).toContain('claimed by more than one stack');
+    expect(dispatchAlert).not.toHaveBeenCalled();
+  });
+
   it('POST /down?removeVolumes=true carries the refusal too', async () => {
     const res = await request(app).post('/api/stacks/refused/down?removeVolumes=true').set('Cookie', authCookie);
     expect(res.status).toBe(409);

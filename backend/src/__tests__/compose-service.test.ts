@@ -72,7 +72,7 @@ const {
   mockNoEnvTeardownProjectIsSafe: vi.fn().mockResolvedValue({ safe: true }),
   mockTeardownProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
   mockUpProjectClaim: vi.fn().mockResolvedValue({ safe: true }),
-  mockReadComposeProjectIdentity: vi.fn().mockResolvedValue({ project: null, unknown: true }),
+  mockReadComposeProjectIdentity: vi.fn().mockResolvedValue({ project: 'my-stack', unknown: false }),
   mockGetLegacyOrphanContainersByStack: vi.fn().mockResolvedValue([]),
   mockRemoveContainers: vi.fn().mockResolvedValue([]),
   mockListContainers: vi.fn().mockResolvedValue([]),
@@ -438,8 +438,9 @@ beforeEach(() => {
   mockResolveDockerConfig.mockResolvedValue({ config: { auths: {} }, warnings: [] });
   mockGetBindMounts.mockResolvedValue(null);
   mockEvaluateDockerEndpointGuard.mockResolvedValue(null);
-  mockReadComposeProjectIdentity.mockResolvedValue({ project: null, unknown: true });
+  mockReadComposeProjectIdentity.mockResolvedValue({ project: 'my-stack', unknown: false });
   mockUpProjectClaim.mockResolvedValue({ safe: true });
+  mockTeardownProjectClaim.mockResolvedValue({ safe: true });
   mockLoadStackBuildServices.mockResolvedValue([]);
   mockAssertComposeInputs.mockResolvedValue(undefined);
   mockResolveMissingExternalNetworks.mockResolvedValue({
@@ -1324,6 +1325,63 @@ describe('ComposeService - same-named Compose project', () => {
 
     await promise;
     expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+    expect(mockSpawn).toHaveBeenCalled();
+  });
+
+  it.each(['restart', 'stop', 'down'] as const)(
+    'refuses runCommand %s before Compose runs when the project is claimed twice',
+    async (action) => {
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockTeardownProjectClaim.mockResolvedValueOnce({
+        safe: false,
+        reason: 'the Compose project is claimed by more than one stack',
+      });
+
+      await expect(ComposeService.getInstance(1).runCommand('my-stack', action)).rejects.toMatchObject({
+        name: 'ComposeProjectClaimError',
+        code: 'project_claim_conflict',
+        message: expect.stringContaining('claimed by more than one stack'),
+      });
+
+      expect(mockTeardownProjectClaim).toHaveBeenCalledWith('my-stack', 'shop', {});
+      expect(mockSpawn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses Take down before Compose runs when the project is claimed twice', async () => {
+    setupAutoCloseSpawn();
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+    mockTeardownProjectClaim.mockResolvedValueOnce({
+      safe: false,
+      reason: 'the Compose project is claimed by more than one stack',
+    });
+
+    await expect(ComposeService.getInstance(1).runDown('my-stack')).rejects.toMatchObject({
+      name: 'ComposeProjectClaimError',
+      code: 'project_claim_conflict',
+      message: expect.stringContaining('Nothing was stopped'),
+    });
+
+    expect(mockTeardownProjectClaim).toHaveBeenCalledWith('my-stack', 'shop', {
+      requireVolumeAttribution: false,
+    });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('takes down a genuinely owned stack and restarts it through runCommand', async () => {
+    setupAutoCloseSpawn();
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+    mockTeardownProjectClaim.mockResolvedValue({ safe: true });
+
+    const svc = ComposeService.getInstance(1);
+    await svc.runDown('my-stack');
+    const restart = svc.runCommand('my-stack', 'restart');
+    await vi.advanceTimersByTimeAsync(3100);
+    await restart;
+
+    expect(mockTeardownProjectClaim).toHaveBeenCalledWith('my-stack', 'shop', {
+      requireVolumeAttribution: false,
+    });
     expect(mockSpawn).toHaveBeenCalled();
   });
 });

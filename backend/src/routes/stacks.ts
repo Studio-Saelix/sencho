@@ -2798,6 +2798,11 @@ stacksRouter.post('/:stackName/down', async (req: Request, res: Response) => {
     // A refusal ran nothing, like the ones above: say why, and keep it out of
     // the failure feed.
     if (sendIfComposeInputsRefused(res, error)) return;
+    // The project is claimed by another stack, so no container was stopped.
+    if (error instanceof ComposeProjectClaimError) {
+      if (!res.headersSent) res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      return;
+    }
     notifyActionFailure('down', stackName, error, req.user?.username ?? 'system');
     if (!res.headersSent) {
       if (isDockerUnavailableError(error)) {
