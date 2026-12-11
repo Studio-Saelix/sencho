@@ -60,6 +60,7 @@ import { applyStackHealthNavigate } from './dashboard/planStackHealthNavigate';
 import { STACK_DOWN_REMOVE_VOLUMES_CAPABILITY, STACK_DELETE_PRUNE_VOLUMES_CAPABILITY } from '@/lib/capabilities';
 import { useAuth } from '@/context/AuthContext';
 import { useDeployFeedback } from '@/context/DeployFeedbackContext';
+import { useSupportCardVisibleForLayout } from './community-support/useSupportCardVisibleForLayout';
 import { useTrivyStatus } from '@/hooks/useTrivyStatus';
 import { StackSidebar } from '@/components/sidebar/StackSidebar';
 import { SidebarResizePane } from '@/components/sidebar/SidebarResizePane';
@@ -135,6 +136,12 @@ export default function EditorLayout() {
   const { isAdmin, can, permissions, permissionsStatus } = useAuth();
   const { status: trivy } = useTrivyStatus();
   const { runWithLog, panelState, logRows, healthGate } = useDeployFeedback();
+  // Every desktop view except Settings still reserves the card's height on the
+  // workspace: this scroll container is the page for ordinary views, and for a
+  // self-scrolling view such as Resources it shortens the page so its last
+  // rows end above the card. Settings is excluded because it reserves inside
+  // its own section scroll, which keeps the panel height SEN-1205 fixed.
+  const supportCardVisible = useSupportCardVisibleForLayout();
 
   // The last live output line captured for a stack while its deploy-feedback
   // session is still streaming, used to enrich a failure record's diagnostics.
@@ -1689,6 +1696,9 @@ export default function EditorLayout() {
         <div
           key={activeView}
           className="flex-1 overflow-y-auto p-6 max-md:p-4 animate-fade-up"
+          style={supportCardVisible && activeView !== 'settings'
+            ? { paddingBottom: 'calc(1.5rem + 17rem)' }
+            : undefined}
         >
           <ViewRouter
             activeView={activeView}

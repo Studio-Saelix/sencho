@@ -171,3 +171,44 @@ test('narrow settings keeps its height at 390 and reserves scroll room', async (
   expect(shownScrollHeight - hiddenScrollHeight).toBeGreaterThan(240);
   await expect(page.getByTestId('support-card-scroll-reserve')).toBeVisible();
 });
+
+test('resources keeps its last rows clear of the card at 1440', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  let state: SupportState = hiddenState();
+  await mockSupport(page, () => state);
+  await loginAs(page);
+
+  await page.getByRole('button', { name: /resources/i }).click();
+  const resources = page.getByTestId('resources-page');
+  await expect(resources).toBeVisible();
+
+  state = activeState();
+  await page.reload();
+  await page.getByRole('button', { name: /resources/i }).click();
+  const card = page.getByTestId('community-support-card');
+  await expect(card).toBeVisible();
+
+  const pageBox = await resources.boundingBox();
+  const cardBox = await card.boundingBox();
+  if (!pageBox || !cardBox) throw new Error('Resources page or support card has no box');
+
+  // The self-scrolling Resources page ends above the card, so its last row's
+  // Inspect and Scan controls cannot sit underneath it.
+  expect(pageBox.y + pageBox.height).toBeLessThanOrEqual(cardBox.y + 0.5);
+
+  const hit = await page.evaluate(
+    ({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-testid="community-support-card"]') !== null,
+    { x: pageBox.x + pageBox.width - 24, y: pageBox.y + pageBox.height - 12 },
+  );
+  expect(hit).toBe(false);
+
+  // The page still scrolls to its own bottom.
+  const scrolled = await resources.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+    return {
+      top: element.scrollTop,
+      max: element.scrollHeight - element.clientHeight,
+    };
+  });
+  expect(scrolled.top).toBeCloseTo(scrolled.max, 0);
+});
