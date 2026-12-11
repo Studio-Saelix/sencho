@@ -233,16 +233,19 @@ Check [GitHub Releases](https://github.com/studio-saelix/sencho/releases) for av
 
 ## Version policy
 
-Sencho has not reached 1.0 yet. Until then, a compatible change ships as the next patch of the current line, and a patch can carry a new feature. This is a deliberate departure from strict [Semantic Versioning](https://semver.org/), stated here so nothing about it is a surprise: a `0.N.x` release can add a screen, a setting, or an endpoint.
+Sencho has not reached 1.0 yet. Releases are driven by the change itself, not by a theme or a milestone. A compatible, user-facing feature proposes the next minor with the patch reset to zero. Fixes, performance and security improvements, and compatible maintenance with no feature propose the next patch. A candidate that mixes features and fixes takes the highest bump once. Internal-only changes (`docs:`, `chore:`, `ci:`, `test:`, `refactor:`) ship no release of their own.
+
+`MAJOR.MINOR.PATCH` are numeric components, not decimals. After `0.99.x` the next minor is `0.100.0`, then `0.101.0`, and they order that way in update checks and image tags.
 
 | Change | Version | Example |
 |--------|---------|---------|
-| Fixes, performance and security improvements, and compatible new features | Next patch | 0.N.3 → 0.N.4 |
-| An announced compatibility change that cannot ship as a patch | Next minor | 0.N.x → 0.(N+1).0 |
-| General availability | 1.0.0 | 0.N.x → 1.0.0 |
+| Compatible, user-facing feature | Next minor | 0.98.7 → 0.99.0 |
+| Fixes, performance and security improvements, compatible maintenance with no feature | Next patch | 0.98.7 → 0.98.8 |
+| An approved pre-1.0 compatibility change | Next minor, with compatibility and migration notes | 0.99.1 → 0.100.0 |
+| General availability | 1.0.0, by recorded founder decision | 0.100.x → 1.0.0 |
 
 <Note>
-  A release that changes compatibility says so in its release notes, with the upgrade and rollback steps. After 1.0, ordinary Semantic Versioning applies: new features arrive in minor releases, and breaking changes only in major releases.
+  A release that changes compatibility says so in its release notes, with the upgrade and rollback steps. Before 1.0 that is an approved minor rather than an automatic major; `1.0.0` is never produced by a commit alone. After 1.0, ordinary Semantic Versioning applies: new features arrive in minor releases, and breaking changes only in major releases.
 </Note>
 
 To receive features only when you choose, pin an exact version as described in [Pinning a specific version](#pinning-a-specific-version).

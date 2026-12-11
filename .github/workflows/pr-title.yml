@@ -6,13 +6,16 @@ name: PR Title
 # release notes. The local commit-msg hook does not cover this: it runs on the
 # PR branch and never on the squash that actually lands.
 #
-# The second job keeps the version line on a patch bump. release-please reads a
-# breaking marker or a Release-As override as a version transition, and that is a
-# maintainer decision: the job fails until the pull request carries the
-# version-transition-approved label. The release PR is checked against its
-# proposed manifest instead: below 1.0.0 a minor step needs the same approval, a
-# major step needs it at every version, and from 1.0.0 a feature release passes
-# without it.
+# The second job keeps a breaking change or an exact-version override behind an
+# approval. release-please reads a compatible `feat:` as the next minor before
+# 1.0, and a `fix:` as the next patch; those need no label. A breaking marker or
+# a Release-As override is a maintainer decision: the job fails until the pull
+# request carries the version-transition-approved label. The release PR is
+# checked against its proposed manifest and the commits since the base tag: a
+# feature-led minor passes, a patch passes, a downgrade fails, an exact-version
+# override needs the label, and a breaking change needs it as an approved minor
+# before 1.0. A major step, including 1.0.0, needs recorded founder approval and
+# the label at every version.
 #
 # Re-runs on `edited` so a title fixed after the push goes green without needing
 # a new commit, and on `labeled` and `unlabeled` so applying or removing the
@@ -55,10 +58,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # The base manifest and the commit range come from origin/main, which a
-      # checkout of the pull request does not guarantee on its own.
-      - name: Fetch the base branch
-        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      # The base manifest, the released tag and the commit range come from
+      # origin/main, which a checkout of the pull request does not guarantee on
+      # its own.
+      - name: Fetch the base branch and release tags
+        run: git fetch --tags origin +refs/heads/main:refs/remotes/origin/main
 
       # Commit text is free text, so it is written to a file and never spliced
       # into a command line.

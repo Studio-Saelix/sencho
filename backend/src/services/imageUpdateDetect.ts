@@ -91,8 +91,11 @@ export function computeSemverBump(currentTag: string, nextTag: string | null): S
     const current = parseSemverTag(currentTag);
     const next = parseSemverTag(nextTag);
     if (!current || !next) return 'unknown';
-    if (next.major > current.major) return 'major';
-    if (next.minor > current.minor) return 'minor';
+    // Compare the full numeric triple. A lower minor with a higher patch is a
+    // downgrade, not a patch update, so the patch digit is only consulted when
+    // major and minor are equal.
+    if (next.major !== current.major) return next.major > current.major ? 'major' : 'none';
+    if (next.minor !== current.minor) return next.minor > current.minor ? 'minor' : 'none';
     if (next.patch > current.patch) return 'patch';
     return 'none';
 }

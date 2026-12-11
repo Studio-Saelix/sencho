@@ -97,6 +97,12 @@ describe('computeSemverBump', () => {
     it('detects patch jump', () => {
         expect(computeSemverBump('1.2.3', '1.2.4')).toBe('patch');
     });
+    it('orders three-digit minor components numerically', () => {
+        expect(computeSemverBump('0.99.1', '0.100.0')).toBe('minor');
+        expect(computeSemverBump('0.100.0', '0.101.0')).toBe('minor');
+        expect(computeSemverBump('0.100.0', '0.100.1')).toBe('patch');
+        expect(computeSemverBump('0.101.0', '0.100.9')).toBe('none');
+    });
     it('returns patch when tags are identical (digest rebuild)', () => {
         expect(computeSemverBump('latest', 'latest')).toBe('patch');
     });

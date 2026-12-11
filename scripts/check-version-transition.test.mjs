@@ -13,9 +13,14 @@ import { readFileSync } from 'node:fs'
 
 import {
   checkVersionTransition,
+  compareVersions,
   findMarkers,
+  findReleaseAs,
+  hasBreakingChange,
   isReleasePr,
   manifestVersion,
+  nextVersion,
+  releaseBump,
   versionTransition,
 } from './check-version-transition.mjs'
 
@@ -44,6 +49,8 @@ function releasePr(overrides = {}) {
     headRef: RELEASE_BRANCH,
     baseManifest: { '.': '0.98.0' },
     headManifest: { '.': '0.98.1' },
+    candidateCommits: ['fix: correct a label'],
+    candidateCommitsRead: true,
     ...overrides,
   })
 }
@@ -272,6 +279,72 @@ describe('versionTransition', () => {
   })
 })
 
+describe('compareVersions', () => {
+  it('orders numeric components, not strings', () => {
+    assert.equal(compareVersions('0.100.0', '0.99.9'), 1)
+    assert.equal(compareVersions('0.99.0', '0.100.0'), -1)
+    assert.equal(compareVersions('0.101.0', '0.100.9'), 1)
+    assert.equal(compareVersions('1.0.0', '0.101.0'), 1)
+    assert.equal(compareVersions('0.98.7', '0.98.7'), 0)
+  })
+
+  it('orders a prerelease below its release', () => {
+    assert.equal(compareVersions('0.99.0', '0.99.0-rc.1'), 1)
+    assert.equal(compareVersions('0.99.0-rc.1', '0.99.0-rc.2'), -1)
+  })
+
+  it('returns null for an unreadable version', () => {
+    assert.equal(compareVersions('0.98.0', 'latest'), null)
+    assert.equal(compareVersions(null, '0.98.0'), null)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Candidate bump fixtures
+// ---------------------------------------------------------------------------
+
+const CANDIDATES = JSON.parse(
+  readFileSync(new URL('./fixtures/release-candidates.json', import.meta.url), 'utf8'),
+)
+
+describe('release candidate fixtures', () => {
+  for (const candidate of CANDIDATES) {
+    it(candidate.name, () => {
+      const preMajor = Number(candidate.base.split('.')[0]) === 0
+      assert.equal(releaseBump(candidate.commits, { preMajor }), candidate.bump)
+      assert.equal(nextVersion(candidate.base, candidate.bump), candidate.expected)
+    })
+  }
+
+  it('a mixed candidate takes the highest bump once', () => {
+    const commits = ['fix: one', 'security: two', 'feat: three', 'feat: four']
+    assert.equal(releaseBump(commits, { preMajor: true }), 'minor')
+    assert.equal(nextVersion('0.98.7', releaseBump(commits, { preMajor: true })), '0.99.0')
+  })
+
+  it('keeps numeric ordering across the three-digit minors', () => {
+    assert.equal(nextVersion('0.99.0', 'minor'), '0.100.0')
+    assert.equal(nextVersion('0.100.0', 'minor'), '0.101.0')
+    assert.equal(nextVersion('0.100.9', 'patch'), '0.100.10')
+  })
+})
+
+describe('candidate marker helpers', () => {
+  it('finds a breaking change in a commit or the generated notes', () => {
+    assert.equal(hasBreakingChange({ commits: ['feat!: replace the proxy'] }), true)
+    assert.equal(
+      hasBreakingChange({ commits: ['fix: one'], body: '### ⚠ BREAKING CHANGES\n\nThe field is gone.' }),
+      true,
+    )
+    assert.equal(hasBreakingChange({ commits: ['feat: add a row'], body: '## Release notes' }), false)
+  })
+
+  it('finds exact-version overrides in a commit', () => {
+    assert.deepEqual(findReleaseAs(['fix: one\n\nRelease-As: 0.99.0']), ['Release-As: 0.99.0'])
+    assert.deepEqual(findReleaseAs(['fix: one']), [])
+  })
+})
+
 // ---------------------------------------------------------------------------
 // checkVersionTransition: marker scanning
 // ---------------------------------------------------------------------------
@@ -363,35 +436,138 @@ describe('checkVersionTransition markers', () => {
 // ---------------------------------------------------------------------------
 
 describe('checkVersionTransition release PRs', () => {
-  it('passes a patch step', () => {
+  it('passes a natural patch step', () => {
     assert.equal(checkVersionTransition(releasePr()), null)
   })
 
-  it('ignores markers in the release PR body, which describes already-merged work', () => {
-    const body = 'BEGIN_COMMIT_OVERRIDE\nfeat!: replace the proxy\nEND_COMMIT_OVERRIDE'
-
-    assert.equal(checkVersionTransition(releasePr({ body })), null)
-  })
-
-  it('fails a minor step with no approval', () => {
-    const failure = checkVersionTransition(
-      releasePr({
-        title: 'chore(main): release 0.99.0',
-        headManifest: { '.': '0.99.0' },
-      }),
-    )
-
-    assert.match(failure, /0\.99\.0 from 0\.98\.0/)
-    assert.match(failure, /minor version transition/)
-    assert.match(failure, /version-transition-approved/)
-  })
-
-  it('passes a minor step with the approval label', () => {
+  it('does not depend on the pull request commit file for a release branch', () => {
     assert.equal(
       checkVersionTransition(
         releasePr({
           title: 'chore(main): release 0.99.0',
+          baseManifest: { '.': '0.98.7' },
           headManifest: { '.': '0.99.0' },
+          commits: [],
+          commitsRead: false,
+          candidateCommits: ['feat: add a settings row'],
+        }),
+      ),
+      null,
+    )
+  })
+
+  it('ignores release-note prose that is not a breaking heading', () => {
+    const body = 'BEGIN_COMMIT_OVERRIDE\nfeat: replace the proxy\nEND_COMMIT_OVERRIDE'
+
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 0.99.0',
+          baseManifest: { '.': '0.98.7' },
+          headManifest: { '.': '0.99.0' },
+          candidateCommits: ['feat: replace the proxy'],
+          body,
+        }),
+      ),
+      null,
+    )
+  })
+
+  it('passes a feature-driven minor with no approval', () => {
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 0.99.0',
+          baseManifest: { '.': '0.98.7' },
+          headManifest: { '.': '0.99.0' },
+          candidateCommits: ['feat: add a settings row'],
+        }),
+      ),
+      null,
+    )
+  })
+
+  it('passes a feature-driven minor after the two-digit line', () => {
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 0.100.0',
+          baseManifest: { '.': '0.99.1' },
+          headManifest: { '.': '0.100.0' },
+          candidateCommits: ['feat: add a fleet filter'],
+        }),
+      ),
+      null,
+    )
+  })
+
+  it('passes the next feature after a three-digit minor', () => {
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 0.101.0',
+          baseManifest: { '.': '0.100.1' },
+          headManifest: { '.': '0.101.0' },
+          candidateCommits: ['feat: add a recovery summary'],
+        }),
+      ),
+      null,
+    )
+  })
+
+  it('passes a mixed feature and fix with one minor', () => {
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 0.99.0',
+          baseManifest: { '.': '0.98.7' },
+          headManifest: { '.': '0.99.0' },
+          candidateCommits: ['fix: correct a label', 'feat: add a settings row'],
+        }),
+      ),
+      null,
+    )
+  })
+
+  it('fails a minor step that hides a fix-only candidate with no approval', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.99.0',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.99.0' },
+        candidateCommits: ['fix: correct a label'],
+      }),
+    )
+
+    assert.match(failure, /0\.99\.0 from 0\.98\.7/)
+    assert.match(failure, /minor version transition/)
+    assert.match(failure, /natural next version is 0\.98\.8/)
+    assert.match(failure, /version-transition-approved/)
+  })
+
+  it('fails a breaking-driven minor with no approval', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.99.0',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.99.0' },
+        candidateCommits: ['feat!: replace the proxy contract'],
+      }),
+    )
+
+    assert.match(failure, /breaking change/)
+    assert.match(failure, /approved\n?minor/)
+    assert.match(failure, /version-transition-approved/)
+  })
+
+  it('passes a breaking-driven minor with the approval label', () => {
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 0.99.0',
+          baseManifest: { '.': '0.98.7' },
+          headManifest: { '.': '0.99.0' },
+          candidateCommits: ['feat!: replace the proxy contract'],
           approved: true,
         }),
       ),
@@ -404,11 +580,27 @@ describe('checkVersionTransition release PRs', () => {
       releasePr({
         title: 'chore(main): release 1.0.0',
         headManifest: { '.': '1.0.0' },
+        candidateCommits: ['feat!: reach 1.0'],
+        approved: false,
       }),
     )
 
     assert.match(failure, /1\.0\.0 from 0\.98\.0/)
     assert.match(failure, /major version transition/)
+  })
+
+  it('passes a major step with recorded approval and the label', () => {
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 1.0.0',
+          headManifest: { '.': '1.0.0' },
+          candidateCommits: ['feat!: reach 1.0'],
+          approved: true,
+        }),
+      ),
+      null,
+    )
   })
 
   it('fails the step into 1.0 from the last minor with no approval', () => {
@@ -417,6 +609,7 @@ describe('checkVersionTransition release PRs', () => {
         title: 'chore(main): release 1.0.0',
         baseManifest: { '.': '0.99.0' },
         headManifest: { '.': '1.0.0' },
+        candidateCommits: ['feat!: reach 1.0'],
       }),
     )
 
@@ -431,6 +624,7 @@ describe('checkVersionTransition release PRs', () => {
           title: 'chore(main): release 1.1.0',
           baseManifest: { '.': '1.0.0' },
           headManifest: { '.': '1.1.0' },
+          candidateCommits: ['feat: add a settings row'],
         }),
       ),
       null,
@@ -443,6 +637,7 @@ describe('checkVersionTransition release PRs', () => {
         title: 'chore(main): release 2.0.0',
         baseManifest: { '.': '1.4.2' },
         headManifest: { '.': '2.0.0' },
+        candidateCommits: ['fix: remove the old field\n\nBREAKING CHANGE: the v1 field is gone'],
       }),
     )
 
@@ -458,6 +653,7 @@ describe('checkVersionTransition release PRs', () => {
           title: 'chore(main): release 2.0.0',
           baseManifest: { '.': '1.4.2' },
           headManifest: { '.': '2.0.0' },
+          candidateCommits: ['fix: remove the old field\n\nBREAKING CHANGE: the v1 field is gone'],
           approved: true,
         }),
       ),
@@ -465,17 +661,141 @@ describe('checkVersionTransition release PRs', () => {
     )
   })
 
-  it('still fails a pre-1.0 minor step after the patch line has moved', () => {
+  it('fails an exact-version override to a minor with no approval', () => {
     const failure = checkVersionTransition(
       releasePr({
-        title: 'chore(main): release 0.100.0',
-        baseManifest: { '.': '0.99.3' },
-        headManifest: { '.': '0.100.0' },
+        title: 'chore(main): release 0.99.0',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.99.0' },
+        candidateCommits: ['fix: correct a label\n\nRelease-As: 0.99.0'],
       }),
     )
 
-    assert.match(failure, /0\.100\.0 from 0\.99\.3/)
+    assert.match(failure, /natural next version is 0\.98\.8/)
+    assert.match(failure, /exact-version override or a release-note change/)
     assert.match(failure, /version-transition-approved/)
+  })
+
+  it('passes an exact-version override with the approval label', () => {
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          title: 'chore(main): release 0.99.0',
+          baseManifest: { '.': '0.98.7' },
+          headManifest: { '.': '0.99.0' },
+          candidateCommits: ['fix: correct a label\n\nRelease-As: 0.99.0'],
+          approved: true,
+        }),
+      ),
+      null,
+    )
+  })
+
+  it('fails a Release-As override that matches the natural patch', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.98.8',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.98.8' },
+        candidateCommits: ['fix: correct a label\n\nRelease-As: 0.98.8'],
+      }),
+    )
+
+    assert.match(failure, /explicit Release-As override/)
+    assert.match(failure, /version-transition-approved/)
+  })
+
+  it('fails a merged PR override that only adds a breaking note', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.99.0',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.99.0' },
+        candidateCommits: ['fix: correct a label'],
+        body: '### ⚠ BREAKING CHANGES\n\nThe old field is gone.',
+      }),
+    )
+
+    assert.match(failure, /breaking change/)
+    assert.match(failure, /version-transition-approved/)
+  })
+
+  it('fails a downgrade even with the approval label', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.98.6',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.98.6' },
+        candidateCommits: ['fix: correct a label'],
+        approved: true,
+      }),
+    )
+
+    assert.match(failure, /downgrade/)
+    assert.match(failure, /approval label cannot permit it/)
+  })
+
+  it('fails a numeric downgrade from three digits back to two', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.99.0',
+        baseManifest: { '.': '0.100.0' },
+        headManifest: { '.': '0.99.0' },
+        candidateCommits: ['feat: add a settings row'],
+      }),
+    )
+
+    assert.match(failure, /downgrade/)
+  })
+
+  it('fails a patch that hides a feature with no approval', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.98.8',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.98.8' },
+        candidateCommits: ['feat: add a settings row'],
+      }),
+    )
+
+    assert.match(failure, /natural next version is 0\.99\.0/)
+    assert.match(failure, /version-transition-approved/)
+  })
+
+  it('passes regeneration when a new feature joins a fix-only candidate', () => {
+    const base = {
+      title: 'chore(main): release 0.98.8',
+      baseManifest: { '.': '0.98.7' },
+      headManifest: { '.': '0.98.8' },
+      candidateCommits: ['fix: correct a label'],
+    }
+    assert.equal(checkVersionTransition(releasePr(base)), null)
+
+    assert.equal(
+      checkVersionTransition(
+        releasePr({
+          ...base,
+          title: 'chore(main): release 0.99.0',
+          headManifest: { '.': '0.99.0' },
+          candidateCommits: ['fix: correct a label', 'feat: add a settings row'],
+        }),
+      ),
+      null,
+    )
+
+    const failure = checkVersionTransition(
+      releasePr({
+        ...base,
+        title: 'chore(main): release 0.100.0',
+        headManifest: { '.': '0.100.0' },
+        candidateCommits: [
+          'fix: correct a label',
+          'feat: add a settings row',
+          'feat!: replace the proxy contract',
+        ],
+      }),
+    )
+    assert.match(failure, /breaking change/)
   })
 
   it('treats a pre-release base on the 0.x line as pre-1.0', () => {
@@ -484,6 +804,7 @@ describe('checkVersionTransition release PRs', () => {
         title: 'chore(main): release 1.0.0',
         baseManifest: { '.': '0.99.0-rc.1' },
         headManifest: { '.': '1.0.0' },
+        candidateCommits: ['feat!: reach 1.0'],
       }),
     )
 
@@ -498,10 +819,26 @@ describe('checkVersionTransition release PRs', () => {
           title: 'chore(main): release 1.1.0',
           baseManifest: { '.': '1.0.0-rc.1' },
           headManifest: { '.': '1.1.0' },
+          candidateCommits: ['feat: add a settings row'],
         }),
       ),
       null,
     )
+  })
+
+  it('fails closed when the candidate commits cannot be read', () => {
+    const failure = checkVersionTransition(
+      releasePr({
+        title: 'chore(main): release 0.99.0',
+        baseManifest: { '.': '0.98.7' },
+        headManifest: { '.': '0.99.0' },
+        candidateCommits: [],
+        candidateCommitsRead: false,
+      }),
+    )
+
+    assert.match(failure, /commits since the last release could not be read/)
+    assert.match(failure, /fails closed/)
   })
 
   it('fails closed when a manifest version cannot be parsed', () => {
@@ -551,5 +888,24 @@ describe('checkVersionTransition release PRs', () => {
 
     assert.match(failure, /version-transition-approved/)
     assert.match(failure, /title: feat!: replace the proxy/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Release configuration
+// ---------------------------------------------------------------------------
+
+describe('release-please configuration', () => {
+  const config = JSON.parse(
+    readFileSync(new URL('../release-please-config.json', import.meta.url), 'utf8'),
+  )
+  const root = config.packages['.']
+
+  it('turns feat into the next minor before 1.0', () => {
+    assert.equal(root['bump-patch-for-minor-pre-major'], false)
+  })
+
+  it('keeps a pre-1.0 breaking change on the minor line', () => {
+    assert.equal(root['bump-minor-pre-major'], true)
   })
 })

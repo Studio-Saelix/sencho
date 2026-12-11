@@ -135,7 +135,7 @@ Each release publishes two moving tags plus one immutable tag, so you can choose
 
 For production, pin to `X.Y.Z` or `X.Y` and verify the signature on every pull. For staging or development, `latest` is fine.
 
-Until 1.0, patch releases can also add features, so `X.Y` and `latest` can bring new behavior. Pin `X.Y.Z` to change versions only when you decide to.
+Features arrive in minor releases and the patch resets to zero; fixes arrive in patch releases. Version components are numeric, so `0.100` follows `0.99` and is not a decimal step. Before 1.0 a minor can still carry an approved compatibility change with migration notes, so `X.Y` and `latest` can bring new behavior. Pin `X.Y.Z` to change versions only when you decide to.
 
 ### Integration tag (post-merge, pre-release)
 
