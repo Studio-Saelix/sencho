@@ -51,6 +51,21 @@ describe('SystemSheet toolbar busy feedback', () => {
   });
 });
 
+describe('SystemSheet header targets', () => {
+  it('grows the toolbar action and close control to 44px on a phone', () => {
+    render(
+      <SystemSheet open onOpenChange={vi.fn()} crumb={['Stack', 'web']} name="web" secondaryActions={[{ label: 'Refresh', onClick: vi.fn() }]}>
+        body
+      </SystemSheet>,
+    );
+
+    expect(screen.getByRole('button', { name: 'Refresh' }).className).toContain('max-md:min-h-11');
+    const close = screen.getByRole('button', { name: 'Close' });
+    expect(close.className).toContain('max-md:min-h-11');
+    expect(close.className).toContain('max-md:min-w-11');
+  });
+});
+
 describe('SystemSheet breadcrumb', () => {
   it('wraps a long breadcrumb and keeps it clear of the ESC keycap instead of running under it', () => {
     render(

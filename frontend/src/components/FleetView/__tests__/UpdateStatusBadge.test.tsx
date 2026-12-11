@@ -47,4 +47,19 @@ describe('UpdateStatusBadge', () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
+
+  it('shows the failure cause inline with a visible Retry action', () => {
+    render(<UpdateStatusBadge status="failed" error="the image pull was refused" onRetry={vi.fn()} />);
+
+    expect(screen.getByText('the image pull was refused')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Retry update' })).toHaveTextContent('Retry');
+  });
+
+  it('gives the retry and dismiss controls a phone-sized target', () => {
+    render(<UpdateStatusBadge status="failed" error="pull error" onRetry={vi.fn()} onDismiss={vi.fn()} />);
+
+    expect(screen.getByRole('button', { name: 'Retry update' }).className).toContain('max-md:min-h-11');
+    expect(screen.getByRole('button', { name: 'Dismiss' }).className).toContain('max-md:h-11');
+    expect(screen.getByRole('button', { name: 'Dismiss' }).className).toContain('max-md:w-11');
+  });
 });

@@ -1,6 +1,6 @@
 import { RotateCcw, X, Loader2, Check } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
-import { CursorProvider, Cursor, CursorFollow, CursorContainer } from '@/components/animate-ui/primitives/animate/cursor';
+import { Button } from '@/components/ui/button';
 import type { NodeUpdateStatus } from './types';
 
 interface UpdateStatusBadgeProps {
@@ -26,43 +26,41 @@ export function UpdateStatusBadge({ status, error, onRetry, onDismiss, operation
     if (status === 'timeout' || status === 'failed') {
         const label = status === 'timeout' ? 'Timed out' : 'Failed';
         return (
-            <CursorProvider>
-                <CursorContainer className="flex items-center gap-1">
+            <div className="flex min-w-0 flex-col items-start gap-1">
+                <div className="flex flex-wrap items-center gap-1.5">
                     <Badge variant="destructive" size="compact">{label}</Badge>
                     {onRetry && (
-                        <button
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
                             onClick={(e) => { e.stopPropagation(); onRetry(); }}
-                            className="h-5 w-5 flex items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                            className="h-5 gap-1 px-1.5 text-[10px] max-md:min-h-11 max-md:px-2.5"
                             title={isReapply ? 'Retry reapply' : 'Retry update'}
                             aria-label={isReapply ? 'Retry reapply' : 'Retry update'}
                         >
                             <RotateCcw className="w-3 h-3" strokeWidth={1.5} />
-                        </button>
+                            Retry
+                        </Button>
                     )}
                     {onDismiss && (
                         <button
+                            type="button"
                             onClick={(e) => { e.stopPropagation(); onDismiss(); }}
-                            className="h-5 w-5 flex items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                            className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground max-md:h-11 max-md:w-11"
                             title="Dismiss"
                             aria-label="Dismiss"
                         >
                             <X className="w-3 h-3" strokeWidth={1.5} />
                         </button>
                     )}
-                    {error && (
-                        <>
-                            <Cursor>
-                                <div className="h-2 w-2 rounded-full bg-destructive/60" />
-                            </Cursor>
-                            <CursorFollow side="bottom" sideOffset={8} align="end">
-                                <div className="bg-popover/95 backdrop-blur-[10px] backdrop-saturate-[1.15] border border-card-border shadow-md rounded-lg px-3 py-2 max-w-xs" data-sn-glass="panel">
-                                    <p className="font-mono tabular-nums text-xs text-stat-subtitle">{error}</p>
-                                </div>
-                            </CursorFollow>
-                        </>
-                    )}
-                </CursorContainer>
-            </CursorProvider>
+                </div>
+                {error && (
+                    <p className="max-w-[32ch] break-words text-[11px] leading-tight text-destructive">
+                        {error}
+                    </p>
+                )}
+            </div>
         );
     }
     return null;

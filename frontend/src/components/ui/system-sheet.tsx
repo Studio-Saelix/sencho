@@ -221,7 +221,7 @@ function CloseSlot({ onDismiss }: { onDismiss: () => void }) {
         type="button"
         onClick={onDismiss}
         aria-label="Close"
-        className="inline-flex items-center justify-center h-6 w-6 rounded-sm text-stat-subtitle hover:text-stat-value hover:bg-glass-highlight transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+        className="inline-flex items-center justify-center h-6 w-6 rounded-sm text-stat-subtitle hover:text-stat-value hover:bg-glass-highlight transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50 max-md:min-h-11 max-md:min-w-11"
       >
         <X className="h-4 w-4" strokeWidth={1.5} />
       </button>
@@ -269,7 +269,7 @@ function ToolbarActionButton({ action, variant, className }: {
       onClick={action.onClick}
       disabled={action.disabled || pending}
       aria-busy={pending || undefined}
-      className={cn('gap-1.5', className)}
+      className={cn('gap-1.5 max-md:min-h-11', className)}
     >
       {Icon && <Icon className={cn('h-3.5 w-3.5', showBusy && 'animate-spin')} strokeWidth={1.5} />}
       {action.label}
