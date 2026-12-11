@@ -119,7 +119,75 @@ describe('PilotReenrollmentSheet', () => {
         expect(JSON.parse(String((post![1] as RequestInit).body))).toEqual({ nodeIds: [2], confirm: true });
         expect(screen.getByRole('button', { name: /export csv/i })).toBeInTheDocument();
         expect(screen.getByText(/secrets for 1 node/i)).toBeInTheDocument();
-        await waitFor(() => expect(screen.getByRole('button', { name: 'Re-enroll selected' })).toHaveFocus());
+        // Nothing is selected once every result is generated, so the commit action
+        // is unavailable and focus returns to the toolbar's other action.
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh' })).toHaveFocus());
+    });
+
+    it('renders in the system sheet with the Fleet crumb, toolbar actions and a freshness footer', async () => {
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('legacy-edge');
+        const nav = screen.getByRole('navigation', { name: 'Sheet location' });
+        expect(nav).toHaveTextContent('Fleet');
+        expect(nav).toHaveTextContent('Pilot credentials');
+        expect(screen.getByRole('button', { name: 'Re-enroll selected' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: 'Refresh' })).toBeInTheDocument();
+        expect(screen.getByRole('checkbox', { name: 'Select all Pilot nodes' })).toBeInTheDocument();
+        expect(screen.getByRole('status')).toHaveTextContent(/last read/i);
+        expect(screen.getAllByText('Pilot credentials').length).toBeGreaterThan(0);
+    });
+
+    it('names the row actions Migrate credential and Re-enroll', async () => {
+        const user = userEvent.setup();
+        mockedFetch.mockImplementation((url: string) => {
+            if (url === '/nodes/pilot/credentials') {
+                return Promise.resolve(jsonResponse(200, [
+                    rows[0],
+                    {
+                        nodeId: 6, name: 'broken-edge', type: 'remote', mode: 'pilot_agent', status: 'offline',
+                        credential: reading({
+                            state: 'failed', generationPrefix: 'dead0000',
+                            lastFailure: { reason: 'token_expired', at: Date.now() - 60_000 },
+                        }),
+                    },
+                ]));
+            }
+            return Promise.resolve(jsonResponse(404, {}));
+        });
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('broken-edge');
+
+        const migrate = screen.getByRole('button', { name: 'Migrate credential' });
+        const reenroll = screen.getByRole('button', { name: 'Re-enroll' });
+
+        // Re-enroll on a failed row goes straight to the confirmation for that node.
+        await user.click(reenroll);
+        const dialog = screen.getByRole('alertdialog', { name: 'Confirm bulk re-enrollment' });
+        expect(within(dialog).getByRole('listitem')).toHaveTextContent('broken-edge');
+        await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+        await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+
+        // The legacy row opens the migration dialog from the same verb that commits it.
+        await user.click(migrate);
+        const migrationDialog = await screen.findByRole('dialog', { name: /assisted legacy credential migration/i });
+        expect(within(migrationDialog).getByRole('button', { name: /migrate credential/i })).toBeInTheDocument();
+    });
+
+    it('offers Re-enroll directly on a row whose migration failed instead of a generic Open', async () => {
+        const user = userEvent.setup();
+        mockedFetch.mockResolvedValue(jsonResponse(200, [
+            {
+                ...rows[0],
+                migration: { state: 'failed', expiresAt: null, failureReason: 'source_changed', armBlockedReason: null },
+            },
+        ]));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('legacy-edge');
+        expect(screen.getByText(/migration cannot be retried/i)).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Open' })).not.toBeInTheDocument();
+        await user.click(screen.getByRole('button', { name: 'Re-enroll' }));
+        const dialog = screen.getByRole('alertdialog', { name: 'Confirm bulk re-enrollment' });
+        expect(within(dialog).getByRole('listitem')).toHaveTextContent('legacy-edge');
     });
 
     it('drops the one-time tokens when the sheet is closed', async () => {
@@ -142,7 +210,7 @@ describe('PilotReenrollmentSheet', () => {
         const onOpenChange = vi.fn();
         render(<PilotReenrollmentSheet open onOpenChange={onOpenChange} />);
         await screen.findByText('waiting-edge');
-        await user.click(screen.getByRole('button', { name: 'Select all Pilots' }));
+        await user.click(screen.getByRole('checkbox', { name: 'Select all Pilot nodes' }));
         const trigger = screen.getByRole('button', { name: 'Re-enroll selected' });
         await user.click(trigger);
 

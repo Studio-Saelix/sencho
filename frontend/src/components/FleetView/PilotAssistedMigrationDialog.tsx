@@ -1,18 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Clock3, Loader2, Radio, ShieldAlert, ShieldOff } from 'lucide-react';
-import {
-    Dialog,
-    DialogContent,
-    DialogDescription,
-    DialogFooter,
-    DialogHeader,
-    DialogTitle,
-} from '@/components/ui/dialog';
+import { AlertTriangle, KeyRound, Loader2, ShieldAlert, ShieldOff } from 'lucide-react';
+import { Modal, ModalBody, ModalFooter, ModalHeader } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Disclosure } from '@/components/ui/disclosure';
+import { Label } from '@/components/ui/label';
+import { SegmentedControl } from '@/components/ui/segmented-control';
+import { StatusPath, type StatusPathStage } from '@/components/ui/status-path';
 import { apiFetch } from '@/lib/api';
+import type { StatusTone } from '@/lib/statusTone';
 import { toast } from '@/components/ui/toast-store';
+
+const PHONE_TARGET_CLASS = 'max-md:min-h-11';
+const BRAND_CTA_CLASS = 'bg-brand text-brand-foreground shadow-btn-glow hover:bg-brand/90';
+const TEXTAREA_CLASS = 'flex min-h-[88px] w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50';
+const DEFAULT_WINDOW_MINUTES = 3;
+const WINDOW_OPTIONS = [
+    { value: '2', label: '2 min' },
+    { value: '3', label: '3 min' },
+    { value: '5', label: '5 min' },
+    { value: '10', label: '10 min' },
+];
 
 type MigrationState = 'not_started' | 'armed' | 'accepted' | 'verified' | 'failed';
 
@@ -65,14 +73,6 @@ interface MigrationStatusResponse {
     migration: MigrationReading;
 }
 
-const STATE_LABEL: Record<MigrationState, string> = {
-    not_started: 'Not started',
-    armed: 'Armed',
-    accepted: 'Legacy credential accepted',
-    verified: 'New credential verified by reconnect',
-    failed: 'Failed',
-};
-
 const FAILURE_TEXT: Record<string, string> = {
     expired: 'The migration window expired before this node connected. Generate a new enrollment token in Fleet → Pilot credentials, deliver it through your trusted channel, and redeploy the agent.',
     timeout: 'The node received a new credential but did not reconnect before the window closed. Re-enroll this node with a fresh token delivered through your trusted channel.',
@@ -113,6 +113,10 @@ interface PilotAssistedMigrationDialogProps {
  * whoever presents the old one first; a copied credential can win, and the real
  * agent can be locked out. "Verified" is reserved for the new credential being
  * exercised on a reconnect, never for an operator assertion or a sent message.
+ *
+ * One Answer states what is true now; the stage row carries connectivity and
+ * the credential, and attestation, fingerprints and the event table sit behind
+ * the closed Evidence disclosure.
  */
 export function PilotAssistedMigrationDialog({
     open,
@@ -130,7 +134,7 @@ export function PilotAssistedMigrationDialog({
     const [hostNotCompromised, setHostNotCompromised] = useState(false);
     const [recoveryPath, setRecoveryPath] = useState(false);
     const [dataDirWritable, setDataDirWritable] = useState(false);
-    const [windowMinutes, setWindowMinutes] = useState(3);
+    const [windowMinutes, setWindowMinutes] = useState(DEFAULT_WINDOW_MINUTES);
     const [now, setNow] = useState(() => Date.now());
     const loadSeq = useRef(0);
     const observedState = status?.migration.state;
@@ -172,7 +176,9 @@ export function PilotAssistedMigrationDialog({
         return () => clearInterval(tick);
     }, [open, status?.migration.state, load]);
 
-    const state = status?.migration.state ?? 'not_started';
+    const migration = status?.migration;
+    const state = migration?.state ?? 'not_started';
+    const credentialVerified = state === 'verified';
     const canSubmit = useMemo(
         () => hostNotCompromised && recoveryPath && dataDirWritable && attestation.trim().length >= 10 && !submitting,
         [hostNotCompromised, recoveryPath, dataDirWritable, attestation, submitting],
@@ -207,25 +213,166 @@ export function PilotAssistedMigrationDialog({
         }
     };
 
-    const credentialVerified = state === 'verified';
+    const reenrollAction = nodeId != null && (
+        <Button
+            variant="outline"
+            size="sm"
+            className={PHONE_TARGET_CLASS}
+            onClick={() => onRouteToWorkflowB(nodeId)}
+        >
+            Re-enroll this node
+        </Button>
+    );
+
+    const answer = (() => {
+        switch (state) {
+            case 'armed':
+                return {
+                    tone: 'warning' as StatusTone,
+                    status: state,
+                    title: 'Armed',
+                    line: 'Waiting for this node to present its legacy credential. The first one to present it receives the new credential; a second legacy handshake is refused.',
+                    detail: migration?.expiresAt
+                        ? `Expires ${new Date(migration.expiresAt).toLocaleTimeString()} · ${remainingLabel(migration.expiresAt, now)}`
+                        : null,
+                };
+            case 'accepted':
+                return {
+                    tone: 'brand' as StatusTone,
+                    status: state,
+                    title: 'Legacy credential accepted',
+                    line: 'The legacy credential was accepted and the new credential was sent. Sending it is not success: the node must reconnect with the new audience and generation before this reads verified.',
+                    detail: migration?.acceptedPeer
+                        ? `Accepted peer ${migration.acceptedPeer}${migration.acceptedAgentVersion ? ` · agent ${migration.acceptedAgentVersion}` : ''}`
+                        : null,
+                };
+            case 'verified':
+                return {
+                    tone: 'success' as StatusTone,
+                    status: state,
+                    title: 'Verified',
+                    line: 'The new credential was exercised on a reconnect. This window is complete and will not arm again.',
+                    detail: migration?.verifiedPeer
+                        ? `Peer ${migration.verifiedPeer}${migration.verifiedAgentVersion ? ` · agent ${migration.verifiedAgentVersion}` : ''}`
+                        : null,
+                };
+            case 'failed':
+                return {
+                    tone: 'destructive' as StatusTone,
+                    status: state,
+                    title: 'Failed',
+                    line: FAILURE_TEXT[migration?.failureReason ?? ''] ?? 'This migration failed and cannot re-arm.',
+                    detail: null,
+                    action: reenrollAction,
+                };
+            case 'not_started':
+            default:
+                return {
+                    tone: 'neutral' as StatusTone,
+                    status: 'not_started',
+                    title: 'Not started',
+                    line: 'No migration window is open for this node yet. Attest below, then start the migration.',
+                    detail: null,
+                };
+        }
+    })();
+
+    const stages: StatusPathStage[] = [
+        {
+            id: 'connectivity',
+            label: 'connectivity',
+            tone: status?.connectivity === 'online' ? 'success' : 'neutral',
+            word: status?.connectivity === 'online' ? 'online' : 'offline',
+            status: status?.connectivity ?? 'unknown',
+        },
+        {
+            id: 'credential',
+            label: 'credential',
+            tone: credentialVerified ? 'success' : 'warning',
+            word: credentialVerified ? 'verified' : 'unverified',
+            status: credentialVerified ? 'verified' : 'unverified',
+            line: credentialVerified ? undefined : 'An operator assertion is not identity verification.',
+        },
+    ];
+
+    const hasEvidence = Boolean(migration?.attestation)
+        || Boolean(migration?.legacyFingerprintPrefix)
+        || (migration?.events.length ?? 0) > 0;
+
+    const evidence = (
+        <div className="space-y-3">
+            {migration?.attestation && (
+                <div className="rounded-md border border-card-border bg-card/40 p-3 text-sm">
+                    <div className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">
+                        Attestation recorded by {migration.authorizedBy ?? 'an operator'}
+                    </div>
+                    <p className="mt-1 whitespace-pre-wrap break-words">{migration.attestation}</p>
+                </div>
+            )}
+            {(migration?.legacyFingerprintPrefix || migration?.newGenerationPrefix) && (
+                <p className="font-mono text-xs text-stat-subtitle">
+                    {migration.legacyFingerprintPrefix ? `Legacy fingerprint ${migration.legacyFingerprintPrefix}…` : ''}
+                    {migration.newGenerationPrefix ? `${migration.legacyFingerprintPrefix ? ' · ' : ''}new generation ${migration.newGenerationPrefix}…` : ''}
+                </p>
+            )}
+            {(migration?.events.length ?? 0) > 0 && (
+                <div className="rounded-md border overflow-x-auto">
+                    <table className="w-full text-xs">
+                        <thead>
+                            <tr className="border-b text-left text-muted-foreground">
+                                <th className="p-2">Time</th>
+                                <th className="p-2">Step</th>
+                                <th className="p-2">Actor</th>
+                                <th className="p-2">Peer / agent</th>
+                                <th className="p-2">Evidence</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {migration!.events.map((event, index) => (
+                                <tr key={`${event.at}-${event.action}-${index}`} className="border-b last:border-0">
+                                    <td className="p-2 whitespace-nowrap">{new Date(event.at).toLocaleTimeString()}</td>
+                                    <td className="p-2">{ACTION_LABEL[event.action]}</td>
+                                    <td className="p-2">{event.actor}</td>
+                                    <td className="p-2">
+                                        {event.peerAddress ?? '—'}
+                                        {event.agentVersion ? ` · ${event.agentVersion}` : ''}
+                                    </td>
+                                    <td className="p-2">
+                                        {event.generationPrefix ? <span className="font-mono">{event.generationPrefix}… </span> : null}
+                                        {event.legacyFingerprintPrefix ? <span className="font-mono">{event.legacyFingerprintPrefix}… </span> : null}
+                                        {event.detail ?? ''}
+                                    </td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+        </div>
+    );
+
+    const close = () => onOpenChange(false);
 
     return (
-        <Dialog open={open} onOpenChange={onOpenChange}>
-            <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
-                <DialogHeader>
-                    <DialogTitle className="flex items-center gap-2">
-                        <ShieldAlert className="w-5 h-5" strokeWidth={1.5} />
+        <Modal open={open} onOpenChange={onOpenChange} size="xl">
+            <ModalHeader
+                kicker="Fleet · Pilot credentials"
+                title={(
+                    <span className="flex items-center gap-2">
+                        <ShieldAlert className="h-5 w-5 shrink-0" strokeWidth={1.5} aria-hidden />
                         Assisted legacy credential migration
-                    </DialogTitle>
-                    <DialogDescription>
-                        {nodeName} is being moved from a legacy Pilot credential. This is a risk acceptance, not a mitigation.
-                    </DialogDescription>
-                </DialogHeader>
-
+                    </span>
+                )}
+                description={`${nodeName} legacy Pilot credential migration.`}
+            />
+            <ModalBody>
                 <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">
                     <div className="flex items-start gap-2">
                         <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-warning" strokeWidth={1.5} />
                         <div className="space-y-1">
+                            <p>
+                                {nodeName} is being moved from a legacy Pilot credential. This is a risk acceptance, not a mitigation.
+                            </p>
                             <p>The new credential goes to whichever agent presents the old credential first.</p>
                             <p>A copied credential can win, and the real agent can then be locked out.</p>
                             <p>A failed reconnect means manual recovery.</p>
@@ -241,64 +388,39 @@ export function PilotAssistedMigrationDialog({
                     </div>
                 )}
 
-                <div className="grid gap-3 sm:grid-cols-3">
-                    <div className="rounded-lg border p-3">
-                        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <Radio className="w-3.5 h-3.5" strokeWidth={1.5} /> Connectivity
-                        </div>
-                        <div className="mt-1 text-sm font-medium">
-                            {status?.connectivity === 'online' ? 'Online' : 'Offline'}
-                        </div>
-                    </div>
-                    <div className="rounded-lg border p-3">
-                        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <Clock3 className="w-3.5 h-3.5" strokeWidth={1.5} /> Credential accepted
-                        </div>
-                        <div className="mt-1 text-sm font-medium">{STATE_LABEL[state]}</div>
-                        {state === 'armed' && status?.migration.expiresAt && (
-                            <div className="text-xs text-muted-foreground">
-                                Expires {new Date(status.migration.expiresAt).toLocaleTimeString()} · {remainingLabel(status.migration.expiresAt, now)}
-                            </div>
-                        )}
-                    </div>
-                    <div className="rounded-lg border p-3">
-                        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            {credentialVerified
-                                ? <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.5} />
-                                : <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.5} />}
-                            Credential
-                        </div>
-                        <div className="mt-1 text-sm font-medium">
-                            {credentialVerified ? 'Credential verified by reconnect' : 'Unverified'}
-                        </div>
-                        <div className="text-xs text-muted-foreground">
-                            {credentialVerified
-                                ? 'The new credential was exercised on a reconnect.'
-                                : 'An operator assertion is not identity verification.'}
-                        </div>
-                    </div>
-                </div>
+                <StatusPath
+                    answer={{ ...answer, 'data-testid': 'pilot-migration-answer' }}
+                    stages={stages}
+                    proof={hasEvidence ? { label: 'Evidence', children: evidence } : undefined}
+                    data-testid="pilot-migration-status"
+                />
 
-                {status?.migration.attestation && (
-                    <div className="rounded-lg border p-3 text-sm">
-                        <div className="text-xs text-muted-foreground">Attestation recorded by {status.migration.authorizedBy ?? 'an operator'}</div>
-                        <p className="mt-1 whitespace-pre-wrap break-words">{status.migration.attestation}</p>
-                        {status.migration.legacyFingerprintPrefix && (
-                            <p className="mt-1 text-xs text-muted-foreground font-mono">
-                                Legacy fingerprint {status.migration.legacyFingerprintPrefix}…
-                                {status.migration.newGenerationPrefix ? ` · new generation ${status.migration.newGenerationPrefix}…` : ''}
-                            </p>
-                        )}
-                    </div>
+                {state === 'failed' && migration?.raceSignal && (
+                    <p className="text-sm text-destructive">
+                        A replacement event was recorded between acceptance and verification. Treat this as a race signal.
+                    </p>
+                )}
+
+                {state === 'failed' && migration?.lateVerifiedAt && (
+                    <p className="text-xs text-muted-foreground">
+                        The new credential was exercised on a reconnect after the window closed; the migration record
+                        remains failed.
+                        {migration.lateVerifiedPeer ? ` Peer ${migration.lateVerifiedPeer}.` : ''}
+                        {migration.lateVerifiedAgentVersion ? ` Agent ${migration.lateVerifiedAgentVersion}.` : ''}
+                    </p>
                 )}
 
                 {state === 'not_started' && (
-                    <div className="rounded-lg border p-4 space-y-3">
-                        <p className="text-sm font-medium">Attest before arming</p>
+                    <div className="space-y-4">
+                        <div className="flex items-center gap-1.5 text-sm font-medium">
+                            <ShieldOff className="h-4 w-4 text-warning" strokeWidth={1.5} aria-hidden />
+                            Attest before arming
+                        </div>
                         <label className="flex items-start gap-2 text-sm">
                             <Checkbox
                                 checked={hostNotCompromised}
                                 onCheckedChange={(value) => setHostNotCompromised(value === true)}
+                                className="max-md:h-11 max-md:w-11"
                                 aria-label="Host evidence attestation"
                             />
                             <span>I have out-of-band evidence that this host is not compromised.</span>
@@ -307,6 +429,7 @@ export function PilotAssistedMigrationDialog({
                             <Checkbox
                                 checked={recoveryPath}
                                 onCheckedChange={(value) => setRecoveryPath(value === true)}
+                                className="max-md:h-11 max-md:w-11"
                                 aria-label="Recovery path attestation"
                             />
                             <span>I can access this host through a trusted channel and redeploy its Pilot agent with a fresh enrollment token if migration fails.</span>
@@ -315,95 +438,48 @@ export function PilotAssistedMigrationDialog({
                             <Checkbox
                                 checked={dataDirWritable}
                                 onCheckedChange={(value) => setDataDirWritable(value === true)}
+                                className="max-md:h-11 max-md:w-11"
                                 aria-label="Data directory writable attestation"
                             />
                             <span>The agent data directory is writable. A restart with an unwritten token locks the node out.</span>
                         </label>
-                        <div className="space-y-1">
-                            <label htmlFor="pilot-migration-attestation" className="text-sm font-medium">
-                                Attestation for this node
-                            </label>
+                        <div className="space-y-2">
+                            <Label htmlFor="pilot-migration-attestation">Attestation for this node</Label>
                             <textarea
                                 id="pilot-migration-attestation"
-                                className="w-full min-h-20 rounded-md border border-input bg-transparent px-3 py-2 text-sm"
+                                className={TEXTAREA_CLASS}
                                 value={attestation}
                                 onChange={(event) => setAttestation(event.target.value)}
                                 placeholder="What out-of-band evidence did you check, and how would you recover this node?"
                             />
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                            <label htmlFor="pilot-migration-window" className="text-sm">Window</label>
-                            <select
-                                id="pilot-migration-window"
-                                className="h-9 rounded-md border border-input bg-transparent px-2 text-sm"
-                                value={windowMinutes}
-                                onChange={(event) => setWindowMinutes(Number(event.target.value))}
-                            >
-                                <option value={2}>2 minutes</option>
-                                <option value={3}>3 minutes</option>
-                                <option value={5}>5 minutes</option>
-                                <option value={10}>10 minutes (maximum)</option>
-                            </select>
-                            <span className="text-xs text-muted-foreground">
-                                One node at a time. There is no bulk action and no automatic path.
-                            </span>
-                        </div>
-                        {status?.migration.armBlockedReason && (
-                            <p className="text-sm text-destructive">{status.migration.armBlockedReason}</p>
+                        <Disclosure
+                            label="Advanced configuration"
+                            variant="row"
+                            meta={windowMinutes !== DEFAULT_WINDOW_MINUTES ? `${windowMinutes} min window` : undefined}
+                            data-testid="pilot-migration-advanced"
+                            contentTestId="pilot-migration-advanced-content"
+                        >
+                            <div className="space-y-2">
+                                <Label id="pilot-migration-window-label">Migration window</Label>
+                                <SegmentedControl
+                                    value={String(windowMinutes)}
+                                    options={WINDOW_OPTIONS}
+                                    onChange={(value) => setWindowMinutes(Number(value))}
+                                    ariaLabel="Migration window"
+                                    className="max-md:[&>button]:min-h-11"
+                                />
+                                <p className="text-xs text-muted-foreground">
+                                    The window starts when the migration is armed and closes automatically. Three minutes is the default.
+                                </p>
+                            </div>
+                        </Disclosure>
+                        {migration?.armBlockedReason && (
+                            <p className="text-sm text-destructive">{migration.armBlockedReason}</p>
                         )}
-                        <div className="flex justify-end">
-                            <Button
-                                size="sm"
-                                disabled={!canSubmit || !status?.migration.canArm}
-                                onClick={() => { void arm(); }}
-                            >
-                                {submitting ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : null}
-                                Arm this node
-                            </Button>
-                        </div>
-                    </div>
-                )}
-
-                {state === 'armed' && (
-                    <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">
-                        Waiting for this node to present its legacy credential. The first one to present it receives the new
-                        credential; a second legacy handshake is refused.
-                    </div>
-                )}
-
-                {state === 'accepted' && (
-                    <div className="rounded-lg border p-3 text-sm">
-                        The legacy credential was accepted and the new credential was sent. Sending it is not success: the node
-                        must reconnect with the new audience and generation before this reads verified.
-                    </div>
-                )}
-
-                {state === 'verified' && (
-                    <div className="rounded-lg border border-success/40 bg-success/5 p-3 text-sm">
-                        The node reconnected with the new credential. This window is complete and will not arm again.
-                    </div>
-                )}
-
-                {state === 'failed' && (
-                    <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 space-y-2 text-sm">
-                        <Badge variant="destructive" size="compact">Failed</Badge>
-                        <p>{FAILURE_TEXT[status?.migration.failureReason ?? ''] ?? 'This migration failed and cannot re-arm.'}</p>
-                        {status?.migration.raceSignal && (
-                            <p className="text-destructive">
-                                A replacement event was recorded between acceptance and verification. Treat this as a race signal.
-                            </p>
-                        )}
-                        {status?.migration.lateVerifiedAt && (
-                            <p className="text-xs text-muted-foreground">
-                                The new credential was exercised on a reconnect after the window closed; the migration record
-                                remains failed.
-                                {status.migration.lateVerifiedPeer ? ` Peer ${status.migration.lateVerifiedPeer}.` : ''}
-                                {status.migration.lateVerifiedAgentVersion ? ` Agent ${status.migration.lateVerifiedAgentVersion}.` : ''}
-                            </p>
-                        )}
-                        <Button variant="outline" size="sm" onClick={() => nodeId != null && onRouteToWorkflowB(nodeId)}>
-                            Re-enroll this node
-                        </Button>
+                        <p className="text-xs text-muted-foreground">
+                            One node at a time. There is no bulk action and no automatic path.
+                        </p>
                     </div>
                 )}
 
@@ -412,45 +488,31 @@ export function PilotAssistedMigrationDialog({
                         <Loader2 className="w-4 h-4 animate-spin" /> Reading migration state…
                     </div>
                 )}
-
-                {status && status.migration.events.length > 0 && (
-                    <div className="rounded-md border overflow-x-auto">
-                        <table className="w-full text-xs">
-                            <thead>
-                                <tr className="border-b text-left text-muted-foreground">
-                                    <th className="p-2">Time</th>
-                                    <th className="p-2">Step</th>
-                                    <th className="p-2">Actor</th>
-                                    <th className="p-2">Peer / agent</th>
-                                    <th className="p-2">Evidence</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {status.migration.events.map((event, index) => (
-                                    <tr key={`${event.at}-${event.action}-${index}`} className="border-b last:border-0">
-                                        <td className="p-2 whitespace-nowrap">{new Date(event.at).toLocaleTimeString()}</td>
-                                        <td className="p-2">{ACTION_LABEL[event.action]}</td>
-                                        <td className="p-2">{event.actor}</td>
-                                        <td className="p-2">
-                                            {event.peerAddress ?? '—'}
-                                            {event.agentVersion ? ` · ${event.agentVersion}` : ''}
-                                        </td>
-                                        <td className="p-2">
-                                            {event.generationPrefix ? <span className="font-mono">{event.generationPrefix}… </span> : null}
-                                            {event.legacyFingerprintPrefix ? <span className="font-mono">{event.legacyFingerprintPrefix}… </span> : null}
-                                            {event.detail ?? ''}
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
+            </ModalBody>
+            <ModalFooter
+                hint={state === 'not_started' ? 'ONE NODE AT A TIME' : undefined}
+                hintAccent={state === 'not_started' ? `${windowMinutes} min window` : undefined}
+                secondary={state === 'not_started' ? (
+                    <Button variant="outline" size="sm" className={PHONE_TARGET_CLASS} onClick={close}>
+                        Cancel
+                    </Button>
+                ) : undefined}
+                primary={state === 'not_started' ? (
+                    <Button
+                        size="sm"
+                        className={`${BRAND_CTA_CLASS} ${PHONE_TARGET_CLASS}`}
+                        disabled={!canSubmit || !migration?.canArm}
+                        onClick={() => { void arm(); }}
+                    >
+                        {submitting ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />}
+                        Migrate credential
+                    </Button>
+                ) : (
+                    <Button variant="outline" size="sm" className={PHONE_TARGET_CLASS} onClick={close}>
+                        Close
+                    </Button>
                 )}
-
-                <DialogFooter>
-                    <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>Close</Button>
-                </DialogFooter>
-            </DialogContent>
-        </Dialog>
+            />
+        </Modal>
     );
 }

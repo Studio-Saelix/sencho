@@ -341,7 +341,7 @@ export function RecoverySection() {
                 >
                     <SettingsSecondaryButton onClick={openRotate}>
                         <AlertTriangle className="h-4 w-4" />
-                        Rotate secret
+                        Rotate signing secret
                     </SettingsSecondaryButton>
                 </SettingsField>
             </SettingsSection>
