@@ -1,0 +1,79 @@
+[
+  {
+    "name": "fix-only after 0.98.7",
+    "base": "0.98.7",
+    "commits": ["fix: correct a settings label"],
+    "bump": "patch",
+    "expected": "0.98.8"
+  },
+  {
+    "name": "feature-bearing after 0.98.7",
+    "base": "0.98.7",
+    "commits": ["feat: add a settings row"],
+    "bump": "minor",
+    "expected": "0.99.0"
+  },
+  {
+    "name": "fix-only after 0.99.0",
+    "base": "0.99.0",
+    "commits": ["fix: retry a registry probe"],
+    "bump": "patch",
+    "expected": "0.99.1"
+  },
+  {
+    "name": "feature-bearing after 0.99.1",
+    "base": "0.99.1",
+    "commits": ["feat: add a fleet filter"],
+    "bump": "minor",
+    "expected": "0.100.0"
+  },
+  {
+    "name": "fix-only after 0.100.0",
+    "base": "0.100.0",
+    "commits": ["perf: batch a settings read"],
+    "bump": "patch",
+    "expected": "0.100.1"
+  },
+  {
+    "name": "next feature after 0.100.1",
+    "base": "0.100.1",
+    "commits": ["feat: add a recovery summary"],
+    "bump": "minor",
+    "expected": "0.101.0"
+  },
+  {
+    "name": "mixed feature and fix uses one minor",
+    "base": "0.98.7",
+    "commits": ["fix: correct a label", "security: reject a stale token", "feat: add a settings row"],
+    "bump": "minor",
+    "expected": "0.99.0"
+  },
+  {
+    "name": "internal-only keeps no bump",
+    "base": "0.98.7",
+    "commits": ["docs: clarify a setting", "ci: cache the build", "refactor: split a helper", "test: cover a retry"],
+    "bump": "none",
+    "expected": "0.98.7"
+  },
+  {
+    "name": "breaking change before 1.0 is a minor",
+    "base": "0.98.7",
+    "commits": ["feat!: replace the proxy contract"],
+    "bump": "minor",
+    "expected": "0.99.0"
+  },
+  {
+    "name": "feature after general availability",
+    "base": "1.0.0",
+    "commits": ["feat: add a settings row"],
+    "bump": "minor",
+    "expected": "1.1.0"
+  },
+  {
+    "name": "breaking change after general availability is a major",
+    "base": "1.0.0",
+    "commits": ["fix: remove the old field\n\nBREAKING CHANGE: the v1 field is gone"],
+    "bump": "major",
+    "expected": "2.0.0"
+  }
+]

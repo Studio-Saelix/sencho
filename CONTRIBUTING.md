@@ -77,23 +77,28 @@ Sencho and Studio Saelix names and logos are trademarks. AGPLv3 does not grant t
 
 ## Versioning
 
-Sencho is pre-1.0. While the version is `0.98.x`, a compatible change ships as the next patch, and a patch can carry a feature. That is a deliberate deviation from strict semver, stated plainly so nobody has to guess: `0.98.1` may add a screen, a setting, or an endpoint.
+Sencho is pre-1.0. `MAJOR.MINOR.PATCH` are numeric components, not decimals: after `0.99.x` the next minor is `0.100.0`, then `0.101.0`. A feature-driven minor and a patch are both ordinary releases; `1.0.0` is not automatic and needs a recorded founder decision.
 
 | Change | Version |
 |---|---|
-| `feat:`, `fix:`, `perf:`, `security:`, `revert:` | next patch (`0.98.N`) |
-| `feat!:` or a `BREAKING CHANGE:` footer, approved by a maintainer | next minor (`0.99.0`) |
-| `Release-As: 1.0.0`, approved by a maintainer | `1.0.0` |
+| `feat:` (compatible and user-facing) | next minor, patch reset (`0.98.7` → `0.99.0`) |
+| `fix:`, `perf:`, `security:`, `revert:`, compatible maintenance with no feature | next patch (`0.98.7` → `0.98.8`) |
+| `docs:`, `chore:`, `ci:`, `test:`, `refactor:`, `style:` | no release on their own |
+| `feat!:` or a `BREAKING CHANGE:` footer, approved by a maintainer | next minor while pre-1.0 (`0.98.7` → `0.99.0`), with compatibility and migration notes |
+| `Release-As: X.Y.Z`, approved by a maintainer | that exact version |
+| A major step, including `1.0.0` | recorded founder approval and the label; never automatic |
 
-A maintainer approves a version transition by applying the `version-transition-approved` label to the pull request. Without that label, the pull request fails the `Version transition is approved` check and cannot merge. After `1.0.0` these pre-1.0 rules stop applying on their own and ordinary semver resumes.
+A mixed candidate takes the highest bump once: a feature anywhere in the candidate makes it the next minor, even when fixes and security changes are also present.
+
+A maintainer approves a breaking change or an exact-version override by applying the `version-transition-approved` label to the pull request. Without that label, the pull request fails the `Version transition is approved` check and cannot merge. The release PR is checked the same way against the commits since the last release: a feature-led minor passes, a breaking change or an override needs the label, a downgrade is refused, and `1.0.0` needs recorded founder approval. After `1.0.0` ordinary semver resumes.
 
 The operator-facing version of this policy is in the [upgrade guide](https://docs.sencho.io/operations/upgrade#version-policy).
 
-Merging to `main` is the release decision: your change ships in the next patch. Keep unfinished work on its branch. If it has to land early, it must be off by default, with no migration and no change to any common path.
+Merging to `main` is the release decision: your change ships in the next release. Keep unfinished work on its branch. If it has to land early, it must be off by default, with no migration and no change to any common path.
 
 An open, draft, or failing pull request never blocks a release. A release stops only for a confirmed severe problem that is already on `main`, and the remedy is to fix or revert it, not to hold the release.
 
-If `main` is unsafe and a production fix cannot wait for the next patch, cut a `release/0.98` branch from the latest tag at that moment, run release-please against that branch, and retire the branch once the fix is out. Nothing is automated for this path; it exists so the normal single-line flow does not have to be bent under pressure.
+If `main` is unsafe and a production fix cannot wait for the next release, cut a `release/0.98` branch from the latest tag at that moment, run release-please against that branch, and retire the branch once the fix is out. Nothing is automated for this path; it exists so the normal single-line flow does not have to be bent under pressure.
 
 Do not put a version number or a milestone name in code, documentation, or UI text. The version lives in `.release-please-manifest.json`, `CHANGELOG.md`, and the release notes.
 

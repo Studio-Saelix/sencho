@@ -96,6 +96,8 @@ describe('isNewerStableVersion', () => {
   it('orders X.Y.Z numerically, not lexically', () => {
     expect(isNewerStableVersion('0.98.2', '0.98.1')).toBe(true);
     expect(isNewerStableVersion('0.100.0', '0.99.9')).toBe(true);
+    expect(isNewerStableVersion('0.101.0', '0.100.9')).toBe(true);
+    expect(isNewerStableVersion('0.100.10', '0.100.9')).toBe(true);
     expect(isNewerStableVersion('1.0.0', '0.99.9')).toBe(true);
   });
 
