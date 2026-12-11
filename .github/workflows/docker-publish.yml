@@ -51,11 +51,13 @@ jobs:
     name: Push Docker image to Docker Hub and GHCR
     # A sign-only dispatch must never rebuild or push. Every other event,
     # including a normal tag push and a normal workflow_dispatch, runs this job
-    # exactly as before. The one exception is a tag whose name ends in
-    # -signonly: it exists only to host the sign-only dispatch, so its own tag
-    # push must be inert.
+    # exactly as before. A dry run must never publish, even when sign_only was
+    # not set, so dry_run alone also skips this job. The last exception is a tag
+    # whose name ends in -signonly: it exists only to host the sign-only
+    # dispatch, so its own tag push must be inert.
     if: >-
       (github.event_name != 'workflow_dispatch' || inputs.sign_only != true)
+      && inputs.dry_run != true
       && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && endsWith(github.ref_name, '-signonly'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
