@@ -1,5 +1,5 @@
 import { useId } from 'react';
-import { ChevronDown, DiagramFlowHorizontal, Plug2, RefreshCcwDot, ServerCog } from 'lucide-react';
+import { ChevronDown, DiagramFlowHorizontal, KeyRound, Plug2, RefreshCcwDot, ServerCog } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -27,7 +27,9 @@ export function NodeManagementMenu({ actions }: { actions: NodeManagementActions
   const onboardingLabelId = useId();
   const maintenanceLabelId = useId();
   const { showBusy } = useVisualBusy(actions.checkingUpdates);
-  const showOnboarding = actions.canConnectExisting || actions.canBootstrapServer;
+  const showOnboarding = actions.canConnectExisting
+    || actions.canBootstrapServer
+    || actions.canOpenPilotCredentials;
 
   return (
     <DropdownMenu>
@@ -55,6 +57,12 @@ export function NodeManagementMenu({ actions }: { actions: NodeManagementActions
                 <DropdownMenuItem onSelect={actions.onBootstrapServer} className="[&>svg]:size-3.5">
                   <ServerCog className="w-3.5 h-3.5 mr-2" strokeWidth={1.5} aria-hidden />
                   Bootstrap new Linux server
+                </DropdownMenuItem>
+              )}
+              {actions.canOpenPilotCredentials && (
+                <DropdownMenuItem onSelect={actions.onOpenPilotCredentials} className="[&>svg]:size-3.5">
+                  <KeyRound className="w-3.5 h-3.5 mr-2" strokeWidth={1.5} aria-hidden />
+                  Pilot credentials
                 </DropdownMenuItem>
               )}
             </DropdownMenuGroup>

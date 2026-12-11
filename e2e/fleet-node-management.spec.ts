@@ -66,7 +66,30 @@ test.describe('Fleet node management', () => {
     await expect(page.getByText('Maintenance')).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /Connect existing node/ })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /Bootstrap new Linux server/ })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: /Pilot credentials/ })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /Node updates/ })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Pilot credentials' })).toHaveCount(0);
+  });
+
+  test('Pilot credentials opens the existing sheet from the menu', async ({ page }) => {
+    await page.route('**/api/nodes/pilot/credentials*', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+    });
+    await loginToShell(page);
+    await mockFleet(page);
+    await page.goto('/nodes/local/fleet');
+    await waitForPermissionsReady(page);
+
+    const headerTrigger = page.getByRole('button', { name: 'Pilot credentials' });
+    await expect(headerTrigger).toHaveCount(0);
+
+    await openNodeManagementMenu(page);
+    await page.getByRole('menuitem', { name: /Pilot credentials/ }).click();
+
+    const sheet = page.getByRole('dialog');
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByRole('heading', { name: 'Pilot credentials' })).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe('/nodes/local/fleet');
   });
 
   test('hides Bootstrap unless the experimental flag is on', async ({ page }) => {

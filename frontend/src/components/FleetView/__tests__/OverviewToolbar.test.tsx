@@ -85,9 +85,11 @@ describe('OverviewToolbar', () => {
   const nodeManagement = {
     canConnectExisting: true,
     canBootstrapServer: true,
+    canOpenPilotCredentials: true,
     checkingUpdates: false,
     onConnectExisting: vi.fn(),
     onBootstrapServer: vi.fn(),
+    onOpenPilotCredentials: vi.fn(),
     onCheckUpdates: vi.fn(),
   };
 
