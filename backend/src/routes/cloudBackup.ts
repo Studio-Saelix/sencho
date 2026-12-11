@@ -3,7 +3,7 @@ import { CloudBackupService, SnapshotKeyError } from '../services/CloudBackupSer
 import { DatabaseService } from '../services/DatabaseService';
 import { CryptoService } from '../services/CryptoService';
 import { ArchiveFormatError, passphraseIsLongEnough } from '../services/cloudBackupArchive';
-import { requireAdmin, requirePaid } from '../middleware/tierGates';
+import { requireAdmin, requirePaid, requireUserSession } from '../middleware/tierGates';
 import { rejectApiTokenScope } from '../middleware/apiTokenScope';
 import { getErrorMessage } from '../utils/errors';
 
@@ -140,6 +140,7 @@ cloudBackupRouter.get('/config', (req: Request, res: Response): void => {
 });
 
 cloudBackupRouter.put('/config', (req: Request, res: Response): void => {
+    if (!requireUserSession(req, res)) return;
     if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     try {
@@ -213,7 +214,6 @@ cloudBackupRouter.put('/config', (req: Request, res: Response): void => {
 });
 
 cloudBackupRouter.post('/test', async (req: Request, res: Response): Promise<void> => {
-    if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
     try {
@@ -226,7 +226,6 @@ cloudBackupRouter.post('/test', async (req: Request, res: Response): Promise<voi
 });
 
 cloudBackupRouter.post('/provision', async (req: Request, res: Response): Promise<void> => {
-    if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!requirePaid(req, res)) return;
     try {
@@ -243,7 +242,6 @@ cloudBackupRouter.post('/provision', async (req: Request, res: Response): Promis
 });
 
 cloudBackupRouter.get('/usage', async (req: Request, res: Response): Promise<void> => {
-    if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requirePaid(req, res)) return;
     try {
         const svc = CloudBackupService.getInstance();
@@ -260,7 +258,6 @@ cloudBackupRouter.get('/usage', async (req: Request, res: Response): Promise<voi
 });
 
 cloudBackupRouter.get('/snapshots', async (req: Request, res: Response): Promise<void> => {
-    if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
     try {
@@ -275,7 +272,6 @@ cloudBackupRouter.get('/snapshots', async (req: Request, res: Response): Promise
 // Archives from other instances, so a fresh installation can find what it is
 // recovering. Read-only: recovery still needs the passphrase.
 cloudBackupRouter.get('/recovery-archives', async (req: Request, res: Response): Promise<void> => {
-    if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
     try {
@@ -288,6 +284,7 @@ cloudBackupRouter.get('/recovery-archives', async (req: Request, res: Response):
 });
 
 cloudBackupRouter.post('/upload/:id', async (req: Request, res: Response): Promise<void> => {
+    if (!requireUserSession(req, res)) return;
     if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
@@ -308,7 +305,6 @@ cloudBackupRouter.post('/upload/:id', async (req: Request, res: Response): Promi
 });
 
 cloudBackupRouter.get('/status/:id', (req: Request, res: Response): void => {
-    if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
     const id = parseSnapshotIdParam(req, res);
@@ -317,6 +313,7 @@ cloudBackupRouter.get('/status/:id', (req: Request, res: Response): void => {
 });
 
 cloudBackupRouter.get('/object/:keyB64/download', async (req: Request, res: Response): Promise<void> => {
+    if (!requireUserSession(req, res)) return;
     if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
@@ -331,6 +328,7 @@ cloudBackupRouter.get('/object/:keyB64/download', async (req: Request, res: Resp
 });
 
 cloudBackupRouter.post('/object/:keyB64/download', async (req: Request, res: Response): Promise<void> => {
+    if (!requireUserSession(req, res)) return;
     if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
@@ -345,6 +343,7 @@ cloudBackupRouter.post('/object/:keyB64/download', async (req: Request, res: Res
 });
 
 cloudBackupRouter.post('/object/:keyB64/import', async (req: Request, res: Response): Promise<void> => {
+    if (!requireUserSession(req, res)) return;
     if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
@@ -363,6 +362,7 @@ cloudBackupRouter.post('/object/:keyB64/import', async (req: Request, res: Respo
 // any instance's archive in the configured bucket and accepts only a sealed
 // archive opened with the supplied passphrase.
 cloudBackupRouter.post('/recover', async (req: Request, res: Response): Promise<void> => {
+    if (!requireUserSession(req, res)) return;
     if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;
@@ -393,6 +393,7 @@ function sendArchive(res: Response, objectKey: string, buffer: Buffer): void {
 }
 
 cloudBackupRouter.delete('/object/:keyB64', async (req: Request, res: Response): Promise<void> => {
+    if (!requireUserSession(req, res)) return;
     if (rejectApiTokenScope(req, res, SCOPE_MESSAGE)) return;
     if (!requireAdmin(req, res)) return;
     if (!gateForCurrentProvider(req, res)) return;

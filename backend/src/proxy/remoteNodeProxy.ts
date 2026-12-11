@@ -46,9 +46,15 @@ import { isProxyExemptPath } from '../helpers/proxyExemptPaths';
 import { probeRemoteCapability, probeTargetCapability, relayNeedsTokenNarrowing } from '../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../helpers/remoteCapabilities';
 import {
+  isOperatorGrantedTokenAdminRoute,
+  isOperatorLocalSessionAdminRoute,
+  isOperatorPersonOnlyAdminRoute,
   isOperatorSessionAdminRoute,
   operatorSessionsCacheKey,
   operatorSessionsRefusalMessage,
+  OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
+  OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE,
+  OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE,
   OPERATOR_SESSION_REQUIRED_CODE,
   OPERATOR_SESSION_REQUIRED_MESSAGE,
 } from '../helpers/operatorSessionRoutes';
@@ -851,18 +857,37 @@ export function createRemoteProxyMiddleware(): RequestHandler {
     // predicate; this check only decides whether the credential is allowed to
     // reach the mint path.
     if (isOperatorSessionAdminRoute(req.method, req.path)) {
-      const tokenEligible = req.apiTokenScope ? evaluateMintPredicate(req).ok : false;
+      const localOnly = isOperatorLocalSessionAdminRoute(req.method, req.path);
+      const personOnly = isOperatorPersonOnlyAdminRoute(req.method, req.path);
+      // The grant is a second, narrower dimension: even a token that passes the
+      // mint predicate may not use a person-only entry. Refuse it here, before
+      // any capability probe or hop, so the boundary does not depend on the
+      // node's version.
+      const tokenEligible = !localOnly && !personOnly
+        && isOperatorGrantedTokenAdminRoute(req.method, req.path)
+        && req.apiTokenScope
+        ? evaluateMintPredicate(req).ok
+        : false;
       const refused = req.machineAuthScope
         || req.hubBackgroundCall === true
         || (req.apiTokenScope !== undefined && !tokenEligible);
       if (refused) {
-        const summary = `Refused node administration: a machine credential or an API token without the node-administration grant cannot use a session-gated route (${OPERATOR_SESSION_REQUIRED_CODE})`;
+        const code = localOnly
+          ? OPERATOR_LOCAL_SESSION_REQUIRED_CODE
+          : OPERATOR_SESSION_REQUIRED_CODE;
+        const error = localOnly
+          ? OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE
+          : personOnly
+            ? OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE
+            : OPERATOR_SESSION_REQUIRED_MESSAGE;
+        const summary = localOnly
+          ? `Refused node administration: this route belongs to the instance and is never delegated (${code})`
+          : personOnly
+            ? `Refused node administration: this route requires a person session and refuses an API token, even with the node-administration grant (${code})`
+            : `Refused node administration: a machine credential or an API token without the node-administration grant cannot use a session-gated route (${code})`;
         res.setHeader(REMOTE_READ_FAILURE_HEADER, 'session-required');
         res.locals.auditSummary = summary;
-        res.status(403).json({
-          error: OPERATOR_SESSION_REQUIRED_MESSAGE,
-          code: OPERATOR_SESSION_REQUIRED_CODE,
-        });
+        res.status(403).json({ error, code });
         recordRefusedAdminRead(req, res, summary);
         return;
       }

@@ -9,7 +9,13 @@ import { CacheService } from '../CacheService';
 import { probeTargetCapability } from '../../helpers/remoteCapabilities';
 import type { RemoteCapabilityProbe } from '../../helpers/remoteCapabilities';
 import {
+  isOperatorGrantedTokenAdminRoute,
+  isOperatorLocalSessionAdminRoute,
+  isOperatorPersonOnlyAdminRoute,
   isOperatorSessionAdminRoute,
+  OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
+  OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE,
+  OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE,
   OPERATOR_SESSION_REQUIRED_CODE,
   OPERATOR_SESSION_REQUIRED_MESSAGE,
 } from '../../helpers/operatorSessionRoutes';
@@ -53,7 +59,8 @@ export type MintRefusal =
   | 'token_flag_off'
   | 'token_scope'
   | 'token_owner'
-  | 'not_gated_route';
+  | 'not_gated_route'
+  | 'person_only_route';
 
 /** Which credential authorizes this hop. */
 export type MintCredential =
@@ -75,6 +82,13 @@ export type MintPredicate =
 function evaluateApiTokenMint(req: Request): MintPredicate {
   if (!isOperatorSessionAdminRoute(req.method, req.path)) {
     return { ok: false, reason: 'not_gated_route' };
+  }
+  // Person-only routes are outside the grant even when every other clause is
+  // satisfied. Refuse them in the predicate as well as at the hub gate, so a
+  // direct call cannot mint a version 2 assertion for a restore or a security
+  // write.
+  if (!isOperatorGrantedTokenAdminRoute(req.method, req.path)) {
+    return { ok: false, reason: 'person_only_route' };
   }
   if (typeof req.apiTokenId !== 'number' || !Number.isSafeInteger(req.apiTokenId) || req.apiTokenId <= 0) {
     return { ok: false, reason: 'token_missing' };
@@ -114,8 +128,10 @@ function evaluateApiTokenMint(req: Request): MintPredicate {
  * A cookie session is the baseline credential, not "a request arrived over
  * HTTP": a machine credential, a relayed call, a background call and an
  * unauthenticated request all fail. An API token is eligible only on the
- * session-gated administrative route set, with the explicit flag, a full-admin
- * scope and a live admin owner. The resolved principal is always re-read here,
+ * `person-or-granted-token` subset of the administrative route table, with the
+ * explicit flag, a full-admin scope and a live admin owner. A `person-only`
+ * entry never mints, even for a granted token. The resolved principal is always
+ * re-read here,
  * so a deleted or replaced account cannot be minted for from a stale request
  * object.
  */
@@ -186,7 +202,7 @@ export function mintOperatorAssertion(
   // hop that was selected outside it (or a session hop marked version 2) is a
   // refusal, never a downgrade to a version 1 token assertion.
   if (credential.kind === 'api_token' && req.proxyOperatorAssertionVersion !== 2) return null;
-  if (credential.kind === 'api_token' && !isOperatorSessionAdminRoute(req.method, req.path)) return null;
+  if (credential.kind === 'api_token' && !isOperatorGrantedTokenAdminRoute(req.method, req.path)) return null;
 
   const db = DatabaseService.getInstance();
   const node = db.getNode(req.nodeId);
@@ -391,9 +407,17 @@ export async function prepareOperatorAssertionHop(
     // expired or cleared). Refuse rather than let the hop fall back to the
     // machine credential on a route the token was selected for.
     if (req.apiTokenScope && isOperatorSessionAdminRoute(req.method, req.path)) {
+      const localOnly = isOperatorLocalSessionAdminRoute(req.method, req.path);
+      const personOnly = isOperatorPersonOnlyAdminRoute(req.method, req.path);
       res.status(403).json({
-        error: OPERATOR_SESSION_REQUIRED_MESSAGE,
-        code: OPERATOR_SESSION_REQUIRED_CODE,
+        error: localOnly
+          ? OPERATOR_LOCAL_SESSION_REQUIRED_MESSAGE
+          : personOnly
+            ? OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE
+            : OPERATOR_SESSION_REQUIRED_MESSAGE,
+        code: localOnly
+          ? OPERATOR_LOCAL_SESSION_REQUIRED_CODE
+          : OPERATOR_SESSION_REQUIRED_CODE,
       });
       return false;
     }

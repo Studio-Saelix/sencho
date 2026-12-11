@@ -18,6 +18,7 @@ import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET, loginAsTestAdmin } from './helpers/setupTestDb';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import { PERSON_ONLY_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
 
 let tmpDir: string;
@@ -57,6 +58,7 @@ interface Hop {
 }
 const v2Hops: Hop[] = [];
 const v1Hops: Hop[] = [];
+const v1Requests: Array<{ method: string; url: string }> = [];
 const cacheHops: Hop[] = [];
 
 let v2Server: http.Server;
@@ -74,8 +76,13 @@ function metaAnswer(res: http.ServerResponse, capabilities: string[]): void {
   res.end(JSON.stringify({ version: '0.98.7', capabilities }));
 }
 
-function remote(capabilities: () => string[], hops: Hop[]): http.Server {
+function remote(
+  capabilities: () => string[],
+  hops: Hop[],
+  requests?: Array<{ method: string; url: string }>,
+): http.Server {
   return http.createServer((req, res) => {
+    requests?.push({ method: req.method ?? '', url: req.url ?? '' });
     if (req.url?.startsWith('/api/meta')) {
       metaAnswer(res, capabilities());
       return;
@@ -160,6 +167,21 @@ function v2TokenClaims(tokenId: number, overrides: Record<string, unknown> = {})
   return claimsFor({ cred: 'api_token', token_id: String(tokenId), ...overrides });
 }
 
+function concretePath(pattern: string): string {
+  return pattern
+    .replace(':pointId', '5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44')
+    .replace(':intentId', '3f4a9c1e-7b2d-4e6a-8c5f-1d0e2b3a4c5d')
+    .replace(':scanId', '42')
+    .replace(':stackName', 'web')
+    .replace(':keyB64', 'a2V5')
+    .replace(':id', '42')
+    .replace(':storageId', 'storage-1');
+}
+
+const PERSON_ONLY_DESTRUCTIVE = PERSON_ONLY_ADMIN_ROUTES.filter(
+  (entry) => entry.guard === 'user-session',
+);
+
 function verifyToken(token: string, overrides: Record<string, unknown> = {}) {
   const req = {
     method: 'GET',
@@ -210,7 +232,7 @@ beforeAll(async () => {
   adminCookie = await loginAsTestAdmin(app);
 
   v2Server = remote(() => V2_CAPABILITIES, v2Hops);
-  v1Server = remote(() => ['fleet', 'stacks', 'operator-sessions-v1', 'operator-assertion-v1'], v1Hops);
+  v1Server = remote(() => ['fleet', 'stacks', 'operator-sessions-v1', 'operator-assertion-v1'], v1Hops, v1Requests);
   cacheServer = remote(() => [...cacheCapabilities], cacheHops);
   v2NodeId = db.addNode({
     name: 'v2-remote', type: 'remote', mode: 'proxy', compose_dir: '/tmp',
@@ -243,6 +265,7 @@ beforeEach(() => {
   resetOperatorAssertionV2SupportCacheForTest();
   v2Hops.length = 0;
   v1Hops.length = 0;
+  v1Requests.length = 0;
   cacheHops.length = 0;
   cacheCapabilities.length = 0;
   cacheCapabilities.push('fleet', 'stacks', 'operator-sessions-v1', 'operator-assertion-v1');
@@ -620,14 +643,74 @@ describe('version 2 claims and node verification', () => {
     }
   });
 
+  it('refuses a v2 token assertion on a person-only route and accepts it on diagnostics', async () => {
+    const token = createToken('full-admin', { flag: true });
+    const downloadPath = '/api/recovery/points/5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44/download?path=/db/data.sqlite';
+
+    const refused = await request(app)
+      .get(downloadPath)
+      .set('Authorization', machineAuth)
+      .set(OPERATOR_ASSERTION_HEADER, sign(v2TokenClaims(token.id, {
+        htm: 'GET',
+        htu: downloadPath,
+      })));
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe('SESSION_REQUIRED');
+    expect(refused.body.error).toMatch(/signed-in person session/i);
+
+    const accepted = await request(app)
+      .get('/api/diagnostics')
+      .set('Authorization', machineAuth)
+      .set(OPERATOR_ASSERTION_HEADER, sign(v2TokenClaims(token.id, {
+        htm: 'GET',
+        htu: '/api/diagnostics',
+      })));
+    expect(accepted.status).toBe(200);
+  });
+
+  it.each(PERSON_ONLY_DESTRUCTIVE.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a hand-built v2 token assertion at the node on %s',
+    async (_name, entry) => {
+      const token = createToken('full-admin', { flag: true });
+      const routePath = concretePath(entry.path)
+        + (entry.path.endsWith('/download') ? '?path=/db/data.sqlite' : '');
+      const method = entry.method;
+      const body = Buffer.from('{}');
+      const bodyRule = method === 'GET' ? 'none' : 'sha256';
+      const assertion = sign(v2TokenClaims(token.id, {
+        htm: method,
+        htu: `/api${routePath}`,
+        body_rule: bodyRule,
+        body_sha256: bodyRule === 'sha256'
+          ? crypto.createHash('sha256').update(body).digest('hex')
+          : null,
+        idem: bodyRule === 'sha256' ? `node-refusal-${crypto.randomUUID()}` : null,
+      }));
+
+      const call = (request(app) as unknown as Record<string, (url: string) => request.Test>)[method.toLowerCase()](
+        `/api${routePath}`,
+      );
+      call.set('Authorization', machineAuth).set(OPERATOR_ASSERTION_HEADER, assertion);
+      const res = bodyRule === 'sha256' ? await call.send(JSON.parse(body.toString('utf8'))) : await call;
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe('SESSION_REQUIRED');
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(res.body.error).toMatch(/even one an administrator has enabled/i);
+    },
+  );
+
   it('records the token id and credential on the node audit row', async () => {
     const token = createToken('full-admin', { flag: true });
     const spy = vi.spyOn(db, 'insertAuditLog').mockImplementation(() => undefined);
     try {
       const res = await request(app)
-        .get('/api/build-info')
+        .get('/api/diagnostics')
         .set('Authorization', machineAuth)
-        .set(OPERATOR_ASSERTION_HEADER, sign(v2TokenClaims(token.id)));
+        .set(OPERATOR_ASSERTION_HEADER, sign(v2TokenClaims(token.id, {
+          htm: 'GET',
+          htu: '/api/diagnostics',
+        })));
       expect(res.status).toBe(200);
       await vi.waitFor(() => {
         expect(spy).toHaveBeenCalledWith(expect.objectContaining({
@@ -664,6 +747,8 @@ describe('route-scoped v2 minting at the hub gate', () => {
     const offRes = await settingsWithToken(off.raw, v2NodeId);
     expect(offRes.status).toBe(403);
     expect(offRes.body.code).toBe('SESSION_REQUIRED');
+    // The ordinary settings refusal legitimately offers the grant.
+    expect(offRes.body.error).toMatch(/or an API token an administrator has explicitly enabled/i);
 
     // A narrower scope is refused by its existing scope check before the gate;
     // the point is that it never reaches a version 2 mint.
@@ -693,6 +778,45 @@ describe('route-scoped v2 minting at the hub gate', () => {
     expect(deployDiagnostics.status).toBe(403);
     expect(deployDiagnostics.body.code).toBe('SESSION_REQUIRED');
     expect(v2Hops).toEqual([]);
+  });
+
+  it('still lets a granted token use the settings, maintenance and diagnostics routes', async () => {
+    const token = createToken('full-admin', { flag: true });
+
+    const maintenance = await request(app)
+      .post('/api/system/prune/orphans')
+      .set('Authorization', `Bearer ${token.raw}`)
+      .set('x-node-id', String(v2NodeId))
+      .send({});
+    expect(maintenance.status).toBe(200);
+
+    const diagnostics = await request(app)
+      .get('/api/diagnostics')
+      .set('Authorization', `Bearer ${token.raw}`)
+      .set('x-node-id', String(v2NodeId));
+    expect(diagnostics.status).toBe(200);
+
+    expect(v2Hops.map((hop) => hop.url)).toEqual([
+      '/api/system/prune/orphans',
+      '/api/diagnostics',
+    ]);
+    expect(v2Hops.every((hop) => hop.assertion !== undefined)).toBe(true);
+  });
+
+  it('refuses a granted token on a person-only route before a 0.98.6 node is probed', async () => {
+    const token = createToken('full-admin', { flag: true });
+    const res = await request(app)
+      .post('/api/recovery/retention/execute')
+      .set('Authorization', `Bearer ${token.raw}`)
+      .set('x-node-id', String(v1NodeId))
+      .send({ idempotencyKey: 'person-only-mixed-version' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('SESSION_REQUIRED');
+    expect(res.body.error).toMatch(/signed-in person session/i);
+    // Record every request, including /api/meta, so this proves the hub did
+    // not probe the 0.98.6 node at all.
+    expect(v1Requests).toEqual([]);
   });
 
   it('keeps reads and deploys on the existing attribution with no assertion', async () => {

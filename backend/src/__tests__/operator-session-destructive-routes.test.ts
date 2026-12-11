@@ -11,15 +11,21 @@
  * bytes on a confidential transport, and is refused with the TLS-specific code
  * on a non-confidential one.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import http from 'http';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
-import { SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
-import { OPERATOR_SESSION_REQUIRED_CODE } from '../helpers/operatorSessionRoutes';
+import { ADMIN_ROUTE_TABLE, adminRouteFor, SESSION_GATED_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
+import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import {
+  OPERATOR_LOCAL_SESSION_REQUIRED_CODE,
+  OPERATOR_SESSION_REQUIRED_CODE,
+} from '../helpers/operatorSessionRoutes';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -38,15 +44,42 @@ const currentHops: Array<{ method: string; url: string }> = [];
 
 const TEST_API_TOKEN = 'sen_sk_Zfnz38vFCBCTAAcu2lU64s83Dic1HgApF5Z9WZO9VJgAlL6Ny';
 const TEST_API_TOKEN_HASH = '2c19ca3138ca64d101368834ca23fc14255eb6cbf3a7a08f4437edd55c2fdd5a';
+const GRANTED_TOKEN_NAME = 'destructive-route-granted-test';
 
 const NEWLY_GATED = SESSION_GATED_ADMIN_ROUTES.filter(
   (entry) => entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/'),
 );
 
+// The scanner install and update routes reach the installer, so their person
+// session proves the guard by the route's own 409 instead of being sent here.
+const PERSON_SESSION_REACHABLE = NEWLY_GATED.filter(
+  (entry) => !entry.path.startsWith('/security/trivy-'),
+);
+
+// The published allow side: every read the announcement leaves open to a token
+// is pinned in the table as existing permission.
+const EXISTING_PERMISSION = ADMIN_ROUTE_TABLE.filter(
+  (entry) => entry.decision === 'existing-permission'
+    && (entry.path.startsWith('/recovery/') || entry.path.startsWith('/security/')),
+);
+
+const EXPORT_GATED = SESSION_GATED_ADMIN_ROUTES.filter(
+  (entry) => entry.path.startsWith('/stacks/')
+    || entry.path.startsWith('/audit-log/')
+    || entry.path.startsWith('/cloud-backup/'),
+);
+
+const EXPORT_HOP_GATED = EXPORT_GATED.filter((entry) => entry.path.startsWith('/stacks/'));
+
+let grantedApiToken: string;
+
 function concretePath(pattern: string): string {
   return pattern
     .replace(':pointId', '5b1c8b7e-2f60-4a63-8f38-0f7f1d2c3a44')
     .replace(':intentId', '3f4a9c1e-7b2d-4e6a-8c5f-1d0e2b3a4c5d')
+    .replace(':scanId', '42')
+    .replace(':stackName', 'web')
+    .replace(':keyB64', 'a2V5')
     .replace(':id', '42')
     .replace(':storageId', 'storage-1');
 }
@@ -81,13 +114,16 @@ async function listen(server: http.Server): Promise<number> {
 
 beforeAll(async () => {
   tmpDir = await setupTestDb();
+  const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
+  fs.mkdirSync(stackDir, { recursive: true });
+  fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  app:\n    image: nginx:alpine\n');
   ({ app } = await import('../index'));
   const { DatabaseService } = await import('../services/DatabaseService');
   db = DatabaseService.getInstance();
   adminUserId = db.getUserByUsername(TEST_USERNAME)!.id;
 
   legacyServer = remote(['fleet', 'stacks', 'cross-node-rbac'], legacyHops);
-  currentServer = remote(['fleet', 'stacks', 'cross-node-rbac', 'operator-sessions-v1'], currentHops);
+  currentServer = remote(['fleet', 'stacks', 'cross-node-rbac', 'operator-sessions-v1', 'volume-protection-v1'], currentHops);
   const legacyPort = await listen(legacyServer);
   const currentPort = await listen(currentServer);
 
@@ -108,6 +144,15 @@ beforeAll(async () => {
     created_at: Date.now(),
     expires_at: null,
   });
+
+  grantedApiToken = createTestApiToken({
+    db: DatabaseService,
+    scope: 'full-admin',
+    userId: adminUserId,
+    name: GRANTED_TOKEN_NAME,
+  });
+  const grantedRow = db.getActiveApiTokenByNameAndUser(GRANTED_TOKEN_NAME, adminUserId)!;
+  db.setApiTokenNodeAdministration(grantedRow.id, true);
 
   const login = await request(app)
     .post('/api/auth/login')
@@ -137,14 +182,20 @@ function apiToken(): string {
   return `Bearer ${TEST_API_TOKEN}`;
 }
 
+function grantedToken(): string {
+  return `Bearer ${grantedApiToken}`;
+}
+
 async function callRoute(
   entry: { method: string; path: string },
-  auth: { token?: boolean; cookie?: string; nodeId?: number },
+  auth: { token?: boolean; granted?: boolean; machine?: boolean; cookie?: string; nodeId?: number },
 ): Promise<request.Response> {
   const call = (request(app) as unknown as Record<string, (url: string) => request.Test>)[entry.method.toLowerCase()](
     withQuery(entry, fullPath(entry)),
   );
   if (auth.token) call.set('Authorization', apiToken());
+  if (auth.granted) call.set('Authorization', grantedToken());
+  if (auth.machine) call.set('Authorization', machineAuth);
   if (auth.cookie) call.set('Cookie', auth.cookie);
   if (auth.nodeId !== undefined) call.set('x-node-id', String(auth.nodeId));
   return call.send({});
@@ -161,13 +212,35 @@ describe('the node refuses a non-person credential directly', () => {
     },
   );
 
-  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+  it.each(PERSON_SESSION_REACHABLE.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
     'lets a person session reach %s',
     async (_name, entry) => {
       const res = await callRoute(entry, { cookie: adminCookie });
       expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
     },
   );
+
+  it('lets a person session reach the scanner install, remove and update routes', async () => {
+    const { default: TrivyService } = await import('../services/TrivyService');
+    const getSource = vi.spyOn(TrivyService.getInstance(), 'getSource');
+    try {
+      // The source is chosen so each route answers its own 409 before touching
+      // the installer, which still proves the session guard let it through.
+      getSource.mockReturnValue('managed');
+      const install = await request(app).post('/api/security/trivy-install').set('Cookie', adminCookie).send({});
+      expect(install.status).toBe(409);
+
+      getSource.mockReturnValue('none');
+      const remove = await request(app).delete('/api/security/trivy-install').set('Cookie', adminCookie).send({});
+      expect(remove.status).toBe(409);
+
+      getSource.mockReturnValue('none');
+      const update = await request(app).post('/api/security/trivy-update').set('Cookie', adminCookie).send({});
+      expect(update.status).toBe(409);
+    } finally {
+      getSource.mockRestore();
+    }
+  });
 
   it('refuses a background backup with the named code, not a 500', async () => {
     // The shape a scheduler or another machine writer would send. The gate must
@@ -239,6 +312,264 @@ describe('the deliberately ungated recovery reads stay reachable', () => {
 
     expect(res.status).toBe(403);
     expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+});
+
+describe('a granted full-admin token is refused on every person-only route', () => {
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token at the node on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(res.body.error).toMatch(/even one an administrator has enabled/i);
+    },
+  );
+
+  it.each(NEWLY_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token at the hub before the hop on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true, nodeId: currentNodeId });
+
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(res.body.error).toMatch(/even one an administrator has enabled/i);
+      expect(currentHops).toEqual([]);
+    },
+  );
+
+  it('refuses an ungranted admin token on each scanner route', async () => {
+    for (const [method, path] of [
+      ['POST', '/security/trivy-install'],
+      ['DELETE', '/security/trivy-install'],
+      ['POST', '/security/trivy-update'],
+    ] as const) {
+      const res = await (request(app) as unknown as Record<string, (url: string) => request.Test>)[method.toLowerCase()](
+        `/api${path}`,
+      )
+        .set('Authorization', apiToken())
+        .send({});
+      expect(res.status, `${method} ${path}`).toBe(403);
+      expect(res.body.code, `${method} ${path}`).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    }
+  });
+});
+
+describe('the allow side stays existing permission', () => {
+  // Reads that can answer from the test node without seeded recovery data.
+  const DATA_DEPENDENT = new Set([
+    '/recovery/storage/:storageId/points',
+    '/recovery/points/:pointId/verify',
+    '/recovery/points/:pointId/browse',
+    '/recovery/points/:pointId/overwrite/preview',
+    '/recovery/operations/:id',
+    '/security/scans/:scanId',
+    '/security/scans/:scanId/sarif',
+    '/security/scan',
+    '/security/scan/stack',
+    '/security/scan-node',
+    '/security/sbom',
+  ]);
+
+  it.each(EXISTING_PERMISSION
+    .filter((entry) => !DATA_DEPENDENT.has(entry.path))
+    .map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'lets an ungranted full-admin token answer 200 on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { token: true });
+      expect(res.status).toBe(200);
+    },
+  );
+
+  it.each(EXISTING_PERMISSION
+    .filter((entry) => DATA_DEPENDENT.has(entry.path))
+    .map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'lets an ungranted full-admin token reach %s rather than refusing it at the boundary',
+    async (_name, entry) => {
+      // These need a storage identity, a point or an operation to answer 200.
+      // A 400 or 503 is the route's own data/capability answer, not the session
+      // boundary; an ungranted token must not get SESSION_REQUIRED here.
+      const res = await callRoute(entry, { token: true });
+      expect(res.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.code).not.toBe(OPERATOR_LOCAL_SESSION_REQUIRED_CODE);
+    },
+  );
+
+  it('pins the policy list and scan-result reads as existing permission', () => {
+    for (const [method, path] of [
+      ['GET', '/security/policies'],
+      ['GET', '/security/scans'],
+      ['GET', '/security/scans/42'],
+    ] as const) {
+      expect(adminRouteFor(method, path)?.decision, `${method} ${path}`).toBe('existing-permission');
+    }
+  });
+});
+
+describe('the allow side for exports and non-egress cloud work', () => {
+  it('lets a token list stack files but not read or download their bytes', async () => {
+    const listing = await request(app)
+      .get('/api/stacks/web/files')
+      .set('Authorization', apiToken());
+    expect(listing.status).toBe(200);
+
+    for (const url of [
+      '/api/stacks/web/files/content?path=compose.yaml',
+      '/api/stacks/web/files/download?path=compose.yaml',
+      '/api/stacks/web/files/bulk-download?path=compose.yaml',
+    ]) {
+      const res = await request(app).get(url).set('Authorization', apiToken());
+      expect(res.status, url).toBe(403);
+      expect(res.body.code, url).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    }
+  });
+
+  it('lets a token create a stack backup on the node while the cloud upload stays person-only', async () => {
+    const backup = await request(app)
+      .post('/api/stacks/web/backup')
+      .set('Authorization', apiToken())
+      .send({});
+    expect(backup.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+
+    const upload = await request(app)
+      .post('/api/cloud-backup/upload/1')
+      .set('Authorization', apiToken())
+      .send({});
+    expect(upload.status).toBe(403);
+    expect(upload.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+  });
+
+  it('lets a token provision a target and read cloud status', async () => {
+    const { CloudBackupService } = await import('../services/CloudBackupService');
+    const { LicenseService } = await import('../services/LicenseService');
+    const svc = CloudBackupService.getInstance();
+    const tier = vi.spyOn(LicenseService.getInstance(), 'getTier').mockReturnValue('paid');
+    const provision = vi.spyOn(svc, 'provisionSenchoCloudBackup')
+      .mockResolvedValue({ success: true, quotaBytes: 1024 });
+    const test = vi.spyOn(svc, 'testConnection').mockResolvedValue({ success: true });
+    try {
+      const provisioned = await request(app)
+        .post('/api/cloud-backup/provision')
+        .set('Authorization', apiToken())
+        .send({});
+      expect(provisioned.status).toBe(200);
+
+      const tested = await request(app)
+        .post('/api/cloud-backup/test')
+        .set('Authorization', apiToken())
+        .send({});
+      expect(tested.status).toBe(200);
+
+      const status = await request(app)
+        .get('/api/cloud-backup/status/1')
+        .set('Authorization', apiToken());
+      expect(status.status).toBe(200);
+    } finally {
+      provision.mockRestore();
+      test.mockRestore();
+      tier.mockRestore();
+    }
+  });
+});
+
+describe('instance-local routes use their own refusal', () => {
+  it.each([
+    ['ungranted token', { token: true }],
+    ['granted token', { granted: true }],
+  ] as const)('refuses a %s with LOCAL_SESSION_REQUIRED and no grant offer', async (_name, auth) => {
+    const res = await callRoute({ method: 'GET', path: '/users' }, { ...auth, nodeId: currentNodeId });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_LOCAL_SESSION_REQUIRED_CODE);
+    expect(res.body.error).toMatch(/belongs to the instance/i);
+    expect(res.body.error).not.toMatch(/enabled for node administration/i);
+    expect(currentHops).toEqual([]);
+  });
+});
+
+describe('percent-encoded paths are classified at the hub', () => {
+  it('refuses an encoded gated path before the hop', async () => {
+    // A 0.98.5 node has no session backstop, so the hub's classification is
+    // the only boundary for this request. It must not fall through to the node.
+    const res = await request(app)
+      .post('/api/%72ecovery/points/%31/restore')
+      .set('Authorization', grantedToken())
+      .set('x-node-id', String(currentNodeId))
+      .send({});
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+    expect(currentHops).toEqual([]);
+  });
+
+  it('refuses an encoded gated path for a person session aimed at a legacy node', async () => {
+    const res = await request(app)
+      .post('/api/%72ecovery/points/%31/restore')
+      .set('Cookie', adminCookie)
+      .set('x-node-id', String(legacyNodeId))
+      .send({});
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('NODE_UPGRADE_REQUIRED');
+    expect(legacyHops).toEqual([]);
+  });
+
+  it('forwards a legitimate encoded non-gated path unchanged', async () => {
+    const res = await request(app)
+      .get('/api/stacks/example%2Dstack')
+      .set('Authorization', grantedToken())
+      .set('x-node-id', String(currentNodeId));
+
+    expect(res.status).toBe(200);
+    expect(currentHops).toEqual([{ method: 'GET', url: '/api/stacks/example%2Dstack' }]);
+  });
+});
+
+describe('the owner-published export and restore set is person-only', () => {
+  it.each(EXPORT_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token on the local control instance at %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+      expect(res.body.error).toMatch(/even one an administrator has enabled/i);
+    },
+  );
+
+  it.each(EXPORT_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a bare node credential at %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { machine: true });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(res.body.error).toMatch(/signed-in person session/i);
+    },
+  );
+
+  it.each(EXPORT_HOP_GATED.map((entry) => [`${entry.method} ${entry.path}`, entry] as const))(
+    'refuses a granted token at the hub before the hop on %s',
+    async (_name, entry) => {
+      const res = await callRoute(entry, { granted: true, nodeId: currentNodeId });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe(OPERATOR_SESSION_REQUIRED_CODE);
+      expect(currentHops).toEqual([]);
+    },
+  );
+
+  it('lets a person session reach stack file content and the audit export', async () => {
+    const content = await request(app)
+      .get('/api/stacks/web/files/content?path=compose.yaml')
+      .set('Cookie', adminCookie);
+    expect(content.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
+
+    const audit = await request(app)
+      .get('/api/audit-log/export')
+      .set('Cookie', adminCookie);
+    expect(audit.body.code).not.toBe(OPERATOR_SESSION_REQUIRED_CODE);
   });
 });
 

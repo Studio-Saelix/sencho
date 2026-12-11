@@ -38,6 +38,17 @@ describe('direct remote proxy mid-stream abort', () => {
         tmpDir = await setupTestDb();
 
         stub = http.createServer((req, res) => {
+            if (req.url?.startsWith('/api/meta')) {
+                // The download route is session-gated, so the hub probes the
+                // node before the hop. Answer as a capable node so the probe
+                // does not replace the mid-stream case under test.
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({
+                    version: '0.98.7',
+                    capabilities: ['fleet', 'stacks', 'operator-sessions-v1'],
+                }));
+                return;
+            }
             if (!req.url?.startsWith('/api/stacks/x/files/download')) {
                 res.writeHead(404, { 'content-type': 'application/json' });
                 res.end('{}');
