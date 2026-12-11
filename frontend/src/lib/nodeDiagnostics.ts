@@ -48,6 +48,7 @@ export interface NodeDiagnosticsGateInput {
     isAdmin: boolean;
     version?: string | null;
     capabilities?: readonly string[] | null;
+    mode?: string | null;
     identity: OperatorIdentityView | null;
 }
 
@@ -68,6 +69,7 @@ export function nodeDiagnosticsBlocker({
     isAdmin,
     version,
     capabilities,
+    mode,
     identity,
 }: NodeDiagnosticsGateInput): NodeDiagnosticsBlocker | null {
     if (!isAdmin) {
@@ -108,7 +110,7 @@ export function nodeDiagnosticsBlocker({
 
     if (!identity) return null;
 
-    const state = resolveOperatorTrustState(identity, { version, capabilities });
+    const state = resolveOperatorTrustState(identity, { version, capabilities, mode });
     if (state === 'pinned') return null;
 
     const answer = operatorTrustAnswer({ state, version });

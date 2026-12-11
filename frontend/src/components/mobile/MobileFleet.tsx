@@ -127,13 +127,12 @@ function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen, trustIn
   const local = node.type === 'local';
   const exceptions = nodeExceptions(node);
   return (
-    <button
-      type="button"
-      onClick={onOpen}
+    <div
       className={`relative w-full overflow-hidden rounded-[12px] border border-card-border border-t-card-border-top bg-card text-left shadow-card-bevel ${node.status === 'online' ? '' : 'opacity-60'}`}
     >
       {local ? <span aria-hidden className="absolute inset-y-0 left-0 w-[2px] bg-brand" /> : null}
-      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-[13px] pb-2.5 pt-3">
+      <button type="button" onClick={onOpen} className="block w-full text-left">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-[13px] pb-2.5 pt-3">
         {/* The dot and the name are one non-wrapping unit, so a name that fills
             the row ellipsizes beside its dot instead of pushing the dot onto a
             line of its own above the name. The name keeps its content width
@@ -173,16 +172,19 @@ function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen, trustIn
           <NodeReadinessBadge readiness={readiness} className="shrink-0" />
           <NodeConnectionPin type={node.type} mode={mode} className="shrink-0" />
         </span>
-        {trustIndicator ? (
-          <span className="mt-1 flex w-full min-w-0">{trustIndicator}</span>
-        ) : null}
-      </div>
-      <div className="flex items-stretch divide-x divide-hairline border-t border-hairline">
-        <StatCell label="stacks" value={`${node.stacks?.length ?? 0}`} />
-        <StatCell label="cpu" value={cardCpu !== null ? `${cardCpu.toFixed(0)}%` : '--'} />
-        <StatCell label="mem" value={cardMem !== null ? `${cardMem.toFixed(0)}%` : '--'} />
-      </div>
-    </button>
+        </div>
+      </button>
+      {trustIndicator ? (
+        <div className="px-[13px] pb-2.5" data-testid="mobile-trust-chip">{trustIndicator}</div>
+      ) : null}
+      <button type="button" onClick={onOpen} className="block w-full text-left">
+        <div className="flex items-stretch divide-x divide-hairline border-t border-hairline">
+          <StatCell label="stacks" value={`${node.stacks?.length ?? 0}`} />
+          <StatCell label="cpu" value={cardCpu !== null ? `${cardCpu.toFixed(0)}%` : '--'} />
+          <StatCell label="mem" value={cardMem !== null ? `${cardMem.toFixed(0)}%` : '--'} />
+        </div>
+      </button>
+    </div>
   );
 }
 
@@ -394,6 +396,8 @@ function NodeDetail({
         node={node}
         canManage={canCordon}
         version={registryNode?.pilot_agent_version ?? null}
+        capabilities={nodeMeta?.get(node.id)?.capabilities ?? null}
+        onRefreshCapabilities={() => { void refreshNodeMeta(node.id, true); }}
       />
     </div>
   );
@@ -401,13 +405,15 @@ function NodeDetail({
 
 export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: MobileFleetProps) {
   const { nodes, loading, lastSyncAt, refetch } = useMobileFleet();
-  const { activeNode, nodes: registryNodes, nodeMeta } = useNodes();
+  const { activeNode, nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
   const { isAdmin, can } = useAuth();
   const { experimental, experimentalReady } = useExperimental();
   // Bootstrap is experimental: the desktop entry and this pointer share the gate.
   const showBootstrapHint = experimentalReady && experimental;
   const updateStatus = useFleetUpdateStatus();
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [remoteAdmin, setRemoteAdmin] = useState<{ nodeId: number; focusPin: boolean } | null>(null);
+  const remoteAdminNodeId = remoteAdmin?.nodeId ?? null;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 5000);
@@ -543,10 +549,13 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
                         <OperatorTrustIndicator
                           nodeId={node.id}
                           enabled
-                          interactive={false}
+                          mode={registryNode?.mode ?? node.mode ?? null}
                           version={nodeUpdateStatus?.version ?? registryNode?.pilot_agent_version ?? null}
                           capabilities={nodeMeta?.get(node.id)?.capabilities ?? null}
-                          onOpen={() => {}}
+                          onLoadCapabilities={refreshNodeMeta
+                            ? () => { void refreshNodeMeta(node.id); }
+                            : undefined}
+                          onOpen={(id, intent) => setRemoteAdmin({ nodeId: id, focusPin: intent === 'pin' })}
                         />
                       ) : null}
                     />
@@ -570,6 +579,22 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
           )}
         </div>
       </div>
+      <RemoteAdministrationSheet
+        open={remoteAdminNodeId !== null}
+        onOpenChange={(open) => { if (!open) setRemoteAdmin(null); }}
+        node={remoteAdminNodeId !== null ? (nodes.find(n => n.id === remoteAdminNodeId) ?? null) : null}
+        canManage={remoteAdminNodeId !== null && can('node:manage', 'node', String(remoteAdminNodeId))}
+        version={remoteAdminNodeId !== null
+          ? (updateStatusByNodeId.get(remoteAdminNodeId)?.version
+              ?? registryNodes.find(n => n.id === remoteAdminNodeId)?.pilot_agent_version
+              ?? null)
+          : null}
+        capabilities={remoteAdminNodeId !== null ? (nodeMeta?.get(remoteAdminNodeId)?.capabilities ?? null) : null}
+        onRefreshCapabilities={remoteAdminNodeId !== null
+          ? () => { void refreshNodeMeta(remoteAdminNodeId, true); }
+          : undefined}
+        focusPinOnOpen={remoteAdmin?.focusPin ?? false}
+      />
       {overlays}
     </>
   );

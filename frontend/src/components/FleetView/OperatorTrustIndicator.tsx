@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { Badge, badgeVariants } from '@/components/ui/badge';
 import { useOperatorTrust } from '@/hooks/useOperatorTrust';
@@ -14,8 +15,13 @@ export interface OperatorTrustIndicatorProps {
     enabled: boolean;
     version?: string | null;
     capabilities?: readonly string[] | null;
-    onOpen: (nodeId: number) => void;
-    /** A phone row is itself a button; render a static chip there to avoid nesting controls. */
+    /** A proxy is judged by its capability probe; a Pilot by its key-id report. */
+    mode?: string | null;
+    /** `pin` asks the sheet to open on the pin step, for a node that needs one. */
+    onOpen: (nodeId: number, intent?: 'pin') => void;
+    /** Read the capability report for a proxy whose metadata has not loaded yet. */
+    onLoadCapabilities?: () => void;
+    /** A phone row can make the chip a sibling control instead of nesting a button. */
     interactive?: boolean;
 }
 
@@ -27,6 +33,8 @@ const STATE_ICON: Record<OperatorTrustStateId, typeof ShieldCheck> = {
     retired: ShieldAlert,
     foreign: ShieldAlert,
     too_old: ShieldAlert,
+    unknown: ShieldAlert,
+    unavailable: ShieldAlert,
 };
 
 /**
@@ -41,10 +49,28 @@ export function OperatorTrustIndicator({
     enabled,
     version,
     capabilities,
+    mode,
     onOpen,
+    onLoadCapabilities,
     interactive = true,
 }: OperatorTrustIndicatorProps) {
     const trust = useOperatorTrust({ nodeId, enabled, readPinBlock: false });
+    const intent = mode === 'pilot_agent' ? 'pin' as const : undefined;
+    const capabilitiesRequested = useRef(false);
+
+    useEffect(() => {
+        capabilitiesRequested.current = false;
+    }, [nodeId]);
+
+    // A proxy's truth is the capability report. Fleet does not read every
+    // remote node's metadata up front, so ask once from the chip itself;
+    // otherwise a capable proxy would read unknown until its details opened.
+    useEffect(() => {
+        if (!enabled || mode !== 'proxy' || Array.isArray(capabilities)) return;
+        if (capabilitiesRequested.current) return;
+        capabilitiesRequested.current = true;
+        onLoadCapabilities?.();
+    }, [enabled, mode, capabilities, onLoadCapabilities]);
 
     if (!enabled) return null;
 
@@ -72,7 +98,7 @@ export function OperatorTrustIndicator({
             return interactive ? (
                 <button
                     type="button"
-                    onClick={() => onOpen(nodeId)}
+                    onClick={() => (intent ? onOpen(nodeId, intent) : onOpen(nodeId))}
                     className={className}
                     data-testid="operator-trust-indicator"
                     data-state="unknown"
@@ -94,7 +120,7 @@ export function OperatorTrustIndicator({
         return null;
     }
 
-    const state = resolveOperatorTrustState(trust.identity, { version, capabilities });
+    const state = resolveOperatorTrustState(trust.identity, { version, capabilities, mode });
     const Icon = STATE_ICON[state];
     const label = OPERATOR_TRUST_LABEL[state];
     const stale = trust.error !== null;
@@ -127,7 +153,7 @@ export function OperatorTrustIndicator({
     return (
         <button
             type="button"
-            onClick={() => onOpen(nodeId)}
+            onClick={() => (intent ? onOpen(nodeId, intent) : onOpen(nodeId))}
             className={className}
             data-testid="operator-trust-indicator"
             data-state={state}

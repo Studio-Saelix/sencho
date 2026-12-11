@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import {
     ArrowUpCircle,
     Check,
@@ -52,6 +52,10 @@ export interface RemoteAdministrationSheetProps {
     version?: string | null;
     /** The node's advertised capabilities, when the metadata probe has run. */
     capabilities?: readonly string[] | null;
+    /** Read the capability report again, for a proxy whose report is missing. */
+    onRefreshCapabilities?: () => void;
+    /** When the Fleet chip asked for the pin step, focus it once the state is known. */
+    focusPinOnOpen?: boolean;
 }
 
 interface IdentityResult {
@@ -223,44 +227,37 @@ function PinResolution({
     loading,
     error,
     onRetry,
-    isPilot,
+    onVerify,
+    verifying,
     state,
+    sectionRef,
 }: {
     identity: OperatorIdentityView;
     pin: OperatorPinView | null;
     loading: boolean;
     error: string | null;
     onRetry: () => void;
-    isPilot: boolean;
+    onVerify: () => void;
+    verifying: boolean;
     state: OperatorTrustStateId;
+    sectionRef?: Ref<HTMLDivElement>;
 }) {
     return (
         <SheetSection title={state === 'retired' ? 'Re-pin the node' : 'Resolve on the node'}>
-            <div className="space-y-4">
+            <div ref={sectionRef} tabIndex={-1} className="space-y-4 outline-none" data-testid="operator-pin-step">
                 <p className="text-xs leading-relaxed text-stat-subtitle" data-testid="operator-pin-guidance">
                     {state === 'retired'
                         ? 'The node pins only a key this hub has retired. It must be re-pinned with the active key below before delegated administration can verify.'
                         : 'The active hub key is the value the node needs. The tunnel credential is separate, so no re-enrollment is needed for a pin change.'}
                 </p>
                 <KeyFacts identity={identity} />
-                {!isPilot && (
-                    <div className="space-y-2 rounded-md border border-card-border bg-card px-3 py-3" data-testid="operator-pin-proxy">
-                        <p className="text-xs leading-relaxed text-stat-value">
-                            This is a proxy node, so it pins the hub key on itself rather than from this hub. Sign in on the
-                            node and add this hub key through its operator trust settings, then read this state again.
-                        </p>
-                        <p className="text-xs leading-relaxed text-stat-subtitle">
-                            The hub cannot install a pin on a proxy remotely, and this panel does not try to.
-                        </p>
-                    </div>
-                )}
-                {isPilot && loading && (
+                {loading && (
                     <div className="space-y-2" data-testid="operator-pin-loading" aria-busy="true">
                         <Skeleton className="h-4 w-40" />
                         <Skeleton className="h-24 w-full" />
                     </div>
                 )}
-                {isPilot && !loading && error && (
+                {!loading && error && (
                     <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-3" data-testid="operator-pin-error">
                         <p className="text-xs text-destructive" role="alert">{error}</p>
                         <IconBusyButton
@@ -274,7 +271,68 @@ function PinResolution({
                         />
                     </div>
                 )}
-                {isPilot && !loading && !error && pin && <PinBlock pin={pin} />}
+                {!loading && !error && pin && <PinBlock pin={pin} />}
+                <div className="space-y-2 rounded-md border border-card-border bg-card px-3 py-3" data-testid="operator-pin-verify">
+                    <p className="text-xs leading-relaxed text-stat-subtitle">
+                        The state changes only when the agent reconnects and reports the key. A check before that reconnect
+                        cannot show it as pinned, so a failed check here is not a failed install.
+                    </p>
+                    <IconBusyButton
+                        size="sm"
+                        variant="outline"
+                        icon={RefreshCw}
+                        label="Verify pin"
+                        pending={verifying}
+                        onClick={onVerify}
+                        className={PHONE_TARGET_CLASS}
+                    />
+                </div>
+            </div>
+        </SheetSection>
+    );
+}
+
+/**
+ * The remediation for a proxy node. The hub cannot install a pin on a proxy,
+ * and the node has no operator trust settings surface: a local administrator
+ * posts the key through the node's own API, then the capability report proves it.
+ */
+function ProxyResolution({
+    identity,
+    state,
+}: {
+    identity: OperatorIdentityView;
+    state: OperatorTrustStateId;
+}) {
+    return (
+        <SheetSection title="Pin the hub key on the node">
+            <div className="space-y-3" data-testid="operator-pin-proxy">
+                <p className="text-xs leading-relaxed text-stat-value">
+                    {state === 'unknown'
+                        ? 'The hub has not read this proxy node capability report, so it cannot tell whether the hub key is pinned. If it is already pinned, read the capabilities again; otherwise a local administrator on the node posts the active hub key through the node API.'
+                        : 'This proxy node does not advertise delegated administration. A local administrator on the node posts the active hub key through the node API, then the capability report proves the pin.'}
+                </p>
+                <KeyFacts identity={identity} />
+                <div>
+                    <span className={KICKER_CLASS}>On the proxy node, signed in as a local administrator</span>
+                    <pre className="mt-1 overflow-x-auto rounded-md border border-card-border bg-card px-3 py-2 font-mono text-[11px] leading-relaxed text-stat-value" data-testid="operator-pin-proxy-cli">
+{`curl -X POST https://<node>/api/operator-trust/trusted-hubs \\
+  -H "Cookie: sencho_token=$NODE_SESSION" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "kid": "${identity.activeKid}",
+    "hubInstanceId": "<hub instance id>",
+    "publicKeyPem": "<hub public key>",
+    "fingerprint": "${identity.activeFingerprint}"
+  }'`}
+                    </pre>
+                </div>
+                <p className="text-xs leading-relaxed text-stat-subtitle">
+                    Read the hub key and instance id from <code className="font-mono">GET /api/operator-trust/hub-key</code> on
+                    the hub, then read the node pins back with <code className="font-mono">GET /api/operator-trust/trusted-hubs</code>.
+                    The fingerprint and instance id must match. The hub cannot install a pin on a proxy remotely, and this panel
+                    does not try to.
+                </p>
             </div>
         </SheetSection>
     );
@@ -400,13 +458,15 @@ curl -X DELETE https://<node>/api/operator-trust/trusted-hubs/<foreign_kid> \\
     );
 }
 
-function UpgradeResolution({ version }: { version?: string | null }) {
+function UpgradeResolution({ version, isPilot }: { version?: string | null; isPilot: boolean }) {
     return (
         <SheetSection title="Upgrade this node">
             <div className="space-y-3">
                 <p className="text-xs leading-relaxed text-stat-value">
                     This node does not advertise remote administration, so the hub refuses before it forwards any delegated
-                    action. A Pilot has no local UI, so upgrading is its only path.
+                    action. {isPilot
+                        ? 'A Pilot has no local UI, so upgrading is its only path.'
+                        : 'A proxy node can also pin this hub key through its local API once it runs a release that advertises delegated administration.'}
                 </p>
                 {version && (
                     <p className="font-mono text-xs text-stat-subtitle" data-testid="operator-too-old-version">
@@ -491,6 +551,8 @@ export function RemoteAdministrationSheet({
     canManage,
     version,
     capabilities,
+    onRefreshCapabilities,
+    focusPinOnOpen = false,
 }: RemoteAdministrationSheetProps) {
     const isPilot = node?.mode === 'pilot_agent';
     const trust = useOperatorTrust({
@@ -500,17 +562,30 @@ export function RemoteAdministrationSheet({
     });
     const [actionPending, setActionPending] = useState<'bind' | 'confirm' | null>(null);
     const [actionResult, setActionResult] = useState<IdentityResult | null>(null);
+    const pinStepRef = useRef<HTMLDivElement | null>(null);
+
+    const state = trust.identity
+        ? resolveOperatorTrustState(trust.identity, { version, capabilities, mode: node?.mode })
+        : null;
 
     useEffect(() => {
         setActionResult(null);
         setActionPending(null);
     }, [node?.id, open]);
 
+    // A chip click that asks for the pin step lands on it in one action, after
+    // the identity read has decided which section applies.
+    useEffect(() => {
+        if (!open || !focusPinOnOpen || (state !== 'unpinned' && state !== 'retired')) return;
+        const handle = window.setTimeout(() => {
+            pinStepRef.current?.scrollIntoView?.({ block: 'start' });
+            pinStepRef.current?.focus();
+        }, 0);
+        return () => window.clearTimeout(handle);
+    }, [open, focusPinOnOpen, state]);
+
     if (!node) return null;
 
-    const state = trust.identity
-        ? resolveOperatorTrustState(trust.identity, { version, capabilities })
-        : null;
     const answer = state ? operatorTrustAnswer({ state, version }) : null;
     const stale = trust.error !== null && trust.identity !== null;
     const asOf = trust.identity
@@ -567,12 +642,16 @@ export function RemoteAdministrationSheet({
             secondaryActions={[{
                 label: 'Refresh',
                 icon: RefreshCw,
-                onClick: () => { void trust.reload(); },
+                onClick: () => {
+                    onRefreshCapabilities?.();
+                    void trust.reload();
+                },
                 pending: trust.refreshing,
                 disabled: !canManage,
             }]}
             footerContext={asOf}
             size="lg"
+            constrainBodyWidth
         >
             <div data-testid="remote-administration-sheet">
                 <SheetSection title="Administration state">
@@ -649,16 +728,21 @@ export function RemoteAdministrationSheet({
 
                 {trust.identity && state && canManage && (
                     <>
-                        {(state === 'unpinned' || state === 'retired') && (
+                        {isPilot && (state === 'unpinned' || state === 'retired') && (
                             <PinResolution
                                 identity={trust.identity}
                                 pin={trust.pin}
                                 loading={trust.pinLoading}
                                 error={trust.pinError}
                                 onRetry={() => { void trust.reloadPin(); }}
-                                isPilot={isPilot}
+                                onVerify={() => { void trust.reload(); }}
+                                verifying={trust.refreshing}
                                 state={state}
+                                sectionRef={pinStepRef}
                             />
+                        )}
+                        {!isPilot && (state === 'unknown' || state === 'unavailable') && (
+                            <ProxyResolution identity={trust.identity} state={state} />
                         )}
                         {state === 'identity_unbound' && (
                             <BindIdentity
@@ -674,7 +758,7 @@ export function RemoteAdministrationSheet({
                             />
                         )}
                         {state === 'foreign' && <ForeignResolution identity={trust.identity} />}
-                        {state === 'too_old' && <UpgradeResolution version={version} />}
+                        {state === 'too_old' && <UpgradeResolution version={version} isPilot={isPilot} />}
                         {state === 'pinned' && <PinnedResolution identity={trust.identity} />}
                     </>
                 )}
