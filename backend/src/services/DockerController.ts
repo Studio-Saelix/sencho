@@ -1967,9 +1967,10 @@ class DockerController {
 
     const ownDir = path.join(baseDir, stackName);
     const absDirToStack = DockerController.buildAbsDirMap(stackNames, baseDir);
-    let containers: Array<{ Labels?: Record<string, string> }>;
+    let containers: Array<{ State?: string; Labels?: Record<string, string> }>;
     try {
       containers = await this.docker.listContainers({ all: true }) as Array<{
+        State?: string;
         Labels?: Record<string, string>;
       }>;
     } catch {
@@ -1997,12 +1998,26 @@ class DockerController {
       // A container of this project that still records a live folder outside
       // this stack's own is a same-named project running elsewhere. A folder
       // that no longer exists is a moved or renamed stack, which an `up` may
-      // legitimately adopt.
+      // legitimately adopt while its container is stopped. A running container
+      // from such a removed folder is still a live claim: its stack folder is
+      // gone, so the ownership index cannot see it, and an `up` here would
+      // replace that container.
       const foreignWorkingDir = await DockerController.existingForeignWorkingDir(labels, ownDir);
       if (foreignWorkingDir !== null) {
         return {
           safe: false,
           reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
+        };
+      }
+      const removedFolder = await DockerController.runningContainerFromRemovedFolder(
+        labels,
+        ownDir,
+        container.State === 'running',
+      );
+      if (removedFolder !== null) {
+        return {
+          safe: false,
+          reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(removedFolder)})`,
         };
       }
     }

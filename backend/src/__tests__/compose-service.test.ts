@@ -1278,6 +1278,27 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['deployStack', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
+    ['updateStack', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true)],
+  ])('refuses %s before Compose runs when a running container claims a removed folder', async (_label, run) => {
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      reason: 'the Compose project has a running container from a folder that no longer exists (hand-made-shop)',
+    });
+
+    await expect(run(ComposeService.getInstance(1))).rejects.toMatchObject({
+      name: 'ComposeProjectClaimError',
+      code: 'project_claim_conflict',
+      message: expect.stringContaining('hand-made-shop'),
+    });
+
+    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(mockRemoveContainers).not.toHaveBeenCalled();
+  });
+
   it('runs deploy when only this folder uses the project', async () => {
     mockSpawn.mockImplementation(() => {
       const proc = createMockProcess();
@@ -1291,6 +1312,19 @@ describe('ComposeService - same-named Compose project', () => {
 
     await expect(promise).resolves.toMatchObject({ recoveryId: null });
     expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+  });
+
+  it('runs update when only this folder uses the project', async () => {
+    setupAutoCloseSpawn();
+    mockListContainers.mockResolvedValue([]);
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+
+    const promise = ComposeService.getInstance(1).updateStack('my-stack');
+    await vi.advanceTimersByTimeAsync(3100);
+
+    await promise;
+    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+    expect(mockSpawn).toHaveBeenCalled();
   });
 });
 
