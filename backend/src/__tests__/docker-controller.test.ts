@@ -5275,6 +5275,43 @@ describe('DockerController - deleted stack volume cleanup', () => {
     expect(removed).toEqual([]);
   });
 
+  it('keeps the volume claimed by a running container from a removed original folder', async () => {
+    allStacksRef.current = ['copy'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/copy/')) return 'name: shared\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      { Name: 'shared_data', Labels: { 'com.docker.compose.project': 'shared' } },
+    ] });
+    mockDfSections({ volume: { Volumes: [
+      { Name: 'shared_data', UsageData: { RefCount: 0, Size: 10 } },
+    ] } });
+    mockDocker.listContainers.mockResolvedValue([{
+      State: 'running',
+      Labels: {
+        'com.docker.compose.project': 'shared',
+        'com.docker.compose.project.working_dir': '/test/compose/original',
+        'com.docker.compose.project.config_files': '/test/compose/original/compose.yaml',
+      },
+    }]);
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    const removed: string[] = [];
+    mockDocker.getVolume.mockImplementation((name: string) => ({
+      remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
+    }));
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+
+    expect(result).toEqual({
+      removed: 0,
+      remaining: ['shared_data'],
+      reason: 'container-outside-stack',
+    });
+    expect(removed).toEqual([]);
+  });
+
   it('reports no remaining volume when the identity is unknown but down already cleared it', async () => {
     allStacksRef.current = ['empty-env'];
     CacheService.getInstance().flush();
@@ -5604,7 +5641,7 @@ describe('DockerController - teardown project claim', () => {
     });
   });
 
-  it('allows a lone claimant whose container folder no longer exists', async () => {
+  it('allows a lone claimant whose stopped container folder no longer exists', async () => {
     allStacksRef.current = ['shop'];
     CacheService.getInstance().flush();
     vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
@@ -5614,14 +5651,15 @@ describe('DockerController - teardown project claim', () => {
       throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     });
     mockDocker.listContainers.mockResolvedValue([{
+      State: 'exited',
       Labels: {
         'com.docker.compose.project': 'shop',
         'com.docker.compose.project.working_dir': '/srv/old/shop',
         'com.docker.compose.project.config_files': '/srv/old/shop/compose.yaml',
       },
     }]);
-    // The old folder is gone: this is a moved or renamed stack, not a project
-    // that is still live somewhere else.
+    // The old folder is gone and its container is stopped: this is a moved or
+    // renamed stack, not a project that is still running somewhere else.
     vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
 
     const result = await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop');
@@ -5663,6 +5701,35 @@ describe('DockerController - teardown project claim', () => {
         reason: `the Compose project has a container running from another folder (${folder})`,
       });
     }
+  });
+
+  it('refuses a copy delete when the removed original still runs a container of the project', async () => {
+    allStacksRef.current = ['copy'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/copy/compose.yaml')) {
+        return 'name: shared\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    // The original folder was removed outside Sencho, but its container still
+    // runs and carries the project evidence. Nothing on the roster names it.
+    mockDocker.listContainers.mockResolvedValue([{
+      State: 'running',
+      Labels: {
+        'com.docker.compose.project': 'shared',
+        'com.docker.compose.project.working_dir': '/test/compose/original',
+        'com.docker.compose.project.config_files': '/test/compose/original/compose.yaml',
+      },
+    }]);
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+
+    const result = await DockerController.getInstance(1).teardownProjectClaim('copy', 'shared');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has a running container from a folder that no longer exists (original)',
+    });
   });
 
   it('allows a stack whose project directory is outside its folder but whose config file is its own', async () => {
