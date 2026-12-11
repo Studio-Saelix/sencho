@@ -236,6 +236,75 @@ describe('remove', () => {
     expect(result.message).toContain('sencho-agent compose environment');
   });
 
+  it('names all three environment variables that supply the removed pin', () => {
+    const key = generateHubKey();
+    pin(key);
+    const der = crypto.createPublicKey(key.publicKeyPem).export({ type: 'spki', format: 'der' });
+
+    const result = removeOperatorKeyringPin(key.kid, {
+      SENCHO_HUB_OPERATOR_INSTANCE: HUB_A,
+      SENCHO_HUB_OPERATOR_KID: key.kid,
+      SENCHO_HUB_OPERATOR_KEY_B64: der.toString('base64'),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain(
+      `WARNING: kid=${key.kid} is still supplied by SENCHO_HUB_OPERATOR_KID and `
+      + "SENCHO_HUB_OPERATOR_KEY_B64 and SENCHO_HUB_OPERATOR_INSTANCE in this container's environment.",
+    );
+    expect(result.message).toContain(
+      'Remove SENCHO_HUB_OPERATOR_KID and SENCHO_HUB_OPERATOR_KEY_B64 and '
+      + 'SENCHO_HUB_OPERATOR_INSTANCE from the sencho-agent compose environment',
+    );
+  });
+
+  it('names only the key id and instance when the base64 variable does not supply the pin', () => {
+    const key = generateHubKey();
+    pin(key);
+
+    const result = removeOperatorKeyringPin(key.kid, {
+      SENCHO_HUB_OPERATOR_INSTANCE: HUB_A,
+      SENCHO_HUB_OPERATOR_KID: key.kid,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain(
+      `WARNING: kid=${key.kid} is still supplied by SENCHO_HUB_OPERATOR_KID and `
+      + "SENCHO_HUB_OPERATOR_INSTANCE in this container's environment.",
+    );
+    expect(result.message).not.toContain('SENCHO_HUB_OPERATOR_KEY_B64');
+  });
+
+  it('names both key identifiers when the instance does not supply the pin', () => {
+    const key = generateHubKey();
+    pin(key);
+    const der = crypto.createPublicKey(key.publicKeyPem).export({ type: 'spki', format: 'der' });
+
+    const result = removeOperatorKeyringPin(key.kid, {
+      SENCHO_HUB_OPERATOR_KID: key.kid,
+      SENCHO_HUB_OPERATOR_KEY_B64: der.toString('base64'),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain(
+      `WARNING: kid=${key.kid} is still supplied by SENCHO_HUB_OPERATOR_KID and `
+      + "SENCHO_HUB_OPERATOR_KEY_B64 in this container's environment.",
+    );
+    expect(result.message).not.toContain('SENCHO_HUB_OPERATOR_INSTANCE');
+  });
+
+  it('names a single supplying variable unchanged', () => {
+    const key = generateHubKey();
+    pin(key);
+
+    const result = removeOperatorKeyringPin(key.kid, {
+      SENCHO_HUB_OPERATOR_KID: key.kid,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain(
+      `WARNING: kid=${key.kid} is still supplied by SENCHO_HUB_OPERATOR_KID in this container's environment.`,
+    );
+    expect(result.message).not.toContain('SENCHO_HUB_OPERATOR_KEY_B64');
+    expect(result.message).not.toContain('SENCHO_HUB_OPERATOR_INSTANCE');
+  });
+
   it('does not warn when the environment does not supply the pin', () => {
     const key = generateHubKey();
     const other = generateHubKey();
