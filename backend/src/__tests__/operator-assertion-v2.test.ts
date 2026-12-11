@@ -58,6 +58,7 @@ interface Hop {
 }
 const v2Hops: Hop[] = [];
 const v1Hops: Hop[] = [];
+const v1Requests: Array<{ method: string; url: string }> = [];
 const cacheHops: Hop[] = [];
 
 let v2Server: http.Server;
@@ -75,8 +76,13 @@ function metaAnswer(res: http.ServerResponse, capabilities: string[]): void {
   res.end(JSON.stringify({ version: '0.98.7', capabilities }));
 }
 
-function remote(capabilities: () => string[], hops: Hop[]): http.Server {
+function remote(
+  capabilities: () => string[],
+  hops: Hop[],
+  requests?: Array<{ method: string; url: string }>,
+): http.Server {
   return http.createServer((req, res) => {
+    requests?.push({ method: req.method ?? '', url: req.url ?? '' });
     if (req.url?.startsWith('/api/meta')) {
       metaAnswer(res, capabilities());
       return;
@@ -226,7 +232,7 @@ beforeAll(async () => {
   adminCookie = await loginAsTestAdmin(app);
 
   v2Server = remote(() => V2_CAPABILITIES, v2Hops);
-  v1Server = remote(() => ['fleet', 'stacks', 'operator-sessions-v1', 'operator-assertion-v1'], v1Hops);
+  v1Server = remote(() => ['fleet', 'stacks', 'operator-sessions-v1', 'operator-assertion-v1'], v1Hops, v1Requests);
   cacheServer = remote(() => [...cacheCapabilities], cacheHops);
   v2NodeId = db.addNode({
     name: 'v2-remote', type: 'remote', mode: 'proxy', compose_dir: '/tmp',
@@ -259,6 +265,7 @@ beforeEach(() => {
   resetOperatorAssertionV2SupportCacheForTest();
   v2Hops.length = 0;
   v1Hops.length = 0;
+  v1Requests.length = 0;
   cacheHops.length = 0;
   cacheCapabilities.length = 0;
   cacheCapabilities.push('fleet', 'stacks', 'operator-sessions-v1', 'operator-assertion-v1');
@@ -807,7 +814,9 @@ describe('route-scoped v2 minting at the hub gate', () => {
     expect(res.status).toBe(403);
     expect(res.body.code).toBe('SESSION_REQUIRED');
     expect(res.body.error).toMatch(/signed-in person session/i);
-    expect(v1Hops).toEqual([]);
+    // Record every request, including /api/meta, so this proves the hub did
+    // not probe the 0.98.6 node at all.
+    expect(v1Requests).toEqual([]);
   });
 
   it('keeps reads and deploys on the existing attribution with no assertion', async () => {

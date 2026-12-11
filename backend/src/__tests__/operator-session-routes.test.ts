@@ -14,6 +14,7 @@ import {
   adminRouteFor,
   PERSON_ONLY_ADMIN_ROUTES,
   SESSION_GATED_ADMIN_ROUTES,
+  type AdminRouteReason,
 } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 
 describe('isOperatorSessionAdminRoute', () => {
@@ -148,13 +149,58 @@ describe('isOperatorSessionAdminRoute', () => {
         // Every gated entry states its credential side explicitly; none may
         // rely on an absent field reading as the permissive side.
         expect(['person-only', 'person-or-granted-token'], key).toContain(entry.credential);
+        const reasons: AdminRouteReason[] = [
+          'destroys-recovery-data', 'exports-customer-data', 'recovery-custody',
+          'in-flight-restore-control', 'security-posture', 'instance-local',
+          'ordinary-maintenance',
+        ];
+        expect(reasons, key).toContain(entry.reason);
       } else {
         expect(entry.guard, key).toBeUndefined();
         expect(entry.credential, key).toBeUndefined();
+        // An existing-permission row carries no reason, except the two
+        // scan-result exports the header names as the deliberate exception.
+        if (entry.reason !== undefined) {
+          const exportException = entry.reason === 'exports-customer-data'
+            && (entry.path === '/security/scans/:scanId/sarif' || entry.path === '/security/vex/export');
+          expect(exportException, `${key} carries unexpected reason ${entry.reason}`).toBe(true);
+        }
       }
     }
     expect(SESSION_GATED_ADMIN_ROUTES.every((entry) => entry.decision === 'gated')).toBe(true);
     expect(PERSON_ONLY_ADMIN_ROUTES.every((entry) => entry.credential === 'person-only')).toBe(true);
+  });
+
+  it('gives every gated row exactly one reason and no route outside the table one', () => {
+    const reasons: AdminRouteReason[] = [
+      'destroys-recovery-data', 'exports-customer-data', 'recovery-custody',
+      'in-flight-restore-control', 'security-posture', 'instance-local',
+      'ordinary-maintenance',
+    ];
+    const gated = ADMIN_ROUTE_TABLE.filter((entry) => entry.decision === 'gated');
+    expect(gated.length).toBe(SESSION_GATED_ADMIN_ROUTES.length);
+    for (const entry of gated) {
+      const key = `${entry.method} ${entry.path}`;
+      expect(Object.prototype.hasOwnProperty.call(entry, 'reason'), key).toBe(true);
+      expect(reasons, key).toContain(entry.reason);
+      expect(typeof entry.reason, key).toBe('string');
+    }
+
+    // The two scan-result exports carry the export reason while staying on the
+    // existing permission, as the header exception says.
+    expect(adminRouteFor('GET', '/security/scans/42/sarif')?.reason).toBe('exports-customer-data');
+    expect(adminRouteFor('GET', '/security/vex/export')?.reason).toBe('exports-customer-data');
+
+    // A route outside the table classifies to no entry, so it has no reason.
+    for (const [method, path] of [
+      ['GET', '/settings'],
+      ['GET', '/system/prune/plan'],
+      ['POST', '/stacks'],
+      ['GET', '/diagnostics/extra'],
+      ['GET', '/users-extra'],
+    ]) {
+      expect(adminRouteFor(method, path), `${method} ${path}`).toBeUndefined();
+    }
   });
 
   it('classifies destructive recovery, security and egress as person-only', () => {

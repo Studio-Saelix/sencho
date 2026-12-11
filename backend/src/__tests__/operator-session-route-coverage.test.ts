@@ -343,6 +343,19 @@ describe('operator-sessions route coverage', () => {
     }
   });
 
+  it('classifies every security mutation, gated or not', () => {
+    const securityMutations = rows.filter((row) => row.file === 'security.ts'
+      && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(row.method.toUpperCase()));
+    expect(securityMutations.length).toBeGreaterThan(0);
+    const unclassified = securityMutations
+      .map((row) => `${row.method.toUpperCase()} ${row.fullPath.replace(/^\/api(?=\/|$)/, '') || '/'}`)
+      .filter((entry) => {
+        const [method, routePath] = entry.split(' ');
+        return adminRouteFor(method, routePath) === undefined;
+      });
+    expect(unclassified).toEqual([]);
+  });
+
   it('classifies every recovery route, gated or not', () => {
     const recoveryRows = rows.filter((row) => row.file === 'recovery.ts');
     expect(recoveryRows.length).toBeGreaterThan(0);

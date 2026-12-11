@@ -15,50 +15,88 @@
  *
  * ## Classification basis
  *
- * Person-only means the request does one of these, and each row carries the one
- * that applies:
+ * Every gated row carries exactly one `reason` from a closed list. The list is
+ * the written definition; a new effect has to join it rather than arrive as a
+ * one-off note.
  *
- *   1. It destroys or overwrites durable data: restore over live data, restore a
- *      path, overwrite files, delete a recovery point.
- *   2. It exports a copy of data for use outside the instance. The exports are
- *      named individually: `GET /recovery/points/:pointId/download`,
+ *   1. `destroys-recovery-data`: it destroys or overwrites recovery data or a
+ *      restore target — restore over live data, restore a path, overwrite files,
+ *      delete a recovery point, or delete a stored cloud object that may be the
+ *      only copy.
+ *   2. `exports-customer-data`: it exports a copy of the customer's data for use
+ *      outside the instance, such as a backup, a volume point, stack file bytes,
+ *      the audit log, a cloud archive, or the cloud target config and upload
+ *      that choose and move a copy. The rows are named individually:
+ *      `GET /recovery/points/:pointId/download`,
  *      `GET /stacks/:stackName/files/content`,
  *      `GET /stacks/:stackName/files/download`,
- *      `GET /stacks/:stackName/files/bulk-download`,
- *      `GET /audit-log/export`, `GET /cloud-backup/object/:keyB64/download`,
- *      `POST /cloud-backup/object/:keyB64/download` and
- *      `POST /cloud-backup/upload/:id`. `PUT /cloud-backup/config` is in the
- *      same set because a token that can repoint the target turns an upload into
- *      an exfiltration path. The cloud import and recover routes,
+ *      `GET /stacks/:stackName/files/bulk-download`, `GET /audit-log/export`,
+ *      `GET /cloud-backup/object/:keyB64/download` and its POST form,
+ *      `POST /cloud-backup/upload/:id` and `PUT /cloud-backup/config`. The
+ *      cloud import and recover routes,
  *      `POST /cloud-backup/object/:keyB64/import` and
  *      `POST /cloud-backup/recover`, write data back over the instance and are
- *      person-only as restores. `DELETE /cloud-backup/object/:keyB64` destroys
- *      a stored cloud object and is person-only with the destructive group.
- *      The security scan-result projections
- *      `GET /security/scans/:scanId/sarif` and `GET /security/vex/export` are
- *      pinned below as existing permission because they are read projections of
- *      scan results and published policy decisions, not a copy of durable data.
- *   3. It runs a data-destroying maintenance action by hand: a manual retention
- *      run.
- *   4. It changes the node's security posture: the security policy writes and
- *      vulnerability-scanner management.
+ *      in the destructive group instead. `DELETE /cloud-backup/object/:keyB64`
+ *      destroys a stored copy and is also in the destructive group.
+ *   3. `recovery-custody`: it changes who holds recovery data or how long it is
+ *      kept, or writes the repository that holds it: retention settings,
+ *      repository setup and a repository-wide check. The three repository-write
+ *      rows, `POST /recovery/storage/points`,
+ *      `POST /recovery/storage/roots/points` and
+ *      `POST /recovery/repository/check`, stay person-only by owner decision:
+ *      point creation consumes repository quota, and a repository check takes
+ *      the repository lock, so a long-lived token must not drive either. That is
+ *      a recorded decision, not an oversight.
+ *   4. `in-flight-restore-control`: it resolves a restore intent, cancels an
+ *      operation or releases a lock.
+ *   5. `security-posture`: security policy writes and vulnerability-scanner
+ *      management.
+ *   6. `instance-local`: user management and anything carrying credential or key
+ *      material. Every `/users` row, including the reads, is here: a hub
+ *      operator may not touch local accounts even though a read changes nothing.
+ *   7. `ordinary-maintenance`: replaceable Docker resource cleanup and ordinary
+ *      administration. The maintenance carve-out is explicit: the six `/system`
+ *      destruction routes, `POST /system/volumes/delete`,
+ *      `POST /system/images/delete`, `POST /system/prune/orphans`,
+ *      `POST /system/prune/system`, `POST /system/networks/delete` and
+ *      `POST /system/rollback/generations/:id/release`, destroy resources.
+ *      Containers, images, networks and rollback generations are replaceable,
+ *      and deleting an unused volume is maintenance in the same class, so those
+ *      six stay `person-or-granted-token` even though they look destructive.
+ *      `POST /system/networks` creates a network, and settings and diagnostics
+ *      change no recovery data and export no copy, so they carry the same
+ *      reason.
  *
  * Existing permission, stated plainly: reads that change nothing, export no
- * copy for use outside the instance, and return no credential material keep
- * their role permission even when the response is revealing, such as storage
- * identity or which roots are protected. Creating new durable state, as in a
+ * copy of the customer's data for use outside the instance, and return no
+ * credential material keep their role permission even when the response is
+ * revealing, such as storage identity or which roots are protected. Local user
+ * management is the exception: `/users` and `/users/:id/roles` are reads, but
+ * they belong to the instance, so every `/users` row is `instance-local` and is
+ * refused to a hub operator or an API token. Creating new durable state, as in a
  * deploy, a volume create or a file write, does not by itself make a route
  * person-only, so those stay at role permission.
  *
- * Separately, and not a stricter shade of person-only: routes whose response
- * carries credential or key material are never delegated at all. They stay
- * instance-local, use `local-user-session`, and refuse a hub operator or API
- * token outright.
+ * Security scan-result exports are the deliberate exception:
+ * `GET /security/scans/:scanId/sarif` and `GET /security/vex/export` are read
+ * projections of scan results and published policy decisions rather than a copy
+ * of backup or volume-point data, so they stay at existing permission. Each
+ * carries the `exports-customer-data` row reason so it cannot be read apart from
+ * the export clause, and the decision to keep it permitted is stated here.
  *
  * The backup download is both a read and person-only. It is the row that shows
  * why the export clause is separate from the read clause: an ordinary read is
  * not person-only merely because it returns bytes, but a copy of the backup data
  * leaving the instance is.
+ *
+ * `auto_upload` is written only inside `PUT /cloud-backup/config`, which is
+ * person-only, so a token cannot arm a scheduled upload. The scheduled upload
+ * and the scheduled retention of cloud objects are background paths and are
+ * unchanged; only the request routes are gated.
+ *
+ * Separately, and not a stricter shade of person-only: routes whose response
+ * carries credential or key material are never delegated at all. They stay
+ * instance-local and refuse a hub operator or API token outright.
  *
  * ## Route notes
  *
@@ -89,6 +127,23 @@ export type AdminRouteDecision = 'gated' | 'existing-permission';
  */
 export type AdminRouteCredential = 'person-only' | 'person-or-granted-token';
 
+/**
+ * The closed reason list. Every gated row carries exactly one; an
+ * existing-permission row carries none, except the two scan-result exports the
+ * header names as a deliberate exception, which carry `exports-customer-data`
+ * so the exception is read together with the clause. A new effect has to join
+ * this list, which is what keeps the written definition and the rows from
+ * drifting apart.
+ */
+export type AdminRouteReason =
+  | 'destroys-recovery-data'
+  | 'exports-customer-data'
+  | 'recovery-custody'
+  | 'in-flight-restore-control'
+  | 'security-posture'
+  | 'instance-local'
+  | 'ordinary-maintenance';
+
 interface AdminRouteBase {
   /** Method the route is mounted with. `HEAD` is matched as `GET`. */
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -102,12 +157,18 @@ export interface ExistingPermissionAdminRouteEntry extends AdminRouteBase {
   decision: 'existing-permission';
   guard?: undefined;
   credential?: undefined;
+  /**
+   * Absent except for the scan-result export exception named in the header,
+   * which carries `exports-customer-data` so the row is read with the clause.
+   */
+  reason?: AdminRouteReason;
 }
 
 export interface GatedAdminRouteEntry extends AdminRouteBase {
   decision: 'gated';
   guard: AdminRouteGuard;
   credential: AdminRouteCredential;
+  reason: AdminRouteReason;
 }
 
 export type AdminRouteEntry = ExistingPermissionAdminRouteEntry | GatedAdminRouteEntry;
@@ -135,46 +196,46 @@ export type AdminRouteEntry = ExistingPermissionAdminRouteEntry | GatedAdminRout
  */
 export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   // --- Operational settings -------------------------------------------------
-  { method: 'POST', path: '/settings', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Operational settings write.' },
-  { method: 'PATCH', path: '/settings', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Bulk operational settings write.' },
+  { method: 'POST', path: '/settings', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Operational settings write.' },
+  { method: 'PATCH', path: '/settings', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Bulk operational settings write.' },
 
   // --- User management (instance-local) -------------------------------------
-  { method: 'GET', path: '/users', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Lists local accounts.' },
-  { method: 'POST', path: '/users', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Creates a local account.' },
-  { method: 'PUT', path: '/users/:id', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Changes a local account.' },
-  { method: 'DELETE', path: '/users/:id', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Deletes a local account.' },
-  { method: 'POST', path: '/users/:id/mfa/reset', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Resets a local account second factor.' },
-  { method: 'GET', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Reads local role assignments.' },
-  { method: 'POST', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Grants a local role assignment.' },
-  { method: 'DELETE', path: '/users/:id/roles/:assignId', decision: 'gated', guard: 'local-user-session', credential: 'person-only', note: 'Revokes a local role assignment.' },
+  { method: 'GET', path: '/users', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Lists local accounts.' },
+  { method: 'POST', path: '/users', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Creates a local account.' },
+  { method: 'PUT', path: '/users/:id', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Changes a local account.' },
+  { method: 'DELETE', path: '/users/:id', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Deletes a local account.' },
+  { method: 'POST', path: '/users/:id/mfa/reset', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Resets a local account second factor.' },
+  { method: 'GET', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Reads local role assignments.' },
+  { method: 'POST', path: '/users/:id/roles', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Grants a local role assignment.' },
+  { method: 'DELETE', path: '/users/:id/roles/:assignId', decision: 'gated', guard: 'local-user-session', credential: 'person-only', reason: 'instance-local', note: 'Revokes a local role assignment.' },
 
   // --- Maintenance mutations ------------------------------------------------
-  { method: 'POST', path: '/system/prune/orphans', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Prunes orphaned resources.' },
-  { method: 'POST', path: '/system/prune/system', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Prunes the system image store.' },
-  { method: 'POST', path: '/system/images/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Deletes an image.' },
-  { method: 'POST', path: '/system/rollback/generations/:id/release', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Releases a rollback generation.' },
-  { method: 'POST', path: '/system/volumes/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Deletes a volume.' },
-  { method: 'POST', path: '/system/networks/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Deletes a network.' },
-  { method: 'POST', path: '/system/networks', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Creates a network.' },
+  { method: 'POST', path: '/system/prune/orphans', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Prunes orphaned resources.' },
+  { method: 'POST', path: '/system/prune/system', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Prunes the system image store.' },
+  { method: 'POST', path: '/system/images/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Deletes an image.' },
+  { method: 'POST', path: '/system/rollback/generations/:id/release', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Releases a rollback generation.' },
+  { method: 'POST', path: '/system/volumes/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Deletes a volume.' },
+  { method: 'POST', path: '/system/networks/delete', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Deletes a network.' },
+  { method: 'POST', path: '/system/networks', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Creates a network.' },
 
   // --- Diagnostics ----------------------------------------------------------
-  { method: 'GET', path: '/diagnostics', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Reads node diagnostics.' },
-  { method: 'GET', path: '/diagnostics/environment', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', note: 'Reads the node environment report.' },
+  { method: 'GET', path: '/diagnostics', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Reads node diagnostics.' },
+  { method: 'GET', path: '/diagnostics/environment', decision: 'gated', guard: 'user-session', credential: 'person-or-granted-token', reason: 'ordinary-maintenance', note: 'Reads the node environment report.' },
 
   // --- Recovery: person-only destructive writes and exfiltration-reach reads -
-  { method: 'POST', path: '/recovery/repository', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Provisioning or replacing the recovery repository is a repository write.' },
-  { method: 'POST', path: '/recovery/repository/check', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A repository-wide check is a repository write and takes the repository lock.' },
-  { method: 'PUT', path: '/recovery/settings', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Retention settings decide which points are deleted, so this is gated as a repository write.' },
-  { method: 'POST', path: '/recovery/retention/execute', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A retention run deletes points, so a token must not start one.' },
-  { method: 'POST', path: '/recovery/storage/points', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Creating a point consumes repository space.' },
-  { method: 'POST', path: '/recovery/storage/roots/points', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Creating a directory point consumes repository space.' },
-  { method: 'POST', path: '/recovery/points/:pointId/restore', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Restoring a point is destructive to the target data.' },
-  { method: 'POST', path: '/recovery/points/:pointId/restore/path', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Restoring one path is the same destructive restore authority.' },
-  { method: 'GET', path: '/recovery/points/:pointId/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A backup download is exfiltration reach for a long-lived token even though it is a read.' },
-  { method: 'POST', path: '/recovery/points/:pointId/overwrite', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'An overwrite replaces the live volume or directory.' },
-  { method: 'POST', path: '/recovery/restores/:intentId/resolve', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Resolving an overwrite completes or rolls back the overwrite.' },
-  { method: 'POST', path: '/recovery/operations/:id/cancel', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'A token must not start or stop a restore.' },
-  { method: 'POST', path: '/recovery/locks/release', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Releasing a stale volume lock reopens review of a possibly half-written restore.' },
+  { method: 'POST', path: '/recovery/repository', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Provisioning or replacing the recovery repository is a repository write.' },
+  { method: 'POST', path: '/recovery/repository/check', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'A repository-wide check is a repository write and takes the repository lock.' },
+  { method: 'PUT', path: '/recovery/settings', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Retention settings decide which points are deleted, so this is gated as a repository write.' },
+  { method: 'POST', path: '/recovery/retention/execute', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'A retention run deletes points, so a token must not start one.' },
+  { method: 'POST', path: '/recovery/storage/points', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Creating a point consumes repository space.' },
+  { method: 'POST', path: '/recovery/storage/roots/points', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'recovery-custody', note: 'Creating a directory point consumes repository space.' },
+  { method: 'POST', path: '/recovery/points/:pointId/restore', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'Restoring a point is destructive to the target data.' },
+  { method: 'POST', path: '/recovery/points/:pointId/restore/path', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'Restoring one path is the same destructive restore authority.' },
+  { method: 'GET', path: '/recovery/points/:pointId/download', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'A backup download is exfiltration reach for a long-lived token even though it is a read.' },
+  { method: 'POST', path: '/recovery/points/:pointId/overwrite', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'An overwrite replaces the live volume or directory.' },
+  { method: 'POST', path: '/recovery/restores/:intentId/resolve', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'in-flight-restore-control', note: 'Resolving an overwrite completes or rolls back the overwrite.' },
+  { method: 'POST', path: '/recovery/operations/:id/cancel', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'in-flight-restore-control', note: 'A token must not start or stop a restore.' },
+  { method: 'POST', path: '/recovery/locks/release', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'in-flight-restore-control', note: 'Releasing a stale volume lock reopens review of a possibly half-written restore.' },
 
   // --- Recovery: deliberately left on the existing permission --------------
   { method: 'GET', path: '/recovery/node', decision: 'existing-permission', note: 'Node recovery metadata read.' },
@@ -190,17 +251,17 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'GET', path: '/recovery/operations/:id', decision: 'existing-permission', note: 'Operation status read.' },
 
   // --- Stack files, audit export and cloud backup: person-only egress/restores -
-  { method: 'GET', path: '/stacks/:stackName/files/content', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Reads file bytes out of a stack; the response is a copy of data leaving the instance.' },
-  { method: 'GET', path: '/stacks/:stackName/files/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Downloads file bytes out of a stack; the response is a copy of data leaving the instance.' },
-  { method: 'GET', path: '/stacks/:stackName/files/bulk-download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Packages selected stack files into an archive and sends it out of the instance.' },
-  { method: 'GET', path: '/audit-log/export', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Exports the audit log as a file; the response is a copy of data leaving the instance.' },
-  { method: 'GET', path: '/cloud-backup/object/:keyB64/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Downloads a cloud backup archive; the response is a copy of data leaving the instance.' },
-  { method: 'POST', path: '/cloud-backup/object/:keyB64/download', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Downloads and decrypts a cloud backup archive; the response is a copy of data leaving the instance.' },
-  { method: 'POST', path: '/cloud-backup/object/:keyB64/import', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Imports a cloud archive back into this instance; this is a restore over live state.' },
-  { method: 'POST', path: '/cloud-backup/recover', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Recovers another installation\'s cloud archive; this is a restore over live state.' },
-  { method: 'POST', path: '/cloud-backup/upload/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Sends a local backup to the configured cloud target; this is data leaving the instance.' },
-  { method: 'PUT', path: '/cloud-backup/config', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Names the cloud target and can set auto_upload; a token that can repoint it turns upload into exfiltration.' },
-  { method: 'DELETE', path: '/cloud-backup/object/:keyB64', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Deletes a stored cloud backup object; it may be the only copy, so this destroys durable data.' },
+  { method: 'GET', path: '/stacks/:stackName/files/content', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Reads file bytes out of a stack; the response is a copy of data leaving the instance.' },
+  { method: 'GET', path: '/stacks/:stackName/files/download', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Downloads file bytes out of a stack; the response is a copy of data leaving the instance.' },
+  { method: 'GET', path: '/stacks/:stackName/files/bulk-download', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Packages selected stack files into an archive and sends it out of the instance.' },
+  { method: 'GET', path: '/audit-log/export', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Exports the audit log as a file; the response is a copy of data leaving the instance.' },
+  { method: 'GET', path: '/cloud-backup/object/:keyB64/download', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Downloads a cloud backup archive; the response is a copy of data leaving the instance.' },
+  { method: 'POST', path: '/cloud-backup/object/:keyB64/download', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Downloads and decrypts a cloud backup archive; the response is a copy of data leaving the instance.' },
+  { method: 'POST', path: '/cloud-backup/object/:keyB64/import', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'Imports a cloud archive back into this instance; this is a restore over live state.' },
+  { method: 'POST', path: '/cloud-backup/recover', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'Recovers another installation\'s cloud archive; this is a restore over live state.' },
+  { method: 'POST', path: '/cloud-backup/upload/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Sends a local backup to the configured cloud target; this is data leaving the instance.' },
+  { method: 'PUT', path: '/cloud-backup/config', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Names the cloud target and can set auto_upload; a token that can repoint it turns upload into exfiltration.' },
+  { method: 'DELETE', path: '/cloud-backup/object/:keyB64', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'destroys-recovery-data', note: 'Deletes a stored cloud backup object; it may be the only copy, so this destroys durable data.' },
 
   // --- Allow side: ordinary reads and non-egress writes ----------------------
   { method: 'GET', path: '/stacks/:stackName/files', decision: 'existing-permission', note: 'Lists stack files and metadata; returns no file bytes.' },
@@ -213,31 +274,37 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'GET', path: '/cloud-backup/recovery-archives', decision: 'existing-permission', note: 'Lists recovery archives; it exports no copy and returns no credential material.' },
   { method: 'GET', path: '/cloud-backup/status/:id', decision: 'existing-permission', note: 'Reads upload status; it exports no copy and returns no credential material.' },
 
+  // --- Security scan work that stays on the existing permission ------------
+  { method: 'POST', path: '/security/scan', decision: 'existing-permission', note: 'Runs a scan and writes its results; it changes no security policy and exports no customer data copy.' },
+  { method: 'POST', path: '/security/scan/stack', decision: 'existing-permission', note: 'Runs a stack scan and writes its results; it changes no security policy and exports no customer data copy.' },
+  { method: 'POST', path: '/security/scan-node', decision: 'existing-permission', note: 'Runs a node scan and writes its results; it changes no security policy and exports no customer data copy.' },
+  { method: 'POST', path: '/security/sbom', decision: 'existing-permission', note: 'Generates an SBOM from a scan request; it changes no security policy and exports no customer data copy.' },
+
   // --- Security reads that stay on the existing permission -------------------
   { method: 'GET', path: '/security/policies', decision: 'existing-permission', note: 'Reads the scan policies as they stand; changes nothing and returns no credential material.' },
   { method: 'GET', path: '/security/scans', decision: 'existing-permission', note: 'Lists scan results; exports no copy for use outside the instance.' },
   { method: 'GET', path: '/security/scans/:scanId', decision: 'existing-permission', note: 'Reads one scan result; exports no copy for use outside the instance.' },
-  { method: 'GET', path: '/security/scans/:scanId/sarif', decision: 'existing-permission', note: 'Projects one scan result as SARIF; a read projection of scan results, not a copy of durable backup data.' },
-  { method: 'GET', path: '/security/vex/export', decision: 'existing-permission', note: 'Projects the published policy decisions as OpenVEX; changes nothing and exports no durable data copy.' },
+  { method: 'GET', path: '/security/scans/:scanId/sarif', decision: 'existing-permission', reason: 'exports-customer-data', note: 'Projects one scan result as SARIF; a read projection of scan results, not a copy of durable backup data, so it stays permitted as the header exception.' },
+  { method: 'GET', path: '/security/vex/export', decision: 'existing-permission', reason: 'exports-customer-data', note: 'Projects the published policy decisions as OpenVEX; it changes nothing and exports no durable data copy, so it stays permitted as the header exception.' },
 
   // --- Security policy writes outside recovery, all person-only --------------
-  { method: 'PUT', path: '/security/trivy-auto-update', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes the scanner update policy.' },
-  { method: 'PUT', path: '/security/cve-intel-enabled', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes outbound vulnerability intelligence policy.' },
-  { method: 'PUT', path: '/security/deploy-block-honor-suppressions', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes whether accepted findings may stop blocking a deploy.' },
-  { method: 'PUT', path: '/security/evidence-policy', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes what the pre-deploy gate may do when evidence is missing.' },
-  { method: 'PUT', path: '/security/pre-deploy-scan-advisory', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes the pre-deploy security advisory policy.' },
-  { method: 'POST', path: '/security/policies', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Creates a scan policy.' },
-  { method: 'PUT', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes a scan policy.' },
-  { method: 'DELETE', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Deletes a scan policy.' },
-  { method: 'POST', path: '/security/suppressions', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Accepts a vulnerability risk.' },
-  { method: 'PUT', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes a vulnerability risk acceptance.' },
-  { method: 'DELETE', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Withdraws a vulnerability risk acceptance.' },
-  { method: 'POST', path: '/security/misconfig-acks', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Acknowledges a misconfiguration finding.' },
-  { method: 'PUT', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Changes a misconfiguration acknowledgement.' },
-  { method: 'DELETE', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Withdraws a misconfiguration acknowledgement.' },
-  { method: 'POST', path: '/security/trivy-install', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Installs the vulnerability scanner on this node, which is a security write.' },
-  { method: 'DELETE', path: '/security/trivy-install', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Removes the vulnerability scanner from this node, which is a security write.' },
-  { method: 'POST', path: '/security/trivy-update', decision: 'gated', guard: 'user-session', credential: 'person-only', note: 'Updates the vulnerability scanner on this node, which is a security write.' },
+  { method: 'PUT', path: '/security/trivy-auto-update', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes the scanner update policy.' },
+  { method: 'PUT', path: '/security/cve-intel-enabled', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes outbound vulnerability intelligence policy.' },
+  { method: 'PUT', path: '/security/deploy-block-honor-suppressions', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes whether accepted findings may stop blocking a deploy.' },
+  { method: 'PUT', path: '/security/evidence-policy', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes what the pre-deploy gate may do when evidence is missing.' },
+  { method: 'PUT', path: '/security/pre-deploy-scan-advisory', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes the pre-deploy security advisory policy.' },
+  { method: 'POST', path: '/security/policies', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Creates a scan policy.' },
+  { method: 'PUT', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes a scan policy.' },
+  { method: 'DELETE', path: '/security/policies/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Deletes a scan policy.' },
+  { method: 'POST', path: '/security/suppressions', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Accepts a vulnerability risk.' },
+  { method: 'PUT', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes a vulnerability risk acceptance.' },
+  { method: 'DELETE', path: '/security/suppressions/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Withdraws a vulnerability risk acceptance.' },
+  { method: 'POST', path: '/security/misconfig-acks', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Acknowledges a misconfiguration finding.' },
+  { method: 'PUT', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Changes a misconfiguration acknowledgement.' },
+  { method: 'DELETE', path: '/security/misconfig-acks/:id', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Withdraws a misconfiguration acknowledgement.' },
+  { method: 'POST', path: '/security/trivy-install', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Installs the vulnerability scanner on this node, which is a security write.' },
+  { method: 'DELETE', path: '/security/trivy-install', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Removes the vulnerability scanner from this node, which is a security write.' },
+  { method: 'POST', path: '/security/trivy-update', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'security-posture', note: 'Updates the vulnerability scanner on this node, which is a security write.' },
 ];
 
 const ROUTE_MATCHERS = ADMIN_ROUTE_TABLE.map((entry) => {

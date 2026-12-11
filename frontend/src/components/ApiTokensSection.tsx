@@ -82,7 +82,7 @@ function formatRelative(ts: number): string {
  */
 const NODE_ADMIN_ENABLE_WARNING = [
     'will be able to administer remote nodes on a capable node: change settings, run maintenance and read diagnostics, within the operator session boundary.',
-    'It does not cover restore, exports or security policy. Restoring a point, overwriting a volume, retention, the recovery backup download, stack file content and downloads, the audit-log export, cloud backup download/upload/config/import/recover/delete, and every security policy write stay person-session-only and refuse an API token even with this grant.',
+    'It does not cover restore, exports or security policy, including restoring a point, overwriting a volume, retention, the recovery backup download, stack file content and downloads, the audit-log export, cloud backup download/upload/config/import/recover/delete, and every security policy write. All of these stay person-session-only and refuse an API token even with this grant.',
     'The Trivy auto-update switch is part of security policy; installing, updating or removing the scanner binary is separate scanner management. Both stay person-session-only and neither is covered by this grant.',
     'It still cannot manage users, API tokens, secrets, host bootstrap or signing-key rotation. Browsing recovery metadata and point paths stays readable without this grant.',
 ];

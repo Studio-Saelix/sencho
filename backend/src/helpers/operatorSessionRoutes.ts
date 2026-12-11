@@ -42,7 +42,7 @@ export const OPERATOR_SESSION_REQUIRED_MESSAGE =
  * can never work here.
  */
 export const OPERATOR_PERSON_SESSION_REQUIRED_MESSAGE =
-  'This destructive recovery or security action requires a signed-in person session. An API token is not accepted here, even one an administrator has enabled for node administration; sign in on the hub and retry.';
+  'This action needs a signed-in person session. An API token is not accepted here, even one an administrator has enabled for node administration; sign in on the hub and retry.';
 
 /**
  * The plain message for an instance-local route. The action can never be

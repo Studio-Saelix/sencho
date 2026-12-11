@@ -368,6 +368,10 @@ describe('the allow side stays existing permission', () => {
     '/recovery/operations/:id',
     '/security/scans/:scanId',
     '/security/scans/:scanId/sarif',
+    '/security/scan',
+    '/security/scan/stack',
+    '/security/scan-node',
+    '/security/sbom',
   ]);
 
   it.each(EXISTING_PERMISSION
