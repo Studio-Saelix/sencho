@@ -160,6 +160,55 @@ describe('DockerController - fail-closed teardown roster', () => {
     expect(removedRef.current).toEqual([]);
   });
 
+  it('keeps a leftover volume created before a never-deployed copy whose original folder is gone', async () => {
+    await write('copy', 'compose.yaml', COPY);
+    // The original was taken down and its folder removed, so no container and
+    // no readable identity ties it to the project. Its volume predates the copy
+    // folder, which has never been deployed.
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      {
+        Name: 'shared_data',
+        CreatedAt: '2020-01-01T00:00:00Z',
+        Labels: { 'com.docker.compose.project': 'shared' },
+      },
+    ] });
+
+    const preflight = await DockerController.getInstance(1).teardownProjectClaim(
+      'copy',
+      'shared',
+      { requireVolumeAttribution: true },
+    );
+    expect(preflight).toEqual({
+      safe: false,
+      reason: 'a volume of the Compose project was created before this stack folder and may belong to another stack',
+    });
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+
+    expect(result).toEqual({
+      removed: 0,
+      remaining: ['shared_data'],
+      reason: 'volume-before-stack',
+    });
+    expect(removedRef.current).toEqual([]);
+  });
+
+  it('still removes a genuinely unused volume created after the stack folder', async () => {
+    await write('copy', 'compose.yaml', COPY);
+    mockDocker.listVolumes.mockResolvedValue({ Volumes: [
+      {
+        Name: 'shared_data',
+        CreatedAt: new Date().toISOString(),
+        Labels: { 'com.docker.compose.project': 'shared' },
+      },
+    ] });
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+
+    expect(result).toEqual({ removed: 1, remaining: [] });
+    expect(removedRef.current).toEqual(['shared_data']);
+  });
+
   it('still allows a plain teardown beside a folder it cannot read', async () => {
     await write('copy', 'compose.yaml', COPY);
     await write('original', 'compose.yaml', COPY);

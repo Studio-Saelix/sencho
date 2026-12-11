@@ -868,6 +868,48 @@ export class ComposeService {
   }
 
   /**
+   * Refuse a stack-scoped container action whose Compose project is claimed by
+   * another stack. Take down, restart and stop address a whole Compose project,
+   * so a project two folders both declare would act on the other folder's
+   * containers wherever they run. The check resolves the project from the same
+   * authored invocation Compose uses and applies the teardown claim rule.
+   *
+   * A stack whose identity cannot be read is refused rather than guessed: an
+   * unknown project cannot be shown to exclude another stack's containers.
+   * `requireVolumeAttribution` adds the volume-bearing rule for a take down
+   * that removes volumes, so the refusal happens before anything is stopped.
+   */
+  public async assertStackActionProjectClaimSafe(
+    stackName: string,
+    action: 'take down' | 'restart' | 'stop',
+    options: { requireVolumeAttribution?: boolean } = {},
+  ): Promise<void> {
+    let identity: ComposeIdentity;
+    try {
+      identity = await readComposeProjectIdentity(stackName, this.nodeId);
+    } catch {
+      identity = { project: null, unknown: true };
+    }
+    if (identity.unknown || !identity.project) {
+      throw new ComposeProjectClaimError(
+        `Sencho cannot ${action} "${stackName}" because its Compose identity could not be read. `
+        + 'Nothing was stopped; fix the stack\'s Compose file and .env, then try again.',
+      );
+    }
+    const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
+      stackName,
+      identity.project,
+      options,
+    );
+    if (!claim.safe) {
+      throw new ComposeProjectClaimError(
+        `Sencho cannot ${action} "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
+        + 'Nothing was stopped; give one stack its own Compose project name or stop the other stack, then try again.',
+      );
+    }
+  }
+
+  /**
    * The node facts the secret volume evaluator needs: one label-filtered
    * volume list, plus the container list only when the model names a
    * container with `volumes_from` or `pid`.
@@ -1902,6 +1944,15 @@ export class ComposeService {
     // Resolve the arguments first: a stack whose compose cannot be resolved is
     // refused before anything is touched, and must not cost a live gate.
     const args = await this.authoredComposeArgs(stackName, [action]);
+    // A scheduled down, stop or restart addresses the whole Compose project,
+    // so a project another folder also declares would stop or restart that
+    // folder's containers. `start` is excluded because it stops nothing.
+    if (action !== 'start') {
+      await this.assertStackActionProjectClaimSafe(
+        stackName,
+        action === 'down' ? 'take down' : action,
+      );
+    }
     // Before the command, not after: compose stops containers one at a time
     // against a 10s Docker stop timeout, and a gate poll landing in that window
     // would record the deliberate stop as a failed update. `start` is excluded
@@ -1939,6 +1990,13 @@ export class ComposeService {
       if (options?.removeVolumes) args.push('--volumes');
       if (removeOrphans) args.push('--remove-orphans');
       const composeArgs = await this.authoredComposeArgs(stackName, args);
+      // A take down is a Compose `down` for the whole project. A project two
+      // folders declare would stop the other folder's containers, so refuse
+      // before anything is stopped. A volume-bearing take down also applies the
+      // volume attribution rule here, not after the containers are gone.
+      await this.assertStackActionProjectClaimSafe(stackName, 'take down', {
+        requireVolumeAttribution: options?.removeVolumes === true,
+      });
       await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
       await this.execute('docker', composeArgs, stackDir, ws);
     });
