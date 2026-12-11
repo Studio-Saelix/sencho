@@ -132,6 +132,34 @@ describe('DockerController - fail-closed teardown roster', () => {
     });
   });
 
+  it('keeps the unreadable original leftover volume when its copy is deleted with volumes', async () => {
+    await write('original', 'compose.yaml', COPY);
+    await write('copy', 'compose.yaml', COPY);
+    // The original was taken down before its folder became unreadable, so it
+    // has no container; only the leftover named volume ties it to the project.
+    await fs.chmod(path.join(composeDirRef.current, 'original'), 0o000);
+
+    const preflight = await DockerController.getInstance(1).teardownProjectClaim(
+      'copy',
+      'shared',
+      { requireVolumeAttribution: true },
+    );
+    expect(preflight).toEqual({
+      safe: false,
+      reason: 'an unreadable stack (original) may claim the Compose project',
+    });
+
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+
+    expect(result).toEqual({
+      removed: 0,
+      remaining: ['shared_data'],
+      reason: 'unreadable-stack',
+      unreadableStack: 'original',
+    });
+    expect(removedRef.current).toEqual([]);
+  });
+
   it('still allows a plain teardown beside a folder it cannot read', async () => {
     await write('copy', 'compose.yaml', COPY);
     await write('original', 'compose.yaml', COPY);

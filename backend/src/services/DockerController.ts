@@ -1598,7 +1598,7 @@ class DockerController {
     | { safe: true }
     | {
         safe: false;
-        reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable';
+        reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack';
         unreadableStack?: string;
       }
   > {
@@ -1609,6 +1609,27 @@ class DockerController {
     } catch {
       // Without a complete roster the project claim cannot be checked.
       return { safe: false, reason: 'roster-unreadable' };
+    }
+    // A container that still runs carrying this project, from a folder that no
+    // longer exists, is the removed original's claim on the project and its
+    // volumes. No stack folder is left on the roster to prove it, so read the
+    // live containers before deciding the project is unused.
+    const containers = await this.docker.listContainers({ all: true }) as Array<{
+      State?: string;
+      Labels?: Record<string, string>;
+    }>;
+    const ownStackDir = path.join(baseDir, stackName);
+    for (const container of containers) {
+      const labels = container.Labels ?? {};
+      const claimed = labels['com.docker.compose.project'];
+      if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
+      if (await DockerController.runningContainerFromRemovedFolder(
+        labels,
+        ownStackDir,
+        container.State === 'running',
+      )) {
+        return { safe: false, reason: 'container-outside-stack' };
+      }
     }
     const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
     if (index.ambiguousProjects.has(project)) {
@@ -1636,7 +1657,7 @@ class DockerController {
 
   /** Operator-readable reason for a refused volume cleanup claim. */
   private static volumeCleanupClaimReason(
-    claim: { reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable'; unreadableStack?: string },
+    claim: { reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack'; unreadableStack?: string },
   ): string {
     switch (claim.reason) {
       case 'identity-unreadable': return 'its Compose identity could not be read';
@@ -1644,6 +1665,7 @@ class DockerController {
       case 'other-stack': return 'the Compose project belongs to another stack';
       case 'unreadable-stack': return `an unreadable stack (${claim.unreadableStack ?? 'unknown'}) may claim the Compose project`;
       case 'roster-unreadable': return 'the stack roster could not be read';
+      case 'container-outside-stack': return 'a running container of the Compose project was started from a folder that no longer exists';
     }
   }
 
@@ -1661,7 +1683,7 @@ class DockerController {
   public async pruneVolumesForDeletedStack(stackName: string): Promise<{
     removed: number;
     remaining: string[];
-    reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'daemon-refused';
+    reason?: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack' | 'daemon-refused';
     /** The folder name whose unreadable identity blocks the cleanup, when one can be named. */
     unreadableStack?: string;
   }> {
@@ -1803,9 +1825,11 @@ class DockerController {
     // the strongest evidence that the project is in use elsewhere. It covers
     // broken or unreadable Compose text, where parsing can miss a form. A path
     // that no longer names any stack (a moved or renamed folder, or a symlink)
-    // is not another stack and must not block a lone claimant's own delete.
+    // does not block a lone claimant's own delete while that container is
+    // stopped; a running container from a removed folder is still checked.
     const absDirToStack = DockerController.buildAbsDirMap(allStackNames, baseDirForProject);
     const allContainers = await this.docker.listContainers({ all: true }) as Array<{
+      State?: string;
       Labels?: Record<string, string>;
     }>;
     // A container started from this stack folder under a different project
@@ -1859,6 +1883,21 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
+        };
+      }
+      // A running container started from a folder removed outside Sencho is
+      // still a live claim: its stack folder is gone, so the roster cannot
+      // show it, but deleting this folder's project would stop that container
+      // and remove its volume.
+      const removedFolder = await DockerController.runningContainerFromRemovedFolder(
+        labels,
+        path.join(baseDirForProject, stackName),
+        container.State === 'running',
+      );
+      if (removedFolder !== null) {
+        return {
+          safe: false,
+          reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(removedFolder)})`,
         };
       }
     }
@@ -4962,6 +5001,38 @@ class DockerController {
       return null;
     }
     return null;
+  }
+
+  /**
+   * The recorded working folder of a running container when that folder no
+   * longer exists on disk. The container is still live and still carries the
+   * Compose project, so the project and its volumes are still claimed even
+   * though no stack folder is left for the teardown roster to list. A stopped
+   * container, and a container whose folder still exists, are handled by the
+   * existing ownership rules instead.
+   */
+  private static async runningContainerFromRemovedFolder(
+    labels: Record<string, string> | undefined,
+    stackDir: string,
+    running: boolean,
+  ): Promise<string | null> {
+    if (!running || !labels) return null;
+    // `--project-directory` may point elsewhere while the stack's own config
+    // file still defines the project; that is not a removed folder.
+    if (DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
+    const workingDir = labels['com.docker.compose.project.working_dir'];
+    if (!workingDir || !path.isAbsolute(workingDir)) return null;
+    const lexical = path.resolve(workingDir);
+    if (DockerController.pathIsWithin(lexical, stackDir)) return null;
+    const real = DockerController.realPathOrNull(lexical);
+    if (real !== null && DockerController.pathIsWithin(real, stackDir)) return null;
+    const target = real ?? lexical;
+    try {
+      await fs.stat(target);
+      return null;
+    } catch {
+      return target;
+    }
   }
 
   /**
