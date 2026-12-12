@@ -350,6 +350,61 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(screen.getByTestId('status-stage-connectivity')).toHaveTextContent(/offline/i);
     });
 
+    it('re-enables Retry after a manual refresh races with the armed-state silent poll', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTimeAsync });
+        let resolveManual!: (res: Response) => void;
+        let resolvePoll!: (res: Response) => void;
+        let migrateCalls = 0;
+        mockedFetch.mockImplementation((url: string) => {
+            if (url !== '/nodes/7/pilot/migrate') return Promise.resolve(jsonResponse(404, {}));
+            migrateCalls += 1;
+            if (migrateCalls === 1) {
+                return Promise.resolve(jsonResponse(200, status({
+                    migration: migration({ state: 'armed', expiresAt: Date.now() + 180_000, windowSeconds: 180 }),
+                })));
+            }
+            if (migrateCalls === 2) {
+                return Promise.resolve(jsonResponse(503, { error: 'Poll read failed' }));
+            }
+            if (migrateCalls === 3) {
+                return new Promise<Response>((resolve) => { resolveManual = resolve; });
+            }
+            if (migrateCalls === 4) {
+                return new Promise<Response>((resolve) => { resolvePoll = resolve; });
+            }
+            return Promise.resolve(jsonResponse(200, status({
+                migration: migration({ state: 'armed', expiresAt: Date.now() + 180_000, windowSeconds: 180 }),
+            })));
+        });
+
+        renderDialog();
+        await screen.findByText('Waiting for reconnect');
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        await waitFor(() => expect(screen.getByText('Poll read failed')).toBeInTheDocument());
+
+        const retryButtons = () => screen.getAllByRole('button', { name: 'Retry' });
+        await user.click(retryButtons()[0]);
+        expect(retryButtons()[0]).toBeDisabled();
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+
+        resolvePoll(jsonResponse(503, { error: 'Overlapping poll still failing' }));
+        await act(async () => { await Promise.resolve(); });
+
+        resolveManual(jsonResponse(200, status({
+            migration: migration({ state: 'armed', expiresAt: Date.now() + 180_000, windowSeconds: 180 }),
+        })));
+        await act(async () => { await Promise.resolve(); });
+
+        await waitFor(() => expect(screen.getByText('Overlapping poll still failing')).toBeInTheDocument());
+        await waitFor(() => {
+            retryButtons().forEach((button) => expect(button).toBeEnabled());
+        });
+        expect(screen.queryByText('Reading migration state…')).not.toBeInTheDocument();
+    });
+
     it('renders unknown instead of Offline after an initial read failure and lets the operator retry', async () => {
         const user = userEvent.setup();
         mockedFetch.mockResolvedValueOnce(jsonResponse(503, { error: 'Migration store unavailable' }));

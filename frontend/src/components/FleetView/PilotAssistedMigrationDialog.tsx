@@ -138,6 +138,7 @@ export function PilotAssistedMigrationDialog({
     const [windowMinutes, setWindowMinutes] = useState(DEFAULT_WINDOW_MINUTES);
     const [now, setNow] = useState(() => Date.now());
     const loadSeq = useRef(0);
+    const foregroundLoads = useRef(0);
     const observedState = status?.migration.state;
     useEffect(() => {
         if (open && observedState) onChanged();
@@ -146,7 +147,10 @@ export function PilotAssistedMigrationDialog({
     const load = useCallback(async (silent = false) => {
         if (nodeId == null) return;
         const started = ++loadSeq.current;
-        if (!silent) setLoading(true);
+        if (!silent) {
+            foregroundLoads.current += 1;
+            setLoading(true);
+        }
         try {
             const res = await apiFetch(`/nodes/${nodeId}/pilot/migrate`, { localOnly: true });
             const body = await res.json().catch(() => null) as MigrationStatusResponse & { error?: string } | null;
@@ -159,7 +163,10 @@ export function PilotAssistedMigrationDialog({
         } catch (error) {
             if (started === loadSeq.current) setLoadError((error as Error).message || 'Failed to read migration state');
         } finally {
-            if (!silent && started === loadSeq.current) setLoading(false);
+            if (!silent) {
+                foregroundLoads.current = Math.max(0, foregroundLoads.current - 1);
+                if (foregroundLoads.current === 0) setLoading(false);
+            }
         }
     }, [nodeId]);
 

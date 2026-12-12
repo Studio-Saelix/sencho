@@ -397,12 +397,12 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
     const toolbarLocked = confirmOpen || submitting;
     const bulkSummary = useMemo(() => (result ? summarizeBulkResult(result) : null), [result]);
     const headerMeta = hasReading
-        ? `${eligibleRows.length} eligible · ${selectedRows.length} selected${stale ? ' · stale' : ''}`
+        ? `${eligibleRows.length} eligible · ${selectedRows.length} selected`
         : loadError
             ? 'Credential state unknown'
             : 'Reading credential state…';
     const sectionMeta = hasReading
-        ? `${scopedRows.length} node${scopedRows.length === 1 ? '' : 's'}${stale ? ' · stale' : ''}`
+        ? `${scopedRows.length} node${scopedRows.length === 1 ? '' : 's'}`
         : loadError
             ? 'Unknown'
             : 'Reading…';
@@ -410,7 +410,6 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
         ? (
             <>
                 Last read: <time dateTime={new Date(lastReadAt).toISOString()}>{new Date(lastReadAt).toLocaleTimeString()}</time>
-                {stale ? ' · stale' : ''}
                 {' · automatic refresh pauses after 15 minutes'}
             </>
         )
