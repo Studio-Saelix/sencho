@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, KeyRound, Loader2, ShieldAlert, ShieldOff } from 'lucide-react';
+import { AlertTriangle, KeyRound, Loader2, RefreshCw, ShieldAlert, ShieldOff } from 'lucide-react';
 import { Modal, ModalBody, ModalFooter, ModalHeader } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
+import { IconBusyButton } from '@/components/ui/icon-busy-button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Disclosure } from '@/components/ui/disclosure';
 import { Label } from '@/components/ui/label';
@@ -146,12 +147,15 @@ export function PilotAssistedMigrationDialog({
         if (nodeId == null) return;
         const started = ++loadSeq.current;
         if (!silent) setLoading(true);
-        setLoadError(null);
         try {
             const res = await apiFetch(`/nodes/${nodeId}/pilot/migrate`, { localOnly: true });
             const body = await res.json().catch(() => null) as MigrationStatusResponse & { error?: string } | null;
             if (!res.ok) throw new Error(body?.error ?? 'Failed to read migration state');
-            if (started === loadSeq.current) setStatus(body);
+            if (!body || !body.migration) throw new Error('Failed to read migration state');
+            if (started === loadSeq.current) {
+                setStatus(body);
+                setLoadError(null);
+            }
         } catch (error) {
             if (started === loadSeq.current) setLoadError((error as Error).message || 'Failed to read migration state');
         } finally {
@@ -176,8 +180,9 @@ export function PilotAssistedMigrationDialog({
         return () => clearInterval(tick);
     }, [open, status?.migration.state, load]);
 
-    const migration = status?.migration;
-    const state = migration?.state ?? 'not_started';
+    const migration = status?.migration ?? null;
+    const state = migration?.state ?? null;
+    const stale = status !== null && loadError !== null;
     const credentialVerified = state === 'verified';
     const canSubmit = useMemo(
         () => hostNotCompromised && recoveryPath && dataDirWritable && attestation.trim().length >= 10 && !submitting,
@@ -224,7 +229,38 @@ export function PilotAssistedMigrationDialog({
         </Button>
     );
 
+    const retryAction = (
+        <IconBusyButton
+            size="sm"
+            variant="outline"
+            icon={RefreshCw}
+            label="Retry"
+            pending={loading}
+            onClick={() => { void load(); }}
+            className={PHONE_TARGET_CLASS}
+        />
+    );
+
     const answer = (() => {
+        if (status === null) {
+            if (loadError) {
+                return {
+                    tone: 'destructive' as StatusTone,
+                    status: 'unknown',
+                    title: 'Unknown',
+                    line: 'Could not read migration state. Connectivity and credential status are unknown until a reading succeeds.',
+                    detail: loadError,
+                    action: retryAction,
+                };
+            }
+            return {
+                tone: 'neutral' as StatusTone,
+                status: 'unknown',
+                title: 'Unknown',
+                line: 'Reading migration state. Connectivity and credential status are unknown until the server responds.',
+                detail: null,
+            };
+        }
         switch (state) {
             case 'armed':
                 return {
@@ -277,22 +313,31 @@ export function PilotAssistedMigrationDialog({
         }
     })();
 
+    const connectivity = status?.connectivity ?? 'unknown';
     const stages: StatusPathStage[] = [
         {
             id: 'connectivity',
             label: 'connectivity',
-            tone: status?.connectivity === 'online' ? 'success' : 'neutral',
-            word: status?.connectivity === 'online' ? 'online' : 'offline',
-            status: status?.connectivity ?? 'unknown',
+            tone: connectivity === 'online' ? 'success' : 'neutral',
+            word: connectivity === 'online' ? 'online' : connectivity === 'offline' ? 'offline' : 'unknown',
+            status: connectivity,
         },
-        {
-            id: 'credential',
-            label: 'credential',
-            tone: credentialVerified ? 'success' : 'warning',
-            word: credentialVerified ? 'verified' : 'unverified',
-            status: credentialVerified ? 'verified' : 'unverified',
-            line: credentialVerified ? undefined : 'This confirmation does not verify who controls the host.',
-        },
+        status === null
+            ? {
+                id: 'credential',
+                label: 'credential',
+                tone: 'neutral',
+                word: 'unknown',
+                status: 'unknown',
+            }
+            : {
+                id: 'credential',
+                label: 'credential',
+                tone: credentialVerified ? 'success' : 'warning',
+                word: credentialVerified ? 'verified' : 'unverified',
+                status: credentialVerified ? 'verified' : 'unverified',
+                line: credentialVerified ? undefined : 'This confirmation does not verify who controls the host.',
+            },
     ];
 
     const hasEvidence = Boolean(migration?.attestation)
@@ -394,14 +439,15 @@ export function PilotAssistedMigrationDialog({
                     </div>
                 </div>
 
-                {loadError && (
-                    <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
-                        {loadError}
+                {stale && (
+                    <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive flex flex-wrap items-center justify-between gap-2">
+                        <span>{loadError}</span>
+                        {retryAction}
                     </div>
                 )}
 
                 <StatusPath
-                    answer={{ ...answer, 'data-testid': 'pilot-migration-answer' }}
+                    answer={{ ...answer, marker: stale ? 'stale' : undefined, 'data-testid': 'pilot-migration-answer' }}
                     stages={stages}
                     proof={hasEvidence ? { label: 'Diagnostic proof', children: evidence } : undefined}
                     data-testid="pilot-migration-status"

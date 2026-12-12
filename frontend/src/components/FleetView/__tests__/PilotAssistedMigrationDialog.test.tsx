@@ -330,4 +330,46 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(onChanged).toHaveBeenCalledTimes(1);
     });
 
+    it('renders unknown instead of Offline before the initial migration status arrives', async () => {
+        let resolveRead!: (res: Response) => void;
+        mockedFetch.mockImplementation(() => new Promise<Response>((resolve) => { resolveRead = resolve; }));
+
+        renderDialog();
+
+        expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveTextContent(/unknown/i);
+        expect(screen.getByTestId('status-stage-connectivity')).not.toHaveTextContent(/offline/i);
+        expect(screen.getByTestId('status-stage-credential')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.queryByText(/\boffline\b/i)).not.toBeInTheDocument();
+        expect(screen.queryByText('Confirm before starting')).not.toBeInTheDocument();
+
+        resolveRead(jsonResponse(200, status({ connectivity: 'offline' })));
+        await waitFor(() => expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'not_started'));
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'offline');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveTextContent(/offline/i);
+    });
+
+    it('renders unknown instead of Offline after an initial read failure and lets the operator retry', async () => {
+        const user = userEvent.setup();
+        mockedFetch.mockResolvedValueOnce(jsonResponse(503, { error: 'Migration store unavailable' }));
+
+        renderDialog();
+
+        await waitFor(() => expect(screen.getByText('Migration store unavailable')).toBeInTheDocument());
+        expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveTextContent(/unknown/i);
+        expect(screen.getByTestId('status-stage-connectivity')).not.toHaveTextContent(/offline/i);
+        expect(screen.getByTestId('status-stage-credential')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.queryByText(/\boffline\b/i)).not.toBeInTheDocument();
+        expect(screen.queryByText('Confirm before starting')).not.toBeInTheDocument();
+
+        mockedFetch.mockResolvedValueOnce(jsonResponse(200, status({ connectivity: 'online' })));
+        await user.click(screen.getByRole('button', { name: 'Retry' }));
+        await waitFor(() => expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'not_started'));
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'online');
+        expect(screen.getByText('Confirm before starting')).toBeInTheDocument();
+    });
+
 });

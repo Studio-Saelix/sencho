@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    CheckCircle2, Download, KeyRound, Loader2, RefreshCw, ShieldAlert,
+    AlertTriangle, CheckCircle2, Download, KeyRound, Loader2, RefreshCw, ShieldAlert,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { IconBusyButton } from '@/components/ui/icon-busy-button';
 import { ConfirmModal } from '@/components/ui/modal';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -23,6 +24,7 @@ type CredentialState = 'legacy' | 'pending' | 'verified' | 'failed' | 'offline' 
 type MigrationState = 'not_started' | 'armed' | 'accepted' | 'verified' | 'failed';
 
 interface MigrationSummary {
+    applicable?: boolean;
     state: MigrationState;
     expiresAt: number | null;
     failureReason: string | null;
@@ -103,11 +105,91 @@ const MIGRATION_TONE: Record<MigrationState, 'secondary' | 'outline' | 'destruct
     failed: 'destructive',
 };
 
-function stateDetail(row: CredentialRow): string | null {
-    if (row.migration?.state === 'armed') return 'Waiting for this node to reconnect with the new credential';
-    if (row.migration?.state === 'accepted') return 'New credential sent; waiting for the node to reconnect';
-    if (row.migration?.state === 'verified') return 'New credential confirmed on reconnect';
-    if (row.migration?.state === 'failed') return 'Migration failed. Re-enroll this node with a fresh token.';
+type BulkTone = 'success' | 'warning' | 'destructive';
+
+interface BulkSummary {
+    tone: BulkTone;
+    heading: string;
+    generatedCount: number;
+    failedCount: number;
+    ineligibleCount: number;
+}
+
+const BULK_PANEL_CLASS: Record<BulkTone, string> = {
+    success: 'border-success/40 bg-success/5',
+    warning: 'border-warning/40 bg-warning/5',
+    destructive: 'border-destructive/40 bg-destructive/5',
+};
+
+function summarizeBulkResult(result: BulkResponse): BulkSummary {
+    let generatedCount = 0;
+    let failedCount = 0;
+    let ineligibleCount = 0;
+    for (const row of result.results) {
+        if (row.status === 'generated') generatedCount += 1;
+        else if (row.status === 'failed') failedCount += 1;
+        else ineligibleCount += 1;
+    }
+
+    if (generatedCount > 0 && failedCount === 0 && ineligibleCount === 0) {
+        return {
+            tone: 'success',
+            heading: `Generated ${generatedCount} enrollment ${generatedCount === 1 ? 'token' : 'tokens'}`,
+            generatedCount,
+            failedCount,
+            ineligibleCount,
+        };
+    }
+
+    if (generatedCount > 0) {
+        const counts = [
+            `${generatedCount} generated`,
+            failedCount > 0 ? `${failedCount} failed` : null,
+            ineligibleCount > 0 ? `${ineligibleCount} ineligible` : null,
+        ].filter(Boolean).join(', ');
+        return {
+            tone: 'warning',
+            heading: `Partial re-enrollment: ${counts}`,
+            generatedCount,
+            failedCount,
+            ineligibleCount,
+        };
+    }
+
+    if (failedCount > 0) {
+        return {
+            tone: 'destructive',
+            heading: ineligibleCount > 0
+                ? `Re-enrollment failed (${failedCount} failed, ${ineligibleCount} ineligible)`
+                : `Re-enrollment failed for ${failedCount} ${failedCount === 1 ? 'node' : 'nodes'}`,
+            generatedCount,
+            failedCount,
+            ineligibleCount,
+        };
+    }
+
+    return {
+        tone: 'warning',
+        heading: ineligibleCount > 0
+            ? `No enrollment tokens generated (${ineligibleCount} ineligible)`
+            : 'No enrollment tokens generated',
+        generatedCount,
+        failedCount,
+        ineligibleCount,
+    };
+}
+
+function isMigrationApplicable(row: CredentialRow): boolean {
+    return row.credential.eligible && row.migration?.applicable !== false;
+}
+
+function stateDetail(row: CredentialRow, migrationApplicable: boolean): string | null {
+    if (migrationApplicable) {
+        if (row.migration?.state === 'armed') return 'Waiting for this node to reconnect with the new credential';
+        if (row.migration?.state === 'accepted') return 'New credential sent; waiting for the node to reconnect';
+        if (row.migration?.state === 'verified') return 'New credential confirmed on reconnect';
+        if (row.migration?.state === 'failed') return 'Migration failed. Re-enroll this node with a fresh token.';
+    }
     if (row.credential.state === 'pending' && row.credential.pendingReason === 'expired') return 'Token expired; generate a new one';
     if (row.credential.state === 'pending') return 'Token generated; apply it on the node';
     if (row.credential.state === 'legacy') return 'Older credential; migrate this node or re-enroll it';
@@ -129,7 +211,7 @@ interface PilotReenrollmentSheetProps {
 }
 
 export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null }: PilotReenrollmentSheetProps) {
-    const [rows, setRows] = useState<CredentialRow[]>([]);
+    const [rows, setRows] = useState<CredentialRow[] | null>(null);
     const [loading, setLoading] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -149,17 +231,27 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
         const sequence = ++loadSequence.current;
         readInFlight.current = true;
         setLoading(true);
-        setLoadError(null);
         try {
             const res = await apiFetch('/nodes/pilot/credentials', { localOnly: true });
-            if (!res.ok) throw new Error('Failed to read Pilot credential state');
-            const nextRows = await res.json() as CredentialRow[];
+            const body = await res.json().catch(() => null) as CredentialRow[] | { error?: unknown } | null;
+            if (!res.ok) {
+                const serverError = body && !Array.isArray(body) && typeof body.error === 'string' && body.error.trim()
+                    ? body.error.trim()
+                    : null;
+                throw new Error(serverError ?? `Request failed (HTTP ${res.status})`);
+            }
+            if (!Array.isArray(body)) {
+                throw new Error('The server returned an unreadable credential reading.');
+            }
             if (sequence === loadSequence.current) {
-                setRows(nextRows);
+                setRows(body);
+                setLoadError(null);
                 setLastReadAt(Date.now());
             }
         } catch (error) {
-            if (sequence === loadSequence.current) setLoadError((error as Error).message || 'Failed to read Pilot credential state');
+            if (sequence === loadSequence.current) {
+                setLoadError(error instanceof Error && error.message ? error.message : 'Request failed');
+            }
         } finally {
             if (sequence === loadSequence.current) {
                 readInFlight.current = false;
@@ -171,6 +263,9 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
     useEffect(() => {
         if (!open) {
             // Tokens are one-time: reopening the sheet must not show the previous response.
+            setRows(null);
+            setLastReadAt(null);
+            setLoadError(null);
             setResult(null);
             setConfirmOpen(false);
             setConfirmed(false);
@@ -185,8 +280,12 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
         };
     }, [open, load]);
 
-    const hasPendingWork = rows.some((row) => row.credential.state === 'pending'
-        || row.migration?.state === 'armed' || row.migration?.state === 'accepted');
+    const hasReading = rows !== null;
+    const stale = hasReading && loadError !== null;
+    const knownRows = useMemo(() => rows ?? [], [rows]);
+
+    const hasPendingWork = knownRows.some((row) => row.credential.state === 'pending'
+        || (isMigrationApplicable(row) && (row.migration?.state === 'armed' || row.migration?.state === 'accepted')));
 
     useEffect(() => {
         if (!open || !hasPendingWork) return;
@@ -202,15 +301,15 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
     }, [open, hasPendingWork, refreshKey, load]);
 
     const scopedRows = useMemo(() => {
-        if (scopeNodeIds === null) return rows;
+        if (scopeNodeIds === null) return knownRows;
         const scope = new Set(scopeNodeIds);
-        return rows.filter((row) => scope.has(row.nodeId));
-    }, [rows, scopeNodeIds]);
+        return knownRows.filter((row) => scope.has(row.nodeId));
+    }, [knownRows, scopeNodeIds]);
     const eligibleRows = useMemo(() => scopedRows.filter((row) => row.credential.eligible), [scopedRows]);
     const selectedRows = useMemo(() => eligibleRows.filter((row) => selected.has(row.nodeId)), [eligibleRows, selected]);
     const diagnosticRows = useMemo(
         () => scopedRows.filter((row) => row.credential.lastFailure
-            || (row.migration && row.migration.state !== 'not_started')),
+            || (isMigrationApplicable(row) && row.migration && row.migration.state !== 'not_started')),
         [scopedRows],
     );
     const allEligibleSelected = eligibleRows.length > 0 && selectedRows.length === eligibleRows.length;
@@ -237,7 +336,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
     };
 
     const routeToWorkflowB = (nodeId: number) => {
-        const target = rows.find((row) => row.nodeId === nodeId);
+        const target = knownRows.find((row) => row.nodeId === nodeId);
         if (!target) return;
         setMigrationNode(null);
         setSelected(new Set([nodeId]));
@@ -296,9 +395,28 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
     };
 
     const toolbarLocked = confirmOpen || submitting;
+    const bulkSummary = useMemo(() => (result ? summarizeBulkResult(result) : null), [result]);
+    const headerMeta = hasReading
+        ? `${eligibleRows.length} eligible · ${selectedRows.length} selected${stale ? ' · stale' : ''}`
+        : loadError
+            ? 'Credential state unknown'
+            : 'Reading credential state…';
+    const sectionMeta = hasReading
+        ? `${scopedRows.length} node${scopedRows.length === 1 ? '' : 's'}${stale ? ' · stale' : ''}`
+        : loadError
+            ? 'Unknown'
+            : 'Reading…';
     const freshness = lastReadAt
-        ? <>Last read: <time dateTime={new Date(lastReadAt).toISOString()}>{new Date(lastReadAt).toLocaleTimeString()}</time> · automatic refresh pauses after 15 minutes</>
-        : 'Reading credential state…';
+        ? (
+            <>
+                Last read: <time dateTime={new Date(lastReadAt).toISOString()}>{new Date(lastReadAt).toLocaleTimeString()}</time>
+                {stale ? ' · stale' : ''}
+                {' · automatic refresh pauses after 15 minutes'}
+            </>
+        )
+        : loadError
+            ? 'Could not load credential state'
+            : 'Reading credential state…';
 
     return (
         <>
@@ -307,7 +425,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
                 onOpenChange={(next) => { if (!toolbarLocked) onOpenChange(next); }}
                 crumb={['Fleet', 'Pilot credentials']}
                 name="Pilot credentials"
-                meta={`${eligibleRows.length} eligible · ${selectedRows.length} selected`}
+                meta={headerMeta}
                 size="xl"
                 constrainBodyWidth
                 primaryAction={{
@@ -340,7 +458,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
                         Deliver each enrollment token to its host through your trusted channel, then redeploy the Pilot agent.
                     </p>
 
-                    {scopeNodeIds !== null && (
+                    {scopeNodeIds !== null && hasReading && (
                         <p className="text-xs text-muted-foreground" data-testid="pilot-credentials-scope">
                             Showing the {scopedRows.length} Pilot {scopedRows.length === 1 ? 'node' : 'nodes'} that need
                             re-enrolment or a key pin.
@@ -357,160 +475,226 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
                         </div>
                     </div>
 
-                    {loadError && (
-                        <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
-                            {loadError}
-                        </div>
-                    )}
+                    <SheetSection title="Credential state" meta={sectionMeta}>
+                        <div className="space-y-3">
+                            {loadError && (
+                                <div
+                                    role="alert"
+                                    data-testid="credential-load-error"
+                                    className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm"
+                                >
+                                    <div className="flex flex-wrap items-start gap-2">
+                                        <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-destructive" strokeWidth={1.5} aria-hidden />
+                                        <div className="min-w-0 flex-1">
+                                            <p className="font-medium text-destructive">Could not load credential state</p>
+                                            <p className="text-xs text-muted-foreground mt-0.5">{loadError}</p>
+                                        </div>
+                                        <IconBusyButton
+                                            size="sm"
+                                            variant="outline"
+                                            icon={RefreshCw}
+                                            label="Retry"
+                                            pending={loading}
+                                            disabled={submitting}
+                                            onClick={() => {
+                                                setRefreshKey((value) => value + 1);
+                                                void load();
+                                            }}
+                                            className={`shrink-0 ${PHONE_TARGET_CLASS}`}
+                                        />
+                                    </div>
+                                </div>
+                            )}
 
-                    <SheetSection title="Credential state" meta={`${scopedRows.length} node${scopedRows.length === 1 ? '' : 's'}`}>
-                        {loading && scopedRows.length === 0 ? (
-                            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                                <Loader2 className="w-4 h-4 animate-spin" /> Reading credential state…
-                            </div>
-                        ) : (
-                            <div className="rounded-md border overflow-x-auto">
-                                <Table>
-                                    <TableHeader>
-                                        <TableRow>
-                                            <TableHead className="w-10">
-                                                <Checkbox
-                                                    checked={allEligibleSelected}
-                                                    onCheckedChange={toggleAll}
-                                                    disabled={eligibleRows.length === 0 || toolbarLocked}
-                                                    className="max-md:h-11 max-md:w-11"
-                                                    aria-label="Select all Pilot nodes"
-                                                />
-                                            </TableHead>
-                                            <TableHead>Node</TableHead>
-                                            <TableHead>Credential</TableHead>
-                                            <TableHead>Migration</TableHead>
-                                            <TableHead>Credential ID</TableHead>
-                                            <TableHead>Last seen</TableHead>
-                                            <TableHead>Agent</TableHead>
-                                        </TableRow>
-                                    </TableHeader>
-                                    <TableBody>
-                                        {scopedRows.map((row) => {
-                                            const detail = stateDetail(row);
-                                            const migrationState = row.migration?.state ?? 'not_started';
-                                            return (
-                                                <TableRow key={row.nodeId}>
-                                                    <TableCell>
-                                                        <Checkbox
-                                                            checked={selected.has(row.nodeId)}
-                                                            onCheckedChange={() => toggle(row.nodeId)}
-                                                            disabled={!row.credential.eligible || toolbarLocked}
-                                                            className="max-md:h-11 max-md:w-11"
-                                                            aria-label={`Select ${row.name}`}
-                                                        />
-                                                    </TableCell>
-                                                    <TableCell>
-                                                        <div className="font-medium">{row.name}</div>
-                                                        <div className="text-xs text-muted-foreground">
-                                                            {row.type === 'local' ? 'Local' : row.mode === 'pilot_agent' ? 'Pilot Agent' : 'API proxy'}
-                                                        </div>
-                                                    </TableCell>
-                                                    <TableCell>
-                                                        <Badge variant={STATE_TONE[row.credential.state]} size="compact" className="whitespace-nowrap">
-                                                            {STATE_LABELS[row.credential.state]}
-                                                        </Badge>
-                                                        {detail && <div className="text-xs text-muted-foreground mt-1">{detail}</div>}
-                                                        {row.credential.state === 'failed' && migrationState === 'not_started' && (
-                                                            <Button
-                                                                variant="outline"
-                                                                size="sm"
-                                                                className={`mt-1.5 ${PHONE_TARGET_CLASS}`}
-                                                                onClick={() => routeToWorkflowB(row.nodeId)}
-                                                            >
-                                                                Re-enroll
-                                                            </Button>
-                                                        )}
-                                                    </TableCell>
-                                                    <TableCell>
-                                                        <Badge variant={MIGRATION_TONE[migrationState]} size="compact" className="whitespace-nowrap">
-                                                            {MIGRATION_LABEL[migrationState]}
-                                                        </Badge>
-                                                        {migrationState === 'armed' && row.migration?.expiresAt && (
-                                                            <div className="text-xs text-muted-foreground mt-1">
-                                                                Expires {new Date(row.migration.expiresAt).toLocaleTimeString()}
+                            {!hasReading && !loadError && (
+                                <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                                    <Loader2 className="w-4 h-4 animate-spin" /> Reading credential state…
+                                </div>
+                            )}
+
+                            {hasReading && (
+                                <div className={`rounded-md border overflow-x-auto ${stale ? 'border-warning/40' : ''}`}>
+                                    {stale && (
+                                        <div
+                                            data-testid="credential-state-stale"
+                                            className="flex flex-wrap items-center gap-2 border-b border-warning/30 bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+                                        >
+                                            <Badge variant="warning" size="compact" className="whitespace-nowrap">
+                                                Stale
+                                            </Badge>
+                                            <span>
+                                                Showing previous reading
+                                                {lastReadAt ? ` from ${new Date(lastReadAt).toLocaleTimeString()}` : ''};
+                                                refresh failed.
+                                            </span>
+                                        </div>
+                                    )}
+                                    <Table>
+                                        <TableHeader>
+                                            <TableRow>
+                                                <TableHead className="w-10">
+                                                    <Checkbox
+                                                        checked={allEligibleSelected}
+                                                        onCheckedChange={toggleAll}
+                                                        disabled={eligibleRows.length === 0 || toolbarLocked}
+                                                        className="max-md:h-11 max-md:w-11"
+                                                        aria-label="Select all Pilot nodes"
+                                                    />
+                                                </TableHead>
+                                                <TableHead>Node</TableHead>
+                                                <TableHead>Credential</TableHead>
+                                                <TableHead>Migration</TableHead>
+                                                <TableHead>Credential ID</TableHead>
+                                                <TableHead>Last seen</TableHead>
+                                                <TableHead>Agent</TableHead>
+                                            </TableRow>
+                                        </TableHeader>
+                                        <TableBody>
+                                            {scopedRows.map((row) => {
+                                                const migrationApplicable = isMigrationApplicable(row);
+                                                const detail = stateDetail(row, migrationApplicable);
+                                                const migrationState = row.migration?.state ?? 'not_started';
+                                                return (
+                                                    <TableRow key={row.nodeId}>
+                                                        <TableCell>
+                                                            <Checkbox
+                                                                checked={selected.has(row.nodeId)}
+                                                                onCheckedChange={() => toggle(row.nodeId)}
+                                                                disabled={!row.credential.eligible || toolbarLocked}
+                                                                className="max-md:h-11 max-md:w-11"
+                                                                aria-label={`Select ${row.name}`}
+                                                            />
+                                                        </TableCell>
+                                                        <TableCell>
+                                                            <div className="font-medium">{row.name}</div>
+                                                            <div className="text-xs text-muted-foreground">
+                                                                {row.type === 'local' ? 'Local' : row.mode === 'pilot_agent' ? 'Pilot Agent' : 'API proxy'}
                                                             </div>
-                                                        )}
-                                                        {migrationState === 'failed' && (
-                                                            <div className="text-xs text-destructive mt-1">
-                                                                Migration cannot be retried. Re-enroll this node with a fresh token.
-                                                            </div>
-                                                        )}
-                                                        {row.credential.eligible && migrationState === 'not_started' && row.credential.state === 'legacy' && (
-                                                            <Button
-                                                                variant="outline"
-                                                                size="sm"
-                                                                className={`mt-1 ${PHONE_TARGET_CLASS}`}
-                                                                onClick={() => setMigrationNode(row)}
-                                                            >
-                                                                Migrate credential
-                                                            </Button>
-                                                        )}
-                                                        {migrationState === 'failed' && (
-                                                            <Button
-                                                                variant="outline"
-                                                                size="sm"
-                                                                className={`mt-1 ${PHONE_TARGET_CLASS}`}
-                                                                onClick={() => routeToWorkflowB(row.nodeId)}
-                                                            >
-                                                                Re-enroll
-                                                            </Button>
-                                                        )}
-                                                        {(migrationState === 'armed' || migrationState === 'accepted' || migrationState === 'verified') && (
-                                                            <Button
-                                                                variant="ghost"
-                                                                size="sm"
-                                                                className={`mt-1 ${PHONE_TARGET_CLASS}`}
-                                                                onClick={() => setMigrationNode(row)}
-                                                            >
-                                                                Open
-                                                            </Button>
-                                                        )}
-                                                    </TableCell>
-                                                    <TableCell className="font-mono text-xs">
-                                                        {row.credential.generationPrefix ? `${row.credential.generationPrefix}…` : '—'}
-                                                    </TableCell>
-                                                    <TableCell className="text-sm">
-                                                        {row.credential.lastSeen ? formatTimeAgo(row.credential.lastSeen) : 'Never'}
-                                                    </TableCell>
-                                                    <TableCell className="text-sm">
-                                                        {formatVersion(row.credential.agentVersion) ?? 'Unknown'}
+                                                        </TableCell>
+                                                        <TableCell>
+                                                            <Badge variant={STATE_TONE[row.credential.state]} size="compact" className="whitespace-nowrap">
+                                                                {STATE_LABELS[row.credential.state]}
+                                                            </Badge>
+                                                            {detail && <div className="text-xs text-muted-foreground mt-1">{detail}</div>}
+                                                            {row.credential.state === 'failed' && migrationState === 'not_started' && (
+                                                                <Button
+                                                                    variant="outline"
+                                                                    size="sm"
+                                                                    className={`mt-1.5 ${PHONE_TARGET_CLASS}`}
+                                                                    onClick={() => routeToWorkflowB(row.nodeId)}
+                                                                >
+                                                                    Re-enroll
+                                                                </Button>
+                                                            )}
+                                                        </TableCell>
+                                                        <TableCell>
+                                                            {migrationApplicable && (
+                                                                <>
+                                                                    <Badge variant={MIGRATION_TONE[migrationState]} size="compact" className="whitespace-nowrap">
+                                                                        {MIGRATION_LABEL[migrationState]}
+                                                                    </Badge>
+                                                                    {migrationState === 'armed' && row.migration?.expiresAt && (
+                                                                        <div className="text-xs text-muted-foreground mt-1">
+                                                                            Expires {new Date(row.migration.expiresAt).toLocaleTimeString()}
+                                                                        </div>
+                                                                    )}
+                                                                    {migrationState === 'failed' && (
+                                                                        <div className="text-xs text-destructive mt-1">
+                                                                            Migration cannot be retried. Re-enroll this node with a fresh token.
+                                                                        </div>
+                                                                    )}
+                                                                    {migrationState === 'not_started' && row.credential.state === 'legacy' && (
+                                                                        <Button
+                                                                            variant="outline"
+                                                                            size="sm"
+                                                                            className={`mt-1 ${PHONE_TARGET_CLASS}`}
+                                                                            onClick={() => setMigrationNode(row)}
+                                                                        >
+                                                                            Migrate credential
+                                                                        </Button>
+                                                                    )}
+                                                                    {migrationState === 'failed' && (
+                                                                        <Button
+                                                                            variant="outline"
+                                                                            size="sm"
+                                                                            className={`mt-1 ${PHONE_TARGET_CLASS}`}
+                                                                            onClick={() => routeToWorkflowB(row.nodeId)}
+                                                                        >
+                                                                            Re-enroll
+                                                                        </Button>
+                                                                    )}
+                                                                    {(migrationState === 'armed' || migrationState === 'accepted' || migrationState === 'verified') && (
+                                                                        <Button
+                                                                            variant="ghost"
+                                                                            size="sm"
+                                                                            className={`mt-1 ${PHONE_TARGET_CLASS}`}
+                                                                            onClick={() => setMigrationNode(row)}
+                                                                        >
+                                                                            Open
+                                                                        </Button>
+                                                                    )}
+                                                                </>
+                                                            )}
+                                                        </TableCell>
+                                                        <TableCell className="font-mono text-xs">
+                                                            {row.credential.generationPrefix ? `${row.credential.generationPrefix}…` : '—'}
+                                                        </TableCell>
+                                                        <TableCell className="text-sm">
+                                                            {row.credential.lastSeen ? formatTimeAgo(row.credential.lastSeen) : 'Never'}
+                                                        </TableCell>
+                                                        <TableCell className="text-sm">
+                                                            {formatVersion(row.credential.agentVersion) ?? 'Unknown'}
+                                                        </TableCell>
+                                                    </TableRow>
+                                                );
+                                            })}
+                                            {scopedRows.length === 0 && (
+                                                <TableRow>
+                                                    <TableCell colSpan={7} className="text-sm text-muted-foreground text-center py-6">
+                                                        {scopeNodeIds === null ? 'No nodes configured.' : 'No Pilot nodes in this scope need action.'}
                                                     </TableCell>
                                                 </TableRow>
-                                            );
-                                        })}
-                                        {scopedRows.length === 0 && (
-                                            <TableRow>
-                                                <TableCell colSpan={7} className="text-sm text-muted-foreground text-center py-6">
-                                                    {scopeNodeIds === null ? 'No nodes configured.' : 'No Pilot nodes in this scope need action.'}
-                                                </TableCell>
-                                            </TableRow>
-                                        )}
-                                    </TableBody>
-                                </Table>
-                            </div>
-                        )}
+                                            )}
+                                        </TableBody>
+                                    </Table>
+                                </div>
+                            )}
+                        </div>
                     </SheetSection>
 
-                    {result && (
-                        <div className="rounded-lg border border-success/40 bg-success/5 p-4 space-y-3">
+                    {result && bulkSummary && (
+                        <div
+                            data-testid="pilot-bulk-result"
+                            data-tone={bulkSummary.tone}
+                            className={`rounded-lg border p-4 space-y-3 ${BULK_PANEL_CLASS[bulkSummary.tone]}`}
+                        >
                             <div className="flex flex-wrap items-start gap-2">
-                                <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0 text-success" strokeWidth={1.5} />
-                                <div className="min-w-0">
-                                    <p className="text-sm font-medium">{result.warning}</p>
-                                    <p className="text-xs text-muted-foreground mt-1">
-                                        This response is the only place the tokens appear. Export or copy them now.
-                                    </p>
+                                {bulkSummary.tone === 'success' && (
+                                    <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0 text-success" strokeWidth={1.5} aria-hidden />
+                                )}
+                                {bulkSummary.tone === 'warning' && (
+                                    <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-warning" strokeWidth={1.5} aria-hidden />
+                                )}
+                                {bulkSummary.tone === 'destructive' && (
+                                    <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-destructive" strokeWidth={1.5} aria-hidden />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                    <p className="text-sm font-medium">{bulkSummary.heading}</p>
+                                    {result.warning && (
+                                        <p className="text-xs text-muted-foreground mt-1">{result.warning}</p>
+                                    )}
+                                    {bulkSummary.generatedCount > 0 && (
+                                        <p className="text-xs text-muted-foreground mt-1">
+                                            This response is the only place the tokens appear. Export or copy them now.
+                                        </p>
+                                    )}
                                 </div>
-                                <Button variant="outline" size="sm" className={`ml-auto ${PHONE_TARGET_CLASS}`} onClick={downloadExport}>
-                                    <Download className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
-                                    Export CSV
-                                </Button>
+                                {bulkSummary.generatedCount > 0 && (
+                                    <Button variant="outline" size="sm" className={`ml-auto ${PHONE_TARGET_CLASS}`} onClick={downloadExport}>
+                                        <Download className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
+                                        Export CSV
+                                    </Button>
+                                )}
                             </div>
                             <div className="rounded-md border overflow-x-auto bg-background/40">
                                 <Table>
@@ -553,10 +737,12 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
                                     </TableBody>
                                 </Table>
                             </div>
-                            <p className="text-xs text-muted-foreground">
-                                Each token expires 15 minutes after it is created. A node that does not reconnect stays pending until you
-                                generate again; use the credential column to see what still needs attention.
-                            </p>
+                            {bulkSummary.generatedCount > 0 && (
+                                <p className="text-xs text-muted-foreground">
+                                    Each token expires 15 minutes after it is created. A node that does not reconnect stays pending until you
+                                    generate again; use the credential column to see what still needs attention.
+                                </p>
+                            )}
                         </div>
                     )}
 
@@ -575,7 +761,7 @@ export function PilotReenrollmentSheet({ open, onOpenChange, scopeNodeIds = null
                                         {row.credential.lastFailure
                                             ? ` · last refusal ${row.credential.lastFailure.reason} at ${new Date(row.credential.lastFailure.at).toLocaleString()}`
                                             : ''}
-                                        {row.migration
+                                        {isMigrationApplicable(row) && row.migration
                                             ? ` · migration ${row.migration.state}${row.migration.failureReason ? ` (${row.migration.failureReason})` : ''}`
                                             : ''}
                                     </li>
