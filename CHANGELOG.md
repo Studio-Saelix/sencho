@@ -4,6 +4,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.99.0](https://github.com/Studio-Saelix/sencho/compare/v0.98.7...v0.99.0) (2026-12-12)
+
+
+### Highlights
+
+<!-- highlights-hash: 217a044607a5a910 -->
+
+Pilot credentials now live in node management rather than a separate area, and the fleet view calls out nodes that need re-enrolment or a pin. Proxy trust is derived from the capability probe, and status, failure, and bulk results in the credentials view now report accurately instead of masking problems.
+
+Stack handling got a set of safety fixes around shared and removed projects. Take-down and scheduled actions are guarded on shared projects, and updates or deploys are refused when they would touch another folder's Compose project. A removed original's running container claim is preserved, volumes survive when a teardown claimant cannot be read, and a leftover one-off no longer blocks a project delete. Deleting a managed stack whose project directory sits outside its folder now works, and an up that would replace a removed folder's container is refused.
+
+Elsewhere, named-volume roots in the file browser are offered only to administrators, and the community support card regains its focus and reservation behavior with a patched DOMPurify. When a pin is removed, the keyring now names every variable that supplied it, which makes cleanup easier to trace.
+
+### Added
+
+* **fleet:** move Pilot credentials into node management ([#2485](https://github.com/Studio-Saelix/sencho/issues/2485)) ([ae49c94](https://github.com/Studio-Saelix/sencho/commit/ae49c9460ad7f76f7024b0fa98b0c1afc26f18fd))
+* **fleet:** surface Pilot nodes needing re-enrolment or a pin ([#2488](https://github.com/Studio-Saelix/sencho/issues/2488)) ([943cd91](https://github.com/Studio-Saelix/sencho/commit/943cd917ee56e920b28fef811257b322f384a26f))
+
+
+### Fixed
+
+* **community-support:** restore card focus and reservation, ship patched DOMPurify ([#2487](https://github.com/Studio-Saelix/sencho/issues/2487)) ([24b9dc7](https://github.com/Studio-Saelix/sencho/commit/24b9dc70ac623942565cd9cad062c5880dd4726c))
+* **files:** offer named-volume roots only to administrators ([#2490](https://github.com/Studio-Saelix/sencho/issues/2490)) ([02a26d7](https://github.com/Studio-Saelix/sencho/commit/02a26d7125bf89a184acbc8148b9d7088e906838))
+* **fleet:** derive proxy trust from the capability probe ([#2483](https://github.com/Studio-Saelix/sencho/issues/2483)) ([49eb427](https://github.com/Studio-Saelix/sencho/commit/49eb427dc1cb5baebe406b6d9e1a802f3a884181))
+* **fleet:** report honest status, failure and bulk results in Pilot credentials ([#2495](https://github.com/Studio-Saelix/sencho/issues/2495)) ([038d721](https://github.com/Studio-Saelix/sencho/commit/038d721fa7b68420160ca016c9ddf28bf8d957e7))
+* **keyring:** name every variable that supplies a removed pin ([#2493](https://github.com/Studio-Saelix/sencho/issues/2493)) ([da5df7f](https://github.com/Studio-Saelix/sencho/commit/da5df7fbc610ffcbe20a0191bbc83f572d08b742))
+* **stacks:** delete a managed stack whose project directory is outside its folder ([#2474](https://github.com/Studio-Saelix/sencho/issues/2474)) ([08a1e52](https://github.com/Studio-Saelix/sencho/commit/08a1e52c604a21aad8f621e5593d896bf09189ba))
+* **stacks:** guard take-down and scheduled actions on shared projects ([#2489](https://github.com/Studio-Saelix/sencho/issues/2489)) ([3a53de8](https://github.com/Studio-Saelix/sencho/commit/3a53de8650a0825f66c161c3113c88d57cb5d1dd))
+* **stacks:** keep a removed original's running container claim ([#2482](https://github.com/Studio-Saelix/sencho/issues/2482)) ([8c61da5](https://github.com/Studio-Saelix/sencho/commit/8c61da59bfc8fa499b2d2232b0ce97a341770535))
+* **stacks:** keep volumes when a teardown claimant cannot be read ([#2476](https://github.com/Studio-Saelix/sencho/issues/2476)) ([b1cb032](https://github.com/Studio-Saelix/sencho/commit/b1cb0328e15f02b5753d7268a90ba235eb9784c9))
+* **stacks:** let a leftover one-off stop blocking a project delete ([#2494](https://github.com/Studio-Saelix/sencho/issues/2494)) ([4a331b1](https://github.com/Studio-Saelix/sencho/commit/4a331b1823a9be0025444563230b1cc17fe0802a))
+* **stacks:** name unresolved stacks and answer volume cleanup consistently ([#2478](https://github.com/Studio-Saelix/sencho/issues/2478)) ([f021f2c](https://github.com/Studio-Saelix/sencho/commit/f021f2cac9620eb99356bb7f9ae0a53e952eed89))
+* **stacks:** refuse an up that would replace a removed folder's container ([#2484](https://github.com/Studio-Saelix/sencho/issues/2484)) ([cc7c465](https://github.com/Studio-Saelix/sencho/commit/cc7c465a2eba454ac6552b07d30b98bb29e31ed0))
+* **stacks:** refuse update or deploy on another folder's Compose project ([#2473](https://github.com/Studio-Saelix/sencho/issues/2473)) ([3809461](https://github.com/Studio-Saelix/sencho/commit/38094613f1ad2f303f2e28e519a38242b6ca3bed))
+
 ## [0.98.7](https://github.com/Studio-Saelix/sencho/compare/v0.98.6...v0.98.7) (2026-12-11)
 
 
