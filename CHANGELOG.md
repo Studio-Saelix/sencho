@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.99.0](https://github.com/Studio-Saelix/sencho/compare/v0.98.7...v0.99.0) (2026-12-12)
 
 
+### Highlights
+
+<!-- highlights-hash: 217a044607a5a910 -->
+
+Pilot credentials now live in node management rather than a separate area, and the fleet view calls out nodes that need re-enrolment or a pin. Proxy trust is derived from the capability probe, and status, failure, and bulk results in the credentials view now report accurately instead of masking problems.
+
+Stack handling got a set of safety fixes around shared and removed projects. Take-down and scheduled actions are guarded on shared projects, and updates or deploys are refused when they would touch another folder's Compose project. A removed original's running container claim is preserved, volumes survive when a teardown claimant cannot be read, and a leftover one-off no longer blocks a project delete. Deleting a managed stack whose project directory sits outside its folder now works, and an up that would replace a removed folder's container is refused.
+
+Elsewhere, named-volume roots in the file browser are offered only to administrators, and the community support card regains its focus and reservation behavior with a patched DOMPurify. When a pin is removed, the keyring now names every variable that supplied it, which makes cleanup easier to trace.
+
 ### Added
 
 * **fleet:** move Pilot credentials into node management ([#2485](https://github.com/Studio-Saelix/sencho/issues/2485)) ([ae49c94](https://github.com/Studio-Saelix/sencho/commit/ae49c9460ad7f76f7024b0fa98b0c1afc26f18fd))
