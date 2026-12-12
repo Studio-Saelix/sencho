@@ -12,7 +12,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 
-const { mockDocker, composeDirRef } = vi.hoisted(() => ({
+const { mockDocker, mockSpawn, composeDirRef } = vi.hoisted(() => ({
   mockDocker: {
     listVolumes: vi.fn().mockResolvedValue({ Volumes: [] }),
     listContainers: vi.fn().mockResolvedValue([]),
@@ -20,14 +20,18 @@ const { mockDocker, composeDirRef } = vi.hoisted(() => ({
     getContainer: vi.fn(),
     modem: { dial: vi.fn() },
   },
+  mockSpawn: vi.fn(),
   composeDirRef: { current: '' },
 }));
+
+vi.mock('child_process', () => ({ spawn: mockSpawn, execFile: vi.fn() }));
 
 vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
     getInstance: () => ({
       getDocker: () => mockDocker,
       getDefaultNodeId: () => 1,
+      getNode: () => ({ id: 1, type: 'local' }),
       getComposeDir: () => composeDirRef.current,
     }),
   },
@@ -105,4 +109,38 @@ describe('ComposeService - take down with another folder\'s one-off', () => {
     });
     expect(error).toMatchObject({ message: expect.stringContaining('stop or remove that one-off container') });
   });
+
+  it.each(['running', 'paused'] as const)(
+    'refuses downStack on a %s foreign one-off with the container name and remedy',
+    async (state) => {
+      mockDocker.listContainers.mockResolvedValue([foreignOneOff(state)]);
+      const svc = ComposeService.getInstance(1);
+      vi.spyOn(svc, 'evaluateDockerEndpoint').mockResolvedValue(null);
+      vi.spyOn(svc, 'renderConfig').mockResolvedValue({
+        rendered: JSON.stringify({
+          name: 'shop',
+          services: { web: { image: 'alpine' } },
+        }),
+        stderr: '',
+        code: 0,
+        timedOut: false,
+      });
+
+      const error = await svc
+        .downStack('shop')
+        .then(() => null, (raised: unknown) => raised);
+
+      expect(error).toMatchObject({
+        code: 'project_claim_conflict',
+        message: expect.stringContaining('shop_web_run_1a2b'),
+      });
+      expect(error).toMatchObject({
+        message: expect.stringContaining(`${state} one-off container`),
+      });
+      expect(error).toMatchObject({
+        message: expect.stringContaining('stop or remove that one-off container'),
+      });
+      expect(mockSpawn).not.toHaveBeenCalled();
+    },
+  );
 });

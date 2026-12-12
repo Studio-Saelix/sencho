@@ -1925,16 +1925,19 @@ class DockerController {
         // explicit project name records that folder only as where the command
         // ran. A stopped one is a leftover nothing is using, so it must not
         // make the project undeletable; the delete's own `down --remove-orphans`
-        // removes it. A running one is a live command, so refuse and name it.
+        // removes it. Any live or unconfirmed state refuses and names it.
         if (DockerController.isComposeOneOff(labels)) {
-          if (container.State === 'running') {
-            return {
-              safe: false,
-              reason: `the Compose project has a running one-off container (${DockerController.containerDisplayName(container)}) started from another stack folder (${directory.stack})`,
-              remedy: 'stop or remove that one-off container',
-            };
-          }
-          continue;
+          const state = String(container.State ?? '').trim().toLowerCase();
+          if (PRUNEABLE_CONTAINER_STATES.has(state)) continue;
+          const displayName = DockerController.containerDisplayName(container);
+          const reason = DockerController.ACTIVE_ONE_OFF_STATES.has(state)
+            ? `the Compose project has a ${state} one-off container (${displayName}) started from another stack folder (${directory.stack})`
+            : `the Compose project has a one-off container (${displayName}) whose state could not be confirmed, started from another stack folder (${directory.stack})`;
+          return {
+            safe: false,
+            reason,
+            remedy: 'stop or remove that one-off container',
+          };
         }
         return {
           safe: false,
@@ -5182,6 +5185,9 @@ class DockerController {
   private static isComposeOneOff(labels: Record<string, string> | undefined): boolean {
     return labels?.['com.docker.compose.oneoff'] === 'True';
   }
+
+  /** Known live Docker container states outside `PRUNEABLE_CONTAINER_STATES`. */
+  private static readonly ACTIVE_ONE_OFF_STATES = new Set(['running', 'paused', 'restarting', 'removing']);
 
   /** A container's name without Docker's leading slash, or its id when it has none. */
   private static containerDisplayName(container: { Id?: string; Names?: string[] }): string {

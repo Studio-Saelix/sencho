@@ -4405,8 +4405,9 @@ export class ComposeService {
         { requireVolumeAttribution: options?.removeVolumes === true },
       );
       if (!claim.safe) {
+        const nextStep = claim.remedy ?? 'fix the cause';
         throw new ComposeProjectClaimError(
-          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; fix the cause and try again.`,
+          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; ${nextStep} and try again.`,
         );
       }
       const snapshot = await this.materializeTeardownSnapshot(result.rendered);
