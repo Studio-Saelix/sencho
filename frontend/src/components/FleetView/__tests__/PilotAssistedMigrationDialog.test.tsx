@@ -330,4 +330,101 @@ describe('PilotAssistedMigrationDialog', () => {
         expect(onChanged).toHaveBeenCalledTimes(1);
     });
 
+    it('renders unknown instead of Offline before the initial migration status arrives', async () => {
+        let resolveRead!: (res: Response) => void;
+        mockedFetch.mockImplementation(() => new Promise<Response>((resolve) => { resolveRead = resolve; }));
+
+        renderDialog();
+
+        expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveTextContent(/unknown/i);
+        expect(screen.getByTestId('status-stage-connectivity')).not.toHaveTextContent(/offline/i);
+        expect(screen.getByTestId('status-stage-credential')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.queryByText(/\boffline\b/i)).not.toBeInTheDocument();
+        expect(screen.queryByText('Confirm before starting')).not.toBeInTheDocument();
+
+        resolveRead(jsonResponse(200, status({ connectivity: 'offline' })));
+        await waitFor(() => expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'not_started'));
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'offline');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveTextContent(/offline/i);
+    });
+
+    it('re-enables Retry after a manual refresh races with the armed-state silent poll', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTimeAsync });
+        let resolveManual!: (res: Response) => void;
+        let resolvePoll!: (res: Response) => void;
+        let migrateCalls = 0;
+        mockedFetch.mockImplementation((url: string) => {
+            if (url !== '/nodes/7/pilot/migrate') return Promise.resolve(jsonResponse(404, {}));
+            migrateCalls += 1;
+            if (migrateCalls === 1) {
+                return Promise.resolve(jsonResponse(200, status({
+                    migration: migration({ state: 'armed', expiresAt: Date.now() + 180_000, windowSeconds: 180 }),
+                })));
+            }
+            if (migrateCalls === 2) {
+                return Promise.resolve(jsonResponse(503, { error: 'Poll read failed' }));
+            }
+            if (migrateCalls === 3) {
+                return new Promise<Response>((resolve) => { resolveManual = resolve; });
+            }
+            if (migrateCalls === 4) {
+                return new Promise<Response>((resolve) => { resolvePoll = resolve; });
+            }
+            return Promise.resolve(jsonResponse(200, status({
+                migration: migration({ state: 'armed', expiresAt: Date.now() + 180_000, windowSeconds: 180 }),
+            })));
+        });
+
+        renderDialog();
+        await screen.findByText('Waiting for reconnect');
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        await waitFor(() => expect(screen.getByText('Poll read failed')).toBeInTheDocument());
+
+        const retryButtons = () => screen.getAllByRole('button', { name: 'Retry' });
+        await user.click(retryButtons()[0]);
+        expect(retryButtons()[0]).toBeDisabled();
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+
+        resolvePoll(jsonResponse(503, { error: 'Overlapping poll still failing' }));
+        await act(async () => { await Promise.resolve(); });
+
+        resolveManual(jsonResponse(200, status({
+            migration: migration({ state: 'armed', expiresAt: Date.now() + 180_000, windowSeconds: 180 }),
+        })));
+        await act(async () => { await Promise.resolve(); });
+
+        await waitFor(() => expect(screen.getByText('Overlapping poll still failing')).toBeInTheDocument());
+        await waitFor(() => {
+            retryButtons().forEach((button) => expect(button).toBeEnabled());
+        });
+        expect(screen.queryByText('Reading migration state…')).not.toBeInTheDocument();
+    });
+
+    it('renders unknown instead of Offline after an initial read failure and lets the operator retry', async () => {
+        const user = userEvent.setup();
+        mockedFetch.mockResolvedValueOnce(jsonResponse(503, { error: 'Migration store unavailable' }));
+
+        renderDialog();
+
+        await waitFor(() => expect(screen.getByText('Migration store unavailable')).toBeInTheDocument());
+        expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveTextContent(/unknown/i);
+        expect(screen.getByTestId('status-stage-connectivity')).not.toHaveTextContent(/offline/i);
+        expect(screen.getByTestId('status-stage-credential')).toHaveAttribute('data-state', 'unknown');
+        expect(screen.queryByText(/\boffline\b/i)).not.toBeInTheDocument();
+        expect(screen.queryByText('Confirm before starting')).not.toBeInTheDocument();
+
+        mockedFetch.mockResolvedValueOnce(jsonResponse(200, status({ connectivity: 'online' })));
+        await user.click(screen.getByRole('button', { name: 'Retry' }));
+        await waitFor(() => expect(screen.getByTestId('pilot-migration-answer')).toHaveAttribute('data-state', 'not_started'));
+        expect(screen.getByTestId('status-stage-connectivity')).toHaveAttribute('data-state', 'online');
+        expect(screen.getByText('Confirm before starting')).toBeInTheDocument();
+    });
+
 });

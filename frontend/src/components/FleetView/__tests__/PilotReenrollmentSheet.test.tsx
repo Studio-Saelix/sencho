@@ -89,10 +89,10 @@ describe('PilotReenrollmentSheet', () => {
         mockedFetch.mockResolvedValue(jsonResponse(200, [
             ...rows.map((row, index) => ({
                 ...row,
-                migration: { state: ['not_started', 'armed', 'verified', 'accepted'][index] },
+                migration: { state: ['not_started', 'armed', 'verified', 'not_started'][index] },
             })),
             { ...rows[0], nodeId: 5, name: 'failed-edge', credential: reading({ state: 'failed' }), migration: { state: 'failed' } },
-            { ...rows[0], nodeId: 6, name: 'offline-edge', credential: reading({ state: 'offline' }) },
+            { ...rows[0], nodeId: 6, name: 'offline-edge', credential: reading({ state: 'offline' }), migration: { state: 'accepted' } },
         ]));
         render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
         await screen.findByText('waiting-edge');
@@ -121,6 +121,206 @@ describe('PilotReenrollmentSheet', () => {
         // Re-enrollment verifies the credential, not host identity.
         expect(screen.queryByText(/identity verified/i)).not.toBeInTheDocument();
         expect(screen.queryByText(/pilot-tunnel audience/i)).not.toBeInTheDocument();
+    });
+
+    it('leaves the migration cell empty on ineligible rows while keeping their eligibility reason', async () => {
+        mockedFetch.mockResolvedValue(jsonResponse(200, [
+            rows[0],
+            {
+                ...rows[3],
+                migration: { applicable: false, state: 'not_started', expiresAt: null, failureReason: null, armBlockedReason: 'Not a Pilot node' },
+            },
+            {
+                nodeId: 5, name: 'proxy-node', type: 'remote', mode: 'proxy', status: 'online',
+                credential: reading({ eligible: false, state: 'not_applicable', generationPrefix: null }),
+                migration: { applicable: false, state: 'not_started', expiresAt: null, failureReason: null, armBlockedReason: 'Not a Pilot node' },
+            },
+        ]));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('legacy-edge');
+
+        const localRow = screen.getByText('central').closest('tr')!;
+        expect(within(localRow).getByText('Not a Pilot')).toBeInTheDocument();
+        expect(within(localRow).getByText('Local')).toBeInTheDocument();
+        expect(within(localRow).queryByText('Not started')).not.toBeInTheDocument();
+        expect(within(localRow).getAllByRole('cell')[3]).toBeEmptyDOMElement();
+
+        const proxyRow = screen.getByText('proxy-node').closest('tr')!;
+        expect(within(proxyRow).getByText('Not a Pilot')).toBeInTheDocument();
+        expect(within(proxyRow).getByText('API proxy')).toBeInTheDocument();
+        expect(within(proxyRow).queryByText('Not started')).not.toBeInTheDocument();
+        expect(within(proxyRow).getAllByRole('cell')[3]).toBeEmptyDOMElement();
+
+        // The stage still applies to an eligible row, so its honest state stays.
+        const legacyRow = screen.getByText('legacy-edge').closest('tr')!;
+        expect(within(legacyRow).getByText('Not started')).toBeInTheDocument();
+    });
+
+    it('derives bulk response tone and heading from generated and failed counts and shows per-node results', async () => {
+        const user = userEvent.setup();
+
+        const submitBulk = async (responseBody: Record<string, unknown>) => {
+            mockedFetch.mockImplementation((url: string) => {
+                if (url === '/nodes/pilot/credentials') return Promise.resolve(jsonResponse(200, rows));
+                if (url === '/nodes/pilot/re-enroll') return Promise.resolve(jsonResponse(200, responseBody));
+                return Promise.resolve(jsonResponse(404, {}));
+            });
+            const view = render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+            await screen.findByText('waiting-edge');
+            await user.click(screen.getByLabelText('Select waiting-edge'));
+            await user.click(screen.getByRole('button', { name: 'Re-enroll selected' }));
+            await user.click(screen.getByLabelText(/I understand the tokens are shown once/i));
+            await user.click(screen.getByRole('button', { name: 'Generate 1 token' }));
+            return view;
+        };
+
+        // 1. All-failed response: destructive tone, no success chrome, per-node failure shown.
+        const failedView = await submitBulk({
+            success: true,
+            nodeCount: 0,
+            warning: 'No enrollment tokens were generated.',
+            once: true,
+            results: [
+                {
+                    nodeId: 2, name: 'waiting-edge', status: 'failed', error: 'Database write refused',
+                    enrollment: null, credential: reading({ state: 'pending' }),
+                },
+            ],
+            export: { format: 'csv', filename: 'pilot-reenrollment.csv', content: 'node_id,node_name\n2,waiting-edge\n' },
+        });
+        const failedPanel = await screen.findByTestId('pilot-bulk-result');
+        expect(failedPanel).toHaveAttribute('data-tone', 'destructive');
+        expect(failedPanel.className).not.toContain('border-success');
+        expect(failedPanel.className).not.toContain('bg-success');
+        expect(within(failedPanel).getByText(/re-enrollment failed/i)).toBeInTheDocument();
+        expect(within(failedPanel).getByText('waiting-edge')).toBeInTheDocument();
+        expect(within(failedPanel).getByText('Failed')).toBeInTheDocument();
+        expect(within(failedPanel).getByText('Database write refused')).toBeInTheDocument();
+        expect(within(failedPanel).queryByRole('button', { name: /export csv/i })).not.toBeInTheDocument();
+        expect(within(failedPanel).queryByText(/only place the tokens appear/i)).not.toBeInTheDocument();
+        failedView.unmount();
+
+        // 2. All-ineligible response: warning tone, no success chrome, per-node reason shown.
+        const ineligibleView = await submitBulk({
+            success: true,
+            nodeCount: 0,
+            warning: 'No enrollment tokens were generated.',
+            once: true,
+            results: [
+                {
+                    nodeId: 4, name: 'central', status: 'ineligible', error: 'Enrollment only applies to Pilot Agent nodes.',
+                    enrollment: null, credential: reading({ eligible: false, state: 'not_applicable' }),
+                },
+            ],
+            export: { format: 'csv', filename: 'pilot-reenrollment.csv', content: 'node_id,node_name\n4,central\n' },
+        });
+        const ineligiblePanel = await screen.findByTestId('pilot-bulk-result');
+        expect(ineligiblePanel).toHaveAttribute('data-tone', 'warning');
+        expect(ineligiblePanel.className).not.toContain('border-success');
+        expect(ineligiblePanel.className).not.toContain('bg-success');
+        expect(within(ineligiblePanel).getByText(/no enrollment tokens generated/i)).toBeInTheDocument();
+        expect(within(ineligiblePanel).getByText('central')).toBeInTheDocument();
+        expect(within(ineligiblePanel).getByText('Ineligible')).toBeInTheDocument();
+        expect(within(ineligiblePanel).getByText('Enrollment only applies to Pilot Agent nodes.')).toBeInTheDocument();
+        expect(within(ineligiblePanel).queryByRole('button', { name: /export csv/i })).not.toBeInTheDocument();
+        ineligibleView.unmount();
+
+        // 3. Partial response (1 generated, 1 failed): warning tone, counts in heading, both nodes shown.
+        const partialView = await submitBulk({
+            success: true,
+            nodeCount: 1,
+            warning: 'These enrollment tokens are secrets for 1 node.',
+            once: true,
+            results: [
+                {
+                    nodeId: 2, name: 'waiting-edge', status: 'generated', error: null,
+                    enrollment: { token: 'partial-token', expiresAt: Date.now() + 900_000 },
+                    credential: reading({ state: 'pending' }),
+                },
+                {
+                    nodeId: 1, name: 'legacy-edge', status: 'failed', error: 'Key generation failed',
+                    enrollment: null, credential: reading({ state: 'legacy' }),
+                },
+            ],
+            export: { format: 'csv', filename: 'pilot-reenrollment.csv', content: 'node_id,node_name\n2,waiting-edge\n' },
+        });
+        const partialPanel = await screen.findByTestId('pilot-bulk-result');
+        expect(partialPanel).toHaveAttribute('data-tone', 'warning');
+        expect(partialPanel.className).not.toContain('border-success');
+        expect(within(partialPanel).getByText(/1 generated, 1 failed/i)).toBeInTheDocument();
+        expect(within(partialPanel).getByText('partial-token')).toBeInTheDocument();
+        expect(within(partialPanel).getByText('Key generation failed')).toBeInTheDocument();
+        expect(within(partialPanel).getByRole('button', { name: /export csv/i })).toBeInTheDocument();
+        partialView.unmount();
+
+        // 4. All-generated response: success tone, token and export shown.
+        const successView = await submitBulk({
+            success: true,
+            nodeCount: 1,
+            warning: 'These enrollment tokens are secrets for 1 node.',
+            once: true,
+            results: [
+                {
+                    nodeId: 2, name: 'waiting-edge', status: 'generated', error: null,
+                    enrollment: { token: 'full-success-token', expiresAt: Date.now() + 900_000 },
+                    credential: reading({ state: 'pending' }),
+                },
+            ],
+            export: { format: 'csv', filename: 'pilot-reenrollment.csv', content: 'node_id,node_name\n2,waiting-edge\n' },
+        });
+        const successPanel = await screen.findByTestId('pilot-bulk-result');
+        expect(successPanel).toHaveAttribute('data-tone', 'success');
+        expect(successPanel.className).toContain('border-success');
+        expect(within(successPanel).getByText(/generated 1 enrollment token/i)).toBeInTheDocument();
+        expect(within(successPanel).getByText('full-success-token')).toBeInTheDocument();
+        expect(within(successPanel).getByRole('button', { name: /export csv/i })).toBeInTheDocument();
+        successView.unmount();
+    });
+
+    it('shows Could not load credential state with response error and Retry on initial read failure without rendering an empty table', async () => {
+        const user = userEvent.setup();
+        let rejectFirst!: (res: Response) => void;
+        mockedFetch.mockImplementationOnce(() => new Promise<Response>((resolve) => { rejectFirst = resolve; }));
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+
+        // Before the first reading settles, never invent an empty "No nodes configured." table.
+        expect(screen.getAllByText('Reading credential state…').length).toBeGreaterThan(0);
+        expect(screen.queryByText('No nodes configured.')).not.toBeInTheDocument();
+        expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+        rejectFirst(jsonResponse(503, { error: 'Key store offline' }));
+
+        const alert = await screen.findByTestId('credential-load-error');
+        expect(within(alert).getByText('Could not load credential state')).toBeInTheDocument();
+        expect(within(alert).getByText('Key store offline')).toBeInTheDocument();
+        expect(screen.queryByText('No nodes configured.')).not.toBeInTheDocument();
+        expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+        mockedFetch.mockResolvedValueOnce(jsonResponse(200, rows));
+        await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+        expect(await screen.findByText('legacy-edge')).toBeInTheDocument();
+        expect(screen.queryByTestId('credential-load-error')).not.toBeInTheDocument();
+    });
+
+    it('keeps previous rows behind a stale marker with Retry when a later credential read fails', async () => {
+        const user = userEvent.setup();
+        render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
+        await screen.findByText('legacy-edge');
+
+        mockedFetch.mockResolvedValueOnce(jsonResponse(503, { error: 'Hub database busy' }));
+        await user.click(screen.getByRole('button', { name: 'Refresh' }));
+
+        const alert = await screen.findByTestId('credential-load-error');
+        expect(within(alert).getByText('Could not load credential state')).toBeInTheDocument();
+        expect(within(alert).getByText('Hub database busy')).toBeInTheDocument();
+        expect(screen.getByTestId('credential-state-stale')).toHaveTextContent(/stale/i);
+        expect(screen.getByText('legacy-edge')).toBeInTheDocument();
+        expect(screen.queryByText('No nodes configured.')).not.toBeInTheDocument();
+
+        mockedFetch.mockResolvedValueOnce(jsonResponse(200, rows));
+        await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+        await waitFor(() => expect(screen.queryByTestId('credential-load-error')).not.toBeInTheDocument());
+        expect(screen.queryByTestId('credential-state-stale')).not.toBeInTheDocument();
     });
 
     it('lists only the nodes in the requested scope and says what it is showing', async () => {
@@ -223,6 +423,20 @@ describe('PilotReenrollmentSheet', () => {
                     },
                 ]));
             }
+            if (url === '/nodes/1/pilot/migrate') {
+                return Promise.resolve(jsonResponse(200, {
+                    nodeId: 1, name: 'legacy-edge', type: 'remote', mode: 'pilot_agent', status: 'offline',
+                    connectivity: 'offline', credential: { state: 'legacy' },
+                    migration: {
+                        applicable: true, state: 'not_started', armedAt: null, expiresAt: null, windowSeconds: null,
+                        authorizedBy: null, attestation: null, legacyFingerprintPrefix: null, acceptedAt: null,
+                        acceptedPeer: null, acceptedAgentVersion: null, newGenerationPrefix: null, verifiedAt: null,
+                        verifiedPeer: null, verifiedAgentVersion: null, failedAt: null, failureReason: null,
+                        raceSignal: null, lateVerifiedAt: null, lateVerifiedPeer: null, lateVerifiedAgentVersion: null,
+                        canArm: true, armBlockedReason: null, events: [],
+                    },
+                }));
+            }
             return Promise.resolve(jsonResponse(404, {}));
         });
         render(<PilotReenrollmentSheet open onOpenChange={() => {}} />);
@@ -241,7 +455,7 @@ describe('PilotReenrollmentSheet', () => {
         // The legacy row opens the migration dialog from the same verb that commits it.
         await user.click(migrate);
         const migrationDialog = await screen.findByRole('dialog', { name: /move this node to a new pilot credential/i });
-        expect(within(migrationDialog).getByRole('button', { name: /migrate credential/i })).toBeInTheDocument();
+        expect(await within(migrationDialog).findByRole('button', { name: /migrate credential/i })).toBeInTheDocument();
     });
 
     it('offers Re-enroll directly on a row whose migration failed instead of a generic Open', async () => {
@@ -366,7 +580,8 @@ describe('PilotReenrollmentSheet', () => {
         const successfulRead = screen.getByRole('status').querySelector('time')!.dateTime;
         mockedFetch.mockResolvedValue(jsonResponse(503, {}));
         await user.click(screen.getByRole('button', { name: 'Refresh' }));
-        expect(screen.getByText('Failed to read Pilot credential state')).toBeInTheDocument();
+        expect(screen.getByText('Could not load credential state')).toBeInTheDocument();
+        expect(screen.getByTestId('credential-state-stale')).toBeInTheDocument();
         expect(screen.getByText('one-time-token-value')).toBeInTheDocument();
         expect(screen.getByRole('status').querySelector('time')!.dateTime).toBe(successfulRead);
     });
