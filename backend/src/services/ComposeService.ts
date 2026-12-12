@@ -902,9 +902,10 @@ export class ComposeService {
       options,
     );
     if (!claim.safe) {
+      const nextStep = claim.remedy ?? 'give one stack its own Compose project name or stop the other stack';
       throw new ComposeProjectClaimError(
         `Sencho cannot ${action} "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
-        + 'Nothing was stopped; give one stack its own Compose project name or stop the other stack, then try again.',
+        + `Nothing was stopped; ${nextStep}, then try again.`,
       );
     }
   }
@@ -4404,8 +4405,9 @@ export class ComposeService {
         { requireVolumeAttribution: options?.removeVolumes === true },
       );
       if (!claim.safe) {
+        const nextStep = claim.remedy ?? 'fix the cause';
         throw new ComposeProjectClaimError(
-          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; fix the cause and try again.`,
+          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; ${nextStep} and try again.`,
         );
       }
       const snapshot = await this.materializeTeardownSnapshot(result.rendered);
