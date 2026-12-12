@@ -84,19 +84,17 @@ export function variablesSupplyingPin(pin: OperatorKeyPin, env: NodeJS.ProcessEn
   if (env.SENCHO_HUB_OPERATOR_KID?.trim() === pin.kid) {
     variables.push('SENCHO_HUB_OPERATOR_KID');
   }
-  if (variables.length === 0) {
-    const keyB64 = env.SENCHO_HUB_OPERATOR_KEY_B64?.trim();
-    if (keyB64) {
-      try {
-        const publicKey = crypto.createPublicKey({
-          key: Buffer.from(keyB64, 'base64'),
-          format: 'der',
-          type: 'spki',
-        });
-        if (keyIdForPublicKey(publicKey) === pin.kid) variables.push('SENCHO_HUB_OPERATOR_KEY_B64');
-      } catch {
-        // A malformed value cannot install a pin, so it sends no warning.
-      }
+  const keyB64 = env.SENCHO_HUB_OPERATOR_KEY_B64?.trim();
+  if (keyB64) {
+    try {
+      const publicKey = crypto.createPublicKey({
+        key: Buffer.from(keyB64, 'base64'),
+        format: 'der',
+        type: 'spki',
+      });
+      if (keyIdForPublicKey(publicKey) === pin.kid) variables.push('SENCHO_HUB_OPERATOR_KEY_B64');
+    } catch {
+      // A malformed value cannot install a pin, so it sends no warning.
     }
   }
   if (variables.length === 0) return variables;
