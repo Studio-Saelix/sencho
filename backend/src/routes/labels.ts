@@ -9,7 +9,7 @@ import { enforcePolicyPreDeploy } from '../services/PolicyEnforcement';
 import { authMiddleware } from '../middleware/auth';
 import { checkPermission, requirePermission } from '../middleware/permissions';
 import { requireBody } from '../middleware/tierGates';
-import { allowedPolicyEvidence, buildPolicyGateOptions, describePolicyBlock, evaluatedDeployCandidateVerification, type AllowedPolicyEvidence } from '../helpers/policyGate';
+import { allowedPolicyEvidence, buildPolicyGateOptions, describePolicyBlock, evaluatedDeployCandidateVerification, policyBlockPayload, PulledCandidateBlockedError, type AllowedPolicyEvidence } from '../helpers/policyGate';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
 import { VALID_LABEL_COLORS, MAX_LABELS_PER_NODE } from '../helpers/constants';
 import { isValidStackName } from '../utils/validation';
@@ -210,7 +210,14 @@ labelsRouter.post('/:id/action', authMiddleware, async (req: Request, res: Respo
     try {
       if (isDebugEnabled()) console.debug('[Labels:debug] Bulk action start:', { id, action, nodeId, totalLabeled: stackNames.length, validStacks: validStacks.length, dryRun: isDryRun });
 
-      const results: { stackName: string; success: boolean; error?: string; dryRun?: boolean; policyEvidence?: AllowedPolicyEvidence }[] = [];
+      const results: ({
+        stackName: string;
+        success: boolean;
+        error?: string;
+        code?: 'policy_blocked';
+        dryRun?: boolean;
+        policyEvidence?: AllowedPolicyEvidence;
+      } & Partial<ReturnType<typeof policyBlockPayload>>)[] = [];
 
       for (const stackName of validStacks) {
         // Client disconnected mid-bulk: stop dispatching new per-stack ops.
@@ -239,7 +246,14 @@ labelsRouter.post('/:id/action', authMiddleware, async (req: Request, res: Respo
             const gate = await enforcePolicyPreDeploy(stackName, req.nodeId, policyOptions);
             if (!gate.ok) {
               const blockedMsg = describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence);
-              results.push({ stackName, success: false, error: blockedMsg, ...(isDryRun ? { dryRun: true } : {}) });
+              results.push({
+                stackName,
+                success: false,
+                error: blockedMsg,
+                code: 'policy_blocked',
+                ...policyBlockPayload(gate.policy, gate.violations, gate.evidence),
+                ...(isDryRun ? { dryRun: true } : {}),
+              });
               continue;
             }
             allowedEvidence = allowedPolicyEvidence(gate);
@@ -323,7 +337,17 @@ labelsRouter.post('/:id/action', authMiddleware, async (req: Request, res: Respo
           }
           results.push({ stackName, success: true, ...allowedEvidence });
         } catch (err: unknown) {
-          results.push({ stackName, success: false, error: getErrorMessage(err, 'Unknown error') });
+          if (err instanceof PulledCandidateBlockedError) {
+            results.push({
+              stackName,
+              success: false,
+              error: err.message,
+              code: 'policy_blocked',
+              ...policyBlockPayload(err.gate.policy, err.gate.violations, err.gate.evidence),
+            });
+          } else {
+            results.push({ stackName, success: false, error: getErrorMessage(err, 'Unknown error') });
+          }
         }
       }
 

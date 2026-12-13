@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, afterAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import type { EvidenceGateDecision } from '../services/securityEvidence';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 
 let mockFsStacks: string[] = [];
@@ -285,27 +286,125 @@ describe('Stack Labels bulk actions', () => {
     }, undefined);
   });
 
-  it('dry-run deploy runs the policy gate and reports blocked stacks honestly', async () => {
+  it.each([false, true])('returns structured policy blocks without deploying (dryRun=%s)', async (dryRun) => {
+    const label = await createAssignedLabel(['alpha']);
+    const violations = [{ imageRef: 'nginx:latest', severity: 'CRITICAL', reasons: ['severity'] }];
+    const evidence: EvidenceGateDecision = {
+      outcome: 'allow',
+      records: [{ source: 'vulnerability_scan', state: 'current', target: 'nginx:latest', collectedAt: 1234 }],
+      applications: [],
+      summary: '',
+    };
+    enforcePolicyPreDeploy.mockResolvedValue({
+      ok: false,
+      policy: {
+        id: 3,
+        name: 'block-criticals',
+        max_severity: 'HIGH',
+        block_on_severity: 1,
+        block_on_kev: 0,
+        block_on_fixable: 0,
+      },
+      violations,
+      evidence,
+    });
+
+    const res = await request(app)
+      .post(`/api/labels/${label.id}/action`)
+      .set('Authorization', authHeader)
+      .send({ action: 'deploy', dryRun });
+
+    expect(res.status).toBe(200);
+    expect(res.body.results).toEqual([
+      {
+        stackName: 'alpha',
+        success: false,
+        code: 'policy_blocked',
+        error: expect.stringContaining('Policy "block-criticals" blocked deploy'),
+        policy: {
+          id: 3,
+          name: 'block-criticals',
+          maxSeverity: 'HIGH',
+          blockOnSeverity: 1,
+          blockOnKev: 0,
+          blockOnFixable: 0,
+        },
+        violations,
+        evidence,
+        ...(dryRun ? { dryRun: true } : {}),
+      },
+    ]);
+    expect(res.body.results[0].error).toContain('matched severity threshold');
+    expect(enforcePolicyPreDeploy).toHaveBeenCalledWith('alpha', label.node_id, expect.any(Object));
+    expect(deployStack).not.toHaveBeenCalled();
+    expect(evaluateDockerEndpoint).not.toHaveBeenCalled();
+    if (dryRun) expect(invalidateNodeCaches).not.toHaveBeenCalled();
+  });
+
+  it('returns structured post-pull policy blocks and continues deploying subsequent stacks', async () => {
+    const label = await createAssignedLabel(['alpha', 'beta']);
+    const { PulledCandidateBlockedError } = await import('../helpers/policyGate');
+    const blocked = new PulledCandidateBlockedError({
+      policy: {
+        id: 4, name: 'pulled-image-gate', max_severity: 'HIGH',
+        block_on_severity: 1, block_on_kev: 0, block_on_fixable: 0,
+        node_id: label.node_id, node_identity: '', stack_pattern: '*',
+        block_on_deploy: 1, enabled: 1, replicated_from_control: 0,
+        created_at: 0, updated_at: 0,
+      },
+      violations: [{
+        imageRef: 'nginx:latest', severity: 'CRITICAL', reasons: ['severity'],
+        criticalCount: 1, highCount: 0, kevCount: 0, fixableCount: 0, scanId: 9,
+      }],
+      evidence: {
+        outcome: 'allow',
+        records: [{ source: 'vulnerability_scan', state: 'current', target: 'nginx:latest', collectedAt: 1234 }],
+        applications: [], summary: '',
+      },
+    });
+    deployStack.mockRejectedValueOnce(blocked);
+
+    const res = await request(app)
+      .post(`/api/labels/${label.id}/action`)
+      .set('Authorization', authHeader)
+      .send({ action: 'deploy' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.results).toEqual([
+      {
+        stackName: 'alpha', success: false, error: blocked.message, code: 'policy_blocked',
+        policy: {
+          id: 4, name: 'pulled-image-gate', maxSeverity: 'HIGH',
+          blockOnSeverity: 1, blockOnKev: 0, blockOnFixable: 0,
+        },
+        violations: blocked.gate.violations,
+        evidence: blocked.gate.evidence,
+      },
+      { stackName: 'beta', success: true },
+    ]);
+    expect(deployStack).toHaveBeenCalledTimes(2);
+    expect(deployStack).toHaveBeenNthCalledWith(2, 'beta', undefined, false, {
+      source: 'labels', actor: TEST_USERNAME,
+    }, undefined);
+  });
+
+  it.each([false, true])('omits unavailable policy-block evidence (dryRun=%s)', async (dryRun) => {
     const label = await createAssignedLabel(['alpha']);
     enforcePolicyPreDeploy.mockResolvedValue({
       ok: false,
-      policy: { name: 'block-criticals', max_severity: 'high' },
+      policy: { name: 'block-criticals', max_severity: 'HIGH' },
       violations: [{ imageRef: 'nginx:latest', severity: 'CRITICAL', reasons: ['severity'] }],
     });
 
     const res = await request(app)
       .post(`/api/labels/${label.id}/action`)
       .set('Authorization', authHeader)
-      .send({ action: 'deploy', dryRun: true });
+      .send({ action: 'deploy', dryRun });
 
     expect(res.status).toBe(200);
-    expect(res.body.results).toEqual([
-      expect.objectContaining({ stackName: 'alpha', success: false, dryRun: true }),
-    ]);
-    expect(res.body.results[0].error).toContain('Policy "block-criticals" blocked deploy');
-    expect(res.body.results[0].error).toContain('matched severity threshold');
+    expect(res.body.results[0]).toMatchObject({ code: 'policy_blocked', success: false });
+    expect(res.body.results[0]).not.toHaveProperty('evidence');
     expect(deployStack).not.toHaveBeenCalled();
-    expect(invalidateNodeCaches).not.toHaveBeenCalled();
   });
 
   it('dry-run deploy reports success when the policy gate passes, without touching Docker', async () => {
