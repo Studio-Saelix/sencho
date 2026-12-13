@@ -22,7 +22,7 @@ meshRouter.get('/status', async (_req: Request, res: Response): Promise<void> =>
         res.json({ nodes: status, localDataPlane: mesh.getDataPlaneStatus() });
     } catch (err) {
         console.warn('[mesh] /status failed:', sanitizeForLog((err as Error).message));
-        res.status(500).json({ error: 'Failed to load mesh status' });
+        res.status(500).json({ error: 'Failed to load mesh status', code: err instanceof MeshError ? err.code : 'internal' });
     }
 });
 

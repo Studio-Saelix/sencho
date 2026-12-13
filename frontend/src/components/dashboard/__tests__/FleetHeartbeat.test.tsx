@@ -49,7 +49,7 @@ function rowOrder(): string[] {
 beforeEach(() => {
   useFleetHeartbeatMock.mockReset();
   useMeshDataPlaneMock.mockReset();
-  useMeshDataPlaneMock.mockReturnValue({ status: null });
+  useMeshDataPlaneMock.mockReturnValue({ status: null, unavailable: null });
 });
 
 describe('FleetHeartbeat header', () => {
@@ -192,6 +192,34 @@ describe('FleetHeartbeat rows', () => {
 
     expect(screen.getByText(/1 node/).textContent).toContain('mesh down');
     expect(screen.getByTestId('mesh-banner')).toBeInTheDocument();
+  });
+
+  it.each([null, { ok: false, reason: 'attach_failed' }, { ok: true, reason: 'ok' }])(
+    'warns that mesh status is unavailable even with stale status %j', (status) => {
+      useMeshDataPlaneMock.mockReturnValue({
+        status,
+        unavailable: { code: 'internal', message: 'Failed to load mesh status' },
+      });
+      renderHeartbeat([overviewNode({ id: 1, name: 'edge-a' })]);
+
+      const indicator = screen.getByText(/mesh status unavailable/);
+      expect(indicator).toHaveClass('text-warning');
+      expect(screen.getByText(/Mesh status could not be verified \(internal: Failed to load mesh status\)/)).toBeInTheDocument();
+      expect(screen.queryByText(/mesh down/)).not.toBeInTheDocument();
+      expect(screen.queryByTestId('mesh-banner')).not.toBeInTheDocument();
+    },
+  );
+
+  it('keeps unavailable diagnostics visible when no nodes are registered', () => {
+    useMeshDataPlaneMock.mockReturnValue({
+      status: null,
+      unavailable: { code: 'network_error', message: 'Failed to load mesh status' },
+    });
+    renderHeartbeat([]);
+
+    expect(screen.getByText(/mesh status unavailable/)).toBeInTheDocument();
+    expect(screen.getByText(/Mesh status could not be verified/)).toBeInTheDocument();
+    expect(screen.queryByText(/mesh down/)).not.toBeInTheDocument();
   });
 
   it('renders the error state without any rows', () => {

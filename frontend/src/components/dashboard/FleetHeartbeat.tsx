@@ -67,8 +67,8 @@ interface FleetHeartbeatProps {
 
 export function FleetHeartbeat({ onOpenNode, className }: FleetHeartbeatProps) {
   const { nodes, loading, error } = useFleetHeartbeat();
-  const { status: meshDataPlane } = useMeshDataPlane();
-  const meshDown = meshDataPlane?.ok === false
+  const { status: meshDataPlane, unavailable: meshUnavailable } = useMeshDataPlane();
+  const meshDown = !meshUnavailable && meshDataPlane?.ok === false
     && meshDataPlane.reason !== 'not_in_docker'
     && meshDataPlane.reason !== 'not_started';
 
@@ -83,6 +83,7 @@ export function FleetHeartbeat({ onOpenNode, className }: FleetHeartbeatProps) {
       {offlineCount > 0 && <span className="text-destructive"> · {offlineCount} offline</span>}
       {unknownCount > 0 && <span className="text-warning"> · {unknownCount} unknown</span>}
       {meshDown && <span className="text-destructive"> · mesh down</span>}
+      {meshUnavailable && <span className="text-warning"> · mesh status unavailable</span>}
       {error && nodes.length > 0 && <span className="text-warning"> · stale</span>}
     </PanelMeta>
   );
@@ -167,6 +168,9 @@ export function FleetHeartbeat({ onOpenNode, className }: FleetHeartbeatProps) {
     // sizes it to the Recent alerts card) and scroll inside it.
     <DashboardPanel title="Fleet heartbeat" meta={meta} className={cn('flex flex-col', className)}>
       <ScrollArea block className="min-h-0 flex-1">
+        {meshUnavailable ? (
+          <PanelWarning>Mesh status could not be verified ({meshUnavailable.code}: {meshUnavailable.message}).</PanelWarning>
+        ) : null}
         {meshDown && meshDataPlane ? (
           <div className="px-5 pb-3">
             <MeshDataPlaneBanner status={meshDataPlane} variant="card" />
