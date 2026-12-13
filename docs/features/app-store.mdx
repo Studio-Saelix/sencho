@@ -163,12 +163,18 @@ The default registry display at the top of the page is informational only; you c
   </Accordion>
   <Accordion title="The port-conflict warning will not clear">
     The conflict indicator is computed against a snapshot of the node's bound ports taken when you opened the deployment sheet. If you freed the port from another stack while the sheet was open, the warning does not refresh on its own. Close the sheet and reopen it to recompute, or pick a different host port. The message `in use by an external app` means a process outside Sencho holds the binding (often the host's reverse proxy or a system service); changing the host port is usually faster than tracking down the offender.
+
+    If the check fails, the Essentials and Ports sections show **Could not check for port conflicts**. Verify host ports before deploying. Close and reopen the deployment sheet to refresh the port-conflict check.
   </Accordion>
   <Accordion title="Deploy failed but the stack directory remains">
     Sencho rolls back the directory only when the failure points cleanly at template generation, image pull, or first-time container creation. Failures that involve a container that did manage to start (for example, a crashloop after Compose returned success, or a healthcheck that flapped) leave the stack on disk so you can read the logs and decide whether to fix forward. The error toast tells you which path was taken; the response also carries a `rolledBack` flag and a `ruleId` you can search for in the [audit log](/features/audit-log). Use the editor to repair the compose, or delete the stack from the cockpit if you want to retry from scratch.
   </Accordion>
   <Accordion title="The Security checkbox is missing from the Advanced tab">
-    The **Scan images for vulnerabilities after deploy** checkbox renders only when the active node reports that Trivy is installed. Configure scanning per the [Vulnerability Scanning](/features/vulnerability-scanning) page, then reopen the deployment sheet. Even with the checkbox missing, the rest of the Advanced tab works exactly the same; you just lose the post-deploy scan trigger.
+    The **Scan images for vulnerabilities after deploy** checkbox appears only when the active node reports that Trivy is available. If the status check succeeds and reports Trivy is unavailable, the checkbox stays hidden. Configure scanning using the [Vulnerability Scanning](/features/vulnerability-scanning) page. If the status check fails, the checkbox is also hidden, but the Security section shows **Could not check Trivy status. Security scan availability is unknown.**
+
+    A failed status check does not change your scan preference. Scanning is enabled by default, so a fresh App Store page still sends `skip_scan: false` when you deploy, even with the checkbox hidden. The backend deploy route and policy gate check the scanner's actual availability; hiding the checkbox does not disable the post-deploy scan request or guarantee that a scan can run.
+
+    Reload the App Store page, or switch to another node and back, to run the Trivy status check again. Reopening the deployment sheet only refreshes the port-conflict check.
   </Accordion>
   <Accordion title="An app needs a variable that isn't in Environment Variables">
     Some apps require a variable Sencho doesn't pre-fill for you, most commonly a password (code-server's `PASSWORD`, for example). With the bundled LinuxServer.io registry, the Environment Variables section only ever shows the PUID/PGID/TZ baseline, not the app's own declared variables. Check the app's GitHub page (linked from its LinuxServer.io listing) for the full variable list, then add what you need through **Custom variables** on the Advanced tab before deploying. If you skip a required variable like a password, the app typically starts with no authentication rather than failing to start, so add it up front rather than discovering the gap afterward.
