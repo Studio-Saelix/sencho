@@ -1110,6 +1110,12 @@ export interface BlueprintDeployment {
     last_error: string | null;
 }
 
+export interface BlueprintDeploymentStatusCount {
+    blueprint_id: number;
+    status: BlueprintDeploymentStatus;
+    count: number;
+}
+
 export interface AuditLogEntry {
     id: number;
     timestamp: number;
@@ -12463,6 +12469,14 @@ stmt.run('gitops_schema_version', '1');
         return this.db.prepare('SELECT * FROM blueprint_deployments')
             .all()
             .map(row => this.parseBlueprintDeployment(row as Record<string, unknown>));
+    }
+
+    public listDeploymentCountsByBlueprint(): BlueprintDeploymentStatusCount[] {
+        return this.db.prepare(
+            `SELECT blueprint_id, status, COUNT(*) AS count
+             FROM blueprint_deployments
+             GROUP BY blueprint_id, status`
+        ).all() as BlueprintDeploymentStatusCount[];
     }
 
     public getDeployment(blueprintId: number, nodeId: number): BlueprintDeployment | undefined {
