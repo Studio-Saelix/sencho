@@ -53,8 +53,8 @@ describe('GET /api/dashboard/configuration', () => {
   it('returns the documented shape for an authenticated request', async () => {
     const res = await request(app).get('/api/dashboard/configuration').set('Cookie', adminCookie);
     expect(res.status).toBe(200);
+    expect(res.body).not.toHaveProperty('tier');
     expect(res.body).toMatchObject({
-      tier: expect.any(String),
       notifications: {
         agents: {
           discord: { configured: expect.any(Boolean) },

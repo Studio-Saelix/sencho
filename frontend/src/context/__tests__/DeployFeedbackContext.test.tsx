@@ -160,13 +160,16 @@ describe('DeployFeedbackContext', () => {
   });
 
   it('replaces the truncation sentinel instead of stacking it on repeated overflow', () => {
+    vi.useFakeTimers();
     const { result } = renderHook(() => useDeployFeedback(), { wrapper });
 
     act(() => {
       result.current.onMessage(Array.from({ length: 6000 }, (_, i) => `a ${i}`).join('\n'));
+      vi.advanceTimersByTime(50);
     });
     act(() => {
       result.current.onMessage('b 0\nb 1');
+      vi.advanceTimersByTime(50);
     });
 
     expect(result.current.logRows.length).toBe(5001);
@@ -277,11 +280,13 @@ describe('DeployFeedbackContext', () => {
   });
 
   it('caps log rows and marks the truncation point', () => {
+    vi.useFakeTimers();
     const { result } = renderHook(() => useDeployFeedback(), { wrapper });
 
     const chunk = Array.from({ length: 6000 }, (_, i) => `line ${i}`).join('\n');
     act(() => {
       result.current.onMessage(chunk);
+      vi.advanceTimersByTime(50);
     });
 
     expect(result.current.logRows.length).toBe(5001);
@@ -1409,6 +1414,259 @@ describe('an overlapping operation never cancels an earlier Restore offer', () =
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+});
+
+describe('deploy progress log coalescing', () => {
+  beforeEach(() => {
+    localStorage.setItem(DEPLOY_FEEDBACK_KEY, 'true');
+    vi.mocked(fetchStackRecoveries).mockReset();
+    vi.mocked(fetchStackRecoveries).mockResolvedValue(recoveries([]));
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    vi.useRealTimers();
+  });
+
+  it('coalesces a burst of chunks into one state update while preserving chunk boundaries, unique IDs, and lastOutputAt', () => {
+    let renders = 0;
+    const { result } = renderHook(() => {
+      renders += 1;
+      return useDeployFeedback();
+    }, { wrapper });
+
+    const baselineRenders = renders;
+    let lastChunkAt = 0;
+
+    act(() => {
+      for (let i = 0; i < 10; i += 1) {
+        result.current.onMessage(`line ${i}`);
+      }
+      vi.advanceTimersByTime(20);
+      // Two chunks without trailing newlines must still parse as separate rows.
+      result.current.onMessage('chunk boundary alpha');
+      vi.advanceTimersByTime(10);
+      lastChunkAt = Date.now();
+      result.current.onMessage('chunk boundary beta');
+    });
+
+    // Still inside the 50ms batching window: no re-render or partial commit yet.
+    expect(renders).toBe(baselineRenders);
+    expect(result.current.logRows).toHaveLength(0);
+
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+
+    expect(renders).toBe(baselineRenders + 1);
+    expect(result.current.logRows.map((row) => row.message)).toEqual([
+      ...Array.from({ length: 10 }, (_, i) => `line ${i}`),
+      'chunk boundary alpha',
+      'chunk boundary beta',
+    ]);
+    expect(result.current.lastOutputAt).toBe(lastChunkAt);
+
+    const firstIds = result.current.logRows.map((row) => row.id);
+    expect(new Set(firstIds).size).toBe(firstIds.length);
+
+    // A follow-up burst keeps generating globally unique IDs in sequence.
+    act(() => {
+      result.current.onMessage('after burst');
+      vi.advanceTimersByTime(50);
+    });
+
+    const allIds = result.current.logRows.map((row) => row.id);
+    expect(allIds).toHaveLength(13);
+    expect(new Set(allIds).size).toBe(13);
+    expect(result.current.logRows[12].message).toBe('after burst');
+  });
+
+  it('flushes pending queued chunks immediately when the active operation completes', async () => {
+    const { result } = renderHook(() => useDeployFeedback(), { wrapper });
+
+    let finishRun: (outcome: { ok: boolean; errorMessage?: string }) => void = () => {};
+    let outer: Promise<unknown> | undefined;
+
+    await act(async () => {
+      outer = result.current.runWithLog(
+        { stackName: 'web', action: 'deploy', nodeId: null },
+        async (started) => {
+          await started;
+          return new Promise((resolve) => { finishRun = resolve; });
+        },
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      result.current.onTerminalReady();
+      await vi.advanceTimersByTimeAsync(60);
+    });
+
+    await act(async () => {
+      result.current.onMessage('tail line 1\ntail line 2');
+      // Complete before the 50ms batch timer fires.
+      finishRun({ ok: true });
+      await outer;
+    });
+
+    expect(result.current.panelState.status).toBe('succeeded');
+    expect(result.current.logRows.map((row) => row.message)).toEqual(['tail line 1', 'tail line 2']);
+
+    // Advancing past the original window must not duplicate flushed rows.
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(result.current.logRows.map((row) => row.message)).toEqual(['tail line 1', 'tail line 2']);
+  });
+
+  it('flushes pending queued chunks immediately when the active operation fails', async () => {
+    const { result } = renderHook(() => useDeployFeedback(), { wrapper });
+
+    let finishRun: (outcome: { ok: boolean; errorMessage?: string }) => void = () => {};
+    let outer: Promise<unknown> | undefined;
+
+    await act(async () => {
+      outer = result.current.runWithLog(
+        { stackName: 'web', action: 'deploy', nodeId: null },
+        async (started) => {
+          await started;
+          return new Promise((resolve) => { finishRun = resolve; });
+        },
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      result.current.onTerminalReady();
+      await vi.advanceTimersByTimeAsync(60);
+    });
+
+    await act(async () => {
+      result.current.onMessage('Error response from daemon: boom');
+      finishRun({ ok: false, errorMessage: 'boom' });
+      await outer;
+    });
+
+    expect(result.current.panelState.status).toBe('failed');
+    expect(result.current.logRows.map((row) => row.message)).toEqual(['Error response from daemon: boom']);
+  });
+
+  it('discards pending queued chunks when a new operation replaces the current one', async () => {
+    const { result } = renderHook(() => useDeployFeedback(), { wrapper });
+
+    let finishFirst: () => void = () => {};
+    let firstDone: Promise<unknown> | undefined;
+    await act(async () => {
+      firstDone = result.current.runWithLog(
+        { stackName: 'web', action: 'deploy', nodeId: null },
+        async (started) => {
+          await started;
+          await new Promise<void>((resolve) => { finishFirst = resolve; });
+          return { ok: true };
+        },
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      result.current.onTerminalReady();
+      await vi.advanceTimersByTimeAsync(60);
+    });
+
+    // Queue a chunk for op 1, then replace with op 2 before the 50ms timer fires.
+    let finishSecond: () => void = () => {};
+    let secondDone: Promise<unknown> | undefined;
+    await act(async () => {
+      result.current.onMessage('stale line from web');
+      secondDone = result.current.runWithLog(
+        { stackName: 'api', action: 'update', nodeId: null },
+        async (started) => {
+          await started;
+          await new Promise<void>((resolve) => { finishSecond = resolve; });
+          return { ok: true };
+        },
+      );
+      await Promise.resolve();
+    });
+
+    // Wait past the original 50ms flush window: op 1's queued chunk must not appear.
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(result.current.logRows).toEqual([]);
+
+    // Op 2's own chunks flush normally.
+    act(() => {
+      result.current.onMessage('fresh line from api');
+      vi.advanceTimersByTime(50);
+    });
+    expect(result.current.logRows.map((row) => row.message)).toEqual(['fresh line from api']);
+
+    await act(async () => {
+      result.current.onTerminalReady();
+      await vi.advanceTimersByTimeAsync(60);
+      finishFirst();
+      finishSecond();
+      await firstDone;
+      await secondDone;
+    });
+  });
+
+  it('discards pending queued chunks when the panel closes', async () => {
+    const { result } = renderHook(() => useDeployFeedback(), { wrapper });
+
+    let finishRun: () => void = () => {};
+    let outer: Promise<unknown> | undefined;
+    await act(async () => {
+      outer = result.current.runWithLog(
+        { stackName: 'web', action: 'deploy', nodeId: null },
+        async (started) => {
+          await started;
+          await new Promise<void>((resolve) => { finishRun = resolve; });
+          return { ok: true };
+        },
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      result.current.onTerminalReady();
+      await vi.advanceTimersByTimeAsync(60);
+    });
+
+    act(() => {
+      result.current.onMessage('queued before close');
+      result.current.onPanelClose();
+      vi.advanceTimersByTime(100);
+    });
+
+    expect(result.current.panelState.isOpen).toBe(false);
+    expect(result.current.logRows).toEqual([]);
+
+    await act(async () => {
+      finishRun();
+      await outer;
+    });
+  });
+
+  it('discards pending queued chunks and clears the flush timer on unmount', () => {
+    const { result, unmount } = renderHook(() => useDeployFeedback(), { wrapper });
+
+    act(() => {
+      result.current.onMessage('queued before unmount');
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Advancing past the former flush deadline must remain a clean no-op.
+    act(() => {
+      vi.advanceTimersByTime(100);
     });
   });
 });

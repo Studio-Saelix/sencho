@@ -3,9 +3,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import { CloudBackupService } from '../services/CloudBackupService';
 import { FileSystemService } from '../services/FileSystemService';
 import TrivyService from '../services/TrivyService';
-import { effectiveTier } from '../middleware/tierGates';
 import { isDebugEnabled } from '../utils/debug';
-import type { LicenseTier } from '../services/license-types';
 
 export const dashboardRouter = Router();
 
@@ -15,7 +13,6 @@ interface AgentStatus {
 }
 
 export interface ConfigurationStatus {
-  tier: LicenseTier;
   notifications: {
     agents: { discord: AgentStatus; slack: AgentStatus; webhook: AgentStatus; apprise: AgentStatus; ntfy: AgentStatus };
     alertRules: number;
@@ -54,7 +51,6 @@ export interface ConfigurationStatus {
 async function buildLocalConfigurationStatus(
   nodeId: number,
   userId: number,
-  tier: LicenseTier,
 ): Promise<ConfigurationStatus> {
   const db = DatabaseService.getInstance();
 
@@ -95,7 +91,6 @@ async function buildLocalConfigurationStatus(
   const cloudAutoUpload = cloudSvc.isAutoUploadOn();
 
   return {
-    tier,
     notifications: {
       agents: {
         discord: agentByType('discord'),
@@ -180,9 +175,8 @@ dashboardRouter.get('/configuration', async (req: Request, res: Response): Promi
     const startedAt = debug ? Date.now() : 0;
     const nodeId = req.nodeId ?? 0;
     const userId = req.user?.userId ?? 0;
-    const tier = effectiveTier(req);
 
-    const payload = await buildLocalConfigurationStatus(nodeId, userId, tier);
+    const payload = await buildLocalConfigurationStatus(nodeId, userId);
     if (debug) {
       console.debug(
         `[Dashboard:debug] /configuration built in ${Date.now() - startedAt} ms (nodeId=${nodeId})`,

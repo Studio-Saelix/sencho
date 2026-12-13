@@ -211,6 +211,11 @@ const DEFAULT_PANEL_STATE: DeployPanelState = {
  */
 const MAX_LOG_ROWS = 5000;
 const TRUNCATION_ROW_ID = 'row-truncated';
+/**
+ * Bounded batching interval for incoming progress log chunks. Uses a timer
+ * rather than requestAnimationFrame so background tabs still flush logs.
+ */
+const LOG_FLUSH_INTERVAL_MS = 50;
 
 /**
  * Last-resort fallback: if the progress socket neither opens nor errors within
@@ -360,11 +365,27 @@ export function DeployFeedbackProvider({ children }: { children: React.ReactNode
     }
   }, [watchSibling]);
 
-  // The provider is app-root today, but do not let intervals outlive unmount.
+  // Pending progress chunks queued between timer flushes so bursts coalesce
+  // into a single React state update.
+  const pendingLogChunksRef = useRef<string[]>([]);
+  const pendingLastOutputAtRef = useRef<number | null>(null);
+  const logFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const discardPendingLogs = useCallback(() => {
+    if (logFlushTimerRef.current !== null) {
+      clearTimeout(logFlushTimerRef.current);
+      logFlushTimerRef.current = null;
+    }
+    pendingLogChunksRef.current = [];
+    pendingLastOutputAtRef.current = null;
+  }, []);
+
+  // The provider is app-root today, but do not let intervals or flush timers outlive unmount.
   useEffect(() => () => {
     stopGatePolling();
+    discardPendingLogs();
     for (const key of [...siblingWatchesRef.current.keys()]) stopSiblingWatch(key);
-  }, [stopGatePolling, stopSiblingWatch]);
+  }, [stopGatePolling, discardPendingLogs, stopSiblingWatch]);
 
   // Idempotent resolver for the current session's deployStarted gate. Set at the
   // start of each runWithLog call; called by onTerminalReady (stream connected),
@@ -414,23 +435,63 @@ export function DeployFeedbackProvider({ children }: { children: React.ReactNode
     if (!streamReadyRef.current) settleStartRef.current?.();
   }, []);
 
-  const onMessage = useCallback((text: string) => {
-    const newRows = parseLogChunk(text, idCounterRef.current);
-    idCounterRef.current += newRows.length;
-    setLastOutputAt(Date.now());
+  const flushPendingLogs = useCallback(() => {
+    if (logFlushTimerRef.current !== null) {
+      clearTimeout(logFlushTimerRef.current);
+      logFlushTimerRef.current = null;
+    }
+    const chunks = pendingLogChunksRef.current;
+    const lastAt = pendingLastOutputAtRef.current;
+    if (chunks.length === 0 && lastAt === null) return;
+    pendingLogChunksRef.current = [];
+    pendingLastOutputAtRef.current = null;
+
+    const batchedRows: ParsedLogRow[] = [];
+    for (const chunk of chunks) {
+      const parsed = parseLogChunk(chunk, idCounterRef.current);
+      idCounterRef.current += parsed.length;
+      for (const row of parsed) {
+        batchedRows.push(row);
+      }
+    }
+
+    if (lastAt !== null) {
+      setLastOutputAt(lastAt);
+    }
+    if (batchedRows.length === 0) return;
+
     setLogRows((prev) => {
-      const combined = prev.length > 0 && prev[0].id === TRUNCATION_ROW_ID
-        ? [...prev.slice(1), ...newRows]
-        : [...prev, ...newRows];
-      if (combined.length <= MAX_LOG_ROWS) return combined;
-      const kept = combined.slice(combined.length - MAX_LOG_ROWS);
+      const existing = prev.length > 0 && prev[0].id === TRUNCATION_ROW_ID
+        ? prev.slice(1)
+        : prev;
+      const totalLength = existing.length + batchedRows.length;
+      if (totalLength <= MAX_LOG_ROWS) {
+        return existing.length === 0 ? batchedRows : [...existing, ...batchedRows];
+      }
+      const kept = batchedRows.length >= MAX_LOG_ROWS
+        ? batchedRows.slice(batchedRows.length - MAX_LOG_ROWS)
+        : [...existing.slice(totalLength - MAX_LOG_ROWS), ...batchedRows];
       return [
-        { id: TRUNCATION_ROW_ID, timestamp: kept[0].timestamp, stage: 'LOG', level: 'info',
-          message: `... earlier output truncated (showing last ${MAX_LOG_ROWS} lines) ...`, raw: '' },
+        {
+          id: TRUNCATION_ROW_ID,
+          timestamp: kept[0].timestamp,
+          stage: 'LOG',
+          level: 'info',
+          message: `... earlier output truncated (showing last ${MAX_LOG_ROWS} lines) ...`,
+          raw: '',
+        },
         ...kept,
       ];
     });
   }, []);
+
+  const onMessage = useCallback((text: string) => {
+    pendingLogChunksRef.current.push(text);
+    pendingLastOutputAtRef.current = Date.now();
+    if (logFlushTimerRef.current === null) {
+      logFlushTimerRef.current = setTimeout(flushPendingLogs, LOG_FLUSH_INTERVAL_MS);
+    }
+  }, [flushPendingLogs]);
 
   const onPanelClose = useCallback(() => {
     const gate = healthGateRef.current;
@@ -440,6 +501,7 @@ export function DeployFeedbackProvider({ children }: { children: React.ReactNode
 
     settleStartRef.current = null;
     streamReadyRef.current = false;
+    discardPendingLogs();
     setPanelState(DEFAULT_PANEL_STATE);
     setMinimized(false);
     setBannerActive(false);
@@ -459,7 +521,7 @@ export function DeployFeedbackProvider({ children }: { children: React.ReactNode
     watchedRecoveriesRef.current.clear();
     stopGatePolling();
     setHealthGate(null);
-  }, [stopGatePolling]);
+  }, [stopGatePolling, discardPendingLogs]);
 
   // Poll the by-id gate endpoint until a terminal status. The id-scoped read
   // means a superseded gate still resolves to its terminal unknown state
@@ -794,6 +856,7 @@ export function DeployFeedbackProvider({ children }: { children: React.ReactNode
       setMinimized(inlineStyle);
 
       // idCounterRef is intentionally not reset; keys must remain globally unique across sessions.
+      discardPendingLogs();
       setLogRows([]);
       setLastOutputAt(Date.now());
 
@@ -841,6 +904,7 @@ export function DeployFeedbackProvider({ children }: { children: React.ReactNode
       }
 
       if (sessionIdRef.current === mySession) {
+        flushPendingLogs();
         setPanelState((prev) => ({
           ...prev,
           status: result.ok ? 'succeeded' : 'failed',
@@ -878,7 +942,7 @@ export function DeployFeedbackProvider({ children }: { children: React.ReactNode
 
       return result;
     },
-    [isEnabled, startGatePolling, stopGatePolling, surfaceSiblingRecoveries, watchPrimaryGate, watchSibling, unwatchSibling, abandonStackWatches]
+    [isEnabled, startGatePolling, stopGatePolling, surfaceSiblingRecoveries, watchPrimaryGate, watchSibling, unwatchSibling, abandonStackWatches, discardPendingLogs, flushPendingLogs]
   );
 
   return (
