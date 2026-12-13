@@ -10,19 +10,67 @@
  *      previous (stopped) state.
  *   3. Bulk action (restart): two stacks selected from the sidebar bulk
  *      bar, the aggregated toast reports both outcomes.
+ *   4. Failed atomic image deployment restores the previous running image.
+ *   5. Manual Rollback restores the image preceding a successful deployment.
  *
  * Disconnect-mid-deploy is deferred (M-1 WS-reconnect dependency).
- * Rollback-after-failed-atomic-deploy is deferred (requires a paid-tier
- * license that the default e2e setup does not seed).
  *
  * File-explorer journeys (upload/edit/delete) are tracked separately to
  * keep this spec focused on lifecycle operations.
  */
 import { test, expect, type Page } from '@playwright/test';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { loginAs, waitForStacksLoaded } from './helpers';
 
 /** Single tiny image used by every deploy test to keep CI pull cost low. */
 const DEPLOY_TEST_IMAGE = 'alpine:3';
+const execFileAsync = promisify(execFile);
+
+/** Commit container metadata only, sharing Alpine's layers without a build or registry. */
+async function createRevisionImage(image: string, revision: string, fail = false): Promise<string> {
+  const { stdout: containerId } = await execFileAsync('docker', [
+    'create', '--label', `e2e.revision=${revision}`, DEPLOY_TEST_IMAGE,
+    ...(fail ? ['sh', '-c', 'exit 1'] : ['sleep', 'infinity']),
+  ], { timeout: 90_000 });
+  try {
+    const { stdout } = await execFileAsync('docker', ['commit', containerId.trim(), image]);
+    return stdout.trim();
+  } finally {
+    await execFileAsync('docker', ['rm', containerId.trim()]);
+  }
+}
+
+async function openDeployStack(page: Page, name: string): Promise<void> {
+  await page.reload();
+  await waitForStacksLoaded(page);
+  await Promise.all([
+    page.waitForResponse(res => res.url().endsWith(`/api/stacks/${name}`) && res.request().method() === 'GET' && res.ok()),
+    page.locator('[role="listbox"]').getByText(name, { exact: true }).click(),
+  ]);
+  await expect(page.getByTestId('anatomy-edit-compose-btn')).toBeVisible();
+}
+
+/** Use Save & Deploy even when running, since the primary Start button becomes Restart. */
+async function deployImageThroughEditor(page: Page, name: string) {
+  await page.getByTestId('anatomy-edit-compose-btn').click();
+  const [response] = await Promise.all([
+    page.waitForResponse(res => res.url().endsWith(`/api/stacks/${name}/deploy`) && res.request().method() === 'POST', { timeout: 60_000 }),
+    page.getByRole('button', { name: 'Save & Deploy', exact: true }).click(),
+  ]);
+  return response;
+}
+
+/** Read Docker's live image identity, rather than the mutable image name in compose. */
+async function expectRunningImage(page: Page, name: string, imageId: string): Promise<void> {
+  await expect.poll(async () => {
+    const res = await page.request.get(`/api/stacks/${name}/containers`);
+    expect(res.ok()).toBe(true);
+    const containers = await res.json() as Array<{ State: string; ImageID: string }>;
+    return containers.map(container => ({ state: container.State, imageId: container.ImageID }));
+  }, { timeout: 30_000, intervals: [500, 1_000, 2_000] }).toEqual([{ state: 'running', imageId }]);
+  await expect(page.getByTestId('stack-deploy-button')).toHaveText('Restart', { timeout: 15_000 });
+}
 
 /**
  * A minimal long-running compose file. `sleep infinity` keeps the container
@@ -167,6 +215,65 @@ test.describe('Stack deploy journeys (L-2 audit coverage)', () => {
       await teardownStack(page, stack);
     }
   });
+
+  for (const automatic of [true, false]) {
+    test(automatic
+      ? 'failed atomic deploy automatically restores the previous running image'
+      : 'manual Rollback restores the image before a healthy deployment', async ({ page }) => {
+      test.setTimeout(150_000);
+      const stack = automatic ? 'e2e-atomic-rollback' : 'e2e-manual-rollback';
+      const image = `sencho-e2e/${stack}`;
+      const compose = `services:\n  app:\n    image: ${image}:current\n    pull_policy: never\n    restart: "no"\n    stop_grace_period: 1s\n`;
+      await teardownStack(page, stack);
+
+      try {
+        const v1 = await createRevisionImage(`${image}:v1`, 'v1');
+        const v2 = await createRevisionImage(`${image}:v2`, 'v2', automatic);
+        expect(v2).not.toBe(v1);
+        await execFileAsync('docker', ['tag', `${image}:v1`, `${image}:current`]);
+        await createStackWithCompose(page, stack, compose);
+        await openDeployStack(page, stack);
+
+        expect((await deployImageThroughEditor(page, stack)).status()).toBe(200);
+        await page.getByRole('button', { name: 'Close editor', exact: true }).click();
+        await expectRunningImage(page, stack, v1);
+
+        // Move the same tag to v2, as a registry update would, keeping compose unchanged.
+        await execFileAsync('docker', ['tag', `${image}:v2`, `${image}:current`]);
+        const deploy = await deployImageThroughEditor(page, stack);
+        if (automatic) {
+          expect(deploy.status()).toBe(500);
+          expect(await deploy.json()).toMatchObject({ rolledBack: true });
+          await page.getByRole('button', { name: 'Close editor', exact: true }).click();
+          await page.getByRole('button', { name: 'Deploy failed', exact: true }).click();
+          await expect(page.getByTestId('recovery-panel')).toContainText('restored previous compose and env files');
+          await page.keyboard.press('Escape');
+        } else {
+          expect(deploy.status()).toBe(200);
+          await page.getByRole('button', { name: 'Close editor', exact: true }).click();
+          await expectRunningImage(page, stack, v2);
+          await page.getByRole('button', { name: 'More actions', exact: true }).click();
+          const [rollback] = await Promise.all([
+            page.waitForResponse(res => new URL(res.url()).pathname === `/api/stacks/${stack}/rollback` && res.request().method() === 'POST', { timeout: 60_000 }),
+            page.getByRole('menuitem', { name: /^Rollback/ }).click(),
+          ]);
+          expect(rollback.status()).toBe(200);
+          await expect(page.getByText('Stack rolled back from recovery generation.', { exact: true })).toBeVisible();
+        }
+
+        await expectRunningImage(page, stack, v1);
+        const saved = await page.request.get(`/api/stacks/${stack}`);
+        expect(saved.ok()).toBe(true);
+        expect(await saved.text()).toBe(compose);
+        // A reload must still show Docker's restored state, not an optimistic UI status.
+        await openDeployStack(page, stack);
+        await expectRunningImage(page, stack, v1);
+      } finally {
+        await teardownStack(page, stack);
+        await execFileAsync('docker', ['image', 'rm', `${image}:current`, `${image}:v1`, `${image}:v2`]).catch(() => undefined);
+      }
+    });
+  }
 
   test('bulk lifecycle: restart two stacks in sequence, both succeed', async ({ page }) => {
     // Two serial deploys on a cold CI runner can blow past the default 30s
