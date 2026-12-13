@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { LABEL_COLORS, type LabelColor } from '@/components/label-types';
+import { LABEL_NAME_HINT, MAX_LABEL_NAME_LENGTH, validateLabelName } from '@/lib/labelName';
 
 interface LabelInlineCreateFormProps {
   onSubmit: (name: string, color: LabelColor) => Promise<void>;
@@ -12,13 +13,15 @@ export function LabelInlineCreateForm({ onSubmit, onCancel }: LabelInlineCreateF
   const [name, setName] = useState('');
   const [color, setColor] = useState<LabelColor>('teal');
   const [saving, setSaving] = useState(false);
+  const nameHintId = useId();
+  const nameValidation = validateLabelName(name);
 
   const submit = async () => {
-    const trimmed = name.trim();
-    if (!trimmed || saving) return;
+    const check = validateLabelName(name);
+    if (!check.valid || saving) return;
     setSaving(true);
     try {
-      await onSubmit(trimmed, color);
+      await onSubmit(check.trimmed, color);
     } catch {
       // Parents (createAndAssignLabel) toast and rethrow to signal failure;
       // swallow here so the rejection does not surface as an unhandled
@@ -36,19 +39,30 @@ export function LabelInlineCreateForm({ onSubmit, onCancel }: LabelInlineCreateF
       onKeyDown={e => e.stopPropagation()}
       onPointerDown={e => e.stopPropagation()}
     >
-      <Input
-        placeholder="Label name"
-        value={name}
-        onChange={e => setName(e.target.value)}
-        className="h-7 text-xs font-mono"
-        maxLength={30}
-        autoFocus
-        onKeyDown={e => {
-          e.stopPropagation();
-          if (e.key === 'Enter') { e.preventDefault(); submit(); }
-          if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
-        }}
-      />
+      <div className="space-y-1">
+        <Input
+          placeholder="Label name"
+          value={name}
+          onChange={e => setName(e.target.value)}
+          className="h-7 text-xs font-mono"
+          maxLength={MAX_LABEL_NAME_LENGTH}
+          aria-invalid={nameValidation.error !== null}
+          aria-describedby={nameHintId}
+          autoFocus
+          onKeyDown={e => {
+            e.stopPropagation();
+            if (e.key === 'Enter') { e.preventDefault(); void submit(); }
+            if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
+          }}
+        />
+        <p
+          id={nameHintId}
+          role={nameValidation.error ? 'alert' : undefined}
+          className={`text-[11px] leading-snug ${nameValidation.error ? 'text-destructive' : 'text-muted-foreground'}`}
+        >
+          {nameValidation.error ?? LABEL_NAME_HINT}
+        </p>
+      </div>
       <div className="flex flex-wrap gap-1">
         {LABEL_COLORS.map(c => (
           <button
@@ -65,8 +79,8 @@ export function LabelInlineCreateForm({ onSubmit, onCancel }: LabelInlineCreateF
         <Button
           size="sm"
           className="h-6 text-xs flex-1"
-          onClick={submit}
-          disabled={saving || !name.trim()}
+          onClick={() => { void submit(); }}
+          disabled={saving || !nameValidation.valid}
         >
           {saving ? 'Creating...' : 'Create'}
         </Button>
