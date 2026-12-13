@@ -20,6 +20,7 @@ let authHeader: string;
 let DockerController: typeof import('../services/DockerController').default;
 let FileSystemService: typeof import('../services/FileSystemService').FileSystemService;
 let CacheService: typeof import('../services/CacheService').CacheService;
+let stackReadinessSummaryKey: typeof import('../services/readiness/stackReadinessSummary').stackReadinessSummaryKey;
 let activeBulkActions: typeof import('../helpers/bulkActionLocks').activeBulkActions;
 
 beforeAll(async () => {
@@ -28,6 +29,7 @@ beforeAll(async () => {
   ({ default: DockerController } = await import('../services/DockerController'));
   ({ FileSystemService } = await import('../services/FileSystemService'));
   ({ CacheService } = await import('../services/CacheService'));
+  ({ stackReadinessSummaryKey } = await import('../services/readiness/stackReadinessSummary'));
   ({ activeBulkActions } = await import('../helpers/bulkActionLocks'));
   // 10-minute expiry survives the full file even when two timeout tests
   // burn ~8.5s each in real-timer mode.
@@ -437,4 +439,52 @@ describe('Prune plan routes', () => {
     ]);
     expect(res.body).not.toHaveProperty('mutated');
   });
+
+  it.each(['networks', 'images', 'volumes'] as const)(
+    'legacy no-fingerprint %s prune (scope=all) invalidates node caches',
+    async (target) => {
+      stubFsStacks();
+      vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+        pruneSystem: vi.fn().mockResolvedValue({ success: true, reclaimedBytes: 0 }),
+      } as unknown as ReturnType<typeof DockerController.getInstance>);
+      const invalidate = vi.spyOn(CacheService.getInstance(), 'invalidate');
+      const invalidateNamespace = vi.spyOn(CacheService.getInstance(), 'invalidateNamespace');
+
+      const res = await request(app)
+        .post('/api/system/prune/system')
+        .set('Authorization', authHeader)
+        .send({ target, scope: 'all' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(invalidate).toHaveBeenCalledWith('stats:1');
+      expect(invalidate).toHaveBeenCalledWith('stack-statuses:1');
+      expect(invalidate).toHaveBeenCalledWith(stackReadinessSummaryKey(1));
+      expect(invalidateNamespace).toHaveBeenCalledWith('networking-aggregate:1');
+    },
+  );
+
+  it.each(['networks', 'images', 'volumes'] as const)(
+    'legacy no-fingerprint %s prune (scope=managed) invalidates node caches',
+    async (target) => {
+      stubFsStacks();
+      vi.spyOn(DockerController, 'getInstance').mockReturnValue({
+        pruneManagedOnly: vi.fn().mockResolvedValue({ success: true, reclaimedBytes: 0 }),
+      } as unknown as ReturnType<typeof DockerController.getInstance>);
+      const invalidate = vi.spyOn(CacheService.getInstance(), 'invalidate');
+      const invalidateNamespace = vi.spyOn(CacheService.getInstance(), 'invalidateNamespace');
+
+      const res = await request(app)
+        .post('/api/system/prune/system')
+        .set('Authorization', authHeader)
+        .send({ target, scope: 'managed' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(invalidate).toHaveBeenCalledWith('stats:1');
+      expect(invalidate).toHaveBeenCalledWith('stack-statuses:1');
+      expect(invalidate).toHaveBeenCalledWith(stackReadinessSummaryKey(1));
+      expect(invalidateNamespace).toHaveBeenCalledWith('networking-aggregate:1');
+    },
+  );
 });

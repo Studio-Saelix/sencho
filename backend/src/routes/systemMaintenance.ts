@@ -422,9 +422,7 @@ systemMaintenanceRouter.post(['/prune/system', '/internal/prune/system'], async 
         target, scope: pruneScope, ms: Date.now() - pruneStartedAt, reclaimedBytes: result.reclaimedBytes,
       });
     }
-    if (target === 'containers') {
-      invalidateNodeCaches(req.nodeId);
-    }
+    invalidateNodeCaches(req.nodeId);
     const failureCount = result.failures?.length ?? 0;
     const firstFailure = result.failures?.[0];
     const plannedNote = result.plannedBytes && result.plannedBytes > 0
