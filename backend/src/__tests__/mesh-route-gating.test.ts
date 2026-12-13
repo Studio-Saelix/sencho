@@ -174,6 +174,20 @@ describe('mesh read routes still need the read permission', () => {
 });
 
 describe('mesh status failures', () => {
+    it('returns the typed internal envelope when the service rejects with null', async () => {
+        const { MeshService } = await import('../services/MeshService');
+        const getStatus = vi.spyOn(MeshService.getInstance(), 'getStatus').mockRejectedValueOnce(null);
+        try {
+            const res = await request(app)
+                .get('/api/mesh/status')
+                .set('Authorization', `Bearer ${userToken('mesh-viewer')}`);
+            expect(res.status).toBe(500);
+            expect(res.body).toEqual({ error: 'Failed to load mesh status', code: 'internal' });
+        } finally {
+            getStatus.mockRestore();
+        }
+    });
+
     it.each(['internal', 'agent_error'] as const)('returns a sanitized error envelope with code %s', async (code) => {
         const { MeshService, MeshError } = await import('../services/MeshService');
         const failure = code === 'internal'

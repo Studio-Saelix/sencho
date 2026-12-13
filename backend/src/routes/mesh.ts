@@ -5,6 +5,7 @@ import { MeshError, MeshService, type MeshGlobalAlias, type MeshRegenSummary } f
 import { requireAdmin } from '../middleware/tierGates';
 import { requirePermission } from '../middleware/permissions';
 import { sanitizeForLog } from '../utils/safeLog';
+import { getErrorMessage } from '../utils/errors';
 import { isValidStackName } from '../utils/validation';
 
 export const meshRouter = Router();
@@ -21,7 +22,7 @@ meshRouter.get('/status', async (_req: Request, res: Response): Promise<void> =>
         const status = await mesh.getStatus();
         res.json({ nodes: status, localDataPlane: mesh.getDataPlaneStatus() });
     } catch (err) {
-        console.warn('[mesh] /status failed:', sanitizeForLog((err as Error).message));
+        console.warn('[mesh] /status failed:', sanitizeForLog(getErrorMessage(err, 'Unknown error')));
         res.status(500).json({ error: 'Failed to load mesh status', code: err instanceof MeshError ? err.code : 'internal' });
     }
 });
