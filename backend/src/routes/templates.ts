@@ -25,14 +25,13 @@ import { StackOpLockService } from '../services/StackOpLockService';
 import { getTerminalWs, DEPLOY_SESSION_HEADER } from '../websocket/generic';
 import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 
-function tryAcquireRegistryDeliveryLock(
+function tryAcquireTemplateDeployLock(
   req: Request,
   res: Response,
   stackName: string,
 ): boolean {
-  if (!getRegistryDeliveryContext()) return true;
   const lockContext = getRegistryDeliveryLockContext();
-  if (!lockContext) {
+  if (getRegistryDeliveryContext() && !lockContext) {
     res.status(400).json({ error: 'Registry delivery lock context missing' });
     return false;
   }
@@ -111,7 +110,6 @@ templatesRouter.post('/refresh-cache', authMiddleware, (req: Request, res: Respo
 templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Response) => {
   if (!requirePermission(req, res, 'stack:create')) return;
   if (!requirePermission(req, res, 'stack:deploy')) return;
-  let needsDeliveryLock = false;
   let lockedStackName: string | null = null;
   try {
     const { stackName, template, envVars, skip_scan } = req.body;
@@ -131,8 +129,7 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
       return res.status(400).json({ error: 'Invalid stack path' });
     }
 
-    needsDeliveryLock = Boolean(getRegistryDeliveryContext());
-    if (needsDeliveryLock && !tryAcquireRegistryDeliveryLock(req, res, stackName)) {
+    if (!tryAcquireTemplateDeployLock(req, res, stackName)) {
       return;
     }
     lockedStackName = stackName;
@@ -361,7 +358,7 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
     console.error('[Templates] Deploy error:', message);
     res.status(500).json({ error: message });
   } finally {
-    if (needsDeliveryLock && lockedStackName) {
+    if (lockedStackName) {
       StackOpLockService.getInstance().release(req.nodeId, lockedStackName);
     }
   }
