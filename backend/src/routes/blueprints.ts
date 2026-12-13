@@ -292,16 +292,27 @@ function summarizeBlueprint(blueprintId: number) {
 blueprintsRouter.get('/', (req: Request, res: Response): void => {
     if (!requirePermission(req, res, 'node:read')) return;
     try {
-        const blueprints = DatabaseService.getInstance().listBlueprints();
+        const db = DatabaseService.getInstance();
+        const blueprints = db.listBlueprints();
+        const deploymentCountsByBlueprint = new Map<number, { counts: Record<string, number>; total: number }>();
+        if (blueprints.length > 0) {
+            for (const row of db.listDeploymentCountsByBlueprint()) {
+                let entry = deploymentCountsByBlueprint.get(row.blueprint_id);
+                if (!entry) {
+                    entry = { counts: {}, total: 0 };
+                    deploymentCountsByBlueprint.set(row.blueprint_id, entry);
+                }
+                entry.counts[row.status] = (entry.counts[row.status] ?? 0) + row.count;
+                entry.total += row.count;
+            }
+        }
         const summaries = blueprints.map(b => {
-            const deployments = DatabaseService.getInstance().listDeployments(b.id);
-            const counts: Record<string, number> = {};
-            for (const dep of deployments) counts[dep.status] = (counts[dep.status] ?? 0) + 1;
+            const deploymentStats = deploymentCountsByBlueprint.get(b.id);
             const auth = evaluateLightweightEffectiveApproval(b.id);
             return {
                 ...b,
-                deploymentCounts: counts,
-                deploymentTotal: deployments.length,
+                deploymentCounts: deploymentStats?.counts ?? {},
+                deploymentTotal: deploymentStats?.total ?? 0,
                 effectiveApproval: auth?.effectiveApproval ?? 'pending',
                 unauthorizedActions: auth?.unauthorizedActions ?? [],
                 gitopsRevision: projectBlueprintRevision(b.id),

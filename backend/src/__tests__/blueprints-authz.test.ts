@@ -223,3 +223,112 @@ describe('Blueprint read routes require auth but not admin role', () => {
         expect(res.body.code).not.toBe('PAID_REQUIRED');
     });
 });
+
+describe('GET /api/blueprints deployment count aggregation', () => {
+    it('aggregates deployment counts and totals across multiple blueprints with one grouped query', async () => {
+        const db = DatabaseService.getInstance();
+        const nodeA = seedNode();
+        const nodeB = seedNode();
+        const nodeC = seedNode();
+
+        const bpAlpha = db.createBlueprint({
+            name: 'agg-alpha',
+            description: null,
+            compose_content: 'services:\n  app:\n    image: nginx\n',
+            selector: { type: 'nodes', ids: [nodeA.id, nodeB.id, nodeC.id] },
+            drift_mode: 'suggest',
+            classification: 'stateless',
+            classification_reasons: [],
+            enabled: true,
+            created_by: 'admin',
+        });
+        const bpBeta = db.createBlueprint({
+            name: 'agg-beta',
+            description: null,
+            compose_content: 'services:\n  app:\n    image: nginx\n',
+            selector: { type: 'nodes', ids: [nodeA.id, nodeB.id] },
+            drift_mode: 'suggest',
+            classification: 'stateless',
+            classification_reasons: [],
+            enabled: true,
+            created_by: 'admin',
+        });
+        const bpEmpty = db.createBlueprint({
+            name: 'agg-gamma-empty',
+            description: null,
+            compose_content: 'services:\n  app:\n    image: nginx\n',
+            selector: { type: 'nodes', ids: [] },
+            drift_mode: 'suggest',
+            classification: 'stateless',
+            classification_reasons: [],
+            enabled: true,
+            created_by: 'admin',
+        });
+
+        db.upsertDeployment({ blueprint_id: bpAlpha.id, node_id: nodeA.id, status: 'active' });
+        db.upsertDeployment({ blueprint_id: bpAlpha.id, node_id: nodeB.id, status: 'active' });
+        db.upsertDeployment({ blueprint_id: bpAlpha.id, node_id: nodeC.id, status: 'drifted' });
+
+        db.upsertDeployment({ blueprint_id: bpBeta.id, node_id: nodeA.id, status: 'failed' });
+        db.upsertDeployment({ blueprint_id: bpBeta.id, node_id: nodeB.id, status: 'pending_state_review' });
+
+        const groupedCountsSpy = vi.spyOn(db, 'listDeploymentCountsByBlueprint');
+
+        const res = await request(app).get('/api/blueprints').set('Cookie', viewerCookie);
+        expect(res.status).toBe(200);
+        expect(groupedCountsSpy).toHaveBeenCalledTimes(1);
+
+        const body = res.body as Array<{
+            id: number;
+            name: string;
+            deploymentCounts: Record<string, number>;
+            deploymentTotal: number;
+            effectiveApproval: string;
+            unauthorizedActions: unknown[];
+            gitopsRevision: unknown;
+        }>;
+        expect(body.map(bp => bp.name)).toEqual(['agg-alpha', 'agg-beta', 'agg-gamma-empty']);
+
+        const alphaSummary = body[0];
+        expect(alphaSummary.id).toBe(bpAlpha.id);
+        expect(alphaSummary.deploymentCounts).toEqual({ active: 2, drifted: 1 });
+        expect(alphaSummary.deploymentTotal).toBe(3);
+        expect(alphaSummary.effectiveApproval).toBe('pending');
+        expect(Array.isArray(alphaSummary.unauthorizedActions)).toBe(true);
+        expect(alphaSummary).toHaveProperty('gitopsRevision');
+
+        const betaSummary = body[1];
+        expect(betaSummary.id).toBe(bpBeta.id);
+        expect(betaSummary.deploymentCounts).toEqual({ failed: 1, pending_state_review: 1 });
+        expect(betaSummary.deploymentTotal).toBe(2);
+
+        const emptySummary = body[2];
+        expect(emptySummary.id).toBe(bpEmpty.id);
+        expect(emptySummary.deploymentCounts).toEqual({});
+        expect(emptySummary.deploymentTotal).toBe(0);
+    });
+
+    it('returns grouped status counts directly from DatabaseService without including empty blueprints', () => {
+        const db = DatabaseService.getInstance();
+        const nodeA = seedNode();
+        const nodeB = seedNode();
+        const nodeC = seedNode();
+
+        const bpFirst = seedBlueprint([nodeA.id, nodeB.id, nodeC.id]);
+        const bpSecond = seedBlueprint([nodeA.id]);
+        seedBlueprint([]);
+
+        db.upsertDeployment({ blueprint_id: bpFirst.id, node_id: nodeA.id, status: 'active' });
+        db.upsertDeployment({ blueprint_id: bpFirst.id, node_id: nodeB.id, status: 'active' });
+        db.upsertDeployment({ blueprint_id: bpFirst.id, node_id: nodeC.id, status: 'drifted' });
+        db.upsertDeployment({ blueprint_id: bpSecond.id, node_id: nodeA.id, status: 'failed' });
+
+        const rows = db.listDeploymentCountsByBlueprint();
+        expect(rows).toHaveLength(3);
+        expect(rows).toEqual(expect.arrayContaining([
+            { blueprint_id: bpFirst.id, status: 'active', count: 2 },
+            { blueprint_id: bpFirst.id, status: 'drifted', count: 1 },
+            { blueprint_id: bpSecond.id, status: 'failed', count: 1 },
+        ]));
+    });
+});
