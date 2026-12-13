@@ -173,6 +173,56 @@ describe('mesh read routes still need the read permission', () => {
     }
 });
 
+describe('mesh status failures', () => {
+    it('returns the typed internal envelope when the service rejects with null', async () => {
+        const { MeshService } = await import('../services/MeshService');
+        const getStatus = vi.spyOn(MeshService.getInstance(), 'getStatus').mockRejectedValueOnce(null);
+        try {
+            const res = await request(app)
+                .get('/api/mesh/status')
+                .set('Authorization', `Bearer ${userToken('mesh-viewer')}`);
+            expect(res.status).toBe(500);
+            expect(res.body).toEqual({ error: 'Failed to load mesh status', code: 'internal' });
+        } finally {
+            getStatus.mockRestore();
+        }
+    });
+
+    it.each(['internal', 'agent_error'] as const)('returns a sanitized error envelope with code %s', async (code) => {
+        const { MeshService, MeshError } = await import('../services/MeshService');
+        const failure = code === 'internal'
+            ? new Error('private diagnostic details')
+            : new MeshError(code, 'private diagnostic details');
+        const getStatus = vi.spyOn(MeshService.getInstance(), 'getStatus').mockRejectedValueOnce(failure);
+        try {
+            const res = await request(app)
+                .get('/api/mesh/status')
+                .set('Authorization', `Bearer ${userToken('mesh-viewer')}`);
+            expect(res.status).toBe(500);
+            expect(res.body).toEqual({ error: 'Failed to load mesh status', code });
+        } finally {
+            getStatus.mockRestore();
+        }
+    });
+
+    it('preserves confirmed data-plane failure in a successful response', async () => {
+        const { MeshService } = await import('../services/MeshService');
+        const dataPlane = { ok: false, reason: 'attach_failed' as const, message: 'Attachment failed', subnet: '10.88.0.0/16' };
+        const getDataPlaneStatus = vi.spyOn(MeshService.getInstance(), 'getDataPlaneStatus').mockReturnValueOnce(dataPlane);
+        try {
+            const res = await request(app)
+                .get('/api/mesh/status')
+                .set('Authorization', `Bearer ${userToken('mesh-viewer')}`);
+            expect(res.status).toBe(200);
+            expect(res.body.localDataPlane).toEqual(dataPlane);
+            expect(Array.isArray(res.body.nodes)).toBe(true);
+            expect(res.body).not.toHaveProperty('code');
+        } finally {
+            getDataPlaneStatus.mockRestore();
+        }
+    });
+});
+
 describe('mesh mutation authorization', () => {
     const permissionRoutes: { name: string; path: () => string }[] = [
         { name: 'POST /regen-overrides', path: () => '/api/mesh/regen-overrides' },
