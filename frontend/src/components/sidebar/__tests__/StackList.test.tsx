@@ -225,3 +225,74 @@ describe('StackList hydration display', () => {
     ).toBeGreaterThan(0);
   });
 });
+
+describe('StackList failed remote nodes tooltip', () => {
+  it('caps the failed-nodes tooltip at 8 entries with a remainder count while preserving the full expandable list', () => {
+    const remoteFailedNodes = Array.from({ length: 11 }, (_, idx) => ({
+      nodeId: idx + 1,
+      nodeName: `remote-${idx + 1}`,
+      reason: `timeout ${idx + 1}`,
+    }));
+
+    render(
+      <Command shouldFilter={false}>
+        <StackList
+          {...baseProps({
+            stacksLoadStatus: 'success',
+            searchQuery: 'web',
+            remoteFailedNodes,
+          })}
+        />
+      </Command>,
+    );
+
+    const toggle = screen.getByRole('button', { name: /11 nodes unreachable/i });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    const tooltipLines = (toggle.getAttribute('title') ?? '').split('\n');
+    expect(tooltipLines).toEqual([
+      'remote-1: timeout 1',
+      'remote-2: timeout 2',
+      'remote-3: timeout 3',
+      'remote-4: timeout 4',
+      'remote-5: timeout 5',
+      'remote-6: timeout 6',
+      'remote-7: timeout 7',
+      'remote-8: timeout 8',
+      'and 3 more',
+    ]);
+    expect(toggle.getAttribute('title')).not.toContain('remote-9');
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    for (const failed of remoteFailedNodes) {
+      expect(screen.getByText(new RegExp(`${failed.nodeName}: ${failed.reason}`))).toBeInTheDocument();
+    }
+  });
+
+  it('lists all failed nodes in the tooltip without a remainder line when 8 or fewer fail', () => {
+    const remoteFailedNodes = Array.from({ length: 8 }, (_, idx) => ({
+      nodeId: idx + 1,
+      nodeName: `remote-${idx + 1}`,
+      reason: `unreachable ${idx + 1}`,
+    }));
+
+    render(
+      <Command shouldFilter={false}>
+        <StackList
+          {...baseProps({
+            stacksLoadStatus: 'success',
+            searchQuery: 'web',
+            remoteFailedNodes,
+          })}
+        />
+      </Command>,
+    );
+
+    const toggle = screen.getByRole('button', { name: /8 nodes unreachable/i });
+    const title = toggle.getAttribute('title') ?? '';
+    expect(title.split('\n')).toHaveLength(8);
+    expect(title).toContain('remote-8: unreachable 8');
+    expect(title).not.toContain('more');
+  });
+});

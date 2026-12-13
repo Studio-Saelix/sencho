@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { Button } from '@/components/ui/button';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -80,6 +81,10 @@ function formatNodeList(names: string[]): string {
   return `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`;
 }
 
+function isInNodeScope(nodeId: number | undefined, nodeScoped: boolean, activeNodeId: number | null): boolean {
+  return !nodeScoped || nodeId == null || nodeId === activeNodeId;
+}
+
 export function RecentAlerts({ notifications, nodes, activeNodeId, unreportedNodeIds, navigation, onMarkRead, canMute, className, reserveHeight = false }: RecentAlertsProps) {
   const [scope, setScope] = useRecentAlertsScopePreference();
 
@@ -91,14 +96,15 @@ export function RecentAlerts({ notifications, nodes, activeNodeId, unreportedNod
   // as an all-clear, so the node filter applies only once the active node is known.
   const nodeScoped = effectiveScope === 'this-node' && activeNodeId != null;
 
-  const inScope = (nodeId: number | undefined) => !nodeScoped || nodeId == null || nodeId === activeNodeId;
+  const alerts = useMemo(
+    () => notifications
+      .filter(n => isActionableAlert(n) && isInNodeScope(n.nodeId, nodeScoped, activeNodeId))
+      .sort((a, b) => b.timestamp - a.timestamp),
+    [notifications, nodeScoped, activeNodeId],
+  );
+  const preview = useMemo(() => alerts.slice(0, RECENT_ALERTS_PREVIEW_SIZE), [alerts]);
 
-  const alerts = notifications
-    .filter(n => isActionableAlert(n) && inScope(n.nodeId))
-    .sort((a, b) => b.timestamp - a.timestamp);
-  const preview = alerts.slice(0, RECENT_ALERTS_PREVIEW_SIZE);
-
-  const scopeNodes = nodes.filter(n => inScope(n.id));
+  const scopeNodes = nodes.filter(n => isInNodeScope(n.id, nodeScoped, activeNodeId));
   const silentNodes = scopeNodes.filter(n => unreportedNodeIds?.has(n.id) ?? false);
   const nodeName = (id: number | undefined) => nodes.find(n => n.id === id)?.name;
 

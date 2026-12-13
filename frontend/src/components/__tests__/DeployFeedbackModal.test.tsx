@@ -1,7 +1,7 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act, fireEvent } from '@testing-library/react';
-import { DeployFeedbackProvider, useDeployFeedback } from '@/context/DeployFeedbackContext';
+import { DeployFeedbackProvider, useDeployFeedback, type ActionVerb } from '@/context/DeployFeedbackContext';
 import { DeployFeedbackModal } from '../DeployFeedbackModal';
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }));
@@ -59,12 +59,13 @@ let runOuter: Promise<unknown> | null = null;
 // Node the driver captures for the operation; default local, overridden per test.
 let driverNodeId: number | null = null;
 let driverServiceName: string | undefined;
+let driverAction: ActionVerb = 'update';
 
 function Driver() {
   const { runWithLog } = useDeployFeedback();
   React.useEffect(() => {
     runOuter = runWithLog(
-      { stackName: 'web', action: 'update', nodeId: driverNodeId, serviceName: driverServiceName },
+      { stackName: 'web', action: driverAction, nodeId: driverNodeId, serviceName: driverServiceName },
       async (started) => {
         await started;
         return new Promise((res) => { resolveRun = res; });
@@ -149,6 +150,7 @@ describe('DeployFeedbackModal health gate', () => {
     ctl.lastNodeId = undefined;
     driverNodeId = null;
     driverServiceName = undefined;
+    driverAction = 'update';
     vi.mocked(apiFetch).mockReset();
     vi.mocked(apiFetch).mockResolvedValue(new Response('{}', { status: 200 }));
     vi.mocked(requestServiceRestore).mockReset();
@@ -502,5 +504,42 @@ describe('DeployFeedbackModal stalled-output warning', () => {
     // Past the threshold, but with the stream gone the warning would be noise.
     await act(async () => { await vi.advanceTimersByTimeAsync(80_000); });
     expect(screen.queryByTestId('deploy-feedback-stalled')).toBeNull();
+  });
+});
+
+describe('DeployFeedbackModal accessibility', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    localStorage.clear();
+    localStorage.setItem(DEPLOY_FEEDBACK_STYLE_KEY, 'modal');
+    resolveRun = null;
+    ctl.drop = false;
+    driverNodeId = null;
+    driverServiceName = undefined;
+    driverAction = 'update';
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('exposes an sr-only accessible description for operation output and status', async () => {
+    driverAction = 'down';
+    await renderStreaming();
+
+    const dialog = screen.getByRole('dialog');
+    const describedById = dialog.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+
+    const descriptionEl = document.getElementById(describedById!);
+    expect(descriptionEl).toHaveClass('sr-only');
+    expect(dialog).toHaveAccessibleDescription('Live operation output and status for web.');
+  });
+
+  it('reflects unavailable live progress in the accessible description', async () => {
+    ctl.drop = true;
+    await renderStreaming();
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAccessibleDescription('Operation status for web. Live progress output is unavailable.');
   });
 });

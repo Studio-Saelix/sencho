@@ -100,3 +100,33 @@ describe('TerminalComponent WebSocket URL', () => {
     expect(url).toContain('/api/stacks/web/logs?nodeId=9');
   });
 });
+
+describe('TerminalComponent WebSocket error logging', () => {
+  it('logs a fixed diagnostic message without the raw event object and still calls onError', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onError = vi.fn();
+
+    render(<TerminalComponent deploySessionId="sess-1" nodeId={7} onError={onError} />);
+    await waitFor(() => expect(MockWS.instances.length).toBeGreaterThan(0));
+
+    const rawEvent = {
+      type: 'error',
+      target: { url: 'wss://example.test/ws?nodeId=7&token=secret-value' },
+    };
+    MockWS.instances[0].onerror?.(rawEvent);
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    const callArgs = errorSpy.mock.calls[0];
+    expect(callArgs).toHaveLength(1);
+    expect(typeof callArgs[0]).toBe('string');
+    expect(callArgs[0]).toMatch(/live progress/i);
+    expect(callArgs[0]).toMatch(/operation status/i);
+    expect(callArgs[0]).not.toContain('wss://');
+    expect(callArgs[0]).not.toContain('nodeId=');
+    expect(callArgs[0]).not.toContain('secret-value');
+
+    errorSpy.mockRestore();
+  });
+});

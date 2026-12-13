@@ -33,6 +33,19 @@ interface RemoteSearchFailure {
   reason: string;
 }
 
+const FAILED_NODES_TOOLTIP_LIMIT = 8;
+
+function formatFailedNodesTooltip(failedNodes: RemoteSearchFailure[]): string {
+  const entries = failedNodes
+    .slice(0, FAILED_NODES_TOOLTIP_LIMIT)
+    .map(f => `${f.nodeName}: ${f.reason}`);
+  const remaining = failedNodes.length - entries.length;
+  if (remaining > 0) {
+    entries.push(`and ${remaining} more`);
+  }
+  return entries.join('\n');
+}
+
 export interface StackListProps {
   files: string[];
   isLoading: boolean;
@@ -302,7 +315,7 @@ export function StackList(props: StackListProps & StackListBulkProps) {
               className="w-full mx-4 mb-2 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.06em] text-warning hover:text-warning/80 cursor-pointer"
               style={{ width: 'calc(100% - 2rem)' }}
               aria-expanded={failedNodesExpanded}
-              title={remoteFailedNodes.map(f => `${f.nodeName}: ${f.reason}`).join('\n')}
+              title={formatFailedNodesTooltip(remoteFailedNodes)}
             >
               <AlertCircle className="w-3 h-3 shrink-0" strokeWidth={1.5} />
               <span className="shrink-0">
