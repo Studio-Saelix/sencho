@@ -273,6 +273,36 @@ describe('TemplateService', () => {
       }
     });
 
+    it('escapes literal $ as $$ so Compose never interpolates host or backend secrets', () => {
+      const cases: Record<string, string> = {
+        SECRET_REF: '$JWT_SECRET',
+        HOME_REF: '$HOME',
+        BRACED_REF: '${HOME}/data',
+        DOUBLE_DOLLAR_PASS: 'pa$$w0rd!',
+        TRAILING_DOLLAR: 'cost$',
+        MULTILINE_WITH_DOLLARS: 'line1\n$JWT_SECRET\npa$$w0rd!',
+        BACKSLASH_DOLLAR: 'foo\\$BAR',
+      };
+
+      const envText = service.generateEnvString(cases);
+      expect(envText).toContain('SECRET_REF=$$JWT_SECRET');
+      expect(envText).toContain('HOME_REF=$$HOME');
+      expect(envText).toContain('DOUBLE_DOLLAR_PASS=pa$$$$w0rd!');
+
+      const hostEnv: Record<string, string> = {
+        JWT_SECRET: 'backend-signing-secret-must-not-leak',
+        HOME: '/root',
+        BAR: 'expanded-bar',
+      };
+      const reader = new ComposeEnvFiles((name) => hostEnv[name]);
+      reader.read(envText);
+
+      expect(reader.assignedNames()).toEqual(Object.keys(cases));
+      for (const [key, expected] of Object.entries(cases)) {
+        expect(reader.assigned(key), key).toBe(expected);
+      }
+    });
+
     it.each([
       '',
       '1BAD',

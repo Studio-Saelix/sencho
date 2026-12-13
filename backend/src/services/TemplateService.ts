@@ -416,10 +416,14 @@ export function validateTemplateEnvEntries(envVars: unknown): Array<[string, str
 }
 
 function formatEnvValue(value: string): string {
+    // Docker Compose interpolates `$VAR` / `${VAR}` in both unquoted and
+    // double-quoted `.env` values; doubling `$` keeps operator-supplied
+    // literals intact instead of expanding host/backend environment secrets.
+    const dollarEscaped = value.replace(/\$/g, () => '$$');
     if (!NEEDS_ENV_QUOTING.test(value)) {
-        return value;
+        return dollarEscaped;
     }
-    const escaped = value
+    const escaped = dollarEscaped
         .replace(/\\/g, '\\\\')
         .replace(/"/g, '\\"')
         .replace(/\r/g, '\\r')
