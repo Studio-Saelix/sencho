@@ -159,8 +159,8 @@ export default function TerminalComponent({ stackName, nodeId, deploySessionId, 
           }
         };
 
-        ws.onerror = (err) => {
-          console.error('WebSocket error:', err);
+        ws.onerror = () => {
+          console.error('Live progress WebSocket connection failed; operation status remains available.');
           if (mounted) onError?.();
         };
 

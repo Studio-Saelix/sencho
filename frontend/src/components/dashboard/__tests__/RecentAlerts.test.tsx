@@ -399,3 +399,85 @@ describe('RecentAlerts read and mute', () => {
     expect(navigation.open).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('RecentAlerts memoization', () => {
+  it('reuses filtered and sorted alerts across unrelated rerenders and recomputes on scope or active node changes', () => {
+    const notifications = [
+      notif({ id: 1, nodeId: 1, timestamp: 1_000, message: 'node1 oldest' }),
+      notif({ id: 2, nodeId: 1, timestamp: 3_000, message: 'node1 newest' }),
+      notif({ id: 3, nodeId: 1, timestamp: 2_000, message: 'node1 middle' }),
+      notif({ id: 4, nodeId: 2, timestamp: 4_000, message: 'node2 newest' }),
+      notif({ id: 5, nodeId: 2, timestamp: 1_500, message: 'node2 older' }),
+    ];
+    const filterSpy = vi.spyOn(notifications, 'filter');
+    const navigation = makeNavigation(FLEET);
+    const onMarkRead = vi.fn();
+
+    const { rerender } = render(
+      <RecentAlerts
+        notifications={notifications}
+        nodes={FLEET}
+        activeNodeId={1}
+        unreportedNodeIds={new Set()}
+        navigation={navigation}
+        onMarkRead={onMarkRead}
+        canMute={false}
+      />,
+    );
+
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+    expect(rows().map(r => within(r).getByText(/node1/).textContent)).toEqual([
+      'node1 newest',
+      'node1 middle',
+      'node1 oldest',
+    ]);
+
+    // Unrelated prop change must not re-filter or re-sort notifications.
+    rerender(
+      <RecentAlerts
+        notifications={notifications}
+        nodes={FLEET}
+        activeNodeId={1}
+        unreportedNodeIds={new Set()}
+        navigation={navigation}
+        onMarkRead={onMarkRead}
+        canMute={true}
+      />,
+    );
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+
+    // Switching scope to All nodes recomputes and sorts newest-first across nodes.
+    fireEvent.click(screen.getByRole('radio', { name: 'All nodes' }));
+    expect(filterSpy).toHaveBeenCalledTimes(2);
+    expect(rows().map(r => within(r).getByText(/node[12]/).textContent)).toEqual([
+      'node2 newest',
+      'node1 newest',
+      'node1 middle',
+      'node2 older',
+      'node1 oldest',
+    ]);
+
+    // Switching back to This node and changing activeNodeId recomputes accurately.
+    fireEvent.click(screen.getByRole('radio', { name: 'This node' }));
+    expect(filterSpy).toHaveBeenCalledTimes(3);
+
+    rerender(
+      <RecentAlerts
+        notifications={notifications}
+        nodes={FLEET}
+        activeNodeId={2}
+        unreportedNodeIds={new Set()}
+        navigation={navigation}
+        onMarkRead={onMarkRead}
+        canMute={true}
+      />,
+    );
+    expect(filterSpy).toHaveBeenCalledTimes(4);
+    expect(rows().map(r => within(r).getByText(/node2/).textContent)).toEqual([
+      'node2 newest',
+      'node2 older',
+    ]);
+
+    filterSpy.mockRestore();
+  });
+});

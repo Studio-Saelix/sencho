@@ -11,7 +11,7 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { Modal } from '@/components/ui/modal';
-import { DialogTitle } from '@/components/ui/dialog';
+import { DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { StructuredLogRow } from '@/components/log-rendering/StructuredLogRow';
 import TerminalComponent from '@/components/Terminal';
@@ -194,6 +194,10 @@ export function DeployFeedbackModal({ isMinimized, onMinimize }: DeployFeedbackM
 
   const isDialogOpen = isOpen && !isMinimized;
   const verbLabel = VERB_LABELS[action];
+  const subjectSuffix = stackName ? ` for ${stackName}` : '';
+  const dialogDescription = progressUnavailable
+    ? `Operation status${subjectSuffix}. Live progress output is unavailable.`
+    : `Live operation output and status${subjectSuffix}.`;
 
   // Re-evaluated each second by the elapsed-time interval's re-render. Warns
   // while the operation is still streaming but has produced no output for a
@@ -220,6 +224,9 @@ export function DeployFeedbackModal({ isMinimized, onMinimize }: DeployFeedbackM
         <DialogTitle className="sr-only">
           {verbLabel.present} {stackName}
         </DialogTitle>
+        <DialogDescription className="sr-only">
+          {dialogDescription}
+        </DialogDescription>
 
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-glass-border shrink-0">
