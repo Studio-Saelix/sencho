@@ -60,9 +60,10 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
     const [customEnvs, setCustomEnvs] = useState<Array<{ key: string; value: string }>>([]);
     const [newEnvKey, setNewEnvKey] = useState('');
     const [portsInUse, setPortsInUse] = useState<Record<string, PortInUseInfo>>({});
+    const [portsCheckFailed, setPortsCheckFailed] = useState(false);
     const [newEnvVal, setNewEnvVal] = useState('');
     const [autoScan, setAutoScan] = useState(true);
-    const [trivyAvailable, setTrivyAvailable] = useState(false);
+    const [trivyStatusState, setTrivyStatusState] = useState<'unknown' | 'available' | 'unavailable' | 'error'>('unknown');
     const [sheetTab, setSheetTab] = useState<'essentials' | 'advanced'>('essentials');
 
     // The template registry is node-scoped, so the catalogue (and Trivy
@@ -76,7 +77,7 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
         (async () => {
             setLoading(true);
             setTemplates([]);
-            setTrivyAvailable(false);
+            setTrivyStatusState('unknown');
             try {
                 const res = await apiFetch('/templates');
                 if (!res.ok) {
@@ -97,13 +98,40 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
             }
         })();
         apiFetch('/security/trivy-status')
-            .then(r => r.ok ? r.json() : null)
-            .then(d => { if (!cancelled && d) setTrivyAvailable(!!d.available); })
+            .then(r => {
+                if (!r.ok) throw new Error('Failed to fetch Trivy status');
+                return r.json();
+            })
+            .then(d => { if (!cancelled) setTrivyStatusState(d.available ? 'available' : 'unavailable'); })
             .catch((err) => {
-                console.error('Failed to fetch Trivy status:', err);
+                if (!cancelled) {
+                    setTrivyStatusState('error');
+                    console.error('Failed to fetch Trivy status:', err);
+                }
             });
         return () => { cancelled = true; };
     }, [activeNode?.id]);
+
+    useEffect(() => {
+        let cancelled = false;
+        setPortsInUse({});
+        setPortsCheckFailed(false);
+        if (!isSheetOpen || !selectedTemplate) return;
+
+        apiFetch('/ports/in-use')
+            .then(r => {
+                if (!r.ok) throw new Error('Failed to fetch ports in use');
+                return r.json();
+            })
+            .then(d => { if (!cancelled) setPortsInUse(d); })
+            .catch(err => {
+                if (!cancelled) {
+                    setPortsCheckFailed(true);
+                    console.error('[AppStore] Failed to fetch ports in use:', err);
+                }
+            });
+        return () => { cancelled = true; };
+    }, [selectedTemplate, isSheetOpen, activeNode?.id]);
 
     const handleSelectTemplate = (t: Template) => {
         const envsCopy = [...(t.env || [])];
@@ -151,9 +179,6 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
             .replace(/-+/g, '-')
             .replace(/^-|-$/g, '');
         setStackName(defaultName);
-
-        setPortsInUse({});
-        apiFetch('/ports/in-use').then(r => r.ok ? r.json() : {}).then(setPortsInUse).catch(err => console.error('[AppStore] Failed to fetch ports in use:', err));
 
         setIsSheetOpen(true);
     };
@@ -415,6 +440,12 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
         </div>
     );
 
+    const portsCheckNotice = portsCheckFailed ? (
+        <p role="status" className="mt-3 text-xs text-warning">
+            Could not check for port conflicts. Verify host ports before deploying.
+        </p>
+    ) : null;
+
     return (
         <>
             {layout}
@@ -548,6 +579,7 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
                                         Use the Advanced tab to customize.
                                     </div>
                                 )}
+                                {portsCheckNotice}
                             </SheetSection>
                         )}
 
@@ -601,6 +633,7 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
                                                 );
                                             })}
                                         </div>
+                                        {portsCheckNotice}
                                     </SheetSection>
                                 )}
 
@@ -674,7 +707,14 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
                                     </div>
                                 </SheetSection>
 
-                                {trivyAvailable && (
+                                {trivyStatusState === 'error' && (
+                                    <SheetSection title="Security">
+                                        <p role="status" className="text-xs text-warning">
+                                            Could not check Trivy status. Security scan availability is unknown.
+                                        </p>
+                                    </SheetSection>
+                                )}
+                                {trivyStatusState === 'available' && (
                                     <SheetSection title="Security">
                                         <div className="flex items-center gap-2">
                                             <Checkbox
