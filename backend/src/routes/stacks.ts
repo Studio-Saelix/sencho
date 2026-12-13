@@ -1436,6 +1436,7 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
   const fromGitStartedAt = Date.now();
   const fromGitDiag = isDebugEnabled();
   let fromGitStackName = '';
+  let lockedStackName: string | null = null;
   try {
     const {
       stack_name,
@@ -1517,6 +1518,11 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
     const autoDeployOnApply = auto_deploy_on_apply === true;
     if (autoDeployOnApply && !requirePermission(req, res, 'stack:deploy', 'stack', stack_name)) return;
     if (deploy_now === true && !requirePermission(req, res, 'stack:deploy', 'stack', stack_name)) return;
+
+    if (deploy_now === true) {
+      if (!tryAcquireStackOpLock(req, res, stack_name, 'deploy')) return;
+      lockedStackName = stack_name;
+    }
 
     const stacks = await FileSystemService.getInstance(req.nodeId).getStacks();
     if (stacks.includes(stack_name)) {
@@ -1632,6 +1638,8 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
       );
     }
     sendGitSourceError(res, error);
+  } finally {
+    if (lockedStackName) releaseStackOpLock(req, lockedStackName);
   }
 });
 

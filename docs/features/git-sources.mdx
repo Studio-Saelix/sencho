@@ -161,6 +161,8 @@ Sencho classifies every managed path against the last applied generation and the
 
 The in-browser editor and the Git Source sheet write the same files, so you can always fall back to editing locally. Pulls, applies, and create-from-git operations on one stack are serialized by a per-stack lock, so a webhook that fires mid-apply waits instead of racing it.
 
+Creating a stack with **Deploy now** also holds the stack operation lock from before source creation through deployment. If another operation holds that lock, Sencho refuses the request before creating files or registering the source. Wait for that operation to finish, then retry with the same stack name.
+
 ## What a pull materializes
 
 Every repository-local input the project needs is materialized: the ordered compose files, implicit `compose.override.*` files, recursive `include:` and `extends.file` dependencies, service env files, file-backed configs and secrets, label files, and build contexts with `.dockerignore` semantics. The set is recorded in a versioned managed-project manifest, and each pull stages a candidate validated with the exact deployment invocation before anything on disk changes.

@@ -2094,10 +2094,22 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
     expect(scans.deleteScansByImageRef.mock.calls.map((c) => c[1])).toEqual(['stack:gone']);
   });
 
-  it('answers a stack scan and a template deploy onto a stack whose compose file is mid-swap with the fence, and writes nothing', async () => {
+  it.each([
+    { dependentStacks: ['other'], lockAction: null },
+    { dependentStacks: ['web'], lockAction: null },
+    { dependentStacks: ['web'], lockAction: 'deploy' as const },
+    { dependentStacks: ['web'], lockAction: 'data_restore' as const },
+  ])('refuses scans and template deploys during a compose swap with dependents $dependentStacks and active lock $lockAction, and writes nothing', async ({ dependentStacks, lockAction }) => {
     const { dir, data, compose } = linkedComposeStack();
-    fencedOverwriteOf(data, ['other']);
+    const { StackOpLockService } = await import('../services/StackOpLockService');
+    const locks = StackOpLockService.getInstance();
+    if (lockAction) expect(locks.tryAcquire(nodeId, 'web', lockAction, 'admin').acquired).toBe(true);
+    const existingLock = locks.get(nodeId, 'web');
+    fencedOverwriteOf(data, dependentStacks);
     fs.renameSync(compose, `${compose}.aside`);
+    const { FileSystemService } = await import('../services/FileSystemService');
+    const writes = (['createStack', 'saveStackContent', 'saveEnvContent', 'deleteStack'] as const)
+      .map(method => vi.spyOn(FileSystemService.prototype, method));
     const TrivyService = (await import('../services/TrivyService')).default;
     const trivy = TrivyService.getInstance();
     vi.spyOn(trivy, 'isTrivyAvailable').mockReturnValue(true);
@@ -2112,7 +2124,19 @@ describe('the Compose and env editors and the Secrets file sinks under a directo
     const deploy = await request(app).post('/api/templates/deploy').set('Cookie', adminCookie)
       .send({ stackName: 'web', template: { title: 'nginx', image: 'nginx' } });
     expect(deploy.status).toBe(409);
-    expect(deploy.body.code).toBe('data_restore');
+    if (lockAction) {
+      expect(deploy.body).toMatchObject({ code: 'stack_op_in_progress', inProgress: { action: lockAction } });
+      expect(locks.get(nodeId, 'web')).toBe(existingLock);
+      locks.release(nodeId, 'web');
+    } else {
+      const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+      expect(deploy.body).toMatchObject({
+        code: 'data_restore', rolledBack: false,
+        error: new DataRestoreFenceError(data, 'browse', 'directory').message,
+      });
+      expect(locks.get(nodeId, 'web')).toBeUndefined();
+    }
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
     expect(fs.lstatSync(path.join(dir, 'compose.yaml')).isSymbolicLink()).toBe(true);
     expect(fs.existsSync(compose)).toBe(false);
   });
