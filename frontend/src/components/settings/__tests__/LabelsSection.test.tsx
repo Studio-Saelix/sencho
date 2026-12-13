@@ -23,7 +23,15 @@ vi.mock('@/context/AuthContext', () => ({
 }));
 
 vi.mock('@/hooks/useMuteRuleActions', () => ({
-  useCanMuteNotifications: () => false,
+  useCanMuteNotifications: () => true,
+}));
+
+const activeNodeState: { id: number | null } = { id: 1 };
+vi.mock('@/context/NodeContext', () => ({
+  useNodes: () => ({
+    activeNode: activeNodeState.id === null ? null : { id: activeNodeState.id },
+    hasCapability: () => true,
+  }),
 }));
 
 vi.mock('@/components/CapabilityGate', () => ({
@@ -60,10 +68,23 @@ function getEndpoint(input: RequestInfo | URL): string {
   return raw.replace(/^\/api/, '');
 }
 
+function getHeader(init: RequestInit | undefined, name: string): string | null {
+  if (!init?.headers) return null;
+  if (init.headers instanceof Headers) return init.headers.get(name);
+  if (Array.isArray(init.headers)) {
+    const found = init.headers.find(([k]) => k.toLowerCase() === name.toLowerCase());
+    return found ? found[1] : null;
+  }
+  const record = init.headers as Record<string, string>;
+  const key = Object.keys(record).find(k => k.toLowerCase() === name.toLowerCase());
+  return key ? record[key] : null;
+}
+
 describe('LabelsSection', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    activeNodeState.id = 1;
     mockedToast.error.mockReset();
     mockedToast.success.mockReset();
     localStorage.clear();
@@ -265,6 +286,141 @@ describe('LabelsSection', () => {
       await screen.findByText(/could not load labels/i);
       expect(mockedToast.error).toHaveBeenCalledTimes(1);
       expect(mockedToast.error).toHaveBeenCalledWith('Failed to load labels.');
+    });
+
+    it('resets retained labels and counts across A->B node switch with partial failures and retry, keeping controls scoped', async () => {
+      const user = userEvent.setup();
+      const onMutePrefill = vi.fn();
+      const nodeALabel: Label = { id: 1, node_id: 0, name: 'NodeA-Prod', color: 'teal' };
+      const nodeBLabel: Label = { id: 1, node_id: 0, name: 'NodeB-Prod', color: 'green' };
+      let nodeBLabelsFail = true;
+
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const endpoint = getEndpoint(input);
+        const nodeHeader = getHeader(init, 'x-node-id');
+
+        if (nodeHeader === '1') {
+          if (endpoint === '/labels') {
+            return jsonResponse([nodeALabel]);
+          }
+          if (endpoint === '/labels/assignments') {
+            return jsonResponse({ error: 'Node A assignments unavailable' }, { status: 500 });
+          }
+        }
+
+        if (nodeHeader === '2') {
+          if (endpoint === '/labels' && (!init?.method || init.method === 'GET')) {
+            if (nodeBLabelsFail) {
+              return jsonResponse({ error: 'Node B labels unavailable' }, { status: 500 });
+            }
+            return jsonResponse([nodeBLabel]);
+          }
+          if (endpoint === '/labels/assignments') {
+            // Colliding label id (1) to prove node B counts never merge onto node A labels.
+            return jsonResponse({ stackB: [nodeBLabel] });
+          }
+          if (endpoint === '/labels/1' && init?.method === 'PUT') {
+            return jsonResponse({ ...nodeBLabel, name: 'NodeB-Renamed' });
+          }
+        }
+
+        return jsonResponse({ error: 'Unexpected request' }, { status: 500 });
+      });
+
+      const { rerender } = render(<LabelsSection onOpenMuteRulesWithPrefill={onMutePrefill} />);
+
+      // Step 1: Node A returns labels and fails assignments.
+      await screen.findByText('NodeA-Prod');
+      expect(screen.getByText('Count unavailable')).toBeInTheDocument();
+      expect(screen.getByText(/could not load stack counts/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /new label/i })).toBeEnabled();
+
+      // Step 2: Switch desktop node switcher from A (1) to B (2) while mounted.
+      // Node B fails /labels and returns /labels/assignments.
+      mockedToast.error.mockClear();
+      activeNodeState.id = 2;
+      rerender(<LabelsSection onOpenMuteRulesWithPrefill={onMutePrefill} />);
+
+      await screen.findByText(/could not load labels/i);
+      expect(screen.getByText(/node b labels unavailable/i)).toBeInTheDocument();
+      expect(screen.queryByText('NodeA-Prod')).not.toBeInTheDocument();
+      expect(screen.queryByText(/1 stack/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /edit label nodea-prod/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /delete label nodea-prod/i })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /new label/i })).toBeDisabled();
+      expect(mockedToast.error).toHaveBeenCalledTimes(1);
+      expect(mockedToast.error).toHaveBeenCalledWith('Failed to load labels: Node B labels unavailable');
+
+      // Step 3: Retry on Node B while Node B still fails /labels and returns assignments.
+      mockedToast.error.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+
+      await waitFor(() => expect(mockedToast.error).toHaveBeenCalledTimes(1));
+      expect(screen.queryByText('NodeA-Prod')).not.toBeInTheDocument();
+      expect(screen.queryByText(/1 stack/i)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /new label/i })).toBeDisabled();
+
+      // Step 4: Node B recovers on retry; controls target Node B (x-node-id: 2).
+      nodeBLabelsFail = false;
+      fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+
+      await screen.findByText('NodeB-Prod');
+      expect(screen.getByText('1 stack')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /new label/i })).toBeEnabled();
+
+      await user.click(screen.getByTitle('Mute notifications for this label'));
+      expect(onMutePrefill).toHaveBeenCalledWith(
+        expect.objectContaining({ label_ids: [1], node_id: 2 }),
+      );
+
+      await user.click(screen.getByRole('button', { name: /edit label nodeb-prod/i }));
+      const input = await screen.findByPlaceholderText('Label name');
+      fireEvent.change(input, { target: { value: 'NodeB-Renamed' } });
+      await user.click(screen.getByRole('button', { name: /^save$/i }));
+
+      await waitFor(() => {
+        const putCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
+        expect(putCall).toBeDefined();
+        expect(getHeader(putCall![1], 'x-node-id')).toBe('2');
+      });
+    });
+
+    it('drops stale node A responses that settle after switching to node B', async () => {
+      let resolveALabels: ((res: Response) => void) | undefined;
+      let resolveAAssignments: ((res: Response) => void) | undefined;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const endpoint = getEndpoint(input);
+        const nodeHeader = getHeader(init, 'x-node-id');
+
+        if (nodeHeader === '1') {
+          return new Promise<Response>(resolve => {
+            if (endpoint === '/labels') resolveALabels = resolve;
+            else resolveAAssignments = resolve;
+          });
+        }
+        if (endpoint === '/labels') {
+          return Promise.resolve(jsonResponse([{ id: 9, node_id: 0, name: 'NodeB-Only', color: 'purple' }]));
+        }
+        return Promise.resolve(jsonResponse({}));
+      });
+
+      const { rerender } = render(<LabelsSection />);
+      await waitFor(() => expect(resolveALabels).toBeDefined());
+
+      activeNodeState.id = 2;
+      rerender(<LabelsSection />);
+
+      await screen.findByText('NodeB-Only');
+
+      // Settle stale node A error/data after switching to node B.
+      resolveALabels?.(jsonResponse([{ id: 1, node_id: 0, name: 'Stale-NodeA', color: 'rose' }]));
+      resolveAAssignments?.(jsonResponse({ error: 'Stale node A failure' }, { status: 500 }));
+      await new Promise(r => setTimeout(r, 0));
+
+      expect(screen.getByText('NodeB-Only')).toBeInTheDocument();
+      expect(screen.queryByText('Stale-NodeA')).not.toBeInTheDocument();
+      expect(mockedToast.error).not.toHaveBeenCalled();
     });
   });
 

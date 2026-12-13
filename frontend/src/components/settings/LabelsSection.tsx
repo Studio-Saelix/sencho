@@ -8,6 +8,7 @@ import { LABEL_NAME_HINT, MAX_LABEL_NAME_LENGTH, validateLabelName } from '@/lib
 import { toast } from '@/components/ui/toast-store';
 import { SENCHO_LABELS_CHANGED } from '@/lib/events';
 import { useAuth } from '@/context/AuthContext';
+import { useNodes } from '@/context/NodeContext';
 import { CapabilityGate } from '../CapabilityGate';
 import { LabelDot } from '../LabelPill';
 import { LABEL_COLORS, MAX_LABELS_PER_NODE, type Label, type LabelColor } from '../label-types';
@@ -148,25 +149,75 @@ function parseAssignmentCounts(body: unknown): Record<number, number> | null {
     return counts;
 }
 
+interface NodeLabelsState {
+    nodeId: number | null;
+    labels: Label[];
+    labelsLoaded: boolean;
+    labelsError: string | null;
+    assignmentCounts: Record<number, number>;
+    assignmentsLoaded: boolean;
+    assignmentsError: string | null;
+}
+
+interface ScopedLabelTarget {
+    label: Label;
+    nodeId: number | null;
+}
+
+function emptyNodeLabelsState(nodeId: number | null): NodeLabelsState {
+    return {
+        nodeId,
+        labels: [],
+        labelsLoaded: false,
+        labelsError: null,
+        assignmentCounts: {},
+        assignmentsLoaded: false,
+        assignmentsError: null,
+    };
+}
+
 export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: LabelsSectionProps = {}) {
+    const { activeNode } = useNodes();
+    const activeNodeId = activeNode?.id ?? null;
+
+    return (
+        <CapabilityGate capability="labels" featureName="Stack Labels">
+            <LabelsSectionContent
+                key={activeNodeId ?? 'local'}
+                nodeId={activeNodeId}
+                onLabelsChanged={onLabelsChanged}
+                onOpenMuteRulesWithPrefill={onOpenMuteRulesWithPrefill}
+            />
+        </CapabilityGate>
+    );
+}
+
+interface LabelsSectionContentProps extends LabelsSectionProps {
+    nodeId: number | null;
+}
+
+function LabelsSectionContent({
+    nodeId,
+    onLabelsChanged,
+    onOpenMuteRulesWithPrefill,
+}: LabelsSectionContentProps) {
     const { can, isAdmin } = useAuth();
     const canMute = useCanMuteNotifications();
     // Mirrors the backend `requirePermission('stack:edit')` guard on
     // POST/PUT/DELETE /api/labels, keeping a viewer/deployer/auditor from
     // clicking through to a guaranteed 403.
     const canMutate = can('stack:edit');
-    const [labels, setLabels] = useState<Label[]>([]);
+    const [nodeState, setNodeState] = useState<NodeLabelsState>(() => emptyNodeLabelsState(nodeId));
     const [loading, setLoading] = useState(true);
-    const [labelsError, setLabelsError] = useState<string | null>(null);
-    const [assignmentsError, setAssignmentsError] = useState<string | null>(null);
-    const [assignmentsLoaded, setAssignmentsLoaded] = useState(false);
-    const [assignmentCounts, setAssignmentCounts] = useState<Record<number, number>>({});
     const loadSeqRef = useRef(0);
+    const loadAbortRef = useRef<AbortController | null>(null);
     const mountedRef = useRef(true);
+    const currentNodeIdRef = useRef(nodeId);
 
     // Dialog state
     const [dialogOpen, setDialogOpen] = useState(false);
-    const [editingLabel, setEditingLabel] = useState<Label | null>(null);
+    const [dialogNodeId, setDialogNodeId] = useState<number | null>(nodeId);
+    const [editingTarget, setEditingTarget] = useState<ScopedLabelTarget | null>(null);
     const [formName, setFormName] = useState('');
     const [formColor, setFormColor] = useState<LabelColor>('teal');
     const [saving, setSaving] = useState(false);
@@ -174,22 +225,46 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
     const nameValidation = validateLabelName(formName);
 
     // Delete state
-    const [deleteTarget, setDeleteTarget] = useState<Label | null>(null);
+    const [deleteTarget, setDeleteTarget] = useState<ScopedLabelTarget | null>(null);
+
+    const stateMatchesNode = nodeState.nodeId === nodeId;
+    const labels = stateMatchesNode ? nodeState.labels : [];
+    const labelsLoaded = stateMatchesNode && nodeState.labelsLoaded;
+    const labelsError = stateMatchesNode ? nodeState.labelsError : null;
+    const assignmentCounts = stateMatchesNode ? nodeState.assignmentCounts : {};
+    const assignmentsLoaded = stateMatchesNode && nodeState.assignmentsLoaded;
+    const assignmentsError = stateMatchesNode ? nodeState.assignmentsError : null;
+    const isLoading = loading || !stateMatchesNode;
+    const editingLabel = editingTarget?.label ?? null;
+
+    useEffect(() => {
+        currentNodeIdRef.current = nodeId;
+    }, [nodeId]);
 
     useEffect(() => {
         mountedRef.current = true;
         return () => {
             mountedRef.current = false;
+            loadAbortRef.current?.abort();
         };
     }, []);
 
     const fetchLabels = useCallback(async () => {
+        loadAbortRef.current?.abort();
+        const ac = new AbortController();
+        loadAbortRef.current = ac;
         const seq = ++loadSeqRef.current;
+        const targetNodeId = nodeId;
+
         try {
             const [labelsSettled, assignmentsSettled] = await Promise.allSettled([
-                apiFetch('/labels'),
-                apiFetch('/labels/assignments'),
+                apiFetch('/labels', { nodeId: targetNodeId, signal: ac.signal }),
+                apiFetch('/labels/assignments', { nodeId: targetNodeId, signal: ac.signal }),
             ]);
+
+            if (!mountedRef.current || ac.signal.aborted || seq !== loadSeqRef.current || currentNodeIdRef.current !== targetNodeId) {
+                return;
+            }
 
             const [labelsFailure, assignmentsFailure] = await Promise.all([
                 resolveEndpointError('labels', labelsSettled),
@@ -233,22 +308,23 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                 }
             }
 
-            if (!mountedRef.current || seq !== loadSeqRef.current) return;
-
-            if (labelsResult.ok) {
-                setLabels(labelsResult.data);
-                setLabelsError(null);
-            } else {
-                setLabelsError(labelsResult.message);
+            if (!mountedRef.current || ac.signal.aborted || seq !== loadSeqRef.current || currentNodeIdRef.current !== targetNodeId) {
+                return;
             }
 
-            if (assignmentsResult.ok) {
-                setAssignmentCounts(assignmentsResult.data);
-                setAssignmentsLoaded(true);
-                setAssignmentsError(null);
-            } else {
-                setAssignmentsError(assignmentsResult.message);
-            }
+            setNodeState(prev => {
+                // Only merge a partial refresh onto retained data from the exact same node.
+                const base = prev.nodeId === targetNodeId ? prev : emptyNodeLabelsState(targetNodeId);
+                return {
+                    nodeId: targetNodeId,
+                    labels: labelsResult.ok ? labelsResult.data : base.labels,
+                    labelsLoaded: labelsResult.ok ? true : base.labelsLoaded,
+                    labelsError: labelsResult.ok ? null : labelsResult.message,
+                    assignmentCounts: assignmentsResult.ok ? assignmentsResult.data : base.assignmentCounts,
+                    assignmentsLoaded: assignmentsResult.ok ? true : base.assignmentsLoaded,
+                    assignmentsError: assignmentsResult.ok ? null : assignmentsResult.message,
+                };
+            });
 
             if (!labelsResult.ok && !assignmentsResult.ok) {
                 const toastMessage = labelsResult.kind === 'auth'
@@ -263,11 +339,11 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                 toast.error(assignmentsResult.message);
             }
         } finally {
-            if (mountedRef.current && seq === loadSeqRef.current) {
+            if (mountedRef.current && !ac.signal.aborted && seq === loadSeqRef.current && currentNodeIdRef.current === targetNodeId) {
                 setLoading(false);
             }
         }
-    }, []);
+    }, [nodeId]);
 
     const handleRetryLoad = () => {
         setLoading(true);
@@ -277,7 +353,7 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
     useEffect(() => { void fetchLabels(); }, [fetchLabels]);
 
     useMastheadStats(
-        loading || (labelsError !== null && labels.length === 0)
+        isLoading || !labelsLoaded
             ? null
             : [
                 { label: 'LABELS', value: `${labels.length}/${MAX_LABELS_PER_NODE}` },
@@ -285,14 +361,18 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
     );
 
     const openCreate = () => {
-        setEditingLabel(null);
+        if (isLoading || !labelsLoaded) return;
+        setEditingTarget(null);
+        setDialogNodeId(nodeId);
         setFormName('');
         setFormColor('teal');
         setDialogOpen(true);
     };
 
     const openEdit = (label: Label) => {
-        setEditingLabel(label);
+        if (!stateMatchesNode || !labelsLoaded) return;
+        setEditingTarget({ label, nodeId: nodeState.nodeId });
+        setDialogNodeId(nodeState.nodeId);
         setFormName(label.name);
         setFormColor(label.color);
         setDialogOpen(true);
@@ -302,37 +382,53 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
         if (saving) return;
         const check = validateLabelName(formName);
         if (!check.valid) return;
-        const fallback = `Failed to ${editingLabel ? 'update' : 'create'} label.`;
+        const targetNodeId = editingTarget ? editingTarget.nodeId : dialogNodeId;
+        if (targetNodeId !== currentNodeIdRef.current) return;
+        const fallback = `Failed to ${editingTarget ? 'update' : 'create'} label.`;
         setSaving(true);
         try {
-            const url = editingLabel ? `/labels/${editingLabel.id}` : '/labels';
-            const method = editingLabel ? 'PUT' : 'POST';
+            const url = editingTarget ? `/labels/${editingTarget.label.id}` : '/labels';
+            const method = editingTarget ? 'PUT' : 'POST';
             const res = await apiFetch(url, {
                 method,
+                nodeId: targetNodeId,
                 body: JSON.stringify({ name: check.trimmed, color: formColor }),
             });
+            if (!mountedRef.current || currentNodeIdRef.current !== targetNodeId) return;
             if (!res.ok) {
                 toast.error(await readSafeMutationError(res, fallback));
                 return;
             }
-            toast.success(`Label ${editingLabel ? 'updated' : 'created'}.`);
+            toast.success(`Label ${editingTarget ? 'updated' : 'created'}.`);
             setDialogOpen(false);
             void fetchLabels();
             onLabelsChanged?.();
             window.dispatchEvent(new Event(SENCHO_LABELS_CHANGED));
         } catch (err: unknown) {
+            if (!mountedRef.current || currentNodeIdRef.current !== targetNodeId) return;
             const auth = classifyUnauthorizedRejection(err);
             toast.error(auth.unauthorized ? (auth.proxied ? PROXIED_AUTH_ERROR : LOCAL_AUTH_ERROR) : fallback);
         } finally {
-            setSaving(false);
+            if (mountedRef.current) {
+                setSaving(false);
+            }
         }
     };
 
     const handleDelete = async () => {
         if (!deleteTarget) return;
+        const targetNodeId = deleteTarget.nodeId;
+        if (targetNodeId !== currentNodeIdRef.current) {
+            setDeleteTarget(null);
+            return;
+        }
         const fallback = 'Failed to delete label.';
         try {
-            const res = await apiFetch(`/labels/${deleteTarget.id}`, { method: 'DELETE' });
+            const res = await apiFetch(`/labels/${deleteTarget.label.id}`, {
+                method: 'DELETE',
+                nodeId: targetNodeId,
+            });
+            if (!mountedRef.current || currentNodeIdRef.current !== targetNodeId) return;
             if (!res.ok) {
                 toast.error(await readSafeMutationError(res, fallback));
                 return;
@@ -342,26 +438,33 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
             onLabelsChanged?.();
             window.dispatchEvent(new Event(SENCHO_LABELS_CHANGED));
         } catch (err: unknown) {
+            if (!mountedRef.current || currentNodeIdRef.current !== targetNodeId) return;
             const auth = classifyUnauthorizedRejection(err);
             toast.error(auth.unauthorized ? (auth.proxied ? PROXIED_AUTH_ERROR : LOCAL_AUTH_ERROR) : fallback);
         } finally {
-            setDeleteTarget(null);
+            if (mountedRef.current) {
+                setDeleteTarget(null);
+            }
         }
     };
 
     return (
-        <CapabilityGate capability="labels" featureName="Stack Labels">
+        <>
             <div className="space-y-4">
                 {canMutate && (
                     <div className="flex justify-end">
-                        <SettingsPrimaryButton size="sm" onClick={openCreate} disabled={labels.length >= MAX_LABELS_PER_NODE}>
+                        <SettingsPrimaryButton
+                            size="sm"
+                            onClick={openCreate}
+                            disabled={isLoading || !labelsLoaded || labels.length >= MAX_LABELS_PER_NODE}
+                        >
                             <Plus className="w-4 h-4" strokeWidth={1.5} />
-                            {labels.length >= MAX_LABELS_PER_NODE ? 'Limit reached' : 'New label'}
+                            {labelsLoaded && labels.length >= MAX_LABELS_PER_NODE ? 'Limit reached' : 'New label'}
                         </SettingsPrimaryButton>
                     </div>
                 )}
 
-                {!loading && labelsError !== null && labels.length > 0 && (
+                {!isLoading && labelsError !== null && labels.length > 0 && (
                     <SettingsCallout
                         tone="error"
                         icon={<AlertTriangle className="h-4 w-4" />}
@@ -375,7 +478,7 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                     />
                 )}
 
-                {!loading && labelsError === null && assignmentsError !== null && (
+                {!isLoading && labelsError === null && assignmentsError !== null && (
                     <SettingsCallout
                         tone="warn"
                         icon={<AlertTriangle className="h-4 w-4" />}
@@ -390,7 +493,7 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                 )}
 
                 <div className="rounded-lg border border-card-border border-t-card-border-top bg-card shadow-card-bevel">
-                    {loading ? (
+                    {isLoading ? (
                         <div className="p-6 text-center text-sm text-stat-subtitle">Loading…</div>
                     ) : labelsError !== null && labels.length === 0 ? (
                         <SettingsCallout
@@ -428,7 +531,7 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                                             size="icon"
                                             className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
                                             title="Mute notifications for this label"
-                                            onClick={() => onOpenMuteRulesWithPrefill(labelMuteAllDraft(label.id, label.name))}
+                                            onClick={() => onOpenMuteRulesWithPrefill(labelMuteAllDraft(label.id, label.name, nodeState.nodeId))}
                                         >
                                             <BellOff className="w-3.5 h-3.5" strokeWidth={1.5} />
                                         </Button>
@@ -449,7 +552,7 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                                                 size="icon"
                                                 className="h-7 w-7 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground opacity-0 group-hover:opacity-100 transition-opacity"
                                                 aria-label={`Delete label ${label.name}`}
-                                                onClick={() => setDeleteTarget(label)}
+                                                onClick={() => setDeleteTarget({ label, nodeId: nodeState.nodeId })}
                                             >
                                                 <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />
                                             </Button>
@@ -530,7 +633,7 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                 onOpenChange={open => !open && setDeleteTarget(null)}
                 variant="destructive"
                 kicker="LABELS · DELETE · IRREVERSIBLE"
-                title={`Delete label "${deleteTarget?.name ?? ''}"`}
+                title={`Delete label "${deleteTarget?.label.name ?? ''}"`}
                 confirmLabel="Delete"
                 onConfirm={handleDelete}
             >
@@ -538,6 +641,6 @@ export function LabelsSection({ onLabelsChanged, onOpenMuteRulesWithPrefill }: L
                     Removes the label from every stack across the fleet.
                 </p>
             </ConfirmModal>
-        </CapabilityGate>
+        </>
     );
 }
