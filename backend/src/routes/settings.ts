@@ -5,6 +5,7 @@ import { authMiddleware } from '../middleware/auth';
 import { requirePaid, requireUserSession, requireLocalUserSession } from '../middleware/tierGates';
 import { requirePermission, checkPermission, type PermissionAction } from '../middleware/permissions';
 import { formatSettingNumber, parseStrictSettingNumber, type StrictSettingNumberOptions } from '../helpers/strictSettingNumber';
+import { assertSafeOutboundUrl, UnsafeOutboundTargetError } from '../utils/outboundTarget';
 
 // Allowlist of keys readable/writable via the generic settings API, each
 // mapped to the permission required to write it. Reads project only these
@@ -124,6 +125,33 @@ function numericSetting(options: StrictSettingNumberOptions) {
   });
 }
 
+function isValidHttpUrl(raw: string): boolean {
+  if (!/^https?:\/\/.+/.test(raw) || raw.trim() !== raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function assertSafeTemplateRegistryUrl(res: Response, url: string | undefined): Promise<boolean> {
+  if (!url) return true;
+  try {
+    await assertSafeOutboundUrl(url);
+    return true;
+  } catch (error: unknown) {
+    if (error instanceof UnsafeOutboundTargetError) {
+      const message = error.reason === 'blocked'
+        ? 'Template registry URL target is not allowed'
+        : 'Template registry URL host could not be resolved';
+      res.status(400).json({ error: message });
+      return false;
+    }
+    throw error;
+  }
+}
+
 // Bulk PATCH schema. All keys optional; present keys are fully validated.
 const SettingsPatchSchema = z.object({
   host_cpu_limit: numericSetting({ min: 1, max: 100 }),
@@ -134,7 +162,7 @@ const SettingsPatchSchema = z.object({
   docker_janitor_gb: numericSetting({ integer: false, min: 0 }),
   global_crash: z.enum(['0', '1']),
   developer_mode: z.enum(['0', '1']),
-  template_registry_url: z.string().max(2048).refine(v => v === '' || /^https?:\/\/.+/.test(v), { message: 'Must be a valid URL or empty' }),
+  template_registry_url: z.string().max(2048).refine(v => v === '' || isValidHttpUrl(v), { message: 'Must be a valid URL or empty' }),
   metrics_retention_hours: numericSetting({ min: 1, max: 8760 }),
   log_retention_days: numericSetting({ min: 1, max: 365 }),
   audit_retention_days: numericSetting({ min: 1, max: 365 }),
@@ -217,6 +245,9 @@ settingsRouter.post('/', authMiddleware, async (req: Request, res: Response): Pr
       res.status(400).json({ error: `Setting key has no validator: ${key}` });
       return;
     }
+    if (key === 'template_registry_url' && !(await assertSafeTemplateRegistryUrl(res, validated))) {
+      return;
+    }
     DatabaseService.getInstance().updateGlobalSetting(key, validated);
     res.json({ success: true });
   } catch (error) {
@@ -252,6 +283,7 @@ settingsRouter.patch('/', authMiddleware, async (req: Request, res: Response): P
     // local-administrator action, so a hub operator cannot smuggle it through a
     // bulk write beside maintenance keys.
     if (keys.some(k => AUTHENTICATION_SETTING_KEYS.has(k)) && !requireLocalUserSession(req, res)) return;
+    if (!(await assertSafeTemplateRegistryUrl(res, parsed.data.template_registry_url))) return;
     const db = DatabaseService.getInstance();
     const updateMany = db.getDb().transaction((entries: [string, string][]) => {
       for (const [k, v] of entries) {

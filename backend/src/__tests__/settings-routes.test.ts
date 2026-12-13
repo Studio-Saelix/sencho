@@ -7,6 +7,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import { withLoopbackTargetProtection } from './helpers/allowLoopbackTargets';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -1110,5 +1111,71 @@ describe('retired reclaim_hero setting', () => {
       .send({ reclaim_hero: '1' });
     expect(write.status).toBe(400);
     expect(DatabaseService.getInstance().getGlobalSettings().reclaim_hero).toBe('1');
+  });
+});
+
+describe('template_registry_url outbound target validation', () => {
+  it.each([
+    ['loopback IPv4', 'http://127.0.0.1:1852/templates.json'],
+    ['loopback IPv6', 'http://[::1]:1852/templates.json'],
+    ['IPv4-mapped loopback IPv6', 'http://[::ffff:127.0.0.1]/templates.json'],
+    ['cloud metadata IPv4', 'http://169.254.169.254/latest/meta-data/'],
+    ['link-local IPv6', 'http://[fe80::1]/templates.json'],
+  ])('rejects %s on PATCH and POST without persisting', async (_label, url) => {
+    const db = DatabaseService.getInstance();
+    const before = db.getGlobalSettings().template_registry_url ?? '';
+    const beforeCpu = db.getGlobalSettings().host_cpu_limit;
+
+    const patchRes = await withLoopbackTargetProtection(() => request(app)
+      .patch('/api/settings')
+      .set('Cookie', adminCookie)
+      .send({ template_registry_url: url, host_cpu_limit: 42 }));
+    expect(patchRes.status).toBe(400);
+    expect(patchRes.body.error).toBe('Template registry URL target is not allowed');
+    expect(db.getGlobalSettings().template_registry_url ?? '').toBe(before);
+    expect(db.getGlobalSettings().host_cpu_limit).toBe(beforeCpu);
+
+    const postRes = await withLoopbackTargetProtection(() => request(app)
+      .post('/api/settings')
+      .set('Cookie', adminCookie)
+      .send({ key: 'template_registry_url', value: url }));
+    expect(postRes.status).toBe(400);
+    expect(postRes.body.error).toBe('Template registry URL target is not allowed');
+    expect(db.getGlobalSettings().template_registry_url ?? '').toBe(before);
+  });
+
+  it('rejects malformed template_registry_url values with 400', async () => {
+    const res = await request(app)
+      .patch('/api/settings')
+      .set('Cookie', adminCookie)
+      .send({ template_registry_url: 'http://[invalid' });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Validation failed');
+  });
+
+  it.each([
+    'http://10.0.0.10:8080/templates.json',
+    'http://172.16.0.10:8080/templates.json',
+    'http://192.168.1.50:8080/templates.json',
+  ])('allows private LAN registry %s and clearing back to empty', async (url) => {
+    const db = DatabaseService.getInstance();
+    const before = db.getGlobalSettings().template_registry_url ?? '';
+    try {
+      const saveRes = await withLoopbackTargetProtection(() => request(app)
+        .patch('/api/settings')
+        .set('Cookie', adminCookie)
+        .send({ template_registry_url: url }));
+      expect(saveRes.status).toBe(200);
+      expect(db.getGlobalSettings().template_registry_url).toBe(url);
+
+      const clearRes = await withLoopbackTargetProtection(() => request(app)
+        .patch('/api/settings')
+        .set('Cookie', adminCookie)
+        .send({ template_registry_url: '' }));
+      expect(clearRes.status).toBe(200);
+      expect(db.getGlobalSettings().template_registry_url).toBe('');
+    } finally {
+      db.updateGlobalSetting('template_registry_url', before);
+    }
   });
 });

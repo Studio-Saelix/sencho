@@ -62,9 +62,11 @@ export async function prepareRequestGeneratedSource(input: {
   const stagingDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'sencho-regprep-'));
   try {
     await fsPromises.writeFile(path.join(stagingDir, 'compose.yaml'), composeYaml, { mode: 0o600 });
-    if (input.envVars && Object.keys(input.envVars).length > 0) {
+    if (input.envVars !== undefined) {
       const envString = templateService.generateEnvString(input.envVars);
-      await fsPromises.writeFile(path.join(stagingDir, '.env'), envString, { mode: 0o600 });
+      if (envString.length > 0) {
+        await fsPromises.writeFile(path.join(stagingDir, '.env'), envString, { mode: 0o600 });
+      }
     }
     const sourceHash = hashProjectSource(stagingDir);
     const entry = await PreparedSourceStore.getInstance().prepareFromDirectory(

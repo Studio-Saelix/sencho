@@ -736,9 +736,11 @@ Configure the template source used by the App Store.
 | Element | Description |
 |---------|-------------|
 | **Default registry** | `api.linuxserver.io/api/v1/images` (read-only; used when no custom URL is set). |
-| **Custom registry URL** | A URL pointing to a Portainer v2 compatible template JSON file. Overrides the default registry. Leave empty to use the default. |
+| **Custom registry URL** | An `http://` or `https://` URL pointing to a Portainer v2 compatible template JSON file (or a LinuxServer.io-shaped mirror). Overrides the default registry. Leave empty to use the default. Destination hosts are validated on save and on every fetch and redirect hop (up to 5 hops): loopback, link-local, cloud metadata, reserved or multicast, and unresolvable hosts are blocked, while public hosts and supported private LAN ranges (RFC 1918, CGNAT excluding `100.100.100.200`, and IPv6 ULA excluding `fd00:ec2::254`) remain allowed. |
 | **Reset to default** | Clears the custom URL and reverts to the default registry. |
 | **Save & refresh** | Saves the URL and immediately refreshes the cached template list. |
+
+If a previously saved custom registry URL is refused on fetch (for example, because its host or a redirect points to a blocked address), update **Custom registry URL** to an allowed public or private LAN target and click **Save & refresh**, or click **Reset to default** to revert to LinuxServer.io.
 
 See [App Store](/features/app-store#custom-template-registry) for more on custom registries.
 

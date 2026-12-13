@@ -108,6 +108,8 @@ Each template can declare the variables it expects, and Sencho pre-fills default
 
 The **Custom variables** block lets you add arbitrary key/value pairs that the template did not declare. Type a key and value, then click **+** to add it. If you add a key that already exists in the template defaults, a toast warns you that your custom value will override the default (`"{KEY}" already exists in template defaults. The custom value will override it.`).
 
+Variable names must follow standard environment identifier syntax (`[A-Za-z_][A-Za-z0-9_]*`) and values must be strings; invalid entries are rejected before stack files are created. Sencho preserves values literally when writing `.env`: simple values remain unquoted, literal `$` characters are escaped as `$$` so Docker Compose does not interpolate host or backend environment variables (such as `$HOME` or passwords containing `$$`), and multiline values (such as PEM certificates or keys) or values containing quotes, backslashes, leading or trailing whitespace, or inline `#` comments are double-quoted and escaped so they round-trip intact into the container.
+
 #### Security
 
 When [vulnerability scanning](/features/vulnerability-scanning) is configured on the active node, a **Security** section appears at the bottom of the Advanced tab with a single checkbox: **Scan images for vulnerabilities after deploy**. The checkbox is on by default. Leave it on to queue a Trivy scan against every image the new stack pulls. The scan runs in the background once the stack is up; results land on the per-image severity badges in the [Resources Hub](/features/resources) and open the [scan results drawer](/features/vulnerability-scanning#the-scan-results-drawer) when clicked.
@@ -148,8 +150,12 @@ By default Sencho uses LinuxServer.io's hosted catalogue. To point at your own:
 </Frame>
 
 1. Open **Settings › Infrastructure › App Store**.
-2. Type your catalogue URL into **Registry URL**. The URL must start with `http://` or `https://` and serve a JSON array of template objects in the [Portainer v2 template format](https://documentation.portainer.io/v2.0-be/api/templates/).
-3. Click **Save & refresh**. Sencho persists the new URL and immediately invalidates the template cache so the App Store reloads from the new source.
+2. Type your catalogue URL into **Registry URL**. The URL must start with `http://` or `https://` and serve a Portainer v2 compatible template catalogue (or a LinuxServer.io-shaped mirror). See the [Portainer v2 template format](https://documentation.portainer.io/v2.0-be/api/templates/).
+3. Click **Save & refresh**. Sencho validates the destination host, persists the new URL, and immediately invalidates the template cache so the App Store reloads from the new source.
+
+<Note>
+  Sencho checks the destination host both when you save **Registry URL** and on every fetch, including each HTTP redirect hop (capped at 5 hops). Loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`), reserved or multicast, and unresolvable hosts are blocked. Public hosts and supported private LAN ranges (RFC 1918 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`; CGNAT `100.64.0.0/10` excluding `100.100.100.200`; and IPv6 ULA `fc00::/7` excluding `fd00:ec2::254`) remain allowed. If an existing saved URL is refused, replace it with an allowed host that does not redirect to a blocked address and click **Save & refresh**, or click **Reset to default** to return to LinuxServer.io.
+</Note>
 
 A hint next to the **Save & refresh** button reads **using custom registry** when an override is set and **using default** when the field is empty. Click **Reset to default** to clear the override and fall back to LinuxServer.io.
 
@@ -159,7 +165,7 @@ The default registry display at the top of the page is informational only; you c
 
 <AccordionGroup>
   <Accordion title="No tiles appear">
-    Sencho fetches templates from the configured registry on demand. If the grid stays empty and the loading spinner is gone, the registry returned an empty list or the request failed before parsing. Open **Settings › Infrastructure › App Store** and confirm the **Registry URL** is reachable from the node (try the URL in a browser tab); a custom catalogue served from a private host will not load if the Sencho container cannot resolve or reach it. Click **Save & refresh** to invalidate the cache and try again. If you switched to a custom registry by mistake, click **Reset to default**. Sencho also bounds the registry response size: a catalogue that returns an excessively large payload is rejected with a size-limit error instead of being loaded, so a misconfigured or runaway endpoint cannot stall the node.
+    Sencho fetches templates from the configured registry on demand. If the grid stays empty and the loading spinner is gone, the registry returned an empty list or the request failed before parsing. Open **Settings › Infrastructure › App Store** and confirm the **Registry URL** is reachable from the node (try the URL in a browser tab); a custom catalogue served from a private host will not load if the Sencho container cannot resolve or reach it. If the error reports that the registry target is not allowed, could not be resolved, or exceeded the redirect limit, the configured URL (or a redirect it returned) points to a blocked destination such as loopback, link-local, or cloud metadata. Update **Registry URL** to an allowed public or supported private LAN address (RFC 1918, CGNAT, or IPv6 ULA) and click **Save & refresh**, or click **Reset to default** to fall back to LinuxServer.io. Sencho also bounds the registry response size: a catalogue that returns an excessively large payload is rejected with a size-limit error instead of being loaded, so a misconfigured or runaway endpoint cannot stall the node.
   </Accordion>
   <Accordion title="The port-conflict warning will not clear">
     The conflict indicator is computed against a snapshot of the node's bound ports taken when you opened the deployment sheet. If you freed the port from another stack while the sheet was open, the warning does not refresh on its own. Close the sheet and reopen it to recompute, or pick a different host port. The message `in use by an external app` means a process outside Sencho holds the binding (often the host's reverse proxy or a system service); changing the host port is usually faster than tracking down the offender.
