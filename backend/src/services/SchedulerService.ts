@@ -897,10 +897,12 @@ export class SchedulerService {
         const isImageHeld = ServiceUpdateRecoveryService.getInstance().buildHeldImagePredicate(nodeId);
         const results: string[] = [];
         const failures: string[] = [];
+        let completedAnyTarget = false;
 
         for (const target of targets) {
             try {
                 const result = await docker.pruneSystem(target, labelFilter, isImageHeld);
+                completedAnyTarget = true;
                 if (result.success === false) {
                     const detail = result.failures && result.failures.length > 0
                         ? result.failures.join('; ')
@@ -920,6 +922,10 @@ export class SchedulerService {
                 results.push(failure);
                 failures.push(failure);
             }
+        }
+
+        if (completedAnyTarget) {
+            invalidateNodeCaches(nodeId);
         }
 
         const filterSuffix = labelFilter ? ` (label: ${labelFilter})` : '';

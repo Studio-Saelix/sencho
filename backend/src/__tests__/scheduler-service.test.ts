@@ -37,6 +37,7 @@ const {
   mockEnforcePolicyPreDeploy,
   mockRenderConfig,
   mockRevalidateTrigger,
+  mockInvalidateNodeCaches,
 } = vi.hoisted(() => ({
   mockGetDueScheduledTasks: vi.fn().mockReturnValue([]),
   mockCreateScheduledTaskRun: vi.fn().mockReturnValue(1),
@@ -98,7 +99,19 @@ const {
     stderr: '', code: 0, timedOut: false,
   }),
   mockRevalidateTrigger: vi.fn().mockResolvedValue(null),
+  mockInvalidateNodeCaches: vi.fn(),
 }));
+
+vi.mock('../helpers/cacheInvalidation', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../helpers/cacheInvalidation')>();
+  return {
+    ...actual,
+    invalidateNodeCaches: (...args: Parameters<typeof actual.invalidateNodeCaches>) => {
+      mockInvalidateNodeCaches(...args);
+      return actual.invalidateNodeCaches(...args);
+    },
+  };
+});
 
 vi.mock('../helpers/autoUpdateDigestGate', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../helpers/autoUpdateDigestGate')>();
@@ -314,6 +327,7 @@ beforeEach(() => {
   mockGetNode.mockReturnValue({ id: 1, name: 'local', type: 'local', status: 'online' });
   mockGetProxyTarget.mockReturnValue(null);
   mockGetDocker.mockReset();
+  mockPruneSystem.mockReset().mockResolvedValue({ success: true, reclaimedBytes: 0 });
   mockStackHeldImageIds.mockReturnValue(new Set());
   // Documentation capture is opt-in and off by default; reset so a test that
   // enables it does not leak into later snapshot tests.
@@ -1069,6 +1083,7 @@ describe('SchedulerService - executePrune', () => {
     await svc.triggerTask(73, { userId: 1, username: 'admin', role: 'admin' } as const);
 
     expect(mockPruneSystem).not.toHaveBeenCalled();
+    expect(mockInvalidateNodeCaches).not.toHaveBeenCalled();
     expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(
       expect.any(Number),
       expect.objectContaining({
@@ -1076,6 +1091,79 @@ describe('SchedulerService - executePrune', () => {
         error: expect.stringMatching(/local node/i),
       }),
     );
+  });
+
+  it('invalidates node caches for the target node after scheduled prune completes', async () => {
+    mockGetNode.mockReturnValue({ id: 7, name: 'local-7', type: 'local', status: 'online' });
+    mockGetScheduledTask.mockReturnValue({
+      id: 77,
+      name: 'prune-cache-invalidation',
+      action: 'prune',
+      cron_expression: '0 3 * * *',
+      enabled: true,
+      node_id: 7,
+      prune_targets: JSON.stringify(['networks', 'volumes']),
+      created_by: 'admin',
+      last_status: null,
+    });
+
+    const svc = SchedulerService.getInstance();
+    await svc.triggerTask(77, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(mockPruneSystem).toHaveBeenCalledTimes(2);
+    expect(mockInvalidateNodeCaches).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateNodeCaches).toHaveBeenCalledWith(7);
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({ status: 'success' }),
+    );
+  });
+
+  it('invalidates node caches after partial prune failure when an earlier target completed', async () => {
+    mockGetScheduledTask.mockReturnValue({
+      id: 78,
+      name: 'prune-partial-failure',
+      action: 'prune',
+      cron_expression: '0 3 * * *',
+      enabled: true,
+      node_id: 1,
+      prune_targets: JSON.stringify(['networks', 'images']),
+      created_by: 'admin',
+      last_status: null,
+    });
+    mockPruneSystem
+      .mockResolvedValueOnce({ success: true, reclaimedBytes: 0 })
+      .mockRejectedValueOnce(new Error('docker prune failed'));
+
+    const svc = SchedulerService.getInstance();
+    await svc.triggerTask(78, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(mockInvalidateNodeCaches).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateNodeCaches).toHaveBeenCalledWith(1);
+    expect(mockUpdateScheduledTaskRun).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({ status: 'failure' }),
+    );
+  });
+
+  it('does not invalidate node caches when every prune target throws before completing', async () => {
+    mockGetScheduledTask.mockReturnValue({
+      id: 79,
+      name: 'prune-all-throw',
+      action: 'prune',
+      cron_expression: '0 3 * * *',
+      enabled: true,
+      node_id: 1,
+      prune_targets: JSON.stringify(['images']),
+      created_by: 'admin',
+      last_status: null,
+    });
+    mockPruneSystem.mockRejectedValueOnce(new Error('daemon unreachable'));
+
+    const svc = SchedulerService.getInstance();
+    await svc.triggerTask(79, { userId: 1, username: 'admin', role: 'admin' } as const);
+
+    expect(mockInvalidateNodeCaches).not.toHaveBeenCalled();
   });
 });
 
