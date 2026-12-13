@@ -7,7 +7,11 @@ import { promises as fsPromises } from 'fs';
 import { authMiddleware } from '../middleware/auth';
 import { requireAdmin } from '../middleware/tierGates';
 import { requirePermission } from '../middleware/permissions';
-import { templateService } from '../services/TemplateService';
+import {
+  InvalidTemplateEnvError,
+  templateService,
+  validateTemplateEnvEntries,
+} from '../services/TemplateService';
 import { FileSystemService } from '../services/FileSystemService';
 import { ComposeService } from '../services/ComposeService';
 import { DatabaseService } from '../services/DatabaseService';
@@ -130,6 +134,17 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
 
     if (!isValidStackName(stackName)) {
       return res.status(400).json({ error: 'Stack name can only contain alphanumeric characters, hyphens, and underscores' });
+    }
+
+    if (envVars !== undefined) {
+      try {
+        validateTemplateEnvEntries(envVars);
+      } catch (err) {
+        if (err instanceof InvalidTemplateEnvError) {
+          return res.status(400).json({ error: err.message });
+        }
+        throw err;
+      }
     }
 
     const fsService = FileSystemService.getInstance(req.nodeId);

@@ -4,7 +4,8 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import YAML from 'yaml';
-import { TemplateService } from '../services/TemplateService';
+import { InvalidTemplateEnvError, TemplateService } from '../services/TemplateService';
+import { ComposeEnvFiles } from '../utils/composeDotenv';
 
 // Parse the generated compose and return the single service block keyed by
 // `name`. Asserting on the parsed structure (rather than exact text lines)
@@ -205,6 +206,100 @@ describe('TemplateService', () => {
 
       expect(result).toContain('PASSWORD=p@ss=word!');
       expect(result).toContain('URL=http://localhost:1852');
+    });
+
+    it('keeps empty and internal-space simple values unquoted', () => {
+      const result = service.generateEnvString({
+        EMPTY: '',
+        LABEL: 'hello world',
+      });
+
+      expect(result).toBe('EMPTY=\nLABEL=hello world');
+      const reader = new ComposeEnvFiles(() => undefined);
+      reader.read(result);
+      expect(reader.assigned('EMPTY')).toBe('');
+      expect(reader.assigned('LABEL')).toBe('hello world');
+    });
+
+    it('double-quotes multiline PEM and CRLF values and round-trips through composeDotenv', () => {
+      const pem = [
+        '-----BEGIN CERTIFICATE-----',
+        'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A',
+        '-----END CERTIFICATE-----',
+      ].join('\n');
+      const crlf = 'line1\r\nline2';
+      const injectionAttempt = 'ok\nINJECTED_KEY=evil';
+
+      const envText = service.generateEnvString({
+        TLS_CERT: pem,
+        CRLF_VAL: crlf,
+        SAFE_FIELD: injectionAttempt,
+      });
+
+      expect(envText).toContain('TLS_CERT="-----BEGIN CERTIFICATE-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\\n-----END CERTIFICATE-----"');
+      expect(envText).toContain('CRLF_VAL="line1\\r\\nline2"');
+      expect(envText).toContain('SAFE_FIELD="ok\\nINJECTED_KEY=evil"');
+
+      const reader = new ComposeEnvFiles(() => undefined);
+      reader.read(envText);
+      expect(reader.assignedNames()).toEqual(['TLS_CERT', 'CRLF_VAL', 'SAFE_FIELD']);
+      expect(reader.assigned('TLS_CERT')).toBe(pem);
+      expect(reader.assigned('CRLF_VAL')).toBe(crlf);
+      expect(reader.assigned('SAFE_FIELD')).toBe(injectionAttempt);
+      expect(reader.assigned('INJECTED_KEY')).toBeUndefined();
+    });
+
+    it('quotes values with quotes, backslashes, edge whitespace, or inline comments and round-trips through composeDotenv', () => {
+      const cases: Record<string, string> = {
+        DOUBLE_QUOTED: 'say "hello"',
+        SINGLE_QUOTED: "it's fine",
+        BACKSLASH: 'C:\\Users\\app\\',
+        ESCAPED_QUOTE: 'foo\\"bar',
+        LITERAL_SLASH_N: 'foo\\nbar',
+        LEADING_SPACE: ' leading',
+        TRAILING_SPACE: 'trailing ',
+        TAB_WRAPPED: '\tvalue\t',
+        INLINE_COMMENT: 'keep # this hash',
+        TAB_COMMENT: 'keep\t# this too',
+      };
+
+      const envText = service.generateEnvString(cases);
+      const reader = new ComposeEnvFiles(() => undefined);
+      reader.read(envText);
+
+      expect(reader.assignedNames()).toEqual(Object.keys(cases));
+      for (const [key, expected] of Object.entries(cases)) {
+        expect(reader.assigned(key), key).toBe(expected);
+      }
+    });
+
+    it.each([
+      '',
+      '1BAD',
+      'BAD-KEY',
+      'BAD KEY',
+      'BAD=KEY',
+      'BAD\nKEY',
+      '#COMMENT',
+      'BAD.KEY',
+    ])('rejects invalid environment variable key %j', (badKey) => {
+      expect(() => service.generateEnvString({ [badKey]: 'value' }))
+        .toThrow(InvalidTemplateEnvError);
+    });
+
+    it.each([
+      ['number value', { PORT: 8080 }],
+      ['boolean value', { ENABLED: true }],
+      ['null value', { EMPTY: null }],
+      ['undefined value', { MISSING: undefined }],
+      ['object value', { NESTED: { a: '1' } }],
+      ['array value', { LIST: ['a'] }],
+      ['null envVars', null],
+      ['array envVars', ['A=1']],
+      ['string envVars', 'A=1'],
+    ])('rejects %s', (_label, payload) => {
+      expect(() => service.generateEnvString(payload as unknown as Record<string, string>))
+        .toThrow(InvalidTemplateEnvError);
     });
   });
 

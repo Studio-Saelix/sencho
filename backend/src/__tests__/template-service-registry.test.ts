@@ -9,11 +9,18 @@
  * protocol inside the container value, so a fixture invented to match the
  * mapper's assumption would pass while real catalogues failed to render.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import { promises as dnsPromises } from 'dns';
 import axios from 'axios';
 import YAML from 'yaml';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { withLoopbackTargetProtection } from './helpers/allowLoopbackTargets';
 import { DatabaseService } from '../services/DatabaseService';
+import {
+  safeHttpAgent,
+  safeHttpsAgent,
+  UnsafeOutboundTargetError,
+} from '../utils/outboundTarget';
 
 vi.mock('axios', () => ({
   default: {
@@ -37,9 +44,33 @@ afterAll(() => {
   cleanupTestDb(tmpDir);
 });
 
+const FIXTURE_DNS: Record<string, Array<{ address: string; family: 4 | 6 }>> = {
+  'api.linuxserver.io': [{ address: '93.184.216.34', family: 4 }],
+  'mirror.internal': [{ address: '10.0.0.50', family: 4 }],
+  'cdn.github-releases.example': [{ address: '93.184.216.34', family: 4 }],
+  'dns-to-metadata.test': [{ address: '169.254.169.254', family: 4 }],
+  'dns-to-loopback.test': [{ address: '127.0.0.1', family: 4 }],
+};
+
 beforeEach(() => {
   mockedGet.mockReset();
   DatabaseService.getInstance().updateGlobalSetting('template_registry_url', '');
+  const realLookup = dnsPromises.lookup.bind(dnsPromises);
+  vi.spyOn(dnsPromises, 'lookup').mockImplementation(((hostname: string, options?: unknown) => {
+    const key = hostname.toLowerCase();
+    if (key in FIXTURE_DNS) {
+      return Promise.resolve(FIXTURE_DNS[key]);
+    }
+    if (key.endsWith('.unresolved.test')) {
+      return Promise.reject(Object.assign(new Error(`ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' }));
+    }
+    return (realLookup as (h: string, o?: unknown) => Promise<unknown>)(hostname, options);
+  }) as typeof dnsPromises.lookup);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 /**
@@ -68,6 +99,10 @@ describe('TemplateService.getTemplates registry size cap', () => {
     const [, options] = mockedGet.mock.calls[0];
     expect(options?.maxContentLength).toBe(25 * 1024 * 1024);
     expect(options?.maxBodyLength).toBe(25 * 1024 * 1024);
+    expect(options?.maxRedirects).toBe(0);
+    expect(options?.proxy).toBe(false);
+    expect(options?.httpAgent).toBe(safeHttpAgent);
+    expect(options?.httpsAgent).toBe(safeHttpsAgent);
   });
 
   it('maps an oversized-response error to a clean size-limit message', async () => {
@@ -437,5 +472,196 @@ describe('TemplateService.getTemplates registry size cap', () => {
       { container: '/config', bind: './config' },
       { container: '/mame', bind: './mame', readonly: true },
     ]);
+  });
+});
+
+describe('TemplateService.getTemplates outbound target and redirect safety', () => {
+  it.each([
+    ['loopback IPv4', 'http://127.0.0.1:8080/templates.json'],
+    ['loopback IPv6', 'http://[::1]:8080/templates.json'],
+    ['IPv4-mapped loopback IPv6', 'http://[::ffff:127.0.0.1]/templates.json'],
+    ['AWS/GCP link-local metadata', 'http://169.254.169.254/latest/meta-data/'],
+    ['Alibaba metadata', 'http://100.100.100.200/latest/meta-data/'],
+    ['IPv6 link-local', 'http://[fe80::1]/templates.json'],
+    ['AWS IPv6 metadata', 'http://[fd00:ec2::254]/latest/meta-data/'],
+    ['DNS resolving to metadata', 'https://dns-to-metadata.test/templates.json'],
+    ['DNS resolving to loopback', 'https://dns-to-loopback.test/templates.json'],
+    ['non-HTTP protocol', 'file:///etc/passwd'],
+  ])('blocks %s before issuing any HTTP request', async (_label, url) => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting('template_registry_url', url);
+    service.clearCache();
+
+    await expect(withLoopbackTargetProtection(() => service.getTemplates()))
+      .rejects.toThrow('Template registry URL target is not allowed');
+    expect(mockedGet).not.toHaveBeenCalled();
+  });
+
+  it('maps unresolvable registry hostnames to a clear error before fetching', async () => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'https://missing.unresolved.test/templates.json',
+    );
+    service.clearCache();
+
+    await expect(withLoopbackTargetProtection(() => service.getTemplates()))
+      .rejects.toThrow('Template registry URL host could not be resolved');
+    expect(mockedGet).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['10.0.0.0/8 LAN', 'http://10.0.0.10:8080/templates.json'],
+    ['172.16.0.0/12 LAN', 'http://172.16.0.10:8080/templates.json'],
+    ['192.168.0.0/16 LAN', 'http://192.168.1.50:8080/templates.json'],
+  ])('allows private %s custom registries', async (_label, url) => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting('template_registry_url', url);
+    service.clearCache();
+    mockedGet.mockResolvedValueOnce({
+      status: 200,
+      headers: {},
+      data: { version: '3', templates: [{ type: 1, title: 'lan-app', image: 'lan/app:latest' }] },
+    });
+
+    const templates = await withLoopbackTargetProtection(() => service.getTemplates());
+    expect(templates.map(t => t.title)).toEqual(['lan-app']);
+    expect(mockedGet).toHaveBeenCalledTimes(1);
+    expect(mockedGet.mock.calls[0][0]).toBe(url);
+  });
+
+  it('respects SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND in test mode while still blocking metadata', async () => {
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND', 'true');
+    const service = new TemplateService();
+
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'http://127.0.0.1:9999/templates.json',
+    );
+    service.clearCache();
+    mockedGet.mockResolvedValueOnce({
+      status: 200,
+      headers: {},
+      data: { version: '3', templates: [{ type: 1, title: 'e2e-app', image: 'e2e/app:latest' }] },
+    });
+
+    const templates = await withLoopbackTargetProtection(() => service.getTemplates());
+    expect(templates.map(t => t.title)).toEqual(['e2e-app']);
+
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'http://169.254.169.254/latest/meta-data/',
+    );
+    service.clearCache();
+    await expect(withLoopbackTargetProtection(() => service.getTemplates()))
+      .rejects.toThrow('Template registry URL target is not allowed');
+  });
+
+  it.each([301, 302, 307, 308])('follows a %d redirect to a safe public destination', async (status) => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'https://templates.example/catalogue.json',
+    );
+    service.clearCache();
+    mockedGet
+      .mockResolvedValueOnce({
+        status,
+        headers: { location: 'https://cdn.github-releases.example/v2/templates.json' },
+        data: '',
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        data: { version: '3', templates: [{ type: 1, title: 'redirected-app', image: 'cdn/app:latest' }] },
+      });
+
+    const templates = await service.getTemplates();
+    expect(templates.map(t => t.title)).toEqual(['redirected-app']);
+    expect(mockedGet).toHaveBeenCalledTimes(2);
+    expect(mockedGet.mock.calls[0][0]).toBe('https://templates.example/catalogue.json');
+    expect(mockedGet.mock.calls[1][0]).toBe('https://cdn.github-releases.example/v2/templates.json');
+  });
+
+  it('follows a relative redirect hop safely', async () => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'https://templates.example/latest.json',
+    );
+    service.clearCache();
+    mockedGet
+      .mockResolvedValueOnce({
+        status: 302,
+        headers: { location: '/v2/catalogue.json' },
+        data: '',
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        data: { version: '3', templates: [{ type: 1, title: 'rel-app', image: 'rel/app:latest' }] },
+      });
+
+    const templates = await service.getTemplates();
+    expect(templates.map(t => t.title)).toEqual(['rel-app']);
+    expect(mockedGet.mock.calls[1][0]).toBe('https://templates.example/v2/catalogue.json');
+  });
+
+  it.each([
+    ['metadata IP', 302, 'http://169.254.169.254/latest/meta-data/'],
+    ['loopback IP', 301, 'http://127.0.0.1:1852/api/meta'],
+    ['IPv6 metadata', 307, 'http://[fd00:ec2::254]/latest/meta-data/'],
+    ['non-HTTP scheme', 308, 'file:///etc/passwd'],
+  ])('blocks a redirect hop targeting %s without contacting it', async (_label, status, location) => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'http://192.168.1.50:8080/templates.json',
+    );
+    service.clearCache();
+    mockedGet.mockResolvedValueOnce({
+      status,
+      headers: { location },
+      data: '',
+    });
+
+    await expect(withLoopbackTargetProtection(() => service.getTemplates()))
+      .rejects.toThrow('Template registry URL target is not allowed');
+    expect(mockedGet).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds redirect chains and fails cleanly on redirect loops', async () => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'https://templates.example/loop.json',
+    );
+    service.clearCache();
+    mockedGet.mockResolvedValue({
+      status: 302,
+      headers: { location: 'https://templates.example/loop.json' },
+      data: '',
+    });
+
+    await expect(service.getTemplates()).rejects.toThrow(/too many redirects/i);
+    expect(mockedGet).toHaveBeenCalledTimes(6);
+  });
+
+  it('maps a connect-time UnsafeOutboundTargetError wrapped as cause to an operator-facing message', async () => {
+    const service = new TemplateService();
+    DatabaseService.getInstance().updateGlobalSetting(
+      'template_registry_url',
+      'https://templates.example/rebind.json',
+    );
+    service.clearCache();
+    const wrapped = Object.assign(new Error('Request failed'), {
+      isAxiosError: true,
+      cause: new UnsafeOutboundTargetError('blocked'),
+    });
+    mockedGet.mockRejectedValueOnce(wrapped);
+
+    await expect(service.getTemplates())
+      .rejects.toThrow('Template registry URL target is not allowed');
   });
 });

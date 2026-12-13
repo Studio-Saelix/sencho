@@ -6,6 +6,11 @@ import { CacheService } from './CacheService';
 import { normalizePortEntries } from '../helpers/portSpec';
 import { isDebugEnabled } from '../utils/debug';
 import { isValidStackName } from '../utils/validation';
+import {
+    assertSafeOutboundUrl,
+    safeAxiosTransport,
+    UnsafeOutboundTargetError,
+} from '../utils/outboundTarget';
 
 
 interface TemplateEnv {
@@ -355,6 +360,101 @@ function detectCatalogueFormat(data: unknown): 'linuxserver' | 'portainer' {
 
 /** Fallback catalogue when no registry URL is configured. */
 const DEFAULT_REGISTRY_URL = 'https://api.linuxserver.io/api/v1/images?include_config=true';
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REGISTRY_REDIRECTS = 5;
+
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const NEEDS_ENV_QUOTING = /[\r\n"'\\]|^[\s\p{White_Space}]|[\s\p{White_Space}]$|[\s\p{White_Space}]#/u;
+
+/** Raised when template deploy environment variables fail key or value validation. */
+export class InvalidTemplateEnvError extends Error {
+    public readonly status = 400;
+
+    constructor(message: string) {
+        super(message);
+        this.name = 'InvalidTemplateEnvError';
+    }
+}
+
+class RegistryRedirectLimitError extends Error {
+    constructor() {
+        super('Could not fetch templates from registry (too many redirects)');
+        this.name = 'RegistryRedirectLimitError';
+    }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Validate template deploy environment variables. Keys must be standard POSIX
+ * variable identifiers and values must be strings; returns validated `[key, value]`
+ * pairs without re-indexing into a prototype-bearing object.
+ */
+export function validateTemplateEnvEntries(envVars: unknown): Array<[string, string]> {
+    if (!isPlainRecord(envVars)) {
+        throw new InvalidTemplateEnvError(
+            'envVars must be a plain object mapping environment variable names to string values',
+        );
+    }
+    const entries: Array<[string, string]> = [];
+    for (const [key, value] of Object.entries(envVars)) {
+        if (!ENV_KEY_PATTERN.test(key)) {
+            throw new InvalidTemplateEnvError('Invalid environment variable name in envVars');
+        }
+        if (typeof value !== 'string') {
+            throw new InvalidTemplateEnvError(`Environment variable "${key}" must have a string value`);
+        }
+        entries.push([key, value]);
+    }
+    return entries;
+}
+
+function formatEnvValue(value: string): string {
+    if (!NEEDS_ENV_QUOTING.test(value)) {
+        return value;
+    }
+    const escaped = value
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
+    return `"${escaped}"`;
+}
+
+function readLocationHeader(headers: unknown): string | undefined {
+    if (!headers || typeof headers !== 'object') return undefined;
+    const record = headers as Record<string, unknown>;
+    const raw = record.location ?? record.Location;
+    if (typeof raw === 'string') return raw;
+    if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0];
+    return undefined;
+}
+
+async function assertSafeRegistryUrl(rawUrl: string): Promise<URL> {
+    let parsed: URL;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        throw new UnsafeOutboundTargetError('blocked');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new UnsafeOutboundTargetError('blocked');
+    }
+    return assertSafeOutboundUrl(parsed.toString());
+}
+
+function extractUnsafeOutboundTargetError(error: unknown): UnsafeOutboundTargetError | null {
+    if (error instanceof UnsafeOutboundTargetError) return error;
+    const cause = (error as { cause?: unknown } | null)?.cause;
+    if (cause instanceof UnsafeOutboundTargetError) return cause;
+    return null;
+}
 
 export class TemplateService {
     /**
@@ -419,9 +519,17 @@ export class TemplateService {
             // Its own message names both supported shapes, which the generic
             // wrapper below would discard. Logged here because this path skips
             // the wrapper's own log line.
-            if (error instanceof UnsupportedCatalogueError) {
-                console.error('[Templates] Unsupported catalogue shape:', error.message);
+            if (error instanceof UnsupportedCatalogueError || error instanceof RegistryRedirectLimitError) {
+                console.error('[Templates] Registry fetch rejected:', error.message);
                 throw error;
+            }
+            const unsafeTarget = extractUnsafeOutboundTargetError(error);
+            if (unsafeTarget) {
+                console.error('[Templates] Blocked unsafe registry target:', unsafeTarget.message);
+                const message = unsafeTarget.reason === 'blocked'
+                    ? 'Template registry URL target is not allowed'
+                    : 'Template registry URL host could not be resolved';
+                throw new Error(message, { cause: error });
             }
             console.error('[Templates] Failed to fetch from registry:', error);
             // Match the stable axios error code first; fall back to the
@@ -444,11 +552,40 @@ export class TemplateService {
     private async fetchTemplates(registryUrl: string): Promise<Template[]> {
         console.log(`[Templates] Fetching from registry: ${registryUrl}`);
 
-        let registryHost = '';
-        try { registryHost = new URL(registryUrl).hostname.toLowerCase(); } catch { /* invalid URL, treated as unlabelled */ }
-        const source = registryHost || 'custom';
+        const initialUrl = await assertSafeRegistryUrl(registryUrl);
+        const source = initialUrl.hostname.toLowerCase() || 'custom';
+        let currentUrl = initialUrl.toString();
 
-        const response = await axios.get(registryUrl, TemplateService.REGISTRY_FETCH_OPTIONS);
+        const requestOptions: AxiosRequestConfig = {
+            ...TemplateService.REGISTRY_FETCH_OPTIONS,
+            ...safeAxiosTransport(false),
+            validateStatus: (status) => (status >= 200 && status < 300) || REDIRECT_STATUSES.has(status),
+        };
+
+        let response: { status?: number; headers?: unknown; data: unknown };
+        for (let redirects = 0; ; redirects++) {
+            response = await axios.get(currentUrl, requestOptions);
+            const isRedirect = typeof response.status === 'number' && REDIRECT_STATUSES.has(response.status);
+            if (!isRedirect) {
+                break;
+            }
+            const location = readLocationHeader(response.headers);
+            if (!location) {
+                throw new Error(`Registry returned redirect status ${response.status} without a Location header`);
+            }
+            if (redirects >= MAX_REGISTRY_REDIRECTS) {
+                throw new RegistryRedirectLimitError();
+            }
+            let nextUrl: URL;
+            try {
+                nextUrl = new URL(location, currentUrl);
+            } catch {
+                throw new UnsafeOutboundTargetError('blocked');
+            }
+            const validatedNext = await assertSafeRegistryUrl(nextUrl.toString());
+            currentUrl = validatedNext.toString();
+        }
+
         const format = detectCatalogueFormat(response.data);
 
         if (format === 'linuxserver') {
@@ -506,8 +643,8 @@ export class TemplateService {
     }
 
     public generateEnvString(envVars: Record<string, string>): string {
-        return Object.entries(envVars)
-            .map(([key, value]) => `${key}=${value}`)
+        return validateTemplateEnvEntries(envVars)
+            .map(([key, value]) => `${key}=${formatEnvValue(value)}`)
             .join('\n');
     }
 }
