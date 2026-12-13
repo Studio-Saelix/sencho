@@ -109,6 +109,7 @@ describe.each([
     });
     expect(mockDeployStack).not.toHaveBeenCalled();
     expect(mockDownStack).not.toHaveBeenCalled();
+    expect(mockCreateStackFromGit).not.toHaveBeenCalled();
     expect(createStack).not.toHaveBeenCalled();
     expect(save).not.toHaveBeenCalled();
     expect(remove).not.toHaveBeenCalled();
@@ -129,10 +130,12 @@ describe.each([
     const first = create(stackName).then(res => res);
     try {
       await vi.waitFor(() => expect(mockDeployStack).toHaveBeenCalledOnce());
+      const createdSources = mockCreateStackFromGit.mock.calls.length;
       const second = await create(stackName);
       expect(second.status).toBe(409);
       expect(second.body).toMatchObject({ code: 'stack_op_in_progress', inProgress: { action: 'deploy' } });
       expect(mockDeployStack).toHaveBeenCalledOnce();
+      expect(mockCreateStackFromGit).toHaveBeenCalledTimes(createdSources);
     } finally {
       finishDeploy();
       expect((await first).status).toBe(200);
@@ -166,6 +169,40 @@ describe.each([
       expect(remove).toHaveBeenCalledOnce();
       expect(await fsService.getStacks()).not.toContain(stackName);
     }
+    expectReleased(stackName);
+  });
+});
+
+describe('Git creation deploy admission', () => {
+  it('holds the operation lock while creating the source, before deployment begins', async () => {
+    const stackName = 'source-create';
+    mockCreateStackFromGit.mockImplementationOnce(async () => {
+      expectDeployLock(stackName);
+      return { source: {}, commitSha: 'abcdef1234567890', envWritten: false, warnings: [] };
+    });
+
+    const res = await createFromGit(stackName);
+
+    expect(res.status).toBe(200);
+    expect(res.body.deployed).toBe(true);
+    expect(mockDeployStack).toHaveBeenCalledOnce();
+    expectReleased(stackName);
+  });
+
+  it('releases the operation lock if source creation fails', async () => {
+    const stackName = 'source-failed-create';
+    let lockDuringCreation;
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockCreateStackFromGit.mockImplementationOnce(async () => {
+      lockDuringCreation = StackOpLockService.getInstance().get(nodeId, stackName);
+      throw new Error('source creation failed');
+    });
+
+    const res = await createFromGit(stackName);
+
+    expect(res.status).toBe(500);
+    expect(lockDuringCreation).toMatchObject({ action: 'deploy', user: TEST_USERNAME });
+    expect(mockDeployStack).not.toHaveBeenCalled();
     expectReleased(stackName);
   });
 });

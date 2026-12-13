@@ -25,18 +25,19 @@ import { StackOpLockService } from '../services/StackOpLockService';
 import { getTerminalWs, DEPLOY_SESSION_HEADER } from '../websocket/generic';
 import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 
-function tryAcquireTemplateDeployLock(
+async function tryAcquireTemplateDeployLock(
   req: Request,
   res: Response,
   stackName: string,
-): boolean {
+): Promise<boolean> {
   const lockContext = getRegistryDeliveryLockContext();
   if (getRegistryDeliveryContext() && !lockContext) {
     res.status(400).json({ error: 'Registry delivery lock context missing' });
     return false;
   }
   const user = req.user?.username ?? 'system';
-  const result = StackOpLockService.getInstance().tryAcquire(
+  const locks = StackOpLockService.getInstance();
+  const result = locks.tryAcquire(
     req.nodeId,
     stackName,
     'deploy',
@@ -44,6 +45,15 @@ function tryAcquireTemplateDeployLock(
     lockContext,
   );
   if (!result.acquired) {
+    if (result.existing.action === 'data_restore' && !locks.get(req.nodeId, stackName)) {
+      await FileSystemService.getInstance(req.nodeId).refuseIfComposeFenced(stackName);
+      res.status(409).json({
+        error: `A data restore is overwriting data used by ${stackName}. Resolve the restore before deploying this stack.`,
+        code: DATA_RESTORE_FENCE_CODE,
+        rolledBack: false,
+      });
+      return false;
+    }
     res.status(409).json({
       error: `${stackName} is already busy`,
       code: 'stack_op_in_progress',
@@ -129,7 +139,7 @@ templatesRouter.post('/deploy', authMiddleware, async (req: Request, res: Respon
       return res.status(400).json({ error: 'Invalid stack path' });
     }
 
-    if (!tryAcquireTemplateDeployLock(req, res, stackName)) {
+    if (!(await tryAcquireTemplateDeployLock(req, res, stackName))) {
       return;
     }
     lockedStackName = stackName;

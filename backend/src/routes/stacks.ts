@@ -1436,6 +1436,7 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
   const fromGitStartedAt = Date.now();
   const fromGitDiag = isDebugEnabled();
   let fromGitStackName = '';
+  let lockedStackName: string | null = null;
   try {
     const {
       stack_name,
@@ -1518,6 +1519,11 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
     if (autoDeployOnApply && !requirePermission(req, res, 'stack:deploy', 'stack', stack_name)) return;
     if (deploy_now === true && !requirePermission(req, res, 'stack:deploy', 'stack', stack_name)) return;
 
+    if (deploy_now === true) {
+      if (!tryAcquireStackOpLock(req, res, stack_name, 'deploy')) return;
+      lockedStackName = stack_name;
+    }
+
     const stacks = await FileSystemService.getInstance(req.nodeId).getStacks();
     if (stacks.includes(stack_name)) {
       return res.status(409).json({ error: 'Stack already exists' });
@@ -1569,57 +1575,37 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
     let deployError: string | undefined;
     let allowedEvidence: { policyEvidence?: AllowedPolicyEvidence } = {};
     if (deploy_now === true) {
-      const outcome = await StackOpLockService.getInstance().runExclusive(
-        req.nodeId,
+      const gate = await enforcePolicyPreDeploy(
         stack_name,
-        'deploy',
-        req.user?.username ?? 'system',
-        async () => {
-          const gate = await enforcePolicyPreDeploy(
-            stack_name,
-            req.nodeId,
-            // A plain `up` pulls only what Compose's own pull policy makes it pull.
-            buildPolicyGateOptions(req, { imageSource: 'compose' }),
-          );
-          if (!gate.ok) {
-            deployError = describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence);
-          } else {
-            allowedEvidence = allowedPolicyEvidence(gate);
-            try {
-              await ComposeService.getInstance(req.nodeId).deployStack(
-                stack_name,
-                undefined,
-                undefined,
-                req.deployContext ?? { source: 'from_git', actor: req.user?.username ?? null },
-                evaluatedDeployCandidateVerification(
-                  stack_name,
-                  req.nodeId,
-                  gate.evaluatedCandidates,
-                  buildPolicyGateOptions(req, { imageSource: 'compose' }),
-                  gate.pullServices,
-                  gate.noPullOnUp,
-                ),
-              );
-              deployed = true;
-              invalidateNodeCaches(req.nodeId);
-            } catch (e) {
-              deployError = getErrorMessage(e, 'Deploy failed');
-              console.error(`[Stacks] Deploy after create-from-git failed for ${sanitizeForLog(stack_name)}:`, deployError);
-            }
-          }
-        },
-        getRegistryDeliveryLockContext(),
+        req.nodeId,
+        // A plain `up` pulls only what Compose's own pull policy makes it pull.
+        buildPolicyGateOptions(req, { imageSource: 'compose' }),
       );
-      if (!outcome.ran) {
-        return res.status(409).json({
-          error: `${stack_name} is already ${STACK_OP_PRESENT_PARTICIPLE[outcome.existing.action]}`,
-          code: 'stack_op_in_progress',
-          inProgress: {
-            action: outcome.existing.action,
-            startedAt: outcome.existing.startedAt,
-            user: outcome.existing.user,
-          },
-        });
+      if (!gate.ok) {
+        deployError = describePolicyBlock(gate.policy, gate.violations, 'deploy', gate.evidence);
+      } else {
+        allowedEvidence = allowedPolicyEvidence(gate);
+        try {
+          await ComposeService.getInstance(req.nodeId).deployStack(
+            stack_name,
+            undefined,
+            undefined,
+            req.deployContext ?? { source: 'from_git', actor: req.user?.username ?? null },
+            evaluatedDeployCandidateVerification(
+              stack_name,
+              req.nodeId,
+              gate.evaluatedCandidates,
+              buildPolicyGateOptions(req, { imageSource: 'compose' }),
+              gate.pullServices,
+              gate.noPullOnUp,
+            ),
+          );
+          deployed = true;
+          invalidateNodeCaches(req.nodeId);
+        } catch (e) {
+          deployError = getErrorMessage(e, 'Deploy failed');
+          console.error(`[Stacks] Deploy after create-from-git failed for ${sanitizeForLog(stack_name)}:`, deployError);
+        }
       }
     }
 
@@ -1652,6 +1638,8 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
       );
     }
     sendGitSourceError(res, error);
+  } finally {
+    if (lockedStackName) releaseStackOpLock(req, lockedStackName);
   }
 });
 
