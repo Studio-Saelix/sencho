@@ -9,7 +9,7 @@ import { enforcePolicyPreDeploy } from '../services/PolicyEnforcement';
 import { authMiddleware } from '../middleware/auth';
 import { checkPermission, requirePermission } from '../middleware/permissions';
 import { requireBody } from '../middleware/tierGates';
-import { allowedPolicyEvidence, buildPolicyGateOptions, describePolicyBlock, evaluatedDeployCandidateVerification, policyBlockPayload, type AllowedPolicyEvidence } from '../helpers/policyGate';
+import { allowedPolicyEvidence, buildPolicyGateOptions, describePolicyBlock, evaluatedDeployCandidateVerification, policyBlockPayload, PulledCandidateBlockedError, type AllowedPolicyEvidence } from '../helpers/policyGate';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
 import { VALID_LABEL_COLORS, MAX_LABELS_PER_NODE } from '../helpers/constants';
 import { isValidStackName } from '../utils/validation';
@@ -337,7 +337,17 @@ labelsRouter.post('/:id/action', authMiddleware, async (req: Request, res: Respo
           }
           results.push({ stackName, success: true, ...allowedEvidence });
         } catch (err: unknown) {
-          results.push({ stackName, success: false, error: getErrorMessage(err, 'Unknown error') });
+          if (err instanceof PulledCandidateBlockedError) {
+            results.push({
+              stackName,
+              success: false,
+              error: err.message,
+              code: 'policy_blocked',
+              ...policyBlockPayload(err.gate.policy, err.gate.violations, err.gate.evidence),
+            });
+          } else {
+            results.push({ stackName, success: false, error: getErrorMessage(err, 'Unknown error') });
+          }
         }
       }
 
