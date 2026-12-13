@@ -42,7 +42,6 @@ beforeEach(() => {
   vi.useFakeTimers();
   apiFetchMock.mockReset();
   apiFetchMock.mockImplementation(() => Promise.resolve(okJson({
-    tier: 'community',
     notifications: { agents: {}, alertRules: 0, routingRules: { count: 0, enabledCount: 0, locked: true } },
     automation: {
       autoHeal: { total: 0, enabled: 0 },
@@ -73,7 +72,6 @@ afterEach(() => {
 describe('useConfigurationStatus backup field', () => {
   it('treats a missing encryptArchives flag from an older node as off', async () => {
     apiFetchMock.mockImplementation(() => Promise.resolve(okJson({
-      tier: 'community',
       notifications: { agents: {}, alertRules: 0, routingRules: { count: 0, enabledCount: 0, locked: true } },
       automation: {
         autoHeal: { total: 0, enabled: 0 },
@@ -186,7 +184,10 @@ describe('useConfigurationStatus node switches', () => {
     rerender();
 
     await act(async () => {
-      resolveSlow(okJson({ tier: 'paid', notifications: { agents: {} } }));
+      resolveSlow(okJson({
+        notifications: { agents: {}, alertRules: 5 },
+        backup: { provider: 'custom', autoUpload: true, encryptArchives: false, locked: false },
+      }));
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -224,8 +225,16 @@ describe('useConfigurationStatus failed refreshes', () => {
     expect(result.current.stale).toBe(true);
 
     // The older request answering late must not overwrite the newer outcome.
-    await act(async () => { resolveOld(okJson({ tier: 'paid', notifications: { agents: {} } })); await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => {
+      resolveOld(okJson({
+        notifications: { agents: {}, alertRules: 5, routingRules: { count: 0, enabledCount: 0, locked: false } },
+        backup: { provider: 'custom', autoUpload: true, encryptArchives: true, locked: false },
+      }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(result.current.stale).toBe(true);
-    expect(result.current.status?.tier).toBe('community');
+    expect(result.current.status?.notifications.alertRules).toBe(0);
+    expect(result.current.status?.backup.provider).toBe('disabled');
   });
 });

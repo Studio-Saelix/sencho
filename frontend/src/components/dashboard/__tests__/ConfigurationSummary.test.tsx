@@ -12,7 +12,6 @@ import type { ConfigurationStatus as ConfigurationStatusPayload } from '../useCo
 
 function makePayload(overrides: Partial<ConfigurationStatusPayload> = {}): ConfigurationStatusPayload {
   return {
-    tier: 'community',
     notifications: {
       agents: {
         discord: { configured: false, enabled: false },
@@ -52,7 +51,6 @@ function makePayload(overrides: Partial<ConfigurationStatusPayload> = {}): Confi
  */
 function makeFullPayload(overrides: Partial<ConfigurationStatusPayload> = {}): ConfigurationStatusPayload {
   return makePayload({
-    tier: 'paid',
     notifications: {
       agents: makePayload().notifications.agents,
       alertRules: 2,

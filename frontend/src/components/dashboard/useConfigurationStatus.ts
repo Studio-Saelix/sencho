@@ -10,7 +10,6 @@ import { MUTE_RULES_CHANGED_EVENT } from '@/lib/muteRules';
 const INVALIDATE_DEBOUNCE_MS = 250;
 
 export interface ConfigurationStatus {
-  tier: 'community' | 'paid';
   notifications: {
     agents: { discord: AgentStatus; slack: AgentStatus; webhook: AgentStatus; apprise: AgentStatus; ntfy: AgentStatus };
     alertRules: number;
