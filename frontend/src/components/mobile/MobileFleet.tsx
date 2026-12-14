@@ -465,6 +465,7 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
       <LocalUpdateConfirmDialog
         open={updateStatus.localUpdateConfirm !== null}
         nodeId={updateStatus.localUpdateConfirm}
+        nodeName={confirmStatus?.name ?? null}
         nodeType={confirmStatus?.type ?? 'local'}
         onOpenChange={(open) => { if (!open) updateStatus.setLocalUpdateConfirm(null); }}
         onConfirm={updateStatus.confirmLocalUpdate}

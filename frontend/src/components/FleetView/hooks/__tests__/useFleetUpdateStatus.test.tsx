@@ -106,25 +106,53 @@ describe('useFleetUpdateStatus', () => {
     expect(apiFetchMock).not.toHaveBeenCalled();
   });
 
-  it('triggerNodeUpdate on a remote node POSTs and toasts success', async () => {
+  it('triggerNodeUpdate on a remote node opens the confirm dialog without POSTing', async () => {
     apiFetchMock.mockResolvedValue(okJson({ nodes: STATUSES }));
     const { result } = renderHook(() => useFleetUpdateStatus());
     await act(async () => { await result.current.fetchUpdateStatus(); });
+    apiFetchMock.mockClear();
 
-    apiFetchMock.mockResolvedValue(okJson({ message: 'ok' }));
     await act(async () => { await result.current.triggerNodeUpdate(2); });
 
+    expect(result.current.localUpdateConfirm).toBe(2);
+    expect(apiFetchMock).not.toHaveBeenCalled();
+  });
+
+  it('cancelling the remote confirm clears it and never POSTs', async () => {
+    apiFetchMock.mockResolvedValue(okJson({ nodes: STATUSES }));
+    const { result } = renderHook(() => useFleetUpdateStatus());
+    await act(async () => { await result.current.fetchUpdateStatus(); });
+    apiFetchMock.mockClear();
+
+    await act(async () => { await result.current.triggerNodeUpdate(2); });
+    act(() => { result.current.setLocalUpdateConfirm(null); });
+
+    expect(result.current.localUpdateConfirm).toBeNull();
+    expect(apiFetchMock).not.toHaveBeenCalled();
+  });
+
+  it('confirming the remote update POSTs and toasts success', async () => {
+    apiFetchMock.mockResolvedValue(okJson({ nodes: STATUSES }));
+    const { result } = renderHook(() => useFleetUpdateStatus());
+    await act(async () => { await result.current.fetchUpdateStatus(); });
+    await act(async () => { await result.current.triggerNodeUpdate(2); });
+
+    apiFetchMock.mockResolvedValue(okJson({ message: 'ok' }));
+    await act(async () => { await result.current.confirmLocalUpdate(); });
+
+    expect(result.current.localUpdateConfirm).toBeNull();
     expect(apiFetchMock).toHaveBeenCalledWith('/fleet/nodes/2/update', expect.objectContaining({ method: 'POST', localOnly: true }));
     expect(toastSuccess).toHaveBeenCalledWith(expect.stringContaining('Edge'));
   });
 
-  it('triggerNodeUpdate surfaces a server error message via toast', async () => {
+  it('confirming surfaces a server error message via toast', async () => {
     apiFetchMock.mockResolvedValue(okJson({ nodes: STATUSES }));
     const { result } = renderHook(() => useFleetUpdateStatus());
     await act(async () => { await result.current.fetchUpdateStatus(); });
+    await act(async () => { await result.current.triggerNodeUpdate(2); });
 
     apiFetchMock.mockResolvedValue(new Response(JSON.stringify({ error: 'node busy' }), { status: 409 }));
-    await act(async () => { await result.current.triggerNodeUpdate(2); });
+    await act(async () => { await result.current.confirmLocalUpdate(); });
 
     expect(toastError).toHaveBeenCalledWith('node busy');
   });
