@@ -5,18 +5,30 @@ import type { Blueprint, CreateBlueprintInput, UpdateBlueprintInput } from '@/li
 
 let lastEditorOptions: { readOnly?: boolean } | undefined;
 let nextEditValue = 'evil compose';
+const monacoFocus = vi.fn();
 
 vi.mock('@/lib/monacoLoader', () => ({
   Editor: ({
     options,
     onChange,
+    onMount,
   }: {
+    onMount?: (editor: { focus: () => void; getDomNode: () => HTMLElement }) => void;
     options?: { readOnly?: boolean };
     onChange?: (value: string | undefined) => void;
   }) => {
     lastEditorOptions = options;
     return (
-      <div data-testid="monaco-editor">
+      <div
+        data-testid="monaco-editor"
+        ref={(el) => {
+          if (!el || el.querySelector('textarea')) return;
+          const area = document.createElement('textarea');
+          area.setAttribute('data-testid', 'monaco-input');
+          el.appendChild(area);
+          onMount?.({ focus: monacoFocus, getDomNode: () => el });
+        }}
+      >
         <button type="button" data-testid="monaco-edit-trigger" onClick={() => onChange?.(nextEditValue)}>
           edit
         </button>
@@ -322,6 +334,7 @@ describe('BlueprintEditor form feedback', () => {
     expect(screen.getByPlaceholderText('caddy-edge')).toHaveFocus();
     expect(screen.getByText('Pick at least one label')).toBeInTheDocument();
     expect(screen.getByPlaceholderText('caddy-edge')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByPlaceholderText('caddy-edge')).toHaveAttribute('aria-describedby', 'blueprint-name-error');
     fireEvent.change(screen.getByPlaceholderText('caddy-edge'), { target: { value: 'web' } });
     expect(screen.queryByText('Give the Blueprint a name')).toBeNull();
     expect(screen.getByText('Pick at least one label')).toBeInTheDocument();
@@ -391,22 +404,42 @@ describe('BlueprintEditor form feedback', () => {
 
   it('marks the compose and targets groups invalid and described by their errors, then clears them', async () => {
     renderCreate();
+    fireEvent.change(screen.getByPlaceholderText('caddy-edge'), { target: { value: 'web' } });
     nextEditValue = '';
     fireEvent.click(screen.getByTestId('monaco-edit-trigger'));
     fireEvent.click(screen.getByRole('button', { name: 'Review rollout' }));
     const compose = await screen.findByRole('group', { name: 'Compose content' });
+    const input = screen.getByTestId('monaco-input');
+    expect(monacoFocus).toHaveBeenCalled();
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input).toHaveAttribute('aria-describedby', 'blueprint-compose-error');
+    expect(screen.getByLabelText('Name')).toBe(screen.getByPlaceholderText('caddy-edge'));
     const targets = screen.getByRole('group', { name: 'Targets' });
-    expect(compose).toHaveAttribute('aria-invalid', 'true');
     expect(compose).toHaveAttribute('aria-describedby', 'blueprint-compose-error');
     expect(document.getElementById('blueprint-compose-error')).toHaveTextContent('Compose content cannot be empty');
     expect(targets).toHaveAttribute('aria-invalid', 'true');
-    expect(screen.getByPlaceholderText('caddy-edge')).toHaveAttribute('aria-describedby', 'blueprint-name-error');
     nextEditValue = 'services: {}';
     fireEvent.click(screen.getByTestId('monaco-edit-trigger'));
     fireEvent.click(screen.getByRole('button', { name: 'prod' }));
-    expect(compose).toHaveAttribute('aria-invalid', 'false');
+    expect(input).toHaveAttribute('aria-invalid', 'false');
+    expect(input).not.toHaveAttribute('aria-describedby');
     expect(compose).not.toHaveAttribute('aria-describedby');
     expect(targets).toHaveAttribute('aria-invalid', 'false');
+  });
+
+  it('re-words the target error when the target mode changes and flags the group with a destructive border', async () => {
+    renderCreate();
+    fireEvent.click(screen.getByRole('button', { name: 'Review rollout' }));
+    const targets = await screen.findByRole('group', { name: 'Targets' });
+    expect(targets).toHaveClass('border-destructive');
+    expect(targets).toHaveAttribute('aria-describedby', 'blueprint-targets-error');
+    expect(document.getElementById('blueprint-targets-error')).toHaveTextContent('Pick at least one label');
+    fireEvent.click(screen.getByRole('radio', { name: 'Specific nodes' }));
+    expect(document.getElementById('blueprint-targets-error')).toHaveTextContent('Pick at least one node');
+    expect(screen.queryByText('Pick at least one label')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    expect(targets).not.toHaveAttribute('aria-describedby');
+    expect(targets).not.toHaveClass('border-destructive');
   });
 
   it('pins Cancel and the primary action in the modal footer, outside the scrolling body', () => {

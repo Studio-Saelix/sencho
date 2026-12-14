@@ -58,6 +58,8 @@ interface BlueprintEditorProps {
     mode: 'create' | 'edit';
 }
 
+type MonacoInstance = { focus: () => void; getDomNode?: () => HTMLElement | null };
+
 interface FormErrors {
     name?: string;
     compose?: string;
@@ -95,6 +97,7 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
     const nameRef = useRef<HTMLInputElement>(null);
     const composeRef = useRef<HTMLDivElement>(null);
     const targetsRef = useRef<HTMLDivElement>(null);
+    const monacoRef = useRef<MonacoInstance | null>(null);
 
     const [analysis, setAnalysis] = useState<AnalyzerResult | null>(null);
     const [analyzing, setAnalyzing] = useState(false);
@@ -173,9 +176,19 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
         return found;
     }
 
+    function syncComposeA11y(instance: MonacoInstance | null, invalid: boolean) {
+        const input = instance?.getDomNode?.()?.querySelector('textarea');
+        if (!input) return;
+        input.setAttribute('aria-invalid', String(invalid));
+        if (invalid) input.setAttribute('aria-describedby', 'blueprint-compose-error');
+        else input.removeAttribute('aria-describedby');
+    }
+
+    useEffect(() => { syncComposeA11y(monacoRef.current, Boolean(errors.compose)); }, [errors.compose]);
+
     function revealFirstError(found: FormErrors) {
         if (found.name) nameRef.current?.focus();
-        else if (found.compose) { composeRef.current?.scrollIntoView?.({ block: 'center' }); composeRef.current?.querySelector<HTMLElement>('textarea, [tabindex]')?.focus(); }
+        else if (found.compose) { composeRef.current?.scrollIntoView?.({ block: 'center' }); monacoRef.current?.focus(); }
         else targetsRef.current?.scrollIntoView?.({ block: 'center' });
     }
 
@@ -248,8 +261,9 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
         <>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                    <Label className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-icon">Name</Label>
+                    <Label htmlFor="blueprint-name" className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-icon">Name</Label>
                     <Input
+                        id="blueprint-name"
                         ref={nameRef}
                         value={name}
                         onChange={e => { setName(e.target.value); setErrors(prev => ({ ...prev, name: undefined })); }}
@@ -316,7 +330,6 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                     ref={composeRef}
                     role="group"
                     aria-label="Compose content"
-                    aria-invalid={Boolean(errors.compose)}
                     aria-describedby={errors.compose ? 'blueprint-compose-error' : undefined}
                     className={`rounded-lg border overflow-hidden ${errors.compose ? 'border-destructive' : 'border-card-border'}`}
                 >
@@ -325,6 +338,7 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                             height="320px"
                             language="yaml"
                             value={composeContent}
+                            onMount={(instance) => { monacoRef.current = instance; syncComposeA11y(instance, Boolean(errors.compose)); }}
                             onChange={(v) => { if (!gitManaged) { setComposeContent(v ?? ''); setErrors(prev => ({ ...prev, compose: undefined })); } }}
                             options={{
                                 minimap: { enabled: false },
@@ -352,12 +366,18 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                 aria-label="Targets"
                 aria-invalid={Boolean(errors.targets)}
                 aria-describedby={errors.targets ? 'blueprint-targets-error' : undefined}
-                className="space-y-2"
+                className={`space-y-2 ${errors.targets ? 'rounded-lg border border-destructive p-3' : ''}`}
             >
                 <Label className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-icon">Targets</Label>
                 <BlueprintTargets
                     draft={draft}
-                    onDraftChange={(next) => { setDraft(next); if (!isDraftEmpty(next)) setErrors(prev => ({ ...prev, targets: undefined })); }}
+                    onDraftChange={(next) => {
+                        setDraft(next);
+                        setErrors(prev => !prev.targets ? prev : {
+                            ...prev,
+                            targets: isDraftEmpty(next) ? (next.type === 'labels' ? 'Pick at least one label' : 'Pick at least one node') : undefined,
+                        });
+                    }}
                     nodes={nodes}
                     nodeLabels={nodeLabels}
                     staged={staged}
