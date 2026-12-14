@@ -112,6 +112,16 @@ export function SystemSheet({
   const hasToolbar = !!(primaryAction || (secondaryActions && secondaryActions.length > 0) || destructiveAction);
   const hasTabs = !!(tabs && tabs.length > 0);
   const hasFooter = footerContext !== undefined && footerContext !== null;
+  const tabsId = React.useId();
+  const currentTab = hasTabs ? (activeTab ?? tabs[0].id) : undefined;
+  // One tabpanel wraps the body, so every sheet that passes `tabs` gets the full tabs pattern.
+  const panelProps = hasTabs
+    ? {
+        role: 'tabpanel' as const,
+        id: tabPanelId(tabsId),
+        'aria-labelledby': tabId(tabsId, currentTab as string),
+      }
+    : {};
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -144,17 +154,18 @@ export function SystemSheet({
 
         {hasTabs && (
           <TabsBand
+            idBase={tabsId}
             tabs={tabs}
-            activeTab={activeTab ?? tabs[0].id}
+            activeTab={currentTab as string}
             onTabChange={onTabChange}
           />
         )}
 
         {noScroll ? (
-          <div className="flex-1 min-h-0 flex flex-col">{children}</div>
+          <div className="flex-1 min-h-0 flex flex-col" {...panelProps}>{children}</div>
         ) : (
           <ScrollArea className="flex-1" block={constrainBodyWidth}>
-            <div className="px-6 py-5">{children}</div>
+            <div className="px-6 py-5" {...panelProps}>{children}</div>
           </ScrollArea>
         )}
 
@@ -286,23 +297,70 @@ function ToolbarActionButton({ action, variant, className, buttonRef }: {
   );
 }
 
+function tabId(idBase: string, id: string) {
+  return `${idBase}-tab-${id}`;
+}
+
+function tabPanelId(idBase: string) {
+  return `${idBase}-panel`;
+}
+
 interface TabsBandProps {
+  idBase: string;
   tabs: SystemSheetTab[];
   activeTab: string;
   onTabChange?: (id: string) => void;
 }
 
-function TabsBand({ tabs, activeTab, onTabChange }: TabsBandProps) {
+function TabsBand({ idBase, tabs, activeTab, onTabChange }: TabsBandProps) {
+  const tabRefs = React.useRef(new Map<string, HTMLButtonElement>());
+
+  const activate = (id: string) => {
+    onTabChange?.(id);
+    tabRefs.current.get(id)?.focus();
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const last = tabs.length - 1;
+    let next: number;
+    switch (event.key) {
+      case 'ArrowRight':
+        next = index === last ? 0 : index + 1;
+        break;
+      case 'ArrowLeft':
+        next = index === 0 ? last : index - 1;
+        break;
+      case 'Home':
+        next = 0;
+        break;
+      case 'End':
+        next = last;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    activate(tabs[next].id);
+  };
+
   return (
     <div role="tablist" className="bg-popover/95 backdrop-blur-md flex items-stretch gap-0 border-b border-card-border/60 px-4" data-sn-glass="panel">
-      {tabs.map((tab) => {
+      {tabs.map((tab, index) => {
         const isActive = tab.id === activeTab;
         return (
           <button
             key={tab.id}
+            ref={(node) => {
+              if (node) tabRefs.current.set(tab.id, node);
+              else tabRefs.current.delete(tab.id);
+            }}
+            id={tabId(idBase, tab.id)}
             type="button"
             role="tab"
             aria-selected={isActive}
+            aria-controls={tabPanelId(idBase)}
+            tabIndex={isActive ? 0 : -1}
+            onKeyDown={(event) => handleKeyDown(event, index)}
             onClick={() => onTabChange?.(tab.id)}
             className={cn(
               'relative inline-flex items-center gap-1.5 px-3 py-2.5',

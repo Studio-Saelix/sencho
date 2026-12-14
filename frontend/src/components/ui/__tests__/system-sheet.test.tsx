@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, act } from '@testing-library/react';
+import { useState } from 'react';
+import { render, screen, act, fireEvent } from '@testing-library/react';
 import { RefreshCw } from 'lucide-react';
 import { SystemSheet, type SystemSheetAction } from '../system-sheet';
 import { DURATION_BASE_MS } from '@/hooks/useVisualBusy';
@@ -89,5 +90,124 @@ describe('SystemSheet breadcrumb', () => {
     // jsdom has no layout, so the guard is the classes that make the row wrap and reserve the keycap's room.
     expect(nav).toHaveClass('flex-wrap');
     expect(nav).toHaveClass('pr-7');
+  });
+});
+
+const TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'logs', label: 'Logs', count: 3 },
+  { id: 'events', label: 'Events' },
+];
+
+function TabbedSheet({ noScroll = false }: { noScroll?: boolean }) {
+  const [active, setActive] = useState('overview');
+  return (
+    <SystemSheet
+      open
+      onOpenChange={vi.fn()}
+      crumb={['Stack', 'web']}
+      name="web"
+      tabs={TABS}
+      activeTab={active}
+      onTabChange={setActive}
+      noScroll={noScroll}
+    >
+      <p>body for {active}</p>
+    </SystemSheet>
+  );
+}
+
+describe.each([false, true])('SystemSheet tabs semantics (noScroll=%s)', (noScroll) => {
+  it('exposes tablist, tabs and a tabpanel linked by id', () => {
+    render(<TabbedSheet noScroll={noScroll} />);
+    expect(screen.getByRole('tablist')).toBeInTheDocument();
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs).toHaveLength(3);
+    const panel = screen.getByRole('tabpanel');
+    expect(panel.id).toBeTruthy();
+    expect(panel).toHaveTextContent('body for overview');
+    for (const tab of tabs) {
+      expect(tab.id).toBeTruthy();
+      expect(tab).toHaveAttribute('aria-controls', panel.id);
+    }
+    expect(panel).toHaveAttribute('aria-labelledby', screen.getByRole('tab', { name: 'Overview' }).id);
+    expect(new Set(tabs.map((t) => t.id)).size).toBe(3);
+  });
+
+  it('follows the active tab with aria-labelledby and aria-selected', () => {
+    render(<TabbedSheet noScroll={noScroll} />);
+    const logs = screen.getByRole('tab', { name: /Logs/ });
+    fireEvent.click(logs);
+    expect(logs).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', logs.id);
+  });
+
+  it('uses a roving tabindex', () => {
+    render(<TabbedSheet noScroll={noScroll} />);
+    expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('tabindex', '0');
+    expect(screen.getByRole('tab', { name: /Logs/ })).toHaveAttribute('tabindex', '-1');
+    expect(screen.getByRole('tab', { name: 'Events' })).toHaveAttribute('tabindex', '-1');
+    fireEvent.click(screen.getByRole('tab', { name: 'Events' }));
+    expect(screen.getByRole('tab', { name: 'Events' })).toHaveAttribute('tabindex', '0');
+    expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('tabindex', '-1');
+  });
+
+  it('moves with ArrowRight and ArrowLeft, wrapping, and focuses the new tab', () => {
+    render(<TabbedSheet noScroll={noScroll} />);
+    const overview = screen.getByRole('tab', { name: 'Overview' });
+    const logs = screen.getByRole('tab', { name: /Logs/ });
+    const events = screen.getByRole('tab', { name: 'Events' });
+    overview.focus();
+
+    fireEvent.keyDown(overview, { key: 'ArrowRight' });
+    expect(logs).toHaveAttribute('aria-selected', 'true');
+    expect(logs).toHaveFocus();
+
+    fireEvent.keyDown(logs, { key: 'ArrowRight' });
+    expect(events).toHaveFocus();
+
+    fireEvent.keyDown(events, { key: 'ArrowRight' });
+    expect(overview).toHaveAttribute('aria-selected', 'true');
+    expect(overview).toHaveFocus();
+
+    fireEvent.keyDown(overview, { key: 'ArrowLeft' });
+    expect(events).toHaveAttribute('aria-selected', 'true');
+    expect(events).toHaveFocus();
+
+    fireEvent.keyDown(events, { key: 'ArrowLeft' });
+    expect(logs).toHaveFocus();
+  });
+
+  it('jumps to the first and last tab with Home and End', () => {
+    render(<TabbedSheet noScroll={noScroll} />);
+    const overview = screen.getByRole('tab', { name: 'Overview' });
+    const events = screen.getByRole('tab', { name: 'Events' });
+    overview.focus();
+    fireEvent.keyDown(overview, { key: 'End' });
+    expect(events).toHaveAttribute('aria-selected', 'true');
+    expect(events).toHaveFocus();
+    fireEvent.keyDown(events, { key: 'Home' });
+    expect(overview).toHaveAttribute('aria-selected', 'true');
+    expect(overview).toHaveFocus();
+  });
+
+  it('ignores unrelated keys', () => {
+    render(<TabbedSheet noScroll={noScroll} />);
+    const overview = screen.getByRole('tab', { name: 'Overview' });
+    overview.focus();
+    fireEvent.keyDown(overview, { key: 'a' });
+    expect(overview).toHaveAttribute('aria-selected', 'true');
+  });
+});
+
+describe('SystemSheet without tabs', () => {
+  it('renders no tablist or tabpanel', () => {
+    render(
+      <SystemSheet open onOpenChange={vi.fn()} crumb={['Stack', 'web']} name="web">
+        body
+      </SystemSheet>,
+    );
+    expect(screen.queryByRole('tablist')).toBeNull();
+    expect(screen.queryByRole('tabpanel')).toBeNull();
   });
 });
