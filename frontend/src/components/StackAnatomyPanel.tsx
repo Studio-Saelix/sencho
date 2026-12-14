@@ -483,7 +483,9 @@ export default function StackAnatomyPanel({
   const strongBannerShown = (showUpdateBanner && bannerSeverity !== 'ok') || showCheckStatusBanner;
   const updateBannerQuiet = showUpdateBanner && bannerSeverity === 'ok' && (scanBannerShown || updatePreviewErrorShown);
   const previewErrorQuiet = updatePreviewErrorShown && strongBannerShown;
-  const scanBannerQuiet = scanBannerShown && (strongBannerShown || updatePreviewErrorShown);
+  // Not gated on scanBannerShown: that flag arrives from a passive effect, so gating on it
+  // would commit the strip tinted for one frame before it goes plain.
+  const scanBannerQuiet = strongBannerShown || updatePreviewErrorShown;
   const bannerTone = updateBannerQuiet
     ? 'border-muted bg-card/40 text-stat-subtitle'
     : bannerSeverity === 'danger'

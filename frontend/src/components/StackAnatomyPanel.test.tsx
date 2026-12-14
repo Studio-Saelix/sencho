@@ -450,6 +450,29 @@ describe('StackAnatomyPanel update banner', () => {
       expect((await screen.findByText(/Last post-deploy scan failed/)).closest('[data-tone]')).toHaveAttribute('data-tone', 'neutral');
     });
 
+    it('commits a late scan strip plain when the check-unavailable notice is already shown', async () => {
+      let resolveScan!: (r: Response) => void;
+      vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/update-preview')) return refused();
+        if (url.includes('/scan-status')) return new Promise<Response>((resolve) => { resolveScan = resolve; });
+        return jsonRes(null, false);
+      });
+      // A tone that flips warning -> neutral leaves an attribute record holding the old value.
+      const flips: Array<string | null> = [];
+      const seen = new MutationObserver((records) => {
+        for (const r of records) if (r.attributeName === 'data-tone') flips.push(r.oldValue);
+      });
+      seen.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['data-tone'], attributeOldValue: true });
+      render(panel(false));
+      await screen.findByTestId('update-preview-error-banner');
+      await act(async () => { resolveScan(jsonRes(FAILED_SCAN)); await Promise.resolve(); });
+      const strip = (await screen.findByText(/Last post-deploy scan failed/)).closest('[data-tone]');
+      seen.disconnect();
+      expect(strip).toHaveAttribute('data-tone', 'neutral');
+      expect(flips).not.toContain('warning');
+    });
+
     it('lets the check-unavailable notice outrank a green stale update banner', async () => {
       let previewCalls = 0;
       vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
