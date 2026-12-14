@@ -514,6 +514,7 @@ export function EditorView(props: EditorViewProps) {
             notifications={notifications}
             requestedTab={props.requestedAnatomyTab}
             serviceUrlEntry={serviceUrlEntry}
+            onRetryServiceUrls={onRetryServiceUrls}
         />
     );
 

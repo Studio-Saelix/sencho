@@ -58,6 +58,8 @@ interface StackAnatomyPanelProps {
   requestedTab?: 'networking' | 'doctor' | 'dossier' | 'drift';
   /** Shared effective-anatomy read. When passed, this panel does not fetch it again. */
   serviceUrlEntry?: import('@/lib/serviceUrlResolve').ServiceUrlEntry | null;
+  /** Re-reads the service URL list. Shown in the footer when that list failed to load. */
+  onRetryServiceUrls?: () => void;
 }
 
 type UpdatePreview = SharedUpdatePreview;
@@ -97,6 +99,7 @@ export default function StackAnatomyPanel({
   notifications,
   requestedTab,
   serviceUrlEntry,
+  onRetryServiceUrls,
 }: StackAnatomyPanelProps) {
   const anatomy = useMemo(() => parseAnatomy(content), [content]);
   // A host port set through a variable (`${WEB_PORT:-8080}:80`) resolves from
@@ -863,6 +866,15 @@ export default function StackAnatomyPanel({
           <span className="font-mono text-[10px] uppercase tracking-wide text-stat-subtitle">
             {Object.keys(displayPorts).length > 0 ? 'exposed' : 'no ports'}
           </span>
+          {(serviceUrlEntry?.status === 'unavailable' || serviceUrlEntry?.refreshFailed) && onRetryServiceUrls ? (
+            <button
+              type="button"
+              onClick={onRetryServiceUrls}
+              className="ml-auto mr-3 font-mono text-[10px] text-brand hover:underline max-md:min-h-11"
+            >
+              Retry
+            </button>
+          ) : null}
           {primaryHostPort !== null && (
             sharedPortClick ? (
               sharedPortClick.kind === 'link' ? (

@@ -296,6 +296,7 @@ export function MobileStackDetail(props: EditorViewProps) {
                                 envContent={envContent}
                                 selectedEnvFile={selectedEnvFile}
                                 serviceUrlEntry={serviceUrlEntry}
+                                onRetryServiceUrls={onRetryServiceUrls}
                                 gitSourcePending={gitSourcePendingMap[stackName] ?? null}
                                 onEditCompose={openComposeEditor}
                                 onOpenLocation={openAuthoredLocation}
