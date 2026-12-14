@@ -442,6 +442,42 @@ describe('BlueprintEditor form feedback', () => {
     expect(targets).not.toHaveClass('border-destructive');
   });
 
+  it('marks the real Monaco control invalid in both native EditContext and textarea modes, before focusing it', async () => {
+    renderCreate();
+    fireEvent.change(screen.getByPlaceholderText('caddy-edge'), { target: { value: 'web' } });
+    const editor = screen.getByTestId('monaco-editor');
+    const ime = editor.querySelector('textarea') as HTMLElement;
+    ime.setAttribute('aria-hidden', 'true');
+    const textbox = document.createElement('div');
+    textbox.setAttribute('role', 'textbox');
+    editor.appendChild(textbox);
+    let seen: { invalid: string | null; described: string | null; errorShown: boolean } | undefined;
+    monacoFocus.mockImplementationOnce(() => {
+      seen = {
+        invalid: textbox.getAttribute('aria-invalid'),
+        described: textbox.getAttribute('aria-describedby'),
+        errorShown: document.getElementById('blueprint-compose-error') !== null,
+      };
+    });
+    nextEditValue = '';
+    fireEvent.click(screen.getByTestId('monaco-edit-trigger'));
+    fireEvent.click(screen.getByRole('button', { name: 'Review rollout' }));
+    expect(seen).toEqual({ invalid: 'true', described: 'blueprint-compose-error', errorShown: true });
+    expect(ime).not.toHaveAttribute('aria-invalid', 'true');
+    nextEditValue = 'services: {}';
+    fireEvent.click(screen.getByTestId('monaco-edit-trigger'));
+    expect(textbox).toHaveAttribute('aria-invalid', 'false');
+    expect(textbox).not.toHaveAttribute('aria-describedby');
+    // Textarea mode: no role=textbox, the visible textarea carries the state.
+    ime.removeAttribute('aria-hidden');
+    textbox.remove();
+    nextEditValue = '';
+    fireEvent.click(screen.getByTestId('monaco-edit-trigger'));
+    fireEvent.click(screen.getByRole('button', { name: 'Review rollout' }));
+    expect(ime).toHaveAttribute('aria-invalid', 'true');
+    expect(ime).toHaveAttribute('aria-describedby', 'blueprint-compose-error');
+  });
+
   it('pins Cancel and the primary action in the modal footer, outside the scrolling body', () => {
     renderCreate();
     const footer = screen.getByRole('button', { name: 'Cancel' }).closest('[class*="border-t"]');

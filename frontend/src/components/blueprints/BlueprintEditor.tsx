@@ -1,3 +1,4 @@
+import { flushSync } from 'react-dom';
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Save, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -177,18 +178,23 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
     }
 
     function syncComposeA11y(instance: MonacoInstance | null, invalid: boolean) {
-        const input = instance?.getDomNode?.()?.querySelector('textarea');
-        if (!input) return;
-        input.setAttribute('aria-invalid', String(invalid));
-        if (invalid) input.setAttribute('aria-describedby', 'blueprint-compose-error');
-        else input.removeAttribute('aria-describedby');
+        // Monaco's real control is a div[role=textbox] under native EditContext and a
+        // textarea otherwise; its IME textarea is aria-hidden in the first mode.
+        const root = instance?.getDomNode?.();
+        if (!root) return;
+        const controls = root.querySelectorAll<HTMLElement>('[role="textbox"], textarea:not([aria-hidden="true"])');
+        controls.forEach((control) => {
+            control.setAttribute('aria-invalid', String(invalid));
+            if (invalid) control.setAttribute('aria-describedby', 'blueprint-compose-error');
+            else control.removeAttribute('aria-describedby');
+        });
     }
 
     useEffect(() => { syncComposeA11y(monacoRef.current, Boolean(errors.compose)); }, [errors.compose]);
 
     function revealFirstError(found: FormErrors) {
         if (found.name) nameRef.current?.focus();
-        else if (found.compose) { composeRef.current?.scrollIntoView?.({ block: 'center' }); monacoRef.current?.focus(); }
+        else if (found.compose) { composeRef.current?.scrollIntoView?.({ block: 'center' }); syncComposeA11y(monacoRef.current, true); monacoRef.current?.focus(); }
         else targetsRef.current?.scrollIntoView?.({ block: 'center' });
     }
 
@@ -199,7 +205,8 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
 
     async function handleSubmit(which: 'draft' | 'primary') {
         const found = validate();
-        setErrors(found);
+        // Commit the error text before focus moves, so it is announced on entry.
+        flushSync(() => setErrors(found));
         if (Object.keys(found).length > 0) { revealFirstError(found); return; }
         const fields = {
             name: name.trim(),
