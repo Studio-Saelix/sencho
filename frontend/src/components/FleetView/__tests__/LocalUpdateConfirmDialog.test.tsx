@@ -131,4 +131,22 @@ describe('LocalUpdateConfirmDialog', () => {
     expect(screen.getByText(/will not rewrite the configured image reference/i)).toBeInTheDocument();
     expect(screen.getByText(/The node will restart/i)).toBeInTheDocument();
   });
+
+  it('names the remote node and target version in the remote update confirm', () => {
+    render(
+      <LocalUpdateConfirmDialog
+        open
+        onOpenChange={vi.fn()}
+        onConfirm={vi.fn()}
+        nodeType="remote"
+        nodeName="Edge"
+        targetVersion="1.1.0"
+      />,
+    );
+    expect(screen.getByText('REMOTE · UPDATE')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Update node' })).toBeInTheDocument();
+    expect(screen.getByText('Edge')).toBeInTheDocument();
+    expect(screen.getByText(/Pulls Sencho .*1\.1\.0/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Update & restart/ })).toBeInTheDocument();
+  });
 });

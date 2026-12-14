@@ -4,7 +4,6 @@ import { toast } from '@/components/ui/toast-store';
 import { isValidVersion } from '@/lib/version';
 import { PINNED_UPDATE_BLOCKED_FALLBACK, type NodeUpdateStatus } from '../types';
 import { useComposeReapplyAction } from './useComposeReapplyAction';
-import { fetchEndpointProviderOption } from './useEndpointProviderOption';
 import type { UpdateConfirmChoice } from '../LocalUpdateConfirmDialog';
 
 /** POST body for an update trigger: forward the target release when it is a
@@ -163,22 +162,10 @@ export function useFleetUpdateStatus() {
             setLocalUpdateConfirm(nodeId);
             return;
         }
-        // A remote update stays one click unless the node has a Docker endpoint
-        // it could recreate with it; then the confirm offers that choice.
-        const endpoint = await fetchEndpointProviderOption(nodeId);
-        if (endpoint?.state === 'available') {
-            setLocalUpdateConfirm(nodeId);
-            return;
-        }
-
-        await postRemoteAction(
-            nodeId,
-            `/fleet/nodes/${nodeId}/update`,
-            updateRequestInit(status),
-            `Update initiated on ${status?.name ?? 'node'}.`,
-            'Failed to trigger update.',
-        );
-    }, [postRemoteAction]);
+        // A remote update restarts another machine, so it opens the same
+        // confirmation as a local one; the confirm handler dispatches it.
+        setLocalUpdateConfirm(nodeId);
+    }, []);
 
     /** Confirms the update dialog: the local node restarts in place, a remote node is dispatched. */
     const confirmLocalUpdate = useCallback(async (choice?: UpdateConfirmChoice) => {

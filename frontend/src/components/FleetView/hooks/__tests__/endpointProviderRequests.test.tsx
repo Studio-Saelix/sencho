@@ -40,7 +40,7 @@ describe('remote update with a Docker endpoint', () => {
     return hook;
   }
 
-  it('opens the confirm instead of posting when the node offers its Docker endpoint', async () => {
+  it('opens the confirm with the Docker endpoint choice when the node offers one', async () => {
     route({ state: 'available', service: 'socket-proxy', containerName: 'c' });
     const { result } = await loaded();
     await act(async () => { await result.current.triggerNodeUpdate(2); });
@@ -52,23 +52,14 @@ describe('remote update with a Docker endpoint', () => {
     expect(result.current.reconnecting).toBe(false);
   });
 
-  it('keeps the one-click update when the node has no Docker endpoint to recreate', async () => {
+  it('still confirms a remote update when the node has no Docker endpoint to recreate', async () => {
     route({ state: 'none' });
     const { result } = await loaded();
     await act(async () => { await result.current.triggerNodeUpdate(2); });
-    expect(result.current.localUpdateConfirm).toBeNull();
+    expect(result.current.localUpdateConfirm).toBe(2);
+    expect(posts('/fleet/nodes/2/update')).toEqual([]);
+    await act(async () => { await result.current.confirmLocalUpdate({ replaceEndpointProvider: false, endpointProviderOnly: false }); });
     expect(JSON.parse(posts('/fleet/nodes/2/update')[0].body!)).toEqual({ targetVersion: '1.1.0' });
-  });
-
-  it('falls back to the one-click update when the option check fails', async () => {
-    apiFetchMock.mockImplementation(async (path: string) => {
-      if (path === '/fleet/update-status') return json({ nodes: STATUSES });
-      if (path.endsWith('/endpoint-provider')) throw new Error('network down');
-      return json({ message: 'ok' }, 202);
-    });
-    const { result } = await loaded();
-    await act(async () => { await result.current.triggerNodeUpdate(2); });
-    expect(posts('/fleet/nodes/2/update')).toHaveLength(1);
   });
 
   it('sends the flag for a confirmed local update', async () => {

@@ -126,7 +126,7 @@ export function LocalUpdateConfirmDialog({
     } else if (isRemoteUpdate) {
         body = (
             <p className="text-sm text-stat-subtitle">
-                Pulls Sencho {versionLabel} on this node and restarts it. Fleet tracks reconnection.
+                Pulls Sencho {versionLabel} on <span className="text-stat-value">{nodeLabel}</span> and restarts it. Fleet tracks reconnection.
             </p>
         );
     } else if (isDevUpdate) {

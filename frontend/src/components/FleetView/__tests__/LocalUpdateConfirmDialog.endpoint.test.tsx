@@ -186,6 +186,6 @@ describe('LocalUpdateConfirmDialog Docker endpoint option', () => {
     render(<LocalUpdateConfirmDialog open nodeType="remote" nodeId={2} targetVersion="0.99.0" onOpenChange={vi.fn()} onConfirm={vi.fn()} />);
     expect(screen.getByText('REMOTE · UPDATE')).toBeInTheDocument();
     expect(screen.getByText('Update node')).toBeInTheDocument();
-    expect(screen.getByText(/on this node and restarts it/)).toBeInTheDocument();
+    expect(screen.getByText(/Pulls Sencho/).textContent).toContain('the node and restarts it');
   });
 });
