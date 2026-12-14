@@ -482,7 +482,15 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
     await recheck();
   };
 
-  const meta = report ? STATUS_META[report.status] : null;
+  // A compose file that could not be rendered is reported as `drifted` with a
+  // parse error and no findings. The comparison never ran, so the Answer says that
+  // instead of claiming the runtime differs.
+  const parseFailed = Boolean(report?.parseError);
+  const meta = report
+    ? parseFailed
+      ? { ...STATUS_META.drifted, label: 'cannot compare', line: report.parseError as string }
+      : STATUS_META[report.status]
+    : null;
   const StatusIcon = meta?.icon;
   // Only render the temporal card when the payload actually carries it. A report
   // proxied from an older node without the ledger layer omits it; showing "no deploy
@@ -499,9 +507,6 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
   const revision = report?.gitopsRevision ?? null;
   const gitopsLive = revision && revision.targetMode !== 'not_applicable' ? revision : null;
   const gitopsDrift = gitopsLive?.drift ?? [];
-  // The GitOps status owns the view's one toned Answer whenever it has a stage to
-  // report, so the compose-vs-runtime block then reads as a quiet row instead.
-  const gitopsAnswers = revision !== null && buildGitOpsStatus(revision, null) !== null;
   // A target can name a node this client has no record of, so fall back to the
   // id rather than rendering an empty cell.
   const nodeLabel = (id: number) => nodes.find(n => n.id === id)?.name ?? `node ${id}`;
@@ -538,6 +543,12 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
     reportIsCurrent ? portfolioIdFor(revision, nodeId) : null,
     reportIsCurrent && revision && revision.targetMode !== 'not_applicable' ? revision.applicationId : null,
   );
+  // The row the GitOps status renders with. The ownership decision below uses the
+  // same row, so the block that is tinted is the one that decided to be.
+  const gitopsRow = posture.kind === 'row' ? posture.row : null;
+  // The GitOps status owns the view's one toned Answer whenever it renders one, so
+  // the compose-vs-runtime block then reads as a quiet row instead.
+  const gitopsAnswers = revision !== null && buildGitOpsStatus(revision, gitopsRow) !== null;
   // Per-target evidence quality, keyed by the node the target runs on, so each
   // target card can carry the freshness the portfolio computed for it. Only
   // current targets: a tombstoned target's history is not current state, and
@@ -609,7 +620,23 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
                   </span>
                 )}
               </div>
-              <div className="mt-1 font-mono text-[11px] leading-relaxed text-foreground/80">{meta.line}</div>
+              <div
+                data-testid={parseFailed ? 'drift-parse-error' : undefined}
+                className="mt-1 font-mono text-[11px] leading-relaxed text-foreground/80"
+              >
+                {meta.line}
+              </div>
+              {parseFailed && onEditCompose && canEdit && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="mt-1 h-7 px-2 text-xs max-md:min-h-11"
+                  data-testid="drift-verb-open-editor"
+                  onClick={onEditCompose}
+                >
+                  Open stack editor
+                </Button>
+              )}
               {temporal && TemporalIcon && (
                 <div
                   data-testid="drift-temporal"
@@ -630,7 +657,7 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
             <GitOpsStatus
               heading="gitops"
               revision={revision}
-              row={posture.kind === 'row' ? posture.row : null}
+              row={gitopsRow}
               nodeName={nodeLabel}
               extraMarker={posture.kind === 'unreadable' ? 'posture unreadable' : undefined}
               targetExtra={t => <TargetEvidence nodeId={t.nodeId} evidence={targetEvidence.get(t.nodeId)} unknown={unknownEvidence(t.nodeId)} />}
@@ -651,12 +678,6 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
                 ))}
               </div>
             </section>
-          )}
-
-          {report.parseError && (
-            <div data-testid="drift-parse-error" className="rounded-lg border border-muted bg-card/40 px-3 py-2 font-mono text-[11px] text-destructive">
-              {report.parseError}
-            </div>
           )}
 
           {activeFindings.length > 0 && (

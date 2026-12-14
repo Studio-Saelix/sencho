@@ -887,8 +887,7 @@ describe('DriftPanel single toned Answer', () => {
     async status => {
       mockDriftReads(report({
         status,
-        parseError: status === 'unreachable' ? 'bad yaml' : undefined,
-        temporal: temporalCases[1],
+                temporal: temporalCases[1],
         findings: status === 'drifted' ? [{ kind: 'service-missing', service: 'db', detail: 'Service "db" is declared in compose but is not running.' }] : [],
       }));
       render(<DriftPanel stackName="web" />);
@@ -940,5 +939,36 @@ describe('DriftPanel single toned Answer', () => {
     const status = await screen.findByTestId('drift-status');
     expect(status).toHaveAttribute('data-tone', 'answer');
     expect(tonedBlocks()).toEqual([status]);
+  });
+
+  it('a compose render failure (drifted + parseError, no findings) is the Answer and offers the editor', async () => {
+    const onEditCompose = vi.fn();
+    mockDriftReads(report({
+      status: 'drifted',
+      parseError: 'Could not parse compose file: services.web.image must be a string',
+      temporal: temporalCases[1],
+    }));
+    render(<DriftPanel stackName="web" onEditCompose={onEditCompose} />);
+    const answer = await screen.findByTestId('drift-status');
+    expect(answer).toHaveTextContent('cannot compare');
+    expect(within(answer).getByTestId('drift-parse-error')).toHaveTextContent(/Could not parse compose file/);
+    expect(screen.queryByText(/Runtime differs from the compose file/i)).not.toBeInTheDocument();
+    expect(tonedBlocks()).toEqual([answer]);
+    fireEvent.click(screen.getByTestId('drift-verb-open-editor'));
+    expect(onEditCompose).toHaveBeenCalled();
+  });
+
+  it('a stage-less revision with a portfolio row leaves the posture Answer as the only toned block', async () => {
+    mockDriftReads(
+      report({
+        status: 'drifted',
+        gitopsRevision: liveRevision({ targets: [], facets: facets({ source: { status: 'not_applicable' } }) }),
+      }),
+      { portfolio: { application: portfolioRow() } },
+    );
+    render(<DriftPanel stackName="web" />);
+    const gitops = await screen.findByTestId('gitops-posture');
+    expect(screen.getByTestId('drift-status')).toHaveAttribute('data-tone', 'quiet');
+    expect(tonedBlocks()).toEqual([gitops]);
   });
 });
