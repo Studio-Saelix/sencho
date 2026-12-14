@@ -10,7 +10,8 @@ describe('Checkbox touch target', () => {
         expect(cls).toContain('w-4');
         expect(cls).toContain('relative');
         expect(cls).toContain('max-md:after:absolute');
-        expect(cls).toContain('max-md:after:-inset-3.5');
+        // Inset is measured from the padding box inside the 1px border: 16 - 2 + 2*15 = 44px.
+        expect(cls).toContain('max-md:after:-inset-[15px]');
     });
 
     it('still toggles on click', () => {
