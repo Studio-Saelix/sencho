@@ -17,6 +17,7 @@ import { buildStorageSummary, type StorageSummary } from '@/lib/storageSummary';
 import { computeDocDrift, type DocDriftFinding } from '@/lib/docDrift';
 import { RollbackReadinessSection } from './RollbackReadinessSection';
 import { useNodes } from '@/context/NodeContext';
+import { Textarea } from '@/components/ui/textarea';
 
 interface StackDossierPanelProps {
   stackName: string;
@@ -49,7 +50,7 @@ const TEXTAREA_FIELDS: Array<{ key: keyof StackDossierFields; label: string; pla
 const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
 const MONO_FACT_CLASS = 'font-mono text-[11px]';
 const TEXTAREA_CLASS =
-  'w-full rounded-md border border-glass-border bg-input px-3 py-2 text-[12px] shadow-sm transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 resize-y';
+  'min-h-0 text-[12px] md:text-[12px] resize-y';
 const ACTION_CLASS =
   'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40 disabled:hover:text-stat-subtitle';
 
@@ -364,7 +365,7 @@ export default function StackDossierPanel({ stackName, anatomy, canEdit }: Stack
           {TEXTAREA_FIELDS.map(({ key, label, placeholder, rows, max }) => (
             <label key={key} className="flex flex-col gap-1">
               <span className={LABEL_CLASS}>{label}</span>
-              <textarea
+              <Textarea
                 data-testid={`dossier-field-${key}`}
                 value={fields[key]}
                 onChange={e => setField(key, e.target.value)}

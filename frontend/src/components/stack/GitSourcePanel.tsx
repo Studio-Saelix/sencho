@@ -30,6 +30,7 @@ import { BusyButton } from '@/components/ui/busy-button';
 import { GitProviderHooksCard } from './GitProviderHooksCard';
 import { SOURCE_STATE_LOOKUP, absentFault, liveSourceFacet, type LiveSourceFacet } from '@/lib/gitopsState';
 import { GITOPS_SOURCE_CONTROLLER_CAPABILITY } from '@/lib/capabilities';
+import { Textarea } from '@/components/ui/textarea';
 import type {
   GitOpsAvailableAction,
   GitOpsRevisionCarrier,
@@ -1273,12 +1274,12 @@ export function GitSourcePanel({
         <label className="mt-3 block text-sm font-medium text-stat-value" htmlFor="git-suspend-reason">
           Reason (optional)
         </label>
-        <textarea
+        <Textarea
           id="git-suspend-reason"
           value={suspendReason}
           onChange={(event) => setSuspendReason(event.target.value)}
           rows={3}
-          className="mt-1 w-full rounded-md border border-card-border bg-card px-3 py-2 font-mono text-sm text-stat-value"
+          className="mt-1 font-mono"
         />
       </ConfirmModal>
 

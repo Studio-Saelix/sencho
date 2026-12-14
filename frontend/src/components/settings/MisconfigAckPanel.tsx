@@ -12,6 +12,7 @@ import { apiFetch } from '@/lib/api';
 import { FleetTabHeading } from '@/components/fleet/FleetEmptyState';
 import type { MisconfigAcknowledgement } from '@/types/security';
 import { useAuth } from '@/context/AuthContext';
+import { Textarea } from '@/components/ui/textarea';
 
 const RULE_RE = /^[A-Z0-9][A-Z0-9_-]{0,199}$/i;
 const PAGE_SIZE = 8;
@@ -315,9 +316,8 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
           </div>
           <div className="space-y-2">
             <Label htmlFor="ack-reason">Reason</Label>
-            <textarea
+            <Textarea
               id="ack-reason"
-              className="flex min-h-[72px] w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
               placeholder="Why is this misconfiguration safe to accept?"
               value={form.reason}
               onChange={(e) => setForm({ ...form, reason: e.target.value })}

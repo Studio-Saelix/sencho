@@ -11,10 +11,11 @@ import { StatusPath, type StatusPathStage } from '@/components/ui/status-path';
 import { apiFetch } from '@/lib/api';
 import type { StatusTone } from '@/lib/statusTone';
 import { toast } from '@/components/ui/toast-store';
+import { Textarea } from '@/components/ui/textarea';
 
 const PHONE_TARGET_CLASS = 'max-md:min-h-11';
 const BRAND_CTA_CLASS = 'bg-brand text-brand-foreground shadow-btn-glow hover:bg-brand/90';
-const TEXTAREA_CLASS = 'flex min-h-[88px] w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50';
+const TEXTAREA_CLASS = 'min-h-[88px] font-mono';
 const DEFAULT_WINDOW_MINUTES = 3;
 const WINDOW_OPTIONS = [
     { value: '2', label: '2 min' },
@@ -509,7 +510,7 @@ export function PilotAssistedMigrationDialog({
                         </label>
                         <div className="space-y-2">
                             <Label htmlFor="pilot-migration-attestation">What you checked</Label>
-                            <textarea
+                            <Textarea
                                 id="pilot-migration-attestation"
                                 className={TEXTAREA_CLASS}
                                 value={attestation}

@@ -23,6 +23,7 @@ import {
   triageJustificationLabel,
 } from '@/lib/triage';
 import { useAuth } from '@/context/AuthContext';
+import { Textarea } from '@/components/ui/textarea';
 
 const CVE_ID_RE = /^(CVE-\d{4}-\d{4,}|GHSA-[\w-]{14,})$/;
 const PAGE_SIZE = 8;
@@ -447,9 +448,8 @@ export function SuppressionsPanel({ isReplica }: SuppressionsPanelProps) {
           )}
           <div className="space-y-2">
             <Label htmlFor="s-reason">Reason</Label>
-            <textarea
+            <Textarea
               id="s-reason"
-              className="flex min-h-[72px] w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
               placeholder="Why is this CVE safe to accept?"
               value={form.reason}
               onChange={(e) => setForm({ ...form, reason: e.target.value })}

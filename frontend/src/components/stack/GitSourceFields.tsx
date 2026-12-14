@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
+import { Textarea } from '@/components/ui/textarea';
 import { GitComposeFilePicker, type GitBrowseResult } from './GitComposeFilePicker';
 
 interface HostKeyRotationWarning {
@@ -394,12 +395,12 @@ export function GitSourceFields({
                     </span>
                   )}
                 </div>
-                <textarea
+                <Textarea
                   placeholder={hasStoredDeployKey ? 'Private key stored (paste to replace)' : 'Paste PEM private key'}
                   value={deployKey}
                   onChange={(e) => onDeployKeyChange(e.target.value)}
                   disabled={disabled}
-                  className="w-full min-h-[88px] rounded-md border border-glass-border bg-transparent px-3 py-2 font-mono text-xs"
+                  className="min-h-[88px] font-mono text-xs md:text-xs"
                 />
                 <p className="text-[11px] text-stat-subtitle">
                   Deploy keys are encrypted at rest. Host keys are verified strictly; fetch the fingerprint before saving a new SSH URL.
@@ -411,13 +412,13 @@ export function GitSourceFields({
           {isHttpsRepo && (
             <div className="space-y-2">
               <Label htmlFor="git-source-ca-bundle">Custom CA certificate (optional)</Label>
-              <textarea
+              <Textarea
                 id="git-source-ca-bundle"
                 placeholder={hasStoredCaBundle ? 'CA bundle stored (paste to replace)' : 'Paste PEM certificate(s) for a private CA'}
                 value={caBundle}
                 onChange={(e) => onCaBundleChange(e.target.value)}
                 disabled={disabled}
-                className="w-full min-h-[72px] rounded-md border border-glass-border bg-transparent px-3 py-2 font-mono text-xs"
+                className="font-mono text-xs md:text-xs"
               />
               <p className="text-[11px] text-stat-subtitle">
                 By default Sencho trusts the system certificate store. Add a custom CA when your git server uses a private certificate authority. The bundle is encrypted at rest and never returned from the API.

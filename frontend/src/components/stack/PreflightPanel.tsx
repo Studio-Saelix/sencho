@@ -24,6 +24,7 @@ import { isPreflightNoteFinding } from '@/lib/preflightNotes';
 import { coverageGapLine, type AssuranceCoverage } from '@/lib/coverageGaps';
 import { SourceLocationLink } from '@/components/ui/source-location-link';
 import type { AuthoredLocation } from '@/lib/authoredLocation';
+import { Textarea } from '@/components/ui/textarea';
 
 type PreflightSeverity = 'blocker' | 'high' | 'warning' | 'info';
 type PreflightStatus = 'never-run' | 'pass' | 'unrenderable' | PreflightSeverity;
@@ -713,9 +714,9 @@ export default function PreflightPanel({
           )}
           <div className="space-y-2">
             <Label htmlFor="preflight-ack-reason" className={MODAL_FIELD_LABEL}>Note (optional)</Label>
-            <textarea
+            <Textarea
               id="preflight-ack-reason"
-              className="flex min-h-[72px] w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+              className="font-mono"
               placeholder="Why is this finding acceptable for this stack?"
               value={ackReason}
               onChange={(e) => setAckReason(e.target.value)}
