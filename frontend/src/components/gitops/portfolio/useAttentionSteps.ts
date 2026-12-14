@@ -5,7 +5,9 @@ import { useNodes } from '@/context/NodeContext';
 import { GITOPS_SOURCE_CONTROLLER_CAPABILITY } from '@/lib/capabilities';
 import { attentionLabel } from '@/lib/gitopsPortfolio';
 import type { GitOpsAttentionReason, GitOpsPortfolioRow } from '@/types/gitopsPortfolio';
-import { attentionNextStep, type AttentionStep, type SourceControl } from './portfolioNavigation';
+import { useIsMobile } from '@/hooks/use-is-mobile';
+import { useWorkplaceCapabilities } from './useWorkplaceCapabilities';
+import { attentionNextStep, openPortfolioApplication, type AttentionStep, type SourceControl } from './portfolioNavigation';
 
 /** Failures read as louder than waiting decisions, so the first reason shown is the one to look at first. */
 export function byUrgency(a: GitOpsAttentionReason, b: GitOpsAttentionReason): number {
@@ -49,6 +51,10 @@ function useSourceControl(): (row: GitOpsPortfolioRow) => SourceControl {
  */
 export function useAttentionSteps() {
   const controlFor = useSourceControl();
+  const { canOpenFleet } = useWorkplaceCapabilities();
+  const isMobile = useIsMobile();
+  // A phone has no Blueprint sheet to open, so its rows keep the read-only application view.
+  const openOptions = { canOpenBlueprint: canOpenFleet && !isMobile };
   const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(new Set());
 
   const setPending = useCallback((rowId: string, pending: boolean) => setPendingIds(current => {
@@ -67,7 +73,9 @@ export function useAttentionSteps() {
   };
 
   const stepFor = (row: GitOpsPortfolioRow, reason: GitOpsAttentionReason): AttentionStep =>
-    attentionNextStep(reason, row, controlFor(row));
+    attentionNextStep(reason, row, controlFor(row), openOptions);
 
-  return { stepFor, run, isPending: (rowId: string) => pendingIds.has(rowId) };
+  const open = (row: GitOpsPortfolioRow) => openPortfolioApplication(row, openOptions);
+
+  return { stepFor, run, open, isPending: (rowId: string) => pendingIds.has(rowId) };
 }

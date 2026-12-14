@@ -127,6 +127,18 @@ function stage(
 export type GitOpsOmissions = Partial<Record<GitOpsStageId, readonly string[]>>;
 
 /**
+ * What an Inline Blueprint never says. It is applied rather than rolled out, so
+ * its rollout always reads "not executable" and it has no GitOps runtime to speak
+ * of; those two say nothing true about it, while a paused rollout or a failed
+ * runtime still show. Every surface that reads an Inline Blueprint (its sheet and
+ * its portfolio row) omits the same two.
+ */
+export const INLINE_BLUEPRINT_OMIT: GitOpsOmissions = {
+  rollout: ['rollout_not_executable'],
+  runtime: ['never_applied'],
+};
+
+/**
  * The stages that apply to this revision, in reading order. Empty on the absent arm.
  * `omit` lists, per stage, statuses the calling surface judges say nothing true
  * about its object, such as the Blueprint sheet leaving out "rollout not

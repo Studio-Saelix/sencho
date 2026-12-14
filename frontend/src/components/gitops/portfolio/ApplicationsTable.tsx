@@ -15,6 +15,7 @@ import {
 import { attentionLabel, countCurrentTargets, hasKnownPosture, PORTFOLIO_EMPTY_COPY, POSTURE_TONE_CLASS } from '@/lib/gitopsPortfolio';
 import { cn, formatRelativeTime } from '@/lib/utils';
 import type { GitOpsPortfolioRow } from '@/types/gitopsPortfolio';
+import { INLINE_BLUEPRINT_OMIT } from '@/lib/gitopsStatus';
 import { openPortfolioApplication, portfolioRowActions } from './portfolioNavigation';
 
 /** Health facet words, which predate the gitopsState vocabulary and have no lookup there. */
@@ -56,6 +57,18 @@ function FacetChip({ status, lookup }: { status: string; lookup?: Partial<Record
 }
 
 /**
+ * A row's rollout or runtime status as its cell reads it. An Inline Blueprint
+ * omits the two statuses that say nothing true about it (see
+ * INLINE_BLUEPRINT_OMIT), the same as its Blueprint sheet does, so the cell shows
+ * the empty mark instead.
+ */
+function facetStatus(row: GitOpsPortfolioRow, stage: 'rollout' | 'runtime'): string {
+  const status = stage === 'rollout' ? row.rolloutStatus : row.runtimeStatus;
+  const omitted = row.targetMode === 'inline_blueprint' && INLINE_BLUEPRINT_OMIT[stage]?.includes(status);
+  return omitted ? 'not_applicable' : status;
+}
+
+/**
  * The portfolio application list, built on the same table shell as the
  * Security tabs: a beveled card holding a ScrollArea with the shared Table
  * primitives, tracked-mono header cells, hover-tinted rows, and the pagination
@@ -86,7 +99,7 @@ export function ApplicationsTable({
   pageLoaded: number;
   onDrillDown?: (row: GitOpsPortfolioRow) => void;
 }) {
-  const open = (row: GitOpsPortfolioRow) => (onDrillDown ? onDrillDown(row) : openPortfolioApplication(row));
+  const open = (row: GitOpsPortfolioRow) => (onDrillDown ? onDrillDown(row) : openPortfolioApplication(row, { canOpenBlueprint: canOpenFleet }));
 
   return (
     <section aria-label="GitOps applications" className="flex min-h-0 flex-1 flex-col">
@@ -231,8 +244,8 @@ function ApplicationRow({ row, onOpen, canOpenFleet }: { row: GitOpsPortfolioRow
       </TableCell>
 
       <TableCell className="align-top"><FacetChip status={row.sourceStatus} lookup={SOURCE_STATE_LOOKUP} /></TableCell>
-      <TableCell className="align-top"><FacetChip status={row.rolloutStatus} lookup={ROLLOUT_STATE_LOOKUP} /></TableCell>
-      <TableCell className="align-top"><FacetChip status={row.runtimeStatus} lookup={RUNTIME_STATE_LOOKUP} /></TableCell>
+      <TableCell className="align-top"><FacetChip status={facetStatus(row, 'rollout')} lookup={ROLLOUT_STATE_LOOKUP} /></TableCell>
+      <TableCell className="align-top"><FacetChip status={facetStatus(row, 'runtime')} lookup={RUNTIME_STATE_LOOKUP} /></TableCell>
       <TableCell className="align-top"><FacetChip status={row.healthStatus} lookup={HEALTH_STATE} /></TableCell>
 
       <TableCell className="align-top">

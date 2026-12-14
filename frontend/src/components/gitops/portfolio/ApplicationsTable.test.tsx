@@ -118,3 +118,30 @@ describe('ApplicationsTable attention', () => {
     expect(screen.queryByRole('img')).toBeNull();
   });
 });
+
+describe('ApplicationsTable Inline Blueprint rows', () => {
+  function cells(row: ReturnType<typeof portfolioRow>) {
+    render(
+      <ApplicationsTable rows={[row]} nextCursor={null} onPrevPage={() => {}} onNextPage={() => {}} pageLoaded={1} portfolioEmpty={false} onDrillDown={() => {}} />,
+    );
+    return within(screen.getAllByRole('row')[1]);
+  }
+
+  it('omits the two statuses that say nothing true about an Inline Blueprint', () => {
+    const row = cells(portfolioRow({ targetMode: 'inline_blueprint', rolloutStatus: 'rollout_not_executable', runtimeStatus: 'never_applied' }));
+    expect(row.queryByText('rollout not executable')).toBeNull();
+    expect(row.queryByText('never applied')).toBeNull();
+  });
+
+  it('still shows an Inline Blueprint rollout or runtime that does say something', () => {
+    const row = cells(portfolioRow({ targetMode: 'inline_blueprint', rolloutStatus: 'rollout_paused', runtimeStatus: 'deploying' }));
+    expect(row.getByText(ROLLOUT_STATE.rollout_paused.label)).toBeInTheDocument();
+    expect(row.getByText(RUNTIME_STATE.deploying.label)).toBeInTheDocument();
+  });
+
+  it('keeps both statuses on a Git-managed Blueprint row', () => {
+    const row = cells(portfolioRow({ targetMode: 'blueprint', rolloutStatus: 'rollout_not_executable', runtimeStatus: 'never_applied' }));
+    expect(row.getByText('rollout not executable')).toBeInTheDocument();
+    expect(row.getByText('never applied')).toBeInTheDocument();
+  });
+});

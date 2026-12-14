@@ -4,7 +4,7 @@
  * read-only copy, and a failed read says so.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { apiFetch } from '@/lib/api';
 import { GITOPS_BLUEPRINT_EVENT, GITOPS_GIT_SOURCE_EVENT, type GitOpsBlueprintRequest, type GitOpsGitSourceTarget } from '../portfolio/portfolioNavigation';
 import { blueprintDetailResponse, detailResponse } from './applicationFixtures';
@@ -61,7 +61,7 @@ describe('GitOpsApplicationSheet', () => {
     expect(screen.queryByTestId('gitops-application-detail')).toBeNull();
   });
 
-  it('opens a Blueprint application\'s Blueprint in place and hands the sheet over to it', async () => {
+  it('opens a Blueprint application\'s Blueprint in place instead of showing a second copy of it', async () => {
     grants.fleet = true;
     const seen: GitOpsBlueprintRequest[] = [];
     const onRequest = (e: Event) => {
@@ -74,11 +74,27 @@ describe('GitOpsApplicationSheet', () => {
     mockFetch.mockResolvedValue(ok(blueprintDetailResponse()));
 
     render(<GitOpsApplicationSheet id="bp:3" />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Open Blueprint' }));
 
-    expect(seen.map(r => r.intent)).toEqual([{ kind: 'open', blueprintId: 3 }]);
-    // The Blueprint's own sheet replaces this one, as a Direct application's Git source does.
+    await waitFor(() => expect(seen.map(r => r.intent)).toEqual([{ kind: 'open', blueprintId: 3 }]));
     await waitFor(() => expect(window.location.search).toBe(''));
+    expect(screen.queryByTestId('gitops-application-detail')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open Blueprint' })).toBeNull();
+    window.removeEventListener(GITOPS_BLUEPRINT_EVENT, onRequest);
+  });
+
+  it('keeps the application sheet for a session that cannot open the Blueprint', async () => {
+    grants.fleet = false;
+    const seen: GitOpsBlueprintRequest[] = [];
+    const onRequest = (e: Event) => { seen.push((e as CustomEvent<GitOpsBlueprintRequest>).detail); };
+    window.addEventListener(GITOPS_BLUEPRINT_EVENT, onRequest);
+    window.history.replaceState({}, '', '/nodes/local/gitops?application=bp%3A3');
+    mockFetch.mockResolvedValue(ok(blueprintDetailResponse()));
+
+    render(<GitOpsApplicationSheet id="bp:3" />);
+
+    expect(await screen.findByTestId('gitops-application-detail')).toBeInTheDocument();
+    expect(seen).toEqual([]);
+    expect(window.location.search).toBe('?application=bp%3A3');
     window.removeEventListener(GITOPS_BLUEPRINT_EVENT, onRequest);
   });
 });

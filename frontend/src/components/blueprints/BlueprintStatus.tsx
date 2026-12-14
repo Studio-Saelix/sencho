@@ -3,17 +3,9 @@ import { StatusPath } from '@/components/ui/status-path';
 import { GitOpsStatus } from '@/components/gitops/GitOpsStatus';
 import type { BlueprintSummary } from '@/lib/blueprintsApi';
 import { buildBlueprintStatus, type BlueprintVerb } from '@/lib/blueprintStatus';
-import { buildGitOpsStatus, type GitOpsOmissions } from '@/lib/gitopsStatus';
+import { buildGitOpsStatus, INLINE_BLUEPRINT_OMIT } from '@/lib/gitopsStatus';
 import { UNRECOGNIZED_STATE_LABEL } from '@/lib/gitopsState';
 import { toneRank } from '@/lib/statusTone';
-
-// A Blueprint that is applied rather than rolled out always reports its rollout as
-// "not executable" and has no GitOps runtime to speak of; those two say nothing true
-// about it, while a paused rollout or a failed runtime still show.
-const INLINE_OMIT: GitOpsOmissions = {
-    rollout: ['rollout_not_executable'],
-    runtime: ['never_applied'],
-};
 
 /**
  * Handlers for the verbs this session may run. A verb without one is not offered,
@@ -64,7 +56,7 @@ export function BlueprintStatus({ summary, nodeName, handlers, busy }: {
         deployments: summary.deployments,
         nodeName,
     });
-    const gitops = buildGitOpsStatus(summary.gitopsRevision, null, undefined, INLINE_OMIT);
+    const gitops = buildGitOpsStatus(summary.gitopsRevision, null, undefined, INLINE_BLUEPRINT_OMIT);
     // A neutral "placement bound" is not an answer; a warning or worse is.
     const gitopsBlocks = gitops !== null && toneRank(gitops.answer.tone) >= toneRank('warning');
     const gitopsLouder = gitopsBlocks && toneRank(gitops.answer.tone) > toneRank(model.answer.tone);
@@ -72,7 +64,7 @@ export function BlueprintStatus({ summary, nodeName, handlers, busy }: {
         // The deployments' own problem keeps a place in the marker, since its verb is not on offer here.
         const deploymentsNote = toneRank(model.answer.tone) >= toneRank('warning') ? `deployments ${model.answer.title}` : undefined;
         return (
-            <GitOpsStatus revision={summary.gitopsRevision} omit={INLINE_OMIT} includeTargets={false} extraMarker={deploymentsNote} />
+            <GitOpsStatus revision={summary.gitopsRevision} omit={INLINE_BLUEPRINT_OMIT} includeTargets={false} extraMarker={deploymentsNote} />
         );
     }
 

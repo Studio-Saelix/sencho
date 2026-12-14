@@ -194,7 +194,7 @@ describe('GitOpsWorkplaceView', () => {
     expect(peekBlueprintIntent()).toBeNull();
   });
 
-  it('hands a Blueprint application sheet over to the Blueprint sheet, in place', async () => {
+  it('opens a Blueprint row on the Blueprint sheet directly, never the application sheet', async () => {
     session.allowed = true;
     session.fleet = true;
     window.history.replaceState({ senchoIdx: 0 }, '', '/nodes/local/gitops');
@@ -204,10 +204,11 @@ describe('GitOpsWorkplaceView', () => {
     render(<GitOpsWorkplaceView />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'shop' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Open Blueprint' }));
 
     expect(await screen.findByTestId('blueprint-detail')).toHaveTextContent('3');
-    await waitFor(() => expect(screen.queryByTestId('gitops-application-detail')).toBeNull());
+    expect(screen.queryByTestId('gitops-application-sheet')).toBeNull();
+    expect(screen.queryByTestId('gitops-application-detail')).toBeNull();
+    expect(window.location.search).toBe('');
     expect(peekBlueprintIntent()).toBeNull();
   });
 });

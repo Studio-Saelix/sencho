@@ -57,6 +57,8 @@ export default function GitOpsApplicationDetail({ detail, actions }: {
   const { application: row, projection } = detail;
   const live = projection.targetMode === 'not_applicable' ? null : projection;
   const faults = absentFault(projection);
+  const inline = row.targetMode === 'inline_blueprint';
+  const shows = (value: string | null) => !inline || value !== null;
   const nodeNames = new Map(row.targets.map(t => [t.nodeId, t.nodeName]));
   const nodeName = (id: number) => nodeNames.get(id) ?? (row.nodeId === id ? row.nodeName : null) ?? `node ${id}`;
 
@@ -69,21 +71,22 @@ export default function GitOpsApplicationDetail({ detail, actions }: {
             {row.targetMode === 'direct'
               ? <IdentityRow term="Node">{row.nodeId === null ? 'none' : nodeName(row.nodeId)}</IdentityRow>
               : <IdentityRow term="Blueprint">{row.blueprintId === null ? 'none' : `#${row.blueprintId}`}</IdentityRow>}
-            {row.repository ? (
+            {row.repository && (
               <>
                 <IdentityRow term="Repository">
                   <span title={row.repository.configuredRepoUrl}>{row.repository.host}{row.repository.pathname}</span>
                 </IdentityRow>
                 <IdentityRow term="Ref">{row.repository.configuredRef}</IdentityRow>
               </>
-            ) : (
-              <IdentityRow term="Repository">none</IdentityRow>
             )}
-            <IdentityRow term="Desired commit"><ShortId value={row.desiredCommitSha} length={7} /></IdentityRow>
-            <IdentityRow term="Fetched commit"><ShortId value={row.fetchedCommitSha} length={7} /></IdentityRow>
-            <IdentityRow term="Candidate generation"><ShortId value={row.candidateGenerationId} /></IdentityRow>
-            <IdentityRow term="Accepted generation"><ShortId value={row.acceptedGenerationId} /></IdentityRow>
-            {live && live.targetMode !== 'direct' && (
+            {/* An Inline Blueprint has no Git source, so a field that is empty
+                for it does not apply and is left out rather than read as none. */}
+            {!row.repository && !inline && <IdentityRow term="Repository">none</IdentityRow>}
+            {shows(row.desiredCommitSha) && <IdentityRow term="Desired commit"><ShortId value={row.desiredCommitSha} length={7} /></IdentityRow>}
+            {shows(row.fetchedCommitSha) && <IdentityRow term="Fetched commit"><ShortId value={row.fetchedCommitSha} length={7} /></IdentityRow>}
+            {shows(row.candidateGenerationId) && <IdentityRow term="Candidate generation"><ShortId value={row.candidateGenerationId} /></IdentityRow>}
+            {shows(row.acceptedGenerationId) && <IdentityRow term="Accepted generation"><ShortId value={row.acceptedGenerationId} /></IdentityRow>}
+            {live && live.targetMode !== 'direct' && shows(live.rolloutGenerationId) && (
               <IdentityRow term="Rollout generation"><ShortId value={live.rolloutGenerationId} /></IdentityRow>
             )}
           </dl>

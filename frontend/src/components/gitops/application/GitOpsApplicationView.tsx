@@ -4,8 +4,6 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
-import { useIsMobile } from '@/hooks/use-is-mobile';
-import { useWorkplaceCapabilities } from '../portfolio/useWorkplaceCapabilities';
 import { closeGitOpsApplication, owningSurfaceHandoff } from '../portfolio/portfolioNavigation';
 import GitOpsApplicationDetail from './GitOpsApplicationDetail';
 import { ApplicationLoadError } from './ApplicationLoadError';
@@ -16,8 +14,8 @@ import { useGitOpsApplication } from './useGitOpsApplication';
  * One GitOps application as a page of the phone screen (the desktop workplace
  * opens GitOpsApplicationSheet over its list instead). On a phone it is read-only:
  * BlueprintOperations renders nothing there, and the only outbound action is the
- * hand-off to the surface that owns operator decisions for this application (the
- * stack's Git panel, or the Blueprint deployments tab), because review is the part
+ * hand-off to the stack's Git source for a Direct application (a Blueprint
+ * sheet is not offered on a phone), because review is the part
  * of the operate loop the phone supports and acting stays on the owning surfaces.
  */
 export function GitOpsApplicationView({ id, className, headerActions }: {
@@ -28,9 +26,7 @@ export function GitOpsApplicationView({ id, className, headerActions }: {
 }) {
   const { data, loading, error, staleSince, refreshing, refresh } = useGitOpsApplication(id);
   const row = data?.application ?? null;
-  const { canOpenFleet } = useWorkplaceCapabilities();
-  const isMobile = useIsMobile();
-  const handoff = row ? owningSurfaceHandoff(row, { canOpenBlueprint: canOpenFleet && !isMobile }) : null;
+  const handoff = row ? owningSurfaceHandoff(row) : null;
   return (
     <div data-testid="gitops-application-view" className={cn('flex h-full min-h-0 flex-col overflow-hidden p-6', className)}>
       <div className="mb-4 flex flex-wrap items-center gap-3">

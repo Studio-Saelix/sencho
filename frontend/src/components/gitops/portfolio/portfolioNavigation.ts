@@ -3,10 +3,13 @@
  *
  * Opening an application never leaves the workplace. A Direct application is
  * its Git source, so its sheet opens in place over the list (the host listens
- * for GITOPS_GIT_SOURCE_EVENT); any other application opens its own sheet, keyed
- * by the `application` query parameter of the GitOps path, a parameter the view
- * owns (see VIEW_OWNED_QUERY in useUrlSync), so it is a shareable link and Back
- * returns to the list. A step that resolves a source problem runs right there
+ * for GITOPS_GIT_SOURCE_EVENT), and a hub-level Blueprint application is its
+ * Blueprint, so that sheet opens in place the same way (GITOPS_BLUEPRINT_EVENT).
+ * Only an application with no sheet of its own to open (a node-scoped Blueprint
+ * application, or a session that cannot open Fleet) opens the application
+ * sheet, keyed by the `application` query parameter of the GitOps path, a
+ * parameter the view owns (see VIEW_OWNED_QUERY in useUrlSync), so it is a
+ * shareable link and Back returns to the list. A step that resolves a source problem runs right there
  * when the server offers it, and only otherwise opens a surface.
  */
 import { openBlueprintIntent, type BlueprintIntent } from '@/lib/blueprintIntent';
@@ -144,6 +147,11 @@ export function openBlueprintInPlace(intent: BlueprintIntent): void {
   if (!request.handled) openBlueprintIntent(intent);
 }
 
+/** Whether a row is a hub-level Blueprint application, whose Blueprint sheet can open in its place. */
+export function hasBlueprintSheet(row: GitOpsPortfolioRow): row is GitOpsPortfolioRow & { blueprintId: number } {
+  return row.targetMode !== 'direct' && row.nodeId === null && row.blueprintId !== null;
+}
+
 /** Open the Blueprint-backed application's own Blueprint detail, in place when the workplace can host it. */
 function openBlueprint(row: GitOpsPortfolioRow): void {
   if (row.blueprintId === null) return;
@@ -156,25 +164,14 @@ export interface OwningSurfaceHandoff {
 }
 
 /**
- * The owning surface for an application, by target mode, or null when the
- * row carries no identity that surface could open, or the caller cannot
- * reach it (opening a Blueprint needs the fleet read grant and is not offered
- * on a phone).
+ * The owning surface for a Direct application, or null when the row carries no
+ * stack identity that surface could open. A Blueprint application has no hand-off
+ * here: where its Blueprint sheet can open, the row opens that sheet directly (see
+ * `hasBlueprintSheet`), so no second view of it is left to hand off from.
  */
-export function owningSurfaceHandoff(row: GitOpsPortfolioRow, opts: { canOpenBlueprint: boolean }): OwningSurfaceHandoff | null {
-  switch (row.targetMode) {
-    case 'direct':
-      if (row.nodeId === null || row.stackName === null) return null;
-      return { label: 'Open Git source', open: () => openGitSourceInPlace(row) };
-    case 'blueprint':
-    case 'inline_blueprint':
-      if (row.nodeId !== null || row.blueprintId === null || !opts.canOpenBlueprint) return null;
-      return { label: 'Open Blueprint', open: () => openBlueprint(row) };
-    default: {
-      const unhandled: never = row.targetMode;
-      return unhandled;
-    }
-  }
+export function owningSurfaceHandoff(row: GitOpsPortfolioRow): OwningSurfaceHandoff | null {
+  if (row.targetMode !== 'direct' || row.nodeId === null || row.stackName === null) return null;
+  return { label: 'Open Git source', open: () => openGitSourceInPlace(row) };
 }
 
 /** Carries a stack scope to a workplace that is already mounted. */
@@ -248,11 +245,11 @@ export function portfolioRowActions(row: GitOpsPortfolioRow, opts: { canOpenFlee
     // A Direct application and its Git source are one object, so there is one way in.
     actions.push({ label: 'Open Git source', run: () => openGitSourceInPlace(row) });
     actions.push({ label: 'Open stack', run: () => openDirectStack(row) });
+  } else if (hasBlueprintSheet(row) && opts.canOpenFleet) {
+    // Likewise a hub-level Blueprint application is its Blueprint.
+    actions.push({ label: 'Open Blueprint', run: () => openBlueprint(row) });
   } else {
     actions.push({ label: 'Open application', run: () => openPortfolioApplication(row) });
-  }
-  if (row.targetMode !== 'direct' && row.nodeId === null && row.blueprintId !== null && opts.canOpenFleet) {
-    actions.push({ label: 'Open Blueprint', run: () => openBlueprint(row) });
   }
   return actions;
 }
@@ -321,14 +318,19 @@ export interface AttentionStep {
  * place when the server offers it and the session may; its waiting update opens
  * the Git source sheet, which pulls straight into the diff when the session may
  * edit the stack; a runtime failure goes to the stack, where the logs are. A
- * Blueprint decision opens the application sheet, whose authority actions own
- * permission and confirmation, and any other Direct reason opens that
+ * Blueprint decision opens the Blueprint sheet, whose authority actions own
+ * permission and confirmation (or the application sheet when that cannot open), and any other Direct reason opens that
  * application's Git source sheet. A retry, resume or review the server or the
  * session does not offer falls back to opening the Git source, so those verbs
  * never promise something that would be refused.
  */
-export function attentionNextStep(reason: GitOpsAttentionReason, row: GitOpsPortfolioRow, control?: SourceControl): AttentionStep {
-  const open = (label: string): AttentionStep => ({ label, run: () => openPortfolioApplication(row) });
+export function attentionNextStep(
+  reason: GitOpsAttentionReason,
+  row: GitOpsPortfolioRow,
+  control?: SourceControl,
+  opts: PortfolioOpenOptions = {},
+): AttentionStep {
+  const open = (label: string): AttentionStep => ({ label, run: () => openPortfolioApplication(row, opts) });
   if (!hasGitSourceSheet(row)) {
     const remoteBlueprint = row.targetMode !== 'direct' && row.nodeId !== null;
     if (DECISION_REASONS.has(reason)) return open(remoteBlueprint ? 'Inspect' : 'Review');
@@ -356,14 +358,25 @@ export function attentionNextStep(reason: GitOpsAttentionReason, row: GitOpsPort
   return open(DECISION_REASONS.has(reason) ? 'Review' : 'Open');
 }
 
+export interface PortfolioOpenOptions {
+  /** The session may open a Blueprint's sheet in place (Fleet read, and not a phone). */
+  canOpenBlueprint?: boolean;
+}
+
 /**
- * The drill-down for one row. A Direct application is its Git source, so it
- * opens that sheet in place; any other application opens its own sheet, keyed
- * by the row's portfolio id in the address.
+ * The drill-down for one row. A Direct application is its Git source, and a
+ * hub-level Blueprint application is its Blueprint, so each opens that sheet in
+ * place over the list. Anything else (a node-scoped Blueprint application, or a
+ * session that cannot open Blueprints) opens the application sheet, keyed by the
+ * row's portfolio id in the address.
  */
-export function openPortfolioApplication(row: GitOpsPortfolioRow): void {
+export function openPortfolioApplication(row: GitOpsPortfolioRow, opts: PortfolioOpenOptions = {}): void {
   if (hasGitSourceSheet(row)) {
     openGitSourceInPlace(row);
+    return;
+  }
+  if (opts.canOpenBlueprint && hasBlueprintSheet(row)) {
+    openBlueprint(row);
     return;
   }
   openGitOpsApplication(row.id);
