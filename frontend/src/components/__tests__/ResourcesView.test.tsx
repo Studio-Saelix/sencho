@@ -1369,6 +1369,36 @@ describe('ResourcesView', () => {
     expect(screen.queryByText('No external containers')).toBeNull();
   });
 
+  it('says scan results are unavailable, with its own Retry, when only the scan summaries failed', async () => {
+    let summaryCalls = 0;
+    mockedFetch.mockImplementation((url: string) => {
+      if (url === '/system/resources') {
+        return Promise.resolve(jsonResponse({ images: [image('app:1')], volumes: [], networks: [] }));
+      }
+      if (url === '/security/image-summaries') {
+        summaryCalls += 1;
+        return Promise.resolve(summaryCalls === 1
+          ? jsonResponse({ error: 'down' }, { ok: false, status: 500 })
+          : jsonResponse({}));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const user = userEvent.setup();
+    render(<ResourcesView />);
+
+    expect(await screen.findByText('app:1')).toBeInTheDocument();
+    const notice = await screen.findByRole('status');
+    expect(notice).toHaveTextContent('Scan results could not be loaded');
+    // The images stay; only the scan slice is reported.
+    expect(screen.queryByText('Could not load images.')).toBeNull();
+
+    await user.click(within(notice).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(summaryCalls).toBe(2));
+    await waitFor(() => expect(screen.queryByText(/Scan results could not be loaded/)).toBeNull());
+    expect(screen.getByText('app:1')).toBeInTheDocument();
+  });
+
   it('settles the external tab when the inventory batch rejects as a whole', async () => {
     // apiFetch throws on a 401, which rejects the batch before any per-slice
     // branch runs: the external tab must not keep its skeleton.

@@ -774,6 +774,12 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
     const orphansFailureReason = reasonFor(
         orphansRegion.data === null && orphansRegion.status === 'failed' ? remoteReadFailureOf(orphansRegion.error) : null,
     );
+    // A failed scan-summary read is its own state: the images still render, but
+    // the missing severity badges must not read as "nothing scanned".
+    const scanSummariesUnavailable = scanSummariesRegion.data === null && scanSummariesRegion.status === 'failed';
+    const scanSummariesFailureReason = reasonFor(
+        scanSummariesUnavailable ? remoteReadFailureOf(scanSummariesRegion.error) : null,
+    );
     // The usage figures settle from the same sibling read; a usage answer of its
     // own, success or failure, takes precedence.
     const usage: UsageLoad = usageLoad.status === 'ready' || (usageLoad.status === 'error' && usageLoad.failure)
@@ -983,9 +989,28 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                                 </Button>
                             )}
                         </div>
+                        {scanSummariesUnavailable && !inventoryUnavailable && !inventoryLoading && (
+                            <div
+                                role="status"
+                                className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md border border-card-border bg-card px-3 py-2 text-xs text-muted-foreground"
+                            >
+                                <span className="min-w-0 break-words">
+                                    Scan results could not be loaded, so severity badges are hidden.
+                                    {scanSummariesFailureReason ? ` ${scanSummariesFailureReason}` : ''}
+                                </span>
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 text-stat-title max-md:min-h-11"
+                                    onClick={() => void scanSummariesRegion.refresh()}
+                                >
+                                    Retry
+                                </Button>
+                            </div>
+                        )}
                         <div className="rounded-lg border border-card-border border-t-card-border-top bg-card shadow-card-bevel overflow-hidden">
                         {inventoryUnavailable && isMobile ? (
-                            <LoadErrorBlock noun="images" reason={inventoryFailureReason} onRetry={retryPage} />
+                            <LoadErrorBlock noun="images"reason={inventoryFailureReason} onRetry={retryPage} />
                         ) : (
                         <ScrollArea className="h-[62vh] max-md:h-auto">
                         <Table>
