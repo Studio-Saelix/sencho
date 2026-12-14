@@ -389,6 +389,34 @@ describe('BlueprintEditor form feedback', () => {
     expect(screen.queryByText('Compose content cannot be empty')).toBeNull();
   });
 
+  it('marks the compose and targets groups invalid and described by their errors, then clears them', async () => {
+    renderCreate();
+    nextEditValue = '';
+    fireEvent.click(screen.getByTestId('monaco-edit-trigger'));
+    fireEvent.click(screen.getByRole('button', { name: 'Review rollout' }));
+    const compose = await screen.findByRole('group', { name: 'Compose content' });
+    const targets = screen.getByRole('group', { name: 'Targets' });
+    expect(compose).toHaveAttribute('aria-invalid', 'true');
+    expect(compose).toHaveAttribute('aria-describedby', 'blueprint-compose-error');
+    expect(document.getElementById('blueprint-compose-error')).toHaveTextContent('Compose content cannot be empty');
+    expect(targets).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByPlaceholderText('caddy-edge')).toHaveAttribute('aria-describedby', 'blueprint-name-error');
+    nextEditValue = 'services: {}';
+    fireEvent.click(screen.getByTestId('monaco-edit-trigger'));
+    fireEvent.click(screen.getByRole('button', { name: 'prod' }));
+    expect(compose).toHaveAttribute('aria-invalid', 'false');
+    expect(compose).not.toHaveAttribute('aria-describedby');
+    expect(targets).toHaveAttribute('aria-invalid', 'false');
+  });
+
+  it('pins Cancel and the primary action in the modal footer, outside the scrolling body', () => {
+    renderCreate();
+    const footer = screen.getByRole('button', { name: 'Cancel' }).closest('[class*="border-t"]');
+    expect(footer).not.toBeNull();
+    expect(footer).toContainElement(screen.getByRole('button', { name: 'Review rollout' }));
+    expect(footer).not.toContainElement(screen.getByTestId('monaco-editor'));
+  });
+
   it('clears the target error as soon as a label is chosen', async () => {
     renderCreate();
     fireEvent.change(screen.getByPlaceholderText('caddy-edge'), { target: { value: 'web' } });

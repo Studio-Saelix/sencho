@@ -175,7 +175,7 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
 
     function revealFirstError(found: FormErrors) {
         if (found.name) nameRef.current?.focus();
-        else if (found.compose) composeRef.current?.scrollIntoView?.({ block: 'center' });
+        else if (found.compose) { composeRef.current?.scrollIntoView?.({ block: 'center' }); composeRef.current?.querySelector<HTMLElement>('textarea, [tabindex]')?.focus(); }
         else targetsRef.current?.scrollIntoView?.({ block: 'center' });
     }
 
@@ -255,10 +255,11 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                         onChange={e => { setName(e.target.value); setErrors(prev => ({ ...prev, name: undefined })); }}
                         placeholder="caddy-edge"
                         className={`font-mono ${errors.name ? 'border-destructive' : ''}`}
-                        aria-invalid={errors.name ? true : undefined}
+                        aria-invalid={Boolean(errors.name)}
+                        aria-describedby={errors.name ? 'blueprint-name-error' : undefined}
                         disabled={mode === 'edit'}
                     />
-                    {errors.name && <p role="alert" className="text-[11px] text-destructive">{errors.name}</p>}
+                    {errors.name && <p id="blueprint-name-error" role="alert" className="text-[11px] text-destructive">{errors.name}</p>}
                     {mode === 'edit' && (
                         <p className="text-[10px] text-muted-foreground">Name is fixed once a blueprint exists.</p>
                     )}
@@ -311,7 +312,14 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                     </div>
                 )}
                 <BlueprintClassificationBanner analysis={analysis} />
-                <div ref={composeRef} className="rounded-lg border border-card-border overflow-hidden">
+                <div
+                    ref={composeRef}
+                    role="group"
+                    aria-label="Compose content"
+                    aria-invalid={Boolean(errors.compose)}
+                    aria-describedby={errors.compose ? 'blueprint-compose-error' : undefined}
+                    className={`rounded-lg border overflow-hidden ${errors.compose ? 'border-destructive' : 'border-card-border'}`}
+                >
                     <Suspense fallback={<Skeleton className="h-[320px] w-full" />}>
                         <Editor
                             height="320px"
@@ -329,7 +337,7 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                         />
                     </Suspense>
                 </div>
-                {errors.compose && <p role="alert" className="text-[11px] text-destructive">{errors.compose}</p>}
+                {errors.compose && <p id="blueprint-compose-error" role="alert" className="text-[11px] text-destructive">{errors.compose}</p>}
                 {isStatefulMulti && (
                     <p className="flex items-start gap-2 text-xs leading-relaxed text-stat-subtitle">
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" strokeWidth={1.5} />
@@ -338,7 +346,14 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                 )}
             </div>
 
-            <div ref={targetsRef} className="space-y-2">
+            <div
+                ref={targetsRef}
+                role="group"
+                aria-label="Targets"
+                aria-invalid={Boolean(errors.targets)}
+                aria-describedby={errors.targets ? 'blueprint-targets-error' : undefined}
+                className="space-y-2"
+            >
                 <Label className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-icon">Targets</Label>
                 <BlueprintTargets
                     draft={draft}
@@ -349,7 +364,7 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                     onStagedChange={setStaged}
                     canLabelNode={(id) => can('node:manage', 'node', String(id))}
                 />
-                {errors.targets && <p role="alert" className="text-[11px] text-destructive">{errors.targets}</p>}
+                {errors.targets && <p id="blueprint-targets-error" role="alert" className="text-[11px] text-destructive">{errors.targets}</p>}
             </div>
 
             <div className="space-y-2">
