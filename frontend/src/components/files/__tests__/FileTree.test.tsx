@@ -191,6 +191,8 @@ describe('FileTree', () => {
     expect(screen.queryByText('README.md')).not.toBeInTheDocument();
     expect(screen.queryByText('config.yaml')).not.toBeInTheDocument();
 
+    // The clear button keeps a 44px touch target on phones only.
+    expect(screen.getByLabelText(/clear filter/i)).toHaveClass('max-md:min-h-11', 'max-md:min-w-11');
     // Clear button restores the full listing.
     await user.click(screen.getByLabelText(/clear filter/i));
     expect(screen.getByText('README.md')).toBeInTheDocument();

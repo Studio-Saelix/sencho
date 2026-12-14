@@ -540,7 +540,7 @@ export function FileTree({
           <button
             type="button"
             onClick={() => setFilter('')}
-            className="absolute right-3.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            className="absolute right-3.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground max-md:right-0 max-md:grid max-md:min-h-11 max-md:min-w-11 max-md:place-items-center"
             aria-label="Clear filter"
           >
             <X className="w-3 h-3" strokeWidth={1.5} />
