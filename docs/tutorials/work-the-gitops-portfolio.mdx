@@ -85,6 +85,10 @@ Your queue will differ. The steps work the same way on whatever it lists.
   <Step title="Open an application">
     Select the `storefront` row. A Blueprint application is its Blueprint, so the row opens the Blueprint's own sheet over the portfolio, with its deployments, its GitOps status, and the same decisions and rollout controls. A Direct row opens its stack's Git Source sheet instead.
 
+    <Frame caption="storefront's Blueprint sheet lists one deployment per node, under its GitOps status.">
+      <img src="/images/tutorials/work-the-gitops-portfolio/blueprint-sheet.png" alt="The storefront Blueprint sheet with a GitOps status block reading Needs attention, a next authority step row offering Pull source and Review and approve placement, and a deployments table listing Local, edge-01, and edge-02 as Active." />
+    </Frame>
+
     Read the deployments, not only the headline. Each node reports its own state, so one unhealthy node is never averaged away. Close the sheet with Esc or the close button, and the list returns with its filters and scroll position.
   </Step>
   <Step title="Narrow the list">
