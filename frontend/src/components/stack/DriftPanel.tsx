@@ -63,41 +63,49 @@ const ACTION_CLASS =
 const ACTION_BUTTON_CLASS = cn(ACTION_CLASS, 'h-auto rounded-none p-0 font-normal hover:bg-transparent [&_svg]:size-3');
 const CARD_CLASS = 'rounded-lg border px-3 py-2.5';
 
-const STATUS_META: Record<StackDriftStatus, { label: string; icon: LucideIcon; tone: string; line: string }> = {
+const STATUS_META: Record<StackDriftStatus, { label: string; icon: LucideIcon; tone: string; word: string; line: string }> = {
   'in-sync': {
     label: 'in sync',
     icon: Check,
     tone: 'border-success/40 bg-success/[0.06] text-success',
+    word: 'text-success',
     line: 'Runtime matches the compose file.',
   },
   drifted: {
     label: 'drifted',
     icon: TriangleAlert,
     tone: 'border-warning/40 bg-warning/[0.06] text-warning',
+    word: 'text-warning',
     line: 'Runtime differs from the compose file.',
   },
   'missing-runtime': {
     label: 'not running',
     icon: CircleSlash,
     tone: 'border-muted bg-card/40 text-stat-subtitle',
+    word: 'text-stat-subtitle',
     line: 'Defined on disk but no containers are running.',
   },
   unreachable: {
     label: 'unreachable',
     icon: WifiOff,
     tone: 'border-destructive/40 bg-destructive/[0.06] text-destructive',
+    word: 'text-destructive',
     line: 'Docker is unreachable, so drift cannot be assessed.',
   },
 };
 
-/** The temporal overlay: how the on-disk compose compares to the last deploy baseline. */
-function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIcon; tone: string; line: string; key: string } {
+/**
+ * The temporal overlay: how the on-disk compose compares to the last deploy baseline.
+ * It is a quiet line inside the compose-vs-runtime block, never a toned block of
+ * its own, so it only colours its word.
+ */
+function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIcon; word: string; line: string; key: string } {
   if (!temporal.hasBaseline) {
     return {
       key: 'no-baseline',
       label: 'no deploy baseline',
       icon: FileQuestion,
-      tone: 'border-muted bg-card/40 text-stat-subtitle',
+      word: 'text-stat-subtitle',
       line: 'Deploy through Sencho to start tracking changes since deploy.',
     };
   }
@@ -106,7 +114,7 @@ function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIco
       key: 'source-changed',
       label: 'source changed',
       icon: FileClock,
-      tone: 'border-warning/40 bg-warning/[0.06] text-warning',
+      word: 'text-warning',
       line: temporal.renderedChanged
         ? 'The compose model changed since the last deploy.'
         : 'The compose file changed since the last deploy (formatting only).',
@@ -116,7 +124,7 @@ function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIco
     key: 'matches',
     label: 'matches last deploy',
     icon: FileCheck2,
-    tone: 'border-success/40 bg-success/[0.06] text-success',
+    word: 'text-success',
     line: 'The compose source is unchanged since the last deploy.',
   };
 }
@@ -491,6 +499,9 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
   const revision = report?.gitopsRevision ?? null;
   const gitopsLive = revision && revision.targetMode !== 'not_applicable' ? revision : null;
   const gitopsDrift = gitopsLive?.drift ?? [];
+  // The GitOps status owns the view's one toned Answer whenever it has a stage to
+  // report, so the compose-vs-runtime block then reads as a quiet row instead.
+  const gitopsAnswers = revision !== null && buildGitOpsStatus(revision, null) !== null;
   // A target can name a node this client has no record of, so fall back to the
   // id rather than rendering an empty cell.
   const nodeLabel = (id: number) => nodes.find(n => n.id === id)?.name ?? `node ${id}`;
@@ -575,8 +586,15 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
       ) : (
         <>
           {meta && StatusIcon && (
-            <div data-testid="drift-status" data-status={report.status} ref={driftStatusRef} tabIndex={-1} className={cn(CARD_CLASS, meta.tone)}>
-              <div className="flex items-center gap-2">
+            <div
+              data-testid="drift-status"
+              data-status={report.status}
+              data-tone={gitopsAnswers ? 'quiet' : 'answer'}
+              ref={driftStatusRef}
+              tabIndex={-1}
+              className={cn(CARD_CLASS, gitopsAnswers ? 'border-muted bg-card/40' : meta.tone)}
+            >
+              <div className={cn('flex items-center gap-2', gitopsAnswers && meta.word)}>
                 <StatusIcon className="h-4 w-4 shrink-0" strokeWidth={1.5} />
                 <span className="font-mono text-[11px] uppercase tracking-wide">{meta.label}</span>
                 {activeFindings.length > 0 && (
@@ -592,16 +610,19 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
                 )}
               </div>
               <div className="mt-1 font-mono text-[11px] leading-relaxed text-foreground/80">{meta.line}</div>
-            </div>
-          )}
-
-          {temporal && TemporalIcon && (
-            <div data-testid="drift-temporal" data-temporal={temporal.key} className={cn(CARD_CLASS, temporal.tone)}>
-              <div className="flex items-center gap-2">
-                <TemporalIcon className="h-4 w-4 shrink-0" strokeWidth={1.5} />
-                <span className="font-mono text-[11px] uppercase tracking-wide">{temporal.label}</span>
-              </div>
-              <div className="mt-1 font-mono text-[11px] leading-relaxed text-foreground/80">{temporal.line}</div>
+              {temporal && TemporalIcon && (
+                <div
+                  data-testid="drift-temporal"
+                  data-temporal={temporal.key}
+                  className="mt-2 flex items-start gap-2 border-t border-muted pt-2 font-mono text-[11px] leading-relaxed"
+                >
+                  <TemporalIcon className={cn('mt-px h-3.5 w-3.5 shrink-0', temporal.word)} strokeWidth={1.5} />
+                  <span>
+                    <span className={cn('uppercase tracking-wide', temporal.word)}>{temporal.label}</span>
+                    <span className="text-foreground/80"> · {temporal.line}</span>
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -633,7 +654,7 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
           )}
 
           {report.parseError && (
-            <div className="rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 font-mono text-[11px] text-destructive">
+            <div data-testid="drift-parse-error" className="rounded-lg border border-muted bg-card/40 px-3 py-2 font-mono text-[11px] text-destructive">
               {report.parseError}
             </div>
           )}
