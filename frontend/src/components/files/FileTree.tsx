@@ -526,7 +526,7 @@ export function FileTree({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="relative px-2 py-1.5 border-b border-glass-border shrink-0">
+      <div className="relative px-2 py-1.5 max-md:py-2.5 border-b border-glass-border shrink-0">
         <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
         <Input
           type="text"

@@ -193,6 +193,8 @@ describe('FileTree', () => {
 
     // The clear button keeps a 44px touch target on phones only.
     expect(screen.getByLabelText(/clear filter/i)).toHaveClass('max-md:min-h-11', 'max-md:min-w-11');
+    // The filter row is padded on phones so neighbours cannot paint over the 44px button.
+    expect(screen.getByLabelText(/filter files/i).parentElement).toHaveClass('max-md:py-2.5');
     // Clear button restores the full listing.
     await user.click(screen.getByLabelText(/clear filter/i));
     expect(screen.getByText('README.md')).toBeInTheDocument();
