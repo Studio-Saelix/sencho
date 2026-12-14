@@ -1,6 +1,7 @@
 import { forwardRef, type ReactNode } from 'react';
 import { Button, type ButtonProps } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { SETTINGS_PRIMARY_CLASS } from './settingsActionStyles';
 
 interface SettingsActionsProps {
     children: ReactNode;
@@ -39,11 +40,7 @@ export const SettingsPrimaryButton = forwardRef<HTMLButtonElement, ButtonProps>(
             ref={ref}
             size={size ?? 'sm'}
             {...props}
-            className={cn(
-                'bg-brand text-brand-foreground shadow-btn-glow hover:bg-brand/90',
-                'font-mono uppercase tracking-[0.18em] text-[10px] leading-3',
-                className,
-            )}
+            className={cn(SETTINGS_PRIMARY_CLASS, className)}
         />
     ),
 );

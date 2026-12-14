@@ -871,6 +871,61 @@ describe('StackAnatomyPanel update banner', () => {
 });
 
 describe('StackAnatomyPanel exposed footer', () => {
+  describe('service URL list retry', () => {
+    const PORTS = 'services:\n  web:\n    image: x\n    ports:\n      - "8989:8989"\n';
+    const entry = (over: Partial<import('@/lib/serviceUrlResolve').ServiceUrlEntry>) => ({
+      status: 'unavailable' as const,
+      nodeId: 1,
+      stackName: 'web',
+      serviceUrls: {},
+      serviceUrlEdit: {},
+      serviceUrlClear: {},
+      ports: {},
+      renderable: false,
+      ...over,
+    });
+    function renderRetry(e: import('@/lib/serviceUrlResolve').ServiceUrlEntry, onRetryServiceUrls?: () => void) {
+      return render(
+        <StackAnatomyPanel
+          stackName="web"
+          content={PORTS}
+          envContent=""
+          selectedEnvFile=".env"
+          gitSourcePending={null}
+          onEditCompose={vi.fn()}
+          onOpenGitSource={vi.fn()}
+          onApplyUpdate={vi.fn()}
+          canEdit
+          applying={false}
+          serviceUrlEntry={e}
+          onRetryServiceUrls={onRetryServiceUrls}
+        />,
+      );
+    }
+
+    it('offers Retry in the footer when the list failed on first load and calls the shared handler', async () => {
+      const onRetry = vi.fn();
+      renderRetry(entry({}), onRetry);
+      await userEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    });
+
+    it('offers Retry after a failed refresh of a ready list', async () => {
+      renderRetry(entry({ status: 'ready', renderable: true, refreshFailed: true }), vi.fn());
+      expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    });
+
+    it('shows no Retry for a healthy list or without a handler', async () => {
+      const { unmount } = renderRetry(entry({ status: 'ready', renderable: true }), vi.fn());
+      await screen.findByText('exposed');
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      unmount();
+      renderRetry(entry({}), undefined);
+      await screen.findByText('exposed');
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    });
+  });
+
   function renderWithPorts(content: string) {
     return render(
       <StackAnatomyPanel

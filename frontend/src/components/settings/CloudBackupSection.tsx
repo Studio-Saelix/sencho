@@ -14,7 +14,7 @@ import { formatBytes } from '@/lib/utils';
 import { useLicense } from '@/context/LicenseContext';
 import { useExperimental } from '@/hooks/useExperimental';
 import { Cloud, CloudOff, RefreshCw, CheckCircle2, Loader2, Trash2, Download, FolderInput, ChevronLeft, ChevronRight } from 'lucide-react';
-import { SettingsPrimaryButton } from './SettingsActions';
+import { SETTINGS_PRIMARY_CLASS } from './settingsActionStyles';
 import { SettingsField } from './SettingsField';
 import { useMastheadStats } from './MastheadStatsContext';
 
@@ -835,10 +835,17 @@ export function CloudBackupSection() {
                     <p className="text-xs text-muted-foreground">
                         Activates a 500 MB allowance backed by Cloudflare R2, scoped to this Admiral license.
                     </p>
-                    <SettingsPrimaryButton size="sm" onClick={handleProvision} disabled={provisionBlocked}>
-                        {provisioning ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" strokeWidth={1.5} /> : <Cloud className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />}
+                    <BusyButton
+                        size="sm"
+                        pending={provisioning}
+                        busyLabel="Activating"
+                        onClick={handleProvision}
+                        disabled={provisionBlocked}
+                        className={SETTINGS_PRIMARY_CLASS}
+                    >
+                        {!provisioning ? <Cloud className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} /> : null}
                         Activate
-                    </SettingsPrimaryButton>
+                    </BusyButton>
                 </div>
             )}
 
@@ -850,10 +857,9 @@ export function CloudBackupSection() {
                             <span className="font-medium text-sm">Sencho Snapshot Vault</span>
                         </div>
                         <div className="flex items-center gap-2">
-                            <Button size="sm" variant="outline" onClick={handleTest} disabled={testing || !destinationReady}>
-                                {testing ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" strokeWidth={1.5} /> : null}
+                            <BusyButton size="sm" variant="outline" pending={testing} busyLabel="Testing" onClick={handleTest} disabled={!destinationReady}>
                                 Test
-                            </Button>
+                            </BusyButton>
                             <Button size="sm" variant="ghost" onClick={handleProvision} disabled={provisionBlocked}>
                                 <RefreshCw className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
                                 Reprovision
@@ -871,7 +877,7 @@ export function CloudBackupSection() {
                             </div>
                             <div className="h-1.5 rounded-full bg-muted/60 overflow-hidden">
                                 <div
-                                    className="h-full rounded-full transition-all duration-500"
+                                    className="h-full rounded-full transition-[width] duration-[var(--duration-slow)]"
                                     style={{
                                         width: `${usagePercent}%`,
                                         backgroundColor: usageColor,
@@ -900,14 +906,19 @@ export function CloudBackupSection() {
                             <span className="font-medium text-sm">Custom S3 Configuration</span>
                         </div>
                         <div className="flex items-center gap-2">
-                            <Button size="sm" variant="outline" onClick={handleTest} disabled={testing || !destinationReady}>
-                                {testing ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" strokeWidth={1.5} /> : null}
+                            <BusyButton size="sm" variant="outline" pending={testing} busyLabel="Testing" onClick={handleTest} disabled={!destinationReady}>
                                 Test
-                            </Button>
-                            <SettingsPrimaryButton size="sm" onClick={handleSaveCustom} disabled={saving || savingEncryption || operationBusy}>
-                                {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} /> : null}
+                            </BusyButton>
+                            <BusyButton
+                                size="sm"
+                                pending={saving}
+                                busyLabel="Saving"
+                                onClick={handleSaveCustom}
+                                disabled={savingEncryption || operationBusy}
+                                className={SETTINGS_PRIMARY_CLASS}
+                            >
                                 Save
-                            </SettingsPrimaryButton>
+                            </BusyButton>
                         </div>
                     </div>
 

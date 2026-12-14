@@ -151,6 +151,55 @@ describe('CloudBackupSection usage load', () => {
         expect(apiFetch.mock.calls.filter(call => call[0] === '/cloud-backup/usage')).toHaveLength(1);
     });
 
+    it('locks Test with a busy state while the connection test runs', async () => {
+        const pending = deferredResponse();
+        apiFetch.mockImplementation(async (path: string) => {
+            if (path === '/cloud-backup/config') return json(configPayload);
+            if (path === '/cloud-backup/usage') return json({ used_bytes: 10, quota_bytes: 100, object_count: 1 });
+            if (path === '/cloud-backup/snapshots') return json([]);
+            if (path === '/cloud-backup/test') return pending.promise;
+            return json({ error: 'unexpected' }, 500);
+        });
+        render(<CloudBackupSection />);
+        const user = userEvent.setup();
+        await user.click(await screen.findByRole('button', { name: 'Test' }));
+        const busy = await screen.findByRole('button', { name: /Test/ });
+        expect(busy).toHaveAttribute('aria-busy', 'true');
+        expect(busy).toBeDisabled();
+        await act(async () => { pending.resolve(json({ success: true })); });
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Test' })).not.toHaveAttribute('aria-busy'));
+    });
+
+    it('locks Activate with a busy state while provisioning', async () => {
+        configPayload = { ...configPayload, sencho_provisioned: false, sencho_provisioned_at: null };
+        const pending = deferredResponse();
+        apiFetch.mockImplementation(async (path: string) => {
+            if (path === '/cloud-backup/config') return json(configPayload);
+            if (path === '/cloud-backup/usage') return json({ used_bytes: 10, quota_bytes: 100, object_count: 1 });
+            if (path === '/cloud-backup/snapshots') return json([]);
+            if (path === '/cloud-backup/provision') return pending.promise;
+            return json({ error: 'unexpected' }, 500);
+        });
+        render(<CloudBackupSection />);
+        const user = userEvent.setup();
+        await user.click(await screen.findByRole('button', { name: 'Activate' }));
+        const busy = await screen.findByRole('button', { name: /Activat/ });
+        expect(busy).toHaveAttribute('aria-busy', 'true');
+        expect(busy).toBeDisabled();
+        await act(async () => { pending.resolve(json({ error: 'nope' }, 500)); });
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Activate' })).not.toHaveAttribute('aria-busy'));
+    });
+
+    it('animates the usage bar width with a duration token, not transition-all', async () => {
+        const { container } = render(<CloudBackupSection />);
+        await screen.findByText('Storage used');
+        const fill = container.querySelector('[style*="width: 10%"]') as HTMLElement;
+        expect(fill).not.toBeNull();
+        expect(fill.className).toContain('transition-[width]');
+        expect(fill.className).toContain('duration-[var(--duration-slow)]');
+        expect(fill.className).not.toContain('transition-all');
+    });
+
     it('does not read usage when the saved vault is not provisioned', async () => {
         configPayload = { ...configPayload, sencho_provisioned: false, sencho_provisioned_at: null };
         render(<CloudBackupSection />);
