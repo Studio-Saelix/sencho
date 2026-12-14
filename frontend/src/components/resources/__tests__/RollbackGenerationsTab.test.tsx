@@ -87,6 +87,13 @@ describe('RollbackGenerationsTab', () => {
     expect(reason.closest('table')).toBeNull();
     expect(reason).toHaveClass('break-words');
   });
+  it('gives the release and stack-name buttons a 44px phone touch target', () => {
+    render(<RollbackGenerationsTab generations={[generation()]} isLoading={false} isAdmin onReleased={vi.fn()} />);
+    const release = screen.getByRole('button', { name: /release rollback protection/i });
+    expect(release).toHaveClass('max-md:min-h-11', 'max-md:min-w-11');
+    expect(screen.getByRole('button', { name: 'seerr' })).toHaveClass('max-md:min-h-11');
+  });
+
   it('shows superseded-generation confirm copy (not the current-generation warning) for a non-current release', async () => {
     const onReleased = vi.fn();
     render(<RollbackGenerationsTab generations={[generation({ isCurrent: false })]} isLoading={false} isAdmin onReleased={onReleased} />);

@@ -340,7 +340,7 @@ export function RollbackGenerationsTab({
                                     <button
                                         type="button"
                                         disabled={nodeId === undefined}
-                                        className="hover:underline underline-offset-2 disabled:no-underline disabled:cursor-default"
+                                        className="hover:underline underline-offset-2 disabled:no-underline disabled:cursor-default max-md:min-h-11"
                                         onClick={() => nodeId !== undefined && window.dispatchEvent(
                                             new CustomEvent<SenchoOpenStackDetail>(SENCHO_OPEN_STACK_EVENT, { detail: { nodeId, stackName: gen.stackName } }),
                                         )}
@@ -362,7 +362,7 @@ export function RollbackGenerationsTab({
                                                     <Button
                                                         variant="ghost"
                                                         size="icon"
-                                                        className="h-7 w-7 text-muted-foreground hover:text-destructive transition-colors"
+                                                        className="h-7 w-7 max-md:min-h-11 max-md:min-w-11 text-muted-foreground hover:text-destructive transition-colors"
                                                         disabled={!gen.releasable}
                                                         onClick={() => setConfirmRelease(gen)}
                                                         aria-label={`Release rollback protection for ${gen.shortId}`}
