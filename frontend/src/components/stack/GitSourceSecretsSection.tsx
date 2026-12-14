@@ -350,7 +350,7 @@ export function GitSourceSecretsSection({
               </Button>
             </div>
             <Textarea
-              className="min-h-0 rounded-lg bg-card p-2 font-mono text-[11px] text-stat-subtitle md:text-[11px]"
+              className="min-h-0 font-mono text-[11px] md:text-[11px]"
               rows={3}
               placeholder="Paste AGE-SECRET-KEY-1… to import"
               value={importValue}

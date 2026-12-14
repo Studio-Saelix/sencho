@@ -193,7 +193,7 @@ export function MobileComposeEditor(props: MobileComposeEditorProps) {
                     autoComplete="off"
                     wrap="off"
                     aria-label={tab === 'compose' ? 'Compose file content' : 'Environment file content'}
-                    className="h-full min-h-0 resize-none overflow-auto whitespace-pre rounded-lg border-card-border py-2.5 font-mono text-[13px] md:text-[13px] leading-relaxed text-foreground shadow-card-bevel"
+                    className="h-full min-h-0 resize-none overflow-auto whitespace-pre rounded-lg border-card-border py-2.5 font-mono text-[13px] md:text-[13px] leading-relaxed text-foreground shadow-[shadow:var(--card-bevel)]"
                 />
             </div>
 

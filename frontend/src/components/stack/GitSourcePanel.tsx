@@ -1279,7 +1279,7 @@ export function GitSourcePanel({
           value={suspendReason}
           onChange={(event) => setSuspendReason(event.target.value)}
           rows={3}
-          className="mt-1 bg-card font-mono text-stat-value"
+          className="mt-1 font-mono"
         />
       </ConfirmModal>
 

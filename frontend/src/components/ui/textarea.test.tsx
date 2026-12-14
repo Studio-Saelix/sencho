@@ -26,6 +26,13 @@ describe('Textarea', () => {
     expect(el.className).not.toContain('min-h-[72px]');
   });
 
+  it('lets a caller shadow replace the default shadow instead of stacking with it', () => {
+    render(<Textarea aria-label="notes" className="shadow-[shadow:var(--card-bevel)]" />);
+    const el = screen.getByLabelText('notes');
+    expect(el.className).toContain('shadow-[shadow:var(--card-bevel)]');
+    expect(el.className).not.toContain('shadow-sm');
+  });
+
   it('supports disabled and aria-invalid states', () => {
     render(<Textarea aria-label="notes" disabled aria-invalid="true" />);
     const el = screen.getByLabelText('notes');
