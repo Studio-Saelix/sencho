@@ -65,7 +65,7 @@ function UsageBar({ percent, color }: { percent: number; color: string }) {
     return (
         <div className="h-1.5 w-full bg-muted rounded-full overflow-hidden">
             <div
-                className={`h-full rounded-full transition-all duration-500 ${color}`}
+                className={`h-full rounded-full transition-[width] duration-[var(--duration-slow)] ${color}`}
                 style={{ width: `${Math.min(100, percent)}%` }}
             />
         </div>

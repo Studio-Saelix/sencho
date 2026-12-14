@@ -48,9 +48,9 @@ function MatrixCell({ domain, node, findings, onFocus }: MatrixCellProps) {
   const value = cellValue(domain, cell, node, findings);
   if (cell.state === 'healthy') {
     return (
-      <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-stat-subtitle">
+      <span className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] text-stat-subtitle">
         <span aria-hidden className={cn('h-1.5 w-1.5 shrink-0 rounded-full', TONE_DOT.success)} />
-        {value}
+        <span className="min-w-0 truncate">{value}</span>
       </span>
     );
   }
@@ -61,7 +61,7 @@ function MatrixCell({ domain, node, findings, onFocus }: MatrixCellProps) {
       onClick={() => onFocus(node.id, domain)}
       title={`${meta.label}: show the findings behind this`}
       className={cn(
-        'inline-block max-w-full truncate rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-4 transition-colors hover:brightness-125',
+        'inline-block max-w-full truncate rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-4 transition-colors hover:brightness-125 max-md:min-h-11 max-md:content-center',
         TONE_CHIP[meta.tone],
       )}
     >
@@ -93,19 +93,19 @@ export function ReadinessNodeMatrix({ domains, nodes, findings, now, onOpenNode,
     <section aria-label="Readiness by node" className="space-y-2">
       <h3 className="font-mono text-[10px] leading-3 uppercase tracking-[0.18em] text-stat-subtitle">nodes</h3>
       <div className="overflow-hidden rounded-lg border border-card-border border-t-card-border-top bg-card shadow-card-bevel">
-        <Table>
+        <Table className="md:table-fixed">
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className={cn(HEAD, 'w-8')} aria-label="State" />
-              <TableHead className={HEAD}>Node</TableHead>
+              <TableHead className={cn(HEAD, 'md:w-[20%]')}>Node</TableHead>
               {domains.map(domain => {
                 const meta = domainMeta(domain);
                 const DomainIcon = meta.icon;
                 return (
                   <TableHead key={domain} className={HEAD}>
-                    <span className="inline-flex items-center gap-1.5">
-                      <DomainIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      {meta.label}
+                    <span className="inline-flex max-w-full items-center gap-1.5" title={meta.label}>
+                      <DomainIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                      <span className="md:truncate">{meta.label}</span>
                     </span>
                   </TableHead>
                 );
@@ -125,11 +125,11 @@ export function ReadinessNodeMatrix({ domains, nodes, findings, now, onOpenNode,
                     />
                   </TableCell>
                   <TableCell>
-                    <div className="min-w-0 max-w-[220px]">
+                    <div className="min-w-0 max-md:max-w-[220px]">
                       <button
                         type="button"
                         onClick={() => onOpenNode(node.id)}
-                        className="block max-w-full truncate text-left font-mono text-xs hover:text-brand"
+                        className="block max-w-full truncate text-left font-mono text-xs hover:text-brand max-md:min-h-11"
                       >
                         {node.name}
                       </button>
@@ -137,7 +137,7 @@ export function ReadinessNodeMatrix({ domains, nodes, findings, now, onOpenNode,
                     </div>
                   </TableCell>
                   {domains.map(domain => (
-                    <TableCell key={domain}>
+                    <TableCell key={domain} className="overflow-hidden">
                       <MatrixCell domain={domain} node={node} findings={findings} onFocus={onFocusCell} />
                     </TableCell>
                   ))}
