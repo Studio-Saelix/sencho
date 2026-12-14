@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { ChevronDown, ChevronLeft, Download, Save, Rocket } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { Textarea } from '@/components/ui/textarea';
 import { Button } from '../ui/button';
 import {
     Select,
@@ -177,7 +178,7 @@ export function MobileComposeEditor(props: MobileComposeEditorProps) {
             )}
             {/* Editor */}
             <div className="min-h-0 flex-1 overflow-hidden p-3">
-                <textarea
+                <Textarea
                     data-testid="mobile-compose-editor"
                     value={value}
                     onChange={e => {
@@ -192,7 +193,7 @@ export function MobileComposeEditor(props: MobileComposeEditorProps) {
                     autoComplete="off"
                     wrap="off"
                     aria-label={tab === 'compose' ? 'Compose file content' : 'Environment file content'}
-                    className="h-full w-full resize-none overflow-auto whitespace-pre rounded-lg border border-card-border bg-input px-3 py-2.5 font-mono text-[13px] leading-relaxed text-foreground shadow-card-bevel focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="h-full min-h-0 resize-none overflow-auto whitespace-pre rounded-lg border-card-border py-2.5 font-mono text-[13px] md:text-[13px] leading-relaxed text-foreground shadow-card-bevel"
                 />
             </div>
 

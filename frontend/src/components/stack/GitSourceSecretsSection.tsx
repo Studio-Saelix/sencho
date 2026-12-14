@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { ConfirmModal } from '@/components/ui/modal';
 import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
+import { Textarea } from '@/components/ui/textarea';
 
 type PublicSopsIdentity = {
   id: string;
@@ -348,8 +349,8 @@ export function GitSourceSecretsSection({
                 Generate identity
               </Button>
             </div>
-            <textarea
-              className="w-full rounded-lg border border-card-border bg-card p-2 font-mono text-[11px] text-stat-subtitle"
+            <Textarea
+              className="min-h-0 rounded-lg bg-card p-2 font-mono text-[11px] text-stat-subtitle md:text-[11px]"
               rows={3}
               placeholder="Paste AGE-SECRET-KEY-1… to import"
               value={importValue}

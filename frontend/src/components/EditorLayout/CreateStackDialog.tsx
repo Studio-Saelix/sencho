@@ -13,6 +13,7 @@ import { isSupportedGitRepoUrl, UNSUPPORTED_GIT_REPO_URL_MESSAGE } from '@/lib/g
 import { toast } from '@/components/ui/toast-store';
 import { useNodes } from '@/context/NodeContext';
 import { cn } from '@/lib/utils';
+import { Textarea } from '@/components/ui/textarea';
 
 export interface CreateStackDialogProps {
     open: boolean;
@@ -561,10 +562,10 @@ export function CreateStackDialog({ open, onOpenChange, onStackCreated, onStacks
                         </div>
                         <div className="space-y-2">
                             <Label htmlFor="create-dr-command">Paste your docker run command</Label>
-                            <textarea
+                            <Textarea
                                 id="create-dr-command"
                                 spellCheck={false}
-                                className="flex w-full rounded-md border border-glass-border bg-input px-3 py-2 text-sm font-mono shadow-sm transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 min-h-[120px] resize-y"
+                                className="min-h-[120px] font-mono resize-y"
                                 placeholder="docker run -d --name nginx -p 8080:80 nginx:latest"
                                 value={dockerRunInput}
                                 onChange={(e) => {

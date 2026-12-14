@@ -19,6 +19,7 @@ import { NumberChip } from './SystemControls';
 import { classifyAppriseEndpoint, isKeyedAppriseEndpoint, isStatelessAppriseEndpoint } from '@/lib/appriseEndpoint';
 import { canManageNode } from '@/lib/canManageNode';
 import { parseNotificationDispatchRetries } from '@/lib/notificationDispatchRetries';
+import { Textarea } from '@/components/ui/textarea';
 
 type ChannelType = 'discord' | 'slack' | 'webhook' | 'apprise' | 'ntfy';
 
@@ -445,9 +446,9 @@ export function NotificationsSection({ onDirtyChange }: NotificationsSectionProp
                         + ' Leave blank to restore the built-in payload.'
                     }
                 >
-                    <textarea
+                    <Textarea
                         id={`${type}-payload-template`}
-                        className="flex min-h-[120px] w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm font-mono shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                        className="min-h-[120px] font-mono"
                         placeholder={'{"title": "{{level}}", "body": "{{message}}"}'}
                         value={agents[type].payload_template ?? ''}
                         onChange={(e) => {

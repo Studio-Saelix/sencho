@@ -1,6 +1,7 @@
 import { AlertTriangle } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { BootstrapPathFields } from './BootstrapPathFields';
 import { useNodeBootstrap } from './useNodeBootstrap';
 
@@ -62,7 +63,7 @@ export function BootstrapTargetStep({ wizard }: { wizard: ReturnType<typeof useN
 
       <div className="space-y-2">
         <Label htmlFor="bootstrap-key" className="font-mono text-[10px] uppercase tracking-[0.18em]">Private key</Label>
-        <textarea
+        <Textarea
           id="bootstrap-key"
           value={form.privateKey}
           onChange={(event) => setField('privateKey', event.target.value)}
@@ -70,7 +71,7 @@ export function BootstrapTargetStep({ wizard }: { wizard: ReturnType<typeof useN
           spellCheck={false}
           rows={4}
           placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-          className="flex w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="font-mono text-xs md:text-xs"
           aria-invalid={fieldError('privateKey') ? true : undefined}
         />
         {fieldError('privateKey') ? (
