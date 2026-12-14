@@ -70,7 +70,7 @@ function MetricBar({ label, value, muted }: { label: string; value: number | nul
             <div className="flex-1 h-1 rounded-full bg-muted/60 overflow-hidden">
                 {clamped !== null && (
                     <div
-                        className={cn('h-full rounded-full transition-[width] duration-300', muted ? 'bg-muted-foreground/40' : barColor(clamped))}
+                        className={cn('h-full rounded-full transition-[width] duration-[var(--duration-base)]', muted ? 'bg-muted-foreground/40' : barColor(clamped))}
                         style={{ width: `${clamped}%` }}
                     />
                 )}
