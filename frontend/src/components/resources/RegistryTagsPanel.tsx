@@ -207,7 +207,7 @@ export function RegistryTagsPanel({
           <label className="flex flex-col gap-1 text-xs text-muted-foreground">
             Registry
             <select
-              className="h-8 rounded-md border border-input bg-background px-2 text-foreground text-xs"
+              className="h-8 rounded-md border border-input bg-control px-2 text-foreground text-xs"
               value={selectedRegistryId ?? ''}
               onChange={(e) => setSelectedRegistryId(Number(e.target.value))}
             >

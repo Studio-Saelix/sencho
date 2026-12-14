@@ -200,7 +200,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                             <Server className={`w-4 h-4 ${isOnline ? 'text-success' : 'text-muted-foreground'}`} />
                         </div>
                         <div className="min-w-0">
-                            <h3 className="text-sm font-medium truncate">{node.name}</h3>
+                            <h3 className="text-sm font-medium truncate pr-16">{node.name}</h3>
                             <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
                                 <NodeReadinessBadge readiness={readiness} />
                                 {!isOnline && (

@@ -76,7 +76,7 @@ export function NodeCordonModal({ node, open, onOpenChange, onChanged }: NodeCor
                         value={reason}
                         onChange={(e) => setReason(e.target.value)}
                         placeholder="e.g. draining for maintenance"
-                        className="w-full h-8 px-2 text-sm rounded-md border border-input bg-background"
+                        className="w-full h-8 px-2 text-sm rounded-md border border-input bg-control"
                         disabled={submitting}
                     />
                 </div>
