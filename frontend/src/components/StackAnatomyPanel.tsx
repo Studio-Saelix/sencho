@@ -474,12 +474,16 @@ export default function StackAnatomyPanel({
   const bannerSeverity: 'danger' | 'warn' | 'ok' = bump === 'major' || blocked
     ? 'danger'
     : bump === 'minor' || reviewRequired ? 'warn' : 'ok';
-  // One toned block per view. The update banner and the incomplete-check notice are
-  // the tab's Answer, so the post-deploy scan strip goes quiet under either. The one
-  // exception is a green update banner (severity ok): it does not outrank a scan
-  // warning, so it goes plain and the strip keeps the tone.
-  const updateBannerQuiet = showUpdateBanner && scanBannerShown && bannerSeverity === 'ok';
-  const scanBannerQuiet = scanBannerShown && !updateBannerQuiet && (showUpdateBanner || showCheckStatusBanner);
+  // One toned block per view. The tab's Answer is, in order: a warning or breaking
+  // update banner, the incomplete-check notice, the check-unavailable notice, then
+  // the post-deploy scan strip. Everything below the Answer keeps its words and
+  // verbs and goes plain. A green update banner does not outrank a notice or a scan
+  // warning, so it goes plain and the notice or strip keeps the tone.
+  const updatePreviewErrorShown = Boolean(updatePreviewError);
+  const strongBannerShown = (showUpdateBanner && bannerSeverity !== 'ok') || showCheckStatusBanner;
+  const updateBannerQuiet = showUpdateBanner && bannerSeverity === 'ok' && (scanBannerShown || updatePreviewErrorShown);
+  const previewErrorQuiet = updatePreviewErrorShown && strongBannerShown;
+  const scanBannerQuiet = scanBannerShown && (strongBannerShown || updatePreviewErrorShown);
   const bannerTone = updateBannerQuiet
     ? 'border-muted bg-card/40 text-stat-subtitle'
     : bannerSeverity === 'danger'
@@ -742,7 +746,11 @@ export default function StackAnatomyPanel({
         {updatePreviewError && (
           <div
             data-testid="update-preview-error-banner"
-            className="mt-3 mb-3 rounded-lg border border-warning/40 bg-warning/[0.06] p-3 text-warning"
+            data-tone={previewErrorQuiet ? 'neutral' : 'warning'}
+            className={cn(
+              'mt-3 mb-3 rounded-lg border p-3',
+              previewErrorQuiet ? 'border-muted bg-card/40 text-stat-subtitle' : 'border-warning/40 bg-warning/[0.06] text-warning',
+            )}
             role="status"
           >
             <div className="font-mono text-xs uppercase tracking-wide">Update check unavailable</div>

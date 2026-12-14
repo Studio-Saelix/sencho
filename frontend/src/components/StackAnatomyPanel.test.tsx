@@ -404,6 +404,72 @@ describe('StackAnatomyPanel update banner', () => {
       expect((await screen.findByText(/Last post-deploy scan failed/)).closest('[data-tone]')).toHaveAttribute('data-tone', 'neutral');
     });
 
+    const refused = (status = 409) => ({
+      ok: false,
+      status,
+      json: async () => ({ error: 'Invalid compose file path in deploy spec', code: 'compose_inputs_refused' }),
+      text: async () => '',
+    } as unknown as Response);
+
+    it('keeps the check-unavailable notice as the toned block over the scan strip', async () => {
+      vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/update-preview')) return refused();
+        if (url.includes('/scan-status')) return jsonRes(FAILED_SCAN);
+        return jsonRes(null, false);
+      });
+      render(panel(false));
+      expect(await screen.findByTestId('update-preview-error-banner')).toHaveAttribute('data-tone', 'warning');
+      expect((await screen.findByText(/Last post-deploy scan failed/)).closest('[data-tone]')).toHaveAttribute('data-tone', 'neutral');
+    });
+
+    it('quiets the check-unavailable notice under a stale breaking update banner and the scan strip', async () => {
+      let previewCalls = 0;
+      vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/update-preview')) {
+          previewCalls += 1;
+          if (previewCalls >= 2) return refused();
+          const body = previewBody(true);
+          body.summary.semver_bump = 'major';
+          body.summary.update_kind = 'tag';
+          body.images[0].semver_bump = 'major';
+          return jsonRes(body);
+        }
+        if (url.includes('/scan-status')) return jsonRes(FAILED_SCAN);
+        return jsonRes(null, false);
+      });
+      const { rerender } = render(panel(false));
+      await screen.findByTestId('update-available-banner');
+      rerender(panel(true));
+      rerender(panel(false));
+      const notice = await screen.findByTestId('update-preview-error-banner');
+      expect(notice).toHaveAttribute('data-tone', 'neutral');
+      expect(notice).toHaveTextContent(/may be stale/i);
+      expect(screen.getByTestId('update-available-banner')).toHaveAttribute('data-tone', 'destructive');
+      expect((await screen.findByText(/Last post-deploy scan failed/)).closest('[data-tone]')).toHaveAttribute('data-tone', 'neutral');
+    });
+
+    it('lets the check-unavailable notice outrank a green stale update banner', async () => {
+      let previewCalls = 0;
+      vi.mocked(apiFetch).mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/update-preview')) {
+          previewCalls += 1;
+          return previewCalls >= 2 ? refused() : jsonRes(previewBody(true));
+        }
+        if (url.includes('/scan-status')) return jsonRes(FAILED_SCAN);
+        return jsonRes(null, false);
+      });
+      const { rerender } = render(panel(false));
+      await screen.findByTestId('update-available-banner');
+      rerender(panel(true));
+      rerender(panel(false));
+      expect(await screen.findByTestId('update-preview-error-banner')).toHaveAttribute('data-tone', 'warning');
+      await waitFor(() => expect(screen.getByTestId('update-available-banner')).toHaveAttribute('data-tone', 'neutral'));
+      expect((await screen.findByText(/Last post-deploy scan failed/)).closest('[data-tone]')).toHaveAttribute('data-tone', 'neutral');
+    });
+
     it('returns the update banner to green when the scan strip is dismissed', async () => {
       serve('patch', FAILED_SCAN);
       render(panel(false));
