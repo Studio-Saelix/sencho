@@ -8,6 +8,7 @@ import { GitOpsStatus } from '@/components/gitops/GitOpsStatus';
 import { ShortId } from '@/components/gitops/GitOpsShortId';
 import { GitOpsTargetCard } from '@/components/gitops/GitOpsTargetCard';
 import { absentFault } from '@/lib/gitopsState';
+import { INLINE_BLUEPRINT_OMIT } from '@/lib/gitopsStatus';
 import { cn } from '@/lib/utils';
 import type { GitOpsPortfolioDetailResponse, GitOpsPortfolioRow } from '@/types/gitopsPortfolio';
 
@@ -109,6 +110,7 @@ export default function GitOpsApplicationDetail({ detail, actions }: {
             <GitOpsStatus
               revision={projection}
               row={row}
+              omit={row.targetMode === 'inline_blueprint' ? INLINE_BLUEPRINT_OMIT : undefined}
               nodeName={nodeName}
               includeTargets={false}
               proofExtra={(row.evidence.partial || row.evidence.unknown) ? (

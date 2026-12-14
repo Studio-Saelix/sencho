@@ -20,7 +20,7 @@ export function GitOpsBlueprintHost() {
       const request = (event as CustomEvent<GitOpsBlueprintRequest>).detail;
       if (request.handled) return;
       request.handled = true;
-      if (request.intent.kind === 'open') openBlueprint(request.intent.blueprintId);
+      if (request.intent.kind === 'open') openBlueprint(request.intent.blueprintId, request.row);
       else openCreate();
     };
     window.addEventListener(GITOPS_BLUEPRINT_EVENT, handler);

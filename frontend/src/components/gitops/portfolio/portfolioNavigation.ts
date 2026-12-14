@@ -133,6 +133,8 @@ export const GITOPS_BLUEPRINT_EVENT = 'sencho:gitops-blueprint';
 
 export interface GitOpsBlueprintRequest {
   intent: BlueprintIntent;
+  /** The canonical portfolio row the request came from, so the sheet keeps its posture and evidence limits. */
+  row?: GitOpsPortfolioRow;
   /** Set by a host that took the request; without one, the Fleet Blueprints tab opens instead. */
   handled: boolean;
 }
@@ -141,8 +143,8 @@ export interface GitOpsBlueprintRequest {
  * Open a Blueprint's detail or the create dialog over the workplace. Where no host
  * is mounted to take it, it falls back to the Fleet Blueprints tab, which can.
  */
-export function openBlueprintInPlace(intent: BlueprintIntent): void {
-  const request: GitOpsBlueprintRequest = { intent, handled: false };
+export function openBlueprintInPlace(intent: BlueprintIntent, row?: GitOpsPortfolioRow): void {
+  const request: GitOpsBlueprintRequest = { intent, ...(row ? { row } : {}), handled: false };
   window.dispatchEvent(new CustomEvent<GitOpsBlueprintRequest>(GITOPS_BLUEPRINT_EVENT, { detail: request }));
   if (!request.handled) openBlueprintIntent(intent);
 }
@@ -155,7 +157,7 @@ export function hasBlueprintSheet(row: GitOpsPortfolioRow): row is GitOpsPortfol
 /** Open the Blueprint-backed application's own Blueprint detail, in place when the workplace can host it. */
 function openBlueprint(row: GitOpsPortfolioRow): void {
   if (row.blueprintId === null) return;
-  openBlueprintInPlace({ kind: 'open', blueprintId: row.blueprintId });
+  openBlueprintInPlace({ kind: 'open', blueprintId: row.blueprintId }, row);
 }
 
 export interface OwningSurfaceHandoff {

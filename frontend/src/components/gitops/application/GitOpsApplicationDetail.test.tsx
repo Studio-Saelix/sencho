@@ -139,6 +139,19 @@ describe('GitOpsApplicationDetail', () => {
     }
   });
 
+  it('leaves the two uninformative statuses out of an Inline Blueprint fallback view', () => {
+    const row = { ...blueprintRow, targetMode: 'inline_blueprint' as const, attention: [] };
+    const projection = liveRevision({
+      targetMode: 'blueprint',
+      applicationId: 'app-bp',
+      blueprintId: 3,
+      facets: facets({ rollout: { status: 'rollout_not_executable', rolloutCandidateId: 'rc-1' } }),
+    });
+    render(<GitOpsApplicationDetail detail={detailResponse(row, projection)} />);
+
+    expect(screen.queryByText(ROLLOUT_STATE.rollout_not_executable.label)).toBeNull();
+  });
+
   it('names every attention reason, the first in the answer and the rest in the evidence', () => {
     const row = { ...blueprintRow, attention: ['placement_review_pending', 'drift', 'target_stale'] };
     render(<GitOpsApplicationDetail detail={detailResponse(row, blueprintProjection)} />);

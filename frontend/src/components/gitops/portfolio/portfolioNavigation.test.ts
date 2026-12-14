@@ -247,6 +247,7 @@ describe('openBlueprintInPlace', () => {
     const open = portfolioRowActions(row, { canOpenFleet: true }).find(action => action.label === 'Open Blueprint')!;
     const requests = listen<GitOpsBlueprintRequest>(GITOPS_BLUEPRINT_EVENT, open.run, r => { r.handled = true; });
     expect(requests.map(r => r.intent)).toEqual([{ kind: 'open', blueprintId: 3 }]);
+    expect(requests.map(r => r.row)).toEqual([row]);
   });
 
   it('opens a Blueprint row on its Blueprint sheet, and on the application sheet when it cannot', () => {

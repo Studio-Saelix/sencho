@@ -6,7 +6,7 @@
  */
 import type { ReactNode } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import type { BlueprintSummary } from '@/lib/blueprintsApi';
 
 vi.mock('@/lib/blueprintsApi', async (importOriginal) => {
@@ -86,6 +86,7 @@ import { toast } from '@/components/ui/toast-store';
 import { BlueprintDetail } from './BlueprintDetail';
 import { absentRevision, facets, liveRevision, missingApplicationLimitation, plainSource, target } from '@/__tests__/gitopsFixtures';
 import type { FutureRolloutAuthorizationBinding } from '@/types/gitops';
+import { portfolioRow } from '../gitops/application/applicationFixtures';
 
 function summary(overrides: Partial<BlueprintSummary> = {}): BlueprintSummary {
     return {
@@ -338,6 +339,62 @@ describe('BlueprintDetail GitOps state', () => {
         const status = screen.getByTestId('gitops-status');
         expect(screen.getByTestId('gitops-answer')).toHaveTextContent(reason);
         expect(status.textContent).not.toMatch(/password|secret|token|Bearer|eyJ/i);
+    });
+});
+
+describe('BlueprintDetail opened from a portfolio row', () => {
+    function gitSummary() {
+        return summary({
+            blueprint: { ...summary().blueprint, content_origin: 'git', application_id: 'app-web' },
+            gitopsRevision: liveRevision({
+                targetMode: 'blueprint',
+                blueprintId: 1,
+                facets: facets({
+                    source: plainSource('application_generation_accepted', { candidateGenerationId: null }),
+                }),
+            }),
+        });
+    }
+
+    function open(row: ReturnType<typeof portfolioRow> | null) {
+        return render(
+            <BlueprintDetail
+                blueprintId={1}
+                open
+                onOpenChange={noop}
+                onChanged={noop}
+                canEdit
+                nodeLabels={{}}
+                portfolioRow={row}
+            />,
+        );
+    }
+
+    it('keeps an unknown portfolio posture and its evidence limit instead of a bare accepted headline', async () => {
+        vi.mocked(getBlueprint).mockResolvedValue(gitSummary());
+        open(portfolioRow({
+            targetMode: 'blueprint',
+            blueprintId: 1,
+            nodeId: null,
+            stackName: null,
+            posture: 'unknown',
+            attention: [],
+            evidence: { partial: false, unknown: true, unreachableNodes: [] },
+        }));
+
+        const status = await screen.findByTestId('gitops-status');
+        expect(status).toHaveTextContent('evidence unknown');
+        // The portfolio posture is the one Answer, with nothing toned beside it.
+        expect(within(status).getByTestId('gitops-posture')).toHaveTextContent('unknown');
+        expect(screen.queryByTestId('gitops-answer')).toBeNull();
+    });
+
+    it('shows no evidence qualifier when it was opened without a row', async () => {
+        vi.mocked(getBlueprint).mockResolvedValue(gitSummary());
+        open(null);
+
+        const status = await screen.findByTestId('gitops-status');
+        expect(status).not.toHaveTextContent('evidence unknown');
     });
 });
 

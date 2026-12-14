@@ -71,7 +71,7 @@ A stack whose health check failed stops asking for you while that same version i
 
 Selecting an application, from the list or the attention queue, opens it over the portfolio, which stays where it was underneath. A Direct application is its stack's Git source, so it opens that stack's Git Source sheet. A Blueprint application is its Blueprint, so it opens the Blueprint's own detail sheet, with its deployments, its GitOps status, and the same decisions and rollout controls. Neither opens a second copy of itself.
 
-The application sheet is for an application with no sheet of its own to open: a node-scoped Blueprint application, or a Blueprint application whose Blueprint your account cannot open because it lacks Fleet access. A link that names a Blueprint application hands off to the Blueprint sheet when your account can open it.
+The application sheet is for an application with no sheet of its own to open: a node-scoped Blueprint application, or a Blueprint application whose Blueprint your account cannot open because it lacks Fleet access. A link that names a Blueprint application hands off to the Blueprint sheet when your account can open it. On a phone the Blueprint sheet is not offered, so a Blueprint application opens as a read-only page of its own, with the same identity, state, targets and drift, and no decisions or rollout controls; act on it from a desktop browser.
 
 <Frame>
   <img src="/images/gitops-portfolio/application-view.png" alt="An application sheet opened over the portfolio: an identity card, an application state block with its stage row and an Evidence control, a next authority step row offering Pull source and Review and approve placement, a Rollout controls row, and a target card" />
@@ -82,7 +82,7 @@ The application sheet is for an application with no sheet of its own to open: a 
 - **Targets.** One card per node with its runtime state, health, connectivity, last known good state, deployed generation, and the artifact identity observed there. A target is never folded into an aggregate, and a node reporting a state this build does not recognize still gets a card that says so.
 - **Drift.** Each confirmed divergence, expected versus observed, by class. Work that is merely in progress is not drift. See [GitOps drift](/features/gitops-drift-model).
 
-When some targets could not be reached, a notice names them so their cards are not read as current. The sheet's URL carries the application, so it can be bookmarked or shared, and closing it (or the browser's Back button) returns to the list with its filters and scroll intact. If the owning node reports an application without evidence this hub can read yet, the sheet says evidence is unavailable and offers **Retry** instead of reporting the application as missing.
+When some targets could not be reached, a notice names them so their cards are not read as current. The application sheet's URL carries the application, so it can be bookmarked or shared, and closing it (or the browser's Back button) returns to the list with its filters and scroll intact. If the owning node reports an application without evidence this hub can read yet, the sheet says evidence is unavailable and offers **Retry** instead of reporting the application as missing.
 
 To act on a Blueprint application, open its row and use the outstanding action on the Blueprint sheet.
 

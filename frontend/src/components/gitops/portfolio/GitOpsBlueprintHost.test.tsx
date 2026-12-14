@@ -38,7 +38,7 @@ describe('GitOpsBlueprintHost', () => {
   it('opens a requested Blueprint in place and does not fall back to Fleet', () => {
     render(<GitOpsBlueprintHost />);
     act(() => openBlueprintInPlace({ kind: 'open', blueprintId: 7 }));
-    expect(hook.openBlueprint).toHaveBeenCalledWith(7);
+    expect(hook.openBlueprint).toHaveBeenCalledWith(7, undefined);
     expect(hook.openCreate).not.toHaveBeenCalled();
     expect(peekBlueprintIntent()).toBeNull();
   });

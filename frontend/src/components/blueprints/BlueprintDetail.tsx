@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { openGitOpsWorkplace } from '@/components/gitops/portfolio/portfolioNavigation';
 import { Pencil, Pin, Play, Power, Trash2, GitBranch, Unlink, CornerDownLeft } from 'lucide-react';
 import { SystemSheet, SheetSection } from '@/components/ui/system-sheet';
+import type { GitOpsPortfolioRow } from '@/types/gitopsPortfolio';
 import { GitOpsStatus } from '@/components/gitops/GitOpsStatus';
 import GitOpsAuthorityActions from '@/components/gitops/GitOpsAuthorityActions';
 import GitOpsRolloutControls from '@/components/gitops/GitOpsRolloutControls';
@@ -57,11 +58,13 @@ interface BlueprintDetailProps {
     nodeLabels: NodeLabelMap;
     /** Open the rollout preview as soon as the Blueprint loads (set after Review rollout). */
     reviewOnOpen?: boolean;
+    /** The canonical portfolio row this sheet was opened from, so its status keeps the row's posture and evidence limits. */
+    portfolioRow?: GitOpsPortfolioRow | null;
     /** False where the sheet already sits over the GitOps workplace, so a link back to it would go nowhere. */
     showPortfolioLink?: boolean;
 }
 
-export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, canEdit, can, nodeLabels, reviewOnOpen = false, showPortfolioLink = true }: BlueprintDetailProps) {
+export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, canEdit, can, nodeLabels, reviewOnOpen = false, showPortfolioLink = true, portfolioRow = null }: BlueprintDetailProps) {
     const [summary, setSummary] = useState<BlueprintSummary | null>(null);
     const [loading, setLoading] = useState(false);
     const [editMode, setEditMode] = useState(false);
@@ -397,6 +400,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                                     {gitManaged ? (
                                         <GitOpsStatus
                                             revision={summary.gitopsRevision}
+                                            row={portfolioRow}
                                             includeTargets={false}
                                         />
                                     ) : (
