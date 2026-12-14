@@ -11,7 +11,7 @@ Opening the tab is read-only, and Sencho never changes a stack on its own. Each 
 
 <img
   src="/images/stack-drift/drift-in-sync.png"
-  alt="The Drift tab showing In sync status with Matches last deploy below it and a resolved network finding in the history"
+  alt="The Drift tab showing one In sync block with the Matches last deploy line inside it, and a resolved image finding in the history"
 />
 
 ## How it works
@@ -24,22 +24,28 @@ Drift detection is split into two layers that work together.
 
 ## Status
 
-The status badge at the top of the tab summarizes the comparison between the effective Compose model and the running containers.
+The block at the top of the tab summarizes the comparison between the effective Compose model and the running containers.
 
 | Status | Meaning |
 |--------|---------|
 | **In sync** | Declared services match runtime: same running services, images, and published ports, or a declared one-shot finished cleanly (`Exited (0)` with explicit `restart: "no"` or `deploy.restart_policy.condition: none`). Omitting `restart:` does not count as a one-shot. |
 | **Not running** | The stack has no running containers, and no declared service is satisfied by a finished one-shot. The file is present but nothing is up. |
-| **Drifted** | Something differs from the model. Specific findings are listed below the badge. |
+| **Drifted** | Something differs from the model. Specific findings are listed below it. |
 | **Unreachable** | Docker could not be reached on the active node, so drift cannot be assessed. |
+| **Cannot compare** | The Compose file could not be rendered, so there is nothing to compare the running containers against. The block shows the error from Compose. Fix the file with **Open stack editor**, then re-check. |
+
+<img
+  src="/images/stack-drift/drift-cannot-compare.png"
+  alt="The Drift tab showing a Cannot compare block with the Compose parse error and an Open stack editor button"
+/>
 
 ## Since your last deploy
 
-Below the status badge, a second signal compares the Compose file on disk against the version that was deployed through Sencho most recently.
+On a second line inside the same block, a signal compares the Compose file on disk against the version that was deployed through Sencho most recently.
 
 <img
   src="/images/stack-drift/drift-drifted.png"
-  alt="The Drift tab showing Drifted status with Source changed below it, and an image finding in the Findings section showing expected vs running image"
+  alt="The Drift tab showing one Drifted block with the Source changed line inside it, and an image finding in the Findings section showing expected vs running image"
 />
 
 | Signal | Meaning |
@@ -58,7 +64,7 @@ The parsed-model hash records every published port, including an auto-assigned h
 
 ## GitOps state
 
-For a stack managed by a Git source or a Blueprint, a **gitops** section sits below the deploy signal. It uses the answer, path, and evidence block defined in the [GitOps overview](/features/gitops-overview#reading-a-status-answer-path-evidence). It leads with the application's overall state, with the reason that needs an operator first. A row beneath it names each stage that applies, and **Evidence** opens the recorded authority, the targets on each node, and what Sencho could not prove. For a Git-backed stack the source state uses the same phrase the Git Source panel shows; a Blueprint-delivered stack has no Git source of its own, so it shows only its per-node lines. Those say what Sencho has established about the stack on each node: whether a generation has been applied, whether it is deployed, whether its health verdict is still outstanding, and whether an operation was interrupted without a confirmed outcome.
+For a stack managed by a Git source or a Blueprint, a **gitops** section sits below that block. It carries the tab's one highlighted Answer, so the compose-versus-runtime block above it turns into a quiet row, with the same state word and findings. It uses the answer, path, and evidence block defined in the [GitOps overview](/features/gitops-overview#reading-a-status-answer-path-evidence). It leads with the application's overall state, with the reason that needs an operator first. A row beneath it names each stage that applies, and **Evidence** opens the recorded authority, the targets on each node, and what Sencho could not prove. For a Git-backed stack the source state uses the same phrase the Git Source panel shows; a Blueprint-delivered stack has no Git source of its own, so it shows only its per-node lines. Those say what Sencho has established about the stack on each node: whether a generation has been applied, whether it is deployed, whether its health verdict is still outstanding, and whether an operation was interrupted without a confirmed outcome.
 
 The block's lead state is the one-line summary the GitOps workplace shows for the same application, and it is the same value in both places. It reads **converged** only when every target was reached and complete, current evidence confirms the intended generation is running. Every other value says Sencho cannot currently claim convergence; **unknown** in particular says nothing more than that, rather than naming a fault.
 
@@ -149,7 +155,7 @@ An open ledger entry for an attachment that is no longer reported clears during 
 
 <img
   src="/images/stack-drift/drift-history.png"
-  alt="The Drift tab showing both the Findings section and the Drift history section with an open finding marked just now"
+  alt="The Drift tab showing the Findings section and a Drift history section with one open and one resolved entry"
 />
 
 ## Drift history
@@ -205,7 +211,7 @@ Viewing the tab requires read access to the stack; any role that can see a stack
 
 **Unreachable Docker.** When Docker cannot be reached, the status shows as Unreachable and no findings are reported. Open findings in the ledger are not resolved just because the check could not run; they remain open until a successful check confirms they have cleared.
 
-**Parse errors.** If the Compose file cannot be parsed, no findings are extracted from it and the ledger is not updated. Resolve the parse error and re-check.
+**Parse errors.** If the Compose file cannot be parsed, the tab reads **Cannot compare** with the error, no findings are extracted from it, and the ledger is not updated. Use **Open stack editor** to fix the file, then re-check.
 
 ## Troubleshooting
 
