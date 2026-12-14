@@ -42,4 +42,30 @@ describe('RegistryTagsPanel', () => {
 
     expect(await screen.findByText(/No configured registry matches ghcr.io/i)).toBeInTheDocument();
   });
+
+  it('holds a delayed skeleton, not loading text, while registries load', async () => {
+    apiFetch.mockReturnValue(new Promise(() => {}));
+
+    render(<RegistryTagsPanel {...panelProps} />);
+
+    expect(screen.queryByText(/Loading registries/i)).toBeNull();
+    expect(screen.queryByTestId('registry-skeleton')).toBeNull();
+    expect(await screen.findByTestId('registry-skeleton')).toBeInTheDocument();
+    expect(screen.queryByText(/Loading registries/i)).toBeNull();
+  });
+
+  it('holds a delayed skeleton, not loading text, while tags load', async () => {
+    apiFetch.mockImplementation(async (url: string) => {
+      if (String(url).includes('tags')) return new Promise(() => {});
+      return {
+        ok: true,
+        json: async () => ([{ id: 1, name: 'GHCR', url: 'https://ghcr.io', type: 'ghcr', has_secret: true }]),
+      };
+    });
+
+    render(<RegistryTagsPanel {...panelProps} />);
+
+    expect(await screen.findAllByTestId('tags-skeleton-row')).not.toHaveLength(0);
+    expect(screen.queryByText(/Loading tags/i)).toBeNull();
+  });
 });

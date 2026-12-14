@@ -3,7 +3,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui/toast-store';
 import { apiFetch } from '@/lib/api';
-import { Loader2 } from 'lucide-react';
+import { Skeleton } from '@/components/ui/skeleton';
+import { useVisualBusy } from '@/hooks/useVisualBusy';
 
 interface RegistryRow {
   id: number;
@@ -94,6 +95,8 @@ export function RegistryTagsPanel({
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingTags, setLoadingTags] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { showBusy: showRegsSkeleton } = useVisualBusy(loadingRegs);
+  const { showBusy: showTagsSkeleton } = useVisualBusy(loadingTags && tags.length === 0);
 
   const selected = candidates[selectedRepoIdx] ?? null;
 
@@ -188,9 +191,9 @@ export function RegistryTagsPanel({
   let registryBody: ReactNode;
   if (loadingRegs) {
     registryBody = (
-      <p className="text-xs text-muted-foreground flex items-center gap-1.5">
-        <Loader2 className="w-3 h-3 animate-spin" /> Loading registries…
-      </p>
+      <div className="flex flex-col gap-1.5" aria-busy="true" data-testid="registry-loading">
+        {showRegsSkeleton && <Skeleton className="h-8 w-full" data-testid="registry-skeleton" />}
+      </div>
     );
   } else if (regsError) {
     registryBody = <p className="text-xs text-destructive">{regsError}</p>;
@@ -221,9 +224,11 @@ export function RegistryTagsPanel({
         {error && <p className="text-xs text-destructive">{error}</p>}
 
         {loadingTags && tags.length === 0 ? (
-          <p className="text-xs text-muted-foreground flex items-center gap-1.5">
-            <Loader2 className="w-3 h-3 animate-spin" /> Loading tags…
-          </p>
+          <div className="space-y-1" aria-busy="true" data-testid="tags-loading">
+            {showTagsSkeleton && [0, 1, 2, 3].map(i => (
+              <Skeleton key={i} className="h-4 w-full" data-testid="tags-skeleton-row" />
+            ))}
+          </div>
         ) : tags.length === 0 && !error ? (
           <p className="text-xs text-muted-foreground">No tags returned.</p>
         ) : (

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronRight, FlaskConical, Loader2 } from 'lucide-react';
+import { ChevronRight, FlaskConical } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import { useNodes } from '@/context/NodeContext';
 import { cordonNode, uncordonNode } from '@/lib/nodesApi';
 import { toast } from '@/components/ui/toast-store';
 import { ConfirmModal } from '@/components/ui/modal';
+import { Skeleton } from '@/components/ui/skeleton';
+import { useVisualBusy } from '@/hooks/useVisualBusy';
 import { BusyButton } from '@/components/ui/busy-button';
 import { cn, formatBytes } from '@/lib/utils';
 import { fleetSecondsToMs, getNodeCpuUsage, getNodeMemUsage, getNodeMemUsed, getNodeMemTotal, getNodeDisk, isCritical } from '@/components/FleetView/nodeUtils';
@@ -414,6 +416,7 @@ function NodeDetail({
 
 export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: MobileFleetProps) {
   const { nodes, loading, lastSyncAt, refetch } = useMobileFleet();
+  const { showBusy: showNodeSkeletons } = useVisualBusy(loading && nodes.length === 0);
   const { activeNode, nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
   const { isAdmin, can } = useAuth();
   const { experimental, experimentalReady } = useExperimental();
@@ -557,8 +560,18 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
           </div>
 
           {loading && nodes.length === 0 ? (
-            <div className="flex items-center justify-center py-10 text-stat-subtitle">
-              <Loader2 className="h-5 w-5 animate-spin" strokeWidth={1.5} />
+            <div className="flex flex-col gap-2.5" aria-busy="true" data-testid="mobile-fleet-loading">
+              {showNodeSkeletons && [0, 1].map(i => (
+                <div
+                  key={i}
+                  className="flex min-h-[88px] flex-col gap-2.5 rounded-[12px] border border-card-border border-t-card-border-top bg-card px-[13px] py-3 shadow-card-bevel"
+                  data-testid="mobile-fleet-node-skeleton"
+                >
+                  <Skeleton className="h-4 w-32" />
+                  <Skeleton className="h-3 w-full" />
+                  <Skeleton className="h-3 w-2/3" />
+                </div>
+              ))}
             </div>
           ) : nodes.length === 0 ? (
             <p className="px-1 py-4 font-mono text-[12px] text-stat-subtitle">No nodes configured.</p>

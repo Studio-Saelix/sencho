@@ -907,4 +907,25 @@ describe('ComposeLabelsPanel io.sencho.* status', () => {
     expect(screen.queryByText('label file')).toBeNull();
     expect(screen.getAllByText('Declared in Compose').length).toBeGreaterThan(0);
   });
+
+  it('shows a delayed row skeleton, not loading text, while the inventory loads', async () => {
+    vi.mocked(apiFetch).mockReturnValue(new Promise(() => {}));
+    render(<ComposeLabelsPanel stackName="demo" />);
+
+    expect(screen.queryByText(/Loading Compose labels/i)).toBeNull();
+    expect(screen.queryByTestId('compose-labels-skeleton')).toBeNull();
+    expect((await screen.findAllByTestId('compose-labels-skeleton-row')).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Loading Compose labels/i)).toBeNull();
+  });
+
+  it('states Declared in Compose once, on the section heading, not on each row', async () => {
+    render(<ComposeLabelsPanel stackName="demo" />);
+    await screen.findAllByTestId('compose-label-service');
+    const services = screen.getAllByTestId('compose-label-service');
+    for (const card of services) {
+      const declared = within(card).queryAllByText('Declared in Compose');
+      expect(declared.length).toBeLessThanOrEqual(1);
+    }
+    expect(screen.getAllByText('Declared in Compose').length).toBe(services.length);
+  });
 });
