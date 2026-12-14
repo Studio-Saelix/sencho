@@ -1,3 +1,4 @@
+import { flushSync } from 'react-dom';
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Save, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -58,6 +59,8 @@ interface BlueprintEditorProps {
     mode: 'create' | 'edit';
 }
 
+type MonacoInstance = { focus: () => void; getDomNode?: () => HTMLElement | null };
+
 interface FormErrors {
     name?: string;
     compose?: string;
@@ -95,6 +98,7 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
     const nameRef = useRef<HTMLInputElement>(null);
     const composeRef = useRef<HTMLDivElement>(null);
     const targetsRef = useRef<HTMLDivElement>(null);
+    const monacoRef = useRef<MonacoInstance | null>(null);
 
     const [analysis, setAnalysis] = useState<AnalyzerResult | null>(null);
     const [analyzing, setAnalyzing] = useState(false);
@@ -173,9 +177,24 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
         return found;
     }
 
+    function syncComposeA11y(instance: MonacoInstance | null, invalid: boolean) {
+        // Monaco's real control is a div[role=textbox] under native EditContext and a
+        // textarea otherwise; its IME textarea is aria-hidden in the first mode.
+        const root = instance?.getDomNode?.();
+        if (!root) return;
+        const controls = root.querySelectorAll<HTMLElement>('[role="textbox"], textarea:not([aria-hidden="true"])');
+        controls.forEach((control) => {
+            control.setAttribute('aria-invalid', String(invalid));
+            if (invalid) control.setAttribute('aria-describedby', 'blueprint-compose-error');
+            else control.removeAttribute('aria-describedby');
+        });
+    }
+
+    useEffect(() => { syncComposeA11y(monacoRef.current, Boolean(errors.compose)); }, [errors.compose]);
+
     function revealFirstError(found: FormErrors) {
         if (found.name) nameRef.current?.focus();
-        else if (found.compose) composeRef.current?.scrollIntoView?.({ block: 'center' });
+        else if (found.compose) { composeRef.current?.scrollIntoView?.({ block: 'center' }); syncComposeA11y(monacoRef.current, true); monacoRef.current?.focus(); }
         else targetsRef.current?.scrollIntoView?.({ block: 'center' });
     }
 
@@ -186,7 +205,8 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
 
     async function handleSubmit(which: 'draft' | 'primary') {
         const found = validate();
-        setErrors(found);
+        // Commit the error text before focus moves, so it is announced on entry.
+        flushSync(() => setErrors(found));
         if (Object.keys(found).length > 0) { revealFirstError(found); return; }
         const fields = {
             name: name.trim(),
@@ -248,17 +268,19 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
         <>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                    <Label className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-icon">Name</Label>
+                    <Label htmlFor="blueprint-name" className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-icon">Name</Label>
                     <Input
+                        id="blueprint-name"
                         ref={nameRef}
                         value={name}
                         onChange={e => { setName(e.target.value); setErrors(prev => ({ ...prev, name: undefined })); }}
                         placeholder="caddy-edge"
                         className={`font-mono ${errors.name ? 'border-destructive' : ''}`}
-                        aria-invalid={errors.name ? true : undefined}
+                        aria-invalid={Boolean(errors.name)}
+                        aria-describedby={errors.name ? 'blueprint-name-error' : undefined}
                         disabled={mode === 'edit'}
                     />
-                    {errors.name && <p role="alert" className="text-[11px] text-destructive">{errors.name}</p>}
+                    {errors.name && <p id="blueprint-name-error" role="alert" className="text-[11px] text-destructive">{errors.name}</p>}
                     {mode === 'edit' && (
                         <p className="text-[10px] text-muted-foreground">Name is fixed once a blueprint exists.</p>
                     )}
@@ -311,12 +333,19 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                     </div>
                 )}
                 <BlueprintClassificationBanner analysis={analysis} />
-                <div ref={composeRef} className="rounded-lg border border-card-border overflow-hidden">
+                <div
+                    ref={composeRef}
+                    role="group"
+                    aria-label="Compose content"
+                    aria-describedby={errors.compose ? 'blueprint-compose-error' : undefined}
+                    className={`rounded-lg border overflow-hidden ${errors.compose ? 'border-destructive' : 'border-card-border'}`}
+                >
                     <Suspense fallback={<Skeleton className="h-[320px] w-full" />}>
                         <Editor
                             height="320px"
                             language="yaml"
                             value={composeContent}
+                            onMount={(instance) => { monacoRef.current = instance; syncComposeA11y(instance, Boolean(errors.compose)); }}
                             onChange={(v) => { if (!gitManaged) { setComposeContent(v ?? ''); setErrors(prev => ({ ...prev, compose: undefined })); } }}
                             options={{
                                 minimap: { enabled: false },
@@ -329,7 +358,7 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                         />
                     </Suspense>
                 </div>
-                {errors.compose && <p role="alert" className="text-[11px] text-destructive">{errors.compose}</p>}
+                {errors.compose && <p id="blueprint-compose-error" role="alert" className="text-[11px] text-destructive">{errors.compose}</p>}
                 {isStatefulMulti && (
                     <p className="flex items-start gap-2 text-xs leading-relaxed text-stat-subtitle">
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" strokeWidth={1.5} />
@@ -338,18 +367,31 @@ export function BlueprintEditor({ initial, nodeLabels, canReview = false, onCanc
                 )}
             </div>
 
-            <div ref={targetsRef} className="space-y-2">
+            <div
+                ref={targetsRef}
+                role="group"
+                aria-label="Targets"
+                aria-invalid={Boolean(errors.targets)}
+                aria-describedby={errors.targets ? 'blueprint-targets-error' : undefined}
+                className={`space-y-2 ${errors.targets ? 'rounded-lg border border-destructive p-3' : ''}`}
+            >
                 <Label className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-icon">Targets</Label>
                 <BlueprintTargets
                     draft={draft}
-                    onDraftChange={(next) => { setDraft(next); if (!isDraftEmpty(next)) setErrors(prev => ({ ...prev, targets: undefined })); }}
+                    onDraftChange={(next) => {
+                        setDraft(next);
+                        setErrors(prev => !prev.targets ? prev : {
+                            ...prev,
+                            targets: isDraftEmpty(next) ? (next.type === 'labels' ? 'Pick at least one label' : 'Pick at least one node') : undefined,
+                        });
+                    }}
                     nodes={nodes}
                     nodeLabels={nodeLabels}
                     staged={staged}
                     onStagedChange={setStaged}
                     canLabelNode={(id) => can('node:manage', 'node', String(id))}
                 />
-                {errors.targets && <p role="alert" className="text-[11px] text-destructive">{errors.targets}</p>}
+                {errors.targets && <p id="blueprint-targets-error" role="alert" className="text-[11px] text-destructive">{errors.targets}</p>}
             </div>
 
             <div className="space-y-2">
