@@ -117,27 +117,38 @@ export function SystemSheet({
   const hasFooter = footerContext !== undefined && footerContext !== null;
   const tabsId = React.useId();
   const currentTab = hasTabs ? (activeTab ?? tabs[0].id) : undefined;
-  // One tabpanel per tab: the active one holds the body, the rest stay empty and hidden so
-  // each tab's aria-controls resolves to its own panel.
-  const panelFor = (tab: SystemSheetTab, className: string, body: React.ReactNode) => {
-    const isActive = tab.id === currentTab;
+  // The live panel keeps one stable element so the body (disclosures, inputs) stays mounted across
+  // tab changes; only its id and label follow the active tab. Inactive tabs get empty hidden panels
+  // so each tab's aria-controls still resolves to its own panel.
+  const renderBody = (className: string) => {
+    if (!hasTabs) return <div className={className}>{children}</div>;
     return (
-      <div
-        key={tab.id}
-        role="tabpanel"
-        id={tabPanelId(tabsId, tab.id)}
-        aria-labelledby={tabId(tabsId, tab.id)}
-        hidden={!isActive}
-        // Focusable so Tab reaches a read-only panel (APG); focusable children still follow it.
-        tabIndex={isActive ? 0 : undefined}
-        className={isActive ? cn(className, 'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50') : undefined}
-      >
-        {isActive ? body : null}
-      </div>
+      <>
+        <div
+          key="live-panel"
+          role="tabpanel"
+          id={tabPanelId(tabsId, currentTab as string)}
+          aria-labelledby={tabId(tabsId, currentTab as string)}
+          // Focusable so Tab reaches a read-only panel (APG); focusable children still follow it.
+          tabIndex={0}
+          className={cn(className, 'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50')}
+        >
+          {children}
+        </div>
+        {tabs
+          .filter((tab) => tab.id !== currentTab)
+          .map((tab) => (
+            <div
+              key={tab.id}
+              role="tabpanel"
+              id={tabPanelId(tabsId, tab.id)}
+              aria-labelledby={tabId(tabsId, tab.id)}
+              hidden
+            />
+          ))}
+      </>
     );
   };
-  const renderBody = (className: string) =>
-    hasTabs ? tabs.map((tab) => panelFor(tab, className, children)) : <div className={className}>{children}</div>;
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>

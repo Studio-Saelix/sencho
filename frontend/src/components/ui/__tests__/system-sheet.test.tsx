@@ -266,3 +266,32 @@ describe('SystemSheet tabs linkage and keyboard entry', () => {
     expect(overview).toHaveAttribute('aria-selected', 'true');
   });
 });
+
+describe('SystemSheet shared body across tab switches', () => {
+  it('keeps stateful body UI mounted when the active tab changes', () => {
+    function Body() {
+      const [text, setText] = useState('');
+      return <input aria-label="note" value={text} onChange={(e) => setText(e.target.value)} />;
+    }
+    function Host() {
+      const [active, setActive] = useState('overview');
+      return (
+        <SystemSheet open onOpenChange={vi.fn()} crumb={['a']} name="n" tabs={TABS} activeTab={active} onTabChange={setActive}>
+          <Body />
+        </SystemSheet>
+      );
+    }
+    render(<Host />);
+    const input = screen.getByLabelText('note') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'draft' } });
+    fireEvent.click(screen.getByRole('tab', { name: /Logs/ }));
+    expect(screen.getByLabelText('note')).toBe(input);
+    expect(input.value).toBe('draft');
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', screen.getByRole('tab', { name: /Logs/ }).id);
+    fireEvent.click(screen.getByRole('tab', { name: 'Events' }));
+    expect(screen.getByLabelText('note')).toBe(input);
+    for (const tab of screen.getAllByRole('tab')) {
+      expect(document.getElementById(tab.getAttribute('aria-controls') as string)).not.toBeNull();
+    }
+  });
+});
