@@ -11,6 +11,7 @@ import {
 } from '@/lib/blueprintsApi';
 import { type NodeLabelMap, describeStagedWrite, writeStagedLabels } from '@/lib/blueprintTargets';
 import type { BlueprintIntent } from '@/lib/blueprintIntent';
+import type { GitOpsPortfolioRow } from '@/types/gitopsPortfolio';
 import { BlueprintDetail } from './BlueprintDetail';
 import { BlueprintEditor, type BlueprintSubmitOptions } from './BlueprintEditor';
 
@@ -35,7 +36,7 @@ interface UseBlueprintSheetsOptions {
  * flow, wherever the operator already is.
  */
 export function useBlueprintSheets({ onChanged, initialIntent = null, showPortfolioLink = true }: UseBlueprintSheetsOptions): {
-    openBlueprint: (blueprintId: number) => void;
+    openBlueprint: (blueprintId: number, portfolioRow?: GitOpsPortfolioRow) => void;
     openCreate: () => void;
     canCreate: boolean;
     sheets: ReactNode;
@@ -48,6 +49,8 @@ export function useBlueprintSheets({ onChanged, initialIntent = null, showPortfo
     const [selectedId, setSelectedId] = useState<number | null>(
         initialIntent?.kind === 'open' ? initialIntent.blueprintId : null,
     );
+    // The portfolio row a GitOps request opened the sheet from, when it did.
+    const [portfolioRow, setPortfolioRow] = useState<GitOpsPortfolioRow | null>(null);
     const [createOpen, setCreateOpen] = useState(initialIntent?.kind === 'create' && canCreate);
     // The Blueprint just created through Review rollout; its sheet opens on the preview.
     const [reviewId, setReviewId] = useState<number | null>(null);
@@ -123,11 +126,12 @@ export function useBlueprintSheets({ onChanged, initialIntent = null, showPortfo
                 <BlueprintDetail
                     blueprintId={selectedId}
                     open
-                    onOpenChange={(o) => { if (!o) { setSelectedId(null); setReviewId(null); } }}
+                    onOpenChange={(o) => { if (!o) { setSelectedId(null); setReviewId(null); setPortfolioRow(null); } }}
                     onChanged={() => void handleChanged()}
                     canEdit={canEdit}
                     can={can}
                     nodeLabels={nodeLabels}
+                    portfolioRow={portfolioRow?.blueprintId === selectedId ? portfolioRow : null}
                     reviewOnOpen={reviewId === selectedId}
                     showPortfolioLink={showPortfolioLink}
                 />
@@ -151,7 +155,10 @@ export function useBlueprintSheets({ onChanged, initialIntent = null, showPortfo
     );
 
     return {
-        openBlueprint: setSelectedId,
+        openBlueprint: (blueprintId: number, row?: GitOpsPortfolioRow) => {
+            setPortfolioRow(row ?? null);
+            setSelectedId(blueprintId);
+        },
         openCreate,
         canCreate,
         sheets,

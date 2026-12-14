@@ -22,7 +22,7 @@ const session = vi.hoisted(() => ({
   nodeMeta: new Map<number, { capabilities: string[] }>(),
 }));
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ can: session.can }) }));
-vi.mock('@/context/NodeContext', () => ({ useNodes: () => ({ nodeMeta: session.nodeMeta }) }));
+vi.mock('@/context/NodeContext', () => ({ useNodes: () => ({ nodeMeta: session.nodeMeta, hasCapability: () => true }) }));
 
 const mockFetch = vi.mocked(apiFetch);
 

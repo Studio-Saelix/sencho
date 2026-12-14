@@ -83,13 +83,13 @@ Your queue will differ. The steps work the same way on whatever it lists.
     There is nothing to deploy, so select **Dismiss**. A toast reads `Pending update dismissed.` and the sheet reads **Accepted**. Press Esc to close the sheet, then repeat for `status-page`. When the last entry is dismissed, the **Attention required** section disappears.
   </Step>
   <Step title="Open an application">
-    Select the `storefront` row. A Blueprint application opens its own sheet over the portfolio. It holds the identity of the application, its application state, and one card per target node.
+    Select the `storefront` row. A Blueprint application is its Blueprint, so the row opens the Blueprint's own sheet over the portfolio, with its deployments, its GitOps status, and the same decisions and rollout controls. A Direct row opens its stack's Git Source sheet instead.
 
-    <Frame caption="storefront has three target cards, each with its own health and digest comparison.">
-      <img src="/images/tutorials/work-the-gitops-portfolio/application-sheet.png" alt="The storefront application sheet with an Identity section, an Application state block, and target cards for Local, edge-01, and edge-02 reading Synced and healthy." />
+    <Frame caption="storefront's Blueprint sheet lists one deployment per node, under its GitOps status.">
+      <img src="/images/tutorials/work-the-gitops-portfolio/blueprint-sheet.png" alt="The storefront Blueprint sheet with a GitOps status block reading Needs attention, a next authority step row offering Pull source and Review and approve placement, and a deployments table listing Local, edge-01, and edge-02 as Active." />
     </Frame>
 
-    Read the cards, not only the headline. Each target reports its own runtime, health, and last known good state, so one unhealthy node is never averaged away. The address bar now carries the application, so you can bookmark or share the sheet. Close it with Esc, the close button, or the browser's Back button, and the list returns with its filters and scroll position. **Open Blueprint** at the top opens the Blueprint's own sheet. A Direct row opens its stack's Git Source sheet instead.
+    Read the deployments, not only the headline. Each node reports its own state, so one unhealthy node is never averaged away. Close the sheet with Esc or the close button, and the list returns with its filters and scroll position.
   </Step>
   <Step title="Narrow the list">
     Select **Filters** to open the filter popover. Under **Target**, select **Direct** to hide Blueprint applications.

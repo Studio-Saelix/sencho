@@ -2,7 +2,6 @@ import { BusyButton } from '@/components/ui/busy-button';
 import { cn } from '@/lib/utils';
 import { attentionLabel, POSTURE_TONE_CLASS } from '@/lib/gitopsPortfolio';
 import type { GitOpsPortfolioRow } from '@/types/gitopsPortfolio';
-import { openPortfolioApplication } from './portfolioNavigation';
 import { byUrgency, useAttentionSteps } from './useAttentionSteps';
 
 /**
@@ -19,7 +18,7 @@ export function AttentionQueue({
   rows: GitOpsPortfolioRow[];
   onDrillDown?: (row: GitOpsPortfolioRow) => void;
 }) {
-  const { stepFor, run, isPending } = useAttentionSteps();
+  const { stepFor, run, open, isPending } = useAttentionSteps();
 
   const entries = rows
     .filter(row => row.attention.length > 0)
@@ -46,7 +45,7 @@ export function AttentionQueue({
             <li key={row.id} className="flex items-center gap-2 pr-2">
               <button
                 type="button"
-                onClick={() => (onDrillDown ? onDrillDown(row) : openPortfolioApplication(row))}
+                onClick={() => (onDrillDown ? onDrillDown(row) : open(row))}
                 className="flex min-w-0 flex-1 items-start gap-3 px-3 py-2 text-left transition-colors hover:bg-accent/40"
               >
                 <span

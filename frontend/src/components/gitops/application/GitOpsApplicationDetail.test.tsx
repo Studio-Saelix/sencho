@@ -1,4 +1,3 @@
-import { BLUEPRINT_INTENT_EVENT } from '@/lib/blueprintIntent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
@@ -11,7 +10,7 @@ import {
   target,
 } from '@/__tests__/gitopsFixtures';
 import { apiFetch } from '@/lib/api';
-import { SENCHO_NAVIGATE_EVENT, SENCHO_OPEN_STACK_EVENT } from '@/lib/events';
+import { SENCHO_OPEN_STACK_EVENT } from '@/lib/events';
 import { ATTENTION_LABEL } from '@/lib/gitopsPortfolio';
 import { PLACEMENT_STATE, ROLLOUT_STATE } from '@/lib/gitopsState';
 import GitOpsApplicationDetail from './GitOpsApplicationDetail';
@@ -118,6 +117,39 @@ describe('GitOpsApplicationDetail', () => {
 
     expect(screen.getByText('#3')).toBeInTheDocument();
     expect(screen.getByText('rollgen-')).toHaveAttribute('title', 'rollgen-0001-abcdef');
+  });
+
+  it('omits identity rows that do not apply to an Inline Blueprint instead of reading none', () => {
+    const row = {
+      ...blueprintRow,
+      targetMode: 'inline_blueprint' as const,
+      repository: null,
+      desiredCommitSha: null,
+      fetchedCommitSha: null,
+      candidateGenerationId: null,
+      acceptedGenerationId: null,
+    };
+    render(<GitOpsApplicationDetail detail={detailResponse(row, blueprintProjection)} />);
+
+    const identity = screen.getByText('Inline Blueprint').closest('dl')!;
+    expect(within(identity).getByText('#3')).toBeInTheDocument();
+    expect(within(identity).queryByText('none')).toBeNull();
+    for (const term of ['Repository', 'Ref', 'Desired commit', 'Fetched commit', 'Candidate generation', 'Accepted generation']) {
+      expect(within(identity).queryByText(term)).toBeNull();
+    }
+  });
+
+  it('leaves the two uninformative statuses out of an Inline Blueprint fallback view', () => {
+    const row = { ...blueprintRow, targetMode: 'inline_blueprint' as const, attention: [] };
+    const projection = liveRevision({
+      targetMode: 'blueprint',
+      applicationId: 'app-bp',
+      blueprintId: 3,
+      facets: facets({ rollout: { status: 'rollout_not_executable', rolloutCandidateId: 'rc-1' } }),
+    });
+    render(<GitOpsApplicationDetail detail={detailResponse(row, projection)} />);
+
+    expect(screen.queryByText(ROLLOUT_STATE.rollout_not_executable.label)).toBeNull();
   });
 
   it('names every attention reason, the first in the answer and the rest in the evidence', () => {
@@ -264,20 +296,13 @@ describe('GitOpsApplicationView', () => {
     window.removeEventListener(SENCHO_OPEN_STACK_EVENT, navigate);
   });
 
-  it('hands a Blueprint application off to its own Blueprint on the Fleet deployments tab', async () => {
+  it('offers no Blueprint hand-off: a Blueprint row opens its Blueprint sheet from the list', async () => {
     mockFetch.mockResolvedValueOnce(ok({ ...detailResponse(blueprintRow, blueprintProjection), blueprintEnabled: true }));
-    const navigate = vi.fn();
-    const intent = vi.fn();
-    window.addEventListener(SENCHO_NAVIGATE_EVENT, navigate);
-    window.addEventListener(BLUEPRINT_INTENT_EVENT, intent);
 
     render(<GitOpsApplicationView id="bp:3" />);
-    fireEvent.click(await screen.findByRole('button', { name: /open blueprint/i }));
+    await screen.findByTestId('gitops-posture');
 
-    expect((navigate.mock.calls[0][0] as CustomEvent).detail).toEqual({ view: 'fleet', fleetTab: 'deployments' });
-    expect((intent.mock.calls[0][0] as CustomEvent).detail).toEqual({ kind: 'open', blueprintId: blueprintRow.blueprintId });
-    window.removeEventListener(SENCHO_NAVIGATE_EVENT, navigate);
-    window.removeEventListener(BLUEPRINT_INTENT_EVENT, intent);
+    expect(screen.queryByRole('button', { name: /open blueprint/i })).toBeNull();
   });
 
   it('offers no Blueprint hand-off to a role that cannot open Fleet', async () => {
@@ -366,7 +391,7 @@ describe('GitOpsApplicationView', () => {
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
   });
 
-  it('hands a Blueprint row to its Blueprint, never to a stack', async () => {
+  it('never hands a Blueprint row to a stack', async () => {
     mockFetch.mockResolvedValueOnce(ok({
       ...detailResponse(
         { id: 'bp:3', targetMode: 'blueprint', blueprintId: 3, nodeId: null, stackName: null },
@@ -376,7 +401,7 @@ describe('GitOpsApplicationView', () => {
     }));
     render(<GitOpsApplicationView id="bp:3" />);
     await screen.findByRole('heading', { name: 'bookstack' });
-    expect(screen.getByRole('button', { name: /open blueprint/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /open blueprint/i })).toBeNull();
     // A Blueprint application spans several nodes and owns no single stack, so
     // a stack hand-off would name a target the row never claimed.
     expect(screen.queryByRole('button', { name: /open stack/i })).toBeNull();

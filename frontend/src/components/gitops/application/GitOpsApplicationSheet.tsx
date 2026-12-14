@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { ExternalLink, RefreshCw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 
 import { Skeleton } from '@/components/ui/skeleton';
 import { SystemSheet } from '@/components/ui/system-sheet';
@@ -7,9 +7,10 @@ import { useIsMobile } from '@/hooks/use-is-mobile';
 import { useWorkplaceCapabilities } from '../portfolio/useWorkplaceCapabilities';
 import {
   closeGitOpsApplication,
+  hasBlueprintSheet,
   hasGitSourceSheet,
+  openBlueprintInPlace,
   openGitSourceInPlace,
-  owningSurfaceHandoff,
 } from '../portfolio/portfolioNavigation';
 import GitOpsApplicationDetail from './GitOpsApplicationDetail';
 import { ApplicationLoadError } from './ApplicationLoadError';
@@ -17,13 +18,15 @@ import { BlueprintOperations } from './BlueprintOperations';
 import { useGitOpsApplication } from './useGitOpsApplication';
 
 /**
- * Any GitOps application that has no Git source sheet of its own (every
- * Blueprint application), opened over the portfolio list so the list stays
- * where it was and the decisions happen on the object that raised them.
- * Closing returns to the list; the address keeps the `?application=` deep link.
+ * A GitOps application that has no sheet of its own to open: a node-scoped
+ * Blueprint application, or a Blueprint application the session cannot open the
+ * Blueprint for (no Fleet read). It opens over the portfolio list so the list
+ * stays where it was. Closing returns to the list; the address keeps the
+ * `?application=` deep link.
  *
- * A Direct application is its stack's Git source, so a link that names one
- * hands off to that sheet instead of showing a second, read-only copy of it.
+ * A Direct application is its stack's Git source, and a hub-level Blueprint
+ * application is its Blueprint, so a link that names either hands off to that
+ * sheet instead of showing a second copy of it.
  */
 export function GitOpsApplicationSheet({ id }: { id: string }) {
   const { data, loading, error, staleSince, refreshing, refresh } = useGitOpsApplication(id);
@@ -31,20 +34,24 @@ export function GitOpsApplicationSheet({ id }: { id: string }) {
   const { canOpenFleet } = useWorkplaceCapabilities();
   const isMobile = useIsMobile();
   const redirectsToGitSource = row !== null && hasGitSourceSheet(row);
+  const redirectsToBlueprint = row !== null && hasBlueprintSheet(row) && canOpenFleet && !isMobile;
+  const redirects = redirectsToGitSource || redirectsToBlueprint;
 
   // Once per mount: closing pops history asynchronously, and a refresh that lands
   // before it settles must not pop it a second time and leave GitOps.
   const handedOff = useRef(false);
   useEffect(() => {
-    if (handedOff.current || !row || !hasGitSourceSheet(row)) return;
+    if (handedOff.current || !row) return;
+    if (hasGitSourceSheet(row)) {
+      openGitSourceInPlace(row);
+    } else if (redirectsToBlueprint && hasBlueprintSheet(row)) {
+      openBlueprintInPlace({ kind: 'open', blueprintId: row.blueprintId });
+    } else {
+      return;
+    }
     handedOff.current = true;
-    openGitSourceInPlace(row);
     closeGitOpsApplication();
-  }, [row]);
-
-  const handoff = row && !redirectsToGitSource
-    ? owningSurfaceHandoff(row, { canOpenBlueprint: canOpenFleet && !isMobile })
-    : null;
+  }, [row, redirectsToBlueprint]);
 
   return (
     <SystemSheet
@@ -65,15 +72,9 @@ export function GitOpsApplicationSheet({ id }: { id: string }) {
           )}
         </span>
       )}
-      secondaryActions={handoff ? [{
-        label: handoff.label,
-        icon: ExternalLink,
-        // The owning sheet replaces this one, as a Direct application's Git source does.
-        onClick: () => { handoff.open(); closeGitOpsApplication(); },
-      }] : undefined}
     >
       <div data-testid="gitops-application-sheet">
-        {(loading && !data) || redirectsToGitSource ? (
+        {(loading && !data) || redirects ? (
           <div className="flex flex-col gap-4" aria-busy="true">
             <Skeleton className="h-16 w-full rounded-lg" />
             <Skeleton className="h-48 w-full rounded-lg" />

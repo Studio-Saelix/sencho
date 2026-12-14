@@ -14,6 +14,7 @@ import {
   closeGitOpsApplication,
   openBlueprintInPlace,
   openGitOpsApplication,
+  openPortfolioApplication,
   portfolioRowActions,
   type GitOpsBlueprintRequest,
   type GitOpsGitSourceTarget,
@@ -116,8 +117,9 @@ describe('portfolio row actions and attention next steps', () => {
     expect(captured<SenchoOpenStackDetail>(SENCHO_OPEN_STACK_EVENT, next.run)).toEqual([]);
   });
 
-  it('offers a Blueprint row its Blueprint only when Fleet is reachable', () => {
+  it('offers a Blueprint row its Blueprint alone when Fleet is reachable, and its application sheet otherwise', () => {
     expect(portfolioRowActions(blueprint, { canOpenFleet: false }).map(action => action.label)).toEqual(['Open application']);
+    expect(portfolioRowActions(blueprint, { canOpenFleet: true }).map(action => action.label)).toEqual(['Open Blueprint']);
     const open = portfolioRowActions(blueprint, { canOpenFleet: true }).find(action => action.label === 'Open Blueprint')!;
     expect(captured<BlueprintIntent>(BLUEPRINT_INTENT_EVENT, open.run)).toEqual([{ kind: 'open', blueprintId: 3 }]);
   });
@@ -245,6 +247,31 @@ describe('openBlueprintInPlace', () => {
     const open = portfolioRowActions(row, { canOpenFleet: true }).find(action => action.label === 'Open Blueprint')!;
     const requests = listen<GitOpsBlueprintRequest>(GITOPS_BLUEPRINT_EVENT, open.run, r => { r.handled = true; });
     expect(requests.map(r => r.intent)).toEqual([{ kind: 'open', blueprintId: 3 }]);
+    expect(requests.map(r => r.row)).toEqual([row]);
+  });
+
+  it('opens a Blueprint row on its Blueprint sheet, and on the application sheet when it cannot', () => {
+    const row = portfolioRow({ id: 'bp:3', targetMode: 'blueprint', nodeId: null, stackName: null, blueprintId: 3 });
+    const requests = listen<GitOpsBlueprintRequest>(GITOPS_BLUEPRINT_EVENT, () => openPortfolioApplication(row, { canOpenBlueprint: true }), r => { r.handled = true; });
+    expect(requests.map(r => r.intent)).toEqual([{ kind: 'open', blueprintId: 3 }]);
+    expect(applicationIdFromSearch(window.location.search)).toBeNull();
+
+    const none = listen<GitOpsBlueprintRequest>(GITOPS_BLUEPRINT_EVENT, () => openPortfolioApplication(row), r => { r.handled = true; });
+    expect(none).toEqual([]);
+    expect(applicationIdFromSearch(window.location.search)).toBe('bp:3');
+  });
+
+  it('keeps a node-scoped Blueprint row on the application sheet even when Blueprints can open', () => {
+    const row = portfolioRow({ id: '2:app-remote-bp', targetMode: 'blueprint', nodeId: 2, stackName: null, blueprintId: 3 });
+    openPortfolioApplication(row, { canOpenBlueprint: true });
+    expect(applicationIdFromSearch(window.location.search)).toBe('2:app-remote-bp');
+  });
+
+  it('sends a Blueprint decision to the Blueprint sheet where the session can open it', () => {
+    const row = portfolioRow({ id: 'bp:3', targetMode: 'blueprint', nodeId: null, stackName: null, blueprintId: 3 });
+    const next = attentionNextStep('placement_review_pending', row, undefined, { canOpenBlueprint: true });
+    expect(next.label).toBe('Review');
+    const requests = listen<GitOpsBlueprintRequest>(GITOPS_BLUEPRINT_EVENT, next.run as () => void, r => { r.handled = true; });
+    expect(requests.map(r => r.intent)).toEqual([{ kind: 'open', blueprintId: 3 }]);
   });
 });
-
