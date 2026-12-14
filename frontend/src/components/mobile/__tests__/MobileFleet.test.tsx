@@ -563,3 +563,14 @@ describe('MobileFleet node last seen', () => {
     expect(screen.queryByText(/last seen \d{3,}h/)).not.toBeInTheDocument();
   });
 });
+
+describe('MobileFleet first load', () => {
+  it('holds node-card skeletons behind the delay gate instead of a bare spinner', async () => {
+    apiFetchMock.mockReturnValue(new Promise(() => {}));
+    render(<MobileFleet headerActions={null} onInspectNode={vi.fn()} onInspectStack={vi.fn()} />);
+
+    expect(screen.queryByTestId('mobile-fleet-node-skeleton')).toBeNull();
+    expect((await screen.findAllByTestId('mobile-fleet-node-skeleton')).length).toBeGreaterThan(0);
+    expect(screen.getByTestId('mobile-fleet-loading')).toHaveAttribute('aria-busy', 'true');
+  });
+});

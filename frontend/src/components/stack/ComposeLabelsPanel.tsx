@@ -5,6 +5,8 @@ import { toast } from '@/components/ui/toast-store';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { Skeleton } from '@/components/ui/skeleton';
+import { useVisualBusy } from '@/hooks/useVisualBusy';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useAuth } from '@/context/AuthContext';
@@ -107,8 +109,11 @@ function LabelRow({
   labelEvaluation,
   onReveal,
   onOpenLocation,
+  hideSource = false,
 }: {
   label: LabelValue;
+  /** The surrounding heading already states the source, so the row omits its own chip. */
+  hideSource?: boolean;
   authored?: LabelAuthoredOrigin;
   labelEvaluation: NodeLabelEvaluation;
   onReveal?: () => void;
@@ -128,9 +133,11 @@ function LabelRow({
         {label.redacted && <Lock className="h-3 w-3 text-stat-subtitle" strokeWidth={1.5} />}
         {label.value}
       </span>
-      <span className="rounded border border-muted px-1.5 py-0.5 font-mono text-[10px] text-stat-subtitle">
-        {SOURCE_LABELS[label.source]}
-      </span>
+      {!hideSource && (
+        <span className="rounded border border-muted px-1.5 py-0.5 font-mono text-[10px] text-stat-subtitle">
+          {SOURCE_LABELS[label.source]}
+        </span>
+      )}
       {authored && (
         <AuthoredLabelOrigin
           origin={authored}
@@ -204,6 +211,7 @@ export default function ComposeLabelsPanel({
   };
   const [inventory, setInventory] = useState<StackLabelInventory | null>(null);
   const [loading, setLoading] = useState(true);
+  const { showBusy: showLoadingSkeleton } = useVisualBusy(loading);
   const [loadError, setLoadError] = useState(false);
   const [revealSecrets, setRevealSecrets] = useState(false);
   const [search, setSearch] = useState('');
@@ -362,7 +370,16 @@ export default function ComposeLabelsPanel({
   };
 
   if (loading && !inventory) {
-    return <p className="px-3 py-3 font-mono text-[11px] text-stat-subtitle">Loading Compose labels…</p>;
+    return (
+      <div className="px-3 py-3 flex flex-col gap-2" data-testid="compose-labels-loading" aria-busy="true">
+        {showLoadingSkeleton && (
+          <>
+            <Skeleton className="h-4 w-28" data-testid="compose-labels-skeleton" />
+            {[0, 1, 2].map(i => <Skeleton key={i} className="h-8 w-full" data-testid="compose-labels-skeleton-row" />)}
+          </>
+        )}
+      </div>
+    );
   }
 
   if (loadError) {
@@ -497,6 +514,7 @@ export default function ComposeLabelsPanel({
                 <LabelRow
                   key={`decl-${label.key}`}
                   label={label}
+                  hideSource={label.source === 'compose'}
                   authored={svc.authored?.[label.key]}
                   labelEvaluation={labelEvaluation}
                   onReveal={isAdmin && !revealSecrets ? handleReveal : undefined}
