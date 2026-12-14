@@ -868,3 +868,107 @@ describe('DriftPanel shows the canonical posture', () => {
     expect(freshness).toHaveTextContent('evidence undated');
   });
 });
+
+describe('DriftPanel single toned Answer', () => {
+  /** Blocks carrying a tinted background; the Answer is the only one allowed. */
+  const tonedBlocks = () =>
+    Array.from(screen.getByTestId('drift-panel').querySelectorAll<HTMLElement>('*')).filter(el =>
+      /(^|\s)bg-(success|warning|destructive|brand)\/\[/.test(el.className.toString()),
+    );
+
+  const temporalCases = [
+    { hasBaseline: false, sourceChanged: false, renderedChanged: false },
+    { hasBaseline: true, sourceChanged: true, renderedChanged: true },
+    { hasBaseline: true, sourceChanged: false, renderedChanged: false },
+  ];
+
+  it.each(['in-sync', 'drifted', 'missing-runtime', 'unreachable'])(
+    'a non-GitOps %s stack shows exactly one toned block, with the temporal line folded in',
+    async status => {
+      mockDriftReads(report({
+        status,
+                temporal: temporalCases[1],
+        findings: status === 'drifted' ? [{ kind: 'service-missing', service: 'db', detail: 'Service "db" is declared in compose but is not running.' }] : [],
+      }));
+      render(<DriftPanel stackName="web" />);
+      const answer = await screen.findByTestId('drift-status');
+      expect(answer).toHaveAttribute('data-tone', 'answer');
+      expect(within(answer).getByTestId('drift-temporal')).toBeInTheDocument();
+      const toned = tonedBlocks();
+      if (status === 'missing-runtime') expect(toned).toHaveLength(0);
+      else expect(toned).toEqual([answer]);
+    },
+  );
+
+  it.each(temporalCases)('every temporal state adds no toned block of its own %#', async temporal => {
+    mockDriftReads(report({ status: 'in-sync', temporal }));
+    render(<DriftPanel stackName="web" />);
+    const answer = await screen.findByTestId('drift-status');
+    expect(tonedBlocks()).toEqual([answer]);
+  });
+
+  it('a report without temporal data still shows one toned block and no temporal line', async () => {
+    mockDriftReads(report({ status: 'drifted' }));
+    render(<DriftPanel stackName="web" />);
+    await screen.findByTestId('drift-status');
+    expect(screen.queryByTestId('drift-temporal')).not.toBeInTheDocument();
+    expect(tonedBlocks()).toHaveLength(1);
+  });
+
+  it('a GitOps-linked stack leaves the GitOps Answer as the only toned block and keeps compose-vs-runtime quiet', async () => {
+    mockDriftReads(report({
+      status: 'drifted',
+      temporal: temporalCases[1],
+      findings: [{ kind: 'service-missing', service: 'db', detail: 'Service "db" is declared in compose but is not running.' }],
+      gitopsRevision: liveRevision({ targets: [target({ nodeId: 1 })] }),
+    }));
+    render(<DriftPanel stackName="web" />);
+    const status = await screen.findByTestId('drift-status');
+    expect(status).toHaveAttribute('data-tone', 'quiet');
+    expect(status).toHaveAttribute('data-status', 'drifted');
+    expect(within(status).getByTestId('drift-temporal')).toBeInTheDocument();
+    const answer = await screen.findByTestId('gitops-answer');
+    expect(tonedBlocks()).toEqual([answer]);
+    // The finding's own verb is still where the operator is.
+    expect(screen.getByText('service missing')).toBeInTheDocument();
+  });
+
+  it('a stack whose GitOps revision has nothing to report keeps the compose Answer toned', async () => {
+    mockDriftReads(report({ status: 'drifted', gitopsRevision: absentRevision() }));
+    render(<DriftPanel stackName="web" />);
+    const status = await screen.findByTestId('drift-status');
+    expect(status).toHaveAttribute('data-tone', 'answer');
+    expect(tonedBlocks()).toEqual([status]);
+  });
+
+  it('a compose render failure (drifted + parseError, no findings) is the Answer and offers the editor', async () => {
+    const onEditCompose = vi.fn();
+    mockDriftReads(report({
+      status: 'drifted',
+      parseError: 'Could not parse compose file: services.web.image must be a string',
+      temporal: temporalCases[1],
+    }));
+    render(<DriftPanel stackName="web" onEditCompose={onEditCompose} />);
+    const answer = await screen.findByTestId('drift-status');
+    expect(answer).toHaveTextContent('cannot compare');
+    expect(within(answer).getByTestId('drift-parse-error')).toHaveTextContent(/Could not parse compose file/);
+    expect(screen.queryByText(/Runtime differs from the compose file/i)).not.toBeInTheDocument();
+    expect(tonedBlocks()).toEqual([answer]);
+    fireEvent.click(screen.getByTestId('drift-verb-open-editor'));
+    expect(onEditCompose).toHaveBeenCalled();
+  });
+
+  it('a stage-less revision with a portfolio row leaves the posture Answer as the only toned block', async () => {
+    mockDriftReads(
+      report({
+        status: 'drifted',
+        gitopsRevision: liveRevision({ targets: [], facets: facets({ source: { status: 'not_applicable' } }) }),
+      }),
+      { portfolio: { application: portfolioRow() } },
+    );
+    render(<DriftPanel stackName="web" />);
+    const gitops = await screen.findByTestId('gitops-posture');
+    expect(screen.getByTestId('drift-status')).toHaveAttribute('data-tone', 'quiet');
+    expect(tonedBlocks()).toEqual([gitops]);
+  });
+});

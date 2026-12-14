@@ -63,41 +63,49 @@ const ACTION_CLASS =
 const ACTION_BUTTON_CLASS = cn(ACTION_CLASS, 'h-auto rounded-none p-0 font-normal hover:bg-transparent [&_svg]:size-3');
 const CARD_CLASS = 'rounded-lg border px-3 py-2.5';
 
-const STATUS_META: Record<StackDriftStatus, { label: string; icon: LucideIcon; tone: string; line: string }> = {
+const STATUS_META: Record<StackDriftStatus, { label: string; icon: LucideIcon; tone: string; word: string; line: string }> = {
   'in-sync': {
     label: 'in sync',
     icon: Check,
     tone: 'border-success/40 bg-success/[0.06] text-success',
+    word: 'text-success',
     line: 'Runtime matches the compose file.',
   },
   drifted: {
     label: 'drifted',
     icon: TriangleAlert,
     tone: 'border-warning/40 bg-warning/[0.06] text-warning',
+    word: 'text-warning',
     line: 'Runtime differs from the compose file.',
   },
   'missing-runtime': {
     label: 'not running',
     icon: CircleSlash,
     tone: 'border-muted bg-card/40 text-stat-subtitle',
+    word: 'text-stat-subtitle',
     line: 'Defined on disk but no containers are running.',
   },
   unreachable: {
     label: 'unreachable',
     icon: WifiOff,
     tone: 'border-destructive/40 bg-destructive/[0.06] text-destructive',
+    word: 'text-destructive',
     line: 'Docker is unreachable, so drift cannot be assessed.',
   },
 };
 
-/** The temporal overlay: how the on-disk compose compares to the last deploy baseline. */
-function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIcon; tone: string; line: string; key: string } {
+/**
+ * The temporal overlay: how the on-disk compose compares to the last deploy baseline.
+ * It is a quiet line inside the compose-vs-runtime block, never a toned block of
+ * its own, so it only colours its word.
+ */
+function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIcon; word: string; line: string; key: string } {
   if (!temporal.hasBaseline) {
     return {
       key: 'no-baseline',
       label: 'no deploy baseline',
       icon: FileQuestion,
-      tone: 'border-muted bg-card/40 text-stat-subtitle',
+      word: 'text-stat-subtitle',
       line: 'Deploy through Sencho to start tracking changes since deploy.',
     };
   }
@@ -106,7 +114,7 @@ function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIco
       key: 'source-changed',
       label: 'source changed',
       icon: FileClock,
-      tone: 'border-warning/40 bg-warning/[0.06] text-warning',
+      word: 'text-warning',
       line: temporal.renderedChanged
         ? 'The compose model changed since the last deploy.'
         : 'The compose file changed since the last deploy (formatting only).',
@@ -116,7 +124,7 @@ function temporalMeta(temporal: DriftTemporal): { label: string; icon: LucideIco
     key: 'matches',
     label: 'matches last deploy',
     icon: FileCheck2,
-    tone: 'border-success/40 bg-success/[0.06] text-success',
+    word: 'text-success',
     line: 'The compose source is unchanged since the last deploy.',
   };
 }
@@ -474,7 +482,15 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
     await recheck();
   };
 
-  const meta = report ? STATUS_META[report.status] : null;
+  // A compose file that could not be rendered is reported as `drifted` with a
+  // parse error and no findings. The comparison never ran, so the Answer says that
+  // instead of claiming the runtime differs.
+  const parseFailed = Boolean(report?.parseError);
+  const meta = report
+    ? parseFailed
+      ? { ...STATUS_META.drifted, label: 'cannot compare', line: report.parseError as string }
+      : STATUS_META[report.status]
+    : null;
   const StatusIcon = meta?.icon;
   // Only render the temporal card when the payload actually carries it. A report
   // proxied from an older node without the ledger layer omits it; showing "no deploy
@@ -527,6 +543,12 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
     reportIsCurrent ? portfolioIdFor(revision, nodeId) : null,
     reportIsCurrent && revision && revision.targetMode !== 'not_applicable' ? revision.applicationId : null,
   );
+  // The row the GitOps status renders with. The ownership decision below uses the
+  // same row, so the block that is tinted is the one that decided to be.
+  const gitopsRow = posture.kind === 'row' ? posture.row : null;
+  // The GitOps status owns the view's one toned Answer whenever it renders one, so
+  // the compose-vs-runtime block then reads as a quiet row instead.
+  const gitopsAnswers = revision !== null && buildGitOpsStatus(revision, gitopsRow) !== null;
   // Per-target evidence quality, keyed by the node the target runs on, so each
   // target card can carry the freshness the portfolio computed for it. Only
   // current targets: a tombstoned target's history is not current state, and
@@ -575,8 +597,15 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
       ) : (
         <>
           {meta && StatusIcon && (
-            <div data-testid="drift-status" data-status={report.status} ref={driftStatusRef} tabIndex={-1} className={cn(CARD_CLASS, meta.tone)}>
-              <div className="flex items-center gap-2">
+            <div
+              data-testid="drift-status"
+              data-status={report.status}
+              data-tone={gitopsAnswers ? 'quiet' : 'answer'}
+              ref={driftStatusRef}
+              tabIndex={-1}
+              className={cn(CARD_CLASS, gitopsAnswers ? 'border-muted bg-card/40' : meta.tone)}
+            >
+              <div className={cn('flex items-center gap-2', gitopsAnswers && meta.word)}>
                 <StatusIcon className="h-4 w-4 shrink-0" strokeWidth={1.5} />
                 <span className="font-mono text-[11px] uppercase tracking-wide">{meta.label}</span>
                 {activeFindings.length > 0 && (
@@ -591,17 +620,36 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
                   </span>
                 )}
               </div>
-              <div className="mt-1 font-mono text-[11px] leading-relaxed text-foreground/80">{meta.line}</div>
-            </div>
-          )}
-
-          {temporal && TemporalIcon && (
-            <div data-testid="drift-temporal" data-temporal={temporal.key} className={cn(CARD_CLASS, temporal.tone)}>
-              <div className="flex items-center gap-2">
-                <TemporalIcon className="h-4 w-4 shrink-0" strokeWidth={1.5} />
-                <span className="font-mono text-[11px] uppercase tracking-wide">{temporal.label}</span>
+              <div
+                data-testid={parseFailed ? 'drift-parse-error' : undefined}
+                className="mt-1 font-mono text-[11px] leading-relaxed text-foreground/80"
+              >
+                {meta.line}
               </div>
-              <div className="mt-1 font-mono text-[11px] leading-relaxed text-foreground/80">{temporal.line}</div>
+              {parseFailed && onEditCompose && canEdit && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="mt-1 h-7 px-2 text-xs max-md:min-h-11"
+                  data-testid="drift-verb-open-editor"
+                  onClick={onEditCompose}
+                >
+                  Open stack editor
+                </Button>
+              )}
+              {temporal && TemporalIcon && (
+                <div
+                  data-testid="drift-temporal"
+                  data-temporal={temporal.key}
+                  className="mt-2 flex items-start gap-2 border-t border-muted pt-2 font-mono text-[11px] leading-relaxed"
+                >
+                  <TemporalIcon className={cn('mt-px h-3.5 w-3.5 shrink-0', temporal.word)} strokeWidth={1.5} />
+                  <span>
+                    <span className={cn('uppercase tracking-wide', temporal.word)}>{temporal.label}</span>
+                    <span className="text-foreground/80"> · {temporal.line}</span>
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -609,7 +657,7 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
             <GitOpsStatus
               heading="gitops"
               revision={revision}
-              row={posture.kind === 'row' ? posture.row : null}
+              row={gitopsRow}
               nodeName={nodeLabel}
               extraMarker={posture.kind === 'unreadable' ? 'posture unreadable' : undefined}
               targetExtra={t => <TargetEvidence nodeId={t.nodeId} evidence={targetEvidence.get(t.nodeId)} unknown={unknownEvidence(t.nodeId)} />}
@@ -630,12 +678,6 @@ export default function DriftPanel({ stackName, onRedeploy, onEditCompose, onOpe
                 ))}
               </div>
             </section>
-          )}
-
-          {report.parseError && (
-            <div className="rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 font-mono text-[11px] text-destructive">
-              {report.parseError}
-            </div>
           )}
 
           {activeFindings.length > 0 && (
