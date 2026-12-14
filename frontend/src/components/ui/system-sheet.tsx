@@ -60,6 +60,8 @@ export interface SystemSheetProps {
   tabs?: SystemSheetTab[];
   activeTab?: string;
   onTabChange?: (id: string) => void;
+  /** Accessible name of the tab strip. Defaults to "Sheet sections". */
+  tabsLabel?: string;
 
   // Footer freshness band (omit entirely when undefined)
   footerContext?: React.ReactNode;
@@ -102,6 +104,7 @@ export function SystemSheet({
   tabs,
   activeTab,
   onTabChange,
+  tabsLabel = 'Sheet sections',
   footerContext,
   size = 'md',
   noScroll = false,
@@ -114,14 +117,27 @@ export function SystemSheet({
   const hasFooter = footerContext !== undefined && footerContext !== null;
   const tabsId = React.useId();
   const currentTab = hasTabs ? (activeTab ?? tabs[0].id) : undefined;
-  // One tabpanel wraps the body, so every sheet that passes `tabs` gets the full tabs pattern.
-  const panelProps = hasTabs
-    ? {
-        role: 'tabpanel' as const,
-        id: tabPanelId(tabsId),
-        'aria-labelledby': tabId(tabsId, currentTab as string),
-      }
-    : {};
+  // One tabpanel per tab: the active one holds the body, the rest stay empty and hidden so
+  // each tab's aria-controls resolves to its own panel.
+  const panelFor = (tab: SystemSheetTab, className: string, body: React.ReactNode) => {
+    const isActive = tab.id === currentTab;
+    return (
+      <div
+        key={tab.id}
+        role="tabpanel"
+        id={tabPanelId(tabsId, tab.id)}
+        aria-labelledby={tabId(tabsId, tab.id)}
+        hidden={!isActive}
+        // Focusable so Tab reaches a read-only panel (APG); focusable children still follow it.
+        tabIndex={isActive ? 0 : undefined}
+        className={isActive ? cn(className, 'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50') : undefined}
+      >
+        {isActive ? body : null}
+      </div>
+    );
+  };
+  const renderBody = (className: string) =>
+    hasTabs ? tabs.map((tab) => panelFor(tab, className, children)) : <div className={className}>{children}</div>;
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -156,16 +172,17 @@ export function SystemSheet({
           <TabsBand
             idBase={tabsId}
             tabs={tabs}
+            label={tabsLabel}
             activeTab={currentTab as string}
             onTabChange={onTabChange}
           />
         )}
 
         {noScroll ? (
-          <div className="flex-1 min-h-0 flex flex-col" {...panelProps}>{children}</div>
+          <>{renderBody('flex-1 min-h-0 flex flex-col')}</>
         ) : (
           <ScrollArea className="flex-1" block={constrainBodyWidth}>
-            <div className="px-6 py-5" {...panelProps}>{children}</div>
+            <>{renderBody('px-6 py-5')}</>
           </ScrollArea>
         )}
 
@@ -301,23 +318,42 @@ function tabId(idBase: string, id: string) {
   return `${idBase}-tab-${id}`;
 }
 
-function tabPanelId(idBase: string) {
-  return `${idBase}-panel`;
+function tabPanelId(idBase: string, id: string) {
+  return `${idBase}-panel-${id}`;
 }
 
 interface TabsBandProps {
   idBase: string;
+  label: string;
   tabs: SystemSheetTab[];
   activeTab: string;
   onTabChange?: (id: string) => void;
 }
 
-function TabsBand({ idBase, tabs, activeTab, onTabChange }: TabsBandProps) {
+function TabsBand({ idBase, label, tabs, activeTab, onTabChange }: TabsBandProps) {
   const tabRefs = React.useRef(new Map<string, HTMLButtonElement>());
 
+  // Focus follows the controlled selection: a caller that refuses the change (e.g. a stage that
+  // is not ready) keeps focus where it is instead of landing on an unselected tab.
+  const pendingFocus = React.useRef<string | null>(null);
+
+  React.useLayoutEffect(() => {
+    if (pendingFocus.current === activeTab) {
+      tabRefs.current.get(activeTab)?.focus();
+      pendingFocus.current = null;
+    }
+  });
+
   const activate = (id: string) => {
+    if (id === activeTab) {
+      tabRefs.current.get(id)?.focus();
+      return;
+    }
+    pendingFocus.current = id;
     onTabChange?.(id);
-    tabRefs.current.get(id)?.focus();
+    queueMicrotask(() => {
+      pendingFocus.current = null;
+    });
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -344,7 +380,7 @@ function TabsBand({ idBase, tabs, activeTab, onTabChange }: TabsBandProps) {
   };
 
   return (
-    <div role="tablist" className="bg-popover/95 backdrop-blur-md flex items-stretch gap-0 border-b border-card-border/60 px-4" data-sn-glass="panel">
+    <div role="tablist" aria-label={label} className="bg-popover/95 backdrop-blur-md flex items-stretch gap-0 border-b border-card-border/60 px-4" data-sn-glass="panel">
       {tabs.map((tab, index) => {
         const isActive = tab.id === activeTab;
         return (
@@ -358,7 +394,7 @@ function TabsBand({ idBase, tabs, activeTab, onTabChange }: TabsBandProps) {
             type="button"
             role="tab"
             aria-selected={isActive}
-            aria-controls={tabPanelId(idBase)}
+            aria-controls={tabPanelId(idBase, tab.id)}
             tabIndex={isActive ? 0 : -1}
             onKeyDown={(event) => handleKeyDown(event, index)}
             onClick={() => onTabChange?.(tab.id)}

@@ -128,8 +128,8 @@ describe.each([false, true])('SystemSheet tabs semantics (noScroll=%s)', (noScro
     expect(panel).toHaveTextContent('body for overview');
     for (const tab of tabs) {
       expect(tab.id).toBeTruthy();
-      expect(tab).toHaveAttribute('aria-controls', panel.id);
-    }
+      expect(tab.getAttribute('aria-controls')).toBeTruthy();
+      }
     expect(panel).toHaveAttribute('aria-labelledby', screen.getByRole('tab', { name: 'Overview' }).id);
     expect(new Set(tabs.map((t) => t.id)).size).toBe(3);
   });
@@ -209,5 +209,60 @@ describe('SystemSheet without tabs', () => {
     );
     expect(screen.queryByRole('tablist')).toBeNull();
     expect(screen.queryByRole('tabpanel')).toBeNull();
+  });
+});
+
+describe('SystemSheet tabs linkage and keyboard entry', () => {
+  it('names the tablist, defaulting to "Sheet sections"', () => {
+    const { unmount } = render(<TabbedSheet />);
+    expect(screen.getByRole('tablist', { name: 'Sheet sections' })).toBeInTheDocument();
+    unmount();
+    render(
+      <SystemSheet open onOpenChange={vi.fn()} crumb={['a']} name="n" tabs={TABS} tabsLabel="Route details">
+        x
+      </SystemSheet>,
+    );
+    expect(screen.getByRole('tablist', { name: 'Route details' })).toBeInTheDocument();
+  });
+
+  it('gives each tab its own panel id, resolving in the document', () => {
+    render(<TabbedSheet />);
+    const ids = screen.getAllByRole('tab').map((tab) => tab.getAttribute('aria-controls'));
+    expect(new Set(ids).size).toBe(3);
+    for (const id of ids) {
+      const panel = document.getElementById(id as string);
+      expect(panel).not.toBeNull();
+      expect(panel).toHaveAttribute('role', 'tabpanel');
+    }
+    const active = document.getElementById(ids[0] as string) as HTMLElement;
+    expect(active).not.toHaveAttribute('hidden');
+    expect(active).toHaveTextContent('body for overview');
+    const inactive = document.getElementById(ids[1] as string) as HTMLElement;
+    expect(inactive).toHaveAttribute('hidden');
+    expect(inactive).toBeEmptyDOMElement();
+  });
+
+  it('makes the active read-only panel a Tab stop', () => {
+    render(<TabbedSheet />);
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('tabindex', '0');
+  });
+
+  it('keeps focus on the selected tab when the caller refuses the change', async () => {
+    const onTabChange = vi.fn();
+    render(
+      <SystemSheet open onOpenChange={vi.fn()} crumb={['a']} name="n" tabs={TABS} activeTab="overview" onTabChange={onTabChange}>
+        x
+      </SystemSheet>,
+    );
+    const overview = screen.getByRole('tab', { name: 'Overview' });
+    overview.focus();
+    fireEvent.keyDown(overview, { key: 'ArrowRight' });
+    expect(onTabChange).toHaveBeenCalledWith('logs');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(overview).toHaveFocus();
+    expect(screen.getByRole('tab', { name: /Logs/ })).not.toHaveFocus();
+    expect(overview).toHaveAttribute('aria-selected', 'true');
   });
 });
