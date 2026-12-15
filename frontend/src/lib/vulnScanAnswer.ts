@@ -7,7 +7,7 @@
  * in its footer, so none is stated twice. Pure and side-effect free.
  */
 import { AlertTriangle, ShieldAlert, ShieldCheck, ShieldQuestion, type LucideIcon } from 'lucide-react';
-import { readNoPackages } from '@/lib/scanCoverage';
+import { packageCoverage } from '@/lib/scanCoverage';
 import { formatPolicyReasons } from '@/lib/policyReasons';
 import type { StatusPathAnswer } from '@/components/ui/status-path';
 import type { StatusTone } from '@/lib/statusTone';
@@ -97,12 +97,15 @@ export function vulnScanAnswer(scan: VulnerabilityScan, options: VulnScanAnswerO
         line: 'No vulnerabilities were found in the packages this scan read, but the secrets or misconfigs could not be loaded, so this is not a clean result.',
       };
     }
-    if (readNoPackages(scan.os_info)) {
-      // The scanner recognised no operating system, so it read no packages: an empty
-      // list says nothing about software built from source or copied into the image.
+    const coverage = packageCoverage(scan);
+    if (coverage !== 'read') {
+      // Nothing was read, or the record does not say: an empty list says nothing about
+      // software built from source or copied into the image.
       return {
         tone: 'neutral', icon: ShieldQuestion, title: 'not verified',
-        line: 'No operating system or packages were read from this image, so the empty result is not a pass.',
+        line: coverage === 'none'
+          ? 'No operating system or packages were read from this image, so the empty result is not a pass.'
+          : 'This scan did not report whether any packages were read, so the empty result is not a pass.',
       };
     }
     return {

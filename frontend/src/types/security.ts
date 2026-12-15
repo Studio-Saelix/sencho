@@ -77,6 +77,8 @@ export interface VulnerabilityScan {
   scanners_used: string;
   highest_severity: VulnSeverity | null;
   os_info: string | null;
+  /** 1 when packages were read, 0 when none were, null or absent when not known (older nodes and rows). */
+  packages_read?: number | null;
   trivy_version: string | null;
   scan_duration_ms: number | null;
   triggered_by: VulnScanTrigger;
@@ -232,6 +234,8 @@ export interface ScanSummary {
   scan_id: number;
   /** Operating system the scanner recognised, or null when it read no packages (a result with no findings then says nothing). Absent on older nodes. */
   os_info?: string | null;
+  /** Whether the scan read OS or language packages; false or null means an empty result is not evidence. Absent on older nodes. */
+  packages_read?: boolean | null;
   total: number;
   critical: number;
   high: number;

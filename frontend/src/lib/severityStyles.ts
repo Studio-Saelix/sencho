@@ -1,4 +1,4 @@
-import { readNoPackages } from '@/lib/scanCoverage';
+import { packageCoverage } from '@/lib/scanCoverage';
 import type { ScanSummary, VulnSeverity } from '@/types/security';
 
 export type SeverityKey = VulnSeverity | 'CLEAN' | 'FINDINGS' | 'UNVERIFIED';
@@ -12,14 +12,13 @@ export type ImageFilterValue = 'all' | SeverityKey | 'FIXABLE';
  * `FINDINGS` when the scan has only secrets/misconfigurations (stored
  * highest_severity is derived from CVEs alone), or `CLEAN` when nothing was
  * found in packages it could read, or `UNVERIFIED` when no CVEs were found but
- * the scan recognised no operating system or packages, so the empty result is
- * not evidence. Shared so the badge, sorting, and filtering all classify identically.
+ * the scan read no packages or does not say, so the empty result is not evidence. Shared so the badge, sorting, and filtering all classify identically.
  */
 export function getSeverityKey(summary: ScanSummary): SeverityKey {
   const hasNonVulnFindings = (summary.secret_count ?? 0) > 0 || (summary.misconfig_count ?? 0) > 0;
   if (summary.highest_severity) return summary.highest_severity;
   if (hasNonVulnFindings) return 'FINDINGS';
-  return readNoPackages(summary.os_info) ? 'UNVERIFIED' : 'CLEAN';
+  return packageCoverage(summary) === 'read' ? 'CLEAN' : 'UNVERIFIED';
 }
 
 export const SEVERITY_ROW_TINT: Record<VulnSeverity, string> = {

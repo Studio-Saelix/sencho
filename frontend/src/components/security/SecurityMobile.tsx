@@ -13,7 +13,7 @@ import type { SecurityTab } from '@/lib/events';
 import type { ImageExposureContext, ScanSummary, SecurityOverview, ScanDetailTab, VulnerabilityScan } from '@/types/security';
 import { NetworkExposedControl } from './ExposureNetworking';
 import type { IntentSavedHandler } from './imagesTargeting';
-import { readNoPackages } from '@/lib/scanCoverage';
+import { packageCoverage } from '@/lib/scanCoverage';
 
 export interface SecurityMobileTab {
   value: SecurityTab;
@@ -199,7 +199,7 @@ export function HistoryScanRow({ scan, selected, onToggle, onInspect }: {
   // classification is inlined rather than cast through getSeverityKey.
   const hasNonVuln = scan.secret_count > 0 || scan.misconfig_count > 0;
   const severityKey = scan.highest_severity
-    ?? (hasNonVuln ? 'FINDINGS' : readNoPackages(scan.os_info) ? 'UNVERIFIED' : 'CLEAN');
+    ?? (hasNonVuln ? 'FINDINGS' : packageCoverage(scan) === 'read' ? 'CLEAN' : 'UNVERIFIED');
 
   return (
     <div className="flex min-h-11 items-center gap-[11px] border-b border-hairline py-[11px] last:border-b-0">

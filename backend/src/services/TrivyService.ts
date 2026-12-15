@@ -177,6 +177,7 @@ interface TrivyRawMisconfig {
 
 interface TrivyRawResult {
     Target?: string;
+    Class?: string;
     Vulnerabilities?: TrivyRawVulnerability[];
     Secrets?: TrivyRawSecret[];
     Misconfigurations?: TrivyRawMisconfig[];
@@ -321,6 +322,8 @@ export interface TrivyScanResult {
     secrets: TrivySecret[];
     metadata: {
         os: string | null;
+        /** Whether packages were read; null when a stored row predates the field and names no OS. */
+        packagesRead?: boolean | null;
         trivyVersion: string | null;
         scanDurationMs: number;
     };
@@ -435,6 +438,13 @@ export function parseTrivyOutput(raw: string): {
     misconfigs: TrivyMisconfig[];
     os: string | null;
     /**
+     * True when the report holds a result for operating system or language
+     * packages, or names an operating system: the scanner read packages. False
+     * for an image no package manager describes (a binary copied onto an empty
+     * base), whose empty result says nothing about what runs in it.
+     */
+    packagesRead: boolean;
+    /**
      * The platform the analysed image actually is, from its config. Null for a
      * report that does not describe an image config (a filesystem or misconfig
      * scan), so callers that promised a platform can tell "not reported" from
@@ -524,7 +534,9 @@ export function parseTrivyOutput(raw: string): {
         Architecture: imageConfig?.architecture,
         Variant: imageConfig?.variant,
     });
-    return { vulnerabilities, secrets, misconfigs, os: osInfo, imagePlatform };
+    const packagesRead = osInfo !== null
+        || (parsed.Results ?? []).some((r) => r.Class === 'os-pkgs' || r.Class === 'lang-pkgs');
+    return { vulnerabilities, secrets, misconfigs, os: osInfo, packagesRead, imagePlatform };
 }
 
 /**
@@ -1126,6 +1138,9 @@ class TrivyService {
                         })),
                         metadata: {
                             os: cached.os_info,
+                            packagesRead: cached.packages_read == null
+                                ? (cached.os_info ? true : null)
+                                : cached.packages_read === 1,
                             trivyVersion: cached.trivy_version,
                             scanDurationMs: cached.scan_duration_ms ?? 0,
                         },
@@ -1181,7 +1196,7 @@ class TrivyService {
                 diag(
                     `scanImage: trivy exited after ${Date.now() - execStart}ms, output=${stdout.length} bytes`,
                 );
-                const { vulnerabilities, secrets, os: osInfo, imagePlatform } = parseTrivyOutput(stdout);
+                const { vulnerabilities, secrets, os: osInfo, packagesRead, imagePlatform } = parseTrivyOutput(stdout);
                 // The row, its cache key and its evidence will carry the
                 // requested platform. Refuse to write findings that describe
                 // another child: a missing report is "cannot prove", not a
@@ -1250,6 +1265,7 @@ class TrivyService {
                     secrets,
                     metadata: {
                         os: osInfo,
+                        packagesRead,
                         trivyVersion: this.version,
                         scanDurationMs: Date.now() - startedAt,
                     },
@@ -1383,6 +1399,7 @@ class TrivyService {
                 scanners_used: result.scannersUsed,
                 highest_severity: result.highestSeverity,
                 os_info: result.metadata.os,
+                packages_read: result.metadata.packagesRead == null ? null : result.metadata.packagesRead ? 1 : 0,
                 trivy_version: result.metadata.trivyVersion,
                 scan_duration_ms: result.metadata.scanDurationMs,
                 vuln_db_updated_at: result.fromCache ? (result.databaseUpdatedAt ?? null) : (dbInfo?.updatedAt ?? null),

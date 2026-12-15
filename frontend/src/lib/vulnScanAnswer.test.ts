@@ -52,6 +52,12 @@ describe('vulnScanAnswer', () => {
     expect(vulnScanAnswer(scan(), { evidencePartial: true })).toMatchObject({ tone: 'neutral' });
   });
 
+  it('never reads missing or negative package coverage as a pass', () => {
+    expect(vulnScanAnswer(scan({ os_info: null, packages_read: 0 }))).toMatchObject({ tone: 'neutral', title: 'not verified' });
+    expect(vulnScanAnswer(scan({ os_info: null, packages_read: null }))).toMatchObject({ tone: 'neutral', title: 'not verified' });
+    expect(vulnScanAnswer(scan({ os_info: null, packages_read: 1 }))).toMatchObject({ tone: 'success' });
+  });
+
   it('keeps the partial counts visible on a scan still running', () => {
     expect(vulnScanAnswer(scan({ status: 'in_progress', high_count: 2 })).line).toContain('2 high so far.');
   });

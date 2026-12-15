@@ -86,7 +86,7 @@ export function SeverityBadge({ summary, onClick, tooltip = true }: { summary: S
                         )}
                         {key === 'UNVERIFIED' && (
                             <div className="max-w-[240px] text-stat-subtitle font-sans normal-case">
-                                No packages were read from this image, so the empty result is not a pass. {SCAN_BLIND_SPOTS}
+                                No packages were read from this image, or the scan did not say, so the empty result is not a pass. {SCAN_BLIND_SPOTS}
                             </div>
                         )}
                     </div>
