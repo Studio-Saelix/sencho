@@ -13,10 +13,10 @@
 # MaxBytesReader header race, HIGH) that 1.27.3 shipped.
 ARG GO_IMAGE=golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
 
-# restic 0.19.1, tag v0.19.1. The tag-to-commit match is checked below, so a
+# restic 0.20.0, tag v0.20.0. The tag-to-commit match is checked below, so a
 # moved tag or a wrong SHA fails the build instead of shipping different code.
-ARG RESTIC_VERSION=0.19.1
-ARG RESTIC_COMMIT=6aa3a516ce654808a1f28f9fa21e9b7c8e6e90bf
+ARG RESTIC_VERSION=0.20.0
+ARG RESTIC_COMMIT=9c88ff768f10c192dc6a87619a65a16374080e33
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS restic-builder
 
@@ -34,7 +34,7 @@ RUN git init --quiet . \
  && test "$(git rev-parse HEAD)" = "${RESTIC_COMMIT}" \
  && test "$(cat VERSION)" = "${RESTIC_VERSION}"
 
-# Dependency floors. Each is above the version restic v0.19.1 resolves, because
+# Dependency floors. Each is above the version restic v0.20.0 resolves, because
 # that resolution carries a HIGH finding this image would otherwise ship. The
 # versions match the floors the main Dockerfile already carries where they
 # overlap, so one triage covers both binaries:
