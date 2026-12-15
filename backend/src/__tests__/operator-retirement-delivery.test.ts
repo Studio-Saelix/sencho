@@ -16,6 +16,8 @@ import { HubOperatorKeyService, type HubKeyRetirementNotice } from '../services/
 import { NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
 import {
   deliverRetirementsToAllProxyNodes,
+  deliverRetirementsToNode,
+  RETIREMENT_REFRESH_INTERVAL_MS,
   setRetirementTransportForTest,
   type CapabilityAnswer,
   type PushOutcome,
@@ -326,6 +328,77 @@ describe('a node the hub cannot reach, or that cannot take the notice', () => {
     const net = stubNetwork({ capability: () => 'supported' });
     await deliverRetirementsToAllProxyNodes();
     expect(net.pushes).toHaveLength(1);
+    expect(await stateOf(oldKid, node.id)).toBe('enforced');
+  });
+});
+
+describe('a pin that comes back after the node answered', () => {
+  function ageAck(nodeId: number, ms: number): void {
+    DatabaseService.getInstance().getDb()
+      .prepare('UPDATE operator_key_retirement_acks SET acked_at = acked_at - ? WHERE node_id = ?').run(ms, nodeId);
+  }
+
+  it('asks an answered node again after the refresh interval and marks a pin that was re-added', async () => {
+    const { oldKid } = rolloverOnHub();
+    const node = addProxy('delivery-refresh');
+    let nodeAnswer = 'marked';
+    const net = stubNetwork({
+      push: (_url, _attempt, notices) => ({
+        kind: 'answered',
+        results: notices.map((notice) => ({ kid: notice.kid, result: nodeAnswer })),
+      }),
+    });
+    await retire(oldKid);
+    await waitForPushes(net.pushes, 1);
+    await settled(oldKid, node.id, 'enforced');
+
+    // Fresh answer: later sweeps stay quiet.
+    ageAck(node.id, RETIREMENT_REFRESH_INTERVAL_MS - 60_000);
+    await deliverRetirementsToAllProxyNodes();
+    expect(net.pushes).toHaveLength(1);
+
+    // Past the interval the node is asked again. Its pin was re-added as not
+    // retired, so it marks it again, and the answer refreshes the evidence.
+    ageAck(node.id, 120_000);
+    await deliverRetirementsToAllProxyNodes();
+    expect(net.pushes).toHaveLength(2);
+    expect(net.pushes[1].body.notices.map((notice) => notice.kid)).toEqual([oldKid]);
+    expect(await stateOf(oldKid, node.id)).toBe('enforced');
+    nodeAnswer = 'already_retired';
+    await deliverRetirementsToAllProxyNodes();
+    expect(net.pushes).toHaveLength(2);
+  });
+
+  it('asks a node again at once when it is added or edited, whatever it answered before', async () => {
+    const { oldKid } = rolloverOnHub();
+    const node = addProxy('delivery-forced');
+    const net = stubNetwork();
+    await retire(oldKid);
+    await waitForPushes(net.pushes, 1);
+    await settled(oldKid, node.id, 'enforced');
+
+    await deliverRetirementsToNode(node.id);
+    expect(net.pushes).toHaveLength(1);
+    await deliverRetirementsToNode(node.id, { force: true });
+    expect(net.pushes).toHaveLength(2);
+  });
+
+  it('keeps the earlier answer when a refresh cannot reach the node', async () => {
+    const { oldKid } = rolloverOnHub();
+    const node = addProxy('delivery-refresh-offline');
+    let online = true;
+    const net = stubNetwork({
+      push: (_url, _attempt, notices) => online
+        ? { kind: 'answered', results: notices.map((notice) => ({ kid: notice.kid, result: 'marked' })) }
+        : { kind: 'failed' },
+    });
+    await retire(oldKid);
+    await waitForPushes(net.pushes, 1);
+    await settled(oldKid, node.id, 'enforced');
+    ageAck(node.id, RETIREMENT_REFRESH_INTERVAL_MS + 1000);
+    online = false;
+    await deliverRetirementsToAllProxyNodes();
+    expect(net.pushes).toHaveLength(2);
     expect(await stateOf(oldKid, node.id)).toBe('enforced');
   });
 });

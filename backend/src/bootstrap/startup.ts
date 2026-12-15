@@ -518,12 +518,17 @@ export async function startServer(server: Server): Promise<void> {
   // pending delivery survives a restart. A node added or edited gets its own
   // attempt at once instead of waiting for the next sweep.
   RetirementDeliverySweep.getInstance().start();
-  NodeRegistry.getInstance().on('node-updated', (nodeId: number) => {
-    void deliverRetirementsToNode(nodeId).catch(() => undefined);
-  });
-  NodeRegistry.getInstance().on('node-added', (nodeId: number) => {
-    void deliverRetirementsToNode(nodeId).catch(() => undefined);
-  });
+  // A node added or edited by hand is asked again whatever it answered before.
+  const pushRetirementsTo = (nodeId: number): void => {
+    deliverRetirementsToNode(nodeId, { force: true }).catch((error) => {
+      console.warn(
+        `[OperatorKeyRetirement] Delivery to node ${nodeId} failed:`,
+        error instanceof Error ? error.message : 'unknown',
+      );
+    });
+  };
+  NodeRegistry.getInstance().on('node-updated', pushRetirementsTo);
+  NodeRegistry.getInstance().on('node-added', pushRetirementsTo);
 
   // Drop the cached /api/meta entry on tunnel reconnect so the next
   // /api/nodes/:id/meta refetches fresh capabilities and version through

@@ -31,6 +31,13 @@ const CACHE_NAMESPACE = 'operator-key-retirement-capability';
 const SWEEP_INTERVAL_MS = 3 * 60 * 1000;
 const SWEEP_INITIAL_DELAY_MS = 20_000;
 const PUSH_TIMEOUT_MS = 15_000;
+/**
+ * An answered node is asked again after this long. The notice is idempotent, so
+ * a repeat costs one small request, and it catches a node whose pin came back
+ * after the answer: a restored data directory, or an administrator who pinned
+ * the retired key again on purpose.
+ */
+export const RETIREMENT_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 
 export type RetirementPushResult = 'marked' | 'already_retired' | 'unknown_pin' | 'invalid_proof';
 
@@ -166,14 +173,28 @@ export async function refreshProxyRetirementCapabilities(now = Date.now()): Prom
   }));
 }
 
-/** Notices this node has no enforcing answer for, under its current identity. */
-function pendingNotices(node: Node, notices: readonly HubKeyRetirementNotice[]): HubKeyRetirementNotice[] {
+/**
+ * Notices this node has no fresh enforcing answer for, under its current
+ * identity and target. With `force` every notice counts, so a node that was
+ * just added or edited is asked again whatever it answered before.
+ */
+function pendingNotices(
+  node: Node,
+  notices: readonly HubKeyRetirementNotice[],
+  now: number,
+  force: boolean,
+): HubKeyRetirementNotice[] {
+  if (force) return [...notices];
   const acks = DatabaseService.getInstance().getOperatorKeyRetirementAcks().filter((row) => row.node_id === node.id);
   const identity = node.operator_installation_id ?? null;
   const target = retirementTargetFingerprint(node.api_url);
   return notices.filter((notice) => {
     const ack = acks.find((row) => row.kid === notice.kid);
-    return !(ack && ack.acked_at !== null && ack.installation_id === identity && ack.target === target);
+    return !(ack
+      && ack.acked_at !== null
+      && now - ack.acked_at < RETIREMENT_REFRESH_INTERVAL_MS
+      && ack.installation_id === identity
+      && ack.target === target);
   });
 }
 
@@ -182,28 +203,28 @@ const inFlight = new Map<number, Promise<void>>();
 /**
  * Push every pending retirement notice to one proxy node and store its answer.
  * Safe to call at any time and from any trigger: concurrent calls for a node
- * share one push, a node with nothing pending is not contacted beyond the
+ * share one push, a node whose answer is fresh is not contacted beyond the
  * cached capability answer, and a node without the capability is left alone.
  */
-export function deliverRetirementsToNode(nodeId: number): Promise<void> {
+export function deliverRetirementsToNode(nodeId: number, options: { force?: boolean } = {}): Promise<void> {
   const existing = inFlight.get(nodeId);
   if (existing) return existing;
-  const run = deliverNow(nodeId).finally(() => inFlight.delete(nodeId));
+  const run = deliverNow(nodeId, options.force === true).finally(() => inFlight.delete(nodeId));
   inFlight.set(nodeId, run);
   return run;
 }
 
-async function deliverNow(nodeId: number): Promise<void> {
+async function deliverNow(nodeId: number, force: boolean): Promise<void> {
   const node = DatabaseService.getInstance().getNode(nodeId);
   if (!node || node.type !== 'remote' || node.mode === 'pilot_agent') return;
 
   const service = HubOperatorKeyService.getInstance();
   const notices = service.getRetirementNotices();
   if (notices.length === 0) return;
-  const pending = pendingNotices(node, notices);
+  const now = Date.now();
+  const pending = pendingNotices(node, notices, now, force);
   if (pending.length === 0) return;
 
-  const now = Date.now();
   if ((await nodeCapability(node, now)) !== true) return;
   const target = NodeRegistry.getInstance().getProxyTarget(nodeId);
   if (!target) return;
