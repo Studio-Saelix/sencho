@@ -10,6 +10,8 @@ vi.mock('../services/DatabaseService', () => ({
     DatabaseService: {
         getInstance: () => ({
             getSystemState: mockGetSystemState,
+            // Pass-through for the sealed key; sealing is covered in at-rest-signing-and-license.test.ts.
+            getLicenseKey: () => mockGetSystemState('license_key'),
         }),
     },
 }));
