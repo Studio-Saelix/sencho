@@ -38,6 +38,8 @@ Sencho applies any necessary database migrations automatically on startup. Datab
 
 The meaning of `requireUserSession` on a node therefore changes: for settings, maintenance and diagnostics it means a person session, or an API token an administrator has explicitly enabled for node administration. Destructive recovery, exports and security writes accept only a person session, and a granted token is refused there with `403 SESSION_REQUIRED`. User management is never delegated. A node accepts a version 2 token assertion only when it advertises `operator-assertion-v2`; a version 2 node still accepts a version 1 session assertion from an older hub. See [API tokens enabled for node administration](/operations/operator-administration#api-tokens-enabled-for-node-administration) and the [token API](/features/api-tokens#node-administration-grant).
 
+Upgrade every Pilot to 0.98.7 or later before you rely on hub operator key retirement. A Pilot older than 0.98.7 never marks a retired key as retired, and a proxy node never receives the retirement from the hub, so both keep accepting a retired key until its pin is removed on the node. See [What retirement enforces](/operations/operator-administration#what-retirement-enforces).
+
 ---
 
 ## Upgrading to 0.98.6
