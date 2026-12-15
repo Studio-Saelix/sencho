@@ -133,6 +133,7 @@ Every Sencho release ships with a static list of capabilities. The current list 
 | `operator-sessions-v1` | A node that requires a signed-in user session for node-local settings writes, maintenance mutations, diagnostics and environment, or an API token an administrator has explicitly enabled for node administration. User management stays local and is never delegated. Destructive recovery, exports and security writes require a person session. |
 | `operator-assertion-v1` | A node that verifies a hub operator assertion against a pinned hub key, so a hub administrator acts as themselves within their role |
 | `operator-assertion-v2` | A node that parses the version 2 claim set, so a hub can delegate an enabled token's node administration with the token id recorded in the audit row |
+| `operator-key-retirement-v1` | A node that accepts a signed hub key retirement over its node credential, so a retired key stops being accepted there without a local administrator removing the pin |
 
 <Note>
   `vulnerability-scanning` is advertised only when the Trivy binary is present on the node. If a node has no scanner installed, it omits this capability and the scanning UI is replaced by a lock card whose body reads "Install a scanner from the Scanner setup tab." instead of the generic upgrade message.

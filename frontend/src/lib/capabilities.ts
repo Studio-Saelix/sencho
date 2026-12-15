@@ -86,6 +86,9 @@ export const CAPABILITIES = [
   // `cred` and `token_id`) and verify a hub-delegated token on the session-gated
   // administrative routes. A hub never mints version 2 to a node without it.
   'operator-assertion-v2',
+  // A node whose retirement route accepts signed hub key retirements over its
+  // node credential. The hub pushes a retirement only to a node that has it.
+  'operator-key-retirement-v1',
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
