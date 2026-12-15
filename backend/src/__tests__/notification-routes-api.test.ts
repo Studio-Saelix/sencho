@@ -596,7 +596,7 @@ describe('Apprise notification routes - redaction and preserve-on-write', () => 
     expect(after).toEqual(before);
   });
 
-  it('PUT Apprise-to-Discord with a raw URL stores plaintext Discord credentials', async () => {
+  it('PUT Apprise-to-Discord with a raw URL seals the Discord URL and drops the Apprise config', async () => {
     const created = await request(app)
       .post('/api/notification-routes')
       .set('Cookie', authCookie)
@@ -622,9 +622,10 @@ describe('Apprise notification routes - redaction and preserve-on-write', () => 
       .prepare('SELECT channel_type, channel_url, config FROM notification_routes WHERE id = ?')
       .get(id) as { channel_type: string; channel_url: string; config: string | null };
     expect(raw.channel_type).toBe('discord');
-    expect(raw.channel_url).toBe(discordUrl);
-    expect(raw.channel_url.startsWith('enc:')).toBe(false);
+    expect(raw.channel_url.startsWith('enc:')).toBe(true);
+    expect(raw.channel_url).not.toContain('token-secret');
     expect(raw.config).toBeNull();
+    expect(DatabaseService.getInstance().getNotificationRoute(id)?.channel_url).toBe(discordUrl);
 
     await request(app).delete(`/api/notification-routes/${id}`).set('Cookie', authCookie);
   });
@@ -646,7 +647,9 @@ describe('Apprise notification routes - redaction and preserve-on-write', () => 
     const before = DatabaseService.getInstance().getDb()
       .prepare('SELECT channel_url FROM notification_routes WHERE id = ?')
       .get(id) as { channel_url: string };
-    expect(before.channel_url).toBe(notifyUrl);
+    expect(before.channel_url.startsWith('enc:')).toBe(true);
+    expect(before.channel_url).not.toContain('promote-key');
+    expect(DatabaseService.getInstance().getNotificationRoute(id)?.channel_url).toBe(notifyUrl);
 
     const res = await request(app)
       .put(`/api/notification-routes/${id}`)

@@ -84,13 +84,16 @@ describe('notification channel config column migration', () => {
     const agent = db.getDb().prepare('SELECT type, url, config FROM agents WHERE type = ?').get('discord') as {
       type: string; url: string; config: string | null;
     };
-    expect(agent.url).toBe('https://discord.example/webhook/legacy');
+    // Legacy plaintext is sealed by the startup migration and still opens to the same value.
+    expect(agent.url.startsWith('enc:')).toBe(true);
+    expect(db.getAgents(1).find(a => a.type === 'discord')!.url).toBe('https://discord.example/webhook/legacy');
     expect(agent.config).toBeNull();
 
     const route = db.getDb().prepare('SELECT name, channel_url, config FROM notification_routes WHERE name = ?').get('Legacy') as {
       name: string; channel_url: string; config: string | null;
     };
-    expect(route.channel_url).toBe('https://hooks.slack.com/services/legacy');
+    expect(route.channel_url.startsWith('enc:')).toBe(true);
+    expect(db.getNotificationRoutes().find(r => r.name === 'Legacy')!.channel_url).toBe('https://hooks.slack.com/services/legacy');
     expect(route.config).toBeNull();
 
     // Idempotent reopen: columns stay singular and values stay intact.
@@ -102,7 +105,8 @@ describe('notification channel config column migration', () => {
     const agent2 = db2.getDb().prepare('SELECT url, config FROM agents WHERE type = ?').get('discord') as {
       url: string; config: string | null;
     };
-    expect(agent2.url).toBe('https://discord.example/webhook/legacy');
+    expect(agent2.url.startsWith('enc:')).toBe(true);
+    expect(db2.getAgents(1).find(a => a.type === 'discord')!.url).toBe('https://discord.example/webhook/legacy');
     expect(agent2.config).toBeNull();
   });
 

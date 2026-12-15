@@ -1895,6 +1895,7 @@ export class DatabaseService {
         this.migratePublicExposure();
         this.migrateSealedSecrets();
         this.migrateCommunitySupportPromptIdentity();
+        this.migrateEncryptNotificationChannelUrls();
         applyApiTokenNodeAdministrationColumn(this.db);
 
         // Reset the cache once at end of constructor in case any migration
@@ -3693,6 +3694,35 @@ stmt.run('gitops_schema_version', '1');
         }
     }
 
+    /**
+     * Seal every notification channel URL at rest. Discord, Slack, ntfy and
+     * generic webhook URLs carry the bearer token in the path or query, so they
+     * get the same `enc:` form Apprise endpoints already use. Per-row and
+     * idempotent: rows already sealed are skipped, so an interrupted pass or a
+     * second boot converges. Legacy plaintext stays readable until sealed.
+     */
+    public migrateEncryptNotificationChannelUrls(): void {
+        const crypto = CryptoService.getInstance();
+        this.db.transaction(() => {
+            const agents = this.db.prepare("SELECT id, type, url, config FROM agents").all() as Array<{ id: number; type: string; url: string | null; config: string | null }>;
+            for (const row of agents) {
+                const url = row.url && !crypto.isEncrypted(row.url) ? crypto.encrypt(row.url) : row.url;
+                const config = row.type === 'apprise' && row.config && !crypto.isEncrypted(row.config) ? crypto.encrypt(row.config) : row.config;
+                if (url !== row.url || config !== row.config) {
+                    this.db.prepare('UPDATE agents SET url = ?, config = ? WHERE id = ?').run(url, config, row.id);
+                }
+            }
+            const routes = this.db.prepare("SELECT id, channel_type, channel_url, config FROM notification_routes").all() as Array<{ id: number; channel_type: string; channel_url: string | null; config: string | null }>;
+            for (const row of routes) {
+                const url = row.channel_url && !crypto.isEncrypted(row.channel_url) ? crypto.encrypt(row.channel_url) : row.channel_url;
+                const config = row.channel_type === 'apprise' && row.config && !crypto.isEncrypted(row.config) ? crypto.encrypt(row.config) : row.config;
+                if (url !== row.channel_url || config !== row.config) {
+                    this.db.prepare('UPDATE notification_routes SET channel_url = ?, config = ? WHERE id = ?').run(url, config, row.id);
+                }
+            }
+        })();
+    }
+
     private migrateSSOColumns(): void {
         const maybeAddCol = (table: string, col: string, def: string) => {
             try { this.db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run(); } catch (e: unknown) {
@@ -4943,16 +4973,18 @@ stmt.run('gitops_schema_version', '1');
         return CryptoService.getInstance().decrypt(value);
     }
 
-    /** Seal or pass through url/config depending on whether the channel is Apprise. */
-    private storeAppriseFields(
+    /**
+     * Seal the endpoint URL for every channel type (the token lives in it) and
+     * the config blob for Apprise only.
+     */
+    private storeChannelFields(
         isApprise: boolean,
         url: string,
         config: string | null | undefined,
     ): { url: string; config: string | null } {
-        if (!isApprise) return { url, config: config ?? null };
         return {
             url: this.sealAppriseSecret(url) ?? '',
-            config: this.sealAppriseSecret(config ?? null),
+            config: isApprise ? this.sealAppriseSecret(config ?? null) : (config ?? null),
         };
     }
 
@@ -4962,29 +4994,29 @@ stmt.run('gitops_schema_version', '1');
      * otherwise 500 GET /agents and silently drop every notification channel.
      * Empty url/config forces the operator to re-enter credentials to repair.
      */
-    private loadAppriseFields(
+    private loadChannelFields(
         isApprise: boolean,
         url: string,
         config: string | null | undefined,
     ): { url: string; config: string | null } {
-        if (!isApprise) return { url, config: config ?? null };
         try {
             return {
                 url: this.openAppriseSecret(url) ?? '',
-                config: this.openAppriseSecret(config ?? null),
+                config: isApprise ? this.openAppriseSecret(config ?? null) : (config ?? null),
             };
         } catch (e) {
+            // Fail closed: never hand the ciphertext (or a half-decrypted value) to a sender.
             console.error(
-                '[DatabaseService] Failed to decrypt Apprise credentials; isolating row:',
+                '[DatabaseService] Failed to decrypt notification channel credentials; isolating row:',
                 (e as Error).message,
             );
-            return { url: '', config: null };
+            return { url: '', config: isApprise ? null : (config ?? null) };
         }
     }
 
     private mapAgentRow(row: any): Agent {
         const type = row.type as Agent['type'];
-        const fields = this.loadAppriseFields(type === 'apprise', row.url as string, row.config as string | null);
+        const fields = this.loadChannelFields(type === 'apprise', row.url as string, row.config as string | null);
         return {
             ...row,
             type,
@@ -5005,7 +5037,7 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public upsertAgent(nodeId: number, agent: Agent): void {
-        const stored = this.storeAppriseFields(agent.type === 'apprise', agent.url, agent.config);
+        const stored = this.storeChannelFields(agent.type === 'apprise', agent.url, agent.config);
         const existing = this.db.prepare('SELECT id FROM agents WHERE node_id = ? AND type = ?').get(nodeId, agent.type) as any;
         if (existing) {
             const stmt = this.db.prepare('UPDATE agents SET url = ?, enabled = ?, config = ?, payload_template = ? WHERE node_id = ? AND type = ?');
@@ -5020,7 +5052,7 @@ stmt.run('gitops_schema_version', '1');
 
     private parseNotificationRoute(row: Record<string, unknown>): NotificationRoute {
         const channel_type = row.channel_type as 'discord' | 'slack' | 'webhook' | 'apprise' | 'ntfy';
-        const fields = this.loadAppriseFields(
+        const fields = this.loadChannelFields(
             channel_type === 'apprise',
             row.channel_url as string,
             row.config as string | null,
@@ -5069,7 +5101,7 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public createNotificationRoute(route: Omit<NotificationRoute, 'id'>): NotificationRoute {
-        const stored = this.storeAppriseFields(route.channel_type === 'apprise', route.channel_url, route.config);
+        const stored = this.storeChannelFields(route.channel_type === 'apprise', route.channel_url, route.config);
         const result = this.db.prepare(
             'INSERT INTO notification_routes (name, node_id, stack_patterns, label_ids, categories, levels, route_keys, channel_type, channel_url, config, priority, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         ).run(
@@ -5114,7 +5146,7 @@ stmt.run('gitops_schema_version', '1');
         if (updates.channel_type !== undefined) { fields.push('channel_type = ?'); values.push(updates.channel_type); }
         if (updates.channel_url !== undefined) {
             fields.push('channel_url = ?');
-            values.push(sealApprise ? (this.sealAppriseSecret(updates.channel_url) ?? '') : updates.channel_url);
+            values.push(this.sealAppriseSecret(updates.channel_url) ?? '');
         }
         if ('config' in updates) {
             fields.push('config = ?');

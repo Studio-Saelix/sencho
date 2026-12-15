@@ -44,6 +44,14 @@ The migration is forward-only, idempotent, and safe to interrupt. Each plaintext
 
 If you roll back to a previous release after the migration has run, the older binary does not decrypt these fields. Deploy webhook triggers on migrated rows fail signature verification, and cloud backup cannot authenticate with migrated S3 access keys, until you restore the data directory from a backup taken before the upgrade together with the matching `encryption.key`. A connection test on the older binary may still report success against a server that does not check credentials; only real upload or download traffic proves the key. Do not downgrade past this release without a data-directory backup, for the same reason as for encrypted remote node API tokens. See [Backup before upgrading](#backup-before-upgrading) and [Backup & Restore](/operations/backup).
 
+### Notification channel URLs encrypted at rest
+
+Discord, Slack, ntfy and generic webhook URLs carry a secret token in their path or query. On first boot after this release, Sencho encrypts every saved channel URL, both the global channels and the routing rules, with the instance data key in `encryption.key`. Apprise endpoints were already encrypted. Alerts keep going to the same destinations, and the Settings page still shows only a redacted address.
+
+The migration is forward-only, idempotent, and safe to interrupt. Each plaintext URL is rewritten once at startup, and plaintext values stay readable until they are migrated. If a stored URL cannot be decrypted, for example after restoring a database without its matching `encryption.key`, that one channel shows an empty URL and reports `Stored channel URL could not be read; re-enter it to repair this channel` in the alert's delivery errors, instead of sending anything. Re-enter the URL to repair it.
+
+If you roll back to a previous release after the migration has run, the older binary does not decrypt these URLs. It cannot deliver to an encrypted channel, so Discord, Slack, ntfy and webhook alerts stop, and it never sends or displays the plaintext token. Restore the data directory from a backup taken before the upgrade together with the matching `encryption.key` to resume delivery, or re-enter each channel URL on the older release, which stores it as plaintext again. Do not downgrade past this release without a data-directory backup. See [Backup before upgrading](#backup-before-upgrading).
+
 ---
 
 ## Upgrading to 0.98.7
