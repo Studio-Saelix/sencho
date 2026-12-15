@@ -47,4 +47,28 @@ export default defineConfig([
       'react-refresh/only-export-components': 'warn',
     },
   },
+  {
+    // Early tripwire for the phone 44px hit target. It only flags a short size
+    // class written as a plain string on a button or link in the covered
+    // phone surface; the browser measurement in e2e/hit-target.spec.ts is the
+    // real check. Size such controls with hitTarget() from @/lib/hit-target.
+    files: [
+      'src/components/sidebar/**/*.tsx',
+      'src/components/MobileMoreMenu.tsx',
+      'src/components/NotificationPanel.tsx',
+      'src/components/ui/checkbox.tsx',
+    ],
+    ignores: ['**/*.test.tsx', '**/__tests__/**'],
+    rules: {
+      'no-restricted-syntax': [
+        'warn',
+        {
+          selector:
+            "JSXOpeningElement[name.name=/^(button|Button|a)$/] > JSXAttribute[name.name='className'] > Literal[value=/(^|\\s)(h|w|size)-([0-9]|10)(\\s|$)/]:not([value=/max-md:(min-h|h|size)-11/])",
+          message:
+            'Short fixed size on a tappable control. Use hitTarget() from @/lib/hit-target so phones get a 44px hit area.',
+        },
+      ],
+    },
+  },
 ])

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { hitTarget } from '@/lib/hit-target';
 import {
     Bell,
     BellOff,
@@ -225,7 +226,7 @@ export function NotificationPanel({
                 <Button
                     variant="ghost"
                     size="icon"
-                    className="relative h-8 w-8 rounded-lg"
+                    className={hitTarget('grow', 'relative h-8 w-8 rounded-lg')}
                     title="Notifications"
                     aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : 'Notifications'}
                 >

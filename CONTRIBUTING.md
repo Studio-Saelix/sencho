@@ -49,6 +49,16 @@ See the rest of this file for the most important contributor-facing standards (T
 
 The project uses `strict: true`. Write code that compiles without `any` casts or `@ts-ignore`. If a library lacks types, import `@types/...` or use `unknown` with narrowing.
 
+## Phone Hit Targets
+
+On a phone (below the `md` breakpoint) every tappable control must have a hit area of at least 44 by 44 CSS pixels. Size a button, link or icon control with `hitTarget()` from `frontend/src/lib/hit-target.ts`: `grow` (the default) makes the control itself 44px on phones, and `extend` keeps the visible box and adds a centred invisible `::after` layer. Nothing changes at `md` and above.
+
+`e2e/hit-target.spec.ts` measures the rendered boxes in a 390px browser (`npx playwright test e2e/hit-target.spec.ts`). A class string is not a measurement: the check unions each control's own box with its `::before` and `::after` boxes, resolves them against the containing block's padding box, and clips them to any ancestor that hides overflow. It fails when either side is under 44px. The same spec includes a fixture whose layer is sized against the border box and lands 2px short, so the check is proven to fail on it. Add a new phone screen to the spec when you build one.
+
+Overlap rule: an extended hit area may overlap another control's extended hit area, but never another control's own visible box.
+
+The ESLint warning on short size classes in the covered files is an early hint only.
+
 ## Contributing to Community
 
 This public repository is the AGPLv3 **Community** product. Contributions here stay under AGPLv3 for the Community product. We will not take a Community contribution and move it behind a paid gate.

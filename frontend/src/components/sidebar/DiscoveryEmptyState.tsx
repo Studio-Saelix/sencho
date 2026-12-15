@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { hitTarget } from '@/lib/hit-target';
 import { FolderSearch, Plus, Layers, RefreshCw, Loader2, AlertCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { apiFetch } from '@/lib/api';
@@ -104,13 +105,13 @@ export function DiscoveryEmptyState({
           </p>
         ) : null}
         {onOpenAdopt ? (
-          <Button size="sm" className="mt-4 w-full" onClick={onOpenAdopt}>
+          <Button size="sm" className={hitTarget('grow', 'mt-4 w-full')} onClick={onOpenAdopt}>
             <FolderSearch className="mr-1.5 h-4 w-4" strokeWidth={1.5} />
             Adopt existing files
           </Button>
         ) : null}
         {canCreate && onOpenCreate ? (
-          <Button size="sm" variant="outline" className="mt-2 w-full" onClick={onOpenCreate}>
+          <Button size="sm" variant="outline" className={hitTarget('grow', 'mt-2 w-full')} onClick={onOpenCreate}>
             <Plus className="mr-1.5 h-4 w-4" strokeWidth={1.5} />
             New stack
           </Button>
@@ -129,13 +130,13 @@ export function DiscoveryEmptyState({
       </p>
       <div className="mt-4 flex flex-col gap-2">
         {canCreate && onOpenCreate ? (
-          <Button size="sm" className="w-full" onClick={onOpenCreate}>
+          <Button size="sm" className={hitTarget('grow', 'w-full')} onClick={onOpenCreate}>
             <Plus className="mr-1.5 h-4 w-4" strokeWidth={1.5} />
             New stack
           </Button>
         ) : null}
         {onScan ? (
-          <Button size="sm" variant="outline" className="w-full" onClick={onScan}>
+          <Button size="sm" variant="outline" className={hitTarget('grow', 'w-full')} onClick={onScan}>
             <RefreshCw className="mr-1.5 h-4 w-4" strokeWidth={1.5} />
             Scan stacks folder
           </Button>

@@ -59,7 +59,7 @@ export function SidebarSearch({ value, onValueChange }: SidebarSearchProps) {
         placeholder="Search stacks..."
         value={local}
         onValueChange={handleChange}
-        className="h-9 border-none"
+        className="h-9 max-md:h-11 border-none"
       />
     </div>
   );
