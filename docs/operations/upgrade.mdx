@@ -24,7 +24,7 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.99.0 changes how API callers retire hub operator keys, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
@@ -32,13 +32,17 @@ Sencho applies any necessary database migrations automatically on startup. Datab
 
 ---
 
+## Upgrading to 0.99.0
+
+Scripts that retire a hub operator key with `POST /api/operator-trust/hub-key/{kid}/retire` and the body `{"confirm": true}` now receive `409 UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT` in a fleet where any remote node is not `enforced` for that key. That includes every fleet with a proxy node and every Pilot older than 0.98.7. The key stays trusted and the answer lists those nodes in `nodesNotEnforcing`. To retire anyway, send `{"confirm": true, "acknowledgeUnenforcedNodes": true}`, ideally after reading the list. The `200` response and the hub's key list now also report each node's state. A fleet where every node is `enforced` retires as before. See [Which nodes still accept a retired key](/operations/operator-administration#which-nodes-still-accept-a-retired-key).
+
 ## Upgrading to 0.98.7
 
 0.98.7 lets a Full Admin API token act on a capable remote node for the settings, maintenance and diagnostics routes, but only after an administrator explicitly enables node administration on that token. The grant is off by default, including for every existing token, and its column is added and backfilled to off at startup. No token gains the reach by upgrading. Destructive recovery, exports and security writes are not part of the grant and need a signed-in person.
 
 The meaning of `requireUserSession` on a node therefore changes: for settings, maintenance and diagnostics it means a person session, or an API token an administrator has explicitly enabled for node administration. Destructive recovery, exports and security writes accept only a person session, and a granted token is refused there with `403 SESSION_REQUIRED`. User management is never delegated. A node accepts a version 2 token assertion only when it advertises `operator-assertion-v2`; a version 2 node still accepts a version 1 session assertion from an older hub. See [API tokens enabled for node administration](/operations/operator-administration#api-tokens-enabled-for-node-administration) and the [token API](/features/api-tokens#node-administration-grant).
 
-Upgrade every Pilot to 0.98.7 or later before you rely on hub operator key retirement. A Pilot older than 0.98.7 never marks a retired key as retired, and a proxy node never receives the retirement from the hub, so both keep accepting a retired key until its pin is removed on the node. See [What retirement enforces](/operations/operator-administration#what-retirement-enforces).
+Upgrade every Pilot to 0.98.7 or later before you rely on hub operator key retirement. A Pilot older than 0.98.7 never marks a retired key as retired, and a proxy node never receives the retirement from the hub, so both keep accepting a retired key until its pin is removed on the node. See [What retirement enforces](/operations/operator-administration#what-retirement-enforces) and [Which nodes still accept a retired key](/operations/operator-administration#which-nodes-still-accept-a-retired-key) for what the hub shows per node.
 
 ---
 

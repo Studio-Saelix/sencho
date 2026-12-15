@@ -147,6 +147,19 @@ components:
           description: Machine-readable error code (e.g., `PAID_REQUIRED`, `SCOPE_DENIED`).
           enum: [PAID_REQUIRED, SCOPE_DENIED]
 
+    HubKeyNodeRetirement:
+      type: object
+      required: [nodeId, name, state]
+      properties:
+        nodeId:
+          type: integer
+        name:
+          type: string
+        state:
+          type: string
+          enum: [enforced, pending, cannot_enforce, unknown]
+          description: "`enforced` means the node reports it no longer trusts the key. `pending` means it can enforce retirement and still reports the key as trusted until its next connect. `cannot_enforce` is a node that reports the key and has not shown it can enforce retirement: an agent predating the retired report, any proxy node, or a Pilot not yet reconnected since the hub began recording the report. `unknown` means the node has not reported. Only `enforced` is a pass."
+
     UpdatePolicyDecision:
       type: object
       description: |
@@ -6203,10 +6216,57 @@ paths:
                           type: ["integer", "null"]
                         active:
                           type: boolean
+                        nodes:
+                          type: array
+                          description: Present on a retired key only. Whether each remote node still accepts the key, from what the node last reported. The local node is not listed.
+                          items:
+                            $ref: "#/components/schemas/HubKeyNodeRetirement"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+
+  /api/operator-trust/hub-key/{kid}/enforcement:
+    get:
+      operationId: getHubOperatorKeyEnforcement
+      tags: [Operator Trust]
+      summary: List the nodes that may still accept a hub operator key
+      description: Returns every remote node whose retirement state for the key is not `enforced`. Read only. Requires a browser session on the control instance and the Admin role.
+      security:
+        - cookieSession: []
+      parameters:
+        - name: kid
+          in: path
+          required: true
+          description: The hub operator key id.
+          schema:
+            type: string
+            pattern: "^hk_[0-9a-f]{32}$"
+      responses:
+        "200":
+          description: The nodes that are not known to refuse the key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kid, nodesNotEnforcing]
+                properties:
+                  kid:
+                    type: string
+                  nodesNotEnforcing:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/HubKeyNodeRetirement"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown key id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/operator-trust/hub-key/rotate:
     post:
@@ -6255,7 +6315,7 @@ paths:
       operationId: retireHubOperatorKey
       tags: [Operator Trust]
       summary: Retire a hub operator key
-      description: Retires a non-active key after an explicit confirmation. The active key can never be retired, and the last trusted key cannot be retired. Requires a browser session on the control instance and the Admin role.
+      description: Retires a non-active key after an explicit confirmation. The active key can never be retired, and the last trusted key cannot be retired. While any remote node is not known to refuse the key (state other than `enforced`), the request must also carry `acknowledgeUnenforcedNodes` set to true, or the call answers 409 with the list of those nodes. Requires a browser session on the control instance and the Admin role.
       security:
         - cookieSession: []
       parameters:
@@ -6277,6 +6337,9 @@ paths:
                 confirm:
                   type: boolean
                   enum: [true]
+                acknowledgeUnenforcedNodes:
+                  type: boolean
+                  description: Set to true to retire the key although some nodes are not known to refuse it.
       responses:
         "200":
           description: Key retired.
@@ -6284,7 +6347,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [success, instanceId, kid, retiredAt, activeKid]
+                required: [success, instanceId, kid, retiredAt, activeKid, nodesNotEnforcing]
                 properties:
                   success:
                     type: boolean
@@ -6296,6 +6359,11 @@ paths:
                     type: integer
                   activeKid:
                     type: string
+                  nodesNotEnforcing:
+                    type: array
+                    description: Nodes whose state was not `enforced` when the key was retired.
+                    items:
+                      $ref: "#/components/schemas/HubKeyNodeRetirement"
         "400":
           description: Explicit confirmation is required.
           content:
@@ -6313,11 +6381,21 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: The key is active or is the last trusted key.
+          description: The key is active, is the last trusted key, or some nodes are not known to refuse it and the request did not acknowledge that (code `UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT`, with `nodesNotEnforcing`).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                  nodesNotEnforcing:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/HubKeyNodeRetirement"
         "500":
           description: The key could not be retired.
           content:

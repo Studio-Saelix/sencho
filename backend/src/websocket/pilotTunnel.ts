@@ -376,6 +376,11 @@ export async function handlePilotTunnel(
         db.updateNode(decoded.nodeId!, {
           operator_reported_key_ids: reportedKids === null ? null : reportedKids.join(','),
           operator_reported_at: reportedKids === null ? null : Date.now(),
+          // Null beside a reported trusted list is meaningful: the agent sent
+          // no retired header, so it cannot enforce retirement.
+          operator_reported_retired_key_ids: reportedKids === null || reportedRetiredKids === null
+            ? null
+            : reportedRetiredKids.join(','),
         });
       } catch (error) {
         console.error('[Pilot] Failed to persist reported operator key ids:', getErrorMessage(error, 'unknown'));

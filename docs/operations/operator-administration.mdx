@@ -379,7 +379,7 @@ curl -s https://hub.example.com/api/operator-trust/hub-keys \
   -H "Cookie: sencho_token=$HUB_SESSION"
 ```
 
-Each entry has `kid`, `fingerprint`, `activatedAt`, `retiredAt` and `active`.
+Each entry has `kid`, `fingerprint`, `activatedAt`, `retiredAt` and `active`. An entry for a retired key also has `nodes`, a list of `{ nodeId, name, state }` with one item for each remote node. The local node is not listed. See [Which nodes still accept a retired key](#which-nodes-still-accept-a-retired-key) for the states.
 
 ### Retire an old key
 
@@ -389,6 +389,8 @@ curl -X POST https://hub.example.com/api/operator-trust/hub-key/<kid>/retire \
   -H "Content-Type: application/json" \
   -d '{"confirm": true}'
 ```
+
+This body is enough only when every remote node is `enforced` for the key. If any node is not, the request is refused until it also carries `"acknowledgeUnenforcedNodes": true`; see [Which nodes still accept a retired key](#which-nodes-still-accept-a-retired-key).
 
 Only a non-active key can be retired, and the confirmation is required. The active key can never be retired, a retired key never becomes trusted again, and the store always keeps at least one trusted key.
 
@@ -407,8 +409,39 @@ Retirement ends trust in the key on a node only when that node applies the retir
 Three further limits apply:
 
 - **A Pilot that is offline keeps accepting the retired key until it next connects.** Nothing the hub does reaches it sooner.
-- **The hub gives no fleet-wide view of which nodes still accept a retired key.** The retire response does not list them. For one Pilot, open its Remote administration sheet, or read `GET /api/nodes/{id}/operator-identity`, and compare **Reported key ids** with **Retired key ids** (`reportedKeyIds` and `retiredKids`). A retired id in the reported list means that Pilot still trusts it, as of the last connect shown by **Reported at**. A proxy node reports no key ids, so check its pins on the node with `GET /api/operator-trust/trusted-hubs` and compare its pins with the hub's retired key ids, because a proxy node never marks a pin retired. Use the table above and your own inventory of node versions and modes.
+- **The hub shows which nodes still accept a retired key, from what each node reported.** See [Which nodes still accept a retired key](#which-nodes-still-accept-a-retired-key). The list is evidence as of each node's last connect. A proxy node reports no key ids, so the hub can never show one as enforced. Use the table above and your own inventory of node versions and modes.
 - **A retired key is only usable together with the node's own node credential.** A node considers an assertion only on a request that arrives with its node credential, and it refuses an assertion beside a user cookie or an API token. Retirement is therefore one part of responding to a suspected key exposure, not the whole of it.
+
+### Which nodes still accept a retired key
+
+For each retired key the hub reports a state for every remote node, from the key ids the node last reported on an authenticated connect. Only `enforced` is a pass.
+
+| State | Meaning |
+|---|---|
+| `enforced` | The node's agent can enforce retirement, and it no longer reports the key as trusted. |
+| `pending` | The node's agent can enforce retirement and still reports the key as trusted. It learns the retirement on its next authenticated connect. |
+| `cannot_enforce` | The node reports the key and has not shown it can enforce retirement: an agent that predates the retired-key report, any proxy node, or a Pilot that has not reconnected since the hub began recording that report. Treat the node as still accepting the key. |
+| `unknown` | The node has not reported a key set, so nothing is known. Treat the node as still accepting the key. |
+
+A state is the hub's reading of the node's last report. It never changes whether the hub mints or whether a node trusts a key. Read the states with `GET /api/operator-trust/hub-keys`, where each retired key carries `nodes`, or for one key:
+
+```bash
+curl -s https://hub.example.com/api/operator-trust/hub-key/<kid>/enforcement \
+  -H "Cookie: sencho_token=$HUB_SESSION"
+```
+
+The answer is `{ "kid": "...", "nodesNotEnforcing": [{ "nodeId": 3, "name": "edge-1", "state": "cannot_enforce" }] }`. It lists every node whose state is not `enforced`, so an empty list means every remote node reports that it no longer trusts the key. It can be read before you retire a key, to see what the retirement would leave behind.
+
+Retiring a key while any node is not `enforced` needs an explicit acknowledgement. Without it the hub answers `409` with code `UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT`, the same `nodesNotEnforcing` list, and leaves the key trusted:
+
+```bash
+curl -X POST https://hub.example.com/api/operator-trust/hub-key/<kid>/retire \
+  -H "Cookie: sencho_token=$HUB_SESSION" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm": true, "acknowledgeUnenforcedNodes": true}'
+```
+
+`acknowledgeUnenforcedNodes` must be the boolean `true`; `false` or a missing value never skips the check. The `200` response carries `nodesNotEnforcing` too, so the list is on record at the moment of retirement. The acknowledgement does not make those nodes stop accepting the key. The `409` check comes after the existing refusals: an active key, an unknown key and a missing confirmation keep their own answers.
 
 To close the gap for a node that does not enforce retirement:
 
@@ -424,7 +457,7 @@ A node keeps a retired key usable only for the assertion lifetime plus skew, 60 
 - Rollover and retirement reach a Pilot only on its next authenticated tunnel connect. A proxy node has no tunnel, so neither reaches it: pin the new key on it yourself, as in [Proxy nodes](#proxy-nodes). Retire a key only after the nodes that must keep working have connected once since the rollover; each tunnel connect reports the trusted key ids the node holds.
 - An agent older than 0.98.7 still installs the new key on a rollover, but it ignores the retirement proof, so it does not enforce the retirement bound. Upgrade it to 0.98.7 or later before you retire a key for a compromise.
 
-The keys live in `DATA_DIR/operator/hub-key.json`. Private keys are encrypted with the instance data key, outside every setting a remote administrator can rewrite, and are backed up with the data directory. Losing the hub key remains a re-pin or re-enroll-every-node operation. No route, log, audit row or error returns private material. Rollover and retire each write an audit row with the actor, the key id, the hub instance and the time. They also record the new active key and trusted key set, so the next startup does not treat an intentional rollover or retirement as a restored store.
+The keys live in `DATA_DIR/operator/hub-key.json`. Private keys are encrypted with the instance data key, outside every setting a remote administrator can rewrite, and are backed up with the data directory. Losing the hub key remains a re-pin or re-enroll-every-node operation. No route, log, audit row or error returns private material. Rollover and retire each write an audit row with the actor, the key id, the hub instance and the time. A retirement row also records how many nodes were not `enforced` and whether the request acknowledged them. They also record the new active key and trusted key set, so the next startup does not treat an intentional rollover or retirement as a restored store.
 
 ### Recover after a key store restore or replacement
 
@@ -447,7 +480,7 @@ A key-store-only restore is a fleet trust event, not a silent repair. Both the a
 - **Demotion or removal stops new assertions, but not one already minted.** A minted assertion keeps the role it carries until its 60 second lifetime ends. There is no revocation call that shortens that bound, so treat a role change as effective within it.
 - **A plain tunnel protects operator authority, not confidentiality.** The pin stops an on-path attacker from turning a machine credential into a person. It does not hide the long-lived tunnel credential (365 days by default) or the traffic from a passive attacker.
 - **A key the node never pinned, or one the hub retired, never falls back.** The node refuses the assertion with `403 OPERATOR_KEY_NOT_PINNED` or, after the retirement grace, `403 OPERATOR_KEY_RETIRED`. Neither refusal tries another key in place.
-- **Retirement is enforced only by a Pilot at 0.98.7 or later, and only after it next connects.** A Pilot older than 0.98.7 and every proxy node keep accepting a retired key until its pin is removed on the node. The hub does not yet show which nodes still accept one. See [What retirement enforces](#what-retirement-enforces).
+- **Retirement is enforced only by a Pilot at 0.98.7 or later, and only after it next connects.** A Pilot older than 0.98.7 and every proxy node keep accepting a retired key until its pin is removed on the node. The hub shows which nodes still accept one, as of each node's last connect; a proxy node is never shown as enforced. See [What retirement enforces](#what-retirement-enforces) and [Which nodes still accept a retired key](#which-nodes-still-accept-a-retired-key).
 
 ## Requirements and refusals
 
