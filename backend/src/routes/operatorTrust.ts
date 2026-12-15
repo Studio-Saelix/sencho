@@ -10,6 +10,7 @@ import {
   type HubKeyPublic,
 } from '../services/operatorAssertion/hubKey';
 import { DatabaseService } from '../services/DatabaseService';
+import { nodesNotEnforcing, retirementStatesForKey } from '../services/operatorAssertion/pinStatus';
 
 /**
  * Hub operator key trust and lifecycle.
@@ -42,6 +43,9 @@ const trustSchema = z.object({
 
 const retirementSchema = z.object({
   confirm: z.literal(true),
+  // Required, as true, to retire a key while any node is not known to refuse
+  // it. Absent or false never skips the check.
+  acknowledgeUnenforcedNodes: z.boolean().optional(),
 });
 
 const KID_PATTERN = /^hk_[0-9a-f]{32}$/;
@@ -69,6 +73,7 @@ function recordKeyAudit(
   action: 'rollover' | 'retire',
   kid: string,
   instanceId: string,
+  detail = '',
 ): void {
   try {
     DatabaseService.getInstance().insertAuditLog({
@@ -79,7 +84,7 @@ function recordKeyAudit(
       status_code: res.statusCode,
       node_id: null,
       ip_address: req.ip || '',
-      summary: `operator_key.${action}: kid=${kid} instance=${instanceId}`,
+      summary: `operator_key.${action}: kid=${kid} instance=${instanceId}${detail}`,
     });
   } catch (error) {
     console.warn('[OperatorTrust] Audit log write failed:', error instanceof Error ? error.message : 'unknown');
@@ -104,6 +109,11 @@ function recordKeyIdentity(service: HubOperatorKeyService): void {
       error instanceof Error ? error.message : 'unknown',
     );
   }
+}
+
+/** Per-node state for one hub key, from what each node last reported. */
+function nodeRetirementStates(kid: string) {
+  return retirementStatesForKey(DatabaseService.getInstance().getNodes(), kid);
 }
 
 operatorTrustRouter.get('/trusted-hubs', (req: Request, res: Response): void => {
@@ -193,8 +203,30 @@ operatorTrustRouter.get('/hub-keys', (req: Request, res: Response): void => {
   res.json({
     instanceId,
     activeKid,
-    keys: service.listAllPublicKeys().map((key) => publicKeyView(key, activeKid)),
+    keys: service.listAllPublicKeys().map((key) => ({
+      ...publicKeyView(key, activeKid),
+      // For a retired key: whether each node still accepts it. Reported state
+      // only, never a pass for a node that has not said.
+      ...(key.retiredAt !== null ? { nodes: nodeRetirementStates(key.kid) } : {}),
+    })),
   });
+});
+
+/**
+ * Which nodes still accept this key, or would after it is retired. Read only.
+ * `nodesNotEnforcing` lists every node whose state is not `enforced`.
+ */
+operatorTrustRouter.get('/hub-key/:kid/enforcement', (req: Request, res: Response): void => {
+  if (!guard(req, res)) return;
+  const kid = String(req.params.kid);
+  const known = KID_PATTERN.test(kid)
+    && HubOperatorKeyService.getInstance().listAllPublicKeys().some((key) => key.kid === kid);
+  if (!known) {
+    res.status(404).json({ error: 'Unknown hub operator key id.', code: 'UNKNOWN_HUB_KEY' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ kid, nodesNotEnforcing: nodesNotEnforcing(nodeRetirementStates(kid)) });
 });
 
 /**
@@ -255,6 +287,22 @@ operatorTrustRouter.post('/hub-key/:kid/retire', (req: Request, res: Response): 
   }
   try {
     const service = HubOperatorKeyService.getInstance();
+    // Retiring is the point of no return for a key a node may still trust. If
+    // any node is not known to refuse it, the request must say it knows.
+    const target = service.listAllPublicKeys().find((candidate) => candidate.kid === kid);
+    const willRetire = target !== undefined
+      && target.retiredAt === null
+      && service.getActiveKeyId() !== kid
+      && service.listPublicKeys().length > 1;
+    const notEnforcing = nodesNotEnforcing(nodeRetirementStates(kid));
+    if (willRetire && notEnforcing.length > 0 && parsed.data.acknowledgeUnenforcedNodes !== true) {
+      res.status(409).json({
+        error: 'Some nodes may still accept this key after it is retired. Review them, then retire with acknowledgement.',
+        code: 'UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT',
+        nodesNotEnforcing: notEnforcing,
+      });
+      return;
+    }
     const key = service.retire(kid);
     // A retirement shrinks the trusted set without changing the active id. The
     // next boot must see the recorded set as already updated, or it would warn
@@ -267,8 +315,16 @@ operatorTrustRouter.post('/hub-key/:kid/retire', (req: Request, res: Response): 
       kid: key.kid,
       retiredAt: key.retiredAt,
       activeKid: service.getActiveKeyId(),
+      nodesNotEnforcing: notEnforcing,
     });
-    recordKeyAudit(req, res, 'retire', key.kid, key.instanceId);
+    recordKeyAudit(
+      req,
+      res,
+      'retire',
+      key.kid,
+      key.instanceId,
+      ` nodes_not_enforcing=${notEnforcing.length}${notEnforcing.length > 0 ? ' acknowledged=true' : ''}`,
+    );
   } catch (error) {
     if (error instanceof HubOperatorKeyError) {
       if (error.code === 'unknown_key') {
