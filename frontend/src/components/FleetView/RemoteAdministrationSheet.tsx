@@ -33,8 +33,9 @@ import {
 import {
     RETIREMENT_STATE_BADGE,
     RETIREMENT_STATE_LABEL,
-    RETIREMENT_STATE_LINE,
+    retirementStateLine,
     stillAcceptedCount,
+    updateClosesGap,
     type RetiredKeyOnNode,
 } from '@/lib/operatorKeyRetirement';
 import { cn } from '@/lib/utils';
@@ -513,7 +514,9 @@ function RetiredKeysSection({
     loading,
     onRetry,
     onUpdateNode,
+    nodeMode,
 }: {
+    nodeMode?: string | null;
     keys: RetiredKeyOnNode[] | null;
     error: string | null;
     loading: boolean;
@@ -563,10 +566,10 @@ function RetiredKeysSection({
                                 {RETIREMENT_STATE_LABEL[key.state]}
                             </Badge>
                         </div>
-                        <p className="text-xs leading-relaxed text-stat-subtitle">{RETIREMENT_STATE_LINE[key.state]}</p>
+                        <p className="text-xs leading-relaxed text-stat-subtitle">{retirementStateLine(key.state, nodeMode, key.kid)}</p>
                     </div>
                 ))}
-                {keys && accepted > 0 && onUpdateNode && (
+                {keys && onUpdateNode && updateClosesGap(keys, nodeMode) && (
                     <Button
                         type="button"
                         size="sm"
@@ -820,6 +823,7 @@ export function RemoteAdministrationSheet({
                         loading={retired.loading}
                         onRetry={() => { void retired.reload(); }}
                         onUpdateNode={onUpdateNode}
+                        nodeMode={node.mode}
                     />
                 )}
 

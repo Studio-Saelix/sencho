@@ -87,12 +87,30 @@ export const RETIREMENT_STATE_LABEL: Record<RetirementState, string> = {
     unknown: 'Not reported',
 };
 
-export const RETIREMENT_STATE_LINE: Record<RetirementState, string> = {
-    enforced: 'This node reports that it no longer trusts this key.',
-    pending: 'This node can retire the key but still trusts it. It stops at the next authenticated connect.',
-    cannot_enforce: 'This node cannot retire keys and still accepts this key. Update the node, then reconnect it.',
-    unknown: 'The hub has no report from this node yet, so it cannot say whether the node still accepts this key.',
-};
+/**
+ * What each state means for this node, and what closes it. A proxy node has no
+ * tunnel, so the hub never sends it a retirement: updating it does not close
+ * the gap, only removing the retired pin on the node does.
+ */
+export function retirementStateLine(state: RetirementState, nodeMode?: string | null, kid?: string): string {
+    switch (state) {
+        case 'enforced':
+            return 'This node reports that it no longer trusts this key.';
+        case 'pending':
+            return 'This node can enforce the retirement but still trusts the key. It stops at the next authenticated connect.';
+        case 'cannot_enforce':
+            return nodeMode === 'pilot_agent'
+                ? 'This node cannot retire keys and still accepts this key. Update the node, then reconnect it.'
+                : `The hub never sends a retirement to a proxy node, so this node still accepts this key. Remove the retired pin on the node itself with DELETE /api/operator-trust/trusted-hubs/${kid ?? '<kid>'}.`;
+        case 'unknown':
+            return 'The hub has no report from this node yet, so it cannot say whether the node still accepts this key.';
+    }
+}
+
+/** The update is the remedy only for a Pilot that cannot enforce retirement. */
+export function updateClosesGap(keys: readonly RetiredKeyOnNode[], nodeMode?: string | null): boolean {
+    return nodeMode === 'pilot_agent' && keys.some((key) => key.state === 'cannot_enforce');
+}
 
 export const RETIREMENT_STATE_BADGE: Record<RetirementState, 'success' | 'warning'> = {
     enforced: 'success',

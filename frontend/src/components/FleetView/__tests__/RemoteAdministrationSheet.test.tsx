@@ -483,6 +483,31 @@ describe('RemoteAdministrationSheet', () => {
             expect(screen.getByTestId('retired-key-summary')).toHaveTextContent('may still accept 2 retired hub keys');
         });
 
+        it('tells a Pilot that cannot enforce to update then reconnect, and offers the update', async () => {
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            renderPanel({ onUpdateNode: vi.fn() });
+            const row = await screen.findByTestId('retired-key-row');
+            expect(row).toHaveTextContent('Update the node, then reconnect it.');
+            expect(screen.getByTestId('retired-key-update')).toBeInTheDocument();
+        });
+
+        it('tells a proxy node to remove the retired pin on the node and offers no update', async () => {
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            renderPanel({ node: { ...NODE, mode: 'proxy' }, onUpdateNode: vi.fn() });
+            const row = await screen.findByTestId('retired-key-row');
+            expect(row).toHaveTextContent('never sends a retirement to a proxy node');
+            expect(row).toHaveTextContent(`DELETE /api/operator-trust/trusted-hubs/${RETIRED_KID}`);
+            expect(row).not.toHaveTextContent(/update the node/i);
+            expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
+        });
+
+        it('words pending as the node being able to enforce the retirement', async () => {
+            readsWithKeys([retiredKey('pending')]);
+            renderPanel({ onUpdateNode: vi.fn() });
+            expect(await screen.findByTestId('retired-key-row')).toHaveTextContent('This node can enforce the retirement but still trusts the key.');
+            expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
+        });
+
         it('shows no summary and no update action when every retired key is refused', async () => {
             readsWithKeys([retiredKey('enforced')]);
             renderPanel({ onUpdateNode: vi.fn() });
