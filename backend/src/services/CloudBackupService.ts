@@ -232,7 +232,7 @@ export class CloudBackupService {
     public async provisionSenchoCloudBackup(): Promise<ProvisionResult> {
         const db = DatabaseService.getInstance();
         const crypto = CryptoService.getInstance();
-        const licenseKey = db.getSystemState('license_key');
+        const licenseKey = db.getLicenseKey();
         if (!licenseKey) return { success: false, error: 'No license key found. Activate an Admiral license first.' };
 
         if (LicenseService.getInstance().getTier() !== 'paid') {
@@ -273,7 +273,7 @@ export class CloudBackupService {
 
     public async getSenchoCloudBackupUsage(): Promise<{ used_bytes: number; quota_bytes: number; object_count: number }> {
         const db = DatabaseService.getInstance();
-        const licenseKey = db.getSystemState('license_key');
+        const licenseKey = db.getLicenseKey();
         if (!licenseKey) throw new Error('No license key found.');
         const apiBase = process.env.SENCHO_CLOUD_BACKUP_API || SENCHO_CLOUD_BACKUP_API_DEFAULT;
         const res = await axios.post(`${apiBase}/api/cloud-backup/usage`, { license_key: licenseKey }, { timeout: 15000 });

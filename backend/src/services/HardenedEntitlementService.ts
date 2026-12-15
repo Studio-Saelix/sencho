@@ -45,7 +45,7 @@ export class HardenedEntitlementService {
             return { success: false, code: 'unauthorized' };
         }
         const db = DatabaseService.getInstance();
-        const licenseKey = db.getSystemState('license_key');
+        const licenseKey = db.getLicenseKey();
         const instanceId = db.getSystemState('instance_id');
         if (!licenseKey || !instanceId) return { success: false, code: 'unauthorized' };
 

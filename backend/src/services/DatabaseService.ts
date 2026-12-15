@@ -1842,6 +1842,8 @@ export class DatabaseService {
         this.migrateEncryptNodeTokens();
         this.migrateEncryptWebhookSecrets();
         this.migrateEncryptCloudBackupAccessKeys();
+        this.migrateEncryptSigningSecret();
+        this.migrateEncryptLicenseKey();
         this.migrateSSOColumns();
         this.migrateRegistries();
         this.migrateRegistryDelivery();
@@ -3723,6 +3725,66 @@ stmt.run('gitops_schema_version', '1');
         })();
     }
 
+    /**
+     * Seal the instance signing secret at rest.
+     *
+     * The value is not changed, only wrapped, so every session cookie, API
+     * credential, Pilot enrollment fingerprint and attestation signed before
+     * this boot keeps verifying. A row that already holds ciphertext must open
+     * with the current data key; if it does not (a restored database without
+     * its `encryption.key`), startup stops. Carrying on would either leave the
+     * instance with no usable secret, which the setup flow reads as "not yet
+     * configured", or sign with the ciphertext itself.
+     */
+    private migrateEncryptSigningSecret(): void {
+        const crypto = CryptoService.getInstance();
+        const row = this.db.prepare("SELECT value FROM global_settings WHERE key = 'auth_jwt_secret'").get() as { value: string } | undefined;
+        if (!row?.value) return;
+        if (crypto.isEncrypted(row.value)) {
+            this.openSigningSecret(row.value);
+            return;
+        }
+        // Write only the sealed form; the plaintext is not logged or kept.
+        this.db.prepare("UPDATE global_settings SET value = ? WHERE key = 'auth_jwt_secret'").run(crypto.encrypt(row.value));
+        this.cachedGlobalSettings = null;
+    }
+
+    /** Seal the stored license key; the entitlement path reads it through getLicenseKey(). */
+    private migrateEncryptLicenseKey(): void {
+        const crypto = CryptoService.getInstance();
+        const row = this.db.prepare("SELECT value FROM system_state WHERE key = 'license_key'").get() as { value: string } | undefined;
+        if (row?.value && !crypto.isEncrypted(row.value)) {
+            this.db.prepare("UPDATE system_state SET value = ? WHERE key = 'license_key'").run(crypto.encrypt(row.value));
+        }
+    }
+
+    private openSigningSecret(stored: string): string {
+        try {
+            return CryptoService.getInstance().decrypt(stored);
+        } catch {
+            throw new Error(
+                'The instance signing secret cannot be opened with the current encryption.key. ' +
+                'Restore the encryption.key that belongs to this database, then start again.'
+            );
+        }
+    }
+
+    /** The license key in the clear, or null when none is stored or it cannot be opened. */
+    public getLicenseKey(): string | null {
+        const stored = this.getSystemState('license_key');
+        if (!stored) return null;
+        try {
+            return CryptoService.getInstance().decrypt(stored);
+        } catch {
+            console.warn('[License] The stored license key cannot be opened with the current encryption.key; treating it as absent.');
+            return null;
+        }
+    }
+
+    public setLicenseKey(licenseKey: string): void {
+        this.setSystemState('license_key', this.sealStoredSecret(licenseKey));
+    }
+
     private migrateSSOColumns(): void {
         const maybeAddCol = (table: string, col: string, def: string) => {
             try { this.db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run(); } catch (e: unknown) {
@@ -5527,6 +5589,9 @@ stmt.run('gitops_schema_version', '1');
         const rows = stmt.all() as Array<{ key: string; value: string }>;
         const settings: Record<string, string> = {};
         for (const row of rows) settings[row.key] = row.value;
+        // The signing secret is sealed in SQLite and opened once here. The cache
+        // is what every request reads, so no request touches the ciphertext.
+        if (settings.auth_jwt_secret) settings.auth_jwt_secret = this.openSigningSecret(settings.auth_jwt_secret);
         this.cachedGlobalSettings = Object.freeze(settings);
         return this.cachedGlobalSettings;
     }
@@ -5554,9 +5619,15 @@ stmt.run('gitops_schema_version', '1');
         const previousSecret = secretChange
             ? this.db.prepare('SELECT value FROM global_settings WHERE key = ?').get('auth_jwt_secret') as { value: string } | undefined
             : undefined;
-        const secretChanged = Boolean(secretChange && previousSecret?.value !== secretChange[1]);
+        let previousPlain: string | undefined;
+        if (previousSecret?.value) {
+            try { previousPlain = CryptoService.getInstance().decrypt(previousSecret.value); } catch { previousPlain = undefined; }
+        }
+        const secretChanged = Boolean(secretChange && previousPlain !== secretChange[1]);
         this.db.transaction(() => {
-            for (const [key, value] of entries) stmt.run(key, value);
+            for (const [key, value] of entries) {
+                stmt.run(key, key === 'auth_jwt_secret' ? this.sealStoredSecret(value) : value);
+            }
             if (secretChanged) {
                 this.db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)')
                     .run(SIGNING_SECRET_CHANGED_AT_KEY, String(Date.now()));
@@ -5576,6 +5647,7 @@ stmt.run('gitops_schema_version', '1');
         const row = this.db.prepare('SELECT value FROM global_settings WHERE key = ?').get(key) as
             | { value: string }
             | undefined;
+        if (key === 'auth_jwt_secret' && row?.value) return this.openSigningSecret(row.value);
         return row?.value;
     }
 

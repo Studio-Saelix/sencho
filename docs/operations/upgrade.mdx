@@ -52,6 +52,16 @@ The migration is forward-only, idempotent, and safe to interrupt. Each plaintext
 
 If you roll back to a previous release after the migration has run, the older binary does not decrypt these URLs. It cannot deliver to an encrypted channel, so Discord, Slack, ntfy and webhook alerts stop, and it never sends or displays the plaintext token. Restore the data directory from a backup taken before the upgrade together with the matching `encryption.key` to resume delivery, or re-enter each channel URL on the older release, which stores it as plaintext again. Do not downgrade past this release without a data-directory backup. See [Backup before upgrading](#backup-before-upgrading).
 
+### Signing secret and license key encrypted at rest
+
+On first boot after this release, Sencho also encrypts the instance signing secret and the stored license key with the instance data key in `encryption.key`. The signing secret is the value that signs session cookies, node tokens and Pilot credentials. The value itself does not change, it is only wrapped, so every user stays signed in and every node token, Pilot credential and API token keeps working through the upgrade. The signing secret is read from the database once at startup and held in memory, so request handling is unchanged. A secret you rotate later is written encrypted. The license key is decrypted only when Sencho calls the license service, and the Settings page still shows only its last four characters.
+
+The migration is forward-only, idempotent, and safe to interrupt. It does not rewrite database pages that held the plaintext before the upgrade, and it does not change old backups, so treat any backup taken before the upgrade as still holding the plaintext values. If that matters, [rotate the signing secret](/operations/operator-administration#instance-local-surfaces-and-rotation) after upgrading.
+
+A database restored without the `encryption.key` that sealed it can no longer be read. Sencho stops at startup with an error that names `encryption.key` instead of starting with no usable signing secret. Restore the matching key and start again.
+
+If you roll back to a previous release after the migration has run, the older binary uses the encrypted value as the signing key. It does not accept any session or token signed with the real secret, so every user is signed out and node tokens and Pilot credentials fail verification, and it never reveals the plaintext. The older binary also cannot read the license key and treats the instance as unlicensed. Restore the data directory from a backup taken before the upgrade, together with its `encryption.key`, to go back.
+
 ---
 
 ## Upgrading to 0.98.7
