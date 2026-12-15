@@ -305,7 +305,7 @@ If someone must not be able to give a container host access, do not give them th
 
 ### What the Docker endpoint guard restricts
 
-The Docker endpoint guard protects Sencho's own connection. It refuses to stop, restart, recreate or delete the container that carries Sencho's Docker API (Sencho itself, or the socket proxy it reaches over a `tcp://` `DOCKER_HOST`) when an operation would cut the connection the operation is using, and when it cannot tell, it refuses. This keeps an update or a bulk action from locking Sencho out of Docker. It is a safeguard against mistakes, not an access control: it does not limit which containers a permitted user can deploy or what those containers can mount, and on a remote node that node's own Sencho applies it.
+The Docker endpoint guard protects Sencho's own connection. It protects the two containers that can carry Sencho's Docker API, and when it cannot tell whether an operation would cut the connection, it refuses. For Sencho itself it refuses stop, take down, delete, update, and a deploy that would recreate it, but it deliberately allows a restart, which is the intended way to bounce Sencho. For a socket proxy that Sencho reaches over a `tcp://` `DOCKER_HOST`, it refuses stop, restart, take down, delete, update and a recreating deploy, because any of them cuts the connection the operation is using. This keeps an update or a bulk action from locking Sencho out of Docker. It is a safeguard against mistakes, not an access control: it does not limit which containers a permitted user can deploy or what those containers can mount, and on a remote node that node's own Sencho applies it.
 
 ### What a socket proxy restricts
 
