@@ -19,7 +19,7 @@ Default path: `/app/data` inside the container, mapped to wherever you mounted i
 
 Contains:
 - `sencho.db` - SQLite database with all settings, users, nodes, alerts, metrics history, and notification config
-- `encryption.key` - Key used to encrypt sensitive values stored in the database: registry credentials, node tokens for remote nodes, Git source credentials, [Fleet Secrets](/features/fleet-secrets) bundles, SSO and MFA secrets, Snapshot Vault credentials, and the contents of every [Fleet Snapshot](/features/fleet-backups)
+- `encryption.key` - Key used to encrypt sensitive values stored in the database: registry credentials, node tokens for remote nodes, deploy webhook secrets, Git source credentials, [Fleet Secrets](/features/fleet-secrets) bundles, SSO and MFA secrets, Snapshot Vault credentials (including S3 access keys), and the contents of every [Fleet Snapshot](/features/fleet-backups)
 - `operator/hub-key.json` - The hub's operator-signing key store. Its private keys are encrypted with `encryption.key`, so the store and the key must be restored together
 - `operator/keyring.json` - On a node, the hub operator keys that node has pinned. It is the node's trust store for delegated operator administration, and it is separate from the hub's key store
 
@@ -114,6 +114,8 @@ This copies the encryption key, backs up the database at 3 AM daily, and deletes
    ```
 
 Sencho will read the restored database and resume with all your previous settings, nodes, and alert rules intact.
+
+A data-directory backup taken before you upgrade to 0.99.0 or later, restored with the matching `encryption.key`, brings back the database as it was before at-rest encryption of deploy webhook secrets and cloud backup S3 access keys; that is the supported rollback path if you must run an older release.
 
 ### Restoring the hub operator key store
 

@@ -24,7 +24,7 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.99.0 changes how API callers retire hub operator keys, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
@@ -35,6 +35,16 @@ Sencho applies any necessary database migrations automatically on startup. Datab
 ## Upgrading to 0.99.0
 
 Scripts that retire a hub operator key with `POST /api/operator-trust/hub-key/{kid}/retire` and the body `{"confirm": true}` now receive `409 UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT` in a fleet where any remote node is not `enforced` for that key. That includes every fleet with a proxy node and every Pilot older than 0.98.7. The key stays trusted and the answer lists those nodes in `nodesNotEnforcing`. To retire anyway, send `{"confirm": true, "acknowledgeUnenforcedNodes": true}`, ideally after reading the list. The `200` response and the hub's key list now also report each node's state. A fleet where every node is `enforced` retires as before. See [Which nodes still accept a retired key](/operations/operator-administration#which-nodes-still-accept-a-retired-key).
+
+### Deploy webhooks and cloud backup access keys encrypted at rest
+
+On first boot after this release, Sencho encrypts deploy webhook HMAC secrets and cloud backup S3 access keys (custom bucket and Snapshot Vault provisioned keys) at rest with the instance data key in `encryption.key`, using the same mechanism as remote node API tokens and registry passwords.
+
+The migration is forward-only, idempotent, and safe to interrupt. Each plaintext row is rewritten once at startup; legacy plaintext values stay readable until they are migrated; deploy webhooks that verified signatures before the upgrade keep verifying after their row is encrypted.
+
+If you roll back to a previous release after the migration has run, the older binary does not decrypt these fields. Deploy webhook triggers on migrated rows fail signature verification, and cloud backup cannot authenticate with migrated S3 access keys, until you restore the data directory from a backup taken before the upgrade together with the matching `encryption.key`. A connection test on the older binary may still report success against a server that does not check credentials; only real upload or download traffic proves the key. Do not downgrade past this release without a data-directory backup, for the same reason as for encrypted remote node API tokens. See [Backup before upgrading](#backup-before-upgrading) and [Backup & Restore](/operations/backup).
+
+---
 
 ## Upgrading to 0.98.7
 
@@ -188,7 +198,7 @@ Sencho handles all schema changes internally. When the application starts, it ch
 - **New tables and columns** for features introduced in newer versions
 - **Config import** from an on-disk JSON config file, if one exists from a manual setup
 - **Admin account consolidation** into the multi-user system
-- **Encryption of node API tokens** stored in plaintext (registry credentials are always stored encrypted, so they need no migration)
+- **Encryption of node API tokens**, deploy webhook secrets, and cloud backup S3 access keys stored in plaintext (registry credentials are always stored encrypted, so they need no migration)
 - **SSO and RBAC setup** for single sign-on provider config and role-based access
 - **Obsolete column cleanup**, removing unused SSH/TLS configuration columns no longer read or written by the current schema
 - **GitOps history** tables and a default retention window of 30 days, set under **Settings → GitOps**, after which older entries are pruned

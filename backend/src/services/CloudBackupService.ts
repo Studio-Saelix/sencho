@@ -148,6 +148,17 @@ export class CloudBackupService {
         }
     }
 
+    private sealStoredAccessKey(accessKey: string): string {
+        if (!accessKey) return accessKey;
+        const crypto = CryptoService.getInstance();
+        return crypto.isEncrypted(accessKey) ? accessKey : crypto.encrypt(accessKey);
+    }
+
+    private openStoredAccessKey(stored: string | null | undefined): string {
+        if (!stored) return '';
+        return CryptoService.getInstance().decrypt(stored);
+    }
+
     // ─── Configuration ─────────────────────────────────────────────────────────
 
     public getProvider(): CloudProvider {
@@ -178,7 +189,7 @@ export class CloudBackupService {
         if (provider === 'sencho') {
             const endpoint = db.getSystemState('sencho_cloud_backup_endpoint');
             const bucket = db.getSystemState('sencho_cloud_backup_bucket');
-            const accessKey = db.getSystemState('sencho_cloud_backup_access_key');
+            const accessKey = this.openStoredAccessKey(db.getSystemState('sencho_cloud_backup_access_key'));
             const secretRaw = db.getSystemState('sencho_cloud_backup_secret_key');
             const pathPrefix = db.getSystemState('sencho_cloud_backup_path_prefix') || '';
             const quotaRaw = db.getSystemState('sencho_cloud_backup_quota_bytes');
@@ -200,7 +211,7 @@ export class CloudBackupService {
         const endpoint = settings.cloud_backup_endpoint;
         const region = settings.cloud_backup_region;
         const bucket = settings.cloud_backup_bucket;
-        const accessKey = settings.cloud_backup_access_key;
+        const accessKey = this.openStoredAccessKey(settings.cloud_backup_access_key);
         const secretRaw = settings.cloud_backup_secret_key;
         const pathPrefix = settings.cloud_backup_path_prefix || 'sencho/';
         if (!endpoint || !bucket || !accessKey || !secretRaw) return null;
@@ -242,7 +253,7 @@ export class CloudBackupService {
             };
             db.setSystemState('sencho_cloud_backup_endpoint', data.endpoint);
             db.setSystemState('sencho_cloud_backup_bucket', data.bucket);
-            db.setSystemState('sencho_cloud_backup_access_key', data.access_key);
+            db.setSystemState('sencho_cloud_backup_access_key', this.sealStoredAccessKey(data.access_key));
             db.setSystemState('sencho_cloud_backup_secret_key', crypto.encrypt(data.secret_key));
             db.setSystemState('sencho_cloud_backup_path_prefix', data.path_prefix);
             db.setSystemState('sencho_cloud_backup_quota_bytes', String(data.quota_bytes));

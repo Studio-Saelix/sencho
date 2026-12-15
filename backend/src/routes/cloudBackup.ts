@@ -117,6 +117,9 @@ cloudBackupRouter.get('/config', (req: Request, res: Response): void => {
         const settings = db.getGlobalSettings();
         const provider = CloudBackupService.getInstance().getProvider();
         const senchoProvisioned = !!db.getSystemState('sencho_cloud_backup_provisioned_at');
+        const crypto = CryptoService.getInstance();
+        const accessKeyStored = settings.cloud_backup_access_key || '';
+        const accessKey = accessKeyStored ? crypto.decrypt(accessKeyStored) : '';
         res.json({
             provider,
             sencho_provisioned: senchoProvisioned,
@@ -125,7 +128,7 @@ cloudBackupRouter.get('/config', (req: Request, res: Response): void => {
                 endpoint: settings.cloud_backup_endpoint || '',
                 region: settings.cloud_backup_region || '',
                 bucket: settings.cloud_backup_bucket || '',
-                access_key: settings.cloud_backup_access_key || '',
+                access_key: accessKey,
                 secret_key: settings.cloud_backup_secret_key ? SECRET_REDACTED : '',
                 path_prefix: settings.cloud_backup_path_prefix || 'sencho/',
                 auto_upload: settings.cloud_backup_auto_upload === '1',
@@ -195,7 +198,7 @@ cloudBackupRouter.put('/config', (req: Request, res: Response): void => {
             db.updateGlobalSetting('cloud_backup_endpoint', custom.endpoint);
             db.updateGlobalSetting('cloud_backup_region', custom.region);
             db.updateGlobalSetting('cloud_backup_bucket', custom.bucket);
-            db.updateGlobalSetting('cloud_backup_access_key', custom.accessKey);
+            db.updateGlobalSetting('cloud_backup_access_key', crypto.encrypt(custom.accessKey));
             db.updateGlobalSetting('cloud_backup_path_prefix', custom.pathPrefix);
             db.updateGlobalSetting('cloud_backup_auto_upload', custom.autoUpload);
 
