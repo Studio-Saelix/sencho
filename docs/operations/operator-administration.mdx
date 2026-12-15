@@ -480,7 +480,7 @@ A key-store-only restore is a fleet trust event, not a silent repair. Both the a
 - **Demotion or removal stops new assertions, but not one already minted.** A minted assertion keeps the role it carries until its 60 second lifetime ends. There is no revocation call that shortens that bound, so treat a role change as effective within it.
 - **A plain tunnel protects operator authority, not confidentiality.** The pin stops an on-path attacker from turning a machine credential into a person. It does not hide the long-lived tunnel credential (365 days by default) or the traffic from a passive attacker.
 - **A key the node never pinned, or one the hub retired, never falls back.** The node refuses the assertion with `403 OPERATOR_KEY_NOT_PINNED` or, after the retirement grace, `403 OPERATOR_KEY_RETIRED`. Neither refusal tries another key in place.
-- **Retirement is enforced only by a Pilot at 0.98.7 or later, and only after it next connects.** A Pilot older than 0.98.7 and every proxy node keep accepting a retired key until its pin is removed on the node. The hub does not yet show which nodes still accept one. See [What retirement enforces](#what-retirement-enforces).
+- **Retirement is enforced only by a Pilot at 0.98.7 or later, and only after it next connects.** A Pilot older than 0.98.7 and every proxy node keep accepting a retired key until its pin is removed on the node. The hub shows which nodes still accept one, as of each node's last connect; a proxy node is never shown as enforced. See [What retirement enforces](#what-retirement-enforces) and [Which nodes still accept a retired key](#which-nodes-still-accept-a-retired-key).
 
 ## Requirements and refusals
 
