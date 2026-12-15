@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { authMiddleware } from '../middleware/auth';
-import { requireAdmin, requireLocalUserSession } from '../middleware/tierGates';
+import { requireAdmin, requireLocalUserSession, requireNodeProxy } from '../middleware/tierGates';
 import { NodeOperatorKeyring } from '../services/operatorAssertion/nodeIdentity';
 import { fingerprintForPublicKey, importPublicKey } from '../services/operatorAssertion/crypto';
 import {
@@ -9,6 +9,7 @@ import {
   HubOperatorKeyService,
   type HubKeyPublic,
 } from '../services/operatorAssertion/hubKey';
+import { applyRetirementNotices } from '../services/operatorAssertion/distribution';
 import { DatabaseService } from '../services/DatabaseService';
 import { nodesNotEnforcing, retirementStatesForKey } from '../services/operatorAssertion/pinStatus';
 
@@ -47,6 +48,15 @@ const retirementSchema = z.object({
   // it. Absent or false never skips the check.
   acknowledgeUnenforcedNodes: z.boolean().optional(),
 });
+
+const retirementPushSchema = z.object({
+  instanceId: z.string().uuid(),
+  notices: z.array(z.object({
+    kid: z.string().regex(/^hk_[0-9a-f]{32}$/),
+    retiredAt: z.number().int().positive().safe(),
+    signature: z.string().min(1).max(256),
+  }).strict()).min(1).max(64),
+}).strict();
 
 const KID_PATTERN = /^hk_[0-9a-f]{32}$/;
 
@@ -115,6 +125,32 @@ function recordKeyIdentity(service: HubOperatorKeyService): void {
 function nodeRetirementStates(kid: string) {
   return retirementStatesForKey(DatabaseService.getInstance().getNodes(), kid);
 }
+
+/**
+ * Retirement proofs from the hub, authenticated by this node's own machine
+ * credential and nothing else: a user session, an API token and a hub operator
+ * are all refused. The credential only gets a caller to the proof check; the
+ * authorization is each notice's signature by the pinned key it retires, which
+ * is verified by the same function the Pilot keyring frame uses. The route can
+ * only mark an already pinned key retired. It adds no key, changes no role and
+ * returns no key material, and a repeat is a no-op.
+ */
+operatorTrustRouter.post('/retirements', (req: Request, res: Response): void => {
+  if (!requireNodeProxy(req, res)) return;
+  const parsed = retirementPushSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'The retirement notices are not valid.', code: 'INVALID_RETIREMENT_NOTICES' });
+    return;
+  }
+  const { outcomes } = applyRetirementNotices(
+    NodeOperatorKeyring.getInstance(),
+    parsed.data.instanceId,
+    parsed.data.notices,
+    { clampToNow: true },
+  );
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ results: outcomes.map((outcome) => ({ kid: outcome.kid, result: outcome.result })) });
+});
 
 operatorTrustRouter.get('/trusted-hubs', (req: Request, res: Response): void => {
   if (!guard(req, res)) return;

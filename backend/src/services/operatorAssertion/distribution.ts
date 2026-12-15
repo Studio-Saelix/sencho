@@ -327,6 +327,79 @@ export function installOperatorKeyFromEnvironment(env: NodeJS.ProcessEnv = proce
   }
 }
 
+export type RetirementNoticeResult = 'marked' | 'already_retired' | 'unknown_pin' | 'invalid_proof';
+
+export interface ApplyRetirementOptions {
+  /**
+   * When true, one invalid proof means no proof is applied at all (the keyring
+   * frame rule: a payload is never half-applied). When false each notice
+   * stands on its own.
+   */
+  atomic?: boolean;
+  /**
+   * Never record a retirement time later than receipt. A proof is signed by the
+   * key it retires, so its holder chooses the time: without the clamp a holder
+   * could pre-empt the hub with a far-future time and keep the key trusted.
+   */
+  clampToNow?: boolean;
+  nowMs?: number;
+}
+
+/**
+ * The one place a retirement notice is verified and applied.
+ *
+ * A notice is accepted only when it is signed by the very key it retires,
+ * checked against a pin this node already holds under the same hub instance.
+ * It can only narrow trust: it marks an already-pinned key retired and never
+ * adds a key, raises a role or reads anything. Applying twice is a no-op. A
+ * kid this node has not pinned is ignored, and an invalid proof changes
+ * nothing. The Pilot keyring frame and the node retirement route both call it.
+ */
+export function applyRetirementNotices(
+  keyring: NodeOperatorKeyring,
+  instanceId: string,
+  notices: readonly HubKeyRetirementNotice[],
+  options: ApplyRetirementOptions = {},
+): { outcomes: Array<{ kid: string; result: RetirementNoticeResult }>; applied: boolean } {
+  const pins = keyring.listPins();
+  const nowMs = options.nowMs ?? Date.now();
+  const checked = notices.map((notice) => {
+    const pin = pins.find((entry) => entry.kid === notice.kid);
+    if (!pin || pin.hubInstanceId !== instanceId) {
+      return { notice, result: 'unknown_pin' as RetirementNoticeResult };
+    }
+    let raw: Buffer;
+    try {
+      raw = base64UrlDecode(notice.signature);
+    } catch {
+      return { notice, result: 'invalid_proof' as RetirementNoticeResult };
+    }
+    const valid = verifyEd25519(
+      operatorRetirementBytes(instanceId, notice.kid, notice.retiredAt),
+      raw,
+      pin.publicKeyPem,
+    );
+    return { notice, result: (valid ? 'marked' : 'invalid_proof') as RetirementNoticeResult };
+  });
+  const anyInvalid = checked.some((entry) => entry.result === 'invalid_proof');
+  if (options.atomic && anyInvalid) {
+    return { outcomes: checked.map((entry) => ({ kid: entry.notice.kid, result: entry.result })), applied: false };
+  }
+  const outcomes = checked.map((entry) => {
+    if (entry.result !== 'marked') return { kid: entry.notice.kid, result: entry.result };
+    const retiredAt = options.clampToNow ? Math.min(entry.notice.retiredAt, nowMs) : entry.notice.retiredAt;
+    // INFO, public values only: the key id and the hub's retirement time. Only
+    // the delivery that changes the pin is logged, so a repeated keyring does
+    // not repeat the line.
+    if (keyring.markRetired(entry.notice.kid, retiredAt)) {
+      console.log(`[Pilot] Hub operator key retired: kid=${entry.notice.kid} retiredAt=${retiredAt}`);
+      return { kid: entry.notice.kid, result: 'marked' as RetirementNoticeResult };
+    }
+    return { kid: entry.notice.kid, result: 'already_retired' as RetirementNoticeResult };
+  });
+  return { outcomes, applied: true };
+}
+
 /**
  * Verify and install a distribution payload on this node.
  *
@@ -362,33 +435,9 @@ export function installOperatorKeyring(
   // when the keyring above cannot be installed: that is the only-pin-retired
   // node, which must still learn that its key is retired and stop advertising
   // assertion capability. All proofs are checked before any is applied.
-  const retirementProofs: Array<{ kid: string; retiredAt: number }> = [];
-  for (const notice of parsed.retired ?? []) {
-    const pin = existingPins.find((entry) => entry.kid === notice.kid);
-    if (!pin) continue;
-    if (pin.hubInstanceId !== parsed.instanceId) continue;
-    let raw: Buffer;
-    try {
-      raw = base64UrlDecode(notice.signature);
-    } catch {
-      return { ok: false, installed: 0, firstUse: false, reason: 'bad_signature' };
-    }
-    if (!verifyEd25519(
-      operatorRetirementBytes(parsed.instanceId, notice.kid, notice.retiredAt),
-      raw,
-      pin.publicKeyPem,
-    )) {
-      return { ok: false, installed: 0, firstUse: false, reason: 'bad_signature' };
-    }
-    retirementProofs.push({ kid: notice.kid, retiredAt: notice.retiredAt });
-  }
-  for (const proof of retirementProofs) {
-    // INFO, public values only: the key id and the hub's retirement time. Only
-    // the delivery that changes the pin is logged, so a repeated keyring does
-    // not repeat the line.
-    if (keyring.markRetired(proof.kid, proof.retiredAt)) {
-      console.log(`[Pilot] Hub operator key retired: kid=${proof.kid} retiredAt=${proof.retiredAt}`);
-    }
+  const retirement = applyRetirementNotices(keyring, parsed.instanceId, parsed.retired ?? [], { atomic: true });
+  if (!retirement.applied) {
+    return { ok: false, installed: 0, firstUse: false, reason: 'bad_signature' };
   }
 
   const canonical = canonicalKeyringBytes(parsed.keys);
