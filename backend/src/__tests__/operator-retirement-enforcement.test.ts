@@ -22,6 +22,7 @@ import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 import { NodeOperatorKeyring, RETIRED_KEY_GRACE_MS } from '../services/operatorAssertion/nodeIdentity';
 import { buildNodeKeyringReport, buildOperatorKeyringPayload, installOperatorKeyring } from '../services/operatorAssertion/distribution';
+import { setRetirementTransportForTest } from '../services/operatorAssertion/retirementDelivery';
 import { LegacyPilotKeyringV0986 } from './fixtures/legacyPilotKeyringV0986';
 
 let tmpDir: string;
@@ -66,6 +67,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setRetirementTransportForTest();
   PilotTunnelManager.getInstance().closeTunnel(tunnelNodeId);
   const db = DatabaseService.getInstance();
   for (const id of extraNodeIds.splice(0)) db.deleteNode(id);
@@ -232,6 +234,12 @@ describe('retiring a key while nodes may still accept it', () => {
     const legacy = pilotThatReported('retire-legacy', [oldKid, newKid], null);
     const proxy = addNode('retire-proxy', 'proxy');
     extraNodeIds.push(proxy);
+    // A proxy node that does not advertise retirement delivery cannot enforce it.
+    DatabaseService.getInstance().updateNode(proxy, { api_url: 'https://legacy-node.example.test', api_token: 'node-credential' });
+    setRetirementTransportForTest({
+      probeCapability: async () => 'unsupported',
+      push: async () => { throw new Error('a node without the capability is never pushed to'); },
+    });
     // tunnelNodeId has never reported.
 
     const refused = await retire(oldKid);

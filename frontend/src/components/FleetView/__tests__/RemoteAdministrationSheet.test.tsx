@@ -491,14 +491,28 @@ describe('RemoteAdministrationSheet', () => {
             expect(screen.getByTestId('retired-key-update')).toBeInTheDocument();
         });
 
-        it('tells a proxy node to remove the retired pin on the node and offers no update', async () => {
+        it('tells a proxy node that cannot receive a retirement to update, or remove the pin, and offers the update', async () => {
             readsWithKeys([retiredKey('cannot_enforce')]);
             renderPanel({ node: { ...NODE, mode: 'proxy' }, onUpdateNode: vi.fn() });
             const row = await screen.findByTestId('retired-key-row');
-            expect(row).toHaveTextContent('never sends a retirement to a proxy node');
+            expect(row).toHaveTextContent('cannot receive a retirement from the hub');
+            expect(row).toHaveTextContent('Update the node to 0.99.1 or later');
             expect(row).toHaveTextContent(`DELETE /api/operator-trust/trusted-hubs/${RETIRED_KID}`);
-            expect(row).not.toHaveTextContent(/update the node/i);
-            expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
+            expect(screen.getByTestId('retired-key-update')).toBeInTheDocument();
+        });
+
+        it('words a proxy node the hub has not heard from, and one it cannot reach, without a pass', async () => {
+            readsWithKeys([retiredKey('pending')]);
+            const { unmount } = renderPanel({ node: { ...NODE, mode: 'proxy' }, onUpdateNode: vi.fn() });
+            const pendingRow = await screen.findByTestId('retired-key-row');
+            expect(pendingRow).toHaveTextContent('has not had a confirmation from this node yet');
+            expect(pendingRow).not.toHaveTextContent(/refused|no longer trusts/i);
+            unmount();
+            readsWithKeys([retiredKey('unknown')]);
+            renderPanel({ node: { ...NODE, mode: 'proxy' }, onUpdateNode: vi.fn() });
+            const unknownRow = await screen.findByTestId('retired-key-row');
+            expect(unknownRow).toHaveTextContent('has not been able to reach this node');
+            expect(unknownRow).not.toHaveTextContent(/refused|no longer trusts/i);
         });
 
         it('words pending as the node being able to enforce the retirement', async () => {

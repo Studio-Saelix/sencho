@@ -569,7 +569,7 @@ function RetiredKeysSection({
                         <p className="text-xs leading-relaxed text-stat-subtitle">{retirementStateLine(key.state, nodeMode, key.kid)}</p>
                     </div>
                 ))}
-                {keys && onUpdateNode && updateClosesGap(keys, nodeMode) && (
+                {keys && onUpdateNode && updateClosesGap(keys) && (
                     <Button
                         type="button"
                         size="sm"

@@ -4,6 +4,7 @@
  * Each behaviour here has a test that fails if the rollover, retirement,
  * distribution ordering or fail-closed rule is removed.
  */
+import { setRetirementTransportForTest } from '../services/operatorAssertion/retirementDelivery';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
@@ -437,6 +438,11 @@ describe('hub operator key durability and audit', () => {
   });
 
   it('records a retirement so the next boot is silent', async () => {
+    // The retirement is pushed to the proxy node in the background; keep that off the network.
+    setRetirementTransportForTest({
+      probeCapability: async () => 'unreachable',
+      push: async () => ({ kind: 'failed' }),
+    });
     const oldKey = HubOperatorKeyService.getInstance().getActivePublicKey();
     const rotated = await rotate();
     const retire = await request(app)
@@ -456,6 +462,7 @@ describe('hub operator key durability and audit', () => {
     expect(result.changed).toBe(false);
     expect(result.setChanged).toBe(false);
     expect(warn).not.toHaveBeenCalled();
+    setRetirementTransportForTest();
   });
 
   it('audits rollover and retirement with the actor, key id, instance and time, and never writes private material', async () => {

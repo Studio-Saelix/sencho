@@ -16,6 +16,7 @@ import { MfaService } from '../services/MfaService';
 import { MeshService } from '../services/MeshService';
 import { BlueprintReconciler } from '../services/BlueprintReconciler';
 import { CveIntelService } from '../services/CveIntelService';
+import { RetirementDeliverySweep } from '../services/operatorAssertion/retirementDelivery';
 import { PilotMetrics } from '../services/PilotMetrics';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
 import { RegistryDeliveryReconciler } from '../services/RegistryDeliveryReconciler';
@@ -68,6 +69,9 @@ export function installShutdownHandlers(server: Server): void {
       });
       try { BlueprintReconciler.getInstance().stop(); } catch (e) {
         console.warn('[Shutdown] BlueprintReconciler cleanup failed:', (e as Error).message);
+      }
+      try { RetirementDeliverySweep.getInstance().stop(); } catch (e) {
+        console.warn('[Shutdown] RetirementDeliverySweep cleanup failed:', (e as Error).message);
       }
       try { CveIntelService.getInstance().stop(); } catch (e) {
         console.warn('[Shutdown] CveIntelService cleanup failed:', (e as Error).message);

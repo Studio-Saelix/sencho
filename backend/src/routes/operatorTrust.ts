@@ -12,6 +12,11 @@ import {
 import { applyRetirementNotices } from '../services/operatorAssertion/distribution';
 import { DatabaseService } from '../services/DatabaseService';
 import { nodesNotEnforcing, retirementStatesForKey } from '../services/operatorAssertion/pinStatus';
+import {
+  deliverRetirementsToAllProxyNodes,
+  readRetirementDeliveryEvidence,
+  refreshProxyRetirementCapabilities,
+} from '../services/operatorAssertion/retirementDelivery';
 
 /**
  * Hub operator key trust and lifecycle.
@@ -123,7 +128,27 @@ function recordKeyIdentity(service: HubOperatorKeyService): void {
 
 /** Per-node state for one hub key, from what each node last reported. */
 function nodeRetirementStates(kid: string) {
-  return retirementStatesForKey(DatabaseService.getInstance().getNodes(), kid);
+  return retirementStatesForKey(DatabaseService.getInstance().getNodes(), kid, readRetirementDeliveryEvidence());
+}
+
+/** Longest a request waits to learn whether proxy nodes advertise retirement delivery. */
+const CAPABILITY_REFRESH_BUDGET_MS = 4000;
+
+/**
+ * Read each proxy node's current answer before the states are computed, so the
+ * gate never reads a node as unknown only because nobody asked it yet. A node
+ * that does not answer in time keeps what the hub already knew about it.
+ */
+async function refreshProxyCapabilities(): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      refreshProxyRetirementCapabilities(),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, CAPABILITY_REFRESH_BUDGET_MS); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -265,7 +290,7 @@ operatorTrustRouter.get('/hub-keys', (req: Request, res: Response): void => {
  * Which nodes still accept this key, or would after it is retired. Read only.
  * `nodesNotEnforcing` lists every node whose state is not `enforced`.
  */
-operatorTrustRouter.get('/hub-key/:kid/enforcement', (req: Request, res: Response): void => {
+operatorTrustRouter.get('/hub-key/:kid/enforcement', async (req: Request, res: Response): Promise<void> => {
   if (!guard(req, res)) return;
   const kid = String(req.params.kid);
   const known = KID_PATTERN.test(kid)
@@ -274,6 +299,7 @@ operatorTrustRouter.get('/hub-key/:kid/enforcement', (req: Request, res: Respons
     res.status(404).json({ error: 'Unknown hub operator key id.', code: 'UNKNOWN_HUB_KEY' });
     return;
   }
+  await refreshProxyCapabilities();
   res.setHeader('Cache-Control', 'no-store');
   res.json({ kid, nodesNotEnforcing: nodesNotEnforcing(nodeRetirementStates(kid)) });
 });
@@ -319,7 +345,7 @@ operatorTrustRouter.post('/hub-key/rotate', (req: Request, res: Response): void 
  * bounded by the assertion lifetime plus skew. The active key can never be
  * retired, so the store always keeps at least one trusted key.
  */
-operatorTrustRouter.post('/hub-key/:kid/retire', (req: Request, res: Response): void => {
+operatorTrustRouter.post('/hub-key/:kid/retire', async (req: Request, res: Response): Promise<void> => {
   if (!guard(req, res)) return;
   const kid = String(req.params.kid);
   if (!KID_PATTERN.test(kid)) {
@@ -335,6 +361,7 @@ operatorTrustRouter.post('/hub-key/:kid/retire', (req: Request, res: Response): 
     return;
   }
   try {
+    await refreshProxyCapabilities();
     const service = HubOperatorKeyService.getInstance();
     // Retiring is the point of no return for a key a node may still trust. If
     // any node is not known to refuse it, the request must say it knows.
@@ -353,6 +380,9 @@ operatorTrustRouter.post('/hub-key/:kid/retire', (req: Request, res: Response): 
       return;
     }
     const key = service.retire(kid);
+    // Hand the signed notice to every proxy node now. A node that is offline or
+    // refuses it stays pending and is retried from the stored state.
+    void deliverRetirementsToAllProxyNodes().catch(() => undefined);
     // A retirement shrinks the trusted set without changing the active id. The
     // next boot must see the recorded set as already updated, or it would warn
     // about an intentional retirement and, worse, miss a restore that brings the
