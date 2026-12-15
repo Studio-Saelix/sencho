@@ -273,6 +273,63 @@ The tunnel JWT is not that anchor. It is signed with the instance's `auth_jwt_se
 
 The pin protects operator authority, not confidentiality. A plain tunnel still exposes the long-lived tunnel credential and the traffic to an on-path attacker. What the pin prevents is that attacker turning a captured machine credential into a person on the node. Where the traffic itself must be confidential, terminate TLS on the tunnel and let the keyring install on first use. The certificate or private CA bundle that makes that transport confidential must also come from the hub host or a verified session, not from the plain channel. See [Operator administration of remote nodes](/operations/operator-administration) for the mixed-fleet matrix and its known limits.
 
+## Docker socket authority
+
+Sencho manages containers by talking to a Docker daemon. This section states plainly what that means for who holds which authority. Nothing here is specific to a paid tier, and none of it needs a new setting: it describes how Sencho behaves today.
+
+### What the socket gives Sencho
+
+Sencho reaches Docker through the socket you mount at `/var/run/docker.sock`, or through the address in `DOCKER_HOST` when you route it through a [socket proxy](/operations/self-hosting#docker-socket-proxy). Through that connection it lists and inspects containers, images, volumes and networks, runs `docker compose` to deploy, update and take stacks down, starts, stops, restarts and removes containers, pulls and prunes images, and starts short-lived helper containers (for example to browse a named volume). Access to a standard Docker socket is access to the daemon's authority, which on a typical host is root on that host. This is true whatever user the Sencho process runs as.
+
+For a remote node, the same applies to that node's daemon, reached through that node's own Sencho. The control instance does not connect to a remote Docker socket directly; it sends requests to the remote Sencho, over the node's API token (Distributed API Proxy) or its Pilot tunnel.
+
+### Who holds that authority
+
+Anyone who controls the Sencho process or its data directory holds the authority of the daemon Sencho reaches. So does a signed-in person or token whose permissions let them change what Sencho runs:
+
+- **Admin and Node Admin** can edit and create compose files and deploy them. A compose file can bind-mount any host path, run `privileged: true`, join the host network, add devices and capabilities, or mount the Docker socket into another container. Treat these roles as host-level access on every node they apply to.
+- **Admin** can also open the host console and a container shell. The console runs in the Sencho container, which runs as `root` by default.
+- **Deployer** cannot edit compose files, but can deploy, restart, stop and update stacks, and so runs whatever the stack's compose file currently says (including content that comes from a Git source, a template or a Blueprint) and pulls the image versions it references. Whoever can change those files or sources has the same effect through a Deployer's deploy.
+- **Scoped assignments** grant the same permissions on a single stack or node, so a scoped Deployer or Node Admin carries the same reach inside that scope.
+- **API tokens** carry the permissions of their scope. A Deploy Only or Full Admin token can deploy, and a deploy runs the same compose content.
+
+### What Sencho's authorization does and does not constrain
+
+Roles, scoped assignments and token scopes decide which Sencho actions a person or token may take, and the audit log records mutating requests against the account that made them. They are not a sandbox around the Docker daemon. Once an action is permitted, Sencho hands it to Docker, and Docker does what the compose file says.
+
+- Compose Doctor reports a Docker socket mount, a privileged container, host networking and broad host bind mounts as findings. It informs the operator and does not stop a permitted deploy.
+- The policy packs on the Security page are a reference for what good looks like. They do not block a deploy.
+- Scan policies with `block_on_deploy` decide on image vulnerability findings, not on compose settings such as privileged mode or mounts.
+
+If someone must not be able to give a container host access, do not give them the permission to edit or create compose files, and do not rely on a scan or Compose Doctor result to stop them.
+
+### What the Docker endpoint guard restricts
+
+The Docker endpoint guard protects Sencho's own connection. It refuses to stop, restart, recreate or delete the container that carries Sencho's Docker API (Sencho itself, or the socket proxy it reaches over a `tcp://` `DOCKER_HOST`) when an operation would cut the connection the operation is using, and when it cannot tell, it refuses. This keeps an update or a bulk action from locking Sencho out of Docker. It is a safeguard against mistakes, not an access control: it does not limit which containers a permitted user can deploy or what those containers can mount, and on a remote node that node's own Sencho applies it.
+
+### What a socket proxy restricts
+
+A socket proxy filters the Docker API by group before it reaches the daemon. Sencho has no socket-proxy setting: you put the proxy in your compose file and Sencho follows `DOCKER_HOST` or the mounted socket. Sencho does not verify what the proxy allows, though Compose Doctor flags risky proxy settings in the stacks it manages.
+
+A read-only monitoring profile limits Sencho to observing. A profile that lets Sencho deploy stacks must allow container creation, and a container created through the API can still be privileged or mount host paths, so that profile is still root-equivalent in practice. A proxy narrows what a compromised Sencho can call, not what a permitted deploy can ask Docker to do. Self-update and reapply helpers also mount the host's Docker socket directly, not through the proxy. See [Self-hosting: Docker socket proxy](/operations/self-hosting#docker-socket-proxy) for profiles and the exceptions.
+
+### What a compromised Sencho can reach
+
+- **A single instance:** the daemon it reaches, every compose file and `.env` file it manages, and everything stored in its data directory. The database holds encrypted secrets and `encryption.key` sits beside it in the same data directory, so someone who can read that directory can decrypt them.
+- **A fleet:** the control instance holds a credential for every node it manages (an API token for a Distributed API Proxy node, a tunnel credential for a Pilot node). A remote node applies the role the control instance states with each request, so a node's own roles are not an independent check against a compromised control instance. A control instance that is compromised, or whose data directory is copied, can therefore act on every node it holds credentials for, and each node's daemon is within reach.
+- **What Pilot and proxy nodes limit:** a node's Docker socket is never exposed on the network, and every action reaches the daemon through that node's own Sencho, whose audit log records its mutating requests. A Pilot node also opens no inbound port. Neither mode limits what an authorized request may ask the daemon to do. For delegated administration, pinned hub operator keys and signed assertions bind who the hub says is acting; see [Operator administration of remote nodes](/operations/operator-administration) for what they enforce and their known limits.
+
+A compromise of one remote node gives access to that node's daemon. What the control instance trusts about an agent is described under [Pilot Agent trust boundaries](/features/pilot-agent#trust-boundaries).
+
+### What operators should do
+
+1. **Limit who can edit, create and deploy.** Keep the Admin and Node Admin roles for people you would trust with root on the host. Give everyone else Deployer, Viewer or Auditor, and use [scoped assignments](/features/rbac#scoped-permissions) to narrow a role to one stack or node.
+2. **Keep tokens narrow.** Prefer Observe Only or Read Only tokens, set an expiry, and remember that a Deploy Only token can still run any compose file that is in place. See [API Tokens](/features/api-tokens).
+3. **Use a socket proxy where it fits.** It is worth having for a monitoring-only instance and as defense in depth elsewhere. Do not treat it as a boundary around a deployer's reach.
+4. **Separate fleets by trust.** Run a separate control instance for nodes that must not share an administrator or a single point of compromise, and put Sencho on a dedicated Docker host when it must not reach unrelated workloads. Docker's `--userns-remap` changes what root in a container means on the host.
+5. **Protect the data directory and its credentials.** Restrict access to `DATA_DIR`, and treat any backup that holds both the database and `encryption.key` as a credential for every node. Keep the UI off untrusted networks, require 2FA or SSO for Admin accounts, and rotate node tokens and the signing secret if you suspect exposure. See [Backup and restore](/operations/backup), [Multi-Node Management](/features/multi-node#token-security) and [What changing the signing secret does](/features/pilot-agent#what-changing-the-signing-secret-does).
+6. **Keep Sencho current on every node.** Upgrade the control instance and its nodes on a regular schedule, verify release images, and read the release notes for security fixes. Older nodes can lack newer protections. See [Upgrade](/operations/upgrade) and [Verifying Images](/operations/verifying-images).
+
 ## Supply chain security
 
 Every Sencho release image ships a set of verifiable supply-chain artifacts:
@@ -293,7 +350,7 @@ For copy-paste verification commands, see [Verifying Images](/operations/verifyi
 
 1. **Serve Sencho over HTTPS**, either behind a TLS reverse proxy (nginx, Traefik, Caddy) or with [native TLS on the instance](/getting-started/configuration#native-tls-on-the-control-instance), so session cookies travel on a confidential connection. See [Self-Hosting](/operations/self-hosting). Compatible remotes also accept sealed registry credentials over plain HTTP; HTTPS and native TLS remain the recommended posture for session cookies and for remotes that have not yet upgraded to sealing.
 2. **Set `SENCHO_TRUSTED_PROXY_CIDRS`** to your reverse proxy when Sencho sits behind one, so sign-in limits and the audit trail see real client addresses. See [Reverse proxy setup](/getting-started/configuration#reverse-proxy-setup).
-3. **Configure the Docker socket proxy** with the minimum API groups the Sencho features you use require, keeping mutating and build groups disabled where possible. See [Self-Hosting: Docker socket proxy](/operations/self-hosting#docker-socket-proxy).
+3. **Configure the Docker socket proxy** with the minimum API groups the Sencho features you use require, keeping mutating and build groups disabled where possible. See [Self-Hosting: Docker socket proxy](/operations/self-hosting#docker-socket-proxy). Read [Docker socket authority](#docker-socket-authority) first for what a proxy does and does not limit.
 4. **Enable at least one SSO provider** to centralize identity management and reduce password sprawl. See [SSO & LDAP Authentication](/features/sso).
 5. **Enroll all admin accounts in 2FA** to protect against credential theft. See [Two-Factor Authentication](/features/two-factor-authentication).
 6. **Use scoped API tokens** instead of sharing admin credentials with CI/CD pipelines. See [API Tokens](/features/api-tokens).
