@@ -34,25 +34,21 @@ RUN git init --quiet . \
  && test "$(git rev-parse HEAD)" = "${RESTIC_COMMIT}" \
  && test "$(cat VERSION)" = "${RESTIC_VERSION}"
 
-# Dependency floors. Each is above the version restic v0.20.0 resolves, because
-# that resolution carries a HIGH finding this image would otherwise ship. The
-# versions match the floors the main Dockerfile already carries where they
-# overlap, so one triage covers both binaries:
-#   github.com/klauspost/compress v1.20.2  CVE-2026-116591 (fixed in v1.20.2);
-#                                          v1.18.7 also carried CVE-2026-63209 (dictionary integer overflow)
-#   golang.org/x/crypto v0.58.0            CVE-2026-56854 (ssh source-address bypass)
-#   golang.org/x/net v0.62.0               CVE-2026-46600, CVE-2026-78669, CVE-2026-78661 (dnsmessage, http2, html DoS)
-#   golang.org/x/text v0.43.0              CVE-2026-56851, CVE-2026-56852 (slice, UTF-8 DoS)
-#   google.golang.org/grpc v1.84.0         CVE-2026-84304, CVE-2026-84445, GHSA-hrxh-6v49-42gf
-# x/net v0.62.0's own go.mod requires exactly that x/crypto and x/text, so the
-# three move together.
-# `go mod tidy` drops any floor restic does not actually import, so the binary
-# gains no module it did not already have.
-RUN go get github.com/klauspost/compress@v1.20.2 \
-           golang.org/x/crypto@v0.58.0 \
+# Dependency floors. v0.20.0 already resolves github.com/klauspost/compress
+# v1.20.3 and google.golang.org/grpc v1.85.0 at or above the fix lines for
+# CVE-2026-116591, CVE-2026-63209, and the grpc advisories, so those are not
+# pinned here. The three golang.org/x modules below match what the tag resolves
+# and the floors the main Dockerfile carries, so one triage covers both
+# binaries without downgrading restic's own module choices:
+#   golang.org/x/crypto v0.58.0  CVE-2026-56854 (ssh source-address bypass)
+#   golang.org/x/net v0.62.0     CVE-2026-46600, CVE-2026-78669, CVE-2026-78661
+#   golang.org/x/text v0.43.0    CVE-2026-56851, CVE-2026-56852 (slice, UTF-8 DoS)
+# x/net v0.62.0's go.mod requires those x/crypto and x/text minimums, so the
+# three are pinned together.
+# `go mod tidy` drops any pin restic does not import.
+RUN go get golang.org/x/crypto@v0.58.0 \
            golang.org/x/net@v0.62.0 \
            golang.org/x/text@v0.43.0 \
-           google.golang.org/grpc@v1.84.0 \
  && go mod tidy
 
 # `-trimpath` and an empty build id keep the binary reproducible; no CGO means

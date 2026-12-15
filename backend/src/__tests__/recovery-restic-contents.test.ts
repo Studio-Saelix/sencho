@@ -3,8 +3,8 @@
  * point path maps to, and the exit-code map.
  *
  * The sample lines are what `restic ls --json` printed for a real repository
- * (0.19.1, the pinned helper build), so the parser is tested against the shape
- * the helper produces rather than against a guess.
+ * capture, so the parser is tested against the shape the helper produces rather
+ * than against a guess.
  */
 import { describe, it, expect } from 'vitest';
 import {
