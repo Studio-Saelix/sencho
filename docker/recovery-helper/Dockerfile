@@ -13,10 +13,10 @@
 # MaxBytesReader header race, HIGH) that 1.27.3 shipped.
 ARG GO_IMAGE=golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
 
-# restic 0.19.1, tag v0.19.1. The tag-to-commit match is checked below, so a
+# restic 0.20.0, tag v0.20.0. The tag-to-commit match is checked below, so a
 # moved tag or a wrong SHA fails the build instead of shipping different code.
-ARG RESTIC_VERSION=0.19.1
-ARG RESTIC_COMMIT=6aa3a516ce654808a1f28f9fa21e9b7c8e6e90bf
+ARG RESTIC_VERSION=0.20.0
+ARG RESTIC_COMMIT=9c88ff768f10c192dc6a87619a65a16374080e33
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS restic-builder
 
@@ -34,25 +34,21 @@ RUN git init --quiet . \
  && test "$(git rev-parse HEAD)" = "${RESTIC_COMMIT}" \
  && test "$(cat VERSION)" = "${RESTIC_VERSION}"
 
-# Dependency floors. Each is above the version restic v0.19.1 resolves, because
-# that resolution carries a HIGH finding this image would otherwise ship. The
-# versions match the floors the main Dockerfile already carries where they
-# overlap, so one triage covers both binaries:
-#   github.com/klauspost/compress v1.20.2  CVE-2026-116591 (fixed in v1.20.2);
-#                                          v1.18.7 also carried CVE-2026-63209 (dictionary integer overflow)
-#   golang.org/x/crypto v0.58.0            CVE-2026-56854 (ssh source-address bypass)
-#   golang.org/x/net v0.62.0               CVE-2026-46600, CVE-2026-78669, CVE-2026-78661 (dnsmessage, http2, html DoS)
-#   golang.org/x/text v0.43.0              CVE-2026-56851, CVE-2026-56852 (slice, UTF-8 DoS)
-#   google.golang.org/grpc v1.84.0         CVE-2026-84304, CVE-2026-84445, GHSA-hrxh-6v49-42gf
-# x/net v0.62.0's own go.mod requires exactly that x/crypto and x/text, so the
-# three move together.
-# `go mod tidy` drops any floor restic does not actually import, so the binary
-# gains no module it did not already have.
-RUN go get github.com/klauspost/compress@v1.20.2 \
-           golang.org/x/crypto@v0.58.0 \
+# Dependency floors. v0.20.0 already resolves github.com/klauspost/compress
+# v1.20.3 and google.golang.org/grpc v1.85.0 at or above the fix lines for
+# CVE-2026-116591, CVE-2026-63209, and the grpc advisories, so those are not
+# pinned here. The three golang.org/x modules below match what the tag resolves
+# and the floors the main Dockerfile carries, so one triage covers both
+# binaries without downgrading restic's own module choices:
+#   golang.org/x/crypto v0.58.0  CVE-2026-56854 (ssh source-address bypass)
+#   golang.org/x/net v0.62.0     CVE-2026-46600, CVE-2026-78669, CVE-2026-78661
+#   golang.org/x/text v0.43.0    CVE-2026-56851, CVE-2026-56852 (slice, UTF-8 DoS)
+# x/net v0.62.0's go.mod requires those x/crypto and x/text minimums, so the
+# three are pinned together.
+# `go mod tidy` drops any pin restic does not import.
+RUN go get golang.org/x/crypto@v0.58.0 \
            golang.org/x/net@v0.62.0 \
            golang.org/x/text@v0.43.0 \
-           google.golang.org/grpc@v1.84.0 \
  && go mod tidy
 
 # `-trimpath` and an empty build id keep the binary reproducible; no CGO means
