@@ -327,7 +327,7 @@ describe('POST /api/operator-trust/retirements', () => {
       expect(retry.body.results).toEqual([{ kid: old.kid, result: 'marked' }]);
     });
 
-    it('does not report marked or already_retired for a retirement it could not persist', async () => {
+    it('keeps the key refused but reports nothing applied until the retirement is saved', async () => {
       const { old } = await twoKeys();
       const good = notice(old, Date.now());
       // A directory where the temporary file is written makes the save fail.
@@ -337,12 +337,16 @@ describe('POST /api/operator-trust/retirements', () => {
         const res = await post({ instanceId: old.instanceId, notices: [good] });
         expect(res.status).toBe(503);
         expect(res.body.code).toBe('KEYRING_UNAVAILABLE');
-        expect(pinOf(old.kid)?.retiredAt).toBeNull();
+        // Fail closed: the key is refused in this process even though the save failed.
+        expect(pinOf(old.kid)?.retiredAt).not.toBeNull();
       } finally {
         fs.rmSync(blocker, { recursive: true, force: true });
       }
+      // The repeat saves it and only then reports it.
       const retry = await post({ instanceId: old.instanceId, notices: [good] });
       expect(retry.body.results).toEqual([{ kid: old.kid, result: 'marked' }]);
+      const again = await post({ instanceId: old.instanceId, notices: [good] });
+      expect(again.body.results).toEqual([{ kid: old.kid, result: 'already_retired' }]);
     });
   });
 

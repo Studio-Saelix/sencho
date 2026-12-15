@@ -107,6 +107,8 @@ function parseKeyring(raw: string): StoredKeyring {
 export class NodeOperatorKeyring {
   private static instance: NodeOperatorKeyring | null = null;
   private state: StoredKeyring | null = null;
+  /** Kids retired in memory whose keyring file has not been written yet. */
+  private readonly unsaved = new Set<string>();
 
   public static getInstance(): NodeOperatorKeyring {
     if (!NodeOperatorKeyring.instance) NodeOperatorKeyring.instance = new NodeOperatorKeyring();
@@ -180,16 +182,15 @@ export class NodeOperatorKeyring {
     const state = this.load();
     const pin = state.keys.find((entry) => entry.kid === kid);
     if (!pin) return false;
-    if (pin.retiredAt !== null && pin.retiredAt !== undefined) return false;
-    pin.retiredAt = retiredAt;
-    try {
-      writeJson(keyringPath(), state);
-    } catch (error) {
-      // Not persisted means not retired: a later delivery must not read the
-      // in-memory marker as already applied.
-      pin.retiredAt = null;
-      throw error;
-    }
+    const alreadyRetired = pin.retiredAt !== null && pin.retiredAt !== undefined;
+    // A retirement whose save failed stays in force in this process (fail
+    // closed), but it is not reported as applied until it is saved: a repeat
+    // delivery retries the save and only then reports the change.
+    if (alreadyRetired && !this.unsaved.has(kid)) return false;
+    if (!alreadyRetired) pin.retiredAt = retiredAt;
+    this.unsaved.add(kid);
+    writeJson(keyringPath(), state);
+    this.unsaved.delete(kid);
     return true;
   }
 
