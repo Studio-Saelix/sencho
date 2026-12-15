@@ -182,7 +182,14 @@ export class NodeOperatorKeyring {
     if (!pin) return false;
     if (pin.retiredAt !== null && pin.retiredAt !== undefined) return false;
     pin.retiredAt = retiredAt;
-    writeJson(keyringPath(), state);
+    try {
+      writeJson(keyringPath(), state);
+    } catch (error) {
+      // Not persisted means not retired: a later delivery must not read the
+      // in-memory marker as already applied.
+      pin.retiredAt = null;
+      throw error;
+    }
     return true;
   }
 

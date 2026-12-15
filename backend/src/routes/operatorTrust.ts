@@ -142,12 +142,25 @@ operatorTrustRouter.post('/retirements', (req: Request, res: Response): void => 
     res.status(400).json({ error: 'The retirement notices are not valid.', code: 'INVALID_RETIREMENT_NOTICES' });
     return;
   }
-  const { outcomes } = applyRetirementNotices(
-    NodeOperatorKeyring.getInstance(),
-    parsed.data.instanceId,
-    parsed.data.notices,
-    { clampToNow: true },
-  );
+  let outcomes: ReturnType<typeof applyRetirementNotices>['outcomes'];
+  try {
+    ({ outcomes } = applyRetirementNotices(
+      NodeOperatorKeyring.getInstance(),
+      parsed.data.instanceId,
+      parsed.data.notices,
+      { clampToNow: true },
+    ));
+  } catch (error) {
+    // An unreadable or unwritable keyring is never answered as unknown_pin or
+    // marked: the hub must keep the node pending and try again. A retry is safe
+    // because applying a notice twice is a no-op.
+    console.warn('[OperatorTrust] Retirement could not be applied:', error instanceof Error ? error.message : 'unknown');
+    res.status(503).json({
+      error: 'This node could not read or update its pinned hub keys. Try again.',
+      code: 'KEYRING_UNAVAILABLE',
+    });
+    return;
+  }
   res.setHeader('Cache-Control', 'no-store');
   res.json({ results: outcomes.map((outcome) => ({ kid: outcome.kid, result: outcome.result })) });
 });

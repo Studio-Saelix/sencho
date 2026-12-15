@@ -306,6 +306,46 @@ describe('POST /api/operator-trust/retirements', () => {
     expect(res.headers['cache-control']).toBe('no-store');
   });
 
+  describe('when the keyring cannot be read or written', () => {
+    it('fails the request instead of answering unknown_pin, so the hub keeps the node pending', async () => {
+      const { old } = await twoKeys();
+      const good = notice(old, Date.now());
+      const keyringFile = path.join(tmpDir, 'operator', 'keyring.json');
+      const saved = fs.readFileSync(keyringFile, 'utf8');
+
+      fs.writeFileSync(keyringFile, '{ this is not a keyring');
+      NodeOperatorKeyring.resetForTest();
+      const res = await post({ instanceId: old.instanceId, notices: [good] });
+      expect(res.status).toBe(503);
+      expect(res.body.code).toBe('KEYRING_UNAVAILABLE');
+      expect(res.body.results).toBeUndefined();
+
+      // Once the keyring is readable again, the same delivery is applied.
+      fs.writeFileSync(keyringFile, saved);
+      NodeOperatorKeyring.resetForTest();
+      const retry = await post({ instanceId: old.instanceId, notices: [good] });
+      expect(retry.body.results).toEqual([{ kid: old.kid, result: 'marked' }]);
+    });
+
+    it('does not report marked or already_retired for a retirement it could not persist', async () => {
+      const { old } = await twoKeys();
+      const good = notice(old, Date.now());
+      // A directory where the temporary file is written makes the save fail.
+      const blocker = path.join(tmpDir, 'operator', `keyring.json.${process.pid}.tmp`);
+      fs.mkdirSync(blocker);
+      try {
+        const res = await post({ instanceId: old.instanceId, notices: [good] });
+        expect(res.status).toBe(503);
+        expect(res.body.code).toBe('KEYRING_UNAVAILABLE');
+        expect(pinOf(old.kid)?.retiredAt).toBeNull();
+      } finally {
+        fs.rmSync(blocker, { recursive: true, force: true });
+      }
+      const retry = await post({ instanceId: old.instanceId, notices: [good] });
+      expect(retry.body.results).toEqual([{ kid: old.kid, result: 'marked' }]);
+    });
+  });
+
   describe('credential', () => {
     it('is refused without any credential', async () => {
       const { old } = await twoKeys();
