@@ -407,7 +407,7 @@ Retirement ends trust in the key on a node only when that node applies the retir
 Three further limits apply:
 
 - **A Pilot that is offline keeps accepting the retired key until it next connects.** Nothing the hub does reaches it sooner.
-- **The hub does not yet show which nodes still accept a retired key.** The retire response and the node state do not list them. Work from the table above and your own inventory of node versions and modes.
+- **The hub gives no fleet-wide view of which nodes still accept a retired key.** The retire response does not list them. For one Pilot, open its Remote administration sheet, or read `GET /api/nodes/{id}/operator-identity`, and compare **Reported key ids** with **Retired key ids** (`reportedKeyIds` and `retiredKids`). A retired id in the reported list means that Pilot still trusts it, as of the last connect shown by **Reported at**. A proxy node reports no key ids, so check its pins on the node with `GET /api/operator-trust/trusted-hubs` and compare its pins with the hub's retired key ids, because a proxy node never marks a pin retired. Use the table above and your own inventory of node versions and modes.
 - **A retired key is only usable together with the node's own node credential.** A node considers an assertion only on a request that arrives with its node credential, and it refuses an assertion beside a user cookie or an API token. Retirement is therefore one part of responding to a suspected key exposure, not the whole of it.
 
 To close the gap for a node that does not enforce retirement:
