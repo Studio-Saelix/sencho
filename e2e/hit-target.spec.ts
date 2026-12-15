@@ -121,4 +121,39 @@ test.describe('hit-target check (phone screens)', () => {
       }, STACK);
     }
   });
+
+  test('stacks screen in bulk-select mode: row checkboxes are 44px', async ({ page }) => {
+    await loginAs(page);
+    await page.evaluate(async (name) => {
+      await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      await fetch('/api/stacks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ stackName: name }),
+      });
+    }, STACK);
+    try {
+      await page.reload();
+      await waitForStacksLoaded(page);
+      const bulkToggle = page.locator('button[aria-pressed]').filter({ has: page.locator('.lucide-layout-list') });
+      await bulkToggle.click();
+      await expect(bulkToggle).toHaveAttribute('aria-pressed', 'true');
+      const checkbox = page.getByRole('checkbox', { name: `Select ${STACK}` });
+      await expect(checkbox).toBeVisible();
+      // The row checkbox is a pseudo-element case: the visible box stays small
+      // and the list edge must not clip the 44px layer.
+      const report = await measureHitTargets(page);
+      const measured = report.measured.find((m) => m.label.includes(`Select ${STACK}`));
+      expect(measured?.usesPseudo).toBe(true);
+      const size = `${measured?.effective.width.toFixed(2)} x ${measured?.effective.height.toFixed(2)}`;
+      expect(measured?.effective.width, `row checkbox hit area ${size}, expected ${MIN_HIT_PX} x ${MIN_HIT_PX}`).toBeGreaterThanOrEqual(MIN_HIT_PX - 0.01);
+      expect(measured?.effective.height, `row checkbox hit area ${size}, expected ${MIN_HIT_PX} x ${MIN_HIT_PX}`).toBeGreaterThanOrEqual(MIN_HIT_PX - 0.01);
+      expect(report.violations, formatViolations(report)).toEqual([]);
+    } finally {
+      await page.evaluate(async (name) => {
+        await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      }, STACK);
+    }
+  });
 });
