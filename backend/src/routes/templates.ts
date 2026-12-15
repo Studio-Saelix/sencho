@@ -94,9 +94,13 @@ templatesRouter.get('/', authMiddleware, async (req: Request, res: Response) => 
 
     const enriched = templates.map((t, i) => {
       const summary = t.image ? scanSummary.get(t.image) : undefined;
-      const scan_status: 'clean' | 'vulnerable' | 'unscanned' = summary
-        ? (summary.total === 0 ? 'clean' : 'vulnerable')
-        : 'unscanned';
+      // No findings is only `clean` when the scan read packages. If it read none, or the
+      // record does not say, the empty result is `unverified`, never a pass.
+      const scan_status: 'clean' | 'vulnerable' | 'unverified' | 'unscanned' = !summary
+        ? 'unscanned'
+        : summary.total > 0
+          ? 'vulnerable'
+          : summary.packagesRead === true ? 'clean' : 'unverified';
       return {
         ...t,
         scan_status,

@@ -1,0 +1,11 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "scanner-truth-fixture:1",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "ImageConfig": {
+      "architecture": "amd64",
+      "os": "linux"
+    }
+  }
+}

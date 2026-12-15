@@ -16,6 +16,7 @@ import { FleetTabHeading } from '@/components/fleet/FleetEmptyState';
 import { SeverityChip } from '../VulnerabilityScanSheet';
 import { ScanComparisonSheet } from '../ScanComparisonSheet';
 import { HistoryScanRow } from './SecurityMobile';
+import { packageCoverage } from '@/lib/scanCoverage';
 import type { VulnerabilityScan, ScanDetailTab, VulnSeverity } from '@/types/security';
 
 const PAGE_SIZE = 100;
@@ -273,7 +274,11 @@ export function HistoryTab({ onInspect }: HistoryTabProps) {
                     <TableCell className="font-mono text-xs text-stat-subtitle whitespace-nowrap">{new Date(scan.scanned_at).toLocaleString()}</TableCell>
                     <TableCell className="font-mono text-xs capitalize text-stat-subtitle">{scan.triggered_by}</TableCell>
                     <TableCell>
-                      {scan.highest_severity ? <SeverityChip severity={scan.highest_severity} /> : <span className="text-xs text-success font-mono">none</span>}
+                      {scan.highest_severity
+                        ? <SeverityChip severity={scan.highest_severity} />
+                        : packageCoverage(scan) === 'read'
+                          ? <span className="text-xs text-success font-mono">none</span>
+                          : <span className="text-xs text-stat-subtitle font-mono">not verified</span>}
                     </TableCell>
                     <TableCell className="text-right font-mono text-xs tabular-nums">{scan.total_vulnerabilities}</TableCell>
                     <TableCell className="text-right font-mono text-xs tabular-nums text-success">{scan.fixable_count}</TableCell>

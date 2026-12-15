@@ -18,6 +18,7 @@ function summary(o: Partial<ScanSummary> & { image_ref: string; scan_id: number 
   return {
     highest_severity: null,
     scanned_at: Date.now(),
+    os_info: 'alpine 3.20.3',
     total: 0,
     critical: 0,
     high: 0,
@@ -83,7 +84,7 @@ it('opens the scan sheet on the vulns tab from the Findings cell', async () => {
       summaries={asMap(summary({ image_ref: 'nginx:1', scan_id: 9 }))}
     />,
   );
-  await userEvent.click(screen.getByText('clean'));
+  await userEvent.click(screen.getByText('no known vulns'));
   expect(onInspect).toHaveBeenCalledWith(9, 'vulns', undefined);
 });
 

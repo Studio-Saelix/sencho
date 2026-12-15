@@ -25,6 +25,7 @@ import {
   primaryExposureIntentEvidence,
   driverIdsForImage,
 } from './imagesTargeting';
+import { SCAN_COVERAGE_NOTE } from '@/lib/scanCoverage';
 import type { ImageExposureContext, ScanSummary, ScanDetailTab, ScannerKind } from '@/types/security';
 // Mobile severity chips. 'FIXABLE' is a phone-only pseudo-filter (the desktop
 // Combobox never emits it), so the shared filter logic treats it specially.
@@ -33,7 +34,8 @@ const MOBILE_FILTER_CHIPS: ImageFilterChip[] = [
   { value: 'CRITICAL', label: 'Critical' },
   { value: 'HIGH', label: 'High' },
   { value: 'FIXABLE', label: 'Fixable' },
-  { value: 'CLEAN', label: 'Clean' },
+  { value: 'CLEAN', label: 'No known vulns' },
+  { value: 'UNVERIFIED', label: 'Not verified' },
 ];
 
 const PAGE_SIZE = 12;
@@ -41,7 +43,7 @@ const PAGE_SIZE = 12;
 type SortKey = 'image_ref' | 'scanned_at' | 'severity' | 'findings';
 
 const SEVERITY_RANK: Record<SeverityKey, number> = {
-  CRITICAL: 6, HIGH: 5, MEDIUM: 4, LOW: 3, UNKNOWN: 2, FINDINGS: 1, CLEAN: 0,
+  CRITICAL: 6, HIGH: 5, MEDIUM: 4, LOW: 3, UNKNOWN: 3, FINDINGS: 2, UNVERIFIED: 1, CLEAN: 0,
 };
 
 /** Sortable column header. Module-scoped so it is a stable component. */
@@ -71,7 +73,8 @@ const FILTER_OPTIONS: Array<{ value: ImageFilterValue; label: string }> = [
   { value: 'MEDIUM', label: 'Medium' },
   { value: 'LOW', label: 'Low' },
   { value: 'FINDINGS', label: 'Secrets / misconfigs' },
-  { value: 'CLEAN', label: 'Clean' },
+  { value: 'CLEAN', label: 'No known vulns' },
+  { value: 'UNVERIFIED', label: 'Not verified' },
 ];
 
 const findingsCount = (s: ScanSummary) => s.total + (s.secret_count ?? 0) + (s.misconfig_count ?? 0);
@@ -453,6 +456,8 @@ export function ImagesTab({
     <div className="space-y-4">
       {targetingBanner}
 
+      <p className="text-xs text-stat-subtitle" data-testid="scan-coverage-note">{SCAN_COVERAGE_NOTE}</p>
+
       {isMobile ? (
         <>
           {search !== '' || searchExpanded ? (
@@ -583,7 +588,11 @@ export function ImagesTab({
                       {s.secret_count > 0 && <span className="text-warning mr-2">{s.secret_count} secret</span>}
                       {s.misconfig_count > 0 && <span className="text-warning mr-2">{s.misconfig_count} misconfig</span>}
                       {s.fixable > 0 && <span className="text-stat-subtitle">{s.fixable} fixable</span>}
-                      {findingsCount(s) === 0 && <span className="text-success">clean</span>}
+                      {findingsCount(s) === 0 && (
+                        getSeverityKey(s) === 'UNVERIFIED'
+                          ? <span>not verified</span>
+                          : <span className="text-success">no known vulns</span>
+                      )}
                     </button>
                   </TableCell>
                   <TableCell className="font-mono text-xs text-stat-subtitle whitespace-nowrap max-md:hidden">

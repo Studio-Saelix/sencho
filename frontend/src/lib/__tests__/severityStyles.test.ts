@@ -37,6 +37,13 @@ it('returns FINDINGS for a secret- or misconfig-only scan with no CVE severity',
   expect(getSeverityKey(summary({ highest_severity: null, misconfig_count: 2 }))).toBe('FINDINGS');
 });
 
-it('returns CLEAN when there are no findings of any kind', () => {
-  expect(getSeverityKey(summary({ highest_severity: null }))).toBe('CLEAN');
+it('returns CLEAN when there are no findings of any kind and packages were read', () => {
+  expect(getSeverityKey(summary({ highest_severity: null, packages_read: true }))).toBe('CLEAN');
+  expect(getSeverityKey(summary({ highest_severity: null, os_info: 'alpine 3.20.3' }))).toBe('CLEAN');
+});
+
+it('returns UNVERIFIED, never CLEAN, when no packages were read or coverage is not reported', () => {
+  expect(getSeverityKey(summary({ highest_severity: null, packages_read: false }))).toBe('UNVERIFIED');
+  expect(getSeverityKey(summary({ highest_severity: null, packages_read: null, os_info: null }))).toBe('UNVERIFIED');
+  expect(getSeverityKey(summary({ highest_severity: null }))).toBe('UNVERIFIED');
 });

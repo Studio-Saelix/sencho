@@ -1,0 +1,46 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "scanner-truth-fixture:2",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "ImageConfig": {
+      "architecture": "amd64",
+      "os": "linux"
+    }
+  },
+  "Results": [
+    {
+      "Target": "usr/local/bin/gotool",
+      "Class": "lang-pkgs",
+      "Type": "gobinary",
+      "Packages": [
+        {
+          "Name": "github.com/aquasecurity/trivy",
+          "Version": "v0.77.0"
+        },
+        {
+          "Name": "stdlib",
+          "Version": "v1.27.4"
+        }
+      ],
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2026-97044",
+          "PkgName": "golang.org/x/net",
+          "InstalledVersion": "v0.62.0",
+          "FixedVersion": "0.64.0",
+          "Title": "Conversion of Unicode hostnames to ASCII did not limit the maximum siz ...",
+          "Severity": "UNKNOWN"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-97047",
+          "PkgName": "golang.org/x/net",
+          "InstalledVersion": "v0.62.0",
+          "FixedVersion": "0.64.0",
+          "Title": "A malicious backend returning a very large number of trailers could ca ...",
+          "Severity": "UNKNOWN"
+        }
+      ]
+    }
+  ]
+}

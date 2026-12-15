@@ -34,12 +34,12 @@ function reset(): void {
   raw.prepare('DELETE FROM stack_exposure_intent').run();
 }
 
-function seedScan(ref: string, now = Date.now()): number {
+function seedScan(ref: string, now = Date.now(), osInfo: string | null = null, packagesRead?: number | null): number {
   return db().createVulnerabilityScan({
     node_id: 1, image_ref: ref, image_digest: `sha256:${ref}`, scanned_at: now,
     total_vulnerabilities: 0, critical_count: 0, high_count: 0, medium_count: 0, low_count: 0,
     unknown_count: 0, fixable_count: 0, secret_count: 0, misconfig_count: 0, scanners_used: 'vuln',
-    highest_severity: null, os_info: null, trivy_version: null, scan_duration_ms: null,
+    highest_severity: null, os_info: osInfo, packages_read: packagesRead, trivy_version: null, scan_duration_ms: null,
     triggered_by: 'manual', status: 'completed', error: null, stack_context: null,
   });
 }
@@ -65,6 +65,20 @@ describe('GET /api/security/image-summaries', () => {
     expect(res.body['int:1']).toMatchObject({ image_ref: 'int:1', publicly_exposed: false });
     expect(res.body['int:1'].exposure_contexts).toBeUndefined();
     expect(res.body['unknown:1']).toMatchObject({ image_ref: 'unknown:1', publicly_exposed: null });
+  });
+
+  it('reports package coverage: read, read none, or unknown', async () => {
+    seedScan('os:1', Date.now(), 'alpine 3.20.3');
+    seedScan('golang:1', Date.now(), null, 1);
+    seedScan('scratch:1', Date.now(), null, 0);
+    seedScan('legacy:1');
+    const res = await request(app).get('/api/security/image-summaries').set('Cookie', adminCookie);
+    expect(res.status).toBe(200);
+    expect(res.body['os:1']).toMatchObject({ os_info: 'alpine 3.20.3', packages_read: true });
+    expect(res.body['golang:1']).toMatchObject({ os_info: null, packages_read: true });
+    expect(res.body['scratch:1']).toMatchObject({ os_info: null, packages_read: false });
+    // A row from before the field with no recognised OS: coverage is unknown, never read.
+    expect(res.body['legacy:1']).toMatchObject({ os_info: null, packages_read: null });
   });
 
   it('attaches exposure contexts and summary for publicly exposed images', async () => {

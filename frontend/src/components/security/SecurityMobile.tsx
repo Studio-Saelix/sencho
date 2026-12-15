@@ -13,6 +13,7 @@ import type { SecurityTab } from '@/lib/events';
 import type { ImageExposureContext, ScanSummary, SecurityOverview, ScanDetailTab, VulnerabilityScan } from '@/types/security';
 import { NetworkExposedControl } from './ExposureNetworking';
 import type { IntentSavedHandler } from './imagesTargeting';
+import { packageCoverage } from '@/lib/scanCoverage';
 
 export interface SecurityMobileTab {
   value: SecurityTab;
@@ -112,6 +113,7 @@ const COUNT_TAG_TONE = {
   destructive: 'border-destructive/30 bg-destructive/[0.14] text-destructive',
   warning: 'border-warning/30 bg-warning/[0.14] text-warning',
   success: 'border-success/30 bg-success/[0.14] text-success',
+  neutral: 'border-border bg-muted/20 text-muted-foreground',
 } as const;
 
 function CountTag({ tone, children }: { tone: keyof typeof COUNT_TAG_TONE; children: ReactNode }) {
@@ -123,7 +125,7 @@ function CountTag({ tone, children }: { tone: keyof typeof COUNT_TAG_TONE; child
 }
 
 /** One image row in the mobile Images list: severity dot, truncated mono ref over
- *  a freshness meta line, trailing C/H count tags (or CLEAN), and a chevron. */
+ *  a freshness meta line, trailing C/H count tags (or no known vulns / not verified), and a chevron. */
 export function ImageScanRow({
   summary,
   onInspect,
@@ -149,6 +151,7 @@ export function ImageScanRow({
   // medium/low-only image is not "clean", it is its highest severity.
   const severityKey = getSeverityKey(summary);
   const clean = severityKey === 'CLEAN';
+  const unverified = severityKey === 'UNVERIFIED';
   return (
     <button
       type="button"
@@ -174,7 +177,8 @@ export function ImageScanRow({
       <span className="flex shrink-0 items-center gap-1">
         {summary.critical > 0 && <CountTag tone="destructive">{summary.critical}C</CountTag>}
         {summary.high > 0 && <CountTag tone="warning">{summary.high}H</CountTag>}
-        {clean && <CountTag tone="success">clean</CountTag>}
+        {clean && <CountTag tone="success">no known vulns</CountTag>}
+        {unverified && <CountTag tone="neutral">not verified</CountTag>}
       </span>
       <ChevronRight className="h-3 w-3 shrink-0 text-stat-icon" strokeWidth={1.5} aria-hidden />
     </button>
@@ -194,7 +198,8 @@ export function HistoryScanRow({ scan, selected, onToggle, onInspect }: {
   // misconfig_count fields as ScanSummary but a different shape, so the
   // classification is inlined rather than cast through getSeverityKey.
   const hasNonVuln = scan.secret_count > 0 || scan.misconfig_count > 0;
-  const severityKey = scan.highest_severity ?? (hasNonVuln ? 'FINDINGS' : 'CLEAN');
+  const severityKey = scan.highest_severity
+    ?? (hasNonVuln ? 'FINDINGS' : packageCoverage(scan) === 'read' ? 'CLEAN' : 'UNVERIFIED');
 
   return (
     <div className="flex min-h-11 items-center gap-[11px] border-b border-hairline py-[11px] last:border-b-0">
@@ -228,7 +233,8 @@ export function HistoryScanRow({ scan, selected, onToggle, onInspect }: {
           {scan.fixable_count > 0 && (
             <CountTag tone="success">{scan.fixable_count} fixable</CountTag>
           )}
-          {severityKey === 'CLEAN' && <CountTag tone="success">clean</CountTag>}
+          {severityKey === 'CLEAN' && <CountTag tone="success">no known vulns</CountTag>}
+          {severityKey === 'UNVERIFIED' && <CountTag tone="neutral">not verified</CountTag>}
         </span>
         <ChevronRight className="h-3 w-3 shrink-0 text-stat-icon" strokeWidth={1.5} aria-hidden />
       </button>

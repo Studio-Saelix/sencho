@@ -9,7 +9,7 @@ export interface TemplateVolume {
   bind?: string;
 }
 
-export type ScanStatus = 'clean' | 'vulnerable' | 'unscanned';
+export type ScanStatus = 'clean' | 'vulnerable' | 'unverified' | 'unscanned';
 
 export interface Template {
   type?: number;

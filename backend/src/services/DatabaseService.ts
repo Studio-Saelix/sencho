@@ -1448,6 +1448,8 @@ export interface VulnerabilityScan {
     scanners_used: string;
     highest_severity: VulnSeverity | null;
     os_info: string | null;
+    /** 1 when the scan read OS or language packages, 0 when it read none, null when unknown (older rows, scans that did not run the vulnerability scanner). */
+    packages_read?: number | null;
     trivy_version: string | null;
     scan_duration_ms: number | null;
     triggered_by: VulnScanTrigger;
@@ -1630,6 +1632,17 @@ export interface ScanSummary {
     misconfig_count: number;
     scanned_at: number;
     scan_id: number;
+    /**
+     * Operating system the vulnerability scanner recognised in the image, or
+     * null when it found none.
+     */
+    os_info: string | null;
+    /**
+     * Whether the scan read OS or language packages: true when it did, false
+     * when it read none (a binary copied onto an empty base), null when that is
+     * not known. False and null both mean an empty result is not evidence.
+     */
+    packages_read: boolean | null;
 }
 
 // Audit log buffering: writes are batched into a transaction either after
@@ -2476,6 +2489,7 @@ export class DatabaseService {
         scanners_used TEXT NOT NULL DEFAULT 'vuln',
         highest_severity TEXT,
         os_info TEXT,
+        packages_read INTEGER,
         trivy_version TEXT,
         scan_duration_ms INTEGER,
         triggered_by TEXT NOT NULL DEFAULT 'manual',
@@ -4260,6 +4274,7 @@ stmt.run('gitops_schema_version', '1');
      */
     private migrateScanPlatformColumn(): void {
         this.tryAddColumn('vulnerability_scans', 'platform', 'TEXT');
+        this.tryAddColumn('vulnerability_scans', 'packages_read', 'INTEGER');
     }
 
     private migrateNotificationCategory(): void {
@@ -10386,8 +10401,8 @@ stmt.run('gitops_schema_version', '1');
                 secret_count, misconfig_count, scanners_used,
                 highest_severity, os_info, trivy_version, scan_duration_ms,
                 triggered_by, status, error, stack_context, policy_evaluation,
-                vuln_db_updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                vuln_db_updated_at, packages_read
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const result = stmt.run(
             scan.node_id,
@@ -10415,6 +10430,7 @@ stmt.run('gitops_schema_version', '1');
             scan.stack_context,
             scan.policy_evaluation ?? null,
             scan.vuln_db_updated_at ?? null,
+            scan.packages_read ?? null,
         );
         return result.lastInsertRowid as number;
     }
@@ -10430,7 +10446,7 @@ stmt.run('gitops_schema_version', '1');
             'secret_count', 'misconfig_count', 'scanners_used',
             'highest_severity', 'os_info', 'trivy_version', 'scan_duration_ms',
             'triggered_by', 'status', 'error', 'stack_context', 'policy_evaluation',
-            'vuln_db_updated_at',
+            'vuln_db_updated_at', 'packages_read',
         ]);
         const fields: string[] = [];
         const values: unknown[] = [];
@@ -10545,7 +10561,7 @@ stmt.run('gitops_schema_version', '1');
                 `${rankedCte} SELECT id, node_id, image_ref, image_digest, scanned_at,
                     total_vulnerabilities, critical_count, high_count, medium_count, low_count,
                     unknown_count, fixable_count, secret_count, misconfig_count, scanners_used,
-                    highest_severity, os_info, trivy_version, scan_duration_ms, triggered_by,
+                    highest_severity, os_info, packages_read, trivy_version, scan_duration_ms, triggered_by,
                     status, error, stack_context, policy_evaluation
                  FROM ranked WHERE rn <= ?
                  ORDER BY scanned_at DESC LIMIT ? OFFSET ?`,
@@ -10681,28 +10697,36 @@ stmt.run('gitops_schema_version', '1');
     public getLatestScanSummaryByImageRefs(
         nodeId: number,
         imageRefs: string[],
-    ): Map<string, { total: number; critical: number; high: number; scannedAt: number }> {
-        const summary = new Map<string, { total: number; critical: number; high: number; scannedAt: number }>();
+    ): Map<string, { total: number; critical: number; high: number; scannedAt: number; packagesRead: boolean | null }> {
+        const summary = new Map<string, { total: number; critical: number; high: number; scannedAt: number; packagesRead: boolean | null }>();
         if (imageRefs.length === 0) return summary;
 
-        const placeholders = imageRefs.map(() => '?').join(',');
+        // Only a finished scan that ran the vulnerability scanner speaks for an image:
+        // a newer config-only or in-progress row has zero counts that mean nothing.
+        const refPlaceholders = imageRefs.map(() => '?').join(',');
+        const setPlaceholders = VULN_BEARING_SCANNER_SETS.map(() => '?').join(', ');
         const rows = this.db
             .prepare(
-                `SELECT image_ref, total_vulnerabilities, critical_count, high_count, scanned_at
+                `SELECT image_ref, total_vulnerabilities, critical_count, high_count, scanned_at,
+                    CASE WHEN packages_read IS NOT NULL THEN packages_read
+                         WHEN os_info IS NOT NULL THEN 1 END AS packages_read
                  FROM vulnerability_scans v1
                  WHERE node_id = ?
-                   AND image_ref IN (${placeholders})
+                   AND image_ref IN (${refPlaceholders})
+                   AND status = 'completed' AND scanners_used IN (${setPlaceholders})
                    AND scanned_at = (
                      SELECT MAX(scanned_at) FROM vulnerability_scans v2
                      WHERE v2.node_id = v1.node_id AND v2.image_ref = v1.image_ref
+                       AND v2.status = 'completed' AND v2.scanners_used IN (${setPlaceholders})
                    )`,
             )
-            .all(nodeId, ...imageRefs) as Array<{
+            .all(nodeId, ...imageRefs, ...VULN_BEARING_SCANNER_SETS, ...VULN_BEARING_SCANNER_SETS) as Array<{
                 image_ref: string;
                 total_vulnerabilities: number;
                 critical_count: number;
                 high_count: number;
                 scanned_at: number;
+                packages_read: number | null;
             }>;
 
         for (const row of rows) {
@@ -10711,6 +10735,7 @@ stmt.run('gitops_schema_version', '1');
                 critical: row.critical_count,
                 high: row.high_count,
                 scannedAt: row.scanned_at,
+                packagesRead: row.packages_read == null ? null : row.packages_read === 1,
             });
         }
         return summary;
@@ -11077,7 +11102,10 @@ stmt.run('gitops_schema_version', '1');
                     COALESCE(vuln.medium_count, 0) AS medium_count,
                     COALESCE(vuln.low_count, 0) AS low_count,
                     COALESCE(vuln.unknown_count, 0) AS unknown_count,
-                    COALESCE(vuln.fixable_count, 0) AS fixable_count
+                    COALESCE(vuln.fixable_count, 0) AS fixable_count,
+                    vuln.os_info AS os_info,
+                    CASE WHEN vuln.packages_read IS NOT NULL THEN vuln.packages_read
+                         WHEN vuln.os_info IS NOT NULL THEN 1 END AS packages_read
                  FROM vulnerability_scans base
                  INNER JOIN (
                    SELECT image_ref, MAX(scanned_at) AS max_scanned
@@ -11087,7 +11115,8 @@ stmt.run('gitops_schema_version', '1');
                  ) latest ON latest.image_ref = base.image_ref AND latest.max_scanned = base.scanned_at
                  LEFT JOIN (
                    SELECT v.image_ref, v.id AS scan_id, v.highest_severity, v.total_vulnerabilities, v.critical_count,
-                          v.high_count, v.medium_count, v.low_count, v.unknown_count, v.fixable_count
+                          v.high_count, v.medium_count, v.low_count, v.unknown_count, v.fixable_count,
+                          v.os_info, v.packages_read
                    FROM vulnerability_scans v
                    INNER JOIN (
                      SELECT image_ref, MAX(scanned_at) AS max_scanned
@@ -11114,6 +11143,8 @@ stmt.run('gitops_schema_version', '1');
                 secret_count: number;
                 misconfig_count: number;
                 scanned_at: number;
+                os_info: string | null;
+                packages_read: number | null;
             }>;
         const out: Record<string, ScanSummary> = {};
         for (const r of rows) {
@@ -11131,6 +11162,8 @@ stmt.run('gitops_schema_version', '1');
                 misconfig_count: r.misconfig_count,
                 scanned_at: r.scanned_at,
                 scan_id: r.scan_id,
+                os_info: r.os_info ?? null,
+                packages_read: r.packages_read == null ? null : r.packages_read === 1,
             };
         }
         return out;
