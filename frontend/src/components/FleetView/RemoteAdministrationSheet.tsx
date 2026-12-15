@@ -16,6 +16,7 @@ import { StatusPath } from '@/components/ui/status-path';
 import { SheetSection, SystemSheet } from '@/components/ui/system-sheet';
 import { toast } from '@/components/ui/toast-store';
 import { useOperatorTrust } from '@/hooks/useOperatorTrust';
+import { useRetiredKeyStates } from '@/hooks/useRetiredKeyStates';
 import { apiFetch } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
 import {
@@ -29,6 +30,13 @@ import {
     type OperatorPinView,
     type OperatorTrustStateId,
 } from '@/lib/operatorTrust';
+import {
+    RETIREMENT_STATE_BADGE,
+    RETIREMENT_STATE_LABEL,
+    RETIREMENT_STATE_LINE,
+    stillAcceptedCount,
+    type RetiredKeyOnNode,
+} from '@/lib/operatorKeyRetirement';
 import { cn } from '@/lib/utils';
 
 const KICKER_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
@@ -56,6 +64,11 @@ export interface RemoteAdministrationSheetProps {
     onRefreshCapabilities?: () => void;
     /** When the Fleet chip asked for the pin step, focus it once the state is known. */
     focusPinOnOpen?: boolean;
+    /**
+     * Start the existing fleet update for this node (it opens the update
+     * confirmation). Passed only when the node is behind the latest release.
+     */
+    onUpdateNode?: () => void;
 }
 
 interface IdentityResult {
@@ -494,6 +507,83 @@ function UpgradeResolution({ version, isPilot }: { version?: string | null; isPi
     );
 }
 
+function RetiredKeysSection({
+    keys,
+    error,
+    loading,
+    onRetry,
+    onUpdateNode,
+}: {
+    keys: RetiredKeyOnNode[] | null;
+    error: string | null;
+    loading: boolean;
+    onRetry: () => void;
+    onUpdateNode?: () => void;
+}) {
+    if (keys === null && !error) {
+        return loading ? (
+            <SheetSection title="Retired hub keys">
+                <Skeleton className="h-10 w-full" />
+            </SheetSection>
+        ) : null;
+    }
+    if (keys !== null && keys.length === 0) return null;
+    const accepted = keys ? stillAcceptedCount(keys) : 0;
+    return (
+        <SheetSection title="Retired hub keys">
+            <div className="space-y-3" data-testid="retired-key-states">
+                {error && (
+                    <div className="space-y-2" data-testid="retired-key-error">
+                        <p className="text-xs leading-relaxed text-stat-subtitle">
+                            {error} This is not a pass: the hub cannot say whether this node still accepts a retired key.
+                        </p>
+                        <IconBusyButton
+                            size="sm"
+                            variant="outline"
+                            icon={RefreshCw}
+                            label="Retry"
+                            pending={loading}
+                            onClick={onRetry}
+                            className={PHONE_TARGET_CLASS}
+                        />
+                    </div>
+                )}
+                {keys && accepted > 0 && (
+                    <p className="text-xs leading-relaxed text-stat-value" data-testid="retired-key-summary">
+                        {accepted === 1
+                            ? 'This node may still accept 1 retired hub key.'
+                            : `This node may still accept ${accepted} retired hub keys.`}
+                    </p>
+                )}
+                {keys && keys.map((key) => (
+                    <div key={key.kid} className="space-y-1.5" data-testid="retired-key-row" data-state={key.state}>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className={ID_CLASS}>{key.kid}</span>
+                            <Badge variant={RETIREMENT_STATE_BADGE[key.state]} size="compact">
+                                {RETIREMENT_STATE_LABEL[key.state]}
+                            </Badge>
+                        </div>
+                        <p className="text-xs leading-relaxed text-stat-subtitle">{RETIREMENT_STATE_LINE[key.state]}</p>
+                    </div>
+                ))}
+                {keys && accepted > 0 && onUpdateNode && (
+                    <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className={cn('gap-1.5', PHONE_TARGET_CLASS)}
+                        onClick={onUpdateNode}
+                        data-testid="retired-key-update"
+                    >
+                        <ArrowUpCircle className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />
+                        Update node
+                    </Button>
+                )}
+            </div>
+        </SheetSection>
+    );
+}
+
 function PinnedResolution({ identity }: { identity: OperatorIdentityView }) {
     return (
         <SheetSection title="Active key">
@@ -553,6 +643,7 @@ export function RemoteAdministrationSheet({
     capabilities,
     onRefreshCapabilities,
     focusPinOnOpen = false,
+    onUpdateNode,
 }: RemoteAdministrationSheetProps) {
     const isPilot = node?.mode === 'pilot_agent';
     const trust = useOperatorTrust({
@@ -560,6 +651,7 @@ export function RemoteAdministrationSheet({
         enabled: open && node !== null,
         readPinBlock: isPilot,
     });
+    const retired = useRetiredKeyStates(node?.id ?? null, open && node !== null);
     const [actionPending, setActionPending] = useState<'bind' | 'confirm' | null>(null);
     const [actionResult, setActionResult] = useState<IdentityResult | null>(null);
     const pinStepRef = useRef<HTMLDivElement | null>(null);
@@ -645,6 +737,7 @@ export function RemoteAdministrationSheet({
                 onClick: () => {
                     onRefreshCapabilities?.();
                     void trust.reload();
+                    void retired.reload();
                 },
                 pending: trust.refreshing,
                 disabled: !canManage,
@@ -719,6 +812,16 @@ export function RemoteAdministrationSheet({
                         {asOf}. This state is advisory; the server enforces authority, and this panel never grants it.
                     </p>
                 </SheetSection>
+
+                {canManage && (
+                    <RetiredKeysSection
+                        keys={retired.keys}
+                        error={retired.error}
+                        loading={retired.loading}
+                        onRetry={() => { void retired.reload(); }}
+                        onUpdateNode={onUpdateNode}
+                    />
+                )}
 
                 {actionResult && (
                     <SheetSection title="Result">

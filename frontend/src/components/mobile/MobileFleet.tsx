@@ -644,6 +644,12 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
           ? () => { void refreshNodeMeta(remoteAdminNodeId, true); }
           : undefined}
         focusPinOnOpen={remoteAdmin?.focusPin ?? false}
+        onUpdateNode={remoteAdminNodeId !== null
+          && isAdmin
+          && updateStatusByNodeId.get(remoteAdminNodeId)?.updateAvailable
+          && !updateStatusByNodeId.get(remoteAdminNodeId)?.updateStatus
+          ? () => updateStatus.triggerNodeUpdate(remoteAdminNodeId)
+          : undefined}
       />
       {overlays}
     </>
