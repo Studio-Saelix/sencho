@@ -10697,28 +10697,36 @@ stmt.run('gitops_schema_version', '1');
     public getLatestScanSummaryByImageRefs(
         nodeId: number,
         imageRefs: string[],
-    ): Map<string, { total: number; critical: number; high: number; scannedAt: number }> {
-        const summary = new Map<string, { total: number; critical: number; high: number; scannedAt: number }>();
+    ): Map<string, { total: number; critical: number; high: number; scannedAt: number; packagesRead: boolean | null }> {
+        const summary = new Map<string, { total: number; critical: number; high: number; scannedAt: number; packagesRead: boolean | null }>();
         if (imageRefs.length === 0) return summary;
 
-        const placeholders = imageRefs.map(() => '?').join(',');
+        // Only a finished scan that ran the vulnerability scanner speaks for an image:
+        // a newer config-only or in-progress row has zero counts that mean nothing.
+        const refPlaceholders = imageRefs.map(() => '?').join(',');
+        const setPlaceholders = VULN_BEARING_SCANNER_SETS.map(() => '?').join(', ');
         const rows = this.db
             .prepare(
-                `SELECT image_ref, total_vulnerabilities, critical_count, high_count, scanned_at
+                `SELECT image_ref, total_vulnerabilities, critical_count, high_count, scanned_at,
+                    CASE WHEN packages_read IS NOT NULL THEN packages_read
+                         WHEN os_info IS NOT NULL THEN 1 END AS packages_read
                  FROM vulnerability_scans v1
                  WHERE node_id = ?
-                   AND image_ref IN (${placeholders})
+                   AND image_ref IN (${refPlaceholders})
+                   AND status = 'completed' AND scanners_used IN (${setPlaceholders})
                    AND scanned_at = (
                      SELECT MAX(scanned_at) FROM vulnerability_scans v2
                      WHERE v2.node_id = v1.node_id AND v2.image_ref = v1.image_ref
+                       AND v2.status = 'completed' AND v2.scanners_used IN (${setPlaceholders})
                    )`,
             )
-            .all(nodeId, ...imageRefs) as Array<{
+            .all(nodeId, ...imageRefs, ...VULN_BEARING_SCANNER_SETS, ...VULN_BEARING_SCANNER_SETS) as Array<{
                 image_ref: string;
                 total_vulnerabilities: number;
                 critical_count: number;
                 high_count: number;
                 scanned_at: number;
+                packages_read: number | null;
             }>;
 
         for (const row of rows) {
@@ -10727,6 +10735,7 @@ stmt.run('gitops_schema_version', '1');
                 critical: row.critical_count,
                 high: row.high_count,
                 scannedAt: row.scanned_at,
+                packagesRead: row.packages_read == null ? null : row.packages_read === 1,
             });
         }
         return summary;

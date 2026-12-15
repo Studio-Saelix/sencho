@@ -19,6 +19,13 @@ function ScanBadge({ status, cveCount }: { status: ScanStatus; cveCount: number 
       </span>
     );
   }
+  if (status === 'unverified') {
+    return (
+      <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">
+        Not verified
+      </span>
+    );
+  }
   if (status === 'vulnerable') {
     return (
       <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-warning tabular-nums">

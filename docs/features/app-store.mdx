@@ -35,6 +35,7 @@ Each tile shows:
 - The primary category
 - A **scan badge** on the right, derived from Sencho's vulnerability scanner:
   - **No known CVEs** (none detected in the packages read on the most recent scan; software built from source or copied into the image is not covered)
+  - **Not verified** (the latest scan found nothing but read no packages, or did not report what it read, so the empty result is not a pass)
   - **{N} CVE** or **{N} CVEs** (the count of open vulnerabilities, in amber)
   - **Unscanned** (no scan has been recorded for this image yet)
 

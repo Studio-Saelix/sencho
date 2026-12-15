@@ -99,6 +99,18 @@ describe('HistoryTab', () => {
     expect(url).toContain('offset=0');
   });
 
+  it('shows none only when packages were read, and not verified otherwise', async () => {
+    mockedFetch.mockResolvedValue(listResponse([
+      scan({ id: 1, image_ref: 'read:1', highest_severity: null, os_info: 'alpine 3.20.3', packages_read: 1 }),
+      scan({ id: 2, image_ref: 'scratch:1', highest_severity: null, os_info: null, packages_read: 0 }),
+      scan({ id: 3, image_ref: 'legacy:1', highest_severity: null, os_info: null, packages_read: null }),
+    ]));
+    render(<HistoryTab onInspect={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText('read:1')).toBeInTheDocument());
+    expect(screen.getAllByText('none')).toHaveLength(1);
+    expect(screen.getAllByText('not verified')).toHaveLength(2);
+  });
+
   it('opens the scan sheet on the vulns tab from Open', async () => {
     const onInspect = vi.fn();
     mockedFetch.mockResolvedValue(listResponse([scan({ id: 42, image_ref: 'nginx:1' })]));
