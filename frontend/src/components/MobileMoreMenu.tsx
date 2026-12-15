@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { hitTarget } from '@/lib/hit-target';
 import { Menu, Search } from 'lucide-react';
 import { Button } from './ui/button';
 import { Sheet, SheetContent, SheetTrigger } from './ui/sheet';
@@ -35,7 +36,7 @@ export function MobileMoreMenu({ navItems, activeView, onNavigate, footer }: Mob
           variant="ghost"
           size="icon"
           aria-label="More destinations"
-          className="h-9 w-9 rounded-lg text-stat-icon"
+          className={hitTarget('grow', 'h-9 w-9 rounded-lg text-stat-icon')}
         >
           <Menu className="h-[18px] w-[18px]" strokeWidth={1.6} />
         </Button>

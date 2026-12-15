@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { hitTarget } from '@/lib/hit-target';
 import { Button } from './ui/button';
 import { Plus, Loader2, ChevronLeft, AlertCircle, RefreshCw } from 'lucide-react';
 import { UserProfileDropdown } from './UserProfileDropdown';
@@ -1485,7 +1486,7 @@ export default function EditorLayout() {
   const createStackSlot = (canCreateStack || permissionsStatus === 'loading') ? (
     <Button
       variant="outline"
-      className="rounded-lg w-full"
+      className={hitTarget('grow', 'rounded-lg w-full')}
       onClick={() => openCreateDialog('empty')}
       disabled={!canCreateStack}
     >

@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { hitTarget } from '@/lib/hit-target';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { FolderSearch, Loader2, LayoutList } from 'lucide-react';
@@ -22,7 +23,7 @@ export function SidebarActions({ createStackSlot, onScan, isScanning, bulkMode, 
             <Button
               variant="outline"
               size="icon"
-              className={cn('rounded-lg shrink-0 shadow-btn-glow', bulkMode && 'border-brand/40 text-brand bg-brand/10')}
+              className={cn(hitTarget(), 'rounded-lg shrink-0 shadow-btn-glow', bulkMode && 'border-brand/40 text-brand bg-brand/10')}
               onClick={onToggleBulkMode}
               aria-pressed={bulkMode}
             >
@@ -40,7 +41,7 @@ export function SidebarActions({ createStackSlot, onScan, isScanning, bulkMode, 
             <Button
               variant="outline"
               size="icon"
-              className="rounded-lg shrink-0 shadow-btn-glow"
+              className={hitTarget('grow', 'rounded-lg shrink-0 shadow-btn-glow')}
               onClick={onScan}
               disabled={isScanning}
             >

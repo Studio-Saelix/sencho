@@ -214,7 +214,8 @@ export function StackRow(props: StackRowProps) {
       {/* Kebab: always rightmost. Hover-revealed on desktop; always visible on
           touch viewports where there is no hover. */}
       <div
-        className="opacity-0 group-hover:opacity-100 max-md:opacity-100 transition-opacity flex-shrink-0"
+        // max-md:mr-1 keeps the kebab's 44px hit layer inside the list's clipped edge.
+        className="opacity-0 group-hover:opacity-100 max-md:opacity-100 max-md:mr-1 transition-opacity flex-shrink-0"
         onClick={(e) => e.stopPropagation()}
       >
         {kebabSlot}

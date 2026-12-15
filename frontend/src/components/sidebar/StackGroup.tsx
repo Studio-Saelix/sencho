@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { hitTarget } from '@/lib/hit-target';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { sidebarPinnedGroupRail } from './sidebar-styles';
@@ -23,6 +24,7 @@ export function StackGroup({ id, label, count, collapsed, onToggle, variant = 'd
         type="button"
         onClick={onToggle}
         className={cn(
+          hitTarget(),
           'relative flex items-center justify-between w-full py-1 text-left hover:bg-glass-highlight/30 rounded-md',
           isPinned ? sidebarPinnedGroupRail : 'px-2',
         )}

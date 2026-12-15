@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { hitTarget } from '@/lib/hit-target';
 import { MoreVertical, Check, Plus, BellOff } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -184,7 +185,7 @@ export function StackKebabMenu({ file, ctx }: StackKebabMenuProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" className="h-6 w-6">
+        <Button variant="ghost" size="icon" className={hitTarget('extend', 'h-6 w-6')}>
           <MoreVertical className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
