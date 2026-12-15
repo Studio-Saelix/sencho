@@ -129,7 +129,8 @@ export function StackRow(props: StackRowProps) {
       onKeyDown={handleKeyDown}
     >
       <span
-        className={cn(sidebarRowCheckboxSlot, bulkMode && 'opacity-100 pointer-events-auto')}
+        // max-md:ml-2 keeps the checkbox's 44px hit layer inside the list's clipped edge.
+        className={cn(sidebarRowCheckboxSlot, 'max-md:ml-2', bulkMode && 'opacity-100 pointer-events-auto')}
         onClick={e => { e.stopPropagation(); onToggleSelect?.(file); }}
         aria-hidden={!bulkMode}
       >
