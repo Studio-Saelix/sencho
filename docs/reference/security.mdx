@@ -297,7 +297,7 @@ Anyone who controls the Sencho process or its data directory holds the authority
 
 Roles, scoped assignments and token scopes decide which Sencho actions a person or token may take, and the audit log records mutating requests against the account that made them. They are not a sandbox around the Docker daemon. Once an action is permitted, Sencho hands it to Docker, and Docker does what the compose file says.
 
-- Compose Doctor reports a Docker socket mount, a privileged container, host networking and broad host bind mounts as findings. It informs the operator and does not stop a permitted deploy.
+- Compose Doctor reports a Docker socket mount, a privileged container and host networking as findings. It informs the operator and does not stop a permitted deploy. It does not flag an arbitrary host-path bind mount (for example `/etc`) at all: its bind-mount checks cover a missing relative path and ownership mismatches, and it cannot see absolute host paths outside the compose base directory.
 - The policy packs on the Security page are a reference for what good looks like. They do not block a deploy.
 - Scan policies with `block_on_deploy` decide on image vulnerability findings, not on compose settings such as privileged mode or mounts.
 
