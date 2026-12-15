@@ -1840,6 +1840,8 @@ export class DatabaseService {
         this.migrateJsonConfig(dataDir);
         this.migrateAdminToUsersTable();
         this.migrateEncryptNodeTokens();
+        this.migrateEncryptWebhookSecrets();
+        this.migrateEncryptCloudBackupAccessKeys();
         this.migrateSSOColumns();
         this.migrateRegistries();
         this.migrateRegistryDelivery();
@@ -3666,6 +3668,31 @@ stmt.run('gitops_schema_version', '1');
         }
     }
 
+    /** Encrypt deploy webhook HMAC secrets at rest; legacy plaintext rows stay readable via decrypt. */
+    private migrateEncryptWebhookSecrets(): void {
+        const crypto = CryptoService.getInstance();
+        const rows = this.db.prepare("SELECT id, secret FROM webhooks WHERE secret != '' AND secret IS NOT NULL").all() as Array<{ id: number; secret: string }>;
+        for (const row of rows) {
+            if (!crypto.isEncrypted(row.secret)) {
+                this.db.prepare('UPDATE webhooks SET secret = ? WHERE id = ?').run(crypto.encrypt(row.secret), row.id);
+            }
+        }
+    }
+
+    /** Align S3 access keys with secret-key handling: ciphertext in settings and system_state. */
+    private migrateEncryptCloudBackupAccessKeys(): void {
+        const crypto = CryptoService.getInstance();
+        const setting = this.db.prepare("SELECT value FROM global_settings WHERE key = 'cloud_backup_access_key'").get() as { value: string } | undefined;
+        if (setting?.value && !crypto.isEncrypted(setting.value)) {
+            this.db.prepare("UPDATE global_settings SET value = ? WHERE key = 'cloud_backup_access_key'").run(crypto.encrypt(setting.value));
+            this.cachedGlobalSettings = null;
+        }
+        const state = this.db.prepare("SELECT value FROM system_state WHERE key = 'sencho_cloud_backup_access_key'").get() as { value: string } | undefined;
+        if (state?.value && !crypto.isEncrypted(state.value)) {
+            this.db.prepare("UPDATE system_state SET value = ? WHERE key = 'sencho_cloud_backup_access_key'").run(crypto.encrypt(state.value));
+        }
+    }
+
     private migrateSSOColumns(): void {
         const maybeAddCol = (table: string, col: string, def: string) => {
             try { this.db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run(); } catch (e: unknown) {
@@ -4891,6 +4918,17 @@ stmt.run('gitops_schema_version', '1');
     }
 
     // --- Agents ---
+
+    private sealStoredSecret(value: string): string {
+        if (!value) return value;
+        const crypto = CryptoService.getInstance();
+        return crypto.isEncrypted(value) ? value : crypto.encrypt(value);
+    }
+
+    private openStoredSecret(value: string): string {
+        if (!value) return value;
+        return CryptoService.getInstance().decrypt(value);
+    }
 
     /** Encrypt Apprise secrets at rest so a downgraded binary's SELECT * cannot return raw keys/URLs. */
     private sealAppriseSecret(value: string | null | undefined): string | null {
@@ -8493,6 +8531,7 @@ stmt.run('gitops_schema_version', '1');
         return this.db.prepare('SELECT * FROM webhooks ORDER BY created_at DESC').all().map((row: any) => ({
             ...row,
             node_id: Number(row.node_id ?? this.getDefaultNode()?.id ?? 1),
+            secret: this.openStoredSecret(row.secret as string),
             enabled: row.enabled === 1,
         }));
     }
@@ -8503,6 +8542,7 @@ stmt.run('gitops_schema_version', '1');
         return {
             ...row,
             node_id: Number(row.node_id ?? this.getDefaultNode()?.id ?? 1),
+            secret: this.openStoredSecret(row.secret as string),
             enabled: row.enabled === 1,
         };
     }
@@ -8511,7 +8551,16 @@ stmt.run('gitops_schema_version', '1');
         const now = Date.now();
         const result = this.db.prepare(
             'INSERT INTO webhooks (node_id, name, stack_name, action, secret, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(webhook.node_id, webhook.name, webhook.stack_name, webhook.action, webhook.secret, webhook.enabled ? 1 : 0, now, now);
+        ).run(
+            webhook.node_id,
+            webhook.name,
+            webhook.stack_name,
+            webhook.action,
+            this.sealStoredSecret(webhook.secret),
+            webhook.enabled ? 1 : 0,
+            now,
+            now,
+        );
         return result.lastInsertRowid as number;
     }
 
