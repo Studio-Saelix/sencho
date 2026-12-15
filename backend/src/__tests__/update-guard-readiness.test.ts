@@ -42,7 +42,7 @@ const probe = (over: Partial<ContainerProbe> = {}): ContainerProbe => ({
   restartPolicy: 'unless-stopped',
   mounts: [],
   service: 'web',
-  composeVersion: '5.6.0',
+  composeVersion: '5.8.1',
   oneOff: false,
   ...over,
 });
@@ -306,7 +306,7 @@ describe('aggregateVerdict', () => {
 describe('composeVersionSignal', () => {
   it('warns when a container was created by another Compose version', () => {
     const signal = composeVersionSignal({
-      runningVersion: '5.6.0',
+      runningVersion: '5.8.1',
       services: [
         { service: 'app', createdBy: ['2.38.1'] },
         { service: 'proxy', createdBy: ['2.38.1'] },
@@ -317,12 +317,12 @@ describe('composeVersionSignal', () => {
     expect(signal.status).toBe('warning');
     expect(signal.affectsVerdict).toBe(true);
     expect(signal.detail).toContain('app and proxy were created by Docker Compose 2.38.1');
-    expect(signal.detail).toContain('This update runs Docker Compose 5.6.0');
+    expect(signal.detail).toContain('This update runs Docker Compose 5.8.1');
     expect(signal.detail).toContain('can recreate them even where nothing changed');
   });
 
   it('uses the singular for one affected service', () => {
-    const signal = composeVersionSignal({ runningVersion: '5.6.0', services: [{ service: 'proxy', createdBy: ['2.38.1'] }] });
+    const signal = composeVersionSignal({ runningVersion: '5.8.1', services: [{ service: 'proxy', createdBy: ['2.38.1'] }] });
     expect(signal.detail).toContain('proxy was created by Docker Compose 2.38.1');
     expect(signal.detail).toContain('can recreate it even where nothing changed');
   });
@@ -330,11 +330,11 @@ describe('composeVersionSignal', () => {
   it('is ok when no container records another version, including an empty stack', () => {
     // An all-match stack and a stack with no containers yet both arrive as an
     // empty service list, so they share one branch and one wording.
-    const signal = composeVersionSignal({ runningVersion: '5.6.0', services: [] });
+    const signal = composeVersionSignal({ runningVersion: '5.8.1', services: [] });
     expect(signal.status).toBe('ok');
     expect(signal.affectsVerdict).toBe(true);
     expect(signal.detail).toContain('No container in this stack was created by another Docker Compose version');
-    expect(signal.detail).toContain('Docker Compose 5.6.0');
+    expect(signal.detail).toContain('Docker Compose 5.8.1');
   });
 
   it('is an informational unknown when the version cannot be read', () => {
@@ -347,7 +347,7 @@ describe('composeVersionSignal', () => {
   });
 
   it('only reaches ready_with_warnings, never a stronger verdict, on its own', () => {
-    const signal = composeVersionSignal({ runningVersion: '5.6.0', services: [{ service: 'proxy', createdBy: ['2.38.1'] }] });
+    const signal = composeVersionSignal({ runningVersion: '5.8.1', services: [{ service: 'proxy', createdBy: ['2.38.1'] }] });
     expect(aggregateVerdict([composeVersionSignal(null), signal])).toBe('ready_with_warnings');
     expect(aggregateVerdict([composeVersionSignal(null)])).toBe('ready');
   });

@@ -818,14 +818,14 @@ describe('Compose version mismatch note', () => {
     stubDocker(cleanModel(), '', { containers: [], networks: [], volumes: [] }, undefined, [
       label('proxy', '2.38.1'),
       label('web', '2.38.1'),
-    ], '5.6.0');
+    ], '5.8.1');
     const report = await doctor().runPreflight(nodeId, STACK, 'tester');
 
     const note = report.findings.filter(f => f.ruleId === 'compose-version-mismatch');
     expect(note).toHaveLength(1);
     expect(note[0].severity).toBe('info');
     expect(note[0].message).toContain('proxy and web were created by Docker Compose 2.38.1');
-    expect(note[0].message).toContain('Docker Compose 5.6.0');
+    expect(note[0].message).toContain('Docker Compose 5.8.1');
     // A note never moves All Clear or the stored severity.
     expect(report.status).toBe(baseline.status);
     expect(report.highestSeverity).toBe(baseline.highestSeverity);
@@ -841,7 +841,7 @@ describe('Compose version mismatch note', () => {
         'com.docker.compose.service': 'web',
         'com.docker.compose.version': '2.38.1',
       },
-    }], '5.6.0');
+    }], '5.8.1');
     const report = await doctor().runPreflight(nodeId, STACK, 'tester');
     const note = report.findings.find(f => f.ruleId === 'compose-version-mismatch');
     expect(note?.message).toContain('web was created by Docker Compose 2.38.1');
@@ -857,7 +857,7 @@ describe('Compose version mismatch note', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(ComposeService, 'getInstance').mockReturnValue({
       renderConfig: vi.fn().mockResolvedValue({ rendered: JSON.stringify(cleanModel()), stderr: '', code: 0, timedOut: false }),
-      composeVersion: vi.fn().mockResolvedValue('5.6.0'),
+      composeVersion: vi.fn().mockResolvedValue('5.8.1'),
     } as unknown as ComposeService);
     vi.spyOn(DockerController, 'getInstance').mockReturnValue({
       getDependencySnapshot: vi.fn().mockResolvedValue({ containers: [], networks: [], volumes: [] }),

@@ -25,7 +25,7 @@ function stub(image = 'nginx:latest') {
       rendered: JSON.stringify({ name: STACK, services: { web: { image, ports: [{ target: 80, published: '8080', protocol: 'tcp' }] } }, networks: {}, volumes: {} }),
       stderr: '', code: 0, timedOut: false,
     }),
-    composeVersion: vi.fn().mockResolvedValue('5.6.0'),
+    composeVersion: vi.fn().mockResolvedValue('5.8.1'),
   } as unknown as ComposeService);
   vi.spyOn(DockerController, 'getInstance').mockReturnValue({
     getDependencySnapshot: vi.fn().mockResolvedValue({ containers: [], networks: [], volumes: [] }),

@@ -4,8 +4,8 @@
   "author": "Studio Saelix",
   "role": "Vendor",
   "timestamp": "2026-05-18T00:00:00Z",
-  "last_updated": "2026-11-17T00:00:00Z",
-  "version": 11,
+  "last_updated": "2026-12-15T00:00:00Z",
+  "version": 12,
   "statements": [
     {
       "vulnerability": {
@@ -19,7 +19,7 @@
         }
       ],
       "status": "fixed",
-      "status_notes": "Fixed upstream rather than triaged. docker/compose v5.6.0 resolves github.com/in-toto/in-toto-golang v0.11.0, the release that aligns the glob-negation operators in artifact rule patterns, and the source-built Compose plugin embeds that version, so the v0.10.0 build this statement used to cover is no longer shipped. The product below is the version the image carries now, and this statement records the resolution rather than suppressing a finding."
+      "status_notes": "Fixed upstream rather than triaged. docker/compose v5.8.1 resolves github.com/in-toto/in-toto-golang v0.11.0, the release that aligns the glob-negation operators in artifact rule patterns, and the source-built Compose plugin embeds that version, so the v0.10.0 build this statement used to cover is no longer shipped. The product below is the version the image carries now, and this statement records the resolution rather than suppressing a finding."
     },
     {
       "vulnerability": {

@@ -665,12 +665,12 @@ describe('ComposeService - Docker endpoint guard', () => {
 
     const check = ComposeService.getInstance(1).evaluateDockerEndpoint('my-stack', { kind: 'up' });
     await waitForSpawn();
-    proc.stdout.emit('data', Buffer.from('5.6.0\n'));
+    proc.stdout.emit('data', Buffer.from('5.8.1\n'));
     proc.emit('close', 0);
     await check;
 
     expect(mockSpawn).toHaveBeenCalledWith('docker', ['compose', 'version', '--short'], expect.anything());
-    expect(version).toBe('5.6.0');
+    expect(version).toBe('5.8.1');
   });
 
   it('reports an unreadable Compose version as null rather than throwing', async () => {
@@ -4356,7 +4356,7 @@ describe('ComposeService - Compose version notice', () => {
   });
   const matching = (service: string) => ({
     ...mismatched(service),
-    Labels: { ...mismatched(service).Labels, 'com.docker.compose.version': '5.6.0' },
+    Labels: { ...mismatched(service).Labels, 'com.docker.compose.version': '5.8.1' },
   });
 
   it('writes one explanation line before the up when a container was created by another version', async () => {
@@ -4371,14 +4371,14 @@ describe('ComposeService - Compose version notice', () => {
       return proc;
     });
     mockListContainers.mockResolvedValue([mismatched('web')]);
-    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.6.0');
+    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.8.1');
 
     const deploy = ComposeService.getInstance(1).deployStack('my-stack', ws as unknown as WebSocket);
     await vi.advanceTimersByTimeAsync(3100);
     await deploy;
 
     const notice = log.find(line => line.includes('runs this deploy'));
-    expect(notice).toContain('=== Docker Compose 5.6.0 runs this deploy; web was created by Docker Compose 2.38.1');
+    expect(notice).toContain('=== Docker Compose 5.8.1 runs this deploy; web was created by Docker Compose 2.38.1');
     expect(notice).toContain('can be recreated even if its configuration is unchanged');
     expect(log.indexOf(notice as string)).toBeGreaterThanOrEqual(0);
     // The notice was already in the log when the up (the last spawn) started.
@@ -4389,7 +4389,7 @@ describe('ComposeService - Compose version notice', () => {
     const { ws, log } = wsWithLog();
     setupAutoCloseSpawn();
     mockListContainers.mockResolvedValue([mismatched('web'), mismatched('db')]);
-    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.6.0');
+    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.8.1');
 
     const deploy = ComposeService.getInstance(1).deployStack('my-stack', ws as unknown as WebSocket);
     await vi.advanceTimersByTimeAsync(3100);
@@ -4404,7 +4404,7 @@ describe('ComposeService - Compose version notice', () => {
     const { ws, log } = wsWithLog();
     setupAutoCloseSpawn();
     mockListContainers.mockResolvedValue([matching('web')]);
-    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.6.0');
+    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.8.1');
 
     const deploy = ComposeService.getInstance(1).deployStack('my-stack', ws as unknown as WebSocket);
     await vi.advanceTimersByTimeAsync(3100);
@@ -4465,14 +4465,14 @@ describe('ComposeService - Compose version notice', () => {
     });
     mockListContainers.mockResolvedValue([mismatched('web')]);
     mockClassifyLegacyOrphansForUpdate.mockResolvedValue({ status: 'none' });
-    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.6.0');
+    vi.spyOn(ComposeService.prototype, 'composeVersion').mockResolvedValue('5.8.1');
 
     const update = ComposeService.getInstance(1).updateStack('my-stack', ws as unknown as WebSocket);
     await vi.advanceTimersByTimeAsync(3100);
     await update;
 
     const notice = log.find(line => line.includes('runs this update'));
-    expect(notice).toContain('=== Docker Compose 5.6.0 runs this update; web was created by Docker Compose 2.38.1');
+    expect(notice).toContain('=== Docker Compose 5.8.1 runs this update; web was created by Docker Compose 2.38.1');
     const noticeIndex = log.indexOf(notice as string);
     const recreating = log.findIndex(line => line.includes('Recreating containers'));
     expect(recreating).toBeGreaterThanOrEqual(0);

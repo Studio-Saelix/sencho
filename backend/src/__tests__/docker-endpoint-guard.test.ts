@@ -44,7 +44,7 @@ const PROXY_ID = 'b'.repeat(64);
 const WEB_ID = 'c'.repeat(64);
 const VPN_ID = 'e'.repeat(64);
 /** The Compose version that runs the deploys in these tests, and the one their containers record. */
-const COMPOSE_VERSION = '5.6.0';
+const COMPOSE_VERSION = '5.8.1';
 
 function container(
   id: string,
@@ -338,7 +338,7 @@ describe('the Docker socket proxy', () => {
 
   it('refuses a deploy it would otherwise allow when the proxy was created by a different Compose version, which recreates it', async () => {
     mockListContainers.mockResolvedValue([container(PROXY_ID, 'socket-proxy', { composeVersion: '5.1.3' }), webContainer]);
-    const composeVersion = vi.fn().mockResolvedValue('5.6.0');
+    const composeVersion = vi.fn().mockResolvedValue('5.8.1');
 
     const refusal = await run({ kind: 'up' }, probes({ composeVersion }));
 
@@ -348,7 +348,7 @@ describe('the Docker socket proxy', () => {
   });
 
   it('refuses the same deploy when the container was created by a newer Compose than the one that would run it', async () => {
-    mockListContainers.mockResolvedValue([container(PROXY_ID, 'socket-proxy', { composeVersion: '5.6.0' }), webContainer]);
+    mockListContainers.mockResolvedValue([container(PROXY_ID, 'socket-proxy', { composeVersion: '5.8.1' }), webContainer]);
 
     const refusal = await run({ kind: 'up' }, probes({ composeVersion: vi.fn().mockResolvedValue('5.1.3') }));
 
@@ -423,7 +423,7 @@ describe('the Docker socket proxy', () => {
   it('applies the Compose version check to Sencho itself', async () => {
     mockListContainers.mockResolvedValue([container(SELF_ID, 'sencho', { composeVersion: '5.1.3' })]);
 
-    const refusal = await run({ kind: 'up' }, probes({ composeVersion: vi.fn().mockResolvedValue('5.6.0') }));
+    const refusal = await run({ kind: 'up' }, probes({ composeVersion: vi.fn().mockResolvedValue('5.8.1') }));
 
     expect(refusal).toMatchObject({ reason: 'unresolved', service: 'sencho' });
     expect(refusal?.message).toContain('Reapply');

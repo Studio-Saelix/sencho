@@ -345,7 +345,7 @@ describe('PreflightPanel', () => {
         ruleId: 'compose-version-mismatch',
         severity: 'info',
         title: 'Created by another Docker Compose version',
-        message: 'proxy was created by Docker Compose 2.38.1. This node deploys with Docker Compose 5.6.0, which can record a container\'s configuration or image differently, so the next deploy or update can recreate it even if nothing in the file changed.',
+        message: 'proxy was created by Docker Compose 2.38.1. This node deploys with Docker Compose 5.8.1, which can record a container\'s configuration or image differently, so the next deploy or update can recreate it even if nothing in the file changed.',
         remediation: 'Deploy this stack from one place.',
       }],
     })));
