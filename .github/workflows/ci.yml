@@ -377,9 +377,6 @@ jobs:
   # the full unit-test run.
   e2e:
     name: E2E shard ${{ matrix.shard }}/4
-    permissions:
-      contents: read
-      actions: write
     runs-on: ubuntu-latest
     # Backstop only. Each shard bounds itself with Playwright's `globalTimeout`
     # (see playwright.config.ts), which fails the test step while the job is
@@ -465,6 +462,8 @@ jobs:
         with:
           node-version-file: '.node-version'
 
+      # docker://actionlint rejects a directory path; shell-expand the glob so
+      # every workflow file is linted with the same digest-pinned image as before.
       - name: Validate workflows
         run: |
           set -euo pipefail
