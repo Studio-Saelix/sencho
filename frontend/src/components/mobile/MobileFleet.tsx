@@ -235,6 +235,7 @@ function NodeDetail({
   onInspectStack,
   onCordonChange,
   onTrustChange,
+  onUpdateNode,
 }: {
   node: FleetNode;
   now: number;
@@ -244,6 +245,8 @@ function NodeDetail({
   onCordonChange: () => void;
   /** A pin was installed or verified while this node's panel was open. */
   onTrustChange?: () => void;
+  /** Start the fleet update for this node, offered only when it has one available. */
+  onUpdateNode?: () => void;
 }) {
   const { can, isAdmin } = useAuth();
   const { nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
@@ -409,6 +412,7 @@ function NodeDetail({
         version={registryNode?.pilot_agent_version ?? null}
         capabilities={nodeMeta?.get(node.id)?.capabilities ?? null}
         onRefreshCapabilities={() => { void refreshNodeMeta(node.id, true); }}
+        onUpdateNode={onUpdateNode}
       />
     </div>
   );
@@ -504,6 +508,11 @@ export function MobileFleet({ headerActions, onInspectNode, onInspectStack }: Mo
           onInspectStack={onInspectStack}
           onCordonChange={() => void refetch()}
           onTrustChange={() => void pilotAttention.refresh()}
+          onUpdateNode={isAdmin
+            && updateStatusByNodeId.get(selected.id)?.updateAvailable
+            && !updateStatusByNodeId.get(selected.id)?.updateStatus
+            ? () => updateStatus.triggerNodeUpdate(selected.id)
+            : undefined}
         />
         {overlays}
       </>
