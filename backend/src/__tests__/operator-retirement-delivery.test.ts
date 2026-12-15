@@ -372,6 +372,22 @@ describe('restart and identity', () => {
     expect(await stateOf(oldKid, node.id)).toBe('enforced');
   });
 
+  it('does not carry a confirmation to a node row that now points at another target', async () => {
+    const { oldKid } = rolloverOnHub();
+    const node = addProxy('delivery-repointed');
+    const net = stubNetwork();
+    await retire(oldKid);
+    await waitForPushes(net.pushes, 1);
+    await settled(oldKid, node.id, 'enforced');
+
+    DatabaseService.getInstance().updateNode(node.id, { api_url: 'https://other-instance.example.test' });
+    expect(await stateOf(oldKid, node.id)).toBe('unknown');
+    await deliverRetirementsToAllProxyNodes();
+    expect(net.pushes).toHaveLength(2);
+    expect(net.pushes[1].apiUrl).toBe('https://other-instance.example.test');
+    expect(await stateOf(oldKid, node.id)).toBe('enforced');
+  });
+
   it('removes a node\'s delivery records when the node is deleted', async () => {
     const { oldKid } = rolloverOnHub();
     const node = addProxy('delivery-deleted');

@@ -23,7 +23,7 @@ import { getErrorMessage } from '../../utils/errors';
 import { sanitizeForLog } from '../../utils/safeLog';
 import { HubOperatorKeyService, type HubKeyRetirementNotice } from './hubKey';
 import { OP_KEY_RETIREMENT_CAPABILITY } from './capability';
-import type { RetirementDeliveryEvidence } from './pinStatus';
+import { retirementTargetFingerprint, type RetirementDeliveryEvidence } from './pinStatus';
 
 /** How long a capability answer is reused, the same window as the other capability probes. */
 export const RETIREMENT_CAPABILITY_CACHE_TTL_MS = 3 * 60 * 1000;
@@ -107,7 +107,7 @@ function proxyNodes(): Node[] {
 }
 
 function capabilityCacheKey(node: Node): string {
-  return `${CACHE_NAMESPACE}:${node.id}`;
+  return `${CACHE_NAMESPACE}:${node.id}:${retirementTargetFingerprint(node.api_url)}`;
 }
 
 /**
@@ -127,24 +127,26 @@ async function nodeCapability(node: Node, now: number): Promise<boolean | undefi
     const answer: CapabilityAnswer = await transport.probeCapability(node, target).catch(() => 'unreachable' as const);
     if (answer !== 'unreachable') {
       const capable = answer === 'supported';
-      db.setOperatorKeyRetirementCapability(node.id!, capable, now);
+      db.setOperatorKeyRetirementCapability(node.id!, capable, now, retirementTargetFingerprint(node.api_url));
       cache.set(capabilityCacheKey(node), capable, RETIREMENT_CAPABILITY_CACHE_TTL_MS);
       return capable;
     }
   }
-  return db.getOperatorKeyRetirementCapabilities().find((row) => row.node_id === node.id)?.capable;
+  const stored = db.getOperatorKeyRetirementCapabilities().find((row) => row.node_id === node.id);
+  return stored && stored.target === retirementTargetFingerprint(node.api_url) ? stored.capable : undefined;
 }
 
 /** What the hub knows about delivery to proxy nodes, read from the store. */
 export function readRetirementDeliveryEvidence(): RetirementDeliveryEvidence {
   const db = DatabaseService.getInstance();
   return {
-    capable: new Map(db.getOperatorKeyRetirementCapabilities().map((row) => [row.node_id, row.capable])),
+    capable: new Map(db.getOperatorKeyRetirementCapabilities().map((row) => [row.node_id, { capable: row.capable, target: row.target }])),
     acks: db.getOperatorKeyRetirementAcks().map((row) => ({
       nodeId: row.node_id,
       kid: row.kid,
       ackedAt: row.acked_at,
       installationId: row.installation_id,
+      target: row.target,
     })),
   };
 }
@@ -168,9 +170,10 @@ export async function refreshProxyRetirementCapabilities(now = Date.now()): Prom
 function pendingNotices(node: Node, notices: readonly HubKeyRetirementNotice[]): HubKeyRetirementNotice[] {
   const acks = DatabaseService.getInstance().getOperatorKeyRetirementAcks().filter((row) => row.node_id === node.id);
   const identity = node.operator_installation_id ?? null;
+  const target = retirementTargetFingerprint(node.api_url);
   return notices.filter((notice) => {
     const ack = acks.find((row) => row.kid === notice.kid);
-    return !(ack && ack.acked_at !== null && ack.installation_id === identity);
+    return !(ack && ack.acked_at !== null && ack.installation_id === identity && ack.target === target);
   });
 }
 
@@ -223,6 +226,7 @@ async function deliverNow(nodeId: number): Promise<void> {
       attempted_at: attemptedAt,
       acked_at: enforcing ? attemptedAt : null,
       installation_id: identity,
+      target: retirementTargetFingerprint(node.api_url),
     });
     if (!enforcing) {
       console.warn(

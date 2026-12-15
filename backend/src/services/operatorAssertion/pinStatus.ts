@@ -1,3 +1,5 @@
+import crypto from 'crypto';
+
 /**
  * Advisory pin state for one node, derived from the key ids it last reported.
  *
@@ -6,6 +8,11 @@
  * the state is to tell an operator which recovery step applies without reading
  * agent logs.
  */
+
+/** Identifies where a proxy node row points, so evidence about one target never speaks for another. */
+export function retirementTargetFingerprint(apiUrl: string | null | undefined): string {
+  return crypto.createHash('sha256').update(apiUrl ?? '').digest('hex').slice(0, 32);
+}
 
 export type OperatorPinStatus =
   | 'pinned'
@@ -84,6 +91,7 @@ export interface RetirementNodeView {
   type: 'local' | 'remote';
   mode: 'proxy' | 'pilot_agent';
   operator_installation_id?: string | null;
+  api_url?: string | null;
   operator_reported_key_ids?: string | null;
   operator_reported_retired_key_ids?: string | null;
 }
@@ -100,12 +108,14 @@ export interface RetirementAckView {
   ackedAt: number | null;
   /** The installation identity bound when the answer was taken. */
   installationId: string | null;
+  /** Fingerprint of the node's URL when the answer was taken. */
+  target: string;
 }
 
 /** What the hub has learned from delivering retirements to proxy nodes. */
 export interface RetirementDeliveryEvidence {
   /** Proxy node id to whether it last advertised retirement delivery. Absent: never reached. */
-  capable: ReadonlyMap<number, boolean>;
+  capable: ReadonlyMap<number, { capable: boolean; target: string }>;
   acks: readonly RetirementAckView[];
 }
 
@@ -116,15 +126,18 @@ function deriveProxyRetirementState(
   kid: string,
   delivery: RetirementDeliveryEvidence,
 ): RetirementState {
+  const target = retirementTargetFingerprint(node.api_url);
   const ack = delivery.acks.find((entry) => entry.nodeId === node.id && entry.kid === kid);
   // An answer taken under another installation identity says nothing about the
   // node that is bound now (a restored or replaced node), so it is not a pass.
-  if (ack && ack.ackedAt !== null && ack.installationId === (node.operator_installation_id ?? null)) {
+  if (ack && ack.ackedAt !== null && ack.installationId === (node.operator_installation_id ?? null)
+    && ack.target === target) {
     return 'enforced';
   }
-  const capable = delivery.capable.get(node.id);
-  if (capable === undefined) return 'unknown';
-  return capable ? 'pending' : 'cannot_enforce';
+  const seen = delivery.capable.get(node.id);
+  // A capability answer about another target says nothing about this one.
+  if (seen === undefined || seen.target !== target) return 'unknown';
+  return seen.capable ? 'pending' : 'cannot_enforce';
 }
 
 /**
