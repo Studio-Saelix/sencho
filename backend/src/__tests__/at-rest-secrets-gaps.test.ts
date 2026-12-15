@@ -101,9 +101,9 @@ describe('cloud backup access keys at rest', () => {
     db.updateGlobalSetting('cloud_backup_access_key', customKey);
     db.setSystemState('sencho_cloud_backup_access_key', senchoKey);
 
-    for (const { table, key, value } of [
-      { table: 'global_settings', key: 'cloud_backup_access_key', value: customKey },
-      { table: 'system_state', key: 'sencho_cloud_backup_access_key', value: senchoKey },
+    for (const { table, key } of [
+      { table: 'global_settings', key: 'cloud_backup_access_key' },
+      { table: 'system_state', key: 'sencho_cloud_backup_access_key' },
     ] as const) {
       const row = db.getDb().prepare(`SELECT value FROM ${table} WHERE key = ?`).get(key) as { value: string };
       if (!crypto.isEncrypted(row.value)) {
