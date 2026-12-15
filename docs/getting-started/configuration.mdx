@@ -203,7 +203,7 @@ For end-to-end provider setup walkthroughs, see the [SSO Quickstart →](/gettin
 
 ### Docker socket
 
-Sencho needs access to the Docker daemon to manage containers:
+Sencho needs access to the Docker daemon to manage containers. Anyone who controls Sencho, or who may deploy compose files through it, holds the authority of that daemon. See [Docker socket authority](/reference/security#docker-socket-authority) for what that covers and what a socket proxy does and does not limit.
 
 ```yaml
 volumes:

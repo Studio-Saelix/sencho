@@ -267,7 +267,7 @@ Click the trash icon to remove a remote node. The local row hides this icon when
 
 ### Token security
 
-Bearer tokens grant full control over the remote Sencho instance. Treat them like passwords:
+Bearer tokens grant full control over the remote Sencho instance, and through it the authority of that node's Docker daemon. See [Docker socket authority](/reference/security#docker-socket-authority). Treat them like passwords:
 
 - **Rotate immediately** if a token is compromised: open the remote instance's **Settings → Infrastructure → Nodes** and click **Generate Token** to mint a new one. The previous token is invalidated instantly.
 - Tokens are **encrypted at rest** in the local SQLite database.

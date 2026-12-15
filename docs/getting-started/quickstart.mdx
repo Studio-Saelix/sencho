@@ -11,7 +11,7 @@ This walks you from a clean Docker host to a working Sencho console. Five minute
 - A directory where your Compose projects live (for example `/opt/compose`). Each subdirectory inside becomes one stack in Sencho.
 
 <Warning>
-  Sencho needs the Docker socket to manage containers. Mounting `/var/run/docker.sock` gives Sencho the same level of Docker control as an operator running Docker commands on the host. For exposed or shared environments, put Sencho behind a TLS-terminating reverse proxy and restrict who can sign in. See [Self-hosting](/operations/self-hosting) for the operational guidance.
+  Sencho needs the Docker socket to manage containers. Mounting `/var/run/docker.sock` gives Sencho the same level of Docker control as an operator running Docker commands on the host. For exposed or shared environments, put Sencho behind a TLS-terminating reverse proxy and restrict who can sign in. See [Docker socket authority](/reference/security#docker-socket-authority) for who holds that control and [Self-hosting](/operations/self-hosting) for the operational guidance.
 </Warning>
 
 ## Run with Docker Compose
