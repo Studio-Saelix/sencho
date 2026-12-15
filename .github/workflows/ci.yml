@@ -462,10 +462,14 @@ jobs:
         with:
           node-version-file: '.node-version'
 
+      # docker://actionlint rejects a directory path; shell-expand the glob so
+      # every workflow file is linted with the same digest-pinned image as before.
       - name: Validate workflows
-        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # v1.7.12
-        with:
-          args: .github/workflows/release-please.yml .github/workflows/ci.yml .github/workflows/pr-title.yml
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            .github/workflows/*.yml
 
       - name: Syntax check
         run: |
