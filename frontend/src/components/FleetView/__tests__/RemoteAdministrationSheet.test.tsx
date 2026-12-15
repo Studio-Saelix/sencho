@@ -100,6 +100,28 @@ function reads(identityBody: OperatorIdentityView, pinBody: OperatorPinView | nu
     });
 }
 
+const RETIRED_KID = 'hk_fedcba9876543210fedcba9876543210';
+
+function readsWithKeys(keys: unknown[] | null, identityBody: OperatorIdentityView = identity()) {
+    apiFetchMock.mockImplementation((url: string) => {
+        if (url.endsWith('/operator-identity')) return json(200, identityBody);
+        if (url.endsWith('/operator-trust/hub-keys')) {
+            return keys === null ? json(500, { error: 'boom' }) : json(200, { activeKid: ACTIVE_KID, keys });
+        }
+        return json(404, { error: 'not found' });
+    });
+}
+
+function retiredKey(state: unknown, nodes?: unknown[]) {
+    return {
+        kid: RETIRED_KID,
+        fingerprint: ACTIVE_FP,
+        retiredAt: REPORTED_AT,
+        active: false,
+        nodes: nodes ?? [{ nodeId: NODE.id, name: NODE.name, state }],
+    };
+}
+
 function renderPanel(overrides: Partial<React.ComponentProps<typeof RemoteAdministrationSheet>> = {}) {
     return render(
         <RemoteAdministrationSheet
@@ -422,5 +444,117 @@ describe('RemoteAdministrationSheet', () => {
         // action), so keyboard focus re-enters the page at its first control.
         await user.tab();
         expect(trigger).toHaveFocus();
+    });
+
+    describe('retired hub keys on this node', () => {
+        it.each([
+            ['enforced', 'Refused by this node'],
+            ['pending', 'Waiting for the node'],
+            ['cannot_enforce', 'Cannot be enforced'],
+            ['unknown', 'Not reported'],
+        ] as const)('names the %s state in plain words', async (state, label) => {
+            readsWithKeys([retiredKey(state)]);
+            renderPanel();
+            const row = await screen.findByTestId('retired-key-row');
+            expect(row).toHaveAttribute('data-state', state);
+            expect(row).toHaveTextContent(RETIRED_KID);
+            expect(row).toHaveTextContent(label);
+        });
+
+        it('never shows cannot enforce or unknown as a pass', async () => {
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            renderPanel();
+            const row = await screen.findByTestId('retired-key-row');
+            expect(row).toHaveTextContent('still accepts this key');
+            expect(screen.getByTestId('retired-key-summary')).toHaveTextContent('may still accept 1 retired hub key');
+            expect(row).not.toHaveTextContent(/refused|enforced by|no longer trusts/i);
+        });
+
+        it('reads a node the hub did not list, and an unrecognised state, as unknown', async () => {
+            readsWithKeys([
+                retiredKey('enforced', [{ nodeId: 99, name: 'other', state: 'enforced' }]),
+                { ...retiredKey('totally_new'), kid: 'hk_00000000000000000000000000000001' },
+            ]);
+            renderPanel();
+            await waitFor(() => expect(screen.getAllByTestId('retired-key-row')).toHaveLength(2));
+            for (const row of screen.getAllByTestId('retired-key-row')) {
+                expect(row).toHaveAttribute('data-state', 'unknown');
+            }
+            expect(screen.getByTestId('retired-key-summary')).toHaveTextContent('may still accept 2 retired hub keys');
+        });
+
+        it('tells a Pilot that cannot enforce to update then reconnect, and offers the update', async () => {
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            renderPanel({ onUpdateNode: vi.fn() });
+            const row = await screen.findByTestId('retired-key-row');
+            expect(row).toHaveTextContent('Update the node, then reconnect it.');
+            expect(screen.getByTestId('retired-key-update')).toBeInTheDocument();
+        });
+
+        it('tells a proxy node to remove the retired pin on the node and offers no update', async () => {
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            renderPanel({ node: { ...NODE, mode: 'proxy' }, onUpdateNode: vi.fn() });
+            const row = await screen.findByTestId('retired-key-row');
+            expect(row).toHaveTextContent('never sends a retirement to a proxy node');
+            expect(row).toHaveTextContent(`DELETE /api/operator-trust/trusted-hubs/${RETIRED_KID}`);
+            expect(row).not.toHaveTextContent(/update the node/i);
+            expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
+        });
+
+        it('words pending as the node being able to enforce the retirement', async () => {
+            readsWithKeys([retiredKey('pending')]);
+            renderPanel({ onUpdateNode: vi.fn() });
+            expect(await screen.findByTestId('retired-key-row')).toHaveTextContent('This node can enforce the retirement but still trusts the key.');
+            expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
+        });
+
+        it('shows no summary and no update action when every retired key is refused', async () => {
+            readsWithKeys([retiredKey('enforced')]);
+            renderPanel({ onUpdateNode: vi.fn() });
+            expect(await screen.findByTestId('retired-key-row')).toHaveAttribute('data-state', 'enforced');
+            expect(screen.queryByTestId('retired-key-summary')).not.toBeInTheDocument();
+            expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
+        });
+
+        it('ignores the active key and shows nothing when no key is retired', async () => {
+            readsWithKeys([{ kid: ACTIVE_KID, fingerprint: ACTIVE_FP, retiredAt: null, active: true, nodes: [] }]);
+            renderPanel();
+            await screen.findByTestId('operator-active-kid');
+            await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/operator-trust/hub-keys', expect.anything()));
+            expect(screen.queryByTestId('retired-key-states')).not.toBeInTheDocument();
+        });
+
+        it('offers the existing update action for a node that is behind and not for one that is current', async () => {
+            const user = userEvent.setup();
+            const onUpdateNode = vi.fn();
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            const { unmount } = renderPanel({ onUpdateNode });
+            await user.click(await screen.findByTestId('retired-key-update'));
+            expect(onUpdateNode).toHaveBeenCalledTimes(1);
+            unmount();
+
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            renderPanel();
+            await screen.findByTestId('retired-key-row');
+            expect(screen.queryByTestId('retired-key-update')).not.toBeInTheDocument();
+        });
+
+        it('says a failed read is not a pass and retries on demand', async () => {
+            const user = userEvent.setup();
+            readsWithKeys(null);
+            renderPanel();
+            const error = await screen.findByTestId('retired-key-error');
+            expect(error).toHaveTextContent('This is not a pass');
+            readsWithKeys([retiredKey('pending')]);
+            await user.click(within(error).getByRole('button', { name: /retry/i }));
+            expect(await screen.findByTestId('retired-key-row')).toHaveAttribute('data-state', 'pending');
+        });
+
+        it('is hidden from a reader without node management', async () => {
+            readsWithKeys([retiredKey('cannot_enforce')]);
+            renderPanel({ canManage: false });
+            await screen.findByText('Read only');
+            expect(screen.queryByTestId('retired-key-states')).not.toBeInTheDocument();
+        });
     });
 });
