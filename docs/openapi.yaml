@@ -158,7 +158,7 @@ components:
         state:
           type: string
           enum: [enforced, pending, cannot_enforce, unknown]
-          description: "`enforced` means the node reports it no longer trusts the key. `pending` means it can enforce retirement and still reports the key as trusted until its next connect. `cannot_enforce` is an older Pilot agent that still reports the key, or any proxy node. `unknown` means the node has not reported. Only `enforced` is a pass."
+          description: "`enforced` means the node reports it no longer trusts the key. `pending` means it can enforce retirement and still reports the key as trusted until its next connect. `cannot_enforce` is a node that reports the key and has not shown it can enforce retirement: an agent predating the retired report, any proxy node, or a Pilot not yet reconnected since the hub began recording the report. `unknown` means the node has not reported. Only `enforced` is a pass."
 
     UpdatePolicyDecision:
       type: object
