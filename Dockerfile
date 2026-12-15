@@ -172,45 +172,43 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
 
 # Stage 4b: Build Docker Compose from source against Go 1.27.4
 #
-# Compose v5.6.0 requires Go 1.26.8 or newer, which the pinned 1.27.4 toolchain
+# Compose v5.8.1 requires Go 1.26.11 or newer, which the pinned 1.27.4 toolchain
 # satisfies. That toolchain also carries the stdlib fixes for CVE-2026-111943
 # (crypto/x509 intermediate-certificate verification), CVE-2026-78667 (net/http
 # Range-header denial of service), CVE-2026-97031 (crypto/tls ECH denial of
 # service) and CVE-2026-97054 (HTTP/1 MaxBytesReader header race), so the
 # binary's SBOM carries no Go stdlib CVEs.
 #
-# The v5.6.0 tag lifts almost every module floor this stage used to carry by
-# hand. Its own go.mod resolves otel/sdk v1.46.0 (CVE-2026-39883,
+# The v5.8.1 tag still resolves almost every module floor this stage used to
+# carry by hand. Its own go.mod resolves otel/sdk v1.46.0 (CVE-2026-39883,
 # CVE-2026-39882, CVE-2026-41178), google.golang.org/grpc v1.84.0
 # (GHSA-hrxh-6v49-42gf, CVE-2026-84304, CVE-2026-84445), moby/go-archive
-# v0.3.3 (CVE-2026-17106), moby/buildkit v0.33.1 (CVE-2026-61711), and
-# containerd/containerd/v2 v2.4.1 (CVE-2026-46680, the CVE-2026-53488 / 53489 /
-# 53492 cluster, CVE-2026-95837, CVE-2026-95838), so the go get step below no
-# longer pins any of them except containerd, whose floor is raised below.
+# v0.3.3 (CVE-2026-17106), moby/buildkit v0.33.1 (CVE-2026-61711),
+# containerd/containerd/v2 v2.4.2 (CVE-2026-46680, the CVE-2026-53488 / 53489 /
+# 53492 cluster, CVE-2026-95837, CVE-2026-95838, CVE-2026-95839), and
+# github.com/klauspost/compress v1.20.5 (CVE-2026-116591), so the go get step
+# below no longer pins any of them.
 #
 # Six VEX statements written for earlier Compose tags no longer describe what
 # this stage builds. Five cover daemon-side advisories against
 # github.com/docker/docker v28.5.2 (CVE-2026-34040, CVE-2026-33997,
-# CVE-2026-41567, CVE-2026-41568, CVE-2026-42306): v5.6.0 drops that module
+# CVE-2026-41567, CVE-2026-41568, CVE-2026-42306): v5.8.1 drops that module
 # from the graph, with moby/moby/api v1.56.1 and moby/moby/client v0.6.1 as the
 # direct API surface, so those statements are deleted. The sixth,
 # GHSA-pmwq-pjrm-6p5r, was waiting on an upstream tag that pulled
-# in-toto-golang v0.11.0 rather than v0.10.0; v5.6.0 is that tag, so its
-# statement now records the fix (status: fixed) instead of a not_affected
+# in-toto-golang v0.11.0 rather than v0.10.0; v5.8.1 still embeds v0.11.0, so
+# its statement records the fix (status: fixed) instead of a not_affected
 # triage.
 #
-# Five floors remain, because v5.6.0 still resolves earlier versions of them:
-# golang.org/x/net v0.62.0, from v0.58.0, for CVE-2026-46600 (dnsmessage denial
+# Three floors remain, because v5.8.1 still resolves earlier versions of them:
+# golang.org/x/net v0.62.0, from v0.60.0, for CVE-2026-46600 (dnsmessage denial
 # of service), CVE-2026-78669 (HTTP/2 SETTINGS-flood denial of service) and
 # CVE-2026-78661 (x/net/html denial of service on crafted input);
-# golang.org/x/text v0.43.0, from v0.41.0, for CVE-2026-56852 (norm.Iter
+# golang.org/x/text v0.43.0, from v0.42.0, for CVE-2026-56852 (norm.Iter
 # infinite loop on crafted input); and golang.org/x/crypto v0.58.0, from
-# v0.56.0, for CVE-2026-56854 (SSH host-key verification bypass). x/net v0.62.0
+# v0.57.0, for CVE-2026-56854 (SSH host-key verification bypass). x/net v0.62.0
 # requires exactly those x/text and x/crypto minimums, which is why those three
-# move together. github.com/containerd/containerd/v2 v2.4.2, from v2.4.1, is for
-# CVE-2026-95839 (image-triggered daemon crash via a malformed digest in a
-# subject-annotated descriptor). github.com/klauspost/compress v1.20.2, from
-# v1.20.0, is for CVE-2026-116591 (HIGH).
+# move together.
 # Base image pinned by digest (same image as cli-builder above) so both
 # source builds share an identical, immutable Go toolchain.
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS compose-builder
@@ -219,32 +217,28 @@ ARG TARGETARCH
 
 RUN apk add --no-cache git
 
-# Fetch by commit SHA. The SHA below resolves to the docker/compose v5.6.0
+# Fetch by commit SHA. The SHA below resolves to the docker/compose v5.8.1
 # release; recorded here for traceability since the raw SHA does not carry
 # semantic information.
 RUN git init /src/docker-compose && \
     cd /src/docker-compose && \
     git remote add origin https://github.com/docker/compose.git && \
-    git fetch --depth=1 origin 42f48072bbf92ee9b0e43f9fdf2008d03546e7ca && \
+    git fetch --depth=1 origin 60046ef6022f64924562cb01806aaee0353ea5a1 && \
     git checkout FETCH_HEAD
 
 WORKDIR /src/docker-compose
 
 RUN mkdir -p /build
 
-# Carry five floors above what v5.6.0 resolves: golang.org/x/net v0.62.0
+# Carry three floors above what v5.8.1 resolves: golang.org/x/net v0.62.0
 # (CVE-2026-46600, CVE-2026-78669, CVE-2026-78661), golang.org/x/text v0.43.0
-# (CVE-2026-56852), golang.org/x/crypto v0.58.0 (CVE-2026-56854),
-# github.com/containerd/containerd/v2 v2.4.2 (CVE-2026-95839), and
-# github.com/klauspost/compress v1.20.2 (CVE-2026-116591). x/net
+# (CVE-2026-56852), and golang.org/x/crypto v0.58.0 (CVE-2026-56854). x/net
 # v0.62.0's own go.mod requires those exact x/text and x/crypto minimums.
 # Every other floor this stage used to carry is now resolved by the tag itself.
 RUN --mount=type=cache,id=go-mod,sharing=locked,target=/go/pkg/mod \
     go get golang.org/x/text@v0.43.0 \
            golang.org/x/net@v0.62.0 \
-           golang.org/x/crypto@v0.58.0 \
-           github.com/containerd/containerd/v2@v2.4.2 \
-           github.com/klauspost/compress@v1.20.2 && \
+           golang.org/x/crypto@v0.58.0 && \
     go mod tidy
 
 # Build target is ./cmd (the package main with plugin.Run), per docker/compose's
@@ -255,7 +249,7 @@ RUN --mount=type=cache,id=go-mod,sharing=locked,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build \
       -trimpath \
       -ldflags "-s -w -extldflags=-static \
-        -X github.com/docker/compose/v5/internal.Version=v5.6.0" \
+        -X github.com/docker/compose/v5/internal.Version=v5.8.1" \
       -o /build/docker-compose \
       ./cmd
 

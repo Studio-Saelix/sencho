@@ -196,6 +196,14 @@ describe('replaceProvider', () => {
     return f;
   }
 
+  it('waits on provider recreate so Compose 5.8.1 can gate on every replica (--wait)', async () => {
+    const f = staged(fake({ onSleep: ackAt(20_000) }));
+    await replaceProvider(plan({ scope: 'provider' }), f.deps);
+    expect(f.composeCalls[0]).toEqual(
+      ['up', '-d', '--no-deps', '--force-recreate', '--wait', '--wait-timeout', '60', 'socket-proxy'],
+    );
+  });
+
   it('recreates the provider then Sencho with targeted Compose and succeeds only after a positive ack', async () => {
     const f = staged(fake({ onSleep: ackAt(20_000) }));
     const outcome = await replaceProvider(plan(), f.deps);

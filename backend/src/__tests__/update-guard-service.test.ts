@@ -168,7 +168,7 @@ const listed = (id: string, name: string, over: Record<string, unknown> = {}) =>
 beforeEach(() => {
   vi.clearAllMocks();
   mockGetGlobalSettings.mockReturnValue({ host_disk_limit: '90' });
-  mockComposeVersion.mockResolvedValue('5.6.0');
+  mockComposeVersion.mockResolvedValue('5.8.1');
   mockGetStackUpdateDetail.mockReturnValue({});
   // Sensible defaults for the rollback-readiness inputs (only computeRollbackReadiness reads these).
   mockGetBackupEnvSummary.mockResolvedValue({ exists: true, envPresent: true, keys: ['DB_HOST'] });
@@ -298,7 +298,7 @@ describe('UpdateGuardService.computeUpdateReadiness wiring', () => {
   });
 
   /** Every input other than the Compose version answers healthy. */
-  function healthyCollaborators(containers: unknown[] = [], composeVersion: string | null = '5.6.0') {
+  function healthyCollaborators(containers: unknown[] = [], composeVersion: string | null = '5.8.1') {
     mockGetLatest.mockReturnValue({ activeStatus: 'pass' });
     mockGetOpenDriftFindings.mockReturnValue([]);
     mockListContainers.mockResolvedValue(containers);
@@ -332,7 +332,7 @@ describe('UpdateGuardService.computeUpdateReadiness wiring', () => {
   });
 
   it('shows the Compose version as ok when every container matches', async () => {
-    healthyCollaborators([labeled('web', '5.6.0')]);
+    healthyCollaborators([labeled('web', '5.8.1')]);
     const report = await UpdateGuardService.getInstance().computeUpdateReadiness(0, 'app');
     const signal = report.signals.find(s => s.id === 'compose_version');
     expect(signal?.status).toBe('ok');
@@ -393,7 +393,7 @@ describe('UpdateGuardService.computeUpdateReadiness wiring', () => {
     // incomplete; the readiness report must not fall back to a positive
     // "everything matches" from the containers it could inspect.
     healthyCollaborators([
-      labeled('web', '5.6.0'),
+      labeled('web', '5.8.1'),
       { Names: ['/app-db-1'], State: 'running', Labels: { 'com.docker.compose.project': 'app' } },
     ]);
 
@@ -478,7 +478,7 @@ describe('UpdateGuardService.computeUpdateReadiness wiring', () => {
 
   it('defers the optional probe and enriches the captured containers later', async () => {
     healthyCollaborators([labeled('web', '2.38.1')]);
-    mockComposeVersion.mockResolvedValue('5.6.0');
+    mockComposeVersion.mockResolvedValue('5.8.1');
     let captured: ContainerProbe[] | 'error' | undefined;
 
     const report = await UpdateGuardService.getInstance().computeUpdateReadiness(0, 'app', undefined, {
@@ -862,7 +862,7 @@ describe('readiness summary under the pass deadline', () => {
       Labels: {
         'com.docker.compose.project': stack,
         'com.docker.compose.service': 'web',
-        'com.docker.compose.version': versions[stack] ?? '5.6.0',
+        'com.docker.compose.version': versions[stack] ?? '5.8.1',
       },
     }));
   }
@@ -948,7 +948,7 @@ describe('readiness summary under the pass deadline', () => {
       // seconds of the pass left. Its probe answers inside that reduced room,
       // and the evidence still reaches the row.
       if (calls < stacks.length) return new Promise(() => {});
-      return new Promise((resolve) => { setTimeout(() => resolve('5.6.0'), 1_000); });
+      return new Promise((resolve) => { setTimeout(() => resolve('5.8.1'), 1_000); });
     });
 
     await withFakeTimers(async () => {
@@ -1002,7 +1002,7 @@ describe('readiness summary under the pass deadline', () => {
     it(`keeps every verdict with a responsive version probe across ${scenario.label}`, async () => {
       pinStacks(scenario.count);
       answerPreviewAfter(scenario.previewMs);
-      mockComposeVersion.mockResolvedValue('5.6.0');
+      mockComposeVersion.mockResolvedValue('5.8.1');
 
       await withFakeTimers(async () => {
         const summary = await runSummaryWithFakeTimers();

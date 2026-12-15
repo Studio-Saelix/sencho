@@ -14,7 +14,7 @@ import {
 
 const container = (over: Partial<ComposeVersionContainer> = {}): ComposeVersionContainer => ({
   service: 'web',
-  composeVersion: '5.6.0',
+  composeVersion: '5.8.1',
   oneOff: false,
   ...over,
 });
@@ -48,8 +48,8 @@ describe('composeVersionContainerFromLabels', () => {
 
 describe('findComposeVersionSkew', () => {
   it('reports nothing when every container records the running version', () => {
-    expect(findComposeVersionSkew([container(), container({ service: 'app' })], '5.6.0')).toEqual({
-      runningVersion: '5.6.0',
+    expect(findComposeVersionSkew([container(), container({ service: 'app' })], '5.8.1')).toEqual({
+      runningVersion: '5.8.1',
       services: [],
     });
   });
@@ -57,22 +57,22 @@ describe('findComposeVersionSkew', () => {
   it('reports the service whose container records another version', () => {
     expect(findComposeVersionSkew([
       container({ service: 'proxy', composeVersion: '2.38.1' }),
-      container({ service: 'app', composeVersion: '5.6.0' }),
-    ], '5.6.0')).toEqual({
-      runningVersion: '5.6.0',
+      container({ service: 'app', composeVersion: '5.8.1' }),
+    ], '5.8.1')).toEqual({
+      runningVersion: '5.8.1',
       services: [{ service: 'proxy', createdBy: ['2.38.1'] }],
     });
   });
 
   it('reports a container that records no version at all', () => {
-    expect(findComposeVersionSkew([container({ composeVersion: null })], '5.6.0')?.services).toEqual([
+    expect(findComposeVersionSkew([container({ composeVersion: null })], '5.8.1')?.services).toEqual([
       { service: 'web', createdBy: [null] },
     ]);
   });
 
   it('compares the versions with the v prefix removed on either side', () => {
-    expect(findComposeVersionSkew([container({ composeVersion: 'v5.6.0' })], 'v5.6.0')?.services).toEqual([]);
-    expect(findComposeVersionSkew([container({ composeVersion: '5.6.0' })], 'v5.6.0')?.services).toEqual([]);
+    expect(findComposeVersionSkew([container({ composeVersion: 'v5.8.1' })], 'v5.8.1')?.services).toEqual([]);
+    expect(findComposeVersionSkew([container({ composeVersion: '5.8.1' })], 'v5.8.1')?.services).toEqual([]);
   });
 
   it('lists a replicated service once with each version it records', () => {
@@ -81,7 +81,7 @@ describe('findComposeVersionSkew', () => {
       container({ service: 'web', composeVersion: '5.1.3' }),
       container({ service: 'web', composeVersion: '2.38.1' }),
       container({ service: 'web', composeVersion: null }),
-    ], '5.6.0')?.services).toEqual([
+    ], '5.8.1')?.services).toEqual([
       { service: 'web', createdBy: ['2.38.1', '5.1.3', null] },
     ]);
   });
@@ -89,13 +89,13 @@ describe('findComposeVersionSkew', () => {
   it('skips a container with no service label, which Compose removes rather than recreates', () => {
     expect(findComposeVersionSkew([
       container({ service: null, composeVersion: '2.38.1' }),
-    ], '5.6.0')?.services).toEqual([]);
+    ], '5.8.1')?.services).toEqual([]);
   });
 
   it('skips a one-off container, which a stack update never brings up', () => {
     expect(findComposeVersionSkew([
       container({ oneOff: true, composeVersion: '2.38.1' }),
-    ], '5.6.0')?.services).toEqual([]);
+    ], '5.8.1')?.services).toEqual([]);
   });
 
   it('returns null when the running version cannot be read', () => {
@@ -104,7 +104,7 @@ describe('findComposeVersionSkew', () => {
   });
 
   it('returns an empty service list for a stack with no containers', () => {
-    expect(findComposeVersionSkew([], '5.6.0')).toEqual({ runningVersion: '5.6.0', services: [] });
+    expect(findComposeVersionSkew([], '5.8.1')).toEqual({ runningVersion: '5.8.1', services: [] });
   });
 
   it('sorts the affected services by name', () => {
@@ -112,7 +112,7 @@ describe('findComposeVersionSkew', () => {
       container({ service: 'worker', composeVersion: '2.38.1' }),
       container({ service: 'app', composeVersion: '2.38.1' }),
       container({ service: 'proxy', composeVersion: '2.38.1' }),
-    ], '5.6.0');
+    ], '5.8.1');
     expect(skew?.services.map(s => s.service)).toEqual(['app', 'proxy', 'worker']);
   });
 });
@@ -120,14 +120,14 @@ describe('findComposeVersionSkew', () => {
 describe('describeComposeVersionSkew', () => {
   it('names one service', () => {
     expect(describeComposeVersionSkew({
-      runningVersion: '5.6.0',
+      runningVersion: '5.8.1',
       services: [{ service: 'proxy', createdBy: ['2.38.1'] }],
     })).toBe('proxy was created by Docker Compose 2.38.1');
   });
 
   it('combines two services that share a version', () => {
     expect(describeComposeVersionSkew({
-      runningVersion: '5.6.0',
+      runningVersion: '5.8.1',
       services: [
         { service: 'app', createdBy: ['2.38.1'] },
         { service: 'proxy', createdBy: ['2.38.1'] },
@@ -137,7 +137,7 @@ describe('describeComposeVersionSkew', () => {
 
   it('lists more than two services', () => {
     expect(describeComposeVersionSkew({
-      runningVersion: '5.6.0',
+      runningVersion: '5.8.1',
       services: [
         { service: 'app', createdBy: ['2.38.1'] },
         { service: 'jobs', createdBy: ['2.38.1'] },
@@ -148,14 +148,14 @@ describe('describeComposeVersionSkew', () => {
 
   it('states a container that records no Compose version', () => {
     expect(describeComposeVersionSkew({
-      runningVersion: '5.6.0',
+      runningVersion: '5.8.1',
       services: [{ service: 'proxy', createdBy: [null] }],
     })).toBe('proxy records no Compose version');
   });
 
   it('keeps a genuinely mixed set in one clause per group', () => {
     expect(describeComposeVersionSkew({
-      runningVersion: '5.6.0',
+      runningVersion: '5.8.1',
       services: [
         { service: 'app', createdBy: ['2.38.1'] },
         { service: 'proxy', createdBy: ['5.1.3'] },
@@ -165,7 +165,7 @@ describe('describeComposeVersionSkew', () => {
 
   it('lists each recorded version once for a replicated service', () => {
     expect(describeComposeVersionSkew({
-      runningVersion: '5.6.0',
+      runningVersion: '5.8.1',
       services: [{ service: 'web', createdBy: ['2.38.1', '5.1.3'] }],
     })).toBe('web was created by Docker Compose 2.38.1 and 5.1.3');
   });

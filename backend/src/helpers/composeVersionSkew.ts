@@ -21,7 +21,7 @@ export interface ComposeVersionContainer {
 }
 
 export interface ComposeVersionSkew {
-  /** Normalized version this node deploys with, e.g. "5.6.0". */
+  /** Normalized version this node deploys with, e.g. "5.8.1". */
   runningVersion: string;
   /** Services with at least one container recording another version or none, sorted by name. */
   services: Array<{ service: string; createdBy: Array<string | null> }>;
