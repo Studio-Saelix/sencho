@@ -229,7 +229,7 @@ describe('HistoryTab (mobile)', () => {
     })]));
     render(<HistoryTab onInspect={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('secret-img:1')).toBeInTheDocument());
-    expect(screen.queryByText('clean')).not.toBeInTheDocument();
+    expect(screen.queryByText('no known vulns')).not.toBeInTheDocument();
   });
 
   it('shows clean tag for a truly clean scan', async () => {
@@ -241,10 +241,11 @@ describe('HistoryTab (mobile)', () => {
       secret_count: 0,
       misconfig_count: 0,
       highest_severity: null,
+      os_info: 'alpine 3.20.3',
     })]));
     render(<HistoryTab onInspect={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('clean-img:1')).toBeInTheDocument());
-    expect(screen.getByText('clean')).toBeInTheDocument();
+    expect(screen.getByText('no known vulns')).toBeInTheDocument();
   });
 
   it('renders checkbox with 44px touch target', async () => {

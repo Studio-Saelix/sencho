@@ -7,6 +7,7 @@
  * in its footer, so none is stated twice. Pure and side-effect free.
  */
 import { AlertTriangle, ShieldAlert, ShieldCheck, ShieldQuestion, type LucideIcon } from 'lucide-react';
+import { readNoPackages } from '@/lib/scanCoverage';
 import { formatPolicyReasons } from '@/lib/policyReasons';
 import type { StatusPathAnswer } from '@/components/ui/status-path';
 import type { StatusTone } from '@/lib/statusTone';
@@ -86,17 +87,28 @@ export function vulnScanAnswer(scan: VulnerabilityScan, options: VulnScanAnswerO
     const otherFindings = (scan.secret_count ?? 0) + (scan.misconfig_count ?? 0);
     if (otherFindings > 0) {
       return {
-        tone: 'neutral', icon: ShieldQuestion, title: 'no vulnerabilities',
-        line: `No vulnerabilities were found, but the scan reports ${otherFindings} secret or misconfig ${otherFindings === 1 ? 'finding' : 'findings'}.`,
+        tone: 'neutral', icon: ShieldQuestion, title: 'no package vulnerabilities',
+        line: `No vulnerabilities were found in the packages this scan read, but it reports ${otherFindings} secret or misconfig ${otherFindings === 1 ? 'finding' : 'findings'}.`,
       };
     }
     if (options.evidencePartial) {
       return {
-        tone: 'neutral', icon: ShieldQuestion, title: 'no vulnerabilities',
-        line: 'No vulnerabilities were found, but the secrets or misconfigs could not be loaded, so this is not a clean result.',
+        tone: 'neutral', icon: ShieldQuestion, title: 'no package vulnerabilities',
+        line: 'No vulnerabilities were found in the packages this scan read, but the secrets or misconfigs could not be loaded, so this is not a clean result.',
       };
     }
-    return { tone: 'success', icon: ShieldCheck, title: 'no vulnerabilities', line: 'No vulnerabilities were found in this scan.' };
+    if (readNoPackages(scan.os_info)) {
+      // The scanner recognised no operating system, so it read no packages: an empty
+      // list says nothing about software built from source or copied into the image.
+      return {
+        tone: 'neutral', icon: ShieldQuestion, title: 'not verified',
+        line: 'No operating system or packages were read from this image, so the empty result is not a pass.',
+      };
+    }
+    return {
+      tone: 'success', icon: ShieldCheck, title: 'no package vulnerabilities',
+      line: 'No vulnerabilities were found in the operating system and language packages this scan read.',
+    };
   }
   return { tone: worst.tone, icon: worst.icon, title: worst.word, line: counts };
 }

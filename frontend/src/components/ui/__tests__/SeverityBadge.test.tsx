@@ -15,6 +15,7 @@ function summary(overrides: Partial<ScanSummary>): ScanSummary {
     highest_severity: 'CRITICAL',
     scanned_at: 1,
     scan_id: 1,
+    os_info: 'alpine 3.20.3',
     total: 0,
     critical: 0,
     high: 0,
@@ -36,15 +37,15 @@ it('renders the highest severity and fires onClick', async () => {
   expect(onClick).toHaveBeenCalledOnce();
 });
 
-it('renders "Clean" when there are no findings of any kind', () => {
+it('renders "No known vulns" when there are no findings of any kind', () => {
   render(<SeverityBadge summary={summary({ highest_severity: null })} onClick={() => {}} />);
-  expect(screen.getByRole('button', { name: /Clean/ })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /No known vulns/ })).toBeInTheDocument();
 });
 
-it('renders "Findings" (not "Clean") for a secret-only scan with no CVE severity', () => {
+it('renders "Findings" (not "No known vulns") for a secret-only scan with no CVE severity', () => {
   render(<SeverityBadge summary={summary({ highest_severity: null, secret_count: 2 })} onClick={() => {}} />);
   expect(screen.getByRole('button', { name: /Findings/ })).toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: /Clean/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /No known vulns/ })).not.toBeInTheDocument();
 });
 
 it('renders "Findings" for a misconfig-only scan', () => {

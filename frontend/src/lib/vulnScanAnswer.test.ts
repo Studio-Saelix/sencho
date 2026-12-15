@@ -7,7 +7,7 @@ function scan(over: Partial<VulnerabilityScan> = {}): VulnerabilityScan {
     id: 1, node_id: 1, image_ref: 'img:1', image_digest: null, scanned_at: 0,
     total_vulnerabilities: 0, critical_count: 0, high_count: 0, medium_count: 0, low_count: 0, unknown_count: 0,
     fixable_count: 0, secret_count: 0, misconfig_count: 0, scanners_used: 'vuln', highest_severity: null,
-    os_info: null, trivy_version: null, scan_duration_ms: 1, triggered_by: 'manual', status: 'completed',
+    os_info: 'alpine 3.20.3', trivy_version: null, scan_duration_ms: 1, triggered_by: 'manual', status: 'completed',
     error: null, stack_context: null, policy_evaluation: null, ...over,
   } as VulnerabilityScan;
 }
@@ -18,7 +18,7 @@ describe('vulnScanAnswer', () => {
   });
 
   it('reads a clean completed scan as success', () => {
-    expect(vulnScanAnswer(scan())).toMatchObject({ tone: 'success', title: 'no vulnerabilities' });
+    expect(vulnScanAnswer(scan())).toMatchObject({ tone: 'success', title: 'no package vulnerabilities' });
   });
 
   it('tones by the worst severity and states the counts once', () => {
@@ -47,7 +47,7 @@ describe('vulnScanAnswer', () => {
   });
 
   it('does not claim a clean scan when secrets or misconfigs exist or could not be loaded', () => {
-    expect(vulnScanAnswer(scan({ secret_count: 2 }))).toMatchObject({ tone: 'neutral', title: 'no vulnerabilities' });
+    expect(vulnScanAnswer(scan({ secret_count: 2 }))).toMatchObject({ tone: 'neutral', title: 'no package vulnerabilities' });
     expect(vulnScanAnswer(scan({ misconfig_count: 1 })).line).toContain('1 secret or misconfig finding');
     expect(vulnScanAnswer(scan(), { evidencePartial: true })).toMatchObject({ tone: 'neutral' });
   });

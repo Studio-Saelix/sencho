@@ -1630,6 +1630,13 @@ export interface ScanSummary {
     misconfig_count: number;
     scanned_at: number;
     scan_id: number;
+    /**
+     * Operating system the vulnerability scanner recognised in the image, or
+     * null when it found none (a scratch-style image whose contents no package
+     * manager describes). Null means the scan read no packages, not that none
+     * are vulnerable.
+     */
+    os_info: string | null;
 }
 
 // Audit log buffering: writes are batched into a transaction either after
@@ -11077,7 +11084,8 @@ stmt.run('gitops_schema_version', '1');
                     COALESCE(vuln.medium_count, 0) AS medium_count,
                     COALESCE(vuln.low_count, 0) AS low_count,
                     COALESCE(vuln.unknown_count, 0) AS unknown_count,
-                    COALESCE(vuln.fixable_count, 0) AS fixable_count
+                    COALESCE(vuln.fixable_count, 0) AS fixable_count,
+                    vuln.os_info AS os_info
                  FROM vulnerability_scans base
                  INNER JOIN (
                    SELECT image_ref, MAX(scanned_at) AS max_scanned
@@ -11087,7 +11095,8 @@ stmt.run('gitops_schema_version', '1');
                  ) latest ON latest.image_ref = base.image_ref AND latest.max_scanned = base.scanned_at
                  LEFT JOIN (
                    SELECT v.image_ref, v.id AS scan_id, v.highest_severity, v.total_vulnerabilities, v.critical_count,
-                          v.high_count, v.medium_count, v.low_count, v.unknown_count, v.fixable_count
+                          v.high_count, v.medium_count, v.low_count, v.unknown_count, v.fixable_count,
+                          v.os_info
                    FROM vulnerability_scans v
                    INNER JOIN (
                      SELECT image_ref, MAX(scanned_at) AS max_scanned
@@ -11114,6 +11123,7 @@ stmt.run('gitops_schema_version', '1');
                 secret_count: number;
                 misconfig_count: number;
                 scanned_at: number;
+                os_info: string | null;
             }>;
         const out: Record<string, ScanSummary> = {};
         for (const r of rows) {
@@ -11131,6 +11141,7 @@ stmt.run('gitops_schema_version', '1');
                 misconfig_count: r.misconfig_count,
                 scanned_at: r.scanned_at,
                 scan_id: r.scan_id,
+                os_info: r.os_info ?? null,
             };
         }
         return out;

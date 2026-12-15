@@ -230,6 +230,8 @@ export interface ScanSummary {
   highest_severity: VulnSeverity | null;
   scanned_at: number;
   scan_id: number;
+  /** Operating system the scanner recognised, or null when it read no packages (a result with no findings then says nothing). Absent on older nodes. */
+  os_info?: string | null;
   total: number;
   critical: number;
   high: number;

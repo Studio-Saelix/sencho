@@ -86,6 +86,10 @@ cosign verify-attestation \
 
 ## Retrieve the VEX document
 
+<Note>
+  The VEX statements describe the CI supply chain of Sencho's own published images. They are not about, and are never applied to, the vulnerability scans Sencho runs on your images. To triage findings in your scans, use [CVE Suppressions](/features/cve-suppressions).
+</Note>
+
 The OpenVEX document explains Sencho's triage decisions for any CVEs that appear in vendored dependencies but are not reachable via Sencho's usage of those dependencies:
 
 ```bash
@@ -115,7 +119,7 @@ trivy image \
   saelix/sencho:<tag>
 ```
 
-A clean result means no unresolved HIGH or CRITICAL CVEs. CVEs listed as `not_affected` in the VEX document are suppressed with their justification visible in the VEX file.
+A clean result means no unresolved HIGH or CRITICAL CVEs in the operating system and language packages Trivy can read from the image. Software built from source or copied into an image is outside what a package scan sees. CVEs listed as `not_affected` in the VEX document are suppressed with their justification visible in the VEX file.
 
 <Note>
 Trivy 0.36.0 or later is required for `--vex` flag support.

@@ -13,7 +13,7 @@ const POSTURE_TONE: Record<SecurityPosture, MastheadTone> = {
 /** Standing reframe shown near the masthead: raw counts are scanner detections,
  *  not the product posture. Kept short enough for a one-to-two-line caption. */
 export const SCANNER_DETECTIONS_NOTE =
-  'Scanner detections show vulnerable components present in images, not proven exploitable risk. Posture weighs fix availability, exposure, and exploit intelligence.';
+  'Scanner detections show vulnerable components present in images, not proven exploitable risk. Posture weighs fix availability, exposure, and exploit intelligence. Scans read OS and language packages, not software built from source or copied into an image.';
 
 /**
  * Derives the Security masthead from action posture, not raw severity. Raw

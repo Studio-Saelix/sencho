@@ -76,7 +76,7 @@ Lists all Docker images on the host with their ID, repository tag, size, and sta
 
 - A usage badge: `In Use` plus one chip per Sencho stack that uses the image (click a chip to open that stack), `In Use` plus `External` when it runs only in another Docker project, or `Unused` when no container references it.
 - A **Rollback protected** badge when the image is held as a rollback point. For a held full-stack rollback point, click the badge to open the Rollback tab.
-- A severity badge from any image scan: `Clean` (no findings at all), a CVE severity (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`, or `UNKNOWN`), or `Findings` (no CVEs, but a secret or misconfiguration finding). Click the badge to open the scan results.
+- A severity badge from any image scan: `No known vulns` (no findings in the packages the scan read), `Not verified` (no findings, but no packages were read), a CVE severity (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`, or `UNKNOWN`), or `Findings` (no CVEs, but a secret or misconfiguration finding). Click the badge to open the scan results.
 
 **Per-row actions** sit on the right:
 

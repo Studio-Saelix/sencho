@@ -2,20 +2,27 @@ import { useState, useEffect } from 'react';
 import { cn } from '@/lib/utils';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { SEVERITY_BADGE_CLASSES, SEVERITY_DOT_CLASSES, getSeverityKey } from '@/lib/severityStyles';
+import { SCAN_BLIND_SPOTS, SCAN_COVERAGE_NOTE } from '@/lib/scanCoverage';
 import type { ScanSummary } from '@/types/security';
 
 /**
  * Severity pill for a scanned image's latest summary. Shows the highest
- * severity (or "Clean"/"Findings") with a state dot. By default it carries a
+ * severity (or "No known vulns"/"Findings"/"Not verified") with a state dot. By default it carries a
  * cursor-follow tooltip with the last-scanned time and a severity breakdown;
  * pass `tooltip={false}` where those facts already have dedicated columns.
  * Shared by the Resources view and the Security page so the badge stays
  * identical everywhere.
  */
+const SEVERITY_LABELS: Partial<Record<string, string>> = {
+    CLEAN: 'No known vulns',
+    FINDINGS: 'Findings',
+    UNVERIFIED: 'Not verified',
+};
+
 export function SeverityBadge({ summary, onClick, tooltip = true }: { summary: ScanSummary; onClick: () => void; tooltip?: boolean }) {
     const key = getSeverityKey(summary);
     const hasNonVulnFindings = key === 'FINDINGS';
-    const label = key === 'CLEAN' ? 'Clean' : key === 'FINDINGS' ? 'Findings' : key;
+    const label = SEVERITY_LABELS[key] ?? key;
     const [relative, setRelative] = useState<string>('');
     useEffect(() => {
         if (!tooltip) return;
@@ -71,8 +78,16 @@ export function SeverityBadge({ summary, onClick, tooltip = true }: { summary: S
                                 {(summary.misconfig_count ?? 0) > 0 && <span>{summary.misconfig_count} misconfig</span>}
                             </div>
                         )}
-                        {summary.total === 0 && !hasNonVulnFindings && (
-                            <div className="text-success">No findings</div>
+                        {summary.total === 0 && key === 'CLEAN' && (
+                            <div className="max-w-[240px] space-y-1">
+                                <div className="text-success">No known vulnerabilities</div>
+                                <div className="text-stat-subtitle font-sans normal-case">{SCAN_COVERAGE_NOTE}</div>
+                            </div>
+                        )}
+                        {key === 'UNVERIFIED' && (
+                            <div className="max-w-[240px] text-stat-subtitle font-sans normal-case">
+                                No packages were read from this image, so the empty result is not a pass. {SCAN_BLIND_SPOTS}
+                            </div>
                         )}
                     </div>
                 </TooltipContent>

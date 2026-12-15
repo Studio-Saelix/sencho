@@ -15,7 +15,7 @@ function ScanBadge({ status, cveCount }: { status: ScanStatus; cveCount: number 
   if (status === 'clean') {
     return (
       <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-success">
-        Clean
+        No known CVEs
       </span>
     );
   }
