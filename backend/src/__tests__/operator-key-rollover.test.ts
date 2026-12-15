@@ -247,7 +247,7 @@ describe('hub operator key retirement', () => {
     const retired = await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     expect(retired.status).toBe(200);
     expect(retired.body.kid).toBe(oldKey.kid);
     expect(retired.body.retiredAt).toBeTypeOf('number');
@@ -271,7 +271,7 @@ describe('hub operator key retirement', () => {
     const retire = await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     expect(retire.status).toBe(200);
     expect(installOperatorKeyring(buildOperatorKeyringPayload()).ok).toBe(true);
     const appliedRetiredAt = NodeOperatorKeyring.getInstance()
@@ -308,7 +308,7 @@ describe('hub operator key retirement', () => {
     const retire = await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     const retiredAt = retire.body.retiredAt as number;
 
     // Move the pin's retirement past its grace without waiting.
@@ -331,7 +331,7 @@ describe('hub operator key retirement', () => {
     const retire = await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     const retiredAt = retire.body.retiredAt as number;
 
     // The new keyring cannot be verified with only the retired pin.
@@ -355,14 +355,14 @@ describe('hub operator key retirement', () => {
     const first = await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     expect(first.status).toBe(200);
     expect(HubOperatorKeyService.getInstance().listPublicKeys().map((key) => key.kid)).toEqual([rotated.kid]);
 
     const active = await request(app)
       .post(`/api/operator-trust/hub-key/${rotated.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     expect(active.status).toBe(409);
     expect(active.body.code).toBe('ACTIVE_HUB_KEY_CANNOT_BE_RETIRED');
     expect(HubOperatorKeyService.getInstance().getActiveKeyId()).toBe(rotated.kid);
@@ -382,7 +382,7 @@ describe('hub operator key retirement', () => {
     const unknown = await request(app)
       .post(`/api/operator-trust/hub-key/${'hk_' + '0'.repeat(32)}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     expect(unknown.status).toBe(404);
     expect(unknown.body.code).toBe('UNKNOWN_HUB_KEY');
   });
@@ -407,7 +407,7 @@ describe('hub operator key durability and audit', () => {
     await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
 
     HubOperatorKeyService.resetForTest();
     const reloaded = HubOperatorKeyService.getInstance();
@@ -442,7 +442,7 @@ describe('hub operator key durability and audit', () => {
     const retire = await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     expect(retire.status).toBe(200);
 
     const currentSet = HubOperatorKeyService.getInstance().getTrustedKeySet();
@@ -464,7 +464,7 @@ describe('hub operator key durability and audit', () => {
     const retire = await request(app)
       .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
       .set('Cookie', adminCookie)
-      .send({ confirm: true });
+      .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     expect(retire.status).toBe(200);
 
     const { entries } = db.getAuditLogs({ limit: 200 });
@@ -496,7 +496,7 @@ describe('hub operator key durability and audit', () => {
       await request(app)
         .post(`/api/operator-trust/hub-key/${oldKey.kid}/retire`)
         .set('Cookie', adminCookie)
-        .send({ confirm: true });
+        .send({ confirm: true, acknowledgeUnenforcedNodes: true });
     } finally {
       info.mockRestore();
       warn.mockRestore();
