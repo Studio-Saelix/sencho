@@ -43,6 +43,7 @@ See the rest of this file for the most important contributor-facing standards (T
 - **Frontend:** React 19 + Vite + TypeScript in `frontend/`
 - **Tests:** `cd backend && npm test` (Vitest) and `npm run test:e2e` (Playwright)
 - **Lint:** `npm run lint` in both `backend/` and `frontend/`
+- **UI check:** after changing the UI, run `npm run verify:ui` from the repo root. It uses the existing Playwright setup and needs the same running app the E2E suite needs: the backend (`cd backend && npm run build && PORT=1852 NODE_ENV=test JWT_SECRET=<any> COMPOSE_DIR=<empty dir> node dist/index.js`) and the frontend dev server (`cd frontend && npm run dev`). It signs in, opens the global search palette, asserts the palette is showing, and saves a screenshot to `e2e/artifacts/ui-verify.png` (git-ignored). It exits non-zero when the palette is not reached, and writes no screenshot in that case. An implementing worker attaches the screenshot from its own run to its report. QA still captures its own screenshots on the exact head under review; the worker's screenshot does not replace the QA report.
 - **Type check:** Run `cd backend && npx tsc --noEmit` (and the frontend equivalent) before every commit. The CI build will reject type errors.
 
 ## TypeScript Standards
