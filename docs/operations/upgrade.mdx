@@ -60,7 +60,7 @@ The migration is forward-only, idempotent, and safe to interrupt. It does not re
 
 A database restored without the `encryption.key` that sealed it can no longer be read. Sencho stops at startup with an error that names `encryption.key` instead of starting with no usable signing secret. Restore the matching key and start again.
 
-If you roll back to a previous release after the migration has run, the older binary uses the encrypted value as the signing key. It does not accept any session or token signed with the real secret, so every user is signed out and node tokens and Pilot credentials fail verification, and it never reveals the plaintext. The older binary also cannot read the license key and treats the instance as unlicensed. Restore the data directory from a backup taken before the upgrade, together with its `encryption.key`, to go back.
+If you roll back to a previous release after the migration has run, the older binary uses the encrypted value as the signing key. It does not accept any session or token signed with the real secret, so every user is signed out and node tokens and Pilot credentials fail verification, and it never reveals the plaintext. The older release also keeps showing the license status it stored, so the instance still looks licensed, until its next license validation. That validation then fails, because the older release sends the encrypted value to the license service as the key. The plaintext license key is never exposed. A fresh sign-in works on the older release, and an administrator could rotate the signing secret there, but restoring the data directory from a backup taken before the upgrade, together with its `encryption.key`, is the cleaner way back.
 
 ---
 
