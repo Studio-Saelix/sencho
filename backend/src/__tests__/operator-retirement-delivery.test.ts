@@ -7,7 +7,7 @@
  * hub-keys route, with a stub in place of the network. The node side is its own
  * contract: `{ results: [{ kid, result }] }`.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'path';
 import fs from 'fs';
 import request from 'supertest';
@@ -137,12 +137,12 @@ async function stateOf(kid: string, nodeId: number): Promise<string | undefined>
 }
 
 async function waitForPushes(pushes: PushRecord[], count: number): Promise<void> {
-  const { vi } = await import('vitest');
+  
   await vi.waitFor(() => expect(pushes.length).toBeGreaterThanOrEqual(count), { timeout: 3000 });
 }
 
 async function settled(kid: string, nodeId: number, state: string): Promise<void> {
-  const { vi } = await import('vitest');
+  
   await vi.waitFor(async () => expect(await stateOf(kid, nodeId)).toBe(state), { timeout: 3000 });
 }
 
@@ -260,6 +260,26 @@ describe('retiring a key with a Pilot agent and a proxy node attached', () => {
     await deliverRetirementsToAllProxyNodes();
     expect(net.pushes).toHaveLength(2);
     expect(await stateOf(oldKid, proxy.id)).toBe('pending');
+  });
+
+  it('logs the answer string of an unrecognised result and keeps the node pending', async () => {
+    const { oldKid } = rolloverOnHub();
+    const proxy = addProxy('delivery-unrecognised');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const net = stubNetwork({
+        push: (_url, _attempt, notices) => ({
+          kind: 'answered',
+          results: notices.map((notice) => ({ kid: notice.kid, result: 'brand_new_result' })),
+        }),
+      });
+      await retire(oldKid);
+      await waitForPushes(net.pushes, 1);
+      await settled(oldKid, proxy.id, 'pending');
+      expect(warn.mock.calls.some((call) => String(call[0]).includes('unrecognised result "brand_new_result"'))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('ignores an answer that omits the key or carries an unrecognised result', async () => {

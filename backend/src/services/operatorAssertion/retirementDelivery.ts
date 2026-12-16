@@ -201,6 +201,13 @@ function pendingNotices(
   });
 }
 
+/** What to log for an unconfirmed notice: the node's own answer string, bounded, or why there is none. */
+function describeAnswer(outcome: PushOutcome, answer: string | undefined, known: boolean): string {
+  if (outcome.kind !== 'answered') return 'the request failed';
+  if (answer === undefined) return 'the answer did not name the key';
+  return known ? answer : `unrecognised result "${sanitizeForLog(answer.slice(0, 64))}"`;
+}
+
 const inFlight = new Map<number, Promise<void>>();
 
 /**
@@ -254,7 +261,7 @@ async function deliverNow(nodeId: number, force: boolean): Promise<void> {
     });
     if (!enforcing) {
       console.warn(
-        `[OperatorKeyRetirement] Retirement of ${sanitizeForLog(notice.kid)} is not confirmed on node ${nodeId}: ${known ? answer : 'no answer'}`,
+        `[OperatorKeyRetirement] Retirement of ${sanitizeForLog(notice.kid)} is not confirmed on node ${nodeId}: ${describeAnswer(outcome, answer, known)}`,
       );
     }
   }
