@@ -206,7 +206,8 @@ describe('POST /api/operator-trust/retirements', () => {
     const garbage = await post({ instanceId: old.instanceId, notices: [{ ...genuine, signature: '!!not-base64url!!' }] });
     expect(garbage.body.results).toEqual([{ kid: old.kid, result: 'invalid_proof' }]);
     const wrongInstance = await post({ instanceId: crypto.randomUUID(), notices: [genuine] });
-    expect(wrongInstance.body.results).toEqual([{ kid: old.kid, result: 'unknown_pin' }]);
+    // A pin held for a different hub is not "no pin": the sender must not read it as enforced.
+    expect(wrongInstance.body.results).toEqual([{ kid: old.kid, result: 'other_instance' }]);
     expect(keyringSnapshot()).toBe(before);
   });
 
@@ -366,6 +367,42 @@ describe('POST /api/operator-trust/retirements', () => {
         .post(ROUTE)
         .set('Cookie', adminCookie)
         .send({ instanceId: old.instanceId, notices: [notice(old, Date.now())] });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe('NODE_PROXY_REQUIRED');
+      expect(keyringSnapshot()).toBe(before);
+    });
+
+    it('is refused for a node credential that carries a valid operator assertion', async () => {
+      const { old, current } = await twoKeys();
+      const before = keyringSnapshot();
+      const body = JSON.stringify({ instanceId: old.instanceId, notices: [notice(old, Date.now())] });
+      const now = Math.floor(Date.now() / 1000);
+      const assertion = signOperatorAssertion({
+        iss: current.instanceId,
+        kid: current.kid,
+        aud: installationId,
+        sub: String(adminId),
+        username: TEST_USERNAME,
+        role: 'admin',
+        stack_evidence: [],
+        node_evidence: [],
+        htm: 'POST',
+        htu: ROUTE,
+        body_rule: 'sha256',
+        body_sha256: crypto.createHash('sha256').update(body).digest('hex'),
+        idem: crypto.randomUUID(),
+        jti: crypto.randomUUID(),
+        iat: now,
+        exp: now + 60,
+        corr: crypto.randomUUID(),
+      } as unknown as Parameters<typeof signOperatorAssertion>[0], current.privateKeyPem);
+
+      const res = await request(app)
+        .post(ROUTE)
+        .set('Authorization', machineAuth())
+        .set(OPERATOR_ASSERTION_HEADER, assertion)
+        .set('Content-Type', 'application/json')
+        .send(body);
       expect(res.status).toBe(403);
       expect(res.body.code).toBe('NODE_PROXY_REQUIRED');
       expect(keyringSnapshot()).toBe(before);

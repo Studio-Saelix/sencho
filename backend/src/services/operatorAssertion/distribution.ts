@@ -327,7 +327,17 @@ export function installOperatorKeyFromEnvironment(env: NodeJS.ProcessEnv = proce
   }
 }
 
-export type RetirementNoticeResult = 'marked' | 'already_retired' | 'unknown_pin' | 'invalid_proof';
+/**
+ * `unknown_pin` means this node holds no pin for the key id. `other_instance`
+ * means it holds a pin under that id for a different hub, so the notice says
+ * nothing about it: the sender must not read it as enforced.
+ */
+export type RetirementNoticeResult =
+  | 'marked'
+  | 'already_retired'
+  | 'unknown_pin'
+  | 'other_instance'
+  | 'invalid_proof';
 
 export interface ApplyRetirementOptions {
   /**
@@ -365,9 +375,8 @@ export function applyRetirementNotices(
   const nowMs = options.nowMs ?? Date.now();
   const checked = notices.map((notice) => {
     const pin = pins.find((entry) => entry.kid === notice.kid);
-    if (!pin || pin.hubInstanceId !== instanceId) {
-      return { notice, result: 'unknown_pin' as RetirementNoticeResult };
-    }
+    if (!pin) return { notice, result: 'unknown_pin' as RetirementNoticeResult };
+    if (pin.hubInstanceId !== instanceId) return { notice, result: 'other_instance' as RetirementNoticeResult };
     let raw: Buffer;
     try {
       raw = base64UrlDecode(notice.signature);

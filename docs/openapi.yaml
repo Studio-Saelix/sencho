@@ -6472,12 +6472,15 @@ paths:
                           type: string
                         result:
                           type: string
-                          enum: [marked, already_retired, unknown_pin, invalid_proof]
+                          enum: [marked, already_retired, unknown_pin, other_instance, invalid_proof]
                           description: >
                             `marked` means the key was pinned and is now retired.
                             `already_retired` is a repeat. `unknown_pin` means this
-                            node does not hold that key for that hub. `invalid_proof`
-                            means the signature did not verify and nothing changed.
+                            node holds no pin for that key id. `other_instance` means it
+                            holds a pin under that id for a different hub, so the notice
+                            says nothing about it and the sender must not treat the key
+                            as retired there. `invalid_proof` means the signature did not
+                            verify and nothing changed.
         "400":
           description: The body is not a list of retirement notices, or it carries anything else.
           content:
@@ -6488,6 +6491,18 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "503":
+          description: >
+            The node could not read or save its pinned hub keys (`code` is
+            `KEYRING_UNAVAILABLE`). No result is reported, so a sender must not
+            read this as `unknown_pin` or as retired. A retirement that could not
+            be saved keeps the key refused in the running process, but is reported
+            only once it is saved. Send the same request again; applying a notice
+            twice is a no-op.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/operator-trust/trusted-hubs:
     get:
