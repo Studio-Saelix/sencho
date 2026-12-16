@@ -243,6 +243,25 @@ describe('retiring a key with a Pilot agent and a proxy node attached', () => {
     await settled(oldKid, proxy.id, 'enforced');
   });
 
+  it('keeps a pin bound to another hub instance pending, and retries it', async () => {
+    const { oldKid } = rolloverOnHub();
+    const proxy = addProxy('delivery-other-instance');
+    const net = stubNetwork({
+      push: (_url, _attempt, notices) => ({
+        kind: 'answered',
+        results: notices.map((notice) => ({ kid: notice.kid, result: 'other_instance' })),
+      }),
+    });
+    await retire(oldKid);
+    await waitForPushes(net.pushes, 1);
+    await settled(oldKid, proxy.id, 'pending');
+    const stored = DatabaseService.getInstance().getOperatorKeyRetirementAcks().find((row) => row.node_id === proxy.id);
+    expect(stored).toMatchObject({ result: 'other_instance', acked_at: null });
+    await deliverRetirementsToAllProxyNodes();
+    expect(net.pushes).toHaveLength(2);
+    expect(await stateOf(oldKid, proxy.id)).toBe('pending');
+  });
+
   it('ignores an answer that omits the key or carries an unrecognised result', async () => {
     const { oldKid } = rolloverOnHub();
     const proxy = addProxy('delivery-odd-answer');

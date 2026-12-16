@@ -421,7 +421,7 @@ For each retired key the hub reports a state for every remote node. For a Pilot 
 | State | Meaning |
 |---|---|
 | `enforced` | A Pilot can enforce retirement and no longer reports the key as trusted. A proxy node confirmed the retirement to the hub, by marking the key retired, by already having it retired, or by holding no pin for it. A confirmation given before the node's installation identity changed does not count. |
-| `pending` | The node can enforce retirement and has not yet confirmed it. A Pilot learns it on its next authenticated connect. A proxy node at 0.99.1 or later is offline, did not accept the push or has not been tried yet; the hub retries from stored state. |
+| `pending` | The node can enforce retirement and has not yet confirmed it. A Pilot learns it on its next authenticated connect. A proxy node at 0.99.1 or later is offline, did not accept the push, has not been tried yet, rejected the proof, or holds a pin under that key id that belongs to another hub instance (answer `other_instance`, which is never a refusal); the hub retries from stored state. |
 | `cannot_enforce` | The node reports the key and has not shown it can enforce retirement: an agent that predates the retired-key report, a Pilot that has not reconnected since the hub began recording that report, or a proxy node older than 0.99.1 that does not advertise retirement delivery. Treat the node as still accepting the key. |
 | `unknown` | Nothing is known: a Pilot that has not reported a key set, or a proxy node the hub has never been able to reach. Treat the node as still accepting the key. |
 

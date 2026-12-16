@@ -39,16 +39,19 @@ const PUSH_TIMEOUT_MS = 15_000;
  */
 export const RETIREMENT_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 
-export type RetirementPushResult = 'marked' | 'already_retired' | 'unknown_pin' | 'invalid_proof';
+export type RetirementPushResult = 'marked' | 'already_retired' | 'unknown_pin' | 'invalid_proof' | 'other_instance';
 
 const KNOWN_RESULTS: ReadonlySet<string> = new Set<RetirementPushResult>([
-  'marked', 'already_retired', 'unknown_pin', 'invalid_proof',
+  'marked', 'already_retired', 'unknown_pin', 'invalid_proof', 'other_instance',
 ]);
 
 /**
  * `unknown_pin` means the node holds no pin for the key, so it does not accept
  * it: that is a refusal, the same reading as a Pilot agent whose trusted set
- * omits the key. `invalid_proof` is not one.
+ * omits the key. `invalid_proof` is not one, and neither is `other_instance`:
+ * the node holds a pin under that id that is bound to another hub instance, so
+ * this hub's notice could not apply to it and nothing shows the key is refused.
+ * Both are stored and stay pending. Any result not listed fails closed too.
  */
 const ENFORCING_RESULTS: ReadonlySet<string> = new Set<RetirementPushResult>([
   'marked', 'already_retired', 'unknown_pin',
