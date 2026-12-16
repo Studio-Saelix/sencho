@@ -131,11 +131,12 @@ RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
 # than building fully offline.
 # Base image pinned by digest so the Go toolchain that compiles the static
 # Docker CLI binary cannot change without an explicit Dependabot bump. The
-# 1.27.4 toolchain carries the stdlib fixes for CVE-2026-111943 (crypto/x509
+# 1.27.5 toolchain carries the stdlib fixes for CVE-2026-111943 (crypto/x509
 # intermediate-certificate verification), CVE-2026-78667 (net/http
 # Range-header denial of service), CVE-2026-97031 (crypto/tls ECH denial
-# of service) and CVE-2026-97054 (HTTP/1 MaxBytesReader header race).
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS cli-builder
+# of service), CVE-2026-97054 (HTTP/1 MaxBytesReader header race) and
+# CVE-2026-97044 through CVE-2026-97053.
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS cli-builder
 
 ARG TARGETARCH
 
@@ -156,8 +157,8 @@ RUN mkdir -p /build
 
 RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
     rm -rf vendor && \
-    go get golang.org/x/net@v0.62.0 \
-           golang.org/x/text@v0.43.0 \
+    go get golang.org/x/net@v0.64.0 \
+           golang.org/x/text@v0.44.0 \
            google.golang.org/grpc@v1.83.2 \
            github.com/moby/go-archive@v0.3.0 \
            github.com/go-jose/go-jose/v4@v4.1.6 \
@@ -166,7 +167,7 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
       -mod=mod \
       -ldflags "-extldflags=-static \
         -X github.com/docker/cli/cli/version.Version=29.4.1 \
-        -X github.com/docker/cli/cli/version.GitCommit=source-go1.27.4" \
+        -X github.com/docker/cli/cli/version.GitCommit=source-go1.27.5" \
       -o /build/docker \
       ./cmd/docker
 
@@ -211,7 +212,7 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
 # move together.
 # Base image pinned by digest (same image as cli-builder above) so both
 # source builds share an identical, immutable Go toolchain.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS compose-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS compose-builder
 
 ARG TARGETARCH
 
@@ -236,9 +237,9 @@ RUN mkdir -p /build
 # v0.62.0's own go.mod requires those exact x/text and x/crypto minimums.
 # Every other floor this stage used to carry is now resolved by the tag itself.
 RUN --mount=type=cache,id=go-mod,sharing=locked,target=/go/pkg/mod \
-    go get golang.org/x/text@v0.43.0 \
-           golang.org/x/net@v0.62.0 \
-           golang.org/x/crypto@v0.58.0 && \
+    go get golang.org/x/text@v0.44.0 \
+           golang.org/x/net@v0.64.0 \
+           golang.org/x/crypto@v0.60.0 && \
     go mod tidy
 
 # Build target is ./cmd (the package main with plugin.Run), per docker/compose's
@@ -308,7 +309,7 @@ RUN echo "apk cache bust: ${APK_CACHE_BUST}" && \
     mkdir -p /usr/local/lib/docker/cli-plugins
 
 # Copy the source-built Docker CLI and Compose plugin from their builder stages.
-# These binaries were compiled with Go 1.27.4, resolving all Go stdlib CVEs that
+# These binaries were compiled with Go 1.27.5, resolving all Go stdlib CVEs that
 # were present in the upstream static release binaries.
 COPY --from=cli-builder /build/docker /usr/local/bin/docker
 COPY --from=compose-builder /build/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
