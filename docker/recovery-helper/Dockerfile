@@ -9,9 +9,10 @@
 # runtime only ever starts a helper by digest. Operator-facing setup and
 # recovery behavior are described in docs/operations/volume-recovery-points.mdx.
 
-# The 1.27.4 toolchain carries the stdlib fix for CVE-2026-97054 (HTTP/1
-# MaxBytesReader header race, HIGH) that 1.27.3 shipped.
-ARG GO_IMAGE=golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+# The 1.27.5 toolchain carries the stdlib fixes for CVE-2026-97044 through
+# CVE-2026-97053 (net/http, net/url, and related HIGH advisories) that 1.27.4
+# shipped.
+ARG GO_IMAGE=golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d
 
 # restic 0.20.0, tag v0.20.0. The tag-to-commit match is checked below, so a
 # moved tag or a wrong SHA fails the build instead of shipping different code.
@@ -40,15 +41,16 @@ RUN git init --quiet . \
 # pinned here. The three golang.org/x modules below match what the tag resolves
 # and the floors the main Dockerfile carries, so one triage covers both
 # binaries without downgrading restic's own module choices:
-#   golang.org/x/crypto v0.58.0  CVE-2026-56854 (ssh source-address bypass)
-#   golang.org/x/net v0.62.0     CVE-2026-46600, CVE-2026-78669, CVE-2026-78661
-#   golang.org/x/text v0.43.0    CVE-2026-56851, CVE-2026-56852 (slice, UTF-8 DoS)
-# x/net v0.62.0's go.mod requires those x/crypto and x/text minimums, so the
+#   golang.org/x/crypto v0.60.0  CVE-2026-56854 (ssh source-address bypass)
+#   golang.org/x/net v0.64.0     CVE-2026-46600, CVE-2026-78669, CVE-2026-78661,
+#                                CVE-2026-97044 through CVE-2026-97053
+#   golang.org/x/text v0.44.0    CVE-2026-56851, CVE-2026-56852 (slice, UTF-8 DoS)
+# x/net v0.64.0's go.mod requires those x/crypto and x/text minimums, so the
 # three are pinned together.
 # `go mod tidy` drops any pin restic does not import.
-RUN go get golang.org/x/crypto@v0.58.0 \
-           golang.org/x/net@v0.62.0 \
-           golang.org/x/text@v0.43.0 \
+RUN go get golang.org/x/crypto@v0.60.0 \
+           golang.org/x/net@v0.64.0 \
+           golang.org/x/text@v0.44.0 \
  && go mod tidy
 
 # `-trimpath` and an empty build id keep the binary reproducible; no CGO means
