@@ -34,6 +34,12 @@ export default async function setup(): Promise<void> {
     db.updateGlobalSetting('auth_jwt_secret', TEST_JWT_SECRET);
     db.addUser({ username: TEST_USERNAME, password_hash: passwordHash, role: 'admin' });
 
+    // The baseline stands for a database written before the signing secret
+    // was sealed: it carries no data key, so keep the secret in its legacy
+    // plaintext shape. Each worker's copy then seals it on first open with
+    // that worker's own key, the same path a real upgrade takes.
+    db.getDb().prepare("UPDATE global_settings SET value = ? WHERE key = 'auth_jwt_secret'").run(TEST_JWT_SECRET);
+
     // Flush the file so workers see a complete DB on copy.
     db.getDb().close();
   } finally {

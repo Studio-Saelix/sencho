@@ -240,7 +240,7 @@ export class LicenseService {
     public getLicenseInfo(): LicenseInfo {
         const db = DatabaseService.getInstance();
         const status = (db.getSystemState('license_status') || 'community') as LicenseStatus;
-        const key = db.getSystemState('license_key');
+        const key = db.getLicenseKey();
         const validUntil = db.getSystemState('license_valid_until');
         const instanceId = db.getSystemState('instance_id') || '';
 
@@ -313,7 +313,7 @@ export class LicenseService {
             }
 
             // Store license data
-            db.setSystemState('license_key', licenseKey);
+            db.setLicenseKey(licenseKey);
             db.setSystemState('license_instance_id', lsInstanceId);
             this.setLicenseStatus('active');
             db.setSystemState('license_last_validated', Date.now().toString());
@@ -358,7 +358,7 @@ export class LicenseService {
      */
     public async deactivate(): Promise<{ success: boolean; error?: string }> {
         const db = DatabaseService.getInstance();
-        const licenseKey = db.getSystemState('license_key');
+        const licenseKey = db.getLicenseKey();
         const instanceId = db.getSystemState('license_instance_id');
 
         if (licenseKey && instanceId) {
@@ -411,7 +411,7 @@ export class LicenseService {
      */
     public async validate(): Promise<{ success: boolean; error?: string }> {
         const db = DatabaseService.getInstance();
-        const licenseKey = db.getSystemState('license_key');
+        const licenseKey = db.getLicenseKey();
         const instanceId = db.getSystemState('license_instance_id');
 
         if (!licenseKey || !instanceId) {
@@ -500,7 +500,7 @@ export class LicenseService {
     public async getBillingPortalUrl(): Promise<{ url: string } | { error: string }> {
         const db = DatabaseService.getInstance();
         const status = db.getSystemState('license_status');
-        const licenseKey = db.getSystemState('license_key');
+        const licenseKey = db.getLicenseKey();
 
         if (status !== 'active' || !licenseKey) {
             return { error: 'No billing portal available. Ensure you have an active license.' };

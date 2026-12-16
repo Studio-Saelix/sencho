@@ -76,6 +76,10 @@ vi.mock('../services/DatabaseService', () => ({
         getInstance: () => ({
             getSystemState: mockGetSystemState,
             setSystemState: mockSetSystemState,
+            // The real methods seal and open the key; sealing is covered in
+            // at-rest-signing-and-license.test.ts, so the stand-in is a pass-through.
+            getLicenseKey: () => mockGetSystemState('license_key'),
+            setLicenseKey: (value: string) => mockSetSystemState('license_key', value),
         }),
     },
 }));
