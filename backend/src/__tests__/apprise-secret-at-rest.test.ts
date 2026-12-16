@@ -1,5 +1,5 @@
 /**
- * Downgrade-safety: Apprise url/config must be encrypted at rest so a
+ * Downgrade-safety: Apprise and channel url/config must be encrypted at rest so a
  * pre-Apprise binary's SELECT * + unsanitized GET cannot return raw secrets.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
@@ -115,17 +115,20 @@ describe('Apprise secrets at rest (downgrade-safe)', () => {
     expect(JSON.stringify(pub)).not.toContain(keySecret);
   });
 
-  it('stores Discord agent URLs in plaintext at rest but redacts them on the public DTO', () => {
+  it('stores Discord agent URLs as ciphertext and redacts them on the public DTO', () => {
     const db = DatabaseService.getInstance();
-    const url = 'https://discord.com/api/webhooks/123/plaintext-token';
+    const url = 'https://discord.com/api/webhooks/123/sealed-token';
     db.upsertAgent(1, { type: 'discord', url, enabled: true });
     const raw = db.getDb().prepare('SELECT * FROM agents WHERE type = ?').get('discord') as { url: string };
-    expect(raw.url).toBe(url);
-    expect(raw.url.startsWith('enc:')).toBe(false);
-    const pub = serializePublicAgent(db.getAgents(1).find(a => a.type === 'discord')!);
+    expect(raw.url).toMatch(/^enc:/);
+    expect(raw.url).not.toContain('sealed-token');
+    expect(raw.url).not.toContain('discord.com');
+    const loaded = db.getAgents(1).find(a => a.type === 'discord')!;
+    expect(loaded.url).toBe(url);
+    const pub = serializePublicAgent(loaded);
     expect(pub.secrets_redacted).toBe(true);
     expect(pub.url).toBe('https://discord.com/<redacted>');
-    expect(JSON.stringify(pub)).not.toContain('plaintext-token');
+    expect(JSON.stringify(pub)).not.toContain('sealed-token');
   });
 
   it('isolates corrupt Apprise ciphertext so sibling channels still load and Apprise can be repaired', () => {

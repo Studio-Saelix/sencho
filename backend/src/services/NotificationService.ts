@@ -521,6 +521,11 @@ export class NotificationService {
     }
 
     private async sendToChannel(type: string, url: string, level: 'info' | 'warning' | 'error', message: string, config?: string | null, options?: NotificationDispatchOptions): Promise<void> {
+        if (!url) {
+            // Stored credentials that cannot be opened (restored database without
+            // its key) load as an empty URL. Say so; never attempt delivery.
+            throw new NotificationDeliveryError('Stored channel URL could not be read; re-enter it to repair this channel', null, false);
+        }
         // A stored template replaces the built-in body for every channel
         // type; a whitespace-only stored template counts as no template.
         if (options?.template && options.template.trim()) {
