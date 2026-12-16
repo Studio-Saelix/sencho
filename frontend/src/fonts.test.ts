@@ -157,20 +157,18 @@ describe('self-hosted fonts', () => {
     const blocks = declaredFaces(css);
 
     // The declared range must be the range the package subsets the face to (a narrowed range
-    // fails here), and every face of one package's subset must declare the same range (a paste
-    // slip fails here); packages of one subset can publish different ranges across versions.
-    // The minifier rewrites a range that starts at U+0000, so the file says U+01-FF.
-    const rangesByPkgSubset = new Map<string, Set<string>>();
+    // fails here), and every face of a subset must declare the same range (a paste slip fails
+    // here). The minifier rewrites a range that starts at U+0000, so the file says U+01-FF.
+    const rangesBySubset = new Map<string, Set<string>>();
     for (const block of blocks) {
       const subset = SUBSET_KEYS.find((key) => fileNamesSubset(block.file, key));
       if (!subset) continue;
       const published = publishedRange(block.pkg, subset).replace(/^U\+0000-00FF,/, 'U+01-FF,');
       expect(block.range, `${block.file}: range differs from ${block.pkg}/unicode.json`).toBe(published);
-      const key = `${block.pkg} ${subset}`;
-      rangesByPkgSubset.set(key, (rangesByPkgSubset.get(key) ?? new Set()).add(block.range));
+      rangesBySubset.set(subset, (rangesBySubset.get(subset) ?? new Set()).add(block.range));
     }
-    for (const [key, ranges] of rangesByPkgSubset) {
-      expect([...ranges], `${key} declares more than one range`).toHaveLength(1);
+    for (const [subset, ranges] of rangesBySubset) {
+      expect([...ranges], `${subset} declares more than one range`).toHaveLength(1);
     }
 
     for (const spec of themeSpecs()) {
