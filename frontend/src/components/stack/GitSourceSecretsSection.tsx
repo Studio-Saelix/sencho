@@ -262,7 +262,7 @@ export function GitSourceSecretsSection({
           <p className="text-xs text-stat-subtitle">
             Age identities decrypt SOPS files only in a short-lived overlay during Git apply, Git deploy, candidate validation, or rollback. Ciphertext stays in the repository and on disk.
           </p>
-          <Button type="button" variant="ghost" size="sm" onClick={() => void load()} disabled={loading || disabled}>
+          <Button aria-label="Refresh" type="button" variant="ghost" size="sm" onClick={() => void load()} disabled={loading || disabled}>
             {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
           </Button>
         </div>

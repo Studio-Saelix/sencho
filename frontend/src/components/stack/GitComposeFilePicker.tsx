@@ -144,7 +144,7 @@ export function GitComposeFilePicker({
           disabled={disabled}
           className="font-mono text-xs"
         />
-        <Button type="button" variant="outline" size="sm" disabled={disabled || !manualPath.trim()}
+        <Button aria-label="Add path" type="button" variant="outline" size="sm" disabled={disabled || !manualPath.trim()}
           onClick={() => { addPath(manualPath); setManualPath(''); }}>
           <Plus className="w-3.5 h-3.5" />
         </Button>

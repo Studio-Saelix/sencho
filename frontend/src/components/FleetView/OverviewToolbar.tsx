@@ -138,7 +138,7 @@ export function OverviewToolbar({
                     <TooltipProvider>
                         <Tooltip>
                             <TooltipTrigger asChild>
-                                <Button
+                                <Button aria-label="Toggle sort direction"
                                     variant="outline"
                                     size="sm"
                                     className="h-9 w-9 p-0 shrink-0"

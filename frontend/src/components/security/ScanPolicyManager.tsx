@@ -395,7 +395,7 @@ export function ScanPolicyManager() {
               </div>
               {canManagePolicies && !isReplica && (
                 <div className="flex items-center gap-1 shrink-0">
-                  <Button
+                  <Button aria-label="Edit policy"
                     variant="ghost"
                     size="icon"
                     className="h-8 w-8"
@@ -403,7 +403,7 @@ export function ScanPolicyManager() {
                   >
                     <Pencil className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
                   </Button>
-                  <Button
+                  <Button aria-label="Delete policy"
                     variant="ghost"
                     size="icon"
                     className="h-8 w-8 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

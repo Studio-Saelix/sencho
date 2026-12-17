@@ -413,7 +413,7 @@ export function RegistriesSection() {
                                 </Badge>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
-                                <Button
+                                <Button aria-label="Test connection"
                                     variant="ghost"
                                     size="sm"
                                     onClick={() => handleTest(reg.id)}
@@ -426,10 +426,10 @@ export function RegistriesSection() {
                                         <CheckCircle className="w-4 h-4" strokeWidth={1.5} />
                                     )}
                                 </Button>
-                                <Button variant="ghost" size="sm" onClick={() => startEdit(reg)} title="Edit">
+                                <Button aria-label="Edit registry" variant="ghost" size="sm" onClick={() => startEdit(reg)} title="Edit">
                                     <Pencil className="w-4 h-4" strokeWidth={1.5} />
                                 </Button>
-                                <Button
+                                <Button aria-label="Delete registry"
                                     variant="ghost"
                                     size="sm"
                                     className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

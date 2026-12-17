@@ -566,7 +566,7 @@ export function NotificationRoutingSection() {
                                             return (
                                                 <Badge key={id} variant="secondary" className="text-xs gap-1 pr-1">
                                                     {lbl?.name ?? `Label ${id}`}
-                                                    <button
+                                                    <button aria-label="Remove label filter"
                                                         type="button"
                                                         onClick={() => removeLabel(id)}
                                                         className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
@@ -595,7 +595,7 @@ export function NotificationRoutingSection() {
                                         {formCategories.map(c => (
                                             <Badge key={c} variant="secondary" className="text-xs gap-1 pr-1">
                                                 {CATEGORY_LABELS[c]}
-                                                <button
+                                                <button aria-label="Remove category filter"
                                                     type="button"
                                                     onClick={() => removeCategory(c)}
                                                     className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
@@ -624,7 +624,7 @@ export function NotificationRoutingSection() {
                                         {formLevels.map((l) => (
                                             <Badge key={l} variant="outline" className="text-xs gap-1 pr-1">
                                                 {LEVEL_LABELS[l]}
-                                                <button
+                                                <button aria-label="Remove level filter"
                                                     type="button"
                                                     onClick={() => removeLevel(l)}
                                                     className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
@@ -779,7 +779,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button
+                                            <Button aria-label="Send test notification"
                                                 variant="ghost"
                                                 size="sm"
                                                 onClick={() => handleTest(route.id)}
@@ -798,7 +798,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button variant="ghost" size="sm" onClick={() => startEdit(route)}>
+                                            <Button aria-label="Edit route" variant="ghost" size="sm" onClick={() => startEdit(route)}>
                                                 <Pencil className="w-4 h-4" strokeWidth={1.5} />
                                             </Button>
                                         </TooltipTrigger>
@@ -808,7 +808,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button
+                                            <Button aria-label="Delete route"
                                                 variant="ghost"
                                                 size="sm"
                                                 className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

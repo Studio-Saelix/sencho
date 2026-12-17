@@ -2,6 +2,7 @@ import * as React from "react"
 import { Check, ChevronsUpDown } from "lucide-react"
 
 import { cn } from "@/lib/utils"
+import { hitTarget } from '@/lib/hit-target'
 
 export interface ComboboxOption {
   value: string
@@ -122,7 +123,7 @@ export function Combobox({
           disabled={disabled}
           onClick={() => { if (!disabled) setOpen(true) }}
           className={cn(
-            "flex h-9 w-full items-center justify-between whitespace-nowrap rounded-md border border-glass-border bg-input px-3 py-2 text-sm shadow-sm transition-colors focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+            hitTarget("grow", "flex h-9 w-full items-center justify-between whitespace-nowrap rounded-md border border-glass-border bg-input px-3 py-2 text-sm shadow-sm transition-colors focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"),
             !value && "text-muted-foreground"
           )}
         >

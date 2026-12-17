@@ -273,7 +273,7 @@ export function ContainerLabelsTab({ onNavigateToNode, nodes, nodesLoading = fal
                   <Fragment key={rowKey}>
                     <TableRow className="hover:bg-muted/30">
                       <TableCell>
-                        <button type="button" onClick={() => toggleExpanded(rowKey)} className="text-muted-foreground">
+                        <button aria-label={isOpen ? "Collapse row" : "Expand row"} type="button" onClick={() => toggleExpanded(rowKey)} className="text-muted-foreground">
                           {isOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
                         </button>
                       </TableCell>

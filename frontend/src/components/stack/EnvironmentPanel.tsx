@@ -329,7 +329,7 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <button
+                              <button aria-label="Move up"
                                 type="button"
                                 onClick={() => moveProjectEnvFile(idx, -1)}
                                 disabled={idx === 0 || savingProjectEnv}
@@ -344,7 +344,7 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <button
+                              <button aria-label="Move down"
                                 type="button"
                                 onClick={() => moveProjectEnvFile(idx, 1)}
                                 disabled={idx === projectEnvFiles.length - 1 || savingProjectEnv}
@@ -359,7 +359,7 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <button
+                              <button aria-label="Remove"
                                 type="button"
                                 onClick={() => removeProjectEnvFile(idx)}
                                 disabled={savingProjectEnv}

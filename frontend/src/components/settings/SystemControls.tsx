@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 interface NumberChipProps {
     value: string;
@@ -92,7 +93,7 @@ export function NumberChip({ value, onChange, suffix, singularSuffix, min, max, 
     return (
         <button
             type="button"
-            className={cn(chipClass, 'focus-visible:ring-2 focus-visible:ring-brand/50 focus-visible:outline-none disabled:opacity-50 disabled:cursor-not-allowed')}
+            className={cn(chipClass, hitTarget(), 'focus-visible:ring-2 focus-visible:ring-brand/50 focus-visible:outline-none disabled:opacity-50 disabled:cursor-not-allowed')}
             onClick={startEdit}
             disabled={disabled}
         >
