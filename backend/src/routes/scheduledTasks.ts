@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from 'express';
-import { CronExpressionParser } from 'cron-parser';
+import { validateCronExpression } from '../helpers/cronValidation';
 import { DatabaseService, type ScheduledTask } from '../services/DatabaseService';
 import {
   VALID_TARGET_TYPES,
@@ -238,29 +238,6 @@ function normalizeSelectorFields(
     return { selector_type: STACK_LABEL_SELECTOR, selector_value: selector_value.trim() };
   }
   return { selector_type: null, selector_value: null };
-}
-
-/**
- * Validate a cron expression for Scheduled Operations. The scheduler ticks once
- * per minute, so an expression with a leading seconds field (6 or more fields)
- * is rejected: its sub-minute precision could never be honored. Cron nicknames
- * such as `@daily` (a single token) are left untouched. Returns an error message
- * or null.
- */
-function validateCronExpression(cron: unknown): string | null {
-  if (typeof cron !== 'string' || !cron.trim()) {
-    return 'Cron expression is required.';
-  }
-  if (cron.trim().split(/\s+/).length >= 6) {
-    return 'Cron expression must use 5 fields (minute hour day month weekday). The seconds field is not supported.';
-  }
-  try {
-    CronExpressionParser.parse(cron);
-  } catch (e) {
-    console.warn('[Scheduler] Invalid cron expression rejected:', sanitizeForLog(cron), sanitizeForLog(getErrorMessage(e, 'unknown')));
-    return 'Invalid cron expression.';
-  }
-  return null;
 }
 
 /**

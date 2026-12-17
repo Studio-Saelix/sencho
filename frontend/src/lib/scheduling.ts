@@ -1,25 +1,42 @@
 import cronstrue from 'cronstrue';
+import { CronExpressionParser } from 'cron-parser';
 
-export function getCronDescription(expression: string): string {
-  try {
-    return cronstrue.toString(expression);
-  } catch {
-    return 'Invalid expression';
+/**
+ * Validate a cron expression with the scheduler's own rules: the same parser
+ * and the same messages as the server (`validateCronExpression` in the backend
+ * helpers), so an expression is refused here for exactly the reason the server
+ * would refuse it on save. A leading seconds field (6 or more fields) is
+ * rejected because the scheduler is minute-granular; nicknames like `@daily`
+ * (one token) pass. An empty expression returns null: the form handles
+ * "required" itself. Returns an error message or null when valid.
+ */
+export function getCronError(expression: string): string | null {
+  const trimmed = expression.trim();
+  if (!trimmed) return null;
+  if (trimmed.split(/\s+/).length >= 6) {
+    return 'Cron expression must use 5 fields (minute hour day month weekday). The seconds field is not supported.';
   }
+  try {
+    CronExpressionParser.parse(expression).next();
+  } catch (e) {
+    return `Invalid cron expression: ${e instanceof Error ? e.message : 'unknown'}`;
+  }
+  return null;
 }
 
 /**
- * Reject cron expressions with a leading seconds field (6 or more fields). The
- * scheduler is minute-granular, so the seconds field could never be honored.
- * Nicknames like `@daily` (one token) pass. Returns an error message or null
- * when the field count is acceptable.
+ * Human-readable description of a cron expression. Anything the scheduler
+ * would refuse is never described. An expression the scheduler accepts but the
+ * description library cannot read still gets a neutral line, so the preview
+ * never contradicts what save will do.
  */
-export function getCronFieldError(expression: string): string | null {
-  const trimmed = expression.trim();
-  if (trimmed && trimmed.split(/\s+/).length >= 6) {
-    return 'Use 5 fields (minute hour day month weekday). The seconds field is not supported.';
+export function getCronDescription(expression: string): string {
+  if (getCronError(expression) !== null) return 'Invalid expression';
+  try {
+    return cronstrue.toString(expression);
+  } catch {
+    return 'Custom schedule';
   }
-  return null;
 }
 
 export function formatTimestamp(ts: number | null): string {
@@ -163,7 +180,7 @@ export function parseCron(cron: string, deleteAfterRun: boolean): SimpleSchedule
 /**
  * Validate a simple schedule. Returns a human-readable, save-blocking message
  * when the fields can't produce a schedule that will fire, or null when valid.
- * Returns the same `string | null` shape `getCronFieldError` uses for Advanced.
+ * Returns the same `string | null` shape `getCronError` uses for Advanced.
  */
 export function getSimpleScheduleError(s: SimpleSchedule, now: Date = new Date()): string | null {
   if (!Number.isInteger(s.minute) || s.minute < 0 || s.minute > 59) {

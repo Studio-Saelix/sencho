@@ -22,7 +22,7 @@ import { SegmentedControl } from '@/components/ui/segmented-control';
 import type { ScheduledTask, TaskRun, NodeOption } from '@/types/scheduling';
 import {
   getCronDescription,
-  getCronFieldError,
+  getCronError,
   formatTimestamp,
   buildCron,
   parseCron,
@@ -595,7 +595,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
   };
 
   const currentAction = getActionById(formAction);
-  const cronFieldError = getCronFieldError(formCron);
+  const cronFieldError = getCronError(formCron);
   const simpleCronError = scheduleMode === 'simple' ? getSimpleScheduleError(simpleSchedule) : null;
   // In Advanced mode the saved value is the raw input; in Simple mode it is the
   // compiled cron, short-circuited to '' on a validation error so buildCron is

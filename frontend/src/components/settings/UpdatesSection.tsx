@@ -17,7 +17,7 @@ import { SENCHO_SETTINGS_CHANGED } from '@/lib/events';
 import { useNodes } from '@/context/NodeContext';
 import { useAuth } from '@/context/AuthContext';
 import { formatTimeAgo, formatTimeUntil } from '@/lib/relativeTime';
-import { getCronDescription, getCronFieldError } from '@/lib/scheduling';
+import { getCronDescription, getCronError } from '@/lib/scheduling';
 import { SettingsSection } from './SettingsSection';
 import { SettingsField } from './SettingsField';
 import { useMastheadStats } from './MastheadStatsContext';
@@ -293,7 +293,7 @@ function ScannerControls({ nodeId, overlayTargetNodeId, reportMasthead = true, o
     // ── Cron save ─────────────────────────────────────────────────────────
 
     const cronTrimmed = draftCron.trim();
-    const cronFieldError = getCronFieldError(draftCron);
+    const cronFieldError = getCronError(draftCron);
     const cronDescription = cronTrimmed.length > 0 ? getCronDescription(draftCron) : '';
     const hasDescriptionError = cronTrimmed.length > 0 && cronDescription === 'Invalid expression';
     const canSaveCron = cronTrimmed.length > 0 && !cronFieldError && !hasDescriptionError && !isSaving && checksEnabled;

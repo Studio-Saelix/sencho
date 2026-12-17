@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { CronExpressionParser } from 'cron-parser';
+import { validateCronExpression } from '../helpers/cronValidation';
 import DockerController from '../services/DockerController';
 import { DatabaseService } from '../services/DatabaseService';
 import { NodeRegistry } from '../services/NodeRegistry';
@@ -360,27 +360,6 @@ imageUpdatesRouter.get('/status', authMiddleware, (req: Request, res: Response):
   }
 });
 
-/**
- * Validate a cron expression using the same contract as Scheduled Operations:
- * non-empty, reject 6+ fields, parse with CronExpressionParser, and prove
- * .next() can produce a future fire time. Nicknames like @daily are accepted.
- */
-function validateImageCheckCron(cron: unknown): string | null {
-  if (typeof cron !== 'string' || !cron.trim()) {
-    return 'Cron expression is required.';
-  }
-  if (cron.trim().split(/\s+/).length >= 6) {
-    return 'Cron expression must use 5 fields (minute hour day month weekday). The seconds field is not supported.';
-  }
-  try {
-    const expr = CronExpressionParser.parse(cron);
-    expr.next(); // prove the expression can produce a next fire time
-  } catch {
-    return 'Invalid cron expression.';
-  }
-  return null;
-}
-
 // Min/max mirror ImageUpdateService's clamp; the service is the authority and
 // re-clamps on read, so this is the user-facing validation boundary.
 const IntervalPatchSchema = z.object({
@@ -399,7 +378,7 @@ imageUpdatesRouter.put('/interval', authMiddleware, (req: Request, res: Response
 
   // Validate cron expression when mode is 'cron'.
   if (parsed.data.mode === 'cron') {
-    const cronError = validateImageCheckCron(parsed.data.cron);
+    const cronError = validateCronExpression(parsed.data.cron);
     if (cronError) {
       res.status(400).json({ error: cronError });
       return;

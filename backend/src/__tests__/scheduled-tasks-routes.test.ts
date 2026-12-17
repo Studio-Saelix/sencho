@@ -223,6 +223,14 @@ describe('POST /api/scheduled-tasks', () => {
     expect(res.body.error).toMatch(/Invalid cron expression/);
   });
 
+  it('names the reason when the scheduler refuses an impossible date', async () => {
+    const res = await request(app).post('/api/scheduled-tasks').set('Cookie', adminCookie).send({
+      ...basePayload, cron_expression: '0 0 31 2 *',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/^Invalid cron expression: .*day of month/i);
+  });
+
   it('rejects a 6-field cron expression with the seconds field', async () => {
     const res = await request(app).post('/api/scheduled-tasks').set('Cookie', adminCookie).send({
       ...basePayload, cron_expression: '30 0 3 * * *',
