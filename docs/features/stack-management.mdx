@@ -447,12 +447,16 @@ A take down or delete is refused before anything stops when another stack shares
 
 Docker Compose finds a project's containers by the project name, not by the folder they came from. Sencho works out the name the way Compose does. The first of these that applies wins:
 
-1. A stack deployed from a Git source with a stored list of Compose files runs under its stack folder name.
+1. A stack deployed from a Git source with a stored list of Compose files (several Compose files, or a project directory) runs under its stack folder name. Sencho passes the folder name to Compose as written, with `-p`.
 2. `COMPOSE_PROJECT_NAME`, read from the Sencho container's environment first and then from the stack's `.env` or its selected env files. A value here wins over `name:`.
 3. The top-level `name:` of the Compose files. When several files set it, the last one wins, so a `name:` in `compose.override.yaml` replaces the one in `compose.yaml`. The files are the ones `COMPOSE_FILE` lists, or `compose.yaml` plus `compose.override.yaml` when it is not set.
 4. The name of the project folder.
 
-Compose then normalizes the result: it lowercases it, drops every character other than `a-z`, `0-9`, `_` and `-`, and strips leading `_` and `-`. A folder named `Media.Stack` runs as project `mediastack`, so it shares a project with a folder named `mediastack`. Two stack folders that resolve to the same normalized name act on the same containers, so a deploy from one can recreate the other's container and a take down from one removes it.
+Compose does not treat every source alike. It normalizes only the top-level `name:` and the folder name: it lowercases them, drops every character other than `a-z`, `0-9`, `_` and `-`, and strips leading `_` and `-`. A folder named `Media.Stack` runs as project `mediastack`, so it shares a project with a folder named `mediastack`. Two stack folders that resolve to the same normalized name act on the same containers, so a deploy from one can recreate the other's container and a take down from one removes it.
+
+A `-p` pin and `COMPOSE_PROJECT_NAME` are not normalized. Compose accepts them only when they are already valid: lowercase letters, digits, `_` and `-`, starting with a letter or digit. Anything else is rejected with `invalid project name "Media.Stack": must consist only of lowercase alphanumeric characters, hyphens, and underscores as well as start with a letter or number`. `COMPOSE_PROJECT_NAME=Media.Stack` in a stack's `.env` fails that way, and so does a Git-source stack with a stored list of Compose files whose folder name has capital letters.
+
+A stack whose winning source is invalid cannot run any Compose command, so a deploy, update or take down of it fails with that message and nothing is started, stopped or replaced. Correct the value: write `COMPOSE_PROJECT_NAME` in a valid spelling or remove it so `name:` or the folder name applies, or give a Git-source stack a folder name made of lowercase letters, digits, `_` and `-`.
 
 Sencho checks for this before it runs an action. When another stack claims the project, or a container of the project belongs to a different folder, the action stops before anything is started, stopped or replaced. The request answers `409` with the code `project_claim_conflict`. The message names the stack you acted on, not the project, so read the project name from the stack's own files as the [troubleshooting entry](/operations/troubleshooting#a-stack-action-is-refused-because-another-stack-shares-its-compose-project) describes.
 

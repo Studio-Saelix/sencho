@@ -65,16 +65,20 @@ The most common causes:
 - `has a running one-off container` (the state can also be paused, restarting or removing) or `a one-off container ... whose state could not be confirmed`: a `docker compose run` container of the project, started from another stack folder, is still active or in an unknown state. A deploy or update is also refused by a stopped one-off container from another folder, with the `started from another stack folder` message. A take down or delete is not.
 - `a volume of the Compose project was created before this stack folder`: with volume removal requested, a project volume predates the folder, so it may belong to a stack that was removed or renamed.
 
-**Check:** First get the project name. In the [Host Console](/features/host-console), run `docker compose config` in the stack's folder and read the `name:` line. That is the normalized name: lowercased, with every character other than `a-z`, `0-9`, `_` and `-` dropped and leading `_` and `-` stripped, so a folder named `Media.Stack` prints `mediastack`. Then list the containers that carry it, with the folder each was started from:
+**Check:** First get the project name. In the [Host Console](/features/host-console), run `docker compose config` in the stack's folder and read the `name:` line. A `name:` or folder name is printed normalized: lowercased, with every character other than `a-z`, `0-9`, `_` and `-` dropped and leading `_` and `-` stripped, so a folder named `Media.Stack` prints `mediastack`. A `COMPOSE_PROJECT_NAME` is not normalized. When its value is invalid, `docker compose config` fails with `invalid project name` and the rejected value, and Compose runs nothing for that stack until it is corrected (see [Shared Compose project names](/features/stack-management#shared-compose-project-names)).
+
+A stack deployed from a Git source with a stored list of Compose files is the exception. Sencho runs its Compose commands with that list and with `-p <stack folder name>`, and `docker compose config` in the folder does neither: it reads only the default Compose files, and `name:` or `COMPOSE_PROJECT_NAME` can make it print another name. For that stack the project is the stack folder name, exactly as written. Use it in the container filter below.
+
+Then list the containers that carry it, with the folder each was started from:
 
 ```bash
 docker ps -a --filter "label=com.docker.compose.project=<project>" \
   --format '{{.Names}}\t{{.State}}\t{{.Label "com.docker.compose.project.working_dir"}}'
 ```
 
-Use the normalized name in the filter. A raw folder name or stack name with capitals or punctuation matches nothing.
+Use the project name Compose uses in the filter. For a `name:` or folder name that is the normalized spelling, so a raw folder name with capitals or punctuation matches nothing.
 
-`docker compose ls --all` lists every project name with the Compose files its containers were started from; a project whose files sit in two stack folders is the shared one. To see which source supplied a stack's name, check in this order: `COMPOSE_PROJECT_NAME` in the Sencho container's environment or the stack's `.env`, then the top-level `name:` of its Compose files (the last file that sets it wins, so a `name:` in `compose.override.yaml` replaces the one in `compose.yaml`), then the folder name. A stack deployed from a Git source with several Compose files always runs under its stack folder name.
+`docker compose ls --all` lists every project name with the Compose files its containers were started from; a project whose files sit in two stack folders is the shared one. To see which source supplied a stack's name, check in this order: a Git source with a stored list of Compose files (several Compose files, or a project directory) fixes it to the stack folder name; otherwise `COMPOSE_PROJECT_NAME` in the Sencho container's environment or the stack's `.env`, then the top-level `name:` of its Compose files (the last file that sets it wins, so a `name:` in `compose.override.yaml` replaces the one in `compose.yaml`), then the folder name.
 
 **Fix:** The refusal changed nothing, so retry after the cause is gone.
 
@@ -314,11 +318,14 @@ To re-test connectivity after making changes, open **Settings · Infrastructure 
 
 ## Stack shows "--" instead of UP even though containers are running
 
-**Symptom:** A stack appears in the sidebar with no status indicator (shown as "--"), but clicking on it reveals running containers with active stats.
+**Symptom:** A stack appears in the sidebar with no status indicator (shown as "--"), but its containers are running.
 
-**Cause:** The sidebar status check matches containers by their Docker Compose project label. A mismatch can happen when the compose file declares a top-level `name:` field that overrides the default project name.
+**Cause:** Sencho attributes a container to a stack by the container's Compose project label, which has to equal the project name Sencho works out for that stack (see [Shared Compose project names](/features/stack-management#shared-compose-project-names)). A container whose recorded Compose file paths name a different stack's folder is not attributed either. A file outside every stack folder, such as an override Sencho adds, does not count against it. Common reasons for "--":
 
-**Fix:** The status check uses multiple fallback strategies (project name mapping, service name, and config file paths) to match containers regardless of how they were originally started, so this usually resolves itself on the next status refresh. If it persists, confirm the containers are actually part of this stack's compose project with `docker compose -f /path/to/your/stack/compose.yaml ps`.
+- The containers carry another project name than the stack resolves to now, for example after `name:` or `COMPOSE_PROJECT_NAME` changed since the last deploy.
+- The containers were started from another stack's folder, so their project label and their file paths name different stacks.
+
+**Fix:** Get the project name as the shared-project entry above describes, then list the containers that carry it with `docker ps -a --filter "label=com.docker.compose.project=<project>"`. If the containers run under an older project name, restore that name, or remove those containers and deploy the stack again. If another stack's folder started them, follow the **A stack action is refused because another stack shares its Compose project** entry on this page. A stack with no containers at all also shows "--".
 
 ---
 
