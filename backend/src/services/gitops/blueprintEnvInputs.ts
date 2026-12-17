@@ -392,7 +392,7 @@ export function assertMarkerRecordsEnvInputs(
   files: readonly ParsedEnvInputFile[],
 ): void {
   const recorded = marker.envInputs ?? [];
-  if (envInputsDigest(recorded) !== envInputsDigest(files.map((f) => ({ path: f.path, sha256: f.sha256 })))) {
+  if (envInputsDigest(recorded) !== envInputsDigest(envInputRecords(files))) {
     throw new EnvInputsMarkerMismatchError();
   }
 }
@@ -479,7 +479,7 @@ export async function writeDeliveredEnvInputs(
   return {
     echo: {
       contractVersion: ENV_INPUTS_CONTRACT_VERSION,
-      written: files.map((file) => ({ path: file.path, sha256: file.sha256 })),
+      written: envInputRecords(files),
       removed,
       kept,
     },

@@ -11,7 +11,7 @@
  * Keys never pass through the hub except on an explicit import, which is sent
  * only over a confidential hop.
  */
-import axios from 'axios';
+import axios, { type AxiosRequestConfig } from 'axios';
 import { DatabaseService, type Blueprint, type Node } from '../DatabaseService';
 import { NodeRegistry, type ProxyTarget } from '../NodeRegistry';
 import { BlueprintReconciler } from '../BlueprintReconciler';
@@ -68,9 +68,11 @@ export class BlueprintKeyActionError extends Error {
 function blueprintNodeSets(blueprint: Blueprint, allNodes: Node[]): { placedIds: Set<number>; leftIds: Set<number> } {
   const db = DatabaseService.getInstance();
   const placedIds = new Set(BlueprintReconciler.getInstance().listDesiredNodes(blueprint, allNodes).map((node) => node.id));
-  for (const dep of db.listDeployments(blueprint.id)) if (dep.status !== 'withdrawn') placedIds.add(dep.node_id);
   const leftIds = new Set<number>();
-  for (const dep of db.listDeployments(blueprint.id)) if (dep.status === 'withdrawn') leftIds.add(dep.node_id);
+  for (const dep of db.listDeployments(blueprint.id)) {
+    if (dep.status === 'withdrawn') leftIds.add(dep.node_id);
+    else placedIds.add(dep.node_id);
+  }
   const store = GitOpsStore.getInstance();
   for (const appId of store.listApplicationIdsForBlueprint(blueprint.id)) {
     for (const target of store.listTargets(appId)) {
@@ -91,8 +93,16 @@ function noteKeyNode(blueprintId: number, nodeId: number): void {
   DatabaseService.getInstance().recordBlueprintKeyNode(blueprintId, nodeId);
 }
 
-function headers(target: ProxyTarget): Record<string, string> {
-  return target.apiToken ? { Authorization: `Bearer ${target.apiToken}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+/** The options of every call this module makes to a node: a non-2xx answer is read, not thrown. */
+function nodeRequestOptions(target: ProxyTarget): AxiosRequestConfig {
+  return {
+    ...safeAxiosTransport(target.trustedLoopback),
+    headers: target.apiToken
+      ? { Authorization: `Bearer ${target.apiToken}`, 'Content-Type': 'application/json' }
+      : { 'Content-Type': 'application/json' },
+    timeout: KEY_CALL_TIMEOUT_MS,
+    validateStatus: () => true,
+  };
 }
 
 function keyUrl(target: ProxyTarget, stackName: string, suffix = ''): string {
@@ -103,12 +113,7 @@ async function listNodeKeys(node: Node, blueprint: Blueprint): Promise<{ keys: N
   const target = NodeRegistry.getInstance().getProxyTarget(node.id);
   if (!target) return { keys: [], error: 'The node is not reachable.' };
   try {
-    const res = await axios.get(keyUrl(target, blueprint.name), {
-      ...safeAxiosTransport(target.trustedLoopback),
-      headers: headers(target),
-      timeout: KEY_CALL_TIMEOUT_MS,
-      validateStatus: () => true,
-    });
+    const res = await axios.get(keyUrl(target, blueprint.name), nodeRequestOptions(target));
     if (res.status === 404) return { keys: [], error: 'The node runs a Sencho version without Blueprint keys.' };
     const identities = (res.data as { identities?: unknown } | null)?.identities;
     if (res.status !== 200 || !Array.isArray(identities)) return { keys: [], error: 'The node did not list its keys.' };
@@ -117,9 +122,9 @@ async function listNodeKeys(node: Node, blueprint: Blueprint): Promise<{ keys: N
       const key = raw as { id?: unknown; recipient?: unknown; label?: unknown; createdAt?: unknown; pin?: unknown } | null;
       if (!key || typeof key.id !== 'string' || typeof key.recipient !== 'string') return [];
       const pin = key.pin as { hubInstanceId?: unknown; blueprintId?: unknown } | null;
-      const state: KeyPinState = !pin
-        ? 'unpinned'
-        : pin.hubInstanceId === hub && pin.blueprintId === blueprint.id ? 'this' : 'other';
+      let state: KeyPinState = 'other';
+      if (!pin) state = 'unpinned';
+      else if (pin.hubInstanceId === hub && pin.blueprintId === blueprint.id) state = 'this';
       return [{
         id: key.id,
         recipient: key.recipient,
@@ -243,7 +248,7 @@ export async function createBlueprintTargetKey(blueprintId: number, nodeId: numb
   const res = await axios.post(
     keyUrl(target, blueprint.name),
     { label, pin: { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id } },
-    { ...safeAxiosTransport(target.trustedLoopback), headers: headers(target), timeout: KEY_CALL_TIMEOUT_MS, validateStatus: () => true },
+    nodeRequestOptions(target),
   );
   return nodeAnswer(res, 'create the key');
 }
@@ -266,7 +271,7 @@ export async function importBlueprintTargetKey(
   const res = await axios.post(
     keyUrl(target, blueprint.name, '/import'),
     { identity, label },
-    { ...safeAxiosTransport(target.trustedLoopback), headers: headers(target), timeout: KEY_CALL_TIMEOUT_MS, validateStatus: () => true },
+    nodeRequestOptions(target),
   );
   return nodeAnswer(res, 'import the key');
 }
@@ -278,18 +283,13 @@ export async function repinBlueprintTargetKey(blueprintId: number, nodeId: numbe
   const res = await axios.post(
     keyUrl(target, blueprint.name, `/${encodeURIComponent(keyId)}/pin`),
     { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id },
-    { ...safeAxiosTransport(target.trustedLoopback), headers: headers(target), timeout: KEY_CALL_TIMEOUT_MS, validateStatus: () => true },
+    nodeRequestOptions(target),
   );
   return nodeAnswer(res, 're-pin the key');
 }
 
 export async function deleteBlueprintTargetKey(blueprintId: number, nodeId: number, keyId: string): Promise<void> {
   const { blueprint, target } = remoteTarget(blueprintId, nodeId);
-  const res = await axios.delete(keyUrl(target, blueprint.name, `/${encodeURIComponent(keyId)}`), {
-    ...safeAxiosTransport(target.trustedLoopback),
-    headers: headers(target),
-    timeout: KEY_CALL_TIMEOUT_MS,
-    validateStatus: () => true,
-  });
+  const res = await axios.delete(keyUrl(target, blueprint.name, `/${encodeURIComponent(keyId)}`), nodeRequestOptions(target));
   nodeAnswer(res, 'remove the key');
 }

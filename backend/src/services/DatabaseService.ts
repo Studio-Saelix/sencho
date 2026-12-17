@@ -7893,7 +7893,6 @@ stmt.run('gitops_schema_version', '1');
         return this.getNode(id);
     }
 
-    /** Set the trusted-network mark. Only its own audited route calls this. */
     public recordBlueprintKeyNode(blueprintId: number, nodeId: number): void {
         this.db.prepare(
             'INSERT OR IGNORE INTO blueprint_key_nodes (blueprint_id, node_id, recorded_at) VALUES (?, ?, ?)',
@@ -7906,6 +7905,7 @@ stmt.run('gitops_schema_version', '1');
         ).all(blueprintId) as Array<{ node_id: number }>).map((row) => row.node_id);
     }
 
+    /** Set the trusted-network mark. Only its own audited route calls this. */
     public setNodeEnvTrustedNetwork(id: number, trusted: boolean): Node | undefined {
         this.db.prepare('UPDATE nodes SET env_trusted_network = ? WHERE id = ?').run(trusted ? 1 : 0, id);
         return this.getNode(id);
