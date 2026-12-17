@@ -1,0 +1,1661 @@
+# Docs impact map v1
+#
+# Maps each code area to the documentation that describes it, so a change to
+# the code can be checked against the pages, tutorials and screenshots it can
+# make stale.
+#
+# Fields per entry:
+#   id        short, stable, kebab-case name of the code area
+#   paths     globs (repo-relative) for the backend, frontend and other code that
+#             implements the area; test files are excluded through `ignore`
+#   pages     docs/**/*.mdx pages that describe the area
+#   tutorials docs/tutorials/*.mdx walkthroughs that depend on the area
+#   images    globs under docs/images that hold screenshots of the area
+#   catalog   id in docs/feature-catalog.yaml, or null when the catalog has no
+#             matching capability
+#   boundary  true when the area is a security or trust boundary (authentication,
+#             authorization, tokens, secrets, fleet trust, Docker socket access,
+#             upgrade and recovery paths), so a change should always be reviewed
+#             against its pages even when the diff looks small
+#   blog      reserved for related blog posts; empty in v1
+#
+# Matching rules for consumers:
+#   * A changed file matches an entry when it matches any glob in `paths`.
+#     `**` crosses directories, `*` does not cross `/`.
+#   * One file may match several entries (shared files do); flag the union.
+#   * Files matching `ignore` never trigger a flag.
+#   * Several entries list the same page. That is intended: a page can
+#     describe more than one area.
+
+version: 1
+
+ignore:
+  - "**/__tests__/**"
+  - "**/__fixtures__/**"
+  - "**/*.test.ts"
+  - "**/*.test.tsx"
+  - "**/*.spec.ts"
+  - "e2e/**"
+
+entries:
+  # ===== Product shell and reference =====
+  - id: product-overview
+    paths:
+      - frontend/src/components/WhatsNewModal.tsx
+      - frontend/src/components/WhatsNewTrigger.tsx
+      - frontend/src/hooks/useWhatsNewPreference.ts
+      - frontend/src/lib/releaseHighlights.ts
+      - docs/feature-catalog.yaml
+      - docs/docs.json
+      - README.md
+      - frontend/src/context/BuildInfoProvider.tsx
+      - frontend/src/hooks/useBuildInfo.ts
+    pages:
+      - docs/features/overview.mdx
+      - docs/getting-started/introduction.mdx
+    tutorials: []
+    images:
+      - docs/images/introduction/**
+      - docs/images/overview/**
+      - docs/images/readme/**
+      - docs/images/logo/**
+      - docs/images/login.png
+      - docs/images/profile-dropdown.png
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: instance-setup-and-configuration
+    paths:
+      - Dockerfile
+      - docker-compose.yml
+      - docker-entrypoint.sh
+      - .env.example
+      - docker/**
+      - backend/src/healthcheck.ts
+      - backend/src/helpers/constants.ts
+    pages:
+      - docs/getting-started/quickstart.mdx
+      - docs/getting-started/configuration.mdx
+      - docs/operations/self-hosting.mdx
+    tutorials: []
+    images:
+      - docs/images/quickstart/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: app-wiring
+    paths:
+      - backend/src/index.ts
+      - backend/src/app.ts
+      - backend/src/server.ts
+      - backend/src/bootstrap/**
+      - backend/src/middleware/jsonParser.ts
+      - backend/src/middleware/normalizeAcceptEncoding.ts
+    pages:
+      - docs/getting-started/configuration.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: reverse-proxy-and-tls
+    paths:
+      - backend/src/helpers/nativeTls.ts
+      - backend/src/helpers/trustedProxyCidrs.ts
+      - backend/src/helpers/clientIp.ts
+      - backend/src/helpers/forwardedHeaders.ts
+      - backend/src/helpers/primaryUrl.ts
+      - backend/src/middleware/trustedProxyWarning.ts
+      - backend/src/middleware/rateLimiters.ts
+    pages:
+      - docs/operations/self-hosting.mdx
+      - docs/getting-started/configuration.mdx
+    tutorials:
+      - docs/tutorials/run-sencho-behind-a-reverse-proxy.mdx
+    images:
+      - docs/images/tutorials/run-sencho-behind-a-reverse-proxy/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: docker-socket-authority
+    paths:
+      - backend/src/services/DockerEndpointProvider.ts
+      - backend/src/endpointProviderHelper.ts
+      - backend/src/helpers/dockerEndpoint*.ts
+      - backend/src/helpers/endpointProvider*.ts
+      - backend/src/helpers/socketProxyIdentity.ts
+      - backend/src/helpers/composeArgvFence.ts
+      - backend/src/services/socket/**
+      - backend/src/routes/socket.ts
+      - frontend/src/lib/endpointRefusalHandoff.ts
+      - frontend/src/components/stack/DockerEndpointProtectedDialog.tsx
+    pages:
+      - docs/reference/security.mdx
+      - docs/operations/self-hosting.mdx
+      - docs/getting-started/configuration.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: security-architecture
+    paths:
+      - backend/src/services/CryptoService.ts
+      - backend/src/services/SigningSecretService.ts
+      - backend/src/routes/systemMaintenance.ts
+      - backend/src/utils/safeLog.ts
+      - backend/src/middleware/errorHandler.ts
+      - backend/src/helpers/cookies.ts
+      - frontend/src/lib/signingSecretRotation.ts
+    pages:
+      - docs/reference/security.mdx
+      - docs/operations/upgrade.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: settings-and-appearance
+    paths:
+      - backend/src/routes/settings.ts
+      - backend/src/routes/userPreferences.ts
+      - backend/src/helpers/strictSettingNumber.ts
+      - frontend/src/components/settings/**
+      - frontend/src/components/theme/**
+      - frontend/src/components/mobile/MobileSettings.tsx
+      - frontend/src/hooks/use-theme.ts
+      - frontend/src/hooks/use-density.ts
+      - frontend/src/hooks/use-top-nav-*.ts
+      - frontend/src/hooks/use-pane-layout-preference.ts
+      - frontend/src/hooks/use-log-chip-color-mode.ts
+      - frontend/src/hooks/useUserPreferencesSync.ts
+      - frontend/src/lib/preferences/**
+    pages:
+      - docs/reference/settings.mdx
+      - docs/features/appearance.mdx
+    tutorials: []
+    images:
+      - docs/images/settings/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: community-support
+    paths:
+      - backend/src/services/CommunitySupportService.ts
+      - backend/src/routes/communitySupport.ts
+      - backend/src/helpers/communitySupportMilestone.ts
+      - frontend/src/components/community-support/**
+      - frontend/src/context/CommunitySupportContext.tsx
+      - frontend/src/lib/communitySupport.ts
+      - SUPPORT.md
+    pages:
+      - docs/features/community-support.mdx
+      - docs/reference/contact.mdx
+    tutorials: []
+    images: []
+    catalog: priority-support
+    boundary: false
+    blog: []
+
+  - id: api-reference
+    paths:
+      - docs/openapi.yaml
+      - backend/src/middleware/apiTokenScope.ts
+      - backend/src/routes/meta.ts
+      - backend/src/routes/buildInfo.ts
+    pages:
+      - docs/api-reference/overview.mdx
+      - docs/api-reference/security.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: mcp-observation
+    paths:
+      - backend/src/routes/fleetObservation.ts
+      - backend/src/routes/stackObservation.ts
+      - backend/src/services/observation/**
+      - backend/src/services/stackStatusesEvidence.ts
+    pages:
+      - docs/features/mcp.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: install-on-phone
+    paths:
+      - backend/src/helpers/pwaStatic.ts
+      - frontend/src/lib/pwa.ts
+      - frontend/public/**
+      - frontend/index.html
+      - frontend/vite.config.ts
+      - frontend/src/components/MobileTabBar.tsx
+      - frontend/src/components/MobileMoreMenu.tsx
+      - frontend/src/components/EditorLayout/mobile-*.ts
+    pages:
+      - docs/features/install-on-phone.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: false
+    blog: []
+
+  # ===== Compose editor and stacks =====
+  - id: compose-editor
+    paths:
+      - frontend/src/components/EditorLayout/**
+      - frontend/src/components/EditorLayout.tsx
+      - frontend/src/components/StackAnatomyPanel.tsx
+      - frontend/src/components/ComposeDiffPreviewDialog.tsx
+      - frontend/src/components/resolveComposeDiffActionLabel.ts
+      - frontend/src/components/stack/AnatomyResizePane.tsx
+      - frontend/src/components/stack/EnvironmentPanel.tsx
+      - frontend/src/components/stack/MissingExternalNetworks*.tsx
+      - frontend/src/hooks/use-anatomy-layout.ts
+      - frontend/src/hooks/use-compose-diff-preview-enabled.ts
+      - frontend/src/hooks/useStack*.ts
+      - frontend/src/hooks/useBulkStackActions.ts
+      - frontend/src/lib/stackLifecycleApi.ts
+      - frontend/src/lib/stackStatusesFetch.ts
+      - frontend/src/lib/stackOpenError.ts
+      - frontend/src/lib/monaco*.ts*
+      - frontend/src/lib/SafeDiffEditor.tsx
+      - frontend/src/lib/composeInputsRefusal.ts
+      - frontend/src/lib/composeSourceConflict.ts
+      - frontend/src/lib/anatomy*.ts
+      - backend/src/routes/stacks.ts
+      - backend/src/routes/convert.ts
+      - backend/src/services/ComposeService.ts
+      - backend/src/services/DockerController.ts
+      - backend/src/helpers/dockerComposeRunner.ts
+      - backend/src/services/ComposeDiscoveryService.ts
+      - backend/src/services/ComposeInputDiscoveryService.ts
+      - backend/src/services/composeSource/**
+      - backend/src/services/composeIdentity.ts
+      - backend/src/services/composeProjectContext.ts
+      - backend/src/services/DeployedStackDeletionService.ts
+      - backend/src/services/StackOpLockService.ts
+      - backend/src/helpers/compose*.ts
+      - backend/src/helpers/stackComposeLock.ts
+      - backend/src/helpers/stackPattern.ts
+      - backend/src/helpers/envFileResolution.ts
+      - backend/src/helpers/envVarParse.ts
+      - backend/src/helpers/effectiveToDeclaredCompose.ts
+      - backend/src/utils/compose*.ts
+      - backend/src/utils/authoredComposeArgs.ts
+      - backend/src/utils/candidateComposeInvocation.ts
+      - frontend/src/components/stack/SelfStackProtectedDialog.tsx
+      - backend/src/helpers/selfStackGuard.ts
+      - frontend/src/hooks/useStackMenuItems.tsx
+      - frontend/src/lib/authoredLocation.ts
+    pages:
+      - docs/features/editor.mdx
+      - docs/features/stack-management.mdx
+    tutorials: []
+    images:
+      - docs/images/editor/**
+      - docs/images/compose-diff-preview/**
+      - docs/images/stack-management/**
+      - docs/images/stack-view/**
+    catalog: compose-editor
+    boundary: false
+    blog: []
+
+  - id: stack-file-explorer
+    paths:
+      - frontend/src/components/files/**
+      - frontend/src/lib/stackFilesApi.ts
+      - backend/src/services/FileSystemService.ts
+      - backend/src/services/FileRootGateway.ts
+      - backend/src/services/StackFileRootsService.ts
+      - backend/src/services/FileExplorerMetricsService.ts
+      - backend/src/routes/fileExplorerMetrics.ts
+      - backend/src/helpers/manifestFilePaths.ts
+      - backend/src/helpers/privateRootValidator.ts
+      - backend/src/utils/bulkPaths.ts
+      - backend/src/utils/binaryDetect.ts
+      - backend/src/utils/dockerIgnoreMatch.ts
+    pages:
+      - docs/features/stack-file-explorer.mdx
+    tutorials: []
+    images:
+      - docs/images/stack-file-explorer/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: atomic-deployments-and-rollback
+    paths:
+      - frontend/src/components/DeployFeedback*.tsx
+      - frontend/src/components/resources/RollbackGenerationsTab.tsx
+      - frontend/src/components/EditorLayout/operation-phase.ts
+      - frontend/src/components/EditorLayout/failed-gate-recovery.ts
+      - frontend/src/context/DeployFeedbackContext.tsx
+      - frontend/src/hooks/use-deploy-feedback*.ts
+      - backend/src/services/StackUpdateOrchestrator.ts
+      - backend/src/services/StackUpdateRecoveryService.ts
+      - backend/src/services/ServiceUpdateRecoveryService.ts
+      - backend/src/services/RollbackGenerationStore.ts
+      - backend/src/services/rollback*.ts
+      - backend/src/utils/senchoRollbackHold.ts
+      - backend/src/utils/oneShotCompletion.ts
+      - backend/src/types/rollbackGeneration.ts
+      - backend/src/routes/containers.ts
+      - backend/src/services/ContainerLifecycleClassifier.ts
+    pages:
+      - docs/features/atomic-deployments.mdx
+      - docs/features/deploy-progress.mdx
+    tutorials:
+      - docs/tutorials/restore-a-stack-from-its-rollback-point.mdx
+    images:
+      - docs/images/atomic-deployments/**
+      - docs/images/deploy-progress/**
+      - docs/images/deploy-logs/**
+      - docs/images/per-service-lifecycle/**
+      - docs/images/tutorials/restore-a-stack-from-its-rollback-point/**
+    catalog: atomic-deploy-rollback
+    boundary: false
+    blog: []
+
+  - id: health-gated-updates
+    paths:
+      - backend/src/services/HealthGateService.ts
+      - backend/src/services/UpdateGuardService.ts
+      - backend/src/services/updateGuard/**
+      - backend/src/services/health/**
+      - backend/src/services/healthcheck/**
+      - backend/src/helpers/healthcheck*.ts
+      - frontend/src/components/updates/**
+      - frontend/src/components/stack/UpdateReadinessDialog.tsx
+      - frontend/src/components/stack/RollbackReadinessSection.tsx
+      - frontend/src/components/stack/stackReadinessMeta.ts
+      - frontend/src/types/readiness.ts
+      - frontend/src/hooks/useReadinessViewMode.ts
+    pages:
+      - docs/features/health-gated-updates.mdx
+    tutorials: []
+    images:
+      - docs/images/health-gated-updates/**
+    catalog: atomic-deploy-rollback
+    boundary: false
+    blog: []
+
+  - id: compose-doctor
+    paths:
+      - backend/src/services/ComposeDoctorService.ts
+      - backend/src/services/assurance/**
+      - backend/src/services/preflight/**
+      - backend/src/services/effectiveAnatomy.ts
+      - backend/src/services/effectiveServiceModel.ts
+      - backend/src/utils/misconfig-ack-filter.ts
+      - backend/src/utils/preflight-ack-filter.ts
+      - frontend/src/components/StackAnatomyPanel*.tsx
+      - frontend/src/lib/coverageGaps.ts
+      - frontend/src/lib/configurationStatus.ts
+      - frontend/src/lib/preflightNotes.ts
+      - frontend/src/types/effectiveServices.ts
+      - frontend/src/components/stack/PreflightPanel.tsx
+    pages:
+      - docs/features/compose-doctor.mdx
+    tutorials: []
+    images:
+      - docs/images/compose-doctor/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: environment-guardrails
+    paths:
+      - backend/src/services/EnvInventoryService.ts
+      - backend/src/services/EnvironmentCheckService.ts
+      - backend/src/services/preflight/**
+      - backend/src/helpers/unsetEnvClassification.ts
+      - backend/src/helpers/secretClassification.ts
+      - frontend/src/lib/envChecklist.ts
+      - frontend/src/components/stack/EnvironmentPanel.tsx
+      - frontend/src/components/settings/EnvironmentChecks.tsx
+      - frontend/src/components/stack/PreflightPanel.tsx
+    pages:
+      - docs/features/environment-guardrails.mdx
+    tutorials:
+      - docs/tutorials/configure-environment-guardrails.mdx
+    images:
+      - docs/images/environment-guardrails/**
+      - docs/images/tutorials/configure-environment-guardrails/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: compose-networking
+    paths:
+      - backend/src/services/network/**
+      - backend/src/services/publicExposure/**
+      - backend/src/routes/networking.ts
+      - backend/src/routes/publicExposure.ts
+      - backend/src/helpers/portSpec.ts
+      - backend/src/helpers/composePortSpec.ts
+      - frontend/src/components/networking/**
+      - frontend/src/components/NetworkTopologyView.tsx
+      - frontend/src/components/security/ExposureNetworking.tsx
+      - frontend/src/hooks/useNetworkingDismissals.ts
+      - frontend/src/hooks/useExposureIntent.ts
+      - frontend/src/hooks/usePublicExposureAccount.ts
+      - frontend/src/hooks/useTopologyPreferences.ts
+      - frontend/src/lib/networking*.ts
+      - frontend/src/lib/publicExposureApi.ts
+      - frontend/src/lib/detectedExposure.ts
+      - frontend/src/lib/exposureHostnames.ts
+      - frontend/src/lib/proxyRoutes.ts
+      - frontend/src/lib/tunnelExposure.ts
+      - frontend/src/lib/portSpec.ts
+      - frontend/src/lib/cloudflareAccountStatus.ts
+      - frontend/src/types/networking.ts
+      - frontend/src/components/stack/StackNetworkingPanel.tsx
+      - frontend/src/lib/networkExposureSummary.ts
+    pages:
+      - docs/features/compose-networking.mdx
+      - docs/features/networking.mdx
+    tutorials: []
+    images:
+      - docs/images/compose-networking/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: compose-storage
+    paths:
+      - backend/src/services/storage/**
+      - backend/src/helpers/secretVolume.ts
+      - frontend/src/lib/storageSummary.ts
+      - frontend/src/lib/volumeInventory.ts
+      - frontend/src/lib/volumeName.ts
+      - frontend/src/components/stack/StoragePanel.tsx
+    pages:
+      - docs/features/compose-storage.mdx
+    tutorials: []
+    images:
+      - docs/images/compose-storage/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: stack-dossier
+    paths:
+      - frontend/src/lib/dossierMarkdown.ts
+      - frontend/src/lib/fleetDossier.ts
+      - frontend/src/lib/anatomyMarkdown.ts
+      - frontend/src/lib/triage.ts
+      - frontend/src/components/stack/StackDossierPanel.tsx
+    pages:
+      - docs/features/stack-dossier.mdx
+      - docs/features/fleet-dossier.mdx
+    tutorials: []
+    images:
+      - docs/images/stack-dossier/**
+      - docs/images/fleet-dossier/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: stack-activity
+    paths:
+      - backend/src/routes/stackActivity.ts
+      - backend/src/routes/stackActivityMetrics.ts
+      - backend/src/routes/stackMetrics.ts
+      - backend/src/services/StackActivityMetricsService.ts
+      - backend/src/services/StackOpMetricsService.ts
+      - frontend/src/components/stack/StackActivityTimeline.tsx
+    pages:
+      - docs/features/stack-activity.mdx
+    tutorials: []
+    images:
+      - docs/images/stack-activity/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: stack-labels
+    paths:
+      - backend/src/routes/labels.ts
+      - backend/src/routes/nodeLabels.ts
+      - backend/src/services/NodeLabelService.ts
+      - backend/src/helpers/fleetLabel*.ts
+      - frontend/src/components/labels/**
+      - frontend/src/components/LabelPill.tsx
+      - frontend/src/components/label-types.ts
+      - frontend/src/components/stack/ComposeLabelsPanel.tsx
+      - frontend/src/components/sidebar/LabelInlineCreateForm.tsx
+      - frontend/src/lib/label-colors.ts
+      - frontend/src/lib/labelName.ts
+    pages:
+      - docs/features/stack-labels.mdx
+    tutorials: []
+    images:
+      - docs/images/stack-labels/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: sencho-labels
+    paths:
+      - backend/src/helpers/senchoLabels.ts
+      - backend/src/helpers/serviceUrlLabel.ts
+      - backend/src/services/serviceUrlSource.ts
+      - backend/src/services/senchoRouteKey*.ts
+      - frontend/src/lib/senchoLabels.ts
+      - frontend/src/lib/serviceUrl*.ts
+      - frontend/src/lib/composeServiceUrl.ts
+      - frontend/src/lib/senchoContainerFilter.ts
+      - frontend/src/lib/updateServiceNotes.ts
+      - frontend/src/components/EditorLayout/hooks/useServiceUrls.ts
+      - frontend/src/components/stack/LabelBehaviorBadge.tsx
+    pages:
+      - docs/features/sencho-labels.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: docker-label-audit
+    paths:
+      - backend/src/services/LabelInventoryService.ts
+      - backend/src/helpers/labelInventoryRequest.ts
+      - backend/src/helpers/labelValueRedaction.ts
+      - backend/src/helpers/localLabelInventory.ts
+      - frontend/src/components/fleet/ContainerLabelsTab.tsx
+      - frontend/src/lib/labelInventory.ts
+    pages:
+      - docs/features/docker-label-audit.mdx
+    tutorials: []
+    images:
+      - docs/images/docker-label-audit/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: stack-drift
+    paths:
+      - backend/src/services/DriftDetectionService.ts
+      - backend/src/services/DriftLedgerService.ts
+      - backend/src/services/driftDismissals.ts
+      - backend/src/services/driftImageAge.ts
+      - frontend/src/components/stack/Drift*.tsx
+      - frontend/src/components/stack/drift*.ts
+      - frontend/src/lib/docDrift.ts
+      - frontend/src/types/drift.ts
+    pages:
+      - docs/features/stack-drift.mdx
+    tutorials:
+      - docs/tutorials/resolve-stack-drift.mdx
+    images:
+      - docs/images/stack-drift/**
+      - docs/images/tutorials/resolve-stack-drift/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: sidebar-and-search
+    paths:
+      - frontend/src/components/sidebar/**
+      - frontend/src/components/GlobalCommandPalette.tsx
+      - frontend/src/components/TopBar.tsx
+      - frontend/src/lib/navigation/**
+      - frontend/src/lib/router/**
+      - frontend/src/hooks/usePinnedStacks.ts
+      - frontend/src/hooks/useCrossNodeStackSearch.ts
+      - frontend/src/hooks/useSidebarGroupCollapse.ts
+      - frontend/src/hooks/use-sidebar-layout.ts
+      - frontend/src/hooks/useStackKeyboardShortcuts.ts
+    pages:
+      - docs/features/sidebar.mdx
+      - docs/features/global-search.mdx
+      - docs/features/deep-links.mdx
+    tutorials: []
+    images:
+      - docs/images/sidebar/**
+      - docs/images/global-search/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: dashboard
+    paths:
+      - backend/src/routes/dashboard.ts
+      - backend/src/helpers/hostSample.ts
+      - backend/src/helpers/hostUsage*.ts
+      - backend/src/helpers/hostMemory.ts
+      - frontend/src/components/dashboard/**
+      - frontend/src/components/HomeDashboard.tsx
+      - frontend/src/components/mobile/MobileDashboard.tsx
+      - frontend/src/lib/hostUsage.ts
+      - backend/src/routes/metrics.ts
+    pages:
+      - docs/features/dashboard.mdx
+    tutorials: []
+    images:
+      - docs/images/dashboard/**
+      - docs/images/dashboard.png
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: global-observability
+    paths:
+      - backend/src/services/GlobalLogsMetrics.ts
+      - backend/src/services/LogFormatter.ts
+      - backend/src/utils/log-parsing.ts
+      - backend/src/websocket/logs.ts
+      - frontend/src/components/GlobalObservabilityView.tsx
+      - frontend/src/components/LogViewer.tsx
+      - frontend/src/components/StructuredLogViewer.tsx
+      - frontend/src/components/log-rendering/**
+    pages:
+      - docs/features/global-observability.mdx
+    tutorials: []
+    images:
+      - docs/images/global-observability/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: resources
+    paths:
+      - backend/src/services/VolumeBrowserService.ts
+      - backend/src/routes/volumes.ts
+      - backend/src/routes/imageUpdates.ts
+      - backend/src/services/prunePlan.ts
+      - frontend/src/components/ResourcesView.tsx
+      - frontend/src/components/resources/**
+      - frontend/src/components/prune/**
+      - frontend/src/lib/volumeApi.ts
+      - frontend/src/lib/prunePlan.ts
+      - backend/src/routes/systemMaintenance.ts
+    pages:
+      - docs/features/resources.mdx
+    tutorials: []
+    images:
+      - docs/images/resources/**
+      - docs/images/resources.png
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: app-store
+    paths:
+      - backend/src/services/TemplateService.ts
+      - backend/src/routes/templates.ts
+      - frontend/src/components/AppStoreView.tsx
+      - frontend/src/components/appstore/**
+      - frontend/src/components/settings/AppStoreSection.tsx
+    pages:
+      - docs/features/app-store.mdx
+    tutorials: []
+    images:
+      - docs/images/app-store/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: host-console
+    paths:
+      - backend/src/services/HostTerminalService.ts
+      - backend/src/websocket/hostConsole.ts
+      - backend/src/routes/console.ts
+      - backend/src/helpers/consoleSession.ts
+      - frontend/src/components/HostConsole.tsx
+      - frontend/src/components/Terminal.tsx
+      - frontend/src/components/BashExecModal.tsx
+      - frontend/src/lib/terminal*.ts
+      - frontend/src/lib/xtermLoader.ts
+      - frontend/src/lib/routing/hostConsoleCapability.ts
+    pages:
+      - docs/features/host-console.mdx
+    tutorials: []
+    images:
+      - docs/images/host-console/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  # ===== Automation and policies =====
+  - id: auto-update
+    paths:
+      - backend/src/services/automaticStackUpdate.ts
+      - backend/src/services/AutoUpdateRemoteCoordinator.ts
+      - backend/src/services/ImageUpdate*.ts
+      - backend/src/services/imageUpdate*.ts
+      - backend/src/services/RemoteImageUpdateService.ts
+      - backend/src/services/remoteImageUpdate*.ts
+      - backend/src/services/UpdatePreviewService.ts
+      - backend/src/services/updatePolicy.ts
+      - backend/src/services/updateDetectionDirectives.ts
+      - backend/src/services/candidateImage.ts
+      - backend/src/routes/checkedAutoUpdate.ts
+      - backend/src/proxy/imageUpdateVerificationProxy.ts
+      - backend/src/helpers/autoUpdateDigestGate.ts
+      - backend/src/helpers/fleetUpdateCache.ts
+      - backend/src/utils/image-ref.ts
+      - frontend/src/components/AutoUpdateReadinessView.tsx
+      - frontend/src/components/ImageSourceMenu.tsx
+      - frontend/src/components/DigestRebuildHint.tsx
+      - frontend/src/hooks/useImageUpdates.ts
+      - frontend/src/hooks/useServiceUpdateStatus.ts
+      - frontend/src/lib/stackUpdate.ts
+      - frontend/src/lib/serviceUpdate.ts
+      - frontend/src/lib/update*.ts
+      - frontend/src/lib/fetchUpdatePreview.ts
+      - frontend/src/lib/imageLinks.ts
+      - frontend/src/types/imageUpdates.ts
+      - backend/src/helpers/digestPinTempDir.ts
+      - backend/src/services/ImageOperationService.ts
+      - backend/src/services/imageReferenceKind.ts
+    pages:
+      - docs/features/auto-update-policies.mdx
+    tutorials:
+      - docs/tutorials/configure-auto-update-policies.mdx
+    images:
+      - docs/images/auto-update/**
+      - docs/images/troubleshooting/**
+      - docs/images/tutorials/configure-auto-update-policies/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: auto-heal
+    paths:
+      - backend/src/services/AutoHealService.ts
+      - backend/src/routes/autoHeal.ts
+    pages:
+      - docs/features/auto-heal-policies.mdx
+    tutorials:
+      - docs/tutorials/configure-auto-heal-policies.mdx
+    images:
+      - docs/images/auto-heal-policies/**
+      - docs/images/tutorials/configure-auto-heal-policies/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: scheduled-operations
+    paths:
+      - backend/src/services/SchedulerService.ts
+      - backend/src/services/scheduledActionRegistry.ts
+      - backend/src/routes/scheduledTasks.ts
+      - frontend/src/components/ScheduledOperationsView.tsx
+      - frontend/src/components/ScheduleSimplePanel.tsx
+      - frontend/src/components/mobile/MobileSchedules.tsx
+      - frontend/src/lib/scheduledActions.ts
+      - frontend/src/lib/scheduling.ts
+      - frontend/src/types/scheduling.ts
+    pages:
+      - docs/features/scheduled-operations.mdx
+    tutorials:
+      - docs/tutorials/schedule-an-operation.mdx
+    images:
+      - docs/images/scheduled-operations/**
+      - docs/images/tutorials/schedule-an-operation/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: alerts-and-notifications
+    paths:
+      - backend/src/services/NotificationService.ts
+      - backend/src/services/MonitorService.ts
+      - backend/src/routes/alerts.ts
+      - backend/src/routes/notifications.ts
+      - backend/src/websocket/notifications.ts
+      - backend/src/helpers/notification*.ts
+      - backend/src/utils/notificationMessage.ts
+      - frontend/src/components/NotificationPanel.tsx
+      - frontend/src/components/StackAlertSheet.tsx
+      - frontend/src/components/mute/**
+      - frontend/src/components/settings/ContainerAlertsSection.tsx
+      - frontend/src/components/settings/HostAlertsSection.tsx
+      - frontend/src/components/settings/Notifications*.tsx
+      - frontend/src/hooks/useMute*.ts
+      - frontend/src/lib/alertDestination.ts
+      - frontend/src/lib/appriseEndpoint.ts
+      - frontend/src/lib/notification*.ts
+      - frontend/src/lib/muteRules.ts
+    pages:
+      - docs/features/alerts-notifications.mdx
+    tutorials: []
+    images:
+      - docs/images/alerts-notifications/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: deploy-webhooks
+    paths:
+      - backend/src/services/WebhookService.ts
+      - backend/src/routes/webhooks.ts
+    pages:
+      - docs/features/webhooks.mdx
+    tutorials:
+      - docs/tutorials/set-up-a-webhook.mdx
+    images:
+      - docs/images/webhooks/**
+      - docs/images/tutorials/set-up-a-webhook/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: deploy-enforcement
+    paths:
+      - backend/src/services/PolicyEnforcement.ts
+      - backend/src/services/policy-packs.ts
+      - backend/src/helpers/policyGate.ts
+      - backend/src/services/securityEvidencePolicy.ts
+      - backend/src/services/allowedPolicyEvidence.ts
+      - backend/src/utils/policy-risk.ts
+      - frontend/src/components/security/ScanPolicyManager.tsx
+      - frontend/src/components/security/EvidencePolicyPanel.tsx
+      - frontend/src/lib/policyReasons.ts
+      - frontend/src/components/stack/PolicyBlockDialog.tsx
+      - frontend/src/components/stack/policyBlockEvidence.ts
+      - frontend/src/components/stack/PreDeployScanDialog.tsx
+    pages:
+      - docs/features/deploy-enforcement.mdx
+    tutorials:
+      - docs/tutorials/set-up-deploy-enforcement.mdx
+    images:
+      - docs/images/deploy-enforcement/**
+      - docs/images/tutorials/set-up-deploy-enforcement/**
+    catalog: deploy-enforcement
+    boundary: true
+    blog: []
+
+  # ===== Security scanning =====
+  - id: vulnerability-scanning
+    paths:
+      - backend/src/services/TrivyService.ts
+      - backend/src/services/TrivyInstaller.ts
+      - backend/src/services/SarifExporter.ts
+      - backend/src/services/OpenVexExporter.ts
+      - backend/src/services/CveIntelService.ts
+      - backend/src/services/securityImageRemediation.ts
+      - backend/src/utils/severity.ts
+      - frontend/src/components/VulnerabilityScanSheet*.ts*
+      - frontend/src/components/ScanComparisonSheet.tsx
+      - frontend/src/components/security/ScannerSetupTab.tsx
+      - frontend/src/components/security/ScanNodeLauncher.tsx
+      - frontend/src/components/security/TrivyManager.tsx
+      - frontend/src/components/security/ImagesTab.tsx
+      - frontend/src/components/security/imagesTargeting.ts
+      - frontend/src/hooks/useImageScan.ts
+      - frontend/src/hooks/useNodeScan.ts
+      - frontend/src/hooks/useTrivyStatus.ts
+      - frontend/src/lib/scanCoverage.ts
+      - frontend/src/lib/vulnScanAnswer.ts
+      - frontend/src/lib/cveUrl.ts
+      - frontend/src/lib/severityStyles.ts
+      - trivy.yaml
+      - frontend/src/components/stack/ScanStatusBanner.tsx
+      - frontend/src/components/stack/PreDeployScanDialog.tsx
+    pages:
+      - docs/features/vulnerability-scanning.mdx
+      - docs/operations/trivy-setup.mdx
+    tutorials: []
+    images:
+      - docs/images/vulnerability-scanning/**
+    catalog: scan-on-demand
+    boundary: false
+    blog: []
+
+  - id: cve-suppressions
+    paths:
+      - backend/src/services/findingDismissals/**
+      - backend/src/routes/findingDismissals.ts
+      - backend/src/services/securityPostureDismissals.ts
+      - backend/src/utils/suppression-filter.ts
+      - backend/src/services/SuppressionRetractionRetryService.ts
+      - frontend/src/hooks/useFindingDismissal.ts
+      - frontend/src/hooks/useNodeDismissals.ts
+      - frontend/src/hooks/useStackDismiss.ts
+      - frontend/src/lib/findingDismissals.ts
+      - frontend/src/lib/securityDismissals.ts
+      - frontend/src/types/findingDismissal.ts
+      - frontend/src/components/ui/dismissed-*.tsx
+      - backend/src/helpers/dismissalMode.ts
+    pages:
+      - docs/features/cve-suppressions.mdx
+    tutorials: []
+    images:
+      - docs/images/cve-suppressions/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: security-overview
+    paths:
+      - backend/src/routes/security.ts
+      - backend/src/services/securityOverview.ts
+      - backend/src/services/securityPosture.ts
+      - backend/src/services/securityEvidence.ts
+      - backend/src/services/securityExposure*.ts
+      - frontend/src/components/SecurityView.tsx
+      - frontend/src/components/security/**
+      - frontend/src/types/security.ts
+    pages:
+      - docs/features/security.mdx
+    tutorials: []
+    images:
+      - docs/images/security/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: published-image-verification
+    paths:
+      - security/vex/**
+      - .github/workflows/docker-publish.yml
+      - .github/workflows/security-scan.yml
+      - .github/workflows/release-please.yml
+      - release-please-config.json
+      - backend/src/services/assurance/**
+    pages:
+      - docs/operations/verifying-images.mdx
+    tutorials: []
+    images: []
+    catalog: hardened-build
+    boundary: true
+    blog: []
+
+  # ===== Registries and secrets =====
+  - id: private-registries
+    paths:
+      - backend/src/services/RegistryService.ts
+      - backend/src/services/registry-api.ts
+      - backend/src/services/registryReferenceDiscovery.ts
+      - backend/src/services/RegistryDelivery*.ts
+      - backend/src/routes/registries.ts
+      - backend/src/routes/registryDelivery.ts
+      - backend/src/middleware/registryDelivery.ts
+      - backend/src/helpers/registry*.ts
+      - backend/src/helpers/allowedImageRef.ts
+      - backend/src/helpers/dockerAuthTempDir.ts
+      - backend/src/types/registryDeliveryEvidence.ts
+      - frontend/src/components/RegistriesSection.tsx
+      - backend/src/utils/outboundTarget.ts
+    pages:
+      - docs/features/private-registries.mdx
+    tutorials:
+      - docs/tutorials/use-private-registry-images-across-the-fleet.mdx
+    images:
+      - docs/images/private-registries/**
+      - docs/images/tutorials/use-private-registry-images-across-the-fleet/**
+    catalog: docker-hub-ghcr-custom
+    boundary: true
+    blog: []
+
+  - id: fleet-secrets
+    paths:
+      - backend/src/services/SecretsService.ts
+      - backend/src/services/sealedSecrets/**
+      - backend/src/routes/secrets.ts
+      - backend/src/routes/sealedSecrets.ts
+      - backend/src/helpers/sealedSecretSeal.ts
+      - backend/src/helpers/registryEnvelopeSeal.ts
+      - frontend/src/components/nodes/SealingKeySheet.tsx
+      - frontend/src/hooks/useNodeSealingKey.ts
+      - frontend/src/lib/secretsApi.ts
+      - frontend/src/lib/sealingKeyStatus.ts
+    pages:
+      - docs/features/fleet-secrets.mdx
+    tutorials:
+      - docs/tutorials/set-up-fleet-secrets.mdx
+    images:
+      - docs/images/fleet-secrets/**
+      - docs/images/tutorials/set-up-fleet-secrets/**
+    catalog: fleet-secrets
+    boundary: true
+    blog: []
+
+  # ===== Git, GitOps and Blueprints =====
+  - id: git-sources
+    paths:
+      - backend/src/services/GitSourceService.ts
+      - backend/src/services/GitProjectManifestService.ts
+      - backend/src/services/GitChangePlanService.ts
+      - backend/src/routes/gitSources.ts
+      - backend/src/utils/gitSourceHttp.ts
+      - backend/src/utils/gitComposeFiles.ts
+      - backend/src/helpers/gitSourceSelection.ts
+      - backend/src/types/gitChangePlan.ts
+      - backend/src/types/gitProjectManifest.ts
+      - backend/src/types/gitSourceErrorCode.ts
+      - backend/src/services/gitops/SourceController.ts
+      - backend/src/services/gitops/sourceConfirmation.ts
+      - frontend/src/components/stack/Git*.tsx
+      - frontend/src/components/stack/GitSource*.tsx
+      - frontend/src/lib/gitRepoUrl.ts
+      - frontend/src/lib/gitSourceControllerAction.ts
+      - backend/src/services/preparedSourceStore.ts
+    pages:
+      - docs/features/git-sources.mdx
+    tutorials:
+      - docs/tutorials/connect-a-git-source.mdx
+    images:
+      - docs/images/git-sources/**
+      - docs/images/tutorials/connect-a-git-source/**
+    catalog: git-pull-preview
+    boundary: false
+    blog: []
+
+  - id: git-authentication
+    paths:
+      - backend/src/services/git/**
+      - docs/git-transport-support.yaml
+      - docs/git-transport-attestations.yaml
+    pages:
+      - docs/features/git-authentication.mdx
+      - docs/features/git-transport-support.mdx
+    tutorials: []
+    images:
+      - docs/images/git-authentication/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: git-webhooks
+    paths:
+      - backend/src/routes/gitProviderHooks.ts
+      - backend/src/services/gitops/providerWebhooks/**
+      - frontend/src/components/stack/GitProviderHooksCard.tsx
+    pages:
+      - docs/features/git-webhooks.mdx
+    tutorials:
+      - docs/tutorials/deploy-on-push-from-github-or-gitlab.mdx
+    images:
+      - docs/images/git-webhooks/**
+      - docs/images/tutorials/deploy-on-push-from-github-or-gitlab/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: git-secrets
+    paths:
+      - backend/src/services/gitops/sops/**
+      - frontend/src/components/stack/GitSourceSecretsSection.tsx
+      - backend/src/helpers/decryptedComposeOutput.ts
+    pages:
+      - docs/features/git-secrets.mdx
+    tutorials:
+      - docs/tutorials/keep-secrets-in-git-with-sops.mdx
+    images:
+      - docs/images/git-secrets/**
+      - docs/images/tutorials/keep-secrets-in-git-with-sops/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: gitops-core
+    paths:
+      - backend/src/services/gitops/**
+      - backend/src/routes/gitopsApplications.ts
+      - backend/src/routes/gitopsMetrics.ts
+      - backend/src/services/GitOpsMetricsService.ts
+      - backend/src/helpers/gitops*.ts
+      - frontend/src/components/gitops/**
+      - frontend/src/components/settings/GitOpsSection.tsx
+      - frontend/src/components/settings/GitPollingControl.tsx
+      - frontend/src/lib/gitops*.ts
+      - frontend/src/types/gitops.ts
+    pages:
+      - docs/features/gitops-overview.mdx
+    tutorials: []
+    images:
+      - docs/images/gitops-overview/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: gitops-drift-model
+    paths:
+      - backend/src/services/gitops/derive.ts
+      - backend/src/services/gitops/transitions.ts
+      - backend/src/services/gitops/types.ts
+      - backend/src/services/gitops/history.ts
+      - backend/src/services/gitops/fingerprint.ts
+      - frontend/src/types/gitops.ts
+      - frontend/src/lib/gitopsState.ts
+      - frontend/src/lib/gitopsStatus.ts
+      - frontend/src/components/gitops/GitOpsDriftRow.tsx
+      - frontend/src/components/gitops/GitOpsStateCard.tsx
+      - frontend/src/components/gitops/GitOpsStatus.tsx
+    pages:
+      - docs/features/gitops-drift-model.mdx
+    tutorials: []
+    images:
+      - docs/images/gitops-drift-model/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: gitops-portfolio
+    paths:
+      - backend/src/services/gitops/portfolio*.ts
+      - backend/src/services/gitops/attention.ts
+      - backend/src/services/gitops/outcomes.ts
+      - frontend/src/components/gitops/portfolio/**
+      - frontend/src/components/mobile/MobileGitOps.tsx
+      - frontend/src/lib/gitopsPortfolio.ts
+      - frontend/src/types/gitopsPortfolio.ts
+    pages:
+      - docs/features/gitops-portfolio.mdx
+    tutorials:
+      - docs/tutorials/work-the-gitops-portfolio.mdx
+    images:
+      - docs/images/gitops-portfolio/**
+      - docs/images/tutorials/work-the-gitops-portfolio/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: blueprints
+    paths:
+      - backend/src/services/BlueprintService.ts
+      - backend/src/services/BlueprintReconciler.ts
+      - backend/src/services/BlueprintAnalyzer.ts
+      - backend/src/services/blueprintApproval.ts
+      - backend/src/services/blueprintPreviewProjection.ts
+      - backend/src/routes/blueprints.ts
+      - backend/src/helpers/blueprintMarker.ts
+      - backend/src/services/gitops/blueprint*.ts
+      - backend/src/services/gitops/binding.ts
+      - backend/src/services/gitops/placementPolicy.ts
+      - backend/src/services/gitops/automaticPlacement.ts
+      - backend/src/services/gitops/nodePlacementProducers.ts
+      - frontend/src/components/blueprints/**
+      - frontend/src/lib/blueprint*.ts
+    pages:
+      - docs/features/blueprint-model.mdx
+    tutorials:
+      - docs/tutorials/create-and-approve-a-blueprint.mdx
+    images:
+      - docs/images/blueprint-model/**
+      - docs/images/tutorials/create-and-approve-a-blueprint/**
+    catalog: blueprint-reconcile
+    boundary: false
+    blog: []
+
+  - id: git-managed-blueprints
+    paths:
+      - backend/src/services/gitops/gitManaged*.ts
+      - backend/src/services/gitops/healthPolicy.ts
+      - backend/src/services/gitops/healthRolloutExecutor.ts
+      - backend/src/services/gitops/rolloutRecovery.ts
+      - backend/src/services/gitops/boundedPostAccept.ts
+      - frontend/src/components/gitops/GitOpsRolloutControls.tsx
+    pages:
+      - docs/features/git-managed-blueprints.mdx
+      - docs/features/health-rollout-policy.mdx
+    tutorials:
+      - docs/tutorials/roll-out-a-git-managed-blueprint.mdx
+    images:
+      - docs/images/git-managed-blueprints/**
+      - docs/images/tutorials/roll-out-a-git-managed-blueprint/**
+    catalog: blueprint-reconcile
+    boundary: false
+    blog: []
+
+  # ===== Fleet and nodes =====
+  - id: fleet-view
+    paths:
+      - backend/src/routes/fleet.ts
+      - backend/src/services/SelfUpdateService.ts
+      - backend/src/services/FleetUpdateTrackerService.ts
+      - backend/src/services/hubPostUpdateVerification.ts
+      - backend/src/helpers/selfUpdate*.ts
+      - backend/src/helpers/fleet*.ts
+      - backend/src/helpers/localFleet*.ts
+      - frontend/src/components/FleetView.tsx
+      - frontend/src/components/FleetView/**
+      - frontend/src/components/fleet/**
+      - frontend/src/components/mobile/MobileFleet.tsx
+      - frontend/src/hooks/use-fleet-tab-layout.ts
+      - frontend/src/lib/fleet*.ts
+      - frontend/src/lib/nodeDiagnostics.ts
+      - frontend/src/lib/dependency-map-layout.ts
+      - backend/src/routes/dependencyMap.ts
+      - backend/src/services/DependencyGraphService.ts
+      - backend/src/helpers/postUpdatePrune.ts
+      - backend/src/helpers/excludeSelfContainers.ts
+      - backend/src/helpers/managedImageAttribution.ts
+      - backend/src/helpers/handoffFile.ts
+    pages:
+      - docs/features/fleet-view.mdx
+      - docs/features/remote-updates.mdx
+    tutorials: []
+    images:
+      - docs/images/fleet-view/**
+    catalog: multi-node-fleet
+    boundary: false
+    blog: []
+
+  - id: fleet-actions
+    paths:
+      - backend/src/routes/fleetActions.ts
+      - backend/src/helpers/fleetPrune.ts
+      - backend/src/helpers/fleetLabel*.ts
+      - backend/src/helpers/bulkActionLocks.ts
+      - backend/src/helpers/fleetEstimate.ts
+      - frontend/src/components/fleet/FleetActions/**
+      - backend/src/routes/systemMaintenance.ts
+    pages:
+      - docs/features/fleet-actions.mdx
+    tutorials: []
+    images:
+      - docs/images/fleet-actions/**
+    catalog: fleet-actions-bulk
+    boundary: false
+    blog: []
+
+  - id: fleet-sync
+    paths:
+      - backend/src/services/FleetSyncService.ts
+      - backend/src/services/FleetSyncRetryService.ts
+      - backend/src/services/fleetSyncConstants.ts
+      - backend/src/middleware/fleetSyncGuards.ts
+      - frontend/src/hooks/useFleetSyncStatus.ts
+      - frontend/src/lib/fleetSyncApi.ts
+    pages:
+      - docs/features/fleet-sync.mdx
+    tutorials: []
+    images:
+      - docs/images/fleet-sync/**
+    catalog: fleet-sync-baseline
+    boundary: false
+    blog: []
+
+  - id: fleet-federation
+    paths:
+      - frontend/src/components/fleet/FederationTab.tsx
+      - frontend/src/components/FleetView/NodeCordonModal.tsx
+      - frontend/src/components/blueprints/NodeLabelPicker.tsx
+      - frontend/src/components/blueprints/EvictionDialog.tsx
+    pages:
+      - docs/features/fleet-federation.mdx
+    tutorials:
+      - docs/tutorials/set-up-fleet-federation.mdx
+    images:
+      - docs/images/fleet-federation/**
+      - docs/images/tutorials/set-up-fleet-federation/**
+    catalog: null
+    boundary: false
+    blog: []
+
+  - id: fleet-backups
+    paths:
+      - backend/src/services/CloudBackupService.ts
+      - backend/src/services/cloudBackupArchive.ts
+      - backend/src/routes/cloudBackup.ts
+      - backend/src/helpers/applyFleetSnapshotFiles.ts
+      - backend/src/helpers/snapshotFileDecrypt.ts
+      - backend/src/utils/snapshot-capture.ts
+      - backend/src/cli/backupData.ts
+      - frontend/src/components/FleetSnapshots.tsx
+      - frontend/src/components/settings/CloudBackupSection.tsx
+    pages:
+      - docs/features/fleet-backups.mdx
+      - docs/operations/backup.mdx
+    tutorials:
+      - docs/tutorials/configure-snapshot-vault-backups.mdx
+    images:
+      - docs/images/fleet-backups/**
+      - docs/images/cloud-backup/**
+    catalog: snapshot-vault
+    boundary: true
+    blog: []
+
+  - id: volume-recovery-points
+    paths:
+      - backend/src/services/recovery/**
+      - backend/src/routes/recovery.ts
+      - backend/src/services/recoveryHeldImages.ts
+      - backend/src/services/recoveryServicesJson.ts
+      - backend/src/helpers/recovery*.ts
+      - backend/src/helpers/dataRestoreFenceError.ts
+      - backend/src/services/DeployedStackDeletionService.ts
+      - frontend/src/components/EditorLayout/Recovery*.tsx
+      - frontend/src/components/EditorLayout/recovery-format.ts
+      - frontend/src/components/settings/RecoverySection.tsx
+      - trivy-recovery-helper.yaml
+      - backend/src/helpers/linkSpellings.ts
+    pages:
+      - docs/operations/volume-recovery-points.mdx
+    tutorials: []
+    images: []
+    catalog: manual-snapshots
+    boundary: true
+    blog: []
+
+  - id: instance-recovery
+    paths:
+      - backend/src/cli/**
+      - backend/src/services/DiagnosticsService.ts
+      - backend/src/routes/diagnostics.ts
+      - backend/src/routes/readiness.ts
+      - backend/src/services/readiness/**
+    pages:
+      - docs/operations/recovery.mdx
+      - docs/operations/emergency-cli.mdx
+      - docs/operations/troubleshooting.mdx
+    tutorials: []
+    images:
+      - docs/images/troubleshooting/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: upgrade-and-data-migration
+    paths:
+      - backend/src/services/DatabaseService.ts
+      - backend/src/services/LicenseService.ts
+      - backend/src/services/HardenedEntitlementService.ts
+      - backend/src/routes/imageChannel.ts
+      - backend/src/helpers/imageChannel.ts
+      - backend/src/services/selfDevBuildDetect.ts
+      - backend/src/services/SelfIdentityService.ts
+      - backend/src/utils/version-check.ts
+      - backend/src/utils/targetVersion.ts
+    pages:
+      - docs/operations/upgrade.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: true
+    blog: []
+
+  # ===== Nodes and fleet trust =====
+  - id: node-compatibility-and-proxy
+    paths:
+      - backend/src/proxy/**
+      - backend/src/services/CapabilityRegistry.ts
+      - backend/src/helpers/remote*.ts
+      - backend/src/helpers/proxyExemptPaths.ts
+      - backend/src/helpers/nodeCredential.ts
+      - backend/src/helpers/nodeProxyJson.ts
+      - backend/src/helpers/hubBackgroundRoutes.ts
+      - backend/src/helpers/cacheInvalidation.ts
+      - backend/src/middleware/hubOnlyGuard.ts
+      - backend/src/middleware/hubBackgroundCall.ts
+      - backend/src/utils/remoteTarget.ts
+      - backend/src/websocket/remoteForwarder.ts
+      - backend/src/websocket/upgradeHandler.ts
+      - frontend/src/components/CapabilityGate.tsx
+      - frontend/src/components/HubOnlyGate.tsx
+      - frontend/src/lib/capabilities.ts
+      - frontend/src/lib/remoteReadFailure.ts
+      - frontend/src/lib/routing/reachability.ts
+    pages:
+      - docs/features/node-compatibility.mdx
+      - docs/features/multi-node.mdx
+    tutorials: []
+    images:
+      - docs/images/node-compatibility/**
+    catalog: multi-node-fleet
+    boundary: true
+    blog: []
+
+  - id: multi-node
+    paths:
+      - backend/src/routes/nodes.ts
+      - backend/src/services/NodeRegistry.ts
+      - backend/src/middleware/nodeContext.ts
+      - backend/src/helpers/resolveNodeId.ts
+      - backend/src/helpers/publicNode.ts
+      - backend/src/utils/wsUrl.ts
+      - backend/src/utils/wsHeartbeat.ts
+      - backend/src/websocket/generic.ts
+      - backend/src/websocket/reject.ts
+      - frontend/src/components/NodeManager.tsx
+      - frontend/src/components/NodeSwitcher.tsx
+      - frontend/src/components/nodes/NodeReadinessBadge.tsx
+      - frontend/src/components/nodes/useNodeActions.tsx
+      - frontend/src/context/NodeContext.tsx
+      - frontend/src/lib/nodesApi.ts
+      - frontend/src/lib/nodeSlug.ts
+      - frontend/src/lib/canManageNode.ts
+    pages:
+      - docs/features/multi-node.mdx
+    tutorials:
+      - docs/tutorials/enroll-a-remote-node.mdx
+    images:
+      - docs/images/multi-node/**
+      - docs/images/tutorials/enroll-a-remote-node/**
+    catalog: multi-node-fleet
+    boundary: true
+    blog: []
+
+  - id: pilot-agent
+    paths:
+      - backend/src/pilot/**
+      - backend/src/websocket/pilotTunnel.ts
+      - backend/src/services/PilotTunnel*.ts
+      - backend/src/services/PilotCredentialState.ts
+      - backend/src/services/PilotEnrollmentAttempts.ts
+      - backend/src/services/PilotMigrationService.ts
+      - backend/src/services/PilotMetrics.ts
+      - backend/src/services/pilotBridgeAuth.ts
+      - backend/src/routes/pilotReadiness.ts
+      - backend/src/helpers/pilotEnrollment*.ts
+      - backend/src/helpers/pilotSecretFingerprint.ts
+      - frontend/src/components/FleetView/Pilot*.tsx
+      - frontend/src/components/FleetView/pilotAttention.ts
+    pages:
+      - docs/features/pilot-agent.mdx
+    tutorials:
+      - docs/tutorials/serve-sencho-over-https-and-enroll-a-pilot-agent.mdx
+    images:
+      - docs/images/pilot-agent/**
+      - docs/images/tutorials/serve-sencho-over-https-and-enroll-a-pilot-agent/**
+    catalog: multi-node-fleet
+    boundary: true
+    blog: []
+
+  - id: node-bootstrap
+    paths:
+      - backend/src/services/nodeBootstrap/**
+      - backend/src/routes/nodeBootstrap.ts
+      - frontend/src/components/nodes/bootstrap/**
+    pages:
+      - docs/features/node-bootstrap.mdx
+    tutorials: []
+    images:
+      - docs/images/node-bootstrap/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: operator-trust
+    paths:
+      - backend/src/services/operatorAssertion/**
+      - backend/src/routes/operatorTrust.ts
+      - backend/src/helpers/operatorSessionRoutes.ts
+      - backend/src/helpers/operatorPinBlock.ts
+      - backend/src/cli/operatorKey*.ts
+      - backend/src/services/apiTokenNodeAdministration.ts
+      - frontend/src/lib/operatorTrust.ts
+      - frontend/src/lib/operatorKeyRetirement.ts
+      - frontend/src/hooks/useOperatorTrust.ts
+      - frontend/src/hooks/useRetiredKeyStates.ts
+      - frontend/src/components/FleetView/OperatorTrustIndicator.tsx
+    pages:
+      - docs/operations/operator-administration.mdx
+      - docs/operations/upgrade.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: sencho-mesh
+    paths:
+      - backend/src/mesh/**
+      - backend/src/services/Mesh*.ts
+      - backend/src/routes/mesh.ts
+      - backend/src/websocket/meshProxyTunnel.ts
+      - frontend/src/components/fleet/Mesh*.tsx
+      - frontend/src/components/fleet/mesh*.ts
+      - frontend/src/lib/mesh-topology-layout.ts
+      - frontend/src/types/mesh.ts
+    pages:
+      - docs/features/sencho-mesh.mdx
+    tutorials: []
+    images:
+      - docs/images/sencho-mesh/**
+    catalog: mesh-routing
+    boundary: true
+    blog: []
+
+  # ===== Identity and access =====
+  - id: authentication
+    paths:
+      - backend/src/routes/auth.ts
+      - backend/src/routes/authMode.ts
+      - backend/src/routes/users.ts
+      - backend/src/middleware/auth.ts
+      - backend/src/middleware/authGate.ts
+      - backend/src/helpers/authenticationMode.ts
+      - backend/src/helpers/validateUsername.ts
+      - frontend/src/components/Login.tsx
+      - frontend/src/components/Setup.tsx
+      - frontend/src/components/auth/**
+      - frontend/src/context/AuthContext.tsx
+      - frontend/src/components/UserProfileDropdown.tsx
+      - backend/src/middleware/jsonParser.ts
+    pages:
+      - docs/reference/security.mdx
+    tutorials: []
+    images: []
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: sso
+    paths:
+      - backend/src/services/SSOService.ts
+      - backend/src/routes/sso.ts
+      - backend/src/routes/ssoConfig.ts
+      - backend/src/cli/disableSso.ts
+      - frontend/src/components/SSOSection.tsx
+      - frontend/src/lib/oidcAutoRedirect.ts
+    pages:
+      - docs/features/sso.mdx
+      - docs/getting-started/sso-quickstart.mdx
+    tutorials:
+      - docs/tutorials/set-up-sso.mdx
+    images:
+      - docs/images/sso/**
+      - docs/images/tutorials/set-up-sso/**
+    catalog: custom-oidc-ssenders
+    boundary: true
+    blog: []
+
+  - id: two-factor-authentication
+    paths:
+      - backend/src/services/MfaService.ts
+      - backend/src/routes/mfa.ts
+      - backend/src/cli/resetMfa.ts
+      - frontend/src/components/mfa/**
+      - frontend/src/components/MfaChallenge.tsx
+      - frontend/src/lib/mfa.ts
+    pages:
+      - docs/features/two-factor-authentication.mdx
+      - docs/operations/two-factor-admin.mdx
+    tutorials: []
+    images:
+      - docs/images/two-factor-auth/**
+    catalog: null
+    boundary: true
+    blog: []
+
+  - id: rbac
+    paths:
+      - backend/src/middleware/permissions.ts
+      - backend/src/routes/permissions.ts
+      - backend/src/helpers/stackRouteAuth.ts
+      - backend/src/helpers/remoteRouteAuth.ts
+      - backend/src/types/express.ts
+      - frontend/src/lib/resolveCan.ts
+      - frontend/src/components/security/SecurityReasonActions.tsx
+    pages:
+      - docs/features/rbac.mdx
+    tutorials:
+      - docs/tutorials/grant-scoped-stack-access.mdx
+    images:
+      - docs/images/rbac/**
+      - docs/images/tutorials/grant-scoped-stack-access/**
+    catalog: rbac-five-role
+    boundary: true
+    blog: []
+
+  - id: api-tokens
+    paths:
+      - backend/src/routes/apiTokens.ts
+      - backend/src/utils/apiTokenAuth.ts
+      - backend/src/utils/apiTokenFormat.ts
+      - backend/src/middleware/apiTokenScope.ts
+      - frontend/src/components/ApiTokensSection.tsx
+    pages:
+      - docs/features/api-tokens.mdx
+      - docs/features/node-compatibility.mdx
+      - docs/features/rbac.mdx
+    tutorials: []
+    images:
+      - docs/images/api-tokens/**
+    catalog: api-tokens
+    boundary: true
+    blog: []
+
+  - id: audit-log
+    paths:
+      - backend/src/routes/auditLog.ts
+      - backend/src/services/AuditAnomalyService.ts
+      - backend/src/helpers/auditActor.ts
+      - frontend/src/components/AuditLogView.tsx
+    pages:
+      - docs/features/audit-log.mdx
+    tutorials: []
+    images:
+      - docs/images/audit-log/**
+    catalog: audit-log-14day
+    boundary: true
+    blog: []
+
+  - id: licensing
+    paths:
+      - backend/src/services/LicenseService.ts
+      - backend/src/services/license-*.ts
+      - backend/src/services/HardenedEntitlementService.ts
+      - backend/src/services/hardenedEntitlementTypes.ts
+      - backend/src/routes/license.ts
+      - backend/src/middleware/tierGates.ts
+      - frontend/src/context/LicenseContext.tsx
+      - frontend/src/components/PaidGate.tsx
+      - frontend/src/components/TierBadge.tsx
+      - frontend/src/components/settings/LicenseSection.tsx
+      - frontend/src/components/ui/LockCard.tsx
+    pages:
+      - docs/features/licensing.mdx
+    tutorials: []
+    images:
+      - docs/images/licensing/**
+    catalog: null
+    boundary: true
+    blog: []
