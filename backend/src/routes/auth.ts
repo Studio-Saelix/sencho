@@ -211,8 +211,9 @@ authRouter.put('/password', authMiddleware, async (req: Request, res: Response):
 });
 
 /**
- * End every session this request presents: a session token sent as Bearer,
- * the session cookie, and the pending two-factor challenge cookie. A stray or
+ * End every session this request presents: a session or pending-challenge
+ * token sent as Bearer, the session cookie, and the pending two-factor
+ * challenge cookie. A stray or
  * foreign Bearer therefore cannot shield the cookie's session. An expired copy
  * still names its session, so the signature is checked with expiry ignored;
  * that verification decides only which session to end and never

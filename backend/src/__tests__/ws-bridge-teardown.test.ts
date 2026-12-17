@@ -141,12 +141,14 @@ describe('a bridge whose client is already gone', () => {
     const socket = new PassThrough();
     socket.destroy();
 
-    await handleRemoteForwarder(req, socket, Buffer.alloc(0), {
-      pathname: '/ws/notifications',
-      target: { apiUrl: upstreamUrl(), apiToken: '', trustedLoopback: true },
-    });
-
-    expect(proxySpy).not.toHaveBeenCalled();
-    proxySpy.mockRestore();
+    try {
+      await handleRemoteForwarder(req, socket, Buffer.alloc(0), {
+        pathname: '/ws/notifications',
+        target: { apiUrl: upstreamUrl(), apiToken: '', trustedLoopback: true },
+      });
+      expect(proxySpy).not.toHaveBeenCalled();
+    } finally {
+      proxySpy.mockRestore();
+    }
   });
 });

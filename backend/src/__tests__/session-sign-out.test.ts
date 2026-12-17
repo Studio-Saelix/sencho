@@ -404,5 +404,28 @@ describe('sign out edge cases', () => {
 
     expect([a.status, b.status].sort()).toEqual([200, 401]);
   });
-});
 
+  it('starts no session when a token-version reissue runs without a session', async () => {
+    const { reissueSessionAfterTokenBump } = await import('../middleware/auth');
+    const db = DatabaseService.getInstance();
+    const admin = db.getUserByUsername(TEST_USERNAME)!;
+    const rows = () => (db.getDb().prepare('SELECT COUNT(*) AS n FROM user_sessions WHERE user_id = ?').get(admin.id) as { n: number }).n;
+    const before = rows();
+    const cookie = vi.fn();
+    const fakeRes = { cookie, getHeader: () => undefined, setHeader: () => undefined } as unknown as import('express').Response;
+    const fakeReq = { secure: false, headers: {} } as unknown as import('express').Request;
+
+    reissueSessionAfterTokenBump(fakeReq, fakeRes, admin.id);
+
+    expect(cookie).not.toHaveBeenCalled();
+    expect(rows()).toBe(before);
+  });
+
+  it('does not renew a session that has expired', async () => {
+    const db = DatabaseService.getInstance();
+    const admin = db.getUserByUsername(TEST_USERNAME)!;
+    const sid = userSession.startUserSession(admin.id, 'session', false, Date.now() + 60_000);
+    db.getDb().prepare('UPDATE user_sessions SET expires_at = ? WHERE id = ?').run(Date.now() - 1, sid);
+    expect(db.extendUserSession(sid, Date.now() + 60_000)).toBe(false);
+  });
+});

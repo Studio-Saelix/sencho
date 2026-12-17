@@ -9,8 +9,10 @@ import { SessionConnectionRegistry } from '../services/SessionConnectionRegistry
 import { MAX_ACTIVE_SESSIONS_PER_USER } from './constants';
 
 /**
- * Why a presented session was refused. The reason is logged; on HTTP only a
- * missing user gets its own message, and every WebSocket refusal is the same.
+ * Why a presented session was refused. The reason is logged. Over HTTP a
+ * signed-in session's refusal names only a missing user separately, a refused
+ * pending challenge gets one "expired" message, and every WebSocket refusal is
+ * the same.
  */
 export type SessionRefusal =
   | 'no-user'

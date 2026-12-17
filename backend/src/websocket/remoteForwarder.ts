@@ -73,6 +73,8 @@ export async function handleRemoteForwarder(
   // mode at the capability registry anyway.
   const sessionPath = consoleSessionPathForPathname(pathname);
   let bearerTokenForProxy = target.apiToken;
+  // A client that left during the target check needs no console token.
+  if (socket.destroyed) return;
   if (sessionPath && !isPilotLoopback) {
     try {
       const consoleHeaders = LicenseService.getInstance().getProxyHeaders();

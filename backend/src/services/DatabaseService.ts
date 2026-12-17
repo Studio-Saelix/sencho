@@ -9243,7 +9243,7 @@ stmt.run('gitops_schema_version', '1');
      * of the user's sessions revoked to stay within `maxActive`. In the same
      * transaction, rows past their expiry are pruned for every user, and when
      * the user now holds more than `maxActive` active sessions the least
-     * recently refreshed ones are revoked. Pending challenges never count
+     * recently renewed ones are revoked. Pending challenges never count
      * toward the cap.
      */
     public createUserSession(session: {
@@ -9277,12 +9277,15 @@ stmt.run('gitops_schema_version', '1');
         return this.db.prepare('SELECT * FROM user_sessions WHERE id = ?').get(id) as UserSession | undefined;
     }
 
-    /** Push an active session's expiry forward (sliding refresh or reissue). */
+    /**
+     * Push an active (not revoked, not expired) session's expiry forward, for a
+     * sliding refresh or a reissue. Returns false when the session has ended.
+     */
     public extendUserSession(id: string, expiresAt: number): boolean {
         const now = Date.now();
         return this.db.prepare(
-            'UPDATE user_sessions SET expires_at = MAX(expires_at, ?), last_refreshed_at = ? WHERE id = ? AND revoked_at IS NULL',
-        ).run(expiresAt, now, id).changes > 0;
+            'UPDATE user_sessions SET expires_at = MAX(expires_at, ?), last_refreshed_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at >= ?',
+        ).run(expiresAt, now, id, now).changes > 0;
     }
 
     /**

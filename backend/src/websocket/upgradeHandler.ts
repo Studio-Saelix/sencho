@@ -270,7 +270,7 @@ export function attachUpgrade(
         };
         // Signing out of this session destroys the socket, whichever handler
         // (local or a bridge to a remote node) ends up owning it.
-        trackSessionSocket(resolved.session.id, socket);
+        trackSessionSocket(resolved.session.id, socket, { justResolved: true });
       }
 
       // Partial-auth (mfa_pending) and enroll-only (pilot_enroll) JWTs must not

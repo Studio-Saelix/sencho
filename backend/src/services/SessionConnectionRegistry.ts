@@ -68,20 +68,29 @@ export class SessionConnectionRegistry {
  * open under a session that is already over.
  */
 function sessionStillActive(sid: string): boolean {
-  const row = DatabaseService.getInstance().getUserSession(sid);
-  return row !== undefined && row.revoked_at === null && row.expires_at >= Date.now();
+  try {
+    const row = DatabaseService.getInstance().getUserSession(sid);
+    return row !== undefined && row.revoked_at === null && row.expires_at >= Date.now();
+  } catch (err) {
+    // Fail closed: a connection whose session cannot be read is not kept.
+    console.error('[Auth] Could not read a session while tracking its connection:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 
 /**
  * Tie a raw upgrade socket to its session: signing out destroys it. Destroying
  * the socket ends any handler built on it, local or bridged to a remote node.
+ * `justResolved` is for a caller that resolved the session in the same
+ * synchronous step, where the session cannot have ended in between, so the
+ * row is not read a second time.
  */
-export function trackSessionSocket(sid: string, socket: Duplex): void {
+export function trackSessionSocket(sid: string, socket: Duplex, opts: { justResolved?: boolean } = {}): void {
   if (socket.destroyed) return;
   const close = (): void => { socket.destroy(); };
   const unregister = SessionConnectionRegistry.getInstance().register(sid, close);
   socket.once('close', unregister);
-  if (!sessionStillActive(sid)) close();
+  if (!opts.justResolved && !sessionStillActive(sid)) close();
 }
 
 /**

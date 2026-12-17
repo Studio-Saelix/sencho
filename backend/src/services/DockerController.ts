@@ -5412,7 +5412,13 @@ class DockerController {
         });
       });
 
-      // 3. Cleanup on disconnect
+      // 3. Cleanup on disconnect. A response closed while the log stream was
+      // being opened (the client left, or its session signed out) has already
+      // emitted 'close', so end the stream now instead of waiting for it.
+      if (res.destroyed) {
+        (logStream as any).destroy();
+        return;
+      }
       req.on('close', () => {
         (logStream as any).destroy();
       });

@@ -7,7 +7,7 @@
  * remote node's event stream relayed through the hub, and the refusal of a
  * token without a session id at upgrade.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -203,7 +203,8 @@ describe('WebSockets of a signed-out session', () => {
       .set('Cookie', `sencho_token=${changer}`)
       .send({ oldPassword: 'first-password-123', newPassword: 'second-password-456' });
     expect(res.status).toBe(200);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // Longer than the bridge close grace, so a delayed close would show.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
 
     // The other device's requests are refused, but its open socket stays.
     expect((await request(app).get('/api/auth/check').set('Cookie', `sencho_token=${otherDevice}`)).status).toBe(401);
@@ -263,6 +264,28 @@ describe('event streams of a signed-out session', () => {
     expect(socket.destroyed).toBe(true);
     await new Promise((resolve) => setImmediate(resolve));
     expect(SessionConnectionRegistry.getInstance().count(sid)).toBe(0);
+  });
+
+  it('closes an event stream registered under an unknown session, or when the session cannot be read', async () => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const { trackSessionStream } = await import('../services/SessionConnectionRegistry');
+    const { EventEmitter } = await import('events');
+    const fakeStream = () => Object.assign(new EventEmitter(), { writableEnded: false, destroyed: false, destroy: vi.fn() });
+    const unknown = fakeStream();
+    trackSessionStream({ sessionId: 'no-such-session' } as unknown as import('express').Request, unknown as unknown as import('express').Response);
+    expect(unknown.destroy).toHaveBeenCalledTimes(1);
+
+    const db = DatabaseService.getInstance();
+    const spy = vi.spyOn(db, 'getUserSession').mockImplementation(() => { throw new Error('database is locked'); });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const unreadable = fakeStream();
+      trackSessionStream({ sessionId: 'any-session' } as unknown as import('express').Request, unreadable as unknown as import('express').Response);
+      expect(unreadable.destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });
 
