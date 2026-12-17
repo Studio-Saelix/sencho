@@ -221,3 +221,22 @@ describe('HTTP machine roles', () => {
     expect(forwarded.status).toBe(403);
   });
 });
+
+describe('Pilot credentials and sign out', () => {
+  it('refuses a user session at the tunnel, and keeps an enrollment made from a session working after that session signs out', async () => {
+    const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
+    const session = signTestSession({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
+    expect(await upgradeStatus(session)).toBe(403);
+
+    const created = await request(app).post('/api/nodes').auth(session, { type: 'bearer' }).send({
+      name: `signout-${crypto.randomUUID()}`, type: 'remote', mode: 'pilot_agent',
+    });
+    expect(created.status).toBe(200);
+    expect((await request(app).post('/api/auth/logout').auth(session, { type: 'bearer' })).status).toBe(200);
+    expect((await request(app).get('/api/auth/check').auth(session, { type: 'bearer' })).status).toBe(401);
+
+    const token = await tunnelToken(created.body.enrollment.token);
+    expect(await upgradeStatus(token)).toBe(101);
+    PilotTunnelManager.getInstance().closeTunnel(created.body.id);
+  });
+});
