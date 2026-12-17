@@ -175,12 +175,15 @@ function* chunked<T>(items: T[]): Generator<T[]> {
  * A key present with `undefined` means the row was looked up and is absent; a
  * key that is not present was never requested and falls through to the query,
  * so a read the preload did not anticipate still answers from the database.
+ * `applications` and `targets` carry no absent marker: an id missing from either
+ * always falls through to the query.
  */
 export type GitOpsReadBatch = {
   applications: Map<string, GitOpsApplicationRow>;
   targets: Map<string, GitOpsTargetCurrentRow[]>;
   intents: Map<string, GitOpsIntentRevisionRow | undefined>;
   generations: Map<string, GitOpsGenerationRow | undefined>;
+  rolloutCandidates: Map<string, GitOpsRolloutCandidateRow | undefined>;
   gitSources: Map<string, StackGitSource | undefined>;
   /** Keyed by `healthRunKey(nodeId, stackName)`. */
   healthRuns: Map<string, HealthGateRunRow | undefined>;
@@ -205,7 +208,7 @@ export function runWithGitOpsReadBatch<T>(batch: GitOpsReadBatch, fn: () => T): 
   activeReadBatch = batch;
   try {
     const result = fn();
-    if (result instanceof Promise) throw new Error('a GitOps read batch cannot span an await');
+    if (typeof (result as { then?: unknown } | null)?.then === 'function') throw new Error('a GitOps read batch cannot span an await');
     return result;
   } finally {
     activeReadBatch = null;
@@ -525,6 +528,17 @@ export class GitOpsStore {
     return found;
   }
 
+  getRolloutCandidates(ids: string[]): Map<string, GitOpsRolloutCandidateRow | undefined> {
+    const found = new Map<string, GitOpsRolloutCandidateRow | undefined>(ids.map((id) => [id, undefined]));
+    for (const chunk of chunked(ids)) {
+      const rows = this.db().prepare(
+        `SELECT * FROM gitops_rollout_candidates WHERE id IN (${placeholders(chunk.length)})`,
+      ).all(...chunk) as GitOpsRolloutCandidateRow[];
+      for (const row of rows) found.set(row.id, row);
+    }
+    return found;
+  }
+
   listGenerationsForApplication(applicationId: string): GitOpsGenerationRow[] {
     return this.db().prepare(
       `SELECT * FROM gitops_generations WHERE application_id = ? ORDER BY created_at ASC, id ASC`,
@@ -616,6 +630,7 @@ export class GitOpsStore {
   }
 
   getRolloutCandidate(id: string): GitOpsRolloutCandidateRow | undefined {
+    if (activeReadBatch?.rolloutCandidates.has(id)) return activeReadBatch.rolloutCandidates.get(id);
     return this.db().prepare('SELECT * FROM gitops_rollout_candidates WHERE id = ?').get(id) as GitOpsRolloutCandidateRow | undefined;
   }
 

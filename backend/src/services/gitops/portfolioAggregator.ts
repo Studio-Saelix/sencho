@@ -802,19 +802,22 @@ export async function aggregateGitOpsPortfolio(req: Request, options: AggregateO
 
   // Hub-local Direct applications. Authorization per row through the same
   // classifier the Git-source list route uses.
+  // The stack listing is awaited first so the application rows below are read
+  // in the same synchronous stretch as the preload that serves them.
+  const stackPresent = await stackResourceSet(req.nodeId);
   const localDirect = store.listActiveDirectApplications();
   const latestByApp = latestTransitionByApplication(
     db.getDb(),
     localDirect.map(application => application.id),
   );
-  const stackPresent = await stackResourceSet(req.nodeId);
   // One preload for the whole loop: the projection's point reads (targets,
   // intents, generations, Git sources, latest health runs) are answered from
   // memory instead of costing a query per application and per target.
   const gitSources = db.getGitSources();
+  const healthDisabled = healthGateDisabled();
   runWithGitOpsReadBatch(buildGitOpsReadBatch(localDirect, gitSources), () => {
     for (const application of localDirect) {
-      const projection = projectApplication(application.id, healthGateDisabled());
+      const projection = projectApplication(application.id, healthDisabled);
       const requirement = classifySourceRow({
         stackName: application.stack_name,
         gitopsRevision: projection,
@@ -840,7 +843,7 @@ export async function aggregateGitOpsPortfolio(req: Request, options: AggregateO
   // revision model, or their application write failed). Remote nodes report
   // these through their `/git-sources` rows; the hub reports its own the same
   // way, so a stack's Git indicator never leads to a portfolio without it.
-  // A source whose stack a live Direct application above already owns is not
+  // A source whose stack an active Direct application above already owns is not
   // legacy by definition, so it is skipped without projecting that application a
   // second time.
   const liveDirectStacks = new Set(localDirect.map(application => application.stack_name));
@@ -955,11 +958,12 @@ export async function aggregateGitOpsPortfolio(req: Request, options: AggregateO
     // The Git sources are read again here, not reused from above: the remote
     // probe in between awaits, and this batch must describe the same moment the
     // projections below read.
+    const healthDisabled = healthGateDisabled();
     runWithGitOpsReadBatch(buildGitOpsReadBatch(blueprintRows, db.getGitSources()), () => {
       for (const application of blueprintRows) {
         if (application.blueprint_id === null) continue;
         const projection = withSilentNodes(
-          projectApplication(application.id, healthGateDisabled()),
+          projectApplication(application.id, healthDisabled),
           silent,
         );
         const blueprint = db.getBlueprint(application.blueprint_id);

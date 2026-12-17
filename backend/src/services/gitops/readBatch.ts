@@ -30,6 +30,11 @@ function healthStackName(
     ?? null;
 }
 
+/**
+ * `applications` must be the exact rows the loop will project, read in the same
+ * synchronous stretch, and `gitSources` must be every row in `stack_git_sources`:
+ * a stack missing from it is treated as having no Git source.
+ */
 export function buildGitOpsReadBatch(
   applications: GitOpsApplicationRow[],
   gitSources: StackGitSource[],
@@ -40,8 +45,10 @@ export function buildGitOpsReadBatch(
 
   const intentIds = new Set<string>();
   const generationIds = new Set<string>();
+  const candidateIds = new Set<string>();
   for (const app of applications) {
     if (app.intent_revision_id) intentIds.add(app.intent_revision_id);
+    if (app.rollout_candidate_id) candidateIds.add(app.rollout_candidate_id);
     if (app.accepted_generation_id) generationIds.add(app.accepted_generation_id);
     if (app.candidate_generation_id) generationIds.add(app.candidate_generation_id);
     for (const target of targets.get(app.id) ?? []) {
@@ -51,6 +58,7 @@ export function buildGitOpsReadBatch(
   }
   const intents = store.getIntentRevisions([...intentIds]);
   const generations = store.getGenerations([...generationIds]);
+  const rolloutCandidates = store.getRolloutCandidates([...candidateIds]);
 
   const pairs = new Map<string, { nodeId: number; stackName: string }>();
   for (const app of applications) {
@@ -93,6 +101,7 @@ export function buildGitOpsReadBatch(
     targets,
     intents,
     generations,
+    rolloutCandidates,
     gitSources: gitSourceByStack,
     healthRuns,
   };
