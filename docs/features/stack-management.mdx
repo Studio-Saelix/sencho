@@ -373,6 +373,8 @@ Select a stack and click **Start** (or **Restart** when it's already running) in
 
 For deploy progress, error surfacing, atomic backups, and rollback, see [Atomic Deployments](/features/atomic-deployments).
 
+A deploy, update, or rollback is refused before anything starts when another stack shares the stack's Compose project name. See [Shared Compose project names](#shared-compose-project-names).
+
 If a deploy policy is configured, Sencho checks it before the deploy runs. When a policy is violated, a dialog lists the triggered rules and blocks the deploy. Admin users see a **Deploy anyway** button to override the block. See [Deploy Enforcement](/features/deploy-enforcement) for configuring policies.
 
 ### Containers created by another Compose version
@@ -435,9 +437,41 @@ Use the sidebar context menu or `⌘↓` / `Ctrl+↓` for **Take down** on a sto
   **Take down** keeps your compose files on disk. It removes running containers and compose-created networks. When you opt in to volume removal, named and anonymous compose volumes are removed as well. Use **Stop** when you want containers to stay in place for a quick resume.
 </Warning>
 
+A take down or delete is refused before anything stops when another stack shares the stack's Compose project name, and removing volumes keeps any volume Sencho cannot attribute to the stack. See [Shared Compose project names](#shared-compose-project-names).
+
 <Note>
   Stack directories often contain root-owned files, either because Docker Compose creates them, or because the stacks were originally set up outside of Sencho with `sudo`. Sencho handles this automatically: if a normal deletion fails due to permissions, it uses Docker to clean up root-owned files. No manual intervention is needed in the standard setup.
 </Note>
+
+## Shared Compose project names
+
+Docker Compose finds a project's containers by the project name, not by the folder they came from. Sencho reads the name the way Compose does: the `COMPOSE_PROJECT_NAME` value when one is set, otherwise the top-level `name:` of the Compose file, otherwise the folder name. Two stack folders that resolve to the same name act on the same containers, so a deploy from one can recreate the other's container and a take down from one removes it.
+
+Sencho checks for this before it runs an action. When another stack claims the project, or a container of the project belongs to a different folder, the action stops before anything is started, stopped or replaced. The request answers `409` with the code `project_claim_conflict`, and the error message names the reason.
+
+| Action | Refused when |
+|--------|--------------|
+| **Deploy**, **Update**, **Rollback** | Another stack declares the same project. A container of the project was started from another stack folder, or from another folder that still exists. A container of the project is still running from a folder that no longer exists. A refused **Rollback** puts the restored files back. |
+| **Take down**, **Delete** | Everything above, and also: a stack folder that cannot be read may own the project's containers or claim its name; this stack's own project name cannot be read; this stack's folder still holds a container of a different project (for example after the project name was removed from its `.env`); an active one-off container of the project (`docker compose run`) was started from another stack folder. A stopped one-off container from another stack folder does not block a delete. |
+| Scheduled **Stop Stack**, **Take Stack Down** and **Restart** | The same checks as **Take down**, on the local node. The run is recorded as failed, with the same message, in its run history. A task aimed at a remote node sends the request the matching button sends: **Take Stack Down** is checked on that node, **Stop Stack** and **Restart** are not. **Start / Bring Up Stack** is never checked. |
+
+A webhook's **Restart** and **Stop** actions run the same check as a scheduled run and record a refusal in **Recent executions**. **Stop** and **Restart** in the stack header act on the containers started from the stack's own folder, so they are not checked.
+
+A refused action changes nothing, so retrying it after the cause is fixed is safe. To fix it, give one of the stacks its own project name (set `name:` in its Compose file or `COMPOSE_PROJECT_NAME` in its `.env`), or stop or remove the container that belongs to the other folder. The error message says which. For the checks, see [A stack action is refused because another stack shares its Compose project](/operations/troubleshooting#a-stack-action-is-refused-because-another-stack-shares-its-compose-project).
+
+### Volumes that are kept
+
+Removing volumes cannot be undone, so Sencho removes a project's volumes only when it can show they belong to this stack. When you opt in to volume removal on a take down or delete, the request is refused with `project_claim_conflict` before anything stops if any of these holds:
+
+- Another stack folder cannot be read, so it might own the project. The message names that folder.
+- The project is claimed by another stack.
+- A container of the project is still running from a folder that no longer exists, so the original stack's data is still in use.
+- A volume of the project was created before this stack's folder, so this stack cannot have created it. It is left over from a stack that was removed or renamed under the same project name. Sencho compares Docker's creation time for the volume with the creation time of the folder on disk, so a folder recreated after its volumes (a restore or a copy into place, for instance) can trigger this even when the volume is its own.
+- This stack's own project name, the node's stack list or the node's volume list cannot be read.
+
+A take down or delete that does not remove volumes skips these volume checks. The project checks in the table above still apply.
+
+If a delete gets past those checks but the cleanup afterwards cannot remove a volume, the request answers `500` with the code `volume_cleanup_failed` and a `keptVolumes` list naming the volumes that stayed. The containers are already down. The stack's files are kept on purpose, so the stack stays in the list and the leftover volumes stay attributable to it. Fix the cause in the message and delete the stack again. The cleanup never removes a volume that a container still uses, a Sencho volume, a recovery repository volume or a volume that holds delivered secrets.
 
 ## Bulk mode
 
