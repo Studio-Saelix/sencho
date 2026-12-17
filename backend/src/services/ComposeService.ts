@@ -1394,14 +1394,11 @@ export class ComposeService {
   private async markerEnvInputPaths(stackDir: string): Promise<string[]> {
     const markerPath = path.resolve(stackDir, BLUEPRINT_MARKER_FILENAME);
     if (!markerPath.startsWith(stackDir + path.sep)) return [];
-    let raw: string;
-    try {
-      raw = await fs.promises.readFile(markerPath, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw err;
-    }
-    const marker = parseBlueprintMarker(raw);
+    // Read like the env files: a FIFO or other special file in its place is
+    // no marker, and never makes the guard wait.
+    const read = await readRegularFile(markerPath);
+    if (read.status !== 'ok') return [];
+    const marker = parseBlueprintMarker(read.bytes.toString('utf8'));
     return (marker?.envInputs ?? [])
       .map((entry) => entry.path)
       .filter((rel) => isValidRelativeStackPath(rel) && rel !== '');
