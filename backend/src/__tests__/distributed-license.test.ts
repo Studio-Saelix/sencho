@@ -7,6 +7,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -22,7 +23,7 @@ afterAll(() => {
 
 /** Helper: sign a token with the test JWT secret. */
 const signToken = (payload: Record<string, unknown>, expiresIn: string | number = '1m') =>
-  jwt.sign(payload, TEST_JWT_SECRET, { expiresIn: expiresIn as jwt.SignOptions['expiresIn'] });
+  signTestSession(payload, TEST_JWT_SECRET, { expiresIn: expiresIn as jwt.SignOptions['expiresIn'] });
 
 // We need a Paid-gated route that doesn't depend on Docker or remote nodes.
 // The bare /api/audit-log list is Community (recent-activity window), but

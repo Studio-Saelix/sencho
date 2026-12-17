@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 const { mockDeployStack, mockDownStack, mockCreateStackFromGit } = vi.hoisted(() => ({
   mockDeployStack: vi.fn(),
@@ -41,7 +41,7 @@ beforeAll(async () => {
   ({ FileSystemService } = await import('../services/FileSystemService'));
   const { NodeRegistry } = await import('../services/NodeRegistry');
   nodeId = NodeRegistry.getInstance().getDefaultNodeId();
-  authToken = jwt.sign({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  authToken = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
 });
 
 afterAll(() => {

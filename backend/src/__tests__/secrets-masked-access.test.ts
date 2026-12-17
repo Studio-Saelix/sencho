@@ -15,8 +15,8 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import request from 'supertest';
 import path from 'path';
 import fs from 'fs';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -29,7 +29,7 @@ let parseEnv: typeof import('../services/SecretsService').parseEnv;
 function adminToken(): string {
     const db = DatabaseService.getInstance();
     const user = db.getUserByUsername(TEST_USERNAME)!;
-    return jwt.sign({ username: TEST_USERNAME, role: 'admin', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: TEST_USERNAME, role: 'admin', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function secondAdminToken(): string {
@@ -39,7 +39,7 @@ function secondAdminToken(): string {
         db.addUser({ username: 'masked-admin-two', password_hash: 'x', role: 'admin' });
         user = db.getUserByUsername('masked-admin-two')!;
     }
-    return jwt.sign({ username: 'masked-admin-two', role: 'admin', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: 'masked-admin-two', role: 'admin', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function viewerToken(): string {
@@ -49,7 +49,7 @@ function viewerToken(): string {
         db.addUser({ username: 'masked-viewer', password_hash: 'x', role: 'viewer' });
         user = db.getUserByUsername('masked-viewer')!;
     }
-    return jwt.sign({ username: 'masked-viewer', role: 'viewer', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: 'masked-viewer', role: 'viewer', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function clearSecretsTables(): void {

@@ -4,10 +4,10 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { resetTrustedProxyBlockListCache } from '../helpers/trustedProxyCidrs';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -20,11 +20,11 @@ beforeAll(async () => {
     ({ app } = await import('../index'));
     ({ DatabaseService } = await import('../services/DatabaseService'));
 
-    adminAuthHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+    adminAuthHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 
     const viewerHash = await bcrypt.hash('viewerpass', 1);
     DatabaseService.getInstance().addUser({ username: 'diag-viewer', password_hash: viewerHash, role: 'viewer' });
-    viewerAuthHeader = `Bearer ${jwt.sign({ username: 'diag-viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+    viewerAuthHeader = `Bearer ${signTestSession({ username: 'diag-viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 });
 
 afterAll(() => {

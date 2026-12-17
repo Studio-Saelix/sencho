@@ -8,9 +8,9 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import bcrypt from 'bcrypt';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -27,12 +27,12 @@ beforeAll(async () => {
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ FleetSyncService } = await import('../services/FleetSyncService'));
 
-  const adminToken = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  const adminToken = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
   adminAuthHeader = `Bearer ${adminToken}`;
 
   const viewerHash = await bcrypt.hash('viewerpass', 1);
   DatabaseService.getInstance().addUser({ username: 'viewer1', password_hash: viewerHash, role: 'viewer' });
-  const viewerToken = jwt.sign({ username: 'viewer1' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  const viewerToken = signTestSession({ username: 'viewer1' }, TEST_JWT_SECRET, { expiresIn: '1m' });
   viewerAuthHeader = `Bearer ${viewerToken}`;
 });
 

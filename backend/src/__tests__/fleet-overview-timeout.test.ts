@@ -18,6 +18,7 @@ import { HOST_USAGE_UNKNOWN_HEADER } from '../services/CapabilityRegistry';
 import { _resetHostSampleStateForTests } from '../helpers/hostSample';
 import { _resetLocalFleetBuildSharesForTests } from '../helpers/localFleetBuildShare';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -60,7 +61,7 @@ beforeAll(async () => {
 
   // Long enough for the whole file: several cases wait out the 5s read budget,
   // and a token that expires mid-run turns later assertions into 401s.
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1h' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1h' });
   authHeader = `Bearer ${token}`;
 });
 

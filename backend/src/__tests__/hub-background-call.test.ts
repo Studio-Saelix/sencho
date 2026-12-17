@@ -7,13 +7,13 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 
 import { cleanupTestDb, setupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { isHubOnlyPath, isProxyExemptPath } from '../helpers/proxyExemptPaths';
 import { classifyRegistryDeliveryOp } from '../helpers/registryOpClassifier';
+import { signTestSession } from './helpers/sessionToken';
 
 const SLOT = '0b9f3c2e-1d4a-4b5c-8d6e-7f8091a2b3c4';
 
@@ -23,7 +23,7 @@ let directNodeId: number;
 let pilotNodeId: number;
 let apiToken: string;
 
-const sign = (payload: Record<string, unknown>) => jwt.sign(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
+const sign = (payload: Record<string, unknown>) => signTestSession(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
 
 beforeAll(async () => {
   tmpDir = await setupTestDb();

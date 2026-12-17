@@ -5,6 +5,7 @@ import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './he
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { COOKIE_NAME } from '../helpers/constants';
 import type { ImageUpdateStackFacts } from '../services/imageUpdateFacts';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -46,7 +47,7 @@ function factsRequest(body: object, scope = 'node_proxy') {
 describe('image update facts roster', () => {
   it.each(['cookie', 'bearer'])('rejects an authenticated admin %s session before reading facts', async transport => {
     const { collect, roster } = await mockFacts();
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1h' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1h' });
     const pending = request(app).post('/api/image-updates/inspect-facts')
       .send({ ...envelope, stack: 'web' });
     const response = await (transport === 'cookie'

@@ -18,6 +18,7 @@ import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './he
 import { generateApiToken } from '../utils/apiTokenFormat';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { classifyDialError } from '../services/MeshProxyTunnelDialer';
+import { signTestSession } from './helpers/sessionToken';
 
 describe('WebSocket upgrade dispatch order', () => {
   let tmpDir: string;
@@ -44,7 +45,7 @@ describe('WebSocket upgrade dispatch order', () => {
       api_token: 'upgrade-order-token',
     });
 
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
     sessionCookie = `sencho_token=${token}`;
 
     // Default to an active license; the '/api/mesh/proxy-tunnel is not
@@ -437,7 +438,7 @@ describe('WebSocket upgrade dispatch order', () => {
       const hash = await bcrypt.hash('viewerpass', 1);
       db.addUser({ username: 'ws-authz-viewer', password_hash: hash, role: 'viewer' });
       const viewer = db.getUserByUsername('ws-authz-viewer')!;
-      const viewerToken = jwt.sign(
+      const viewerToken = signTestSession(
         { username: 'ws-authz-viewer', role: 'viewer', tv: viewer.token_version },
         TEST_JWT_SECRET,
         { expiresIn: '1m' },

@@ -6,6 +6,7 @@ import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { generateApiToken } from '../utils/apiTokenFormat';
 import { PROXY_ROLE_HEADER, PROXY_TIER_HEADER } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -18,7 +19,7 @@ type SeedRole = 'admin' | 'node-admin' | 'deployer' | 'viewer' | 'auditor';
 function userToken(username: string): string {
     const user = DatabaseService.getInstance().getUserByUsername(username);
     if (!user) throw new Error(`missing test user ${username}`);
-    return jwt.sign({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
+    return signTestSession({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
 }
 
 /** Seed a user with the given role if it doesn't already exist. */

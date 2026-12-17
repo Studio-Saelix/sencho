@@ -20,6 +20,7 @@ import {
   PROXY_SCOPED_STACK_NAME_HEADER,
 } from '../services/license-headers';
 import type { UserRole } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 type Scope = 'read-only' | 'deploy-only' | 'full-admin';
 
@@ -59,7 +60,7 @@ function seedUser(role: UserRole): { id: number; session: string } {
   const db = DatabaseService.getInstance();
   const username = `relay-${role}-${++seq}`;
   const id = db.addUser({ username, password_hash: 'unused', role });
-  const session = jwt.sign({ username, role, tv: db.getUser(id)!.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  const session = signTestSession({ username, role, tv: db.getUser(id)!.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
   return { id, session };
 }
 

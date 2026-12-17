@@ -8,9 +8,9 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import type { VulnSeverity } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -23,7 +23,7 @@ const OTHER_NODE = 99;
 function adminToken(): string {
   const db = DatabaseService.getInstance();
   const user = db.getUserByUsername(TEST_USERNAME)!;
-  return jwt.sign(
+  return signTestSession(
     { username: TEST_USERNAME, role: 'admin', tv: user.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '1m' },

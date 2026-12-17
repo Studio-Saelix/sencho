@@ -19,10 +19,10 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 describe('remote-node proxy: multipart upload pass-through', () => {
   let tmpDir: string;
@@ -78,7 +78,7 @@ describe('remote-node proxy: multipart upload pass-through', () => {
       api_token: 'multipart-test-token',
     });
 
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' });
     authHeader = `Bearer ${token}`;
   });
 

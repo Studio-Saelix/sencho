@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { cleanupTestDb, setupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import type { PruneItemOutcome, PrunePlan, PrunePlanItem } from '../services/prunePlan';
 import { CacheService } from '../services/CacheService';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -20,7 +20,7 @@ beforeAll(async () => {
   ({ FileSystemService } = await import('../services/FileSystemService'));
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ activeBulkActions } = await import('../routes/labels'));
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));

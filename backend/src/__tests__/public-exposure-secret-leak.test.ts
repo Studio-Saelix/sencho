@@ -8,7 +8,6 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import {
   FAKE_ACCOUNT_ID,
@@ -20,6 +19,7 @@ import {
   makeFakeCloudflare,
   type Refusal,
 } from './helpers/fakeCloudflare';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -39,7 +39,7 @@ afterAll(() => {
 
 function adminToken(): string {
   const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
-  return jwt.sign({ username: TEST_USERNAME, role: 'admin', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  return signTestSession({ username: TEST_USERNAME, role: 'admin', tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 describe('Cloudflare token containment', () => {

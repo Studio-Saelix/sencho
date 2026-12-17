@@ -5,7 +5,6 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import {
   setupTestDb,
   cleanupTestDb,
@@ -17,6 +16,7 @@ import {
   PROXY_DEPLOY_SOURCE_HEADER,
   PROXY_DEPLOY_ACTOR_HEADER,
 } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -52,7 +52,7 @@ afterAll(() => {
 });
 
 const signToken = (payload: Record<string, unknown>) =>
-  jwt.sign(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
+  signTestSession(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
 
 describe('GET /api/stacks/:stackName/missing-external-networks', () => {
   it('requires auth', async () => {

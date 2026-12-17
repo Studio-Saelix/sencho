@@ -15,9 +15,9 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { withLoopbackTargetProtection } from './helpers/allowLoopbackTargets';
+import { signTestSession } from './helpers/sessionToken';
 
 describe('remote proxy mount order', () => {
   let tmpDir: string;
@@ -41,7 +41,7 @@ describe('remote proxy mount order', () => {
       api_token: 'mount-order-token',
     });
 
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
     authHeader = `Bearer ${token}`;
   });
 

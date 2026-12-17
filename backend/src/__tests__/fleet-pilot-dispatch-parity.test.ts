@@ -25,8 +25,8 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 const PILOT_LOOPBACK = 'http://127.0.0.1:54399';
 const PROXY_URL = 'http://192.168.1.99:1852';
@@ -76,7 +76,7 @@ beforeAll(async () => {
   db.updateNodeStatus(proxyNodeId, 'online');
   db.updateNodeStatus(pilotNodeId, 'online');
 
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' });
   authHeader = `Bearer ${token}`;
 });
 

@@ -7,10 +7,10 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { ComposeService } from '../services/ComposeService';
 import { DatabaseService, type StackGitSource } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -29,7 +29,7 @@ function stubRender(rendered: string | null, stderr = '') {
 beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app } = await import('../index'));
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));

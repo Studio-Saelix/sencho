@@ -9,9 +9,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import http from 'http';
 import bcrypt from 'bcrypt';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 vi.mock('../services/recovery/remoteSupport', async (importOriginal) => {
   const original = await importOriginal<typeof import('../services/recovery/remoteSupport')>();
@@ -37,7 +37,7 @@ async function makeUser(name: string, role: 'viewer' | 'deployer' | 'auditor'): 
   const id = db.addUser({ username: name, password_hash: await bcrypt.hash('password123', 1), role });
   const row = db.getUserByUsername(name)!;
   userIds.set(name, id);
-  bearers.set(name, `Bearer ${jwt.sign({ username: name, role, tv: row.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' })}`);
+  bearers.set(name, `Bearer ${signTestSession({ username: name, role, tv: row.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' })}`);
 }
 
 async function grant(user: string, role: 'node-admin' | 'deployer' | 'viewer' | 'admin', nodeId: number): Promise<void> {
@@ -174,7 +174,7 @@ describe('a node grant on a relayed recovery call', () => {
       const name = `relay-global-${role}`;
       db.addUser({ username: name, password_hash: await bcrypt.hash('password123', 1), role });
       const row = db.getUserByUsername(name)!;
-      const bearer = `Bearer ${jwt.sign({ username: name, role, tv: row.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+      const bearer = `Bearer ${signTestSession({ username: name, role, tv: row.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
       hops = [];
       const res = await request(app).post('/api/recovery/points/p1/verify').set('Authorization', bearer)
         .set('x-node-id', String(proxyNodeId)).send({});

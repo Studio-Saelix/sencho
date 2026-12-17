@@ -6,10 +6,10 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import type { RemoteMeta } from '../services/CapabilityRegistry';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import * as versionCheck from '../utils/version-check';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -54,8 +54,8 @@ beforeAll(async () => {
     api_token: 'proxy-token',
   });
   db.addUser({ username: 'viewer-endpoint-provider', password_hash: 'unused', role: 'viewer' });
-  adminAuth = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
-  viewerAuth = `Bearer ${jwt.sign({ username: 'viewer-endpoint-provider' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  adminAuth = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  viewerAuth = `Bearer ${signTestSession({ username: 'viewer-endpoint-provider' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));

@@ -7,9 +7,9 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { requestedTimeoutBudgets, resetRequestedTimeoutBudgets } from './helpers/fastTimeouts';
+import { signTestSession } from './helpers/sessionToken';
 
 vi.mock('../utils/withTimeout', async (importOriginal) =>
   (await import('./helpers/fastTimeouts')).withFastTimeouts(await importOriginal()));
@@ -33,7 +33,7 @@ beforeAll(async () => {
   ({ activeBulkActions } = await import('../helpers/bulkActionLocks'));
   // 10-minute expiry survives the full file even when two timeout tests
   // burn ~8.5s each in real-timer mode.
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' });
   authHeader = `Bearer ${token}`;
 });
 

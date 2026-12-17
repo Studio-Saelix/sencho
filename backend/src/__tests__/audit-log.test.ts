@@ -9,9 +9,9 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { getAuditSummary } from '../utils/audit-summaries';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -20,7 +20,7 @@ let DatabaseService: typeof import('../services/DatabaseService').DatabaseServic
 function authToken(username: string, role: string = 'admin', tv?: number): string {
   const payload: Record<string, unknown> = { username, role };
   if (tv !== undefined) payload.tv = tv;
-  return jwt.sign(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
+  return signTestSession(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function adminToken(): string {

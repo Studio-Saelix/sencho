@@ -59,6 +59,7 @@ vi.mock('util', async (importOriginal) => {
 
 import DockerController from '../services/DockerController';
 import WebSocket from 'ws';
+import { signTestSession } from './helpers/sessionToken';
 
 // ── Helper: mock stream (fresh per test) ───────────────────────────────
 
@@ -412,7 +413,7 @@ describe('WebSocket upgrade - exec auth enforcement', () => {
         // User may already exist from a prior run in the same worker
       }
 
-      const token = jwt.sign(
+      const token = signTestSession(
         { username, role },
         TEST_JWT_SECRET,
         { expiresIn: '1m' },
@@ -440,7 +441,7 @@ describe('WebSocket upgrade - exec auth enforcement', () => {
     });
     db.bumpTokenVersion(id);
 
-    const legacyNoTv = jwt.sign(
+    const legacyNoTv = signTestSession(
       { username, role: 'admin' },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -546,7 +547,7 @@ describe('WebSocket upgrade - exec auth enforcement', () => {
   });
 
   it('accepts WebSocket upgrade with admin token', async () => {
-    const token = jwt.sign(
+    const token = signTestSession(
       { username: TEST_USERNAME, role: 'admin' },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },

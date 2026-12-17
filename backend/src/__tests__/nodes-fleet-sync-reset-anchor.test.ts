@@ -12,8 +12,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -25,7 +25,7 @@ const originalFetch = globalThis.fetch;
 beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app } = await import('../index'));
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
   authHeader = `Bearer ${token}`;
 
   // Seed a proxy-mode remote node and a sticky row for it. Tests then drive
@@ -168,7 +168,7 @@ describe('POST /api/nodes/:id/fleet-sync/reset-anchor', () => {
       password_hash: 'x',
       role: 'viewer',
     });
-    const viewerAuth = `Bearer ${jwt.sign(
+    const viewerAuth = `Bearer ${signTestSession(
       { username: 'reset-anchor-viewer', role: 'viewer' },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -189,7 +189,7 @@ describe('POST /api/nodes/:id/fleet-sync/reset-anchor', () => {
       password_hash: 'x',
       role: 'node-admin',
     });
-    const nodeAdminAuth = `Bearer ${jwt.sign(
+    const nodeAdminAuth = `Bearer ${signTestSession(
       { username: 'reset-anchor-node-admin', role: 'node-admin' },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },

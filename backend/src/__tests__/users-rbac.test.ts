@@ -4,12 +4,12 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_PASSWORD, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { generateApiToken } from '../utils/apiTokenFormat';
 import { assertStackExistsOnNode } from '../helpers/assertStackExistsOnNode';
+import { signTestSession } from './helpers/sessionToken';
 
 vi.mock('../helpers/assertStackExistsOnNode', () => ({
   assertStackExistsOnNode: vi.fn(async () => ({ ok: true as const })),
@@ -29,7 +29,7 @@ function defaultNodeId(): number {
 function authToken(username: string, role: string = 'admin', tv?: number): string {
   const payload: Record<string, unknown> = { username, role };
   if (tv !== undefined) payload.tv = tv;
-  return jwt.sign(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
+  return signTestSession(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 /** Sign admin token using the current DB token_version (reads live state). */
@@ -348,7 +348,7 @@ describe('Token version (session invalidation)', () => {
 
   it('pre-migration token (no tv claim) still works', async () => {
     // Sign without tv claim (simulates pre-migration token)
-    const token = jwt.sign({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const res = await request(app).get('/api/stacks').set('Authorization', `Bearer ${token}`);
     // Should not be 401 (backward compat)
     expect(res.status).not.toBe(401);

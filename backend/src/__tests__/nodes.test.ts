@@ -11,6 +11,7 @@ import { CacheService } from '../services/CacheService';
 import { DatabaseService } from '../services/DatabaseService';
 import { nodeContextMiddleware } from '../middleware/nodeContext';
 import { resolveNodeId } from '../helpers/resolveNodeId';
+import { signTestSession } from './helpers/sessionToken';
 
 /** Mint a Bearer for a non-admin user, creating the row if needed so
  *  authMiddleware (which resolves the role from the DB) sees the real role. */
@@ -19,7 +20,7 @@ function tokenForRole(username: string, role: 'viewer' | 'deployer'): string {
   if (!db.getUserByUsername(username)) {
     db.addUser({ username, password_hash: 'x', role });
   }
-  return `Bearer ${jwt.sign({ username }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  return `Bearer ${signTestSession({ username }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 }
 
 async function createRemoteNode(token: string): Promise<number> {
@@ -48,7 +49,7 @@ const ROTATED_NODE_CREDENTIAL = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRE
 beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app } = await import('../index'));
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
   authHeader = `Bearer ${token}`;
 });
 

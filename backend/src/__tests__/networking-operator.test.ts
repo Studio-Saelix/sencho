@@ -5,7 +5,6 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import DockerController from '../services/DockerController';
 import { ComposeService } from '../services/ComposeService';
@@ -13,6 +12,7 @@ import { DatabaseService } from '../services/DatabaseService';
 import { evaluateNetworkDeleteGuard } from '../services/network/networkDeleteGuards';
 import SelfIdentityService from '../services/SelfIdentityService';
 import { invalidateNodeNetworkingAggregate } from '../services/network/networkingAggregateCache';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -22,7 +22,7 @@ const STACK = 'netop';
 
 function token(username: string, role: string, tokenVersion = 1): string {
   const user = DatabaseService.getInstance().getUserByUsername(username);
-  return `Bearer ${jwt.sign(
+  return `Bearer ${signTestSession(
     { username, role, tokenVersion: user?.token_version ?? tokenVersion },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

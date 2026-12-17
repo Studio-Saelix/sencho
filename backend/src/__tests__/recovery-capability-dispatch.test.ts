@@ -7,10 +7,10 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import type { NodeProxyJsonRead } from '../helpers/nodeProxyJson';
 import type { BackupEngine } from '../services/recovery/types';
+import { signTestSession } from './helpers/sessionToken';
 
 const mockRead = vi.fn<(args: { nodeId: number; path: string; headers?: Record<string, string> }) => Promise<NodeProxyJsonRead>>();
 vi.mock('../helpers/nodeProxyJson', () => ({
@@ -54,7 +54,7 @@ beforeAll(async () => {
   ({ DatabaseService } = await import('../services/DatabaseService'));
   capability = await import('../services/recovery/capability');
   dispatcher = await import('../services/recovery/dispatcher');
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   const db = DatabaseService.getInstance();
   localNodeId = db.getDefaultNode()!.id!;
   proxyNodeId = db.addNode({ name: 'recovery-proxy', type: 'remote', api_url: 'http://192.168.1.61:1852', api_token: 't', compose_dir: '/srv', is_default: false });
@@ -356,7 +356,7 @@ describe('GET /api/recovery/node', () => {
     const bcrypt = (await import('bcrypt')).default;
     const db = DatabaseService.getInstance();
     db.addUser({ username: 'recovery-viewer', password_hash: await bcrypt.hash('x', 1), role: 'viewer' });
-    const token = `Bearer ${jwt.sign({ username: 'recovery-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const token = `Bearer ${signTestSession({ username: 'recovery-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
     expect((await request(app).get('/api/recovery/node').set('Authorization', token)).status).toBe(200);
     const original = [...ROLE_PERMISSIONS.viewer];
     ROLE_PERMISSIONS.viewer.splice(0, ROLE_PERMISSIONS.viewer.length, ...original.filter((a) => a !== 'stack:read'));

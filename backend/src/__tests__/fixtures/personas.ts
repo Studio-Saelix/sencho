@@ -9,9 +9,9 @@
  * (seeding vs signing) surfaces as a 401 before any permission assertion.
  */
 import bcrypt from 'bcrypt';
-import jwt from 'jsonwebtoken';
 import { TEST_JWT_SECRET } from '../helpers/setupTestDb';
 import type { UserRole } from '../../services/DatabaseService';
+import { signTestSession } from '../helpers/sessionToken';
 
 export const FIVE_ROLES: readonly UserRole[] = ['admin', 'viewer', 'deployer', 'node-admin', 'auditor'] as const;
 
@@ -41,7 +41,7 @@ export function seedPersonas(db: PersonaDb): PersonaMap {
     db.addUser({ username, password_hash: passwordHash, role });
     const user = db.getUserByUsername(username)!;
     const tv = user.token_version;
-    const token = jwt.sign(
+    const token = signTestSession(
       { username, role, tv },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },

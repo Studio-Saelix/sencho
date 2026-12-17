@@ -10,7 +10,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { ComposeService } from '../services/ComposeService';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { matchesNotificationFilters } from '../helpers/notificationMatchers';
 import { evaluateUpdatePolicy, recordUpdatePolicyDecision } from '../services/updatePolicy';
@@ -19,6 +18,7 @@ import { stackRouteKeys, serviceRouteKeys } from '../services/senchoRouteKeys';
 import { clearRouteKeyCacheForNode } from '../services/senchoRouteKeyCache';
 import { invalidateNodeCaches } from '../helpers/cacheInvalidation';
 import { renderedModel } from './__helpers__/updatePolicyFixture';
+import { signTestSession } from './helpers/sessionToken';
 
 /**
  * The real ComposeService is spied at the method, not module-mocked: the update
@@ -48,7 +48,7 @@ beforeAll(async () => {
   tmpDir = await setupTestDb();
   vi.spyOn(ComposeService.prototype, 'renderConfig').mockImplementation(renderSpy.render);
   ({ app } = await import('../index'));
-  adminBearer = jwt.sign({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  adminBearer = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 });
 
 afterAll(async () => {

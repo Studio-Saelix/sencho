@@ -5,6 +5,7 @@ import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { installInProcessNodeTransport } from './helpers/inProcessNodeTransport';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import { signTestSession } from './helpers/sessionToken';
 
 const probe = vi.hoisted(() => ({ kind: 'supported' as 'supported' | 'unsupported' | 'unreachable' }));
 
@@ -30,7 +31,7 @@ let localNodeId: number;
 let ownFingerprint: string;
 
 function signToken(username: string, role: string) {
-  return jwt.sign(
+  return signTestSession(
     { username, role, email: `${username}@test.local` },
     TEST_JWT_SECRET,
     { algorithm: 'HS256', expiresIn: '2h', issuer: 'sencho' },
@@ -57,7 +58,7 @@ beforeAll(async () => {
   localNodeId = db.getDefaultNode()!.id;
   db.addUser({ username: 'seal-node-admin', password_hash: bcrypt.hashSync('password123', 1), role: 'node-admin' });
   const nodeAdmin = db.getUserByUsername('seal-node-admin')!;
-  nodeAdminAuth = `Bearer ${jwt.sign({ username: 'seal-node-admin', role: 'node-admin', tv: nodeAdmin.token_version }, TEST_JWT_SECRET, { expiresIn: '1h' })}`;
+  nodeAdminAuth = `Bearer ${signTestSession({ username: 'seal-node-admin', role: 'node-admin', tv: nodeAdmin.token_version }, TEST_JWT_SECRET, { expiresIn: '1h' })}`;
   apiTokenAuth = `Bearer ${createTestApiToken({ db: dbModule.DatabaseService, scope: 'full-admin', userId: db.getUserByUsername(TEST_USERNAME)!.id })}`;
   const { announceSealingKey } = await import('../bootstrap/startup');
   const log = vi.spyOn(console, 'log');

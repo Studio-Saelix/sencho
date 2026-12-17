@@ -14,6 +14,7 @@ import request from 'supertest';
 import Database from 'better-sqlite3';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { BASELINE_DB_PATH, TEST_JWT_SECRET } from './helpers/testConstants';
+import { testSessionId } from './helpers/sessionToken';
 
 const LICENSE_KEY = 'TEST-LICENSE-KEY-0000-AAAA';
 const dirs: string[] = [];
@@ -55,8 +56,13 @@ function rawValue(dir: string, table: 'global_settings' | 'system_state', key: s
   }
 }
 
-function sessionToken(secret: string): string {
-  return jwt.sign({ username: 'testadmin', role: 'admin', tv: 1, remember: false }, secret, { expiresIn: 3600 });
+/**
+ * A session token signed with `secret`. With `db`, its session row is recorded
+ * in that (freshly booted) database, which is the one the app under test reads.
+ */
+function sessionToken(secret: string, db?: Parameters<typeof testSessionId>[2]): string {
+  const sid = db ? testSessionId('testadmin', false, db) : 'unrecorded-session';
+  return jwt.sign({ username: 'testadmin', role: 'admin', tv: 1, remember: false, sid }, secret, { expiresIn: 3600 });
 }
 
 const closeDb = (db: { getDb(): Database.Database }) => db.getDb().close();
@@ -89,9 +95,12 @@ describe('signing secret at rest', () => {
 
   it('keeps a session signed before the upgrade valid after it, through the real auth path', async () => {
     const dir = legacyDataDir();
-    const preUpgradeSession = sessionToken(TEST_JWT_SECRET);
 
     const { db } = await boot(dir);
+    // Signed with the plaintext secret the instance held before the upgrade.
+    // The session row is recorded in the booted database, which is where the
+    // session check looks it up.
+    const preUpgradeSession = sessionToken(TEST_JWT_SECRET, db);
     const { app } = await import('../index');
     const res = await request(app).get('/api/auth/check').set('Cookie', `sencho_token=${preUpgradeSession}`);
     expect(res.status).toBe(200);
@@ -171,7 +180,7 @@ describe('signing secret at rest', () => {
     const { db } = await boot(restored);
     expect(db.getGlobalSettings().auth_jwt_secret).toBe(TEST_JWT_SECRET);
     const { app } = await import('../index');
-    const res = await request(app).get('/api/auth/check').set('Cookie', `sencho_token=${sessionToken(TEST_JWT_SECRET)}`);
+    const res = await request(app).get('/api/auth/check').set('Cookie', `sencho_token=${sessionToken(TEST_JWT_SECRET, db)}`);
     expect(res.status).toBe(200);
     closeDb(db);
   });

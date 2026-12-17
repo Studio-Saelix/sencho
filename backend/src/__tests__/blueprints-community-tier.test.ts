@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, loginAsTestAdmin } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -48,7 +49,7 @@ beforeAll(async () => {
     ({ BlueprintReconciler } = await import('../services/BlueprintReconciler'));
 
     DatabaseService.getInstance().addUser({ username: 'bp-community-viewer', password_hash: 'hash', role: 'viewer' });
-    const viewerToken = jwt.sign({ username: 'bp-community-viewer' }, TEST_JWT_SECRET, { expiresIn: '1h' });
+    const viewerToken = signTestSession({ username: 'bp-community-viewer' }, TEST_JWT_SECRET, { expiresIn: '1h' });
     viewerAuthHeader = `Bearer ${viewerToken}`;
 
     adminCookie = await loginAsTestAdmin(app);

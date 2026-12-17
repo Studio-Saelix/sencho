@@ -8,10 +8,10 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { intentFingerprint, serializeApprovedBlast } from '../services/blueprintApproval';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -96,7 +96,7 @@ beforeAll(async () => {
 
   const db = DatabaseService.getInstance();
   const sign = (username: string, tv: number) =>
-    `Bearer ${jwt.sign({ username, role: 'viewer', tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    `Bearer ${signTestSession({ username, role: 'viewer', tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   const hash = await bcrypt.hash('password123', 1);
   db.addUser({ username: 'recheck-viewer', password_hash: hash, role: 'viewer' });
   viewerAuth = sign('recheck-viewer', db.getUserByUsername('recheck-viewer')!.token_version);

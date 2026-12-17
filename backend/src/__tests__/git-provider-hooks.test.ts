@@ -17,6 +17,7 @@ import { GitOpsBindingService } from '../services/gitops/binding';
 import { GitOpsStore } from '../services/gitops/store';
 import { GitOpsTransitions } from '../services/gitops/transitions';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -28,7 +29,7 @@ function nodeProxyToken(): string {
 }
 
 function sessionToken(): string {
-  return jwt.sign({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  return signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function githubSign(rawBody: string, secret: string): string {

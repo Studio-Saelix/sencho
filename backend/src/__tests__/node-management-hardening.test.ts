@@ -13,7 +13,6 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { EventEmitter } from 'events';
 import { WebSocket } from 'ws';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
@@ -21,6 +20,7 @@ import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { MeshProxyTunnelDialer } from '../services/MeshProxyTunnelDialer';
 import { ImageUpdateService } from '../services/ImageUpdateService';
 import { withLoopbackTargetProtection } from './helpers/allowLoopbackTargets';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -30,7 +30,7 @@ type ManageRole = 'admin' | 'node-admin';
 type DeniedRole = 'viewer' | 'deployer';
 
 function authToken(username: string, role: string, tv: number): string {
-  return jwt.sign({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  return signTestSession({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 /**

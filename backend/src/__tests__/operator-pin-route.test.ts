@@ -21,6 +21,7 @@ import {
   assessOperatorPinRequest,
   isLoopbackAddress,
 } from '../helpers/operatorPinBlock';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -52,7 +53,7 @@ beforeAll(async () => {
     role: 'viewer',
   });
   const viewer = db.getUser(viewerId)!;
-  viewerToken = jwt.sign(
+  viewerToken = signTestSession(
     { username: viewer.username, role: viewer.role, tv: viewer.token_version },
     TEST_JWT_SECRET,
   );

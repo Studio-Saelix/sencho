@@ -7,9 +7,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import http from 'http';
 import bcrypt from 'bcrypt';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -89,7 +89,7 @@ beforeAll(async () => {
     role: 'viewer',
   });
   const viewer = db.getUserByUsername('settings-scoped-viewer')!;
-  viewerBearer = jwt.sign(
+  viewerBearer = signTestSession(
     { username: 'settings-scoped-viewer', role: 'viewer', tv: viewer.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },
@@ -301,7 +301,7 @@ describe('remote proxy scoped node-admin settings writes', () => {
       role: 'node-admin',
     });
     const nodeAdmin = db.getUserByUsername('settings-global-na')!;
-    const nodeAdminBearer = jwt.sign(
+    const nodeAdminBearer = signTestSession(
       { username: 'settings-global-na', role: 'node-admin', tv: nodeAdmin.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '5m' },

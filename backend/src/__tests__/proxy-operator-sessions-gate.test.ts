@@ -9,9 +9,9 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import http from 'http';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -122,7 +122,7 @@ beforeAll(async () => {
   const { DatabaseService } = await import('../services/DatabaseService');
   const db = DatabaseService.getInstance();
 
-  adminBearer = jwt.sign(
+  adminBearer = signTestSession(
     { username: TEST_USERNAME, role: 'admin' },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

@@ -6,8 +6,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 /**
  * Fixed, test-only API token with a valid `sen_sk_` checksum, and its
@@ -35,7 +35,7 @@ function auth(token: string): { Authorization: string } {
 function makeUser(username: string, role: 'viewer' | 'admin' = 'viewer'): { id: number; token: string } {
     const id = db.addUser({ username, password_hash: 'x', role });
     const user = db.getUser(id)!;
-    const token = jwt.sign({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
+    const token = signTestSession({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
     return { id, token };
 }
 

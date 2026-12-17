@@ -7,7 +7,6 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
@@ -20,12 +19,13 @@ import { ProviderWebhookService } from '../services/gitops/providerWebhooks/Prov
 import { GitProviderWebhookStore } from '../services/gitops/providerWebhooks/store';
 import { GitOpsTransitions } from '../services/gitops/transitions';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
 
 function adminToken(): string {
-    return jwt.sign({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function seedGitSource(stackName: string): void {

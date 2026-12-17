@@ -22,6 +22,7 @@ import {
   TEST_USERNAME,
   TEST_JWT_SECRET,
 } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 // Match the server-side otplib configuration so test-generated OTPs are
 // accepted by the verify path.
@@ -36,7 +37,7 @@ let MfaService: typeof import('../services/MfaService').MfaService;
 function adminToken(): string {
   const db = DatabaseService.getInstance();
   const user = db.getUserByUsername(TEST_USERNAME)!;
-  return jwt.sign(
+  return signTestSession(
     { username: TEST_USERNAME, role: 'admin', tv: user.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '1m' },
@@ -437,7 +438,7 @@ describe('MFA enrol + confirm', () => {
     const userId = start.body.id as number;
     const db = DatabaseService.getInstance();
     const user = db.getUserByUsername('enroller')!;
-    const userToken = jwt.sign(
+    const userToken = signTestSession(
       { username: 'enroller', role: 'viewer', tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -473,7 +474,7 @@ describe('MFA enrol + confirm', () => {
   it('rejects enroll/start when already enrolled', async () => {
     const db = DatabaseService.getInstance();
     const user = db.getUserByUsername('enroller')!;
-    const token = jwt.sign(
+    const token = signTestSession(
       { username: 'enroller', role: 'viewer', tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -487,7 +488,7 @@ describe('MFA enrol + confirm', () => {
   it('disable without a valid code returns 401 and MFA stays enabled', async () => {
     const db = DatabaseService.getInstance();
     const user = db.getUserByUsername('enroller')!;
-    const token = jwt.sign(
+    const token = signTestSession(
       { username: 'enroller', role: 'viewer', tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -504,7 +505,7 @@ describe('MFA enrol + confirm', () => {
     const db = DatabaseService.getInstance();
     const { userId, backupCodes } = await seedMfaUser('disabler-backup', 'mfapassword123');
     const user = db.getUser(userId)!;
-    const token = jwt.sign(
+    const token = signTestSession(
       { username: 'disabler-backup', role: 'viewer', tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -531,7 +532,7 @@ describe('POST /api/users/:id/mfa/reset', () => {
       .set('Authorization', `Bearer ${adminToken()}`)
       .send({ username: 'nonadmin', password: 'nonadminpass123', role: 'viewer' });
     const nonAdmin = db.getUserByUsername('nonadmin')!;
-    const nonAdminToken = jwt.sign(
+    const nonAdminToken = signTestSession(
       { username: 'nonadmin', role: 'viewer', tv: nonAdmin.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -602,7 +603,7 @@ describe('PUT /api/auth/mfa/sso-bypass', () => {
     const db = DatabaseService.getInstance();
     const { userId } = await seedMfaUser('ssouser', 'ssouserpass123');
     const user = db.getUserById(userId)!;
-    const token = jwt.sign(
+    const token = signTestSession(
       { username: user.username, role: user.role, tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -766,7 +767,7 @@ describe('MFA enrol/start overwrites a prior pending secret', () => {
     const userId = db.addUser({ username, password_hash: passwordHash, role: 'viewer' });
 
     const user = db.getUser(userId)!;
-    const token = jwt.sign(
+    const token = signTestSession(
       { username, role: 'viewer', tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },

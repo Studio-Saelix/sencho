@@ -32,6 +32,7 @@ import {
   TEST_USERNAME,
 } from './helpers/setupTestDb';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -65,7 +66,7 @@ const NAVIGATION_DOC = {
 function adminAuth(): { cookie: string; userId: number } {
   const db = DatabaseService.getInstance();
   const user = db.getUserByUsername(TEST_USERNAME)!;
-  const token = jwt.sign(
+  const token = signTestSession(
     { username: TEST_USERNAME, role: 'admin', tv: user.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '1m' },
@@ -77,7 +78,7 @@ async function seedUser(username: string, role: 'viewer' | 'admin'): Promise<{ u
   const db = DatabaseService.getInstance();
   const passwordHash = await bcrypt.hash('Password123!', 1);
   const userId = db.addUser({ username, password_hash: passwordHash, role });
-  const token = jwt.sign(
+  const token = signTestSession(
     { username, role, tv: db.getUserByUsername(username)!.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '1m' },

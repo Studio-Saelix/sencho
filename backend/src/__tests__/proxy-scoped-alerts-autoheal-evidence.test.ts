@@ -8,7 +8,6 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import http from 'http';
 import bcrypt from 'bcrypt';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import {
   PROXY_ROLE_HEADER,
@@ -18,6 +17,7 @@ import {
 import { DatabaseService } from '../services/DatabaseService';
 import { classifyStackApiPath } from '../helpers/stackRouteAuth';
 import { REMOTE_READ_FAILURE_HEADER } from '../proxy/interactiveRemoteRead';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -175,7 +175,7 @@ beforeAll(async () => {
     role: 'deployer',
   });
   const deployerUser = db.getUserByUsername('proxy-evid-deployer')!;
-  deployerBearer = jwt.sign(
+  deployerBearer = signTestSession(
     { username: 'proxy-evid-deployer', role: 'deployer', tv: deployerUser.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },
@@ -188,7 +188,7 @@ beforeAll(async () => {
     role: 'node-admin',
   });
   const naUser = db.getUserByUsername('proxy-evid-nodeadmin')!;
-  nodeAdminBearer = jwt.sign(
+  nodeAdminBearer = signTestSession(
     { username: 'proxy-evid-nodeadmin', role: 'node-admin', tv: naUser.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

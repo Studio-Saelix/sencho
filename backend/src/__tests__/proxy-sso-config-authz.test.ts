@@ -8,9 +8,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import http from 'http';
 import request from 'supertest';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
-import jwt from 'jsonwebtoken';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -62,7 +62,7 @@ beforeAll(async () => {
   const { DatabaseService } = await import('../services/DatabaseService');
   const db = DatabaseService.getInstance();
 
-  adminToken = jwt.sign({ username: 'testadmin', role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1h' });
+  adminToken = signTestSession({ username: 'testadmin', role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1h' });
 
   // Create a full-admin API token via the shared test helper
   const admin = db.getUserByUsername('testadmin');

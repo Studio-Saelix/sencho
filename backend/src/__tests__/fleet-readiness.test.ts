@@ -17,7 +17,6 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { READINESS_DOMAINS } from '../services/readiness/types';
@@ -32,6 +31,7 @@ import type {
   StackReadinessRow,
 } from '../services/readiness/types';
 import type { ReadinessVerdict, RollbackOverall } from '../services/updateGuard/types';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -80,7 +80,7 @@ beforeAll(async () => {
   ({ NodeRegistry } = await import('../services/NodeRegistry'));
   ({ DatabaseService } = await import('../services/DatabaseService'));
 
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
   authHeader = `Bearer ${token}`;
 
   const db = DatabaseService.getInstance();
@@ -89,7 +89,7 @@ beforeAll(async () => {
   const viewer = db.getUserByUsername('readiness-viewer')!;
   // The request helper takes a whole header value, so the scheme goes on here
   // rather than inside the helper, exactly as `authHeader` is built above.
-  const viewerJwt = jwt.sign(
+  const viewerJwt = signTestSession(
     { username: 'readiness-viewer', role: 'viewer', tv: viewer.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '1m' },

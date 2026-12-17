@@ -28,6 +28,7 @@ import {
   PROXY_TIER_HEADER,
 } from '../services/license-headers';
 import type { UserRole } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 type Transport = 'proxy' | 'pilot';
 interface Hop { url: string; headers: http.IncomingHttpHeaders }
@@ -102,7 +103,7 @@ function seedUser(role: UserRole): { id: number; username: string; authorization
   const db = DatabaseService.getInstance();
   const username = `hop-${role}-${++seq}`;
   const id = db.addUser({ username, password_hash: 'unused', role });
-  const token = jwt.sign({ username, role, tv: db.getUser(id)!.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  const token = signTestSession({ username, role, tv: db.getUser(id)!.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
   return { id, username, authorization: `Bearer ${token}` };
 }
 

@@ -8,12 +8,12 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import WebSocket from 'ws';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { createTestApiToken, unbackedApiToken } from './helpers/apiTokenTestHelper';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import type { UserRole } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 type Scope = 'read-only' | 'deploy-only' | 'full-admin';
 
@@ -39,7 +39,7 @@ function seedUser(role: UserRole): { id: number; username: string; session: stri
   const username = `owner-${role}-${++seq}`;
   const id = db.addUser({ username, password_hash: 'unused', role });
   const tv = db.getUser(id)!.token_version;
-  const session = jwt.sign({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  const session = signTestSession({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '5m' });
   return { id, username, session };
 }
 

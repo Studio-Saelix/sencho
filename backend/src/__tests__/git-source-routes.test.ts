@@ -33,6 +33,7 @@ import { PROXY_DEPLOY_ACTOR_HEADER, PROXY_DEPLOY_SOURCE_HEADER, PROXY_ROLE_HEADE
 import { withLoopbackTargetProtection } from './helpers/allowLoopbackTargets';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import { ROLE_PERMISSIONS } from '../middleware/permissions';
+import { signTestSession } from './helpers/sessionToken';
 
 // ── Hoisted mocks (must come before importing the app) ─────────────────
 
@@ -74,15 +75,15 @@ let tmpDir: string;
 let app: import('express').Express;
 
 function adminToken(): string {
-    return jwt.sign({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function viewerToken(): string {
-    return jwt.sign({ username: 'viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: 'viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function nodeAdminToken(): string {
-    return jwt.sign({ username: 'node-admin', role: 'node-admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: 'node-admin', role: 'node-admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 beforeAll(async () => {
@@ -1393,7 +1394,7 @@ describe('GET /api/stacks/:stackName/git-source/manifest', () => {
         seedGitSource('manifest-denied');
         const res = await request(app)
             .get('/api/stacks/manifest-denied/git-source/manifest')
-            .set('Authorization', `Bearer ${jwt.sign({ username: 'viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`);
+            .set('Authorization', `Bearer ${signTestSession({ username: 'viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`);
         // viewer lacks stack:read for this stack
         expect([401, 403]).toContain(res.status);
     });
@@ -1692,7 +1693,7 @@ describe('POST /api/stacks/:stackName/git-source/pull permissions and actor', ()
         seedGitSource('existing-stack');
         const res = await request(app)
             .post('/api/stacks/existing-stack/git-source/pull')
-            .set('Authorization', `Bearer ${jwt.sign({ username: 'viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`);
+            .set('Authorization', `Bearer ${signTestSession({ username: 'viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`);
         expect([401, 403]).toContain(res.status);
     });
 
@@ -2197,7 +2198,7 @@ describe('POST /api/git-sources/ssh-host-key', () => {
         if (!deployer) throw new Error('expected deployer user');
         const res = await request(app)
             .post('/api/git-sources/ssh-host-key')
-            .set('Authorization', `Bearer ${jwt.sign({ username: deployer.username, role: deployer.role, userId: deployer.id }, TEST_JWT_SECRET, { expiresIn: '1m' })}`)
+            .set('Authorization', `Bearer ${signTestSession({ username: deployer.username, role: deployer.role, userId: deployer.id }, TEST_JWT_SECRET, { expiresIn: '1m' })}`)
             .send({ repo_url: 'git@github.com:example/repo.git' });
         expect(res.status).toBe(403);
     });
@@ -3053,7 +3054,7 @@ describe('git-source polling settings', () => {
             password_hash: 'test',
             role: 'viewer',
         });
-        pollingViewerToken = jwt.sign(
+        pollingViewerToken = signTestSession(
             { username: 'polling-viewer', role: 'viewer' },
             TEST_JWT_SECRET,
             { expiresIn: '1m' },
@@ -3238,7 +3239,7 @@ describe('Git source SOPS identities', () => {
             role: 'viewer',
         });
         const user = DatabaseService.getInstance().getUserByUsername('sops-viewer')!;
-        sopsViewerToken = jwt.sign(
+        sopsViewerToken = signTestSession(
             { username: 'sops-viewer', role: 'viewer', tv: user.token_version },
             TEST_JWT_SECRET,
             { expiresIn: '1m' },

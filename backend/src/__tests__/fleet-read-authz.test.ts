@@ -6,10 +6,10 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { _resetLocalFleetBuildSharesForTests } from '../helpers/localFleetBuildShare';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -35,7 +35,7 @@ beforeAll(async () => {
   db.addUser({ username: 'fleet-deployer', password_hash: hash, role: 'deployer' });
   const sign = (username: string, role: string): string => {
     const user = db.getUserByUsername(username)!;
-    return jwt.sign({ username, role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username, role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
   };
   viewerToken = sign('fleet-viewer', 'viewer');
   deployerToken = sign('fleet-deployer', 'deployer');

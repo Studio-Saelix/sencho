@@ -17,8 +17,8 @@ import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest
 import http from 'http';
 import type { AddressInfo } from 'net';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -37,7 +37,7 @@ beforeAll(async () => {
 
   // authMiddleware resolves the role from the DB row, so a bearer for the
   // seeded admin proxies with admin privileges (skips the cross-node RBAC probe).
-  adminBearer = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  adminBearer = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 
   // Loopback "remote": returns [] for GETs; hangs mid-body for the abort path.
   captureServer = http.createServer((req, res) => {
