@@ -14,12 +14,13 @@
  * PORTFOLIO_KIND=direct for a Direct fleet instead of a Blueprint one. Run the
  * bench alone (`-t measures`) so it starts from an empty fleet.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { appendFileSync } from 'fs';
 import type { Request } from 'express';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 import { DatabaseService } from '../services/DatabaseService';
+import { FileSystemService } from '../services/FileSystemService';
 import { CacheService } from '../services/CacheService';
 import { GitOpsStore, emptyTargetRow, runWithGitOpsReadBatch } from '../services/gitops/store';
 import { buildGitOpsReadBatch } from '../services/gitops/readBatch';
@@ -115,14 +116,22 @@ function seedFleet(kind: Kind, count: number): void {
       const genId = `${id}-gen`;
       // Every fourth application has no accepted generation yet.
       const accepted = i % 4 === 0 ? null : genId;
-      store.insertGeneration(gen(genId, id));
+      // Odd Direct applications carry a managed-project manifest, so a Git source
+      // whose applied commit differs produces managed-project drift.
+      store.insertGeneration({ ...gen(genId, id), manifest_version: kind === 'direct' && i % 2 === 1 ? 1 : 0 });
       if (kind === 'direct') {
         store.insertApplication({
           ...directApplicationFixture(id, stack),
           accepted_generation_id: accepted,
           desired_commit_sha: 'abc123',
         });
-        db.upsertGitSource(sourceInput(stack));
+        // Every sixth Direct application has no Git source at all.
+        if (i % 6 !== 5) {
+          db.upsertGitSource(sourceInput(stack));
+          if (i % 2 === 1 && i % 3 === 0) {
+            db.getDb().prepare('UPDATE stack_git_sources SET last_applied_commit_sha = ? WHERE stack_name = ?').run('deadbeef', stack);
+          }
+        }
       } else {
         const blueprint = db.createBlueprint({
           name: `${prefix}-${i}`, description: null, compose_content: 'services:\n  app:\n    image: nginx\n',
@@ -156,11 +165,12 @@ function seedFleet(kind: Kind, count: number): void {
         });
         // The last node has no run at all, so a known-absent lookup is exercised.
         if (index === 4) return;
-        db.insertHealthGateRun(healthRun(`${id}-run-${nodeId}`, nodeId, runStack, genId));
         if (index === 0 && i % 5 === 0) {
-          // A tie on started_at: the id decides.
+          // A tie on started_at: only the id decides, and the higher id goes in
+          // first so insertion order alone would pick the wrong run.
           db.insertHealthGateRun(healthRun(`${id}-run-${nodeId}-tie`, nodeId, runStack, genId, { status: 'failed' }));
         }
+        db.insertHealthGateRun(healthRun(`${id}-run-${nodeId}`, nodeId, runStack, genId));
         if (index === 0 && i % 3 === 0) {
           db.insertHealthGateRun(healthRun(`${id}-run-${nodeId}-failed`, nodeId, runStack, genId, {
             status: 'failed', reason: 'container exited', started_at: 100, ended_at: 110,
@@ -279,7 +289,27 @@ describe('GitOps portfolio scale', () => {
       expect(sql.filter((text) => text.includes(pattern)), pattern).toEqual([]);
     }
     // What remains is a fixed handful plus the Blueprint row lookups the batch does not cover.
-    expect(queries).toBeLessThanOrEqual(3 * SIZE + 40);
+    expect(queries).toBeLessThanOrEqual(3 * SIZE + 20);
+  });
+
+  it('reads Direct applications after the stack listing, so a row removed meanwhile is not served', async () => {
+    const store = GitOpsStore.getInstance();
+    const victim = 'scale-dr-app-1';
+    const setStatus = (status: string) => DatabaseService.getInstance().getDb()
+      .prepare('UPDATE gitops_applications SET lifecycle_status = ? WHERE id = ?').run(status, victim);
+    const spy = vi.spyOn(FileSystemService.prototype, 'getStacksStrict').mockImplementation(async () => {
+      // The application is retired while the stack listing is in flight.
+      setStatus('deleted');
+      return [];
+    });
+    try {
+      const { rows } = await run();
+      expect(rows.some((row) => row.id.endsWith(`:${victim}`))).toBe(false);
+    } finally {
+      spy.mockRestore();
+      setStatus('active');
+    }
+    expect(store.getApplication(victim)?.lifecycle_status).toBe('active');
   });
 
   it('reports each Direct stack once and still reports a source no application owns', async () => {
@@ -304,6 +334,9 @@ describe('GitOps portfolio scale', () => {
     const healthDrift = batched.filter((projection) => projection.targetMode !== 'not_applicable'
       && projection.drift.some((item) => item.class === 'health'));
     expect(healthDrift.length).toBeGreaterThan(0);
+    const managedDrift = batched.filter((projection) => projection.targetMode !== 'not_applicable'
+      && projection.drift.some((item) => item.class === 'managed_project'));
+    expect(managedDrift.length).toBeGreaterThan(0);
   });
 
   it('picks the same latest stack run as the single read, across ties, scopes and chunk boundaries', () => {
@@ -312,8 +345,9 @@ describe('GitOps portfolio scale', () => {
     // More pairs than one chunk, so the multi-chunk path runs.
     db.getDb().transaction(() => {
       for (let i = 0; i < 450; i += 1) {
-        db.insertHealthGateRun(healthRun(`chunk-${i}-a`, nodeId, `chunk-stack-${i}`, 'g'));
+        // Same started_at; the higher id is inserted first, so only `id DESC` picks it.
         db.insertHealthGateRun(healthRun(`chunk-${i}-b`, nodeId, `chunk-stack-${i}`, 'g', { status: 'failed' }));
+        db.insertHealthGateRun(healthRun(`chunk-${i}-a`, nodeId, `chunk-stack-${i}`, 'g'));
       }
     })();
     const pairs = [
@@ -327,12 +361,16 @@ describe('GitOps portfolio scale', () => {
       expect(batched.get(`${pair.nodeId}/${pair.stackName}`)).toBe(single?.id);
     }
     expect(batched.has(`${nodeId}/no-such-stack`)).toBe(false);
+    // The expected winner is the higher id, not merely whatever the single read returns.
+    expect(batched.get(`${nodeId}/chunk-stack-0`)).toBe('chunk-0-b');
+    expect(batched.get(`${nodeId}/chunk-stack-449`)).toBe('chunk-449-b');
   });
 
   it('releases the batch after a throw and after a refused await, and refuses nesting', () => {
     const empty = buildGitOpsReadBatch([], []);
     expect(() => runWithGitOpsReadBatch(empty, () => { throw new Error('boom'); })).toThrow('boom');
     expect(() => runWithGitOpsReadBatch(empty, () => Promise.resolve() as never)).toThrow(/await/);
+    expect(() => runWithGitOpsReadBatch(empty, () => ({ then: () => undefined }) as never)).toThrow(/await/);
     expect(() => runWithGitOpsReadBatch(empty, () => runWithGitOpsReadBatch(empty, () => 1))).toThrow(/already active/);
     // Every refusal released the batch, so a later run starts clean.
     expect(runWithGitOpsReadBatch(empty, () => 1)).toBe(1);
