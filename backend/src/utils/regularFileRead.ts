@@ -8,7 +8,8 @@ export type RegularFileRead =
 
 /**
  * Read a file only if it is a regular file. One descriptor decides that and
- * reads the bytes, so the file checked is the file read.
+ * reads the bytes, so the file checked is the file read; a path the process
+ * cannot open at all is judged by a stat of the path, and never read.
  *
  * The open adds O_NONBLOCK, so a FIFO opens at once instead of waiting for a
  * writer, and is then reported as `not_regular`; O_NOCTTY keeps a terminal from
@@ -16,9 +17,14 @@ export type RegularFileRead =
  * path component is reported as `not_regular` (parent components are still
  * followed). With `maxBytes`, at most one byte more than the cap is read, so a
  * file that grows after the size check is reported as `too_large`; without it
- * the whole file is read. A missing file is `absent`. A special file the
- * process may not open is classified by its type; any other open failure,
- * including a link loop that is followed, is thrown.
+ * the whole file is read. A missing file is `absent`.
+ *
+ * A path that cannot be opened because of permissions (EACCES, EPERM) or a
+ * missing driver (ENODEV) is `not_regular` when its type, read with `lstat`
+ * under `noFollow` and `stat` otherwise, is not a regular file, and `absent`
+ * when it is gone by then; an unreadable regular file throws the open error.
+ * Every other open failure is thrown, including ENOTDIR and a link loop that
+ * is followed or sits in a parent directory.
  */
 export async function readRegularFile(
   filePath: string,
@@ -32,13 +38,22 @@ export async function readRegularFile(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return { status: 'absent' };
-    // ELOOP under O_NOFOLLOW is the link itself. ENXIO is a socket, or a
-    // device that cannot be opened this way. Neither is a regular file.
-    if ((code === 'ELOOP' && opts.noFollow) || code === 'ENXIO') return { status: 'not_regular' };
-    // A directory or device this process may not open still has a type that
-    // needs no permission to read; only an unreadable regular file is an error.
-    if (code === 'EACCES' || code === 'EPERM' || code === 'ENODEV') {
-      const stat = await (opts.noFollow ? fsPromises.lstat(filePath) : fsPromises.stat(filePath));
+    // ENXIO is a socket, or a device that cannot be opened this way.
+    if (code === 'ENXIO') return { status: 'not_regular' };
+    // Under O_NOFOLLOW, ELOOP is the final link itself, or a loop in a parent
+    // directory; only the first means "not a regular file".
+    // A directory or device this process may not open can still be classified
+    // by its type, which a stat gives without opening it; only an unreadable
+    // regular file is an error.
+    const classifiable = (code === 'ELOOP' && opts.noFollow) || code === 'EACCES' || code === 'EPERM' || code === 'ENODEV';
+    if (classifiable) {
+      let stat: import('fs').Stats;
+      try {
+        stat = await (opts.noFollow ? fsPromises.lstat(filePath) : fsPromises.stat(filePath));
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'absent' };
+        throw err;
+      }
       if (!stat.isFile()) return { status: 'not_regular' };
     }
     throw err;

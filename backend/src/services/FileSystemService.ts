@@ -3455,15 +3455,15 @@ export class FileSystemService {
   ): Promise<'removed' | 'absent' | 'modified' | 'not_regular'> {
     // The leaf is not followed, so a link at the path is judged as the link.
     const safePath = await this.resolveScopedLeafPath(stackName, relPath);
-    // The hash covers the bytes read through the descriptor that proved the file
-    // regular. The unlink is by name, since Node has no unlink through a
-    // descriptor, so anyone who can write this file or its directory can still
-    // change what the name points at before the unlink. That exposure is limited
-    // to files they already control.
     const read = await readRegularFile(safePath, { noFollow: true });
     if (read.status === 'absent') return 'absent';
     if (read.status !== 'ok') return 'not_regular';
     if (sha256HexBuffer(read.bytes) !== expectedSha256) return 'modified';
+    // The hash covers the bytes read through the descriptor that proved the file
+    // regular. The unlink is by name, since Node has no unlink through a
+    // descriptor. Someone who can write the stack directory can swap the name,
+    // and someone who can write the file can change its bytes, between the hash
+    // and the unlink. Both can already alter or delete this file.
     await fsPromises.unlink(safePath);
     return 'removed';
   }

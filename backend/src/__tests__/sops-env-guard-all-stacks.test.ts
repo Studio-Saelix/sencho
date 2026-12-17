@@ -107,7 +107,7 @@ describe('encrypted env guard on stacks without a Git source', () => {
   });
 });
 
-describe('special files the guard meets', () => {
+describe('files the guard cannot read as regular files', () => {
   async function within<T>(promise: Promise<T>, ms: number): Promise<T | 'timed out'> {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<'timed out'>((resolve) => { timer = setTimeout(() => resolve('timed out'), ms); });
@@ -132,11 +132,18 @@ describe('special files the guard meets', () => {
     expect(await within(guard(stackName), 2000)).toBeUndefined();
   });
 
-  it('still refuses with its own message when .env is a link loop', async () => {
+  it('reports a link-loop .env with the guard\'s own unreadable-file message', async () => {
     const stackName = plainStack({});
     const dir = path.join(NodeRegistry.getInstance().getComposeDir(NodeRegistry.getInstance().getDefaultNodeId()), stackName);
     fs.symlinkSync('.env', path.join(dir, '.env'));
     await expect(guard(stackName)).rejects.toThrow(/Could not read project env file "\.env"/);
+  });
+
+  it('names the Blueprint marker when it cannot be read', async () => {
+    const stackName = plainStack({});
+    const dir = path.join(NodeRegistry.getInstance().getComposeDir(NodeRegistry.getInstance().getDefaultNodeId()), stackName);
+    fs.symlinkSync('.blueprint.json', path.join(dir, '.blueprint.json'));
+    await expect(guard(stackName)).rejects.toThrow(`Could not read the Blueprint marker of stack "${stackName}".`);
   });
 });
 
