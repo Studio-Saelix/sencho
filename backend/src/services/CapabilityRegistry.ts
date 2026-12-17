@@ -122,6 +122,10 @@ export const CAPABILITIES = [
   // `cred` and `token_id`) and verify a hub-delegated token on the session-gated
   // administrative routes. A hub never mints version 2 to a node without it.
   'operator-assertion-v2',
+  // A node whose `POST /api/operator-trust/retirements` route accepts signed
+  // retirement proofs for pinned hub keys over its node credential. Advertised
+  // only because the route is installed with it.
+  'operator-key-retirement-v1',
 ] as const;
 
 /**

@@ -6403,6 +6403,107 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /api/operator-trust/retirements:
+    post:
+      operationId: pushHubKeyRetirements
+      tags: [Operator Trust]
+      summary: Tell this node that hub keys are retired
+      description: >
+        Called by the hub with this node's own node credential, never by a person.
+        A browser session, an API token and a hub operator are all refused with
+        `403 NODE_PROXY_REQUIRED`. Each notice is checked against a key this node
+        already pinned for that hub instance: it must be signed by the very key it
+        retires. The route can only mark an already pinned key retired. It cannot
+        add a key, change a role or read anything, an unpinned key id is ignored,
+        and an invalid proof changes nothing. A repeat answers `already_retired`.
+        The recorded retirement time is never later than the moment the node
+        received the notice. The response never carries key material. A node
+        advertises `operator-key-retirement-v1` in `/api/meta` when it has this
+        route; a node without it keeps accepting a retired key until it is updated.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [instanceId, notices]
+              properties:
+                instanceId:
+                  type: string
+                  format: uuid
+                  description: The hub instance that issued the notices.
+                notices:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [kid, retiredAt, signature]
+                    properties:
+                      kid:
+                        type: string
+                        pattern: "^hk_[0-9a-f]{32}$"
+                      retiredAt:
+                        type: integer
+                        description: Hub retirement time in milliseconds since the epoch.
+                      signature:
+                        type: string
+                        description: Base64url Ed25519 signature by the retired key over the retirement statement.
+      responses:
+        "200":
+          description: One result per notice, in request order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [kid, result]
+                      properties:
+                        kid:
+                          type: string
+                        result:
+                          type: string
+                          enum: [marked, already_retired, unknown_pin, other_instance, invalid_proof]
+                          description: >
+                            `marked` means the key was pinned and is now retired.
+                            `already_retired` is a repeat. `unknown_pin` means this
+                            node holds no pin for that key id. `other_instance` means it
+                            holds a pin under that id for a different hub, so the notice
+                            says nothing about it and the sender must not treat the key
+                            as retired there. `invalid_proof` means the signature did not
+                            verify and nothing changed.
+        "400":
+          description: The body is not a list of retirement notices, or it carries anything else.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: >
+            The node could not read or save its pinned hub keys (`code` is
+            `KEYRING_UNAVAILABLE`). No result is reported, so a sender must not
+            read this as `unknown_pin` or as retired. A retirement that could not
+            be saved keeps the key refused in the running process, but is reported
+            only once it is saved. Send the same request again; applying a notice
+            twice is a no-op.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /api/operator-trust/trusted-hubs:
     get:
       operationId: listTrustedHubs

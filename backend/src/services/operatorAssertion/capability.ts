@@ -19,3 +19,12 @@ export const OP_ASSERTION_V2_CAPABILITY = 'operator-assertion-v2';
 
 /** Cache namespace for the per-target version 2 capability answer. */
 export const OP_ASSERTION_V2_CACHE_NAMESPACE = 'operator-assertion-v2';
+
+/**
+ * Capability advertised by a node that accepts retirement proofs for already
+ * pinned hub keys on `POST /api/operator-trust/retirements`, using only its
+ * node credential. The hub pushes a retirement to a proxy node only when this
+ * is advertised; a proxy node without it keeps accepting a retired key until it
+ * is updated.
+ */
+export const OP_KEY_RETIREMENT_CAPABILITY = 'operator-key-retirement-v1';
