@@ -151,4 +151,39 @@ describe('a bridge whose client is already gone', () => {
       proxySpy.mockRestore();
     }
   });
+
+  it('mints no console token for a client that left during the target check', async () => {
+    const { IncomingMessage } = await import('http');
+    const { Socket } = await import('net');
+    const { PassThrough } = await import('stream');
+    const tokenRequests: string[] = [];
+    const tokenServer = http.createServer((req, res) => {
+      tokenRequests.push(req.url ?? '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'console-token' }));
+    });
+    await new Promise<void>((resolve) => tokenServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const req = new IncomingMessage(new Socket());
+      req.url = '/api/system/host-console';
+      req.headers.host = 'hub.example';
+      const socket = new PassThrough();
+      const forwarding = handleRemoteForwarder(req, socket, Buffer.alloc(0), {
+        pathname: '/api/system/host-console',
+        target: {
+          apiUrl: `http://127.0.0.1:${(tokenServer.address() as import('net').AddressInfo).port}`,
+          apiToken: 'node-token',
+          trustedLoopback: false,
+        },
+      });
+      // The forwarder is now awaiting its target check; the client leaves.
+      socket.destroy();
+      await forwarding;
+      expect(tokenRequests).toEqual([]);
+    } finally {
+      tokenServer.closeAllConnections();
+      await new Promise<void>((resolve) => tokenServer.close(() => resolve()));
+    }
+  });
 });
+

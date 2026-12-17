@@ -269,7 +269,9 @@ export function attachUpgrade(
           token_version: resolved.user.token_version,
         };
         // Signing out of this session destroys the socket, whichever handler
-        // (local or a bridge to a remote node) ends up owning it.
+        // (local or a bridge to a remote node) ends up owning it. Keep this
+        // in the same synchronous step as the resolver: justResolved skips a
+        // second read of the session, which is only safe with no await between.
         trackSessionSocket(resolved.session.id, socket, { justResolved: true });
       }
 

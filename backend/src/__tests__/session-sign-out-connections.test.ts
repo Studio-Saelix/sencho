@@ -163,6 +163,19 @@ describe('WebSockets of a signed-out session', () => {
     otherWs.close();
   });
 
+  it('reads the session once per upgrade', async () => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const token = await signIn();
+    const spy = vi.spyOn(DatabaseService.getInstance(), 'getUserSession');
+    try {
+      const ws = await openSocket(token, '/ws/notifications');
+      expect(spy).toHaveBeenCalledTimes(1);
+      ws.close();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('refuses a token without a session id at upgrade, and an unscoped token that names no user', async () => {
     const legacy = jwt.sign({ username: TEST_USERNAME, role: 'admin', tv: 1 }, TEST_JWT_SECRET, { expiresIn: '1h' });
     expect(await upgradeStatus(legacy, '/ws/notifications')).toBe(401);
@@ -203,7 +216,8 @@ describe('WebSockets of a signed-out session', () => {
       .set('Cookie', `sencho_token=${changer}`)
       .send({ oldPassword: 'first-password-123', newPassword: 'second-password-456' });
     expect(res.status).toBe(200);
-    // Longer than the bridge close grace, so a delayed close would show.
+    // Longer than BRIDGE_CLOSE_GRACE_MS (proxy/websocketProxy.ts), so a
+    // delayed close would show.
     await new Promise((resolve) => setTimeout(resolve, 1500));
 
     // The other device's requests are refused, but its open socket stays.
@@ -313,3 +327,45 @@ describe('every event stream is tied to its session', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+describe('the container log stream', () => {
+  async function streamWith(beforeLogs: (res: import('events').EventEmitter & { destroyed: boolean }) => void, sessionId?: string) {
+    const { default: DockerController } = await import('../services/DockerController');
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const { EventEmitter } = await import('events');
+    const { PassThrough } = await import('stream');
+    const controller = DockerController.getInstance(DatabaseService.getInstance().getLocalNodeId() ?? undefined);
+    const logStream = new PassThrough();
+    const logs = vi.fn(async () => logStream);
+    const docker = (controller as unknown as { docker: { getContainer: (id: string) => unknown } }).docker;
+    const spy = vi.spyOn(docker, 'getContainer').mockReturnValue({ logs } as never);
+    const res = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writableEnded: false,
+      setHeader: vi.fn(),
+      flushHeaders: vi.fn(),
+      write: vi.fn(),
+      end: vi.fn(),
+      destroy: (): void => { res.destroyed = true; res.emit('close'); },
+    });
+    const req = Object.assign(new EventEmitter(), { sessionId });
+    logs.mockImplementation(async () => { beforeLogs(res); return logStream; });
+    try {
+      await controller.streamContainerLogs('demo', req, res);
+    } finally {
+      spy.mockRestore();
+    }
+    return { logStream, logs };
+  }
+
+  it('ends the docker stream when the response closed while it was being opened', async () => {
+    const { logStream } = await streamWith((res) => { res.destroyed = true; res.emit('close'); });
+    expect(logStream.destroyed).toBe(true);
+  });
+
+  it('never opens a docker stream for a session that has already ended', async () => {
+    const { logs } = await streamWith(() => {}, 'ended-or-unknown-session');
+    expect(logs).not.toHaveBeenCalled();
+  });
+});
+

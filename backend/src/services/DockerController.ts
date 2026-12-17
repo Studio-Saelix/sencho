@@ -5385,6 +5385,9 @@ class DockerController {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
     trackSessionStream(req, res);
+    // Tracking closes the response at once when its session has already
+    // ended; do not open a log stream for it.
+    if (res.destroyed) return;
 
     try {
       const logStream = await container.logs({
