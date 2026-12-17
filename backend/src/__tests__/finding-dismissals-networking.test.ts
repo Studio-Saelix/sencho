@@ -4,7 +4,6 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { NETWORKING_FINDING_KINDS } from '../services/network/networkingTypes';
@@ -17,6 +16,7 @@ import {
   networkingFingerprint,
   parseNetworkingKey,
 } from '../services/network/networkingDismissals';
+import { signTestSession } from './helpers/sessionToken';
 
 vi.mock('../services/network/exposureContext', () => ({
   getExposureContext: () => ({ available: true, stackIntent: 'lan', serviceIntents: {}, hasAccessUrls: false }),
@@ -37,12 +37,12 @@ beforeAll(async () => {
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ FindingDismissalStore } = await import('../services/findingDismissals/FindingDismissalStore'));
 
-  adminAuth = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  adminAuth = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   const db = DatabaseService.getInstance();
   localNodeId = db.getNodes().find((node) => node.type === 'local')!.id;
 
   const sign = (username: string, role: string, tv: number) =>
-    `Bearer ${jwt.sign({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    `Bearer ${signTestSession({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   db.addUser({ username: 'net-viewer', password_hash: await bcrypt.hash('password123', 1), role: 'viewer' });
   const viewer = db.getUserByUsername('net-viewer')!;
   viewerAuth = sign('net-viewer', 'viewer', viewer.token_version);

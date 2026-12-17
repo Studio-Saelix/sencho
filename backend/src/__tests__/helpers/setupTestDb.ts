@@ -133,9 +133,9 @@ export async function seedMfaUserWithToken(
 ): Promise<{ userId: number; secret: string; backupCodes: string[]; token: string }> {
   const { userId, secret, backupCodes } = await seedMfaUser(username, password);
   const { DatabaseService } = await import('../../services/DatabaseService');
-  const jwtLib = (await import('jsonwebtoken')).default;
+  const { signTestSession } = await import('./sessionToken');
   const user = DatabaseService.getInstance().getUser(userId)!;
-  const token = jwtLib.sign(
+  const token = signTestSession(
     { username, role: user.role, tv: user.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '1m' },

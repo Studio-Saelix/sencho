@@ -10,6 +10,7 @@ import * as path from 'path';
 import { EventEmitter } from 'events';
 import * as pty from 'node-pty';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -372,7 +373,7 @@ describe('POST /api/system/console-token', () => {
   });
 
   it('returns 200 for admin user', async () => {
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const res = await request(app)
       .post('/api/system/console-token')
       .set('Authorization', `Bearer ${token}`)
@@ -386,7 +387,7 @@ describe('POST /api/system/console-token', () => {
   });
 
   it('returns 400 when path is missing', async () => {
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const res = await request(app)
       .post('/api/system/console-token')
       .set('Authorization', `Bearer ${token}`)
@@ -398,7 +399,7 @@ describe('POST /api/system/console-token', () => {
     const { LicenseService } = await import('../services/LicenseService');
     const spy = vi.spyOn(LicenseService.getInstance(), 'getTier').mockReturnValue('community');
     try {
-      const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+      const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
       const res = await request(app)
         .post('/api/system/console-token')
         .set('Authorization', `Bearer ${token}`)
@@ -420,7 +421,7 @@ describe('POST /api/system/console-token', () => {
     const viewerHash = await bcrypt.hash('viewerpass', 1);
     db.addUser({ username: 'viewer_test', password_hash: viewerHash, role: 'viewer' });
 
-    const token = jwt.sign({ username: 'viewer_test' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: 'viewer_test' }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const res = await request(app)
       .post('/api/system/console-token')
       .set('Authorization', `Bearer ${token}`);
@@ -433,7 +434,7 @@ describe('POST /api/system/console-token', () => {
     const deployerHash = await bcrypt.hash('deployerpass', 1);
     db.addUser({ username: 'deployer_test', password_hash: deployerHash, role: 'deployer' });
 
-    const token = jwt.sign({ username: 'deployer_test' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: 'deployer_test' }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const res = await request(app)
       .post('/api/system/console-token')
       .set('Authorization', `Bearer ${token}`);
@@ -442,7 +443,7 @@ describe('POST /api/system/console-token', () => {
 
   it('returns 403 for API tokens', async () => {
     // Create an API token via the admin endpoint first
-    const adminToken = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const adminToken = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const createRes = await request(app)
       .post('/api/api-tokens')
       .set('Authorization', `Bearer ${adminToken}`)

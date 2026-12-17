@@ -11,6 +11,7 @@ import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { decodeJsonFrame } from '../pilot/protocol';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { nodesRouter } from '../routes/nodes';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -27,11 +28,11 @@ beforeAll(async () => {
   ({ app, server } = await import('../index'));
   const db = DatabaseService.getInstance();
   const user = db.getUserByUsername(TEST_USERNAME)!;
-  admin = jwt.sign({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
+  admin = signTestSession({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
   apiToken = createTestApiToken({ db: DatabaseService, scope: 'full-admin', userId: user.id });
   const viewerName = `bulk-viewer-${Date.now()}`;
   db.addUser({ username: viewerName, password_hash: 'unused', role: 'viewer' });
-  viewer = jwt.sign({ username: viewerName }, TEST_JWT_SECRET);
+  viewer = signTestSession({ username: viewerName }, TEST_JWT_SECRET);
 
   // The auth stack that produces an asserted hub operator lands in a separate
   // change. This probe supplies the same verified principal shape directly so

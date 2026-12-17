@@ -12,8 +12,8 @@ import { execFileSync } from 'child_process';
 import fsSync from 'fs';
 import path from 'path';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -23,7 +23,7 @@ let LicenseService: typeof import('../services/LicenseService').LicenseService;
 function adminToken(): string {
     const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME);
     if (!user) throw new Error(`missing test user ${TEST_USERNAME}`);
-    return jwt.sign(
+    return signTestSession(
         { username: TEST_USERNAME, role: user.role, tv: user.token_version },
         TEST_JWT_SECRET,
         { expiresIn: '5m' },

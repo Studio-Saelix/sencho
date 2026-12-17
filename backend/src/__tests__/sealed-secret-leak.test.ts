@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { cleanupTestDb, setupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { createFakeSecretDocker } from './helpers/fakeSecretDocker';
 import { installInProcessNodeTransport, type InProcessCall } from './helpers/inProcessNodeTransport';
+import { signTestSession } from './helpers/sessionToken';
 
 vi.mock('../helpers/remoteCapabilities', async (importOriginal) => {
   const original = await importOriginal<typeof import('../helpers/remoteCapabilities')>();
@@ -163,7 +164,7 @@ describe('sealed secret leak sweep', () => {
     const doctorReport = await ComposeDoctorService.getInstance().runPreflight(localId, consumer, 'admin');
     expect(doctorReport.findings.some((finding) => finding.ruleId === 'secret-volume-reference')).toBe(true);
     expect((db.getDb().prepare('SELECT COUNT(*) AS n FROM preflight_findings').get() as { n: number }).n).toBeGreaterThan(0);
-    const userBearer = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const userBearer = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
     const dossier = await request(app).get(`/api/stacks/${consumer}/dossier`).set('Authorization', userBearer);
     expect(dossier.status).toBe(200);
     const { captureLocalNodeFiles } = await import('../utils/snapshot-capture');

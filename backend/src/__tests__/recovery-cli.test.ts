@@ -101,6 +101,20 @@ describe('clearSessions', () => {
         const after = db.getUsers().map(u => db.getUserByUsername(u.username)!.token_version);
         after.forEach((v, i) => expect(v).toBe(before[i] + 1));
     });
+
+    it('ends a live session whose session record is still active', async () => {
+        const { resolveUserSession } = await import('../helpers/userSession');
+        const { testSessionId } = await import('./helpers/sessionToken');
+        const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
+        const claims = { username: user.username, tv: user.token_version, sid: testSessionId(user.username) };
+        expect(resolveUserSession(claims).ok).toBe(true);
+
+        clearSessions();
+
+        // The session record is untouched; the token version check refuses it.
+        expect(DatabaseService.getInstance().getUserSession(claims.sid)!.revoked_at).toBeNull();
+        expect(resolveUserSession(claims)).toEqual({ ok: false, reason: 'version' });
+    });
 });
 
 describe('disableSso', () => {

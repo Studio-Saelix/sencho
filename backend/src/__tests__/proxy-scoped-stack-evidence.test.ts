@@ -7,12 +7,12 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import bcrypt from 'bcrypt';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import {
   PROXY_SCOPED_STACK_NAME_HEADER,
   PROXY_SCOPED_STACK_ACTIONS_HEADER,
 } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -119,7 +119,7 @@ beforeAll(async () => {
   const hash = await bcrypt.hash('password123', 1);
   viewerId = db.addUser({ username: 'scoped-proxy-viewer', password_hash: hash, role: 'viewer' });
   const viewer = db.getUserByUsername('scoped-proxy-viewer')!;
-  viewerBearer = jwt.sign(
+  viewerBearer = signTestSession(
     { username: 'scoped-proxy-viewer', role: 'viewer', tv: viewer.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

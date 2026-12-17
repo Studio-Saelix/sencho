@@ -7,6 +7,7 @@ import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { NodeBootstrapOperationService } from '../services/nodeBootstrap/NodeBootstrapOperationService';
 import { buildBootstrapPlan } from '../services/nodeBootstrap/planBuilder';
 import { makeFacts } from './__helpers__/bootstrapFacts';
+import { signTestSession } from './helpers/sessionToken';
 
 /**
  * The operation routes' guards and refusals. Execution itself is covered
@@ -39,8 +40,8 @@ beforeAll(async () => {
   ({ app } = await import('../index'));
   const db = DatabaseService.getInstance();
   db.addUser({ username: 'operations-viewer', password_hash: 'x', role: 'viewer' });
-  adminAuth = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
-  viewerAuth = `Bearer ${jwt.sign({ username: 'operations-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  adminAuth = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  viewerAuth = `Bearer ${signTestSession({ username: 'operations-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   machineAuth = `Bearer ${jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   const admin = db.getUserByUsername(TEST_USERNAME);
   if (!admin) throw new Error('test admin missing');

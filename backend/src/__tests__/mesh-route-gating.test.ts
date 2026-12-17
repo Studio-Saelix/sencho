@@ -14,9 +14,9 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -27,7 +27,7 @@ let defaultNodeId: number;
 function userToken(username: string): string {
     const user = DatabaseService.getInstance().getUserByUsername(username);
     if (!user) throw new Error(`missing test user ${username}`);
-    return jwt.sign({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
+    return signTestSession({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
 }
 
 function setTier(tier: 'community' | 'paid'): void {

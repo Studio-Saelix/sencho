@@ -14,7 +14,6 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import {
   setupTestDb,
   cleanupTestDb,
@@ -22,6 +21,7 @@ import {
 } from './helpers/setupTestDb';
 import { checkPermission } from '../middleware/permissions';
 import { DatabaseService } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 describe('RBAC regression coverage', () => {
   let tmpDir: string;
@@ -51,7 +51,7 @@ describe('RBAC regression coverage', () => {
     const hash = await bcrypt.default.hash('password123', 1);
     db.addUser({ username: 'mfa-viewer', password_hash: hash, role: 'viewer' });
     const user = db.getUserByUsername('mfa-viewer')!;
-    const token = jwt.sign(
+    const token = signTestSession(
       { username: 'mfa-viewer', role: 'viewer', tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },

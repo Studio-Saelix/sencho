@@ -36,6 +36,8 @@ SSO provider configuration and authentication mode are available on every Sencho
 5. On the user's first login, a Sencho account is created automatically.
 6. Sencho issues a session JWT and the user lands on the dashboard.
 
+Signing out of Sencho ends the Sencho session only. It does not sign you out of the identity provider, so while the provider still has you signed in, the next **Or continue with** sign-in may go straight through without asking for a password.
+
 ## Auto-provisioning
 
 When a user signs in via SSO for the first time, Sencho creates a local account:

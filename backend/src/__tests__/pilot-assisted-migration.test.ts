@@ -14,6 +14,7 @@ import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import { enforceExpiredPilotMigrations, PILOT_MIGRATION_IAT_TOLERANCE_MS } from '../services/PilotMigrationService';
 import { pilotSecretFingerprint, SIGNING_SECRET_CHANGED_AT_KEY } from '../helpers/pilotSecretFingerprint';
 import { nodesRouter } from '../routes/nodes';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -30,11 +31,11 @@ beforeAll(async () => {
     ({ app, server } = await import('../index'));
     const db = DatabaseService.getInstance();
     const user = db.getUserByUsername(TEST_USERNAME)!;
-    admin = jwt.sign({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
+    admin = signTestSession({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
     apiToken = createTestApiToken({ db: DatabaseService, scope: 'full-admin', userId: user.id });
     const viewerName = `migration-viewer-${Date.now()}`;
     db.addUser({ username: viewerName, password_hash: 'unused', role: 'viewer' });
-    viewer = jwt.sign({ username: viewerName }, TEST_JWT_SECRET);
+    viewer = signTestSession({ username: viewerName }, TEST_JWT_SECRET);
 
     hubOperatorProbe = express();
     hubOperatorProbe.use(express.json());

@@ -8,9 +8,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import http from 'http';
 import zlib from 'zlib';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { REMOTE_REGISTRY_EXACT_REF_PROOF_V1_CAPABILITY } from '../services/CapabilityRegistry';
+import { signTestSession } from './helpers/sessionToken';
 
 // Pass-through spy: lets a test queue a one-time refusal without
 // changing any other behavior.
@@ -115,7 +115,7 @@ beforeAll(async () => {
     api_token: 'incapable-token',
   });
 
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1h' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1h' });
   authHeader = `Bearer ${token}`;
 });
 

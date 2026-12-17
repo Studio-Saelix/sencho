@@ -10,9 +10,9 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -25,7 +25,7 @@ async function seedUser(username: string, role: SeedRole): Promise<string> {
   const passwordHash = await bcrypt.hash('password123', 1);
   const id = db.addUser({ username, password_hash: passwordHash, role });
   const user = db.getUserById(id)!;
-  return jwt.sign({ username, role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  return signTestSession({ username, role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 const minimalTemplate = {

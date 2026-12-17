@@ -20,6 +20,7 @@ import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET, loginAsTest
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { PERSON_ONLY_ADMIN_ROUTES } from '../services/operatorAssertion/sessionGatedAdminRoutes';
 import { invalidateRemoteMetaCache } from '../helpers/cacheInvalidation';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -424,7 +425,7 @@ describe('token node-administration API', () => {
 
     const viewerId = db.addUser({ username: 'v2-viewer', password_hash: 'x', role: 'viewer' });
     const viewer = db.getUser(viewerId)!;
-    const viewerBearer = jwt.sign(
+    const viewerBearer = signTestSession(
       { username: 'v2-viewer', role: 'viewer', tv: viewer.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '5m' },

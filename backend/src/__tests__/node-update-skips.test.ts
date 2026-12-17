@@ -4,10 +4,10 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { MonitorService } from '../services/MonitorService';
 import SelfIdentityService from '../services/SelfIdentityService';
+import { signTestSession } from './helpers/sessionToken';
 
 /** Seed a dev-build availability digest recorded against `recordedImageId`
  * (defaults to the running image, which is what MonitorService writes on detection). */
@@ -38,7 +38,7 @@ function mockCompareTargetFetch() {
 }
 
 function signToken(username: string, role: string) {
-  return jwt.sign(
+  return signTestSession(
     { username, role, email: `${username}@test.local` },
     TEST_JWT_SECRET,
     { algorithm: 'HS256', expiresIn: '2h', issuer: 'sencho' },

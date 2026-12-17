@@ -23,6 +23,8 @@ import { isDebugEnabled } from '../utils/debug';
 import { API_TOKEN_ACTOR_ROLE_CAPABILITY, HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
 import { probeTargetCapability, relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
 import { isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
+import { resolveUserSession } from '../helpers/userSession';
+import { trackSessionSocket } from '../services/SessionConnectionRegistry';
 
 import {
   consoleSessionPathForPathname,
@@ -208,6 +210,7 @@ export function attachUpgrade(
         acting_as?: string;
         jti?: string;
         exp?: number;
+        sid?: unknown;
       };
       let wsApiTokenScope: string | null = null;
       let wsApiTokenRole: UserRole | null = null;
@@ -246,25 +249,31 @@ export function attachUpgrade(
       // granted interactive terminal access (host console or container exec).
       const isProxyToken = decoded.scope === 'node_proxy';
 
-      // For user session tokens (no scope), resolve against DB for up-to-date
-      // role and token_version checks. Scoped tokens (api_token, node_proxy,
+      // Every unscoped token is a user session and goes through the session
+      // resolver (role, session and token_version), with no exception for a
+      // token that names no user. Scoped tokens (api_token, node_proxy,
       // console_session) skip this: they are validated by their own logic
       // above or by the gateway that issued them.
       let wsResolvedUser: { username: string; role: UserRole; token_version: number } | undefined;
-      if (!decoded.scope && decoded.username) {
-        const dbUser = DatabaseService.getInstance().getUserByUsername(decoded.username);
-        if (!dbUser) return rejectWith(401, 'Unauthorized', 'unauthorized');
-        // Missing `tv` is a pre-migration legacy token at version 1, same default
-        // as `authMiddleware`; a bumped account version must reject it.
-        if (dbUser.token_version !== (decoded.tv ?? 1)) {
-          console.log('[Auth] WS session rejected: token version mismatch for:', decoded.username);
+      if (!decoded.scope) {
+        // The same resolver as authMiddleware: user exists, the token's session
+        // is active, and the token version matches.
+        const resolved = resolveUserSession(decoded);
+        if (!resolved.ok) {
+          console.log('[Auth] WS session rejected:', resolved.reason, 'for:', decoded.username);
           return rejectWith(401, 'Unauthorized', 'unauthorized');
         }
+        const { user } = resolved;
         wsResolvedUser = {
-          username: dbUser.username,
-          role: dbUser.role as UserRole,
-          token_version: dbUser.token_version,
+          username: user.username,
+          role: user.role as UserRole,
+          token_version: user.token_version,
         };
+        // Signing out of this session destroys the socket, whichever handler
+        // (local or a bridge to a remote node) ends up owning it. Keep this
+        // in the same synchronous step as the resolver: justResolved skips a
+        // second read of the session, which is only safe with no await between.
+        trackSessionSocket(resolved.session.id, socket, { justResolved: true });
       }
 
       // Partial-auth (mfa_pending) and enroll-only (pilot_enroll) JWTs must not

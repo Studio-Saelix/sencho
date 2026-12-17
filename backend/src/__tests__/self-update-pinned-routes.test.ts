@@ -11,6 +11,7 @@ import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './he
 import { MonitorService } from '../services/MonitorService';
 import SelfIdentityService from '../services/SelfIdentityService';
 import { SELF_UPDATE_UNAVAILABLE_CODES, type SelfUpdateUnavailableCode } from '../helpers/selfUpdateEligibility';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 
@@ -64,7 +65,7 @@ beforeAll(async () => {
   ({ DatabaseService } = await import('../services/DatabaseService'));
 
   localNodeId = DatabaseService.getInstance().getNodes().find(n => n.type === 'local')!.id;
-  adminAuth = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  adminAuth = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));
@@ -184,7 +185,7 @@ describe('POST /api/system/image-pin-refresh', () => {
   it('requires authentication, and the license permission: a viewer is refused and nothing is read', async () => {
     mockSelfUpdateAvailable();
     DatabaseService.getInstance().addUser({ username: 'viewer-pin-refresh', password_hash: 'unused', role: 'viewer' });
-    const viewer = `Bearer ${jwt.sign({ username: 'viewer-pin-refresh' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+    const viewer = `Bearer ${signTestSession({ username: 'viewer-pin-refresh' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 
     const anonymous = await request(app).post('/api/system/image-pin-refresh');
     const denied = await refresh(viewer);

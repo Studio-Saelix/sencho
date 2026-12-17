@@ -8,7 +8,6 @@ import fs from 'fs';
 import path from 'path';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { InvalidTemplateEnvError } from '../services/TemplateService';
@@ -16,6 +15,7 @@ import { FileSystemService } from '../services/FileSystemService';
 import { prepareRequestGeneratedSource } from '../helpers/registryDeliveryPrepare';
 import { PreparedSourceStore } from '../services/preparedSourceStore';
 import { ComposeEnvFiles } from '../utils/composeDotenv';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -42,7 +42,7 @@ beforeAll(async () => {
     role: 'admin',
   });
   const user = DatabaseService.getInstance().getUserById(id)!;
-  adminToken = jwt.sign(
+  adminToken = signTestSession(
     { username: user.username, role: 'admin', tv: user.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

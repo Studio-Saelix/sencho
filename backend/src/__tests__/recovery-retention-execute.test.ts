@@ -8,7 +8,6 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import {
@@ -23,6 +22,7 @@ import { pointReadEligibility } from '../services/recovery/pointContents';
 import { evaluateRootCoverage } from '../services/recovery/coverage';
 import { recordRepositoryCheck } from '../services/recovery/localRepository';
 import type { IntegrityVerification, RecoveryPoint, RecoveryPointHold } from '../services/recovery/types';
+import { signTestSession } from './helpers/sessionToken';
 
 const DAY = 24 * 60 * 60 * 1000;
 const ENGINE = 'docker-engine:retention-execute';
@@ -55,7 +55,7 @@ beforeAll(async () => {
   maintenanceRuns = await import('../services/recovery/maintenanceRuns');
   retentionPlan = await import('../services/recovery/retentionPlan');
   pointContents = await import('../services/recovery/pointContents');
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));
@@ -983,7 +983,7 @@ describe('route', () => {
     await DatabaseService.getInstance().addUser({
       username: 'retention-viewer', password_hash: await bcrypt.hash('x', 1), role: 'viewer',
     });
-    const viewer = `Bearer ${jwt.sign({ username: 'retention-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const viewer = `Bearer ${signTestSession({ username: 'retention-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
     const forbidden = await request(app)
       .post('/api/recovery/retention/execute')
       .set('Authorization', viewer)
@@ -1041,8 +1041,8 @@ describe('route', () => {
     db.addUser({ username: 'retention-auth-viewer', password_hash: hash, role: 'viewer' });
     const nodeAdminId = db.addUser({ username: 'retention-auth-node-admin', password_hash: hash, role: 'viewer' });
     db.addRoleAssignment({ user_id: nodeAdminId, role: 'node-admin', resource_type: 'node', resource_id: String(nodeId) });
-    const viewer = `Bearer ${jwt.sign({ username: 'retention-auth-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
-    const nodeAdmin = `Bearer ${jwt.sign({ username: 'retention-auth-node-admin' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const viewer = `Bearer ${signTestSession({ username: 'retention-auth-viewer' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const nodeAdmin = `Bearer ${signTestSession({ username: 'retention-auth-node-admin' }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
     const store = operations.RecoveryOperationStore.getInstance();
 
     for (const transport of ['local', 'node_proxy', 'pilot_tunnel'] as const) {

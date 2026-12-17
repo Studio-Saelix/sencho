@@ -8,12 +8,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import DockerController from '../services/DockerController';
 import TrivyService from '../services/TrivyService';
 import { classifyStackApiPath } from '../helpers/stackRouteAuth';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -35,8 +35,8 @@ beforeAll(async () => {
   nodeId = db.getNodes().find((node) => node.is_default)!.id;
 
   const sign = (username: string, tv: number) =>
-    `Bearer ${jwt.sign({ username, role: 'viewer', tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
-  adminAuth = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    `Bearer ${signTestSession({ username, role: 'viewer', tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  adminAuth = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   const addViewer = async (username: string) => {
     db.addUser({ username, password_hash: await bcrypt.hash('password123', 1), role: 'viewer' });
     return db.getUserByUsername(username)!;

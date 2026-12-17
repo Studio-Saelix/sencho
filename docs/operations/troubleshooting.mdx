@@ -167,7 +167,7 @@ sudo rm -rf /path/to/your/compose/dir/stack-name
 | Cause | Fix |
 |-------|-----|
 | `JWT_SECRET` is not set or is empty | Set a non-empty value for `JWT_SECRET` in your environment |
-| Container restarted and session cookie is stale | Clear browser cookies for the Sencho domain and try again |
+| Container restarted and session cookie is stale | Clear browser cookies for the Sencho domain and try again. After upgrading to 0.100.0, every session cookie issued before the upgrade is refused once, so sign in again; see [Upgrading to 0.100.0](/operations/upgrade#upgrading-to-01000) |
 | Rate limit triggered (5 failed attempts in 15 min) | Wait 15 minutes, or restart the container to reset the limiter |
 
 ---

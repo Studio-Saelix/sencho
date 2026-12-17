@@ -2,6 +2,7 @@ import { createContext, useContext, useState, useEffect, useCallback, useRef, ty
 import { markMilestone } from '@/lib/hydrationTiming';
 import { clearStackStatusesFetch } from '@/lib/stackStatusesFetch';
 import { resolveCan } from '@/lib/resolveCan';
+import { toast } from '@/components/ui/toast-store';
 import { bumpGeneration, resetPreferenceSync } from '@/lib/preferences/preferenceEvents';
 
 type AppStatus = 'loading' | 'needsSetup' | 'notAuthenticated' | 'mfaChallenge' | 'authenticated';
@@ -64,6 +65,31 @@ function signalAuthChanged(): void {
   } catch {
     // ignore; cross-tab refresh is best-effort
   }
+}
+
+/** How long one sign-out request may wait for the server. */
+const SIGN_OUT_TIMEOUT_MS = 10_000;
+
+/**
+ * Ask the server to end this browser's session, retrying once. Resolves true
+ * only when the server confirmed it. The session cookie is httpOnly, so the
+ * page cannot drop it itself: until the server answers, the session is live.
+ */
+async function requestSignOut(): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        signal: AbortSignal.timeout(SIGN_OUT_TIMEOUT_MS),
+      });
+      if (response.ok) return true;
+      console.error('Sign out failed with status', response.status);
+    } catch (error) {
+      console.error('Sign out error:', error);
+    }
+  }
+  return false;
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -309,37 +335,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const cancelMfa = async () => {
-    try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
-    } catch (error) {
-      console.error('Cancel MFA error:', error);
-    } finally {
-      clearStackStatusesFetch();
-      setUser(null);
-      resetPermissions();
-      resolvedUserIdRef.current = null;
-      setAppStatus('notAuthenticated');
-      noteIdentityTransition();
+    if (!(await requestSignOut())) {
+      toast.error('Could not cancel the sign-in: the server could not confirm it. Try again.');
+      return;
     }
+    clearStackStatusesFetch();
+    setUser(null);
+    resetPermissions();
+    resolvedUserIdRef.current = null;
+    setAppStatus('notAuthenticated');
+    noteIdentityTransition();
   };
 
   const logout = async () => {
-    try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        credentials: 'include',
-      });
-    } catch (error) {
-      console.error('Logout error:', error);
-    } finally {
-      clearStackStatusesFetch();
-      setUser(null);
-      resetPermissions();
-      resolvedUserIdRef.current = null;
-      setAppStatus('notAuthenticated');
-      noteIdentityTransition();
-      signalAuthChanged();
+    if (!(await requestSignOut())) {
+      toast.error('Could not sign out: the server could not confirm it. You are still signed in. Try again.');
+      return;
     }
+    clearStackStatusesFetch();
+    setUser(null);
+    resetPermissions();
+    resolvedUserIdRef.current = null;
+    setAppStatus('notAuthenticated');
+    noteIdentityTransition();
+    signalAuthChanged();
   };
 
   const completeSetup = () => {

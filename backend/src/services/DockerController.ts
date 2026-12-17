@@ -1,5 +1,6 @@
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import Docker from 'dockerode';
+import { trackSessionStream } from './SessionConnectionRegistry';
 import { createHash } from 'crypto';
 import { isIP } from 'node:net';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
@@ -5383,6 +5384,10 @@ class DockerController {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
+    trackSessionStream(req, res);
+    // Tracking closes the response at once when its session has already
+    // ended; do not open a log stream for it.
+    if (res.destroyed) return;
 
     try {
       const logStream = await container.logs({
@@ -5410,7 +5415,13 @@ class DockerController {
         });
       });
 
-      // 3. Cleanup on disconnect
+      // 3. Cleanup on disconnect. A response closed while the log stream was
+      // being opened (the client left, or its session signed out) has already
+      // emitted 'close', so end the stream now instead of waiting for it.
+      if (res.destroyed) {
+        (logStream as any).destroy();
+        return;
+      }
       req.on('close', () => {
         (logStream as any).destroy();
       });

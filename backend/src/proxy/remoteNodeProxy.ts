@@ -1,11 +1,13 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import type { ClientRequest, IncomingMessage } from 'http';
 import { createProxyMiddleware } from 'http-proxy-middleware';
+import { trackSessionStream } from '../services/SessionConnectionRegistry';
 import type { OnProxyEvent } from 'http-proxy-middleware';
 import {
   REMOTE_READ_BODY_IDLE_TIMEOUT_MS,
   REMOTE_READ_FAILURE_HEADER,
   REMOTE_READ_TIMEOUT_HEADER,
+  isEventStreamResponse,
   isStreamingOrDownloadResponse,
   remoteReadTimeoutBody,
   remoteReadTimeoutMs,
@@ -570,6 +572,9 @@ export function createRemoteProxyMiddleware(): RequestHandler {
       // released entirely when its headers identify it and keeps its own
       // lifetime.
       noteInteractiveReadHeaders(req, res, proxyRes);
+      // A remote event stream lives as long as the browser keeps it open;
+      // signing out of the hub session that opened it closes both legs.
+      if (isEventStreamResponse(proxyRes.headers)) trackSessionStream(req, res, proxyRes);
       // Mark every response forwarded from a remote node with a sentinel
       // header. The frontend (apiFetch / fetchForNode) checks this before
       // firing the global 'sencho-unauthorized' event: a 401 from a remote

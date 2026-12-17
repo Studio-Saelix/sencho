@@ -6,10 +6,10 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import DockerController from '../services/DockerController';
 import { isDockerNotFoundError } from '../utils/errors';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -34,7 +34,7 @@ function stubDocker(overrides: Record<string, unknown>) {
 beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app } = await import('../index'));
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));

@@ -8,12 +8,12 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import DockerController from '../services/DockerController';
 import type { StackDriftReport, StackDriftFinding, DriftFindingKind } from '../services/DriftDetectionService';
 import { isPreflightAckActive } from '../utils/preflight-ack-filter';
 import type { PreflightAcknowledgement } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -30,7 +30,7 @@ beforeAll(async () => {
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ DriftLedgerService, computeStackHashes } = await import('../services/DriftLedgerService'));
   ({ LicenseService } = await import('../services/LicenseService'));
-  const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' });
   authHeader = `Bearer ${token}`;
   nodeId = (DatabaseService.getInstance().getDb().prepare('SELECT id FROM nodes WHERE is_default = 1').get() as { id: number }).id;
 });

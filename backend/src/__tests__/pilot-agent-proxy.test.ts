@@ -19,8 +19,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 describe('remoteNodeProxy pilot-agent dispatch', () => {
   let tmpDir: string;
@@ -55,7 +55,7 @@ describe('remoteNodeProxy pilot-agent dispatch', () => {
       api_token: '',
     });
 
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
     authHeader = `Bearer ${token}`;
   });
 

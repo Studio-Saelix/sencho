@@ -8,7 +8,6 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import type {
@@ -18,6 +17,7 @@ import type {
   ReadinessFinding,
 } from '../services/readiness/types';
 import type { FindingDismissalRow } from '../services/findingDismissals/types';
+import { signTestSession } from './helpers/sessionToken';
 
 const build = vi.hoisted(() => ({ buildFleetReadiness: vi.fn() }));
 vi.mock('../services/readiness/readinessAggregator', async (importOriginal) => {
@@ -41,11 +41,11 @@ beforeAll(async () => {
   ({ FindingDismissalStore } = await import('../services/findingDismissals/FindingDismissalStore'));
   dismissals = await import('../services/readiness/readinessDismissals');
 
-  adminAuth = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  adminAuth = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   const db = DatabaseService.getInstance();
   db.addUser({ username: 'dismiss-viewer', password_hash: await bcrypt.hash('password123', 1), role: 'viewer' });
   const viewer = db.getUserByUsername('dismiss-viewer')!;
-  viewerAuth = `Bearer ${jwt.sign(
+  viewerAuth = `Bearer ${signTestSession(
     { username: 'dismiss-viewer', role: 'viewer', tv: viewer.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

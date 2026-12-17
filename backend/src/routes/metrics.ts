@@ -14,6 +14,7 @@ import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { isManagedByComposeDir } from '../utils/managed-containers';
 import { GlobalLogsMetrics } from '../services/GlobalLogsMetrics';
+import { trackSessionStream } from '../services/SessionConnectionRegistry';
 import {
   type GlobalLogEntry,
   normalizeContainerName,
@@ -171,6 +172,7 @@ metricsRouter.get('/logs/global/stream', authMiddleware, async (req: Request, re
   // Prevent nginx from buffering SSE events (would cause burst delivery).
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
+  trackSessionStream(req, res);
 
   const debug = isDebugEnabled();
   const dockerController = DockerController.getInstance(req.nodeId);

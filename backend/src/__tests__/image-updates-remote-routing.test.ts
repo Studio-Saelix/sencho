@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'http';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { isHubOnlyPath } from '../helpers/proxyExemptPaths';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -78,8 +78,8 @@ beforeAll(async () => {
   db.upsertStackUpdateStatus(capableNode, 'uncertain', true, 1000, 'partial', 'Registry unavailable');
   db.upsertStackUpdateStatus(legacyNode, 'not-a-target-row', true, 1000, 'ok', null);
   viewerId = db.addUser({ username: 'routing-viewer', role: 'viewer', password_hash: await bcrypt.hash('test-password', 1) });
-  admin = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
-  viewer = `Bearer ${jwt.sign({ username: 'routing-viewer', role: 'viewer', tv: db.getUser(viewerId)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
+  admin = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
+  viewer = `Bearer ${signTestSession({ username: 'routing-viewer', role: 'viewer', tv: db.getUser(viewerId)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
 });
 
 afterEach(async () => {

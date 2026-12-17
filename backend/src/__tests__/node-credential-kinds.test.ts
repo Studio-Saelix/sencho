@@ -27,6 +27,7 @@ import {
   deployProvenanceHeaders,
 } from '../services/license-headers';
 import type { UserRole } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 const ADMIN_ONLY = '/api/gitops-metrics';
 const READ = '/api/stacks';
@@ -55,7 +56,7 @@ function seedSession(role: UserRole): { session: string; userId: number } {
   const db = DatabaseService.getInstance();
   const username = `credential-kind-${role}-${++seq}`;
   const userId = db.addUser({ username, password_hash: 'unused', role });
-  const session = jwt.sign(
+  const session = signTestSession(
     { username, role, tv: db.getUser(userId)!.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

@@ -7,10 +7,10 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { DatabaseService } from '../services/DatabaseService';
 import { NodeRegistry } from '../services/NodeRegistry';
+import { signTestSession } from './helpers/sessionToken';
 
 const STACK = 'exposure-remote';
 
@@ -67,7 +67,7 @@ describe('detected exposure over the remote transports', () => {
   beforeAll(async () => {
     tmpDir = await setupTestDb();
     ({ app } = await import('../index'));
-    authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 
     const remote = (paths: string[]) => http.createServer((req, res) => {
       if (req.url?.startsWith('/api/meta')) {

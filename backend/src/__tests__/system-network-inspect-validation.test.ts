@@ -6,10 +6,10 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import DockerController from '../services/DockerController';
 import { systemMaintenanceRouter } from '../routes/systemMaintenance';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -40,7 +40,7 @@ const VALID_NAMES = ['bridge', 'app_default', 'my.network-1'];
 const MALFORMED_ERROR = 'Invalid network ID or name format';
 
 function token(username: string, role: string): string {
-  return `Bearer ${jwt.sign({ username, role }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  return `Bearer ${signTestSession({ username, role }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 }
 
 function stubDocker(overrides: {

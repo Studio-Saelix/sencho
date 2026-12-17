@@ -10,9 +10,9 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import bcrypt from 'bcrypt';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
 import { REMOTE_REGISTRY_EXACT_REF_PROOF_V1_CAPABILITY } from '../services/CapabilityRegistry';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -60,13 +60,13 @@ beforeAll(async () => {
   const hash = await bcrypt.hash('password123', 1);
   db.addUser({ username: 'from-git-viewer', password_hash: hash, role: 'viewer' });
   const viewer = db.getUserByUsername('from-git-viewer')!;
-  viewerBearer = jwt.sign(
+  viewerBearer = signTestSession(
     { username: 'from-git-viewer', role: 'viewer', tv: viewer.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },
   );
   const admin = db.getUserByUsername(TEST_USERNAME)!;
-  adminBearer = jwt.sign(
+  adminBearer = signTestSession(
     { username: TEST_USERNAME, role: 'admin', tv: admin.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

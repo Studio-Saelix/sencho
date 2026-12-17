@@ -10,8 +10,8 @@
  */
 import { beforeAll, beforeEach, afterAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let mockFsStacks: string[] = [];
 let mockFsStacksError: Error | null = null;
@@ -78,7 +78,7 @@ beforeAll(async () => {
   ({ activeBulkActions } = await import('../routes/labels'));
   const { DatabaseService } = await import('../services/DatabaseService');
   db = DatabaseService.getInstance();
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));
@@ -317,7 +317,7 @@ describe('GET /api/fleet/labels/suggestions', () => {
   it('allows a viewer with node:read to load suggestions', async () => {
     const viewerName = `viewer-sugg-${++labelCounter}`;
     db.addUser({ username: viewerName, password_hash: 'x', role: 'viewer' });
-    const viewerAuth = `Bearer ${jwt.sign({ username: viewerName }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+    const viewerAuth = `Bearer ${signTestSession({ username: viewerName }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
     const res = await request(app)
       .get('/api/fleet/labels/suggestions')
       .set('Authorization', viewerAuth);

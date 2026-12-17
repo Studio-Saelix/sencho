@@ -4,7 +4,6 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import {
@@ -17,6 +16,7 @@ import {
   securityDismissalKey,
 } from '../services/securityPostureDismissals';
 import { derivePostureReasons, type SecurityPostureFacts } from '../services/securityPosture';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -33,12 +33,12 @@ beforeAll(async () => {
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ FindingDismissalStore } = await import('../services/findingDismissals/FindingDismissalStore'));
 
-  adminAuth = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  adminAuth = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   const db = DatabaseService.getInstance();
   localNodeId = db.getNodes().find((node) => node.type === 'local')!.id;
 
   const sign = (username: string, role: string, tv: number) =>
-    `Bearer ${jwt.sign({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    `Bearer ${signTestSession({ username, role, tv }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   db.addUser({ username: 'sec-viewer', password_hash: await bcrypt.hash('password123', 1), role: 'viewer' });
   viewerAuth = sign('sec-viewer', 'viewer', db.getUserByUsername('sec-viewer')!.token_version);
 

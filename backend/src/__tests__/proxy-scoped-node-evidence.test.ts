@@ -18,6 +18,7 @@ import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTest
 import { pinTestHubOperatorKey } from './helpers/pinTestHubKey';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import type { ResourceType, UserRole } from '../services/DatabaseService';
+import { signTestSession } from './helpers/sessionToken';
 
 // The wire contract, spelled out so a rename cannot pass unnoticed.
 const NODE_ACTIONS = 'x-sencho-scoped-node-actions';
@@ -62,7 +63,7 @@ function seedUser(role: UserRole): { id: number; session: string } {
   const db = DatabaseService.getInstance();
   const username = `node-scope-${role}-${++seq}`;
   const id = db.addUser({ username, password_hash: 'unused', role });
-  const session = jwt.sign({ username, role, tv: db.getUser(id)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
+  const session = signTestSession({ username, role, tv: db.getUser(id)!.token_version }, TEST_JWT_SECRET, { expiresIn: '10m' });
   return { id, session };
 }
 

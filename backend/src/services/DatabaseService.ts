@@ -962,6 +962,20 @@ export interface User {
     updated_at: number;
 }
 
+export type UserSessionKind = 'session' | 'mfa_pending';
+
+/** A row of `user_sessions`. Timestamps are epoch milliseconds. */
+export interface UserSession {
+    id: string;
+    user_id: number;
+    kind: UserSessionKind;
+    remember: number;
+    created_at: number;
+    last_refreshed_at: number;
+    expires_at: number;
+    revoked_at: number | null;
+}
+
 export interface UserMfa {
     user_id: number;
     enabled: number;
@@ -2445,6 +2459,23 @@ export class DatabaseService {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_console_session_jtis_expires ON console_session_jtis(expires_at);
+
+      -- One row per signed-in browser session (kind 'session') or pending
+      -- two-factor challenge (kind 'mfa_pending'). The session token carries
+      -- the row id as its sid claim; a token whose row is missing, revoked or
+      -- expired is refused. Rows are pruned once expired, at sign-in.
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'session' CHECK (kind IN ('session','mfa_pending')),
+        remember INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_refreshed_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
 
       CREATE TABLE IF NOT EXISTS api_tokens (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -9142,6 +9173,7 @@ stmt.run('gitops_schema_version', '1');
             this.deleteUserPreferenceDomains(id);
             this.deleteRoleAssignmentsByUser(id);
             this.db.prepare('DELETE FROM api_tokens WHERE user_id = ?').run(id);
+            this.db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(id);
             this.db.prepare('DELETE FROM community_support_state WHERE user_id = ?').run(id);
             this.db.prepare('DELETE FROM community_support_actions WHERE user_id = ?').run(id);
             this.deleteUserMfa(id);
@@ -9202,6 +9234,71 @@ stmt.run('gitops_schema_version', '1');
     public bumpAllTokenVersions(): number {
         const result = this.db.prepare('UPDATE users SET token_version = token_version + 1, updated_at = ?').run(Date.now());
         return result.changes;
+    }
+
+    // --- User sessions ---
+
+    /**
+     * Record a new session (or pending two-factor challenge) and return the ids
+     * of the user's sessions revoked to stay within `maxActive`. In the same
+     * transaction, rows past their expiry are pruned for every user, and when
+     * the user now holds more than `maxActive` active sessions the least
+     * recently renewed ones are revoked. Pending challenges never count
+     * toward the cap.
+     */
+    public createUserSession(session: {
+        id: string;
+        userId: number;
+        kind: UserSessionKind;
+        remember: boolean;
+        expiresAt: number;
+    }, maxActive: number): string[] {
+        const now = Date.now();
+        return this.db.transaction(() => {
+            this.db.prepare('DELETE FROM user_sessions WHERE expires_at < ?').run(now);
+            this.db.prepare(
+                'INSERT INTO user_sessions (id, user_id, kind, remember, created_at, last_refreshed_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            ).run(session.id, session.userId, session.kind, session.remember ? 1 : 0, now, now, session.expiresAt);
+            if (session.kind !== 'session') return [];
+            const evicted = this.db.prepare(
+                `SELECT id FROM user_sessions
+                 WHERE user_id = ? AND kind = 'session' AND revoked_at IS NULL AND expires_at >= ?
+                 ORDER BY last_refreshed_at DESC, created_at DESC
+                 LIMIT -1 OFFSET ?`,
+            ).all(session.userId, now, maxActive) as { id: string }[];
+            const revoke = this.db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE id = ?');
+            for (const row of evicted) revoke.run(now, row.id);
+            return evicted.map((row) => row.id);
+        })();
+    }
+
+    /** One primary-key lookup; the caller decides whether the row is usable. */
+    public getUserSession(id: string): UserSession | undefined {
+        return this.db.prepare('SELECT * FROM user_sessions WHERE id = ?').get(id) as UserSession | undefined;
+    }
+
+    /**
+     * Push an active (not revoked, not expired) session's expiry forward, for a
+     * sliding refresh or a reissue. Returns false when the session has ended.
+     */
+    public extendUserSession(id: string, expiresAt: number): boolean {
+        const now = Date.now();
+        return this.db.prepare(
+            'UPDATE user_sessions SET expires_at = MAX(expires_at, ?), last_refreshed_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at >= ?',
+        ).run(expiresAt, now, id, now).changes > 0;
+    }
+
+    /**
+     * Revoke one session. Returns the row as it was before revocation when this
+     * call ended it, or undefined when it was unknown or already revoked.
+     */
+    public revokeUserSession(id: string): UserSession | undefined {
+        return this.db.transaction(() => {
+            const row = this.getUserSession(id);
+            if (!row || row.revoked_at !== null) return undefined;
+            this.db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE id = ?').run(Date.now(), id);
+            return row;
+        })();
     }
 
     // --- User MFA ---

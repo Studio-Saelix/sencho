@@ -28,6 +28,10 @@ export const REMEMBER_SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days,
 // left gets silently reissued with a fresh full TTL, so continued activity
 // never runs into the hard expiry. See middleware/auth.ts::authMiddleware.
 export const SESSION_REFRESH_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour
+// Most active sessions one user can hold on this instance. Signing in past
+// it ends that user's least recently renewed sessions. Bounds how many live
+// sessions scripted sign-ins can pile up; ended rows stay until they expire.
+export const MAX_ACTIVE_SESSIONS_PER_USER = 50;
 export const MFA_PENDING_COOKIE_NAME = 'sencho_mfa_pending';
 export const MFA_PENDING_SCOPE = 'mfa_pending';
 export const MFA_PENDING_TTL_MS = 5 * 60 * 1000; // 5 minutes to complete the challenge

@@ -4,10 +4,10 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { PAYLOAD_TEMPLATE_MAX_LENGTH } from '../helpers/notificationPayloadTemplate';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -27,7 +27,7 @@ async function seedRoleToken(username: string, role: SeedRole): Promise<string> 
     db.addUser({ username, password_hash: hash, role });
     user = db.getUserByUsername(username);
   }
-  return jwt.sign({ username, role, tv: user!.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  return signTestSession({ username, role, tv: user!.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
 }
 
 beforeAll(async () => {
@@ -397,7 +397,7 @@ describe('DELETE /api/alerts/:id', () => {
       node_id: defaultNodeId,
     });
     const user = db.getUserByUsername('alerts-scoped-editor')!;
-    const token = jwt.sign({ username: user.username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
+    const token = signTestSession({ username: user.username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
 
     try {
       // The scoped grant only covers 'scoped-allowed-stack', so an alert

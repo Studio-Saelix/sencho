@@ -15,6 +15,7 @@ import {
   makeFakeCloudflare,
   type FakeCloudflare,
 } from './helpers/fakeCloudflare';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -31,7 +32,7 @@ const ADMIN_ROUTES: Array<[method: 'get' | 'put' | 'post' | 'delete', path: stri
 ];
 
 function sign(username: string, role: string, tv?: number): string {
-  return jwt.sign({ username, role, ...(tv !== undefined ? { tv } : {}) }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  return signTestSession({ username, role, ...(tv !== undefined ? { tv } : {}) }, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function adminToken(): string {

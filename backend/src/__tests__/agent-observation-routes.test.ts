@@ -12,9 +12,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import fs from 'fs';
 import path from 'path';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import type { StackStatusesEvidenceResult, StackStatusInfo } from '../services/stackStatusesEvidence';
+import { signTestSession } from './helpers/sessionToken';
 
 const mockStatuses = vi.fn();
 const mockHealthFacts = vi.fn();
@@ -72,7 +72,7 @@ beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app } = await import('../index'));
   ({ UpdateGuardService } = await import('../services/UpdateGuardService'));
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
   seedStacks(['web', 'api', 'db', 'stack-26']);
 });
 

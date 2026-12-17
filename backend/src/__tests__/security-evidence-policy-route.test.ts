@@ -5,8 +5,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 // The stack has no Compose file in a test DB, so the deploy path would fail on
 // filesystem reads before it ever reached the gate. Stubbed the same way the
@@ -287,7 +287,7 @@ describe('PUT /api/security/evidence-policy', () => {
       password_hash: await bcrypt.default.hash('viewerpass', 1),
       role: 'viewer',
     });
-    const token = jwt.sign({ username: 'evidence-viewer', role: 'viewer' }, TEST_JWT_SECRET);
+    const token = signTestSession({ username: 'evidence-viewer', role: 'viewer' }, TEST_JWT_SECRET);
 
     const res = await request(app)
       .put('/api/security/evidence-policy')

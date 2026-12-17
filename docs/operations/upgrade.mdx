@@ -24,7 +24,7 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes and asks every user to sign in once, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
@@ -37,6 +37,18 @@ Sencho applies any necessary database migrations automatically on startup. Datab
 A proxy node at 0.100.0 or later takes a hub operator key retirement from the hub. When you retire a key, the hub sends each proxy node that advertises `operator-key-retirement-v1` the retirement notice the retired key signed. The node verifies it against the pin it already holds and marks that pin retired, and the hub then shows the node as `enforced`. A node that is offline stays `pending` and is tried again, including after a hub restart. A proxy node older than 0.100.0 does not advertise the capability, so it is shown as `cannot_enforce` and the retire request still lists it: upgrade the node, and the hub sends it the retirement without further steps. Pilot behavior is unchanged. See [Which nodes still accept a retired key](/operations/operator-administration#which-nodes-still-accept-a-retired-key).
 
 The hub stores its delivery records in two new tables. They are additive, and a rollback to an earlier version ignores them.
+
+### Everyone signs in once
+
+Signing out now ends the session on the server. Each sign-in is recorded on the instance that issued it, and the session cookie names that record. Session cookies issued by earlier releases name no record, so they are refused after the upgrade and every user signs in once, including browsers left open on a wall screen. Node tokens, API tokens and Pilot credentials are not session cookies and keep working with no step.
+
+Sessions belong to the instance that issued them, so a control instance and its nodes can be upgraded in either order. Signing in to the control instance and working on a node through it is unaffected by the node's version.
+
+### Rolling back
+
+A release before 0.100.0 does not read the session records. After a rollback, sessions issued by 0.100.0 keep working, signing out clears only the browser's cookie again, and a session that was signed out on 0.100.0 is accepted again by anyone who still holds a copy of its cookie. If you signed a session out because you suspected it was stolen, end it after the rollback by changing that user's password, which ends every other session of the account. Upgrading again asks everyone to sign in once more.
+
+---
 
 ## Upgrading to 0.99.0
 

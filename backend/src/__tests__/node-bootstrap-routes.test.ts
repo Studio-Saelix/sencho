@@ -19,6 +19,7 @@ import {
   type SshCommandResult,
 } from '../services/nodeBootstrap/sshProbeClient';
 import { DEFAULT_SOURCE_LOCATIONS, DOCKER_ASC_PATH, dockerAscBlock } from './__helpers__/dockerRepoFixtures';
+import { signTestSession } from './helpers/sessionToken';
 
 /** Creates a manually controllable clock for testing time-dependent logic. */
 function createManualClock(startMs: number): { now: () => number; advance: (ms: number) => void } {
@@ -145,7 +146,7 @@ let viewerAuth: string;
 let machineAuth: string;
 
 function adminToken(): string {
-  return `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  return `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 }
 
 beforeAll(async () => {
@@ -154,7 +155,7 @@ beforeAll(async () => {
   const db = DatabaseService.getInstance();
   db.addUser({ username: 'bootstrap-viewer', password_hash: 'x', role: 'viewer' });
   adminAuth = adminToken();
-  viewerAuth = `Bearer ${jwt.sign({ username: 'bootstrap-viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  viewerAuth = `Bearer ${signTestSession({ username: 'bootstrap-viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
   machineAuth = `Bearer ${jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 });
 

@@ -12,8 +12,8 @@ import http from 'http';
 import type { AddressInfo } from 'net';
 import zlib from 'zlib';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -64,7 +64,7 @@ beforeAll(async () => {
   const { DatabaseService } = await import('../services/DatabaseService');
   const db = DatabaseService.getInstance();
 
-  adminBearer = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  adminBearer = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
 
   capServer = metaServer(
     ['cross-node-rbac', 'service-scoped-stack-alert'],

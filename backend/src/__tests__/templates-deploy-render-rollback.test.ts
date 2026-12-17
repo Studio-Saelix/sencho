@@ -11,9 +11,9 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 const mockResolveMissingExternalNetworks = vi.fn();
 
@@ -53,7 +53,7 @@ beforeAll(async () => {
     role: 'admin',
   });
   const user = DatabaseService.getInstance().getUserById(id)!;
-  adminToken = jwt.sign(
+  adminToken = signTestSession(
     { username: user.username, role: 'admin', tv: user.token_version },
     TEST_JWT_SECRET,
     { expiresIn: '5m' },

@@ -7,10 +7,10 @@ import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } 
 import request from 'supertest';
 import express from 'express';
 import bcrypt from 'bcrypt';
-import jwt from 'jsonwebtoken';
 import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -23,7 +23,7 @@ let remoteNodeId: number;
 function userToken(username: string): string {
   const user = DatabaseService.getInstance().getUserByUsername(username);
   if (!user) throw new Error(`missing test user ${username}`);
-  return jwt.sign({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
+  return signTestSession({ username, role: user.role, tv: user.token_version }, TEST_JWT_SECRET, { expiresIn: '5m' });
 }
 
 /** Write a minimal on-disk stack so FileSystemService.getStacks() resolves it. */

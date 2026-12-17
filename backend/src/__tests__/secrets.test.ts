@@ -22,6 +22,7 @@ import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './he
 import { getAuditSummary } from '../utils/audit-summaries';
 import { parseEnv, serializeEnv, applyOverlay, computeDiff, SecretOpError } from '../services/SecretsService';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -32,7 +33,7 @@ let CryptoService: typeof import('../services/CryptoService').CryptoService;
 function authToken(username: string, role: string = 'admin', tv?: number): string {
     const payload: Record<string, unknown> = { username, role };
     if (tv !== undefined) payload.tv = tv;
-    return jwt.sign(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession(payload, TEST_JWT_SECRET, { expiresIn: '1m' });
 }
 
 function adminToken(): string {

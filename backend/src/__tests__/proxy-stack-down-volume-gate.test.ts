@@ -6,8 +6,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'http';
 import bcrypt from 'bcrypt';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -47,8 +47,8 @@ beforeAll(async () => {
   const hash = await bcrypt.hash('password123', 1);
   db.addUser({ username: 'vol-viewer', password_hash: hash, role: 'viewer' });
   const viewer = db.getUserByUsername('vol-viewer')!;
-  viewerBearer = jwt.sign({ username: 'vol-viewer', role: 'viewer', tv: viewer.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
-  adminBearer = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  viewerBearer = signTestSession({ username: 'vol-viewer', role: 'viewer', tv: viewer.token_version }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  adminBearer = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
 
   capServer = metaServer(['cross-node-rbac', 'stack-down-remove-volumes'], capPaths);
   noCapServer = metaServer(['cross-node-rbac'], noCapPaths);

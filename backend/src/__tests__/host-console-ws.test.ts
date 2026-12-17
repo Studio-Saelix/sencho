@@ -10,6 +10,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import WebSocket from 'ws';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 const HOST_CONSOLE_PATH = '/api/system/host-console';
 
@@ -43,7 +44,7 @@ describe('WebSocket upgrade - host console auth enforcement', () => {
   }
 
   function adminToken(): string {
-    return jwt.sign({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    return signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
   }
 
   /** Resolve to the HTTP status of a rejected upgrade (0 if no response). */
@@ -79,7 +80,7 @@ describe('WebSocket upgrade - host console auth enforcement', () => {
       } catch {
         // already exists from a prior run in the same worker
       }
-      const token = jwt.sign({ username, role }, TEST_JWT_SECRET, { expiresIn: '1m' });
+      const token = signTestSession({ username, role }, TEST_JWT_SECRET, { expiresIn: '1m' });
       const ws = new WebSocket(wsUrl(), { headers: { Cookie: `sencho_token=${token}` } });
       expect(await expectRejected(ws)).toBe(403);
     });
@@ -95,7 +96,7 @@ describe('WebSocket upgrade - host console auth enforcement', () => {
       role: 'admin',
     });
     db.bumpTokenVersion(id);
-    const legacyNoTv = jwt.sign({ username, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const legacyNoTv = signTestSession({ username, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1m' });
     const ws = new WebSocket(wsUrl(), { headers: { Cookie: `sencho_token=${legacyNoTv}` } });
     expect(await expectRejected(ws)).toBe(401);
   });

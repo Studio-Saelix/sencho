@@ -16,8 +16,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import http from 'http';
 import type { AddressInfo } from 'net';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 describe('conditionalJsonParser remote-proxy bypass', () => {
   let tmpDir: string;
@@ -68,7 +68,7 @@ describe('conditionalJsonParser remote-proxy bypass', () => {
     // Longer-lived than the default. If the fix ever regresses, the cases below
     // wait out the hang up to the 30s test timeout; a 1-minute token was seen
     // to expire mid-run across multiple such cases in a single run.
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' });
     authHeader = `Bearer ${token}`;
   });
 

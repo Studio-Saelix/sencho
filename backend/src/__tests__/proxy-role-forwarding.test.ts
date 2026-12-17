@@ -19,6 +19,7 @@ import {
   TEST_JWT_SECRET,
 } from './helpers/setupTestDb';
 import { PROXY_ROLE_HEADER, PROXY_DEPLOY_SOURCE_HEADER, PROXY_DEPLOY_ACTOR_HEADER } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -44,7 +45,7 @@ beforeAll(async () => {
     const hash = bcrypt.hashSync('password123', 1);
     db.addUser({ username, password_hash: hash, role: role as any });
     const user = db.getUserByUsername(username)!;
-    return jwt.sign(
+    return signTestSession(
       { username, role, tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '1m' },
@@ -62,7 +63,7 @@ afterAll(() => {
 });
 
 const signToken = (payload: Record<string, unknown>, expiresIn: string | number = '1m') =>
-  jwt.sign(payload, TEST_JWT_SECRET, { expiresIn: expiresIn as jwt.SignOptions['expiresIn'] });
+  signTestSession(payload, TEST_JWT_SECRET, { expiresIn: expiresIn as jwt.SignOptions['expiresIn'] });
 
 const ADMIN_ONLY = '/api/users';
 // Docker-free, gated by requirePermission('stack:read'); every role carries it,

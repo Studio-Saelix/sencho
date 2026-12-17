@@ -9,13 +9,13 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { DatabaseService } from '../services/DatabaseService';
 import { generateApiToken } from '../utils/apiTokenFormat';
 import { FileSystemService } from '../services/FileSystemService';
 import { EXPOSURE_INTENTS, type ExposureIntent } from '../services/network/types';
 import { MAX_PENDING_PER_KEY, pendingCount } from '../helpers/arrivalOrder';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -27,7 +27,7 @@ const STACK = 'exproute';
 beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app } = await import('../index'));
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 
   const db = DatabaseService.getInstance();
   readOnlyToken = generateApiToken();
@@ -257,7 +257,7 @@ describe('exposure intent saves that overlap', () => {
     const db = DatabaseService.getInstance();
     const other = 'exproute-second-user';
     db.addUser({ username: other, password_hash: 'unused', role: 'admin' });
-    const otherHeader = `Bearer ${jwt.sign({ username: other }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+    const otherHeader = `Bearer ${signTestSession({ username: other }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
     const hold = holdValidationOf(STACK);
     const first = put(STACK, { service: 'api', intent: 'lan' }).then((res) => res);
     await hold.reachedHold;

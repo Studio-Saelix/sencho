@@ -13,6 +13,7 @@ import { authMiddleware } from '../middleware/auth';
 import { globalApiLimiter } from '../middleware/rateLimiters';
 import { decodeJsonFrame } from '../pilot/protocol';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -26,7 +27,7 @@ beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app, server } = await import('../index'));
   const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
-  admin = jwt.sign({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
+  admin = signTestSession({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
   apiToken = createTestApiToken({ db: DatabaseService, scope: 'full-admin', userId: user.id });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as import('net').AddressInfo).port;
@@ -143,7 +144,7 @@ describe('tunnel credential lifecycle', () => {
     const username = `enroller-${crypto.randomUUID()}`;
     const userId = db.addUser({ username, password_hash: 'unused', role: 'viewer' });
     db.addRoleAssignment({ user_id: userId, role: 'node-admin', resource_type: 'node', resource_id: String(nodeId) });
-    const viewer = jwt.sign({ username }, TEST_JWT_SECRET);
+    const viewer = signTestSession({ username }, TEST_JWT_SECRET);
     const res = await request(app).post(`/api/nodes/${nodeId}/pilot/enroll`).auth(viewer, { type: 'bearer' });
     expect(res.status).toBe(200);
     expect(PilotTunnelManager.getInstance().hasActiveTunnel(nodeId)).toBe(false);
@@ -218,5 +219,24 @@ describe('HTTP machine roles', () => {
     }
     const forwarded = await request(app).post('/api/system/internal/prune/system').auth(machine, { type: 'bearer' }).set(PROXY_ROLE_HEADER, 'admin').send({});
     expect(forwarded.status).toBe(403);
+  });
+});
+
+describe('Pilot credentials and sign out', () => {
+  it('refuses a user session at the tunnel, and keeps an enrollment made from a session working after that session signs out', async () => {
+    const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
+    const session = signTestSession({ username: user.username, tv: user.token_version }, TEST_JWT_SECRET);
+    expect(await upgradeStatus(session)).toBe(403);
+
+    const created = await request(app).post('/api/nodes').auth(session, { type: 'bearer' }).send({
+      name: `signout-${crypto.randomUUID()}`, type: 'remote', mode: 'pilot_agent',
+    });
+    expect(created.status).toBe(200);
+    expect((await request(app).post('/api/auth/logout').auth(session, { type: 'bearer' })).status).toBe(200);
+    expect((await request(app).get('/api/auth/check').auth(session, { type: 'bearer' })).status).toBe(401);
+
+    const token = await tunnelToken(created.body.enrollment.token);
+    expect(await upgradeStatus(token)).toBe(101);
+    PilotTunnelManager.getInstance().closeTunnel(created.body.id);
   });
 });

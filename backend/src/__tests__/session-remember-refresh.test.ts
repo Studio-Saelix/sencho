@@ -17,6 +17,7 @@ import {
   TEST_PASSWORD,
   TEST_JWT_SECRET,
 } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 // Match the server-side otplib configuration so test-generated OTPs are
 // accepted by the verify path (see MfaService and __tests__/mfa.test.ts).
@@ -58,7 +59,7 @@ describe('sliding session refresh', () => {
   });
 
   it('refreshes a session nearing expiry', async () => {
-    const nearExpiryToken = jwt.sign({ username: TEST_USERNAME, remember: false }, TEST_JWT_SECRET, { expiresIn: '30s' });
+    const nearExpiryToken = signTestSession({ username: TEST_USERNAME, remember: false }, TEST_JWT_SECRET, { expiresIn: '30s' });
     const res = await request(app)
       .get('/api/auth/check')
       .set('Authorization', `Bearer ${nearExpiryToken}`);
@@ -83,7 +84,7 @@ describe('sliding session refresh', () => {
   });
 
   it('reissues a "stay signed in" session back to a 30-day TTL, not 24h', async () => {
-    const nearExpiryRememberToken = jwt.sign({ username: TEST_USERNAME, remember: true }, TEST_JWT_SECRET, { expiresIn: '30s' });
+    const nearExpiryRememberToken = signTestSession({ username: TEST_USERNAME, remember: true }, TEST_JWT_SECRET, { expiresIn: '30s' });
     const res = await request(app)
       .get('/api/auth/check')
       .set('Authorization', `Bearer ${nearExpiryRememberToken}`);
@@ -97,7 +98,7 @@ describe('sliding session refresh', () => {
 
   it('does not refresh when session_sliding_refresh is disabled', async () => {
     DatabaseService.getInstance().updateGlobalSetting('session_sliding_refresh', '0');
-    const nearExpiryToken = jwt.sign({ username: TEST_USERNAME, remember: false }, TEST_JWT_SECRET, { expiresIn: '30s' });
+    const nearExpiryToken = signTestSession({ username: TEST_USERNAME, remember: false }, TEST_JWT_SECRET, { expiresIn: '30s' });
     const res = await request(app)
       .get('/api/auth/check')
       .set('Authorization', `Bearer ${nearExpiryToken}`);
@@ -111,7 +112,7 @@ describe('sliding session refresh', () => {
   // that ordering ever moved, these would be the tests to catch it.
   it('rejects (does not refresh) a near-expiry token with a stale token_version', async () => {
     const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
-    const staleToken = jwt.sign(
+    const staleToken = signTestSession(
       { username: TEST_USERNAME, remember: false, tv: user.token_version - 1 },
       TEST_JWT_SECRET,
       { expiresIn: '30s' },
@@ -126,7 +127,7 @@ describe('sliding session refresh', () => {
 
   it('refreshes a near-expiry token with a current token_version and carries it forward', async () => {
     const user = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
-    const currentToken = jwt.sign(
+    const currentToken = signTestSession(
       { username: TEST_USERNAME, remember: false, tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '30s' },
@@ -240,7 +241,7 @@ describe('reissueSessionAfterTokenBump preserves "stay signed in"', () => {
 
     // Hand-sign a near-expiry token so authMiddleware's sliding refresh fires
     // on this very request, immediately before the route bumps token_version.
-    const nearExpiryToken = jwt.sign(
+    const nearExpiryToken = signTestSession(
       { username: 'bump-window-user', remember: true, tv: user.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '30s' },

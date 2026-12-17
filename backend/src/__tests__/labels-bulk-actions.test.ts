@@ -1,8 +1,8 @@
 import { beforeAll, beforeEach, afterAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import type { EvidenceGateDecision } from '../services/securityEvidence';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let mockFsStacks: string[] = [];
 const deployStack = vi.fn();
@@ -67,7 +67,7 @@ beforeAll(async () => {
   ({ StackOpLockService } = await import('../services/StackOpLockService'));
   const { DatabaseService } = await import('../services/DatabaseService');
   db = DatabaseService.getInstance();
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));

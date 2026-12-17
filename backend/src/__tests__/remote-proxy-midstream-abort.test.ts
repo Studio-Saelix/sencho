@@ -10,8 +10,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'http';
 import type { AddressInfo, Socket } from 'net';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 // A listed long-lived download. Recovery paths run a node preflight before
 // the hop, which is not what this case is about.
@@ -88,7 +88,7 @@ describe('direct remote proxy mid-stream abort', () => {
             api_token: 'midstream-abort-test-token',
         });
 
-        authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
+        authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' })}`;
     });
 
     afterAll(async () => {

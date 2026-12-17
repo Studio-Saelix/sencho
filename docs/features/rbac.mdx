@@ -179,10 +179,11 @@ You cannot delete your own account; the trash icon on the `(you)` row is disable
 
 ## Session security
 
-Sencho enforces user changes immediately by versioning JWT tokens at the user record. Each token carries the user's `tv` (token-version) claim; mismatches return `401` on the next request without consulting any session table.
+Sencho enforces user changes immediately by versioning JWT tokens at the user record. Each token carries the user's `tv` (token-version) claim; mismatches return `401` on the next request. Each token also names the session it belongs to, recorded on the instance at sign-in, and a session that has been signed out returns `401` the same way.
 
 | Event | Effect on active sessions |
 |-------|---------------------------|
+| **Sign out** | Only the session that signed out ends, on the server, straight away. Every copy of its cookie returns `401` and its live connections close. The user's sessions on other devices stay signed in. |
 | **Account deletion** | Token version bump. Every existing session of the deleted user returns `401` on its next request. |
 | **Role change** | The database role wins. The user's existing JWTs continue to validate, but the new role is read from the user record on every request, so the new permissions take effect immediately. |
 | **Password change (self)** | Token version bump. All **other** sessions of the user are invalidated. The session that performed the change is reissued a fresh token, so the user stays signed in where they made the change. |
@@ -190,9 +191,11 @@ Sencho enforces user changes immediately by versioning JWT tokens at the user re
 
 Cookies and Bearer tokens go through the same auth middleware, so the same rules apply to API-token-based sessions where a token is bound to a user.
 
+None of the other events in the table closes live connections: a terminal, log stream or other live view a session already had open keeps running until it closes, even when the session's later requests are refused. Only signing out, or a newer sign-in that ends the session over the 50-session cap, closes its live connections.
+
 ### Session lifetime
 
-A signed-in session lasts 24 hours by default, or 30 days if **Stay signed in** was checked at sign-in. Either way, an actively-used session renews itself: any request made within an hour of expiry silently reissues the cookie for a fresh full lifetime, so you are never signed out mid-session just for staying active. Only real inactivity, or one of the events in the table above, ends a session.
+A signed-in session lasts 24 hours by default, or 30 days if **Stay signed in** was checked at sign-in. Either way, an actively-used session renews itself: any request made within an hour of expiry silently reissues the cookie for a fresh full lifetime, so you are never signed out mid-session just for staying active. Only real inactivity, signing out, or one of the events in the table above, ends a session. Signing out ends the session but not credentials created with it: an API token, node token or Pilot enrollment made from a stolen session keeps working after the sign out, so revoke unknown API tokens in the [API token list](/features/api-tokens) and [rotate the signing secret](/operations/operator-administration#instance-local-surfaces-and-rotation) to revoke node tokens and Pilot credentials.
 
 Admins can turn this renewal off from **Settings > Users > Session policy** (**Keep active sessions alive**) to enforce a strict, fixed ceiling on every session regardless of activity. It is on by default.
 

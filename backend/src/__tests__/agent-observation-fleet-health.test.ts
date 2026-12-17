@@ -9,9 +9,9 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import type { FleetReadinessResponse } from '../services/readiness/types';
+import { signTestSession } from './helpers/sessionToken';
 
 const mockBuild = vi.fn();
 
@@ -74,7 +74,7 @@ beforeAll(async () => {
   ({ app } = await import('../index'));
   ({ CacheService } = await import('../services/CacheService'));
   fleetAggregator = await import('../services/readiness/readinessAggregator');
-  authHeader = `Bearer ${jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
+  authHeader = `Bearer ${signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '5m' })}`;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));

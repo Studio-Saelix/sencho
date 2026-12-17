@@ -1,11 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import supertest from 'supertest';
-import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import type { Express } from 'express';
 import { generateApiToken } from '../utils/apiTokenFormat';
 import { createTestApiToken } from './helpers/apiTokenTestHelper';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: Express;
@@ -14,7 +14,7 @@ let adminToken: string;
 beforeAll(async () => {
   tmpDir = await setupTestDb();
   ({ app } = await import('../index'));
-  adminToken = jwt.sign({ username: 'testadmin', role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1h' });
+  adminToken = signTestSession({ username: 'testadmin', role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '1h' });
 });
 
 afterAll(() => {
@@ -769,7 +769,7 @@ describe('SSO Config - Role Enforcement', () => {
     if (!db.getUserByUsername('sso_test_viewer')) {
       db.addUser({ username: 'sso_test_viewer', password_hash: '$2b$10$fake', role: 'viewer' });
     }
-    viewerToken = jwt.sign({ username: 'sso_test_viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1h' });
+    viewerToken = signTestSession({ username: 'sso_test_viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1h' });
   });
 
   it('GET /api/sso/config returns 403 for viewer role', async () => {
@@ -835,7 +835,7 @@ describe('SSO Role Sync Config Endpoints', () => {
     if (!db.getUserByUsername('sso_test_viewer')) {
       db.addUser({ username: 'sso_test_viewer', password_hash: '$2b$10$fake', role: 'viewer' });
     }
-    viewerToken = jwt.sign({ username: 'sso_test_viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1h' });
+    viewerToken = signTestSession({ username: 'sso_test_viewer', role: 'viewer' }, TEST_JWT_SECRET, { expiresIn: '1h' });
   });
 
   beforeEach(async () => {

@@ -12,7 +12,6 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import {
   setupTestDb,
   cleanupTestDb,
@@ -20,6 +19,7 @@ import {
   TEST_JWT_SECRET,
 } from './helpers/setupTestDb';
 import { ROLE_PERMISSIONS, type PermissionAction } from '../middleware/permissions';
+import { signTestSession } from './helpers/sessionToken';
 
 const { mockPullStackImages, mockGetContainersByStack } = vi.hoisted(() => ({
   mockPullStackImages: vi.fn(),
@@ -106,7 +106,7 @@ beforeEach(async () => {
 });
 
 function nodeAdminToken(): string {
-  return jwt.sign(
+  return signTestSession(
     { username: 'node-admin', role: 'node-admin' },
     TEST_JWT_SECRET,
     { expiresIn: '1m' },

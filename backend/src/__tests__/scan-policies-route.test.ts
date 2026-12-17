@@ -5,8 +5,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { signTestSession } from './helpers/sessionToken';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -21,7 +21,7 @@ beforeAll(async () => {
   ({ LicenseService } = await import('../services/LicenseService'));
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ FleetSyncService } = await import('../services/FleetSyncService'));
-  const adminToken = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
+  const adminToken = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '1m' });
   adminAuthHeader = `Bearer ${adminToken}`;
 });
 
@@ -155,7 +155,7 @@ describe('scan policies on Community (no tier gate)', () => {
     if (!db.getUserByUsername('pol-viewer')) {
       db.addUser({ username: 'pol-viewer', password_hash: 'x', role: 'viewer' });
     }
-    const viewerHeader = `Bearer ${jwt.sign({ username: 'pol-viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
+    const viewerHeader = `Bearer ${signTestSession({ username: 'pol-viewer' }, TEST_JWT_SECRET, { expiresIn: '1m' })}`;
 
     const read = await request(app).get('/api/security/policies').set('Authorization', viewerHeader);
     expect(read.status).toBe(200);

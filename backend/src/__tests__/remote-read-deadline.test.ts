@@ -14,7 +14,6 @@ import request from 'supertest';
 import http from 'http';
 import type { AddressInfo, Socket } from 'net';
 import bcrypt from 'bcrypt';
-import jwt from 'jsonwebtoken';
 import { setupTestDb, cleanupTestDb, TEST_USERNAME, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import {
   INTERACTIVE_REMOTE_READ_TIMEOUT_MS,
@@ -26,6 +25,7 @@ import {
   isStreamingOrDownloadResponse,
   remoteReadTimeoutMs,
 } from '../proxy/interactiveRemoteRead';
+import { signTestSession } from './helpers/sessionToken';
 
 /** A stub remote whose answer each case decides. `null` hangs up on the request
  *  side: the socket is accepted and never written to, which is the black-holed
@@ -105,7 +105,7 @@ describe('interactive remote read deadline', () => {
       api_token: '',
     });
 
-    const token = jwt.sign({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' });
+    const token = signTestSession({ username: TEST_USERNAME }, TEST_JWT_SECRET, { expiresIn: '10m' });
     authHeader = `Bearer ${token}`;
 
     // A non-admin request runs the mixed-version RBAC gate before the hop, so
@@ -113,7 +113,7 @@ describe('interactive remote read deadline', () => {
     const hash = await bcrypt.hash('password123', 1);
     DatabaseService.getInstance().addUser({ username: 'read-deadline-viewer', password_hash: hash, role: 'viewer' });
     const viewer = DatabaseService.getInstance().getUserByUsername('read-deadline-viewer')!;
-    viewerBearer = `Bearer ${jwt.sign(
+    viewerBearer = `Bearer ${signTestSession(
       { username: 'read-deadline-viewer', role: 'viewer', tv: viewer.token_version },
       TEST_JWT_SECRET,
       { expiresIn: '10m' },

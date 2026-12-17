@@ -85,3 +85,82 @@ describe('AuthContext session reconciliation', () => {
     expect(result.current.user?.username).toBe('second');
   });
 });
+
+describe('AuthContext sign out', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function stubServer(logoutResponses: Array<() => Promise<Response>>) {
+    const logoutCalls: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/status')) return new Response(JSON.stringify({ needsSetup: false }), { status: 200 });
+      if (url.endsWith('/api/auth/check')) return new Response(JSON.stringify(authenticated), { status: 200 });
+      if (url.endsWith('/api/permissions/me')) return new Response(JSON.stringify(permissionData), { status: 200 });
+      if (url.endsWith('/api/auth/logout')) {
+        logoutCalls.push(Date.now());
+        const next = logoutResponses.shift();
+        if (!next) throw new Error('unexpected sign out request');
+        return next();
+      }
+      return new Response('{}', { status: 200 });
+    }));
+    return logoutCalls;
+  }
+
+  it('retries once and signs out when the second attempt reaches the server', async () => {
+    const { toast } = await import('@/components/ui/toast-store');
+    const toastError = vi.spyOn(toast, 'error');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const calls = stubServer([
+      () => Promise.reject(new TypeError('network down')),
+      async () => new Response(JSON.stringify({ success: true }), { status: 200 }),
+    ]);
+    const { result } = renderHook(() => useAuth(), { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.appStatus).toBe('authenticated'));
+
+    await act(async () => result.current.logout());
+
+    expect(calls).toHaveLength(2);
+    expect(result.current.appStatus).toBe('notAuthenticated');
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('stays signed in and says so when the server never confirms the sign out', async () => {
+    const { toast } = await import('@/components/ui/toast-store');
+    const toastError = vi.spyOn(toast, 'error');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const calls = stubServer([
+      async () => new Response('{}', { status: 502 }),
+      () => Promise.reject(new TypeError('network down')),
+    ]);
+    const { result } = renderHook(() => useAuth(), { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.appStatus).toBe('authenticated'));
+
+    await act(async () => result.current.logout());
+
+    expect(calls).toHaveLength(2);
+    expect(result.current.appStatus).toBe('authenticated');
+    expect(toastError).toHaveBeenCalledWith('Could not sign out: the server could not confirm it. You are still signed in. Try again.');
+  });
+
+  it('keeps a cancelled two-factor challenge on screen and says so when the server never confirms', async () => {
+    const { toast } = await import('@/components/ui/toast-store');
+    const toastError = vi.spyOn(toast, 'error');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const calls = stubServer([
+      () => Promise.reject(new TypeError('network down')),
+      () => Promise.reject(new TypeError('network down')),
+    ]);
+    const { result } = renderHook(() => useAuth(), { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.appStatus).toBe('authenticated'));
+
+    await act(async () => result.current.cancelMfa());
+
+    expect(calls).toHaveLength(2);
+    expect(result.current.appStatus).toBe('authenticated');
+    expect(toastError).toHaveBeenCalledWith('Could not cancel the sign-in: the server could not confirm it. Try again.');
+  });
+});
