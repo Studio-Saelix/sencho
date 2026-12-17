@@ -227,7 +227,11 @@ Sencho encrypts all sensitive values with AES-256-GCM before writing them to the
 - Remote node API tokens
 - Registry credentials (private image registries)
 - Fleet Secrets bundle payloads (env-var key/value pairs)
-- Snapshot Vault credentials (S3-compatible secret key)
+- Deploy webhook secrets (the HMAC secret that authenticates each trigger)
+- Cloud backup credentials, for Snapshot Vault and custom S3-compatible storage (access key and secret key)
+- Notification channel URLs for Discord, Slack, ntfy, generic webhook and Apprise, because the token is part of the URL
+- The instance signing secret, which signs session cookies, node tokens and Pilot credentials
+- The license key
 
 A single 32-byte data key seals all of the above. The key is generated automatically on first startup and stored in a dedicated file with 0600 permissions (owner-only read/write). If the file permissions are found to be too permissive at startup, Sencho corrects them automatically.
 
