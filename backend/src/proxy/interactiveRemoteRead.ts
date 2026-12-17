@@ -148,6 +148,13 @@ export function remoteReadTimeoutMs(method: string, path: string): number | null
     : INTERACTIVE_REMOTE_READ_TIMEOUT_MS;
 }
 
+/** True when the response headers declare a server-sent event stream. */
+export function isEventStreamResponse(headers: { 'content-type'?: string | string[] }): boolean {
+  const contentType = headers['content-type'];
+  const type = Array.isArray(contentType) ? contentType[0] : contentType;
+  return typeof type === 'string' && type.toLowerCase().includes('text/event-stream');
+}
+
 /**
  * True when the remote's own response headers say it is a stream or a download.
  * Used to release the deadline as soon as those headers arrive, so a read that
@@ -158,9 +165,7 @@ export function isStreamingOrDownloadResponse(headers: {
   'content-type'?: string | string[];
   'content-disposition'?: string | string[];
 }): boolean {
-  const contentType = headers['content-type'];
-  const type = Array.isArray(contentType) ? contentType[0] : contentType;
-  if (typeof type === 'string' && type.toLowerCase().includes('text/event-stream')) return true;
+  if (isEventStreamResponse(headers)) return true;
   const disposition = headers['content-disposition'];
   const value = Array.isArray(disposition) ? disposition[0] : disposition;
   return typeof value === 'string' && value.toLowerCase().includes('attachment');

@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { DatabaseService, type UserMfa } from '../services/DatabaseService';
 import { MfaService } from '../services/MfaService';
+import { endUserSession, resolvePendingSession } from '../helpers/userSession';
 import { CryptoService } from '../services/CryptoService';
 import {
   authMiddleware,
@@ -72,7 +73,7 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
       return;
     }
 
-    let decoded: { scope?: string; user_id?: number; username?: string; sso?: boolean; remember?: boolean };
+    let decoded: { scope?: string; user_id?: number; username?: string; sso?: boolean; remember?: boolean; sid?: unknown };
     try {
       decoded = jwt.verify(pendingCookie, jwtSecret) as typeof decoded;
     } catch {
@@ -86,6 +87,16 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
       clearMfaPendingCookie(res, req);
       if (isDebugEnabled()) console.log('[MFA:diag] login/mfa: bad cookie scope=', decoded.scope, 'userId=', decoded.user_id);
       res.status(401).json({ error: 'Invalid two-factor challenge' });
+      return;
+    }
+
+    // The challenge is a session of its own: one that was cancelled, already
+    // completed or timed out is refused before any code is checked.
+    const pending = resolvePendingSession(decoded);
+    if (!pending.ok) {
+      clearMfaPendingCookie(res, req);
+      if (isDebugEnabled()) console.log('[MFA:diag] login/mfa: pending session refused reason=', pending.reason);
+      res.status(401).json({ error: 'Two-factor challenge expired. Please sign in again.' });
       return;
     }
 
@@ -173,7 +184,9 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
 
     db.clearMfaFailures(decoded.user_id);
     clearMfaPendingCookie(res, req);
-    issueSessionCookie(res, req, user, jwtSecret, decoded.remember === true);
+    // The challenge is spent: a copy of its cookie cannot complete it again.
+    endUserSession(pending.session.id);
+    issueSessionCookie(res, req, user, jwtSecret, pending.session.remember === 1);
     console.log('[Auth] MFA challenge cleared:', user.username);
     if (isDebugEnabled()) console.log('[MFA:diag] login/mfa: success user=', user.username, 'durationMs=', Date.now() - startedAt);
     res.json({ success: true });

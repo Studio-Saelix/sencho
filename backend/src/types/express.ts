@@ -24,6 +24,8 @@ declare global {
       mfaPendingSso?: boolean;
       /** True when the caller's current user-session cookie was issued with "stay signed in". Read by reissueSessionAfterTokenBump so a password/MFA change doesn't silently shorten a remembered session. */
       sessionRemember?: boolean;
+      /** Id of the user session that authenticated this request (the token's sid). Set by authMiddleware for session cookies and session Bearer tokens only. */
+      sessionId?: string;
       /** Cached remote-proxy target resolved by `remoteNodeProxy`'s outer gate so the http-proxy router/proxyReq callbacks do not re-resolve. */
       proxyTarget?: { apiUrl: string; apiToken: string; trustedLoopback?: boolean };
       /**

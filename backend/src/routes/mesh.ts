@@ -7,6 +7,7 @@ import { requirePermission } from '../middleware/permissions';
 import { sanitizeForLog } from '../utils/safeLog';
 import { getErrorMessage } from '../utils/errors';
 import { isValidStackName } from '../utils/validation';
+import { trackSessionStream } from '../services/SessionConnectionRegistry';
 
 export const meshRouter = Router();
 
@@ -370,6 +371,7 @@ meshRouter.get('/activity/stream', (req: Request, res: Response): void => {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
+    trackSessionStream(req, res);
 
     const send = (event: object) => {
         try { res.write(`data: ${JSON.stringify(event)}\n\n`); } catch { /* ignore */ }

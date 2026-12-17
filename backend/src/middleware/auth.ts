@@ -41,6 +41,7 @@ import { getCookieOptions } from '../helpers/cookies';
 import { looksLikeApiToken } from '../utils/apiTokenFormat';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed, type ApiTokenValidation } from '../utils/apiTokenAuth';
 import { readOperatorAssertionHeader, verifyInboundOperatorAssertion } from '../services/operatorAssertion/verify';
+import { resolvePendingSession, resolveUserSession, startUserSession } from '../helpers/userSession';
 
 /** Whether this instance answers for the node itself rather than forwarding to it. */
 function isServedLocally(nodeId: number): boolean {
@@ -169,7 +170,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     const settings = DatabaseService.getInstance().getGlobalSettings();
     const jwtSecret = settings.auth_jwt_secret;
     if (!jwtSecret) throw new Error('No JWT secret');
-    const decoded = jwt.verify(token, jwtSecret) as { username?: string; role?: string; scope?: string; aud?: unknown; tv?: number; user_id?: number; sso?: boolean; remember?: boolean; exp?: number };
+    const decoded = jwt.verify(token, jwtSecret) as { username?: string; role?: string; scope?: string; aud?: unknown; tv?: number; user_id?: number; sso?: boolean; remember?: boolean; exp?: number; sid?: unknown };
 
     if (isDebugEnabled()) console.log('[Auth:diag] Token type:', bearerToken ? 'bearer' : 'cookie', 'scope:', decoded.scope || 'user-session');
 
@@ -187,6 +188,12 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       const allowedPath = req.path === '/api/auth/login/mfa' || req.path === '/api/auth/logout';
       if (!allowedPath) {
         res.status(403).json({ error: 'Two-factor authentication required', code: 'MFA_PENDING' });
+        return;
+      }
+      const pending = resolvePendingSession(decoded);
+      if (!pending.ok) {
+        console.log('[Auth] Pending two-factor session rejected:', pending.reason);
+        res.status(401).json({ error: 'Two-factor challenge expired. Please sign in again.' });
         return;
       }
       req.mfaPendingUserId = typeof decoded.user_id === 'number' ? decoded.user_id : undefined;
@@ -347,33 +354,30 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       return;
     }
 
-    // User session tokens: resolve against the database for up-to-date role and existence checks.
-    const dbUser = decoded.username ? DatabaseService.getInstance().getUserByUsername(decoded.username) : undefined;
-
-    // User must exist in the database (rejects deleted users immediately)
-    if (!dbUser) {
-      res.status(401).json({ error: 'User account no longer exists' });
-      return;
-    }
-
-    // Token version check: rejects sessions after password change, role change, or admin reset.
-    // A token without a tv claim is a pre-migration legacy token minted when
-    // token_version was 1. Default to 1 on decode so the token is rejected only
-    // when a security event (password change, MFA reset, role change, admin
-    // invalidation) has actually bumped the version since it was issued.
-    if (dbUser.token_version !== (decoded.tv ?? 1)) {
-      if (isDebugEnabled()) console.log('[Auth:diag] Token version mismatch for:', decoded.username, 'jwt:', decoded.tv, 'db:', dbUser.token_version);
-      console.log('[Auth] Session rejected: token version mismatch for:', decoded.username);
+    // User session tokens: the shared resolver checks that the user exists,
+    // that the token's session is still active (not signed out, not expired)
+    // and that the user's token version has not moved since it was issued.
+    // Using the database role (not the JWT role) makes role changes take
+    // effect immediately.
+    const resolved = resolveUserSession(decoded);
+    if (!resolved.ok) {
+      if (resolved.reason === 'no-user') {
+        res.status(401).json({ error: 'User account no longer exists' });
+        return;
+      }
+      console.log('[Auth] Session rejected:', resolved.reason, 'for:', decoded.username);
       res.status(401).json({ error: 'Session invalidated. Please log in again.' });
       return;
     }
+    const { user: dbUser, session } = resolved;
 
     if (isDebugEnabled()) console.log('[Auth:diag] User resolved:', dbUser.username, 'role:', dbUser.role, 'tv:', dbUser.token_version);
 
     // Use the DB role (not the JWT role) so role changes take effect immediately
     req.user = { username: dbUser.username, role: dbUser.role as UserRole, userId: dbUser.id };
-    const remember = decoded.remember === true;
+    const remember = session.remember === 1;
     req.sessionRemember = remember;
+    req.sessionId = session.id;
 
     // Sliding refresh: a session nearing its expiry gets silently reissued with
     // a fresh full TTL (matching whichever TTL, 24h or "stay signed in" 30d, the
@@ -388,7 +392,7 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
       if (isDebugEnabled()) console.log('[Auth:diag] Sliding refresh check:', decoded.username, 'remainingMs:', remainingMs, 'refreshed:', shouldRefresh);
       if (shouldRefresh) {
         try {
-          issueSessionCookie(res, req, dbUser, jwtSecret, remember);
+          issueSessionCookie(res, req, dbUser, jwtSecret, remember, session.id);
         } catch (refreshErr) {
           console.error('[Auth] Sliding session refresh failed for', dbUser.username, getErrorMessage(refreshErr, 'unknown'));
         }
@@ -426,20 +430,33 @@ function dropQueuedCookie(res: Response, name: string): void {
 /**
  * Sign a session JWT and set it as an httpOnly cookie. `remember` extends the
  * session to `REMEMBER_SESSION_MAX_AGE_MS` (30 days, "stay signed in") instead
- * of the default `SESSION_COOKIE_MAX_AGE_MS` (24h); the choice is carried in
- * the token's `remember` claim so a later sliding refresh (authMiddleware) or
- * post-token-bump reissue (reissueSessionAfterTokenBump) reapplies the same TTL.
+ * of the default `SESSION_COOKIE_MAX_AGE_MS` (24h).
+ *
+ * Without `sessionId` this is a sign-in: a new session row is recorded and its
+ * id goes into the token's `sid` claim. With `sessionId` (sliding refresh in
+ * authMiddleware, reissue after a token-version bump) the token keeps the same
+ * sid and the row's expiry moves forward, so every generation of one session's
+ * token ends together when that session signs out.
  */
 export function issueSessionCookie(
   res: Response,
   req: Request,
-  user: { username: string; role: string; token_version: number },
+  user: { id: number; username: string; role: string; token_version: number },
   jwtSecret: string,
   remember = false,
+  sessionId?: string,
 ): void {
   const maxAgeMs = remember ? REMEMBER_SESSION_MAX_AGE_MS : SESSION_COOKIE_MAX_AGE_MS;
+  const expiresAt = Date.now() + maxAgeMs;
+  let sid: string;
+  if (sessionId) {
+    DatabaseService.getInstance().extendUserSession(sessionId, expiresAt);
+    sid = sessionId;
+  } else {
+    sid = startUserSession(user.id, 'session', remember, expiresAt);
+  }
   const token = jwt.sign(
-    { username: user.username, role: user.role, tv: user.token_version, remember },
+    { username: user.username, role: user.role, tv: user.token_version, remember, sid },
     jwtSecret,
     { expiresIn: Math.floor(maxAgeMs / 1000) },
   );
@@ -461,8 +478,11 @@ export function issueMfaPendingCookie(
   jwtSecret: string,
   opts: { sso?: boolean; remember?: boolean } = {},
 ): void {
+  // The pending challenge is a session row of its own, so signing out (or
+  // cancelling the challenge) ends it, and completing it can happen once.
+  const sid = startUserSession(user.id, 'mfa_pending', opts.remember === true, Date.now() + MFA_PENDING_TTL_MS);
   const token = jwt.sign(
-    { scope: MFA_PENDING_SCOPE, user_id: user.id, username: user.username, sso: opts.sso === true, remember: opts.remember === true },
+    { scope: MFA_PENDING_SCOPE, user_id: user.id, username: user.username, sso: opts.sso === true, remember: opts.remember === true, sid },
     jwtSecret,
     { expiresIn: Math.floor(MFA_PENDING_TTL_MS / 1000) },
   );
@@ -489,6 +509,6 @@ export function reissueSessionAfterTokenBump(req: Request, res: Response, userId
   const refreshed = db.getUserById(userId);
   const settings = db.getGlobalSettings();
   if (refreshed && settings.auth_jwt_secret) {
-    issueSessionCookie(res, req, refreshed, settings.auth_jwt_secret, req.sessionRemember === true);
+    issueSessionCookie(res, req, refreshed, settings.auth_jwt_secret, req.sessionRemember === true, req.sessionId);
   }
 }

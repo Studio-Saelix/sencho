@@ -2,7 +2,8 @@ import { Router, type Request, type Response } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
-import { DatabaseService } from '../services/DatabaseService';
+import { DatabaseService, type UserSession } from '../services/DatabaseService';
+import { endUserSession, resolvePendingSession } from '../helpers/userSession';
 import {
   authMiddleware,
   issueSessionCookie,
@@ -42,8 +43,8 @@ authRouter.get('/status', async (req: Request, res: Response): Promise<void> => 
     const mfaCookie = req.cookies?.[MFA_PENDING_COOKIE_NAME];
     if (mfaCookie && settings.auth_jwt_secret) {
       try {
-        const decoded = jwt.verify(mfaCookie, settings.auth_jwt_secret) as { scope?: string };
-        mfaPending = decoded.scope === MFA_PENDING_SCOPE;
+        const decoded = jwt.verify(mfaCookie, settings.auth_jwt_secret) as { scope?: string; user_id?: unknown; sid?: unknown };
+        mfaPending = decoded.scope === MFA_PENDING_SCOPE && resolvePendingSession(decoded).ok;
       } catch {
         // Expired or invalid cookie; treat as no pending challenge.
       }
@@ -96,9 +97,11 @@ authRouter.post('/setup', authRateLimiter, async (req: Request, res: Response): 
     dbSvc.updateGlobalSetting('auth_jwt_secret', jwtSecret);
 
     // Create admin user in users table
-    dbSvc.addUser({ username, password_hash: passwordHash, role: 'admin' });
+    const adminId = dbSvc.addUser({ username, password_hash: passwordHash, role: 'admin' });
+    const admin = dbSvc.getUserById(adminId);
+    if (!admin) throw new Error('Admin user missing after setup');
 
-    issueSessionCookie(res, req, { username, role: 'admin', token_version: 1 }, jwtSecret);
+    issueSessionCookie(res, req, admin, jwtSecret);
     res.json({ success: true, message: 'Setup completed successfully' });
   } catch (error) {
     console.error('Setup error:', error);
@@ -207,7 +210,70 @@ authRouter.put('/password', authMiddleware, async (req: Request, res: Response):
   }
 });
 
+/**
+ * End the sessions this request presents: the session token (Bearer first,
+ * then cookie, the same precedence as authMiddleware) and any pending
+ * two-factor challenge cookie. An expired copy still names its session, so the
+ * signature is checked with expiry ignored; that verification decides only
+ * which session to end and never authenticates anything. Each session ended
+ * here leaves one audit row.
+ */
+function endPresentedSessions(req: Request): void {
+  const db = DatabaseService.getInstance();
+  const jwtSecret = db.getGlobalSettings().auth_jwt_secret;
+  if (!jwtSecret) return;
+  const authorization = req.headers.authorization;
+  const bearerToken = authorization?.startsWith('Bearer ') ? authorization.slice(7) : undefined;
+  const presented = [bearerToken || req.cookies?.[COOKIE_NAME], req.cookies?.[MFA_PENDING_COOKIE_NAME]];
+  for (const token of presented) {
+    if (typeof token !== 'string' || !token) continue;
+    let claims: { scope?: unknown; sid?: unknown };
+    try {
+      claims = jwt.verify(token, jwtSecret, { ignoreExpiration: true }) as typeof claims;
+    } catch {
+      // Not a token this instance signed: nothing to end.
+      continue;
+    }
+    if (typeof claims.sid !== 'string') continue;
+    if (claims.scope !== undefined && claims.scope !== MFA_PENDING_SCOPE) continue;
+    const ended = endUserSession(claims.sid);
+    if (ended?.kind === 'session') auditSignOut(req, ended);
+  }
+}
+
+/**
+ * The audit middleware never sees /api/auth/*, so sign out writes its own row.
+ * It records when the session started, never the session id.
+ */
+function auditSignOut(req: Request, session: UserSession): void {
+  try {
+    const db = DatabaseService.getInstance();
+    const user = db.getUserById(session.user_id);
+    db.insertAuditLog({
+      timestamp: Date.now(),
+      username: user?.username ?? 'unknown',
+      method: 'POST',
+      path: '/api/auth/logout',
+      status_code: 200,
+      node_id: null,
+      ip_address: req.ip || '',
+      summary: `Signed out (session started ${new Date(session.created_at).toISOString()})`,
+    });
+  } catch (error) {
+    console.error('[Auth] Failed to audit a sign out:', getErrorMessage(error, 'unknown'));
+  }
+}
+
+// Always answers 200 with the same body and clears both cookies, whatever was
+// presented: a missing, expired or foreign token simply ends nothing.
 authRouter.post('/logout', (req: Request, res: Response): void => {
+  try {
+    endPresentedSessions(req);
+  } catch (error) {
+    console.error('[Auth] Failed to end the session on sign out:', getErrorMessage(error, 'unknown'));
+    res.status(500).json({ error: 'Failed to sign out. Try again.' });
+    return;
+  }
   res.clearCookie(COOKIE_NAME, {
     httpOnly: true,
     secure: isSecureRequest(req),

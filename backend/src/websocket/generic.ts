@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import DockerController from '../services/DockerController';
-import { DatabaseService } from '../services/DatabaseService';
+import { resolveUserSession } from '../helpers/userSession';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { isDebugEnabled } from '../utils/debug';
 import { rejectUpgrade as reject } from './reject';
@@ -48,7 +48,7 @@ export function getTerminalWs(sessionId?: string): WebSocket | undefined {
 }
 
 interface GenericContext {
-  decoded: { scope?: string; username?: string; tv?: number };
+  decoded: { scope?: string; username?: string; tv?: number; sid?: unknown };
   isProxyToken: boolean;
 }
 
@@ -77,17 +77,14 @@ export function handleGenericWs(
       return reject(socket, 403, 'Forbidden');
     }
   } else {
-    const execUser = decoded.username ? DatabaseService.getInstance().getUserByUsername(decoded.username) : undefined;
-    if (!execUser) {
-      console.warn('[Exec] User account not found:', decoded.username);
+    // Checked again here, through the same resolver as every other surface,
+    // so exec never relies on the upgrade handler having resolved the user.
+    const resolved = resolveUserSession(decoded);
+    if (!resolved.ok) {
+      console.warn('[Exec] Session rejected:', resolved.reason, 'for:', decoded.username);
       return reject(socket, 401, 'Unauthorized');
     }
-    // Missing `tv` is a pre-migration legacy token at version 1, same default
-    // as `authMiddleware`; a bumped account version must reject it.
-    if (execUser.token_version !== (decoded.tv ?? 1)) {
-      console.warn('[Exec] Session invalidated (token version mismatch):', decoded.username);
-      return reject(socket, 401, 'Unauthorized');
-    }
+    const execUser = resolved.user;
     if (execUser.role !== 'admin') {
       console.warn('[Exec] Non-admin user rejected:', decoded.username);
       return reject(socket, 403, 'Forbidden');

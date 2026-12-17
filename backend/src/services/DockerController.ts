@@ -1,5 +1,6 @@
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import Docker from 'dockerode';
+import { trackSessionStream } from './SessionConnectionRegistry';
 import { createHash } from 'crypto';
 import { isIP } from 'node:net';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
@@ -5383,6 +5384,7 @@ class DockerController {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
+    trackSessionStream(req, res);
 
     try {
       const logStream = await container.logs({
