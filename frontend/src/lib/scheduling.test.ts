@@ -3,7 +3,7 @@ import {
   getCronError,
   loadCronParser,
   getCronDraftDescription,
-  getCronSavedDescription,
+  getCronReadOnlyDescription,
   buildCron,
   parseCron,
   getSimpleScheduleError,
@@ -227,7 +227,7 @@ describe('getCronError matches the scheduler refusals', () => {
     expect(getCronError('0 0 31 2 *')).toMatch(/day of month/i);
   });
 
-  it.each(['0 0 L * *', '0 0 * * 7', '1/5 * * * *', '0 0 * JAN MON-FRI', '0 0 * * 5#2'])('accepts %s', (expr) => {
+  it.each(['@daily ', ' @hourly', '@daily\n', '\t@daily ', '0 0 L * *', '0 0 * * 7', '1/5 * * * *', '0 0 * JAN MON-FRI', '0 0 * * 5#2'])('accepts %s', (expr) => {
     expect(getCronError(expr)).toBeNull();
   });
 });
@@ -251,18 +251,18 @@ describe('getCronDraftDescription (parser loaded)', () => {
   });
 });
 
-describe('getCronSavedDescription', () => {
+describe('getCronReadOnlyDescription', () => {
   it('describes a stored expression and never calls it invalid', () => {
-    expect(getCronSavedDescription('0 3 * * *')).toMatch(/03:00 AM|3:00 AM/);
-    expect(getCronSavedDescription('0 0 31 2 *')).not.toBe('Invalid expression');
-    expect(getCronSavedDescription('0 0 31 2 *')).not.toBe('');
+    expect(getCronReadOnlyDescription('0 3 * * *')).toMatch(/03:00 AM|3:00 AM/);
+    expect(getCronReadOnlyDescription('0 0 31 2 *')).not.toBe('Invalid expression');
+    expect(getCronReadOnlyDescription('0 0 31 2 *')).not.toBe('');
   });
 
   it('says Custom schedule when the library cannot read it', () => {
-    expect(getCronSavedDescription('H * * * *')).toBe('Custom schedule');
+    expect(getCronReadOnlyDescription('H * * * *')).toBe('Custom schedule');
   });
 
   it('is empty for blank input', () => {
-    expect(getCronSavedDescription('  ')).toBe('');
+    expect(getCronReadOnlyDescription('  ')).toBe('');
   });
 });

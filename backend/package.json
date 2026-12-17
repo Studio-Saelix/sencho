@@ -81,7 +81,7 @@
     "compression": "^1.8.1",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
-    "cron-parser": "^5.5.0",
+    "cron-parser": "^5.10.7",
     "dockerode": "^5.0.0",
     "express": "^5.2.1",
     "express-rate-limit": "^8.3.1",

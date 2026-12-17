@@ -72,7 +72,7 @@ async function setup(mode: 'ok' | 'fail' | 'hang', tasks: unknown[] = []) {
     return input;
   }
 
-  return { screen, waitFor, userEvent, openAdvancedCronInput };
+  return { screen, waitFor, userEvent, openAdvancedCronInput, apiFetch };
 }
 
 beforeEach(() => {
@@ -156,5 +156,40 @@ describe('ScheduledOperationsView cron field', () => {
     expect(await screen.findByText('stored-task')).toBeInTheDocument();
     expect(await screen.findByText(/only in February/i)).toBeInTheDocument();
     expect(screen.queryByText('Invalid expression')).not.toBeInTheDocument();
+  });
+
+  it.each(['@daily ', ' @hourly'])(
+    'sends the trimmed expression it validated when creating with %j',
+    async (typed) => {
+      const { screen, waitFor, userEvent, openAdvancedCronInput, apiFetch } = await setup('ok');
+      const input = await openAdvancedCronInput();
+      await userEvent.type(input, typed);
+
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+      await waitFor(() => {
+        const post = vi.mocked(apiFetch).mock.calls.find(([url, opts]) => url === '/scheduled-tasks' && opts?.method === 'POST');
+        expect(post).toBeTruthy();
+        expect(JSON.parse(post![1]!.body as string).cron_expression).toBe(typed.trim());
+      });
+    },
+  );
+
+  it('sends the trimmed expression when updating a stored task', async () => {
+    const { screen, waitFor, userEvent, apiFetch } = await setup('ok', [{ ...STORED_TASK, cron_expression: '*/15 * * * *' }]);
+    await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+
+    const input = await screen.findByPlaceholderText('0 3 * * *');
+    await userEvent.clear(input);
+    await userEvent.type(input, '@daily ');
+    await userEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+    await waitFor(() => {
+      const put = vi.mocked(apiFetch).mock.calls.find(([url, opts]) => url === '/scheduled-tasks/1' && opts?.method === 'PUT');
+      expect(put).toBeTruthy();
+      expect(JSON.parse(put![1]!.body as string).cron_expression).toBe('@daily');
+    });
   });
 });

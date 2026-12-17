@@ -188,7 +188,7 @@ Sencho uses standard 5-field cron expressions:
 * * * * *
 ```
 
-Schedules run on a one-minute granularity, so a six-field expression with a leading seconds field is not accepted: enter exactly five fields, or the create and edit forms reject it. The same check runs as you type: an expression the scheduler would refuse, such as a date that never exists (31 February), is flagged under the field with the reason instead of being described.
+Schedules run on a one-minute granularity, so a six-field expression with a leading seconds field is not accepted: enter exactly five fields, or the create and edit forms reject it. The same check runs as you type once the schedule checker has loaded: an expression the scheduler would refuse, such as a date that never exists (31 February), is flagged under the field with the reason instead of being described.
 
 Common examples:
 

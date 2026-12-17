@@ -14,7 +14,10 @@ import { sanitizeForLog } from '../utils/safeLog';
  * valid. The `.next()` call is a latent check (the parser has already
  * accepted the expression by then); it is kept so an expression that parses but
  * cannot produce a fire time is still refused. The parser's own reason is
- * included so the operator learns what to fix.
+ * included so the operator learns what to fix. The expression is judged and
+ * stored exactly as given, with no trimming: surrounding whitespace is refused
+ * around a nickname such as `@daily`, which the scheduler's parser cannot
+ * resolve, so clients send the trimmed value.
  */
 export function validateCronExpression(cron: unknown): string | null {
   if (typeof cron !== 'string' || !cron.trim()) {
@@ -24,7 +27,7 @@ export function validateCronExpression(cron: unknown): string | null {
     return 'Cron expression must use 5 fields (minute hour day month weekday). The seconds field is not supported.';
   }
   try {
-    CronExpressionParser.parse(cron).next(); // prove it can produce a next fire time
+    CronExpressionParser.parse(cron).next();
   } catch (e) {
     const reason = getErrorMessage(e, 'unknown');
     console.warn('[Scheduler] Invalid cron expression rejected:', sanitizeForLog(cron), sanitizeForLog(reason));

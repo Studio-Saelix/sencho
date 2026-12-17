@@ -43,14 +43,14 @@ describe('before the cron parser has loaded', () => {
 
   it('describes a stored expression with the plain library', async () => {
     const s = await freshScheduling();
-    expect(s.getCronSavedDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
-    expect(s.getCronSavedDescription('H * * * *')).toBe('Custom schedule');
+    expect(s.getCronReadOnlyDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
+    expect(s.getCronReadOnlyDescription('H * * * *')).toBe('Custom schedule');
   });
 
   it('returns an empty description for blank input on both surfaces', async () => {
     const s = await freshScheduling();
     expect(s.getCronDraftDescription('   ')).toBe('');
-    expect(s.getCronSavedDescription('   ')).toBe('');
+    expect(s.getCronReadOnlyDescription('   ')).toBe('');
   });
 
   it('starts describing and refusing drafts once it has loaded', async () => {
@@ -69,7 +69,7 @@ describe('when the parser chunk fails to load', () => {
     await expect(s.loadCronParser()).rejects.toThrow();
     expect(s.getCronParserStatus()).toBe('failed');
     expect(s.getCronDraftDescription('0 0 31 2 *')).toBe('');
-    expect(s.getCronSavedDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
+    expect(s.getCronReadOnlyDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
     expect(s.getCronError('0 0 31 2 *')).toBeNull();
   });
 

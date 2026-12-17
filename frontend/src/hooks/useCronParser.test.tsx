@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
-let mode: 'ok' | 'fail' | 'gated' = 'ok';
+let mode: 'ok' | 'fail' | 'gated' | 'gated-fail' = 'ok';
 let releaseGate: () => void = () => {};
 let factoryCalls = 0;
 
@@ -12,7 +12,8 @@ async function fresh() {
   vi.doMock('cron-parser', async () => {
     factoryCalls++;
     if (mode === 'fail') throw new Error('Failed to fetch dynamically imported module');
-    if (mode === 'gated') await new Promise<void>((resolve) => { releaseGate = resolve; });
+    if (mode === 'gated' || mode === 'gated-fail') await new Promise<void>((resolve) => { releaseGate = resolve; });
+    if (mode === 'gated-fail') throw new Error('Failed to fetch dynamically imported module');
     return await vi.importActual<typeof import('cron-parser')>('cron-parser');
   });
   const rtl = await import('@testing-library/react');
@@ -59,7 +60,7 @@ describe('useCronParser', () => {
     expect(result.current.ready).toBe(true);
   });
 
-  it('does not render or log after the consumer unmounts before the load settles', async () => {
+  it('does not render or log after the consumer unmounts before a successful load settles', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { renderHook, waitFor, useCronParser } = await fresh();
     mode = 'gated';
@@ -72,6 +73,21 @@ describe('useCronParser', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(renders).toBe(before);
     expect(err).not.toHaveBeenCalled();
+  });
+
+  it('still logs, but does not render, when the load fails after the consumer unmounted', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { renderHook, waitFor, useCronParser } = await fresh();
+    mode = 'gated-fail';
+    let renders = 0;
+    const { unmount } = renderHook(() => { renders++; return useCronParser(); });
+    await waitFor(() => expect(factoryCalls).toBe(1));
+    const before = renders;
+    unmount();
+    releaseGate();
+    // Failures are logged on purpose even after unmount: the chunk problem is worth a trace.
+    await waitFor(() => expect(err).toHaveBeenCalledWith('Failed to load the cron parser:', expect.any(Error)));
+    expect(renders).toBe(before);
   });
 
   it('retries on remount after a failure and ends ready', async () => {

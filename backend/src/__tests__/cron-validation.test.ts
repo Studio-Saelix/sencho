@@ -9,6 +9,13 @@ describe('validateCronExpression', () => {
     },
   );
 
+  it('judges the value as given: whitespace around a nickname is refused, around fields is accepted', () => {
+    expect(validateCronExpression('@daily ')).toMatch(/^Invalid cron expression: .*alias/i);
+    expect(validateCronExpression(' @hourly')).toMatch(/^Invalid cron expression: .*alias/i);
+    expect(validateCronExpression('\t@daily ')).toMatch(/^Invalid cron expression: .*alias/i);
+    expect(validateCronExpression(' 0 3 * * * ')).toBeNull();
+  });
+
   it('requires a non-empty string', () => {
     expect(validateCronExpression('  ')).toBe('Cron expression is required.');
     expect(validateCronExpression(undefined)).toBe('Cron expression is required.');

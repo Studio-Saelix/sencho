@@ -7,5 +7,6 @@ describe('CronCheckerNotice', () => {
     render(<CronCheckerNotice />);
     expect(screen.getByText(/Could not load the schedule checker/)).toBeInTheDocument();
     expect(screen.getByText(/server still checks the expression when you save/)).toBeInTheDocument();
+    expect(screen.getByText(/No preview is shown\./)).toBeInTheDocument();
   });
 });
