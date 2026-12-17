@@ -15,7 +15,7 @@ on:
         default: ''
         type: string
       allow_untagged_ref:
-        description: 'Allow a ref that is not a release tag (a commit SHA or branch). Required for a docs-only fix merged after the release.'
+        description: 'Allow a ref that is not the latest release tag (a commit SHA, branch, other tag or older release). Required for a docs-only fix merged after the release.'
         required: false
         default: false
         type: boolean
@@ -25,9 +25,12 @@ on:
         default: false
         type: boolean
 
-# Never cancel a run that is mid-push; at most one newer run waits behind it.
+# Never cancel a run that is mid-push. GitHub keeps one pending run per group, so
+# the group carries the event name: a manual run can never replace a queued
+# release run. Two overlapping runs would race on the push; the later push is
+# rejected as non-fast-forward and the run can simply be rerun.
 concurrency:
-  group: docs-sync
+  group: docs-sync-${{ github.event_name }}
   cancel-in-progress: false
 
 permissions:
@@ -54,27 +57,36 @@ jobs:
           ALLOW_UNTAGGED: ${{ inputs.allow_untagged_ref }}
         run: |
           set -euo pipefail
-          latest=$(gh release view --repo "$REPO" --json tagName --jq .tagName)
+          # Highest published, non-prerelease, non-draft release tag by version
+          # order. This does not depend on which release GitHub flags as latest.
+          latest=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases \
+            --limit 100 --json tagName --jq '.[].tagName' | sort -V | tail -n 1)
+          if [ -z "$latest" ]; then
+            echo "::error::No published release found."
+            exit 1
+          fi
+          is_tag=true
           if [ "$EVENT_NAME" = "release" ]; then
             ref="$RELEASE_TAG"
-            is_tag=true
             if [ "$ref" != "$latest" ]; then
-              echo "::notice::$ref is not the latest release ($latest); not overwriting the public docs with an older tree."
+              echo "::notice::$ref is not the highest published release ($latest); not overwriting the public docs with an older tree."
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           elif [ -z "$INPUT_REF" ]; then
             ref="$latest"
-            is_tag=true
           else
             ref="$INPUT_REF"
-            if ! printf '%s' "$ref" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+            if ! printf '%s' "$ref" | grep -Eq '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' \
+              || [[ "$ref" == *..* ]]; then
               echo "::error::Invalid ref."
               exit 1
             fi
-            if gh api "repos/$REPO/git/ref/tags/$ref" --silent 2>/dev/null; then
-              is_tag=true
-            else
+            # Only the latest published, non-prerelease, non-draft release counts as
+            # a release tag. Any other tag, or an older release, needs the flag.
+            if [ "$(gh release view "$ref" --repo "$REPO" --json isPrerelease,isDraft \
+              --jq '(.isPrerelease or .isDraft) | not' 2>/dev/null || echo false)" != "true" ] \
+              || [ "$ref" != "$latest" ]; then
               is_tag=false
             fi
           fi
@@ -83,7 +95,7 @@ jobs:
             exit 1
           fi
           if [ "$is_tag" != "true" ] && [ "$ALLOW_UNTAGGED" != "true" ]; then
-            echo "::error::'$ref' is not a release tag. Docs publish from a release tag. To publish a docs-only fix, rerun with allow_untagged_ref set to true and ref set to the merge commit SHA."
+            echo "::error::'$ref' is not the latest published release tag (a branch, SHA, other tag, prerelease or older release). Docs publish from the latest release tag. To publish a docs-only fix, rerun with allow_untagged_ref set to true and ref set to the merge commit SHA."
             exit 1
           fi
           if [ "$is_tag" = "true" ]; then
@@ -93,7 +105,7 @@ jobs:
           fi
           echo "Resolved ref: $ref"
           echo "Resolved SHA: $sha"
-          echo "Release tag:  $is_tag"
+          echo "Latest release tag: $is_tag"
           {
             echo "skip=false"
             echo "ref=$ref"
