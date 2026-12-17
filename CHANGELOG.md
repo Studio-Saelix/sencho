@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.99.0](https://github.com/Studio-Saelix/sencho/compare/v0.98.7...v0.99.0) (2026-12-17)
 
 
+### Highlights
+
+<!-- highlights-hash: 45826685561132f5 -->
+
+Fleet management now handles Pilot credentials directly in node management, and the dashboard surfaces which nodes still accept a retired hub key before you retire it. Nodes that need re-enrolment or a pin are called out, and remote node updates ask for confirmation before starting. Credential status, failure, and bulk results are reported honestly rather than optimistically.
+
+Secrets at rest get broader encryption coverage: deploy webhook secrets, backup access keys, the signing secret, license key, and notification channel URLs that embed bearer tokens are all encrypted. Security scans now state what they cover and never present an unread image as clean. The bundled Node base image moves to 26.15.0 for security fixes, and the recovery helper and Compose plugin are rebuilt on current toolchains.
+
+Stack operations are more defensive. Take-down and scheduled actions are guarded on shared projects, updates and deploys are refused when another folder's Compose project is involved, and volume cleanup answers consistently while keeping volumes when a teardown claimant cannot be read. A leftover one-off no longer blocks project deletion, and managed stacks whose project directory sits outside their folder can now be deleted.
+
+The app store guards custom registry outbound targets and validates template environment variables, and auxiliary check failures are shown instead of hidden. Blueprint deployment counts are aggregated in a single grouped query, invalid editor fields are marked and linked to their errors, and GitOps opens a Blueprint row on its sheet while dropping empty Inline Blueprint rows. Label and drift views show load errors, pre-validate names, and present a single toned answer.
+
+On the interface side, sheet tabs gain tabpanel semantics and keyboard navigation, and segmented controls, rollback buttons, checkboxes, and the file tree clear-filter button get 44px touch targets on phones. Skeletons appear after a short delay, node card names stay clear of the corner pin, and the readiness node matrix fits at 1280px. Named-volume roots are offered only to administrators, and scan results that fail to load now say so with a Retry option on the Images tab.
+
 ### Added
 
 * **fleet:** move Pilot credentials into node management ([#2485](https://github.com/Studio-Saelix/sencho/issues/2485)) ([ae49c94](https://github.com/Studio-Saelix/sencho/commit/ae49c9460ad7f76f7024b0fa98b0c1afc26f18fd))
