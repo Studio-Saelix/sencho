@@ -18,6 +18,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { appendFileSync } from 'fs';
 import type { Request } from 'express';
+import type { GitOpsApplicationRow } from '../services/gitops/types';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 import { DatabaseService } from '../services/DatabaseService';
 import { FileSystemService } from '../services/FileSystemService';
@@ -320,23 +321,65 @@ describe('GitOps portfolio scale', () => {
     expect(rows.filter((row) => row.stackName === LEGACY_STACK)).toHaveLength(1);
   });
 
-  it('projects each application the same with and without the preload', () => {
-    const store = GitOpsStore.getInstance();
-    const apps = [...store.listActiveDirectApplications(), ...store.listLiveBlueprintApplications()];
-    expect(apps.length).toBe(2 * SIZE);
-    const plain = apps.map((application) => projectApplication(application.id, false));
+  const projectAll = (apps: GitOpsApplicationRow[], healthDisabled: boolean) => {
+    const plain = apps.map((application) => projectApplication(application.id, healthDisabled));
     const batched = runWithGitOpsReadBatch(
       buildGitOpsReadBatch(apps, DatabaseService.getInstance().getGitSources()),
-      () => apps.map((application) => projectApplication(application.id, false)),
+      () => apps.map((application) => projectApplication(application.id, healthDisabled)),
     );
+    return { plain, batched };
+  };
+  const liveApps = () => {
+    const store = GitOpsStore.getInstance();
+    return [...store.listActiveDirectApplications(), ...store.listLiveBlueprintApplications()];
+  };
+
+  it.each([false, true])('projects each application the same with and without the preload (healthDisabled=%s)', (healthDisabled) => {
+    const apps = liveApps();
+    expect(apps.length).toBe(2 * SIZE);
+    const { plain, batched } = projectAll(apps, healthDisabled);
     expect(batched).toEqual(plain);
-    // The fixture must actually reach the drift path the preload feeds.
-    const healthDrift = batched.filter((projection) => projection.targetMode !== 'not_applicable'
-      && projection.drift.some((item) => item.class === 'health'));
-    expect(healthDrift.length).toBeGreaterThan(0);
-    const managedDrift = batched.filter((projection) => projection.targetMode !== 'not_applicable'
-      && projection.drift.some((item) => item.class === 'managed_project'));
-    expect(managedDrift.length).toBeGreaterThan(0);
+    const drifts = (projection: (typeof batched)[number], cls: string) => projection.targetMode !== 'not_applicable'
+      && projection.drift.some((item) => item.class === cls);
+    // The fixture must actually reach the drift paths the preload feeds. Health
+    // drift is switched off with health gating, so it is expected only when enabled.
+    expect(batched.some((projection) => drifts(projection, 'health'))).toBe(!healthDisabled);
+    expect(batched.some((projection) => drifts(projection, 'managed_project'))).toBe(true);
+  });
+
+  it('projects the same when a referenced intent, generation or last-known-good row is gone', () => {
+    const db = DatabaseService.getInstance().getDb();
+    const apps = liveApps();
+    const blueprintApps = apps.filter((application) => application.target_mode !== 'direct');
+    const directApps = apps.filter((application) => application.target_mode === 'direct');
+    // foreign_keys cannot change inside a transaction, so flip it around one.
+    db.pragma('foreign_keys = OFF');
+    db.exec('BEGIN');
+    try {
+      // A last-known-good generation on a few targets, then delete it and the others.
+      for (const application of apps.slice(0, 10)) {
+        const generationId = `${application.id}-gen`;
+        db.prepare('UPDATE gitops_target_current SET lkg_generation_id = ? WHERE application_id = ?').run(generationId, application.id);
+      }
+      for (const application of blueprintApps.slice(0, 8)) {
+        // The application's current intent and a target-acknowledged intent.
+        db.prepare('DELETE FROM gitops_intent_revisions WHERE id = ?').run(`${application.id}-intent`);
+      }
+      for (const application of blueprintApps.slice(8, 14)) {
+        db.prepare('DELETE FROM gitops_intent_revisions WHERE id = ?').run(`${application.id}-intent-alt`);
+        db.prepare('DELETE FROM gitops_rollout_candidates WHERE id = ?').run(`${application.id}-cand`);
+      }
+      for (const application of [...directApps.slice(0, 12), ...blueprintApps.slice(14, 20)]) {
+        db.prepare('DELETE FROM gitops_generations WHERE id = ?').run(`${application.id}-gen`);
+      }
+      for (const healthDisabled of [false, true]) {
+        const { plain, batched } = projectAll(apps, healthDisabled);
+        expect(batched).toEqual(plain);
+      }
+    } finally {
+      db.exec('ROLLBACK');
+      db.pragma('foreign_keys = ON');
+    }
   });
 
   it('picks the same latest stack run as the single read, across ties, scopes and chunk boundaries', () => {
@@ -366,6 +409,47 @@ describe('GitOps portfolio scale', () => {
     expect(batched.get(`${nodeId}/chunk-stack-449`)).toBe('chunk-449-b');
   });
 
+  it('stays index-bounded and correct when each pair has a deep run history', async () => {
+    const db = DatabaseService.getInstance();
+    const raw = db.getDb();
+    const nodeId = nodeIds[0]!;
+    const PAIRS = 20;
+    const DEPTH = 3000;
+    // Raw inserts: the service-level insert trims history to ten runs per stack,
+    // which is exactly the bound this test removes.
+    const insert = raw.prepare(
+      `INSERT INTO health_gate_runs (id, node_id, stack_name, trigger_action, status, reason, window_seconds,
+         containers_json, started_at, ended_at, created_by, target_scope, service_name, failure_source, deployed_generation_id)
+       VALUES (?, ?, ?, 'deploy', ?, NULL, 30, '[]', ?, ?, 'tester', ?, ?, NULL, 'g')`,
+    );
+    raw.transaction(() => {
+      for (let p = 0; p < PAIRS; p += 1) {
+        for (let r = 0; r < DEPTH; r += 1) {
+          // Every 50th run shares its start time with the next, and every 7th is service scoped.
+          const scope = r % 7 === 0 ? 'service' : 'stack';
+          insert.run(`deep-${p}-${r}`, nodeId, `deep-stack-${p}`, r % 3 === 0 ? 'failed' : 'passed',
+            Math.floor(r / 2) * 10, Math.floor(r / 2) * 10 + 5, scope, scope === 'service' ? 'web' : null);
+        }
+      }
+    })();
+    const pairs = Array.from({ length: PAIRS }, (_, p) => ({ nodeId, stackName: `deep-stack-${p}` }));
+
+    const batched = new Map(db.getLatestStackHealthGateRuns(pairs).map((row) => [row.stack_name, row.id]));
+    for (const pair of pairs) {
+      expect(batched.get(pair.stackName)).toBe(db.getLatestStackHealthGateRun(pair.nodeId, pair.stackName)?.id);
+    }
+
+    // The statement must search the (node, stack, started_at) index per pair and
+    // must not rank or scan the whole table.
+    const { sql } = await countStatements(async () => db.getLatestStackHealthGateRuns(pairs.slice(0, 2)));
+    const plan = raw.prepare(`EXPLAIN QUERY PLAN ${sql[0]!}`)
+      .all(...pairs.slice(0, 2).flatMap((pair) => [pair.nodeId, pair.stackName])) as Array<{ detail: string }>;
+    const details = plan.map((row) => row.detail).join('\n');
+    expect(details).toMatch(/SEARCH \w+ USING INDEX idx_health_gate_runs_node_stack \(node_id=\? AND stack_name=\?\)/);
+    expect(details).not.toMatch(/SCAN (health_gate_runs|latest|run)\b/);
+    raw.prepare("DELETE FROM health_gate_runs WHERE id LIKE 'deep-%'").run();
+  });
+
   it('releases the batch after a throw and after a refused await, and refuses nesting', () => {
     const empty = buildGitOpsReadBatch([], []);
     expect(() => runWithGitOpsReadBatch(empty, () => { throw new Error('boom'); })).toThrow('boom');
@@ -375,6 +459,43 @@ describe('GitOps portfolio scale', () => {
     // Every refusal released the batch, so a later run starts clean.
     expect(runWithGitOpsReadBatch(empty, () => 1)).toBe(1);
   });
+
+  it.runIf(BENCH)('measures the latest-run query against run history depth', () => {
+    const db = DatabaseService.getInstance();
+    const raw = db.getDb();
+    const nodeId = nodeIds[0]!;
+    const PAIRS = 400;
+    const insert = raw.prepare(
+      `INSERT INTO health_gate_runs (id, node_id, stack_name, trigger_action, status, reason, window_seconds,
+         containers_json, started_at, ended_at, created_by, target_scope, service_name, failure_source, deployed_generation_id)
+       VALUES (?, ?, ?, 'deploy', 'passed', NULL, 30, '[]', ?, ?, 'tester', 'stack', NULL, NULL, 'g')`,
+    );
+    const pairs = Array.from({ length: PAIRS }, (_, p) => ({ nodeId, stackName: `depth-stack-${p}` }));
+    const windowed = (chunk: typeof pairs) => raw.prepare(
+      `SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY node_id, stack_name ORDER BY started_at DESC, id DESC) AS run_rank
+         FROM health_gate_runs WHERE target_scope = 'stack' AND (node_id, stack_name) IN (VALUES ${chunk.map(() => '(?, ?)').join(', ')}))
+       WHERE run_rank = 1`,
+    ).all(...chunk.flatMap((pair) => [pair.nodeId, pair.stackName]));
+    const time = (fn: () => unknown) => {
+      for (let i = 0; i < 3; i += 1) fn();
+      const t: number[] = [];
+      for (let i = 0; i < 15; i += 1) { const t0 = performance.now(); fn(); t.push(performance.now() - t0); }
+      t.sort((a, b) => a - b);
+      return { p50: t[7]!, max: t[14]! };
+    };
+    let have = 0;
+    for (const depth of [10, 100, 1000, 3000]) {
+      raw.transaction(() => {
+        for (let p = 0; p < PAIRS; p += 1) {
+          for (let r = have; r < depth; r += 1) insert.run(`depth-${p}-${r}`, nodeId, `depth-stack-${p}`, r * 10, r * 10 + 5);
+        }
+      })();
+      have = depth;
+      const correlated = time(() => db.getLatestStackHealthGateRuns(pairs));
+      const ranked = time(() => windowed(pairs));
+      appendFileSync(process.env.PORTFOLIO_BENCH_OUT ?? '/dev/null', `${JSON.stringify({ label: `latest-run query, 400 pairs, ${depth} runs per pair`, correlated, ranked })}\n`);
+    }
+  }, 600_000);
 
   it.runIf(BENCH)('measures the aggregate at growing fleet sizes', async () => {
     for (const size of [50, 100, 200]) {

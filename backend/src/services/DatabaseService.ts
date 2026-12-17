@@ -6351,8 +6351,13 @@ stmt.run('gitops_schema_version', '1');
     }
 
     /**
-     * The most recent stack-scoped run for each (node, stack) pair, in one pass.
+     * The most recent stack-scoped run for each (node, stack) pair, in one statement.
      * A pair with no run is simply absent from the result.
+     *
+     * Each pair resolves through a correlated `ORDER BY started_at DESC, id DESC LIMIT 1`
+     * on the (node_id, stack_name, started_at) index, the same tie order as
+     * `getLatestStackHealthGateRun`, so the cost follows the pair count and not how
+     * many runs each pair has accumulated.
      */
     public getLatestStackHealthGateRuns(pairs: Array<{ nodeId: number; stackName: string }>): HealthGateRunRow[] {
         const found: HealthGateRunRow[] = [];
@@ -6360,18 +6365,16 @@ stmt.run('gitops_schema_version', '1');
             const chunk = pairs.slice(i, i + 400);
             const values = chunk.map(() => '(?, ?)').join(', ');
             const rows = this.db.prepare(
-                `SELECT * FROM (
-                   SELECT *, ROW_NUMBER() OVER (
-                     PARTITION BY node_id, stack_name ORDER BY started_at DESC, id DESC
-                   ) AS run_rank
-                   FROM health_gate_runs
-                   WHERE target_scope = 'stack' AND (node_id, stack_name) IN (VALUES ${values})
-                 ) WHERE run_rank = 1`
-            ).all(...chunk.flatMap((pair) => [pair.nodeId, pair.stackName])) as Array<HealthGateRunRow & { run_rank?: number }>;
-            for (const row of rows) {
-                delete row.run_rank;
-                found.push(row);
-            }
+                `WITH pairs(node_id, stack_name) AS (VALUES ${values})
+                 SELECT run.* FROM pairs
+                 JOIN health_gate_runs run ON run.id = (
+                   SELECT latest.id FROM health_gate_runs latest
+                   WHERE latest.node_id = pairs.node_id AND latest.stack_name = pairs.stack_name
+                     AND latest.target_scope = 'stack'
+                   ORDER BY latest.started_at DESC, latest.id DESC LIMIT 1
+                 )`
+            ).all(...chunk.flatMap((pair) => [pair.nodeId, pair.stackName])) as HealthGateRunRow[];
+            found.push(...rows);
         }
         return found;
     }
