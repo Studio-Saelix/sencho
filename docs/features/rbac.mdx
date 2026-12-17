@@ -191,6 +191,8 @@ Sencho enforces user changes immediately by versioning JWT tokens at the user re
 
 Cookies and Bearer tokens go through the same auth middleware, so the same rules apply to API-token-based sessions where a token is bound to a user.
 
+None of the events in the table closes live connections: a terminal, log stream or other live view a session already had open keeps running until it closes, even when the session's later requests are refused. Signing out is what closes the live connections of the session that signs out.
+
 ### Session lifetime
 
 A signed-in session lasts 24 hours by default, or 30 days if **Stay signed in** was checked at sign-in. Either way, an actively-used session renews itself: any request made within an hour of expiry silently reissues the cookie for a fresh full lifetime, so you are never signed out mid-session just for staying active. Only real inactivity, signing out, or one of the events in the table above, ends a session. Signing out ends the session but not credentials created with it: an API token, node token or Pilot enrollment made from a stolen session keeps working after the sign out, so revoke unknown API tokens in the [API token list](/features/api-tokens) and [rotate the signing secret](/operations/operator-administration#instance-local-surfaces-and-rotation) to revoke node tokens and Pilot credentials.

@@ -144,7 +144,7 @@ Sencho delivers sessions as JWT cookies with the following protections:
 | **SameSite** | Strict, preventing cross-site submission |
 | **Lifetime** | 24 hours from issuance |
 
-Sessions are invalidated immediately when any of the following occur: password change, role change, account deletion, or an admin MFA reset. The current session survives its own triggering event (e.g., you stay logged in after changing your own password), but all other sessions for that account are terminated.
+Sessions are invalidated immediately when any of the following occur: password change, role change, account deletion, or an admin MFA reset. The current session survives its own triggering event (e.g., you stay logged in after changing your own password), but all other sessions for that account are terminated. These events do not close live connections: a terminal, log stream or other live view an ended session already had open keeps running until it closes. Signing out is what closes the live connections of the session that signs out.
 
 Signing out ends the session on the server straight away. Each sign-in is recorded on the instance that issued it and the session cookie names that record, so after you sign out every copy of that cookie is refused, including copies taken before a renewal, and the live connections it opened (terminals, log streams and other live views, on this instance or relayed to a node) close. Only the browser that signs out is affected: your other devices stay signed in. A user holds at most 50 active sessions on one instance; signing in past that ends the one renewed longest ago.
 
