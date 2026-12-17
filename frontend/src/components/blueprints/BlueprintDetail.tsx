@@ -559,6 +559,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                                 canEditOnNode={canEditKeysOnNode}
                                 reloadKey={envReload}
                                 onLoaded={setEnvDelivery}
+                                reserveSpace={gitManaged}
                             />
                         )}
 

@@ -122,6 +122,8 @@ describe('BlueprintDetail withdraw and the keys left behind', () => {
         vi.mocked(getBlueprint).mockResolvedValue(detached);
         const { unmount } = render(<BlueprintDetail blueprintId={1} open onOpenChange={() => {}} onChanged={() => {}} canEdit={false} can={() => true} nodeLabels={{}} />);
         expect(await screen.findByTestId('env-section')).toBeTruthy();
+        fireEvent.click(await screen.findByText('withdraw-7'));
+        expect(screen.getByTestId('left-behind').textContent).toBe('age1this');
         unmount();
 
         renderDetail((action) => action !== 'node:read');

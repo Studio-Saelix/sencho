@@ -369,3 +369,16 @@ describe('writing delivered environment files', () => {
     logged.mockRestore();
   });
 });
+
+describe('the kept-file message', () => {
+  it('says why the file was kept, and what clears the hold', async () => {
+    const { keptEnvFileMessage } = await import('../services/gitops/envInputEvidence');
+    expect(keptEnvFileMessage('.env', 'modified')).toMatch(/was edited on this node/);
+    const notRegular = keptEnvFileMessage('.env', 'not_regular');
+    expect(notRegular).toMatch(/is no longer a regular file/);
+    expect(notRegular).not.toMatch(/edited/);
+    for (const reason of ['modified', 'not_regular', 'invalid_path'] as const) {
+      expect(keptEnvFileMessage('.env', reason)).toMatch(/next rollout then clears this/);
+    }
+  });
+});

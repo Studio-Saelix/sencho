@@ -42,7 +42,7 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
-function seed(apiUrl = 'https://remote.example.com:1852', opts: { withApplication?: boolean } = {}) {
+function seed(apiUrl = 'https://remote.example.com:1852', opts: { gitManaged?: boolean } = {}) {
   counter += 1;
   const db = DatabaseService.getInstance();
   const nodeId = db.getDb().prepare(
@@ -61,18 +61,19 @@ function seed(apiUrl = 'https://remote.example.com:1852', opts: { withApplicatio
     created_by: 'tester',
   });
   vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({ apiUrl, apiToken: 'tok', trustedLoopback: false });
-  if (opts.withApplication !== false) {
-    // The Blueprint has had a GitOps application, so its nodes may hold keys.
-    // Detached, so a test that adds the live one does not collide with it.
-    GitOpsStore.getInstance().insertApplication({
-      ...directApplicationFixture(`app-seed-${counter}`, `src-seed-${counter}`),
-      target_mode: 'blueprint',
-      stack_name: null,
-      configured_source_stack_name: `src-seed-${counter}`,
-      blueprint_id: blueprint.id,
-      lifecycle_status: 'detached',
-    });
-  }
+  // Every Blueprint has a GitOps application row, Git-managed or not. A
+  // detached one here, so a test that adds the live Git application does not
+  // collide with it.
+  GitOpsStore.getInstance().insertApplication({
+    ...directApplicationFixture(`app-seed-${counter}`, `src-seed-${counter}`),
+    target_mode: 'inline_blueprint',
+    stack_name: null,
+    configured_source_stack_name: null,
+    configured_repo_url: null,
+    blueprint_id: blueprint.id,
+    lifecycle_status: 'detached',
+  });
+  if (opts.gitManaged !== false) db.updateBlueprintContentOrigin(blueprint.id, 'git', `app-seed-${counter}`);
   return { nodeId, blueprint };
 }
 
@@ -269,8 +270,8 @@ describe('keys left by a Blueprint whose application is no longer live', () => {
     expect(left?.keys.map((k: { id: string }) => k.id)).toEqual(['k1']);
   });
 
-  it('asks no node for keys when the Blueprint never had an application', async () => {
-    const { blueprint } = seed(undefined, { withApplication: false });
+  it('asks no node for keys when an Inline Blueprint never had any', async () => {
+    const { blueprint } = seed(undefined, { gitManaged: false });
     const get = vi.spyOn(axios, 'get');
 
     const view = await request(app).get(`/api/blueprints/${blueprint.id}/env-delivery`).set('Cookie', adminCookie);
@@ -278,6 +279,33 @@ describe('keys left by a Blueprint whose application is no longer live', () => {
     expect(view.status).toBe(200);
     expect(view.body).toEqual({ nodes: [], encryptedFiles: [] });
     expect(get).not.toHaveBeenCalled();
+  });
+
+  it('keeps listing the keys it created on a node after Retire clears the application', async () => {
+    const { nodeId, blueprint } = seed();
+    vi.spyOn(axios, 'post').mockResolvedValue({
+      status: 201,
+      data: { id: 'k1', recipient: 'age1kept', label: null, createdAt: 1, rotatedAt: null, pin: null },
+    });
+    await request(app).post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}`).set('Cookie', adminCookie).send({}).expect(201);
+    // Retire: the Blueprint is Inline again, placed nowhere, and no application names it.
+    const db = DatabaseService.getInstance();
+    db.updateBlueprint(blueprint.id, { selector: { type: 'nodes', ids: [] } });
+    db.updateBlueprintContentOrigin(blueprint.id, 'inline', null);
+    db.getDb().prepare('DELETE FROM gitops_applications WHERE blueprint_id = ?').run(blueprint.id);
+    vi.spyOn(axios, 'get').mockResolvedValue({
+      status: 200,
+      data: { identities: [{ id: 'k1', recipient: 'age1kept', label: null, createdAt: 1, rotatedAt: null, pin: { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id } }] },
+    });
+
+    const view = await request(app).get(`/api/blueprints/${blueprint.id}/env-delivery`).set('Cookie', adminCookie);
+    const left = view.body.nodes.find((n: { nodeId: number }) => n.nodeId === nodeId);
+    expect(left?.placed).toBe(false);
+    expect(left?.keys.map((k: { id: string }) => k.id)).toEqual(['k1']);
+
+    vi.spyOn(axios, 'delete').mockResolvedValue({ status: 204, data: '' });
+    const removed = await request(app).delete(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/k1`).set('Cookie', adminCookie);
+    expect(removed.status).toBe(204);
   });
 
   it("keeps one node's listing failure out of the other nodes' keys", async () => {
