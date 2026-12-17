@@ -359,18 +359,18 @@ describe('GitOps portfolio scale', () => {
       // A last-known-good generation on a few targets, then delete it and the others.
       for (const application of apps.slice(0, 10)) {
         const generationId = `${application.id}-gen`;
-        db.prepare('UPDATE gitops_target_current SET lkg_generation_id = ? WHERE application_id = ?').run(generationId, application.id);
+        expect(db.prepare('UPDATE gitops_target_current SET lkg_generation_id = ? WHERE application_id = ?').run(generationId, application.id).changes).toBeGreaterThan(0);
       }
       for (const application of blueprintApps.slice(0, 8)) {
         // The application's current intent and a target-acknowledged intent.
-        db.prepare('DELETE FROM gitops_intent_revisions WHERE id = ?').run(`${application.id}-intent`);
+        expect(db.prepare('DELETE FROM gitops_intent_revisions WHERE id = ?').run(`${application.id}-intent`).changes).toBe(1);
       }
       for (const application of blueprintApps.slice(8, 14)) {
-        db.prepare('DELETE FROM gitops_intent_revisions WHERE id = ?').run(`${application.id}-intent-alt`);
-        db.prepare('DELETE FROM gitops_rollout_candidates WHERE id = ?').run(`${application.id}-cand`);
+        expect(db.prepare('DELETE FROM gitops_intent_revisions WHERE id = ?').run(`${application.id}-intent-alt`).changes).toBe(1);
+        expect(db.prepare('DELETE FROM gitops_rollout_candidates WHERE id = ?').run(`${application.id}-cand`).changes).toBe(1);
       }
       for (const application of [...directApps.slice(0, 12), ...blueprintApps.slice(14, 20)]) {
-        db.prepare('DELETE FROM gitops_generations WHERE id = ?').run(`${application.id}-gen`);
+        expect(db.prepare('DELETE FROM gitops_generations WHERE id = ?').run(`${application.id}-gen`).changes).toBe(1);
       }
       for (const healthDisabled of [false, true]) {
         const { plain, batched } = projectAll(apps, healthDisabled);
@@ -432,22 +432,36 @@ describe('GitOps portfolio scale', () => {
         }
       }
     })();
-    const pairs = Array.from({ length: PAIRS }, (_, p) => ({ nodeId, stackName: `deep-stack-${p}` }));
+    try {
+      const pairs = Array.from({ length: PAIRS }, (_, p) => ({ nodeId, stackName: `deep-stack-${p}` }));
 
-    const batched = new Map(db.getLatestStackHealthGateRuns(pairs).map((row) => [row.stack_name, row.id]));
-    for (const pair of pairs) {
-      expect(batched.get(pair.stackName)).toBe(db.getLatestStackHealthGateRun(pair.nodeId, pair.stackName)?.id);
+      const batched = new Map(db.getLatestStackHealthGateRuns(pairs).map((row) => [row.stack_name, row.id]));
+      for (const pair of pairs) {
+        expect(batched.get(pair.stackName)).toBe(db.getLatestStackHealthGateRun(pair.nodeId, pair.stackName)?.id);
+      }
+
+      // The statement must search the (node, stack, started_at) index per pair and
+      // must not rank or scan the whole table.
+      const { sql } = await countStatements(async () => db.getLatestStackHealthGateRuns(pairs.slice(0, 2)));
+      const plan = raw.prepare(`EXPLAIN QUERY PLAN ${sql[0]!}`)
+        .all(...pairs.slice(0, 2).flatMap((pair) => [pair.nodeId, pair.stackName])) as Array<{ detail: string }>;
+      const details = plan.map((row) => row.detail).join('\n');
+      expect(details).toMatch(/SEARCH \w+ USING INDEX idx_health_gate_runs_node_stack \(node_id=\? AND stack_name=\?\)/);
+      // One correlated latest-first lookup per pair, not a ranking over every run.
+    expect(details).toMatch(/CORRELATED SCALAR SUBQUERY/);
+      expect(details).not.toMatch(/USE TEMP B-TREE FOR ORDER BY|SCAN (health_gate_runs|latest|run)\b/);
+      // And the cost is flat in history depth: 20 pairs x 3000 runs each. Ranking every
+      // run takes tens of milliseconds here; the indexed lookup takes a fraction of one.
+      const times: number[] = [];
+      for (let i = 0; i < 7; i += 1) {
+        const t0 = performance.now();
+        db.getLatestStackHealthGateRuns(pairs);
+        times.push(performance.now() - t0);
+      }
+      expect(Math.min(...times)).toBeLessThan(10);
+    } finally {
+      raw.prepare("DELETE FROM health_gate_runs WHERE id LIKE 'deep-%'").run();
     }
-
-    // The statement must search the (node, stack, started_at) index per pair and
-    // must not rank or scan the whole table.
-    const { sql } = await countStatements(async () => db.getLatestStackHealthGateRuns(pairs.slice(0, 2)));
-    const plan = raw.prepare(`EXPLAIN QUERY PLAN ${sql[0]!}`)
-      .all(...pairs.slice(0, 2).flatMap((pair) => [pair.nodeId, pair.stackName])) as Array<{ detail: string }>;
-    const details = plan.map((row) => row.detail).join('\n');
-    expect(details).toMatch(/SEARCH \w+ USING INDEX idx_health_gate_runs_node_stack \(node_id=\? AND stack_name=\?\)/);
-    expect(details).not.toMatch(/SCAN (health_gate_runs|latest|run)\b/);
-    raw.prepare("DELETE FROM health_gate_runs WHERE id LIKE 'deep-%'").run();
   });
 
   it('releases the batch after a throw and after a refused await, and refuses nesting', () => {

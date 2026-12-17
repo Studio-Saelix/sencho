@@ -6352,7 +6352,8 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * The most recent stack-scoped run for each (node, stack) pair, in one statement.
-     * A pair with no run is simply absent from the result.
+     * A pair with no run is simply absent from the result. Callers pass distinct
+     * pairs: a repeated pair returns its run once per repetition.
      *
      * Each pair resolves through a correlated `ORDER BY started_at DESC, id DESC LIMIT 1`
      * on the (node_id, stack_name, started_at) index, the same tie order as
