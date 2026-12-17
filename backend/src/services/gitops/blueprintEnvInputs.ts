@@ -250,8 +250,8 @@ export async function readAppliedDeliveryBundle(
       continue;
     }
     // Once opened, one descriptor decides the file is regular, measures it and
-    // reads it, never reading more than the remaining cap, whatever happens to
-    // the path afterwards.
+    // reads it, never reading more than the per-file cap or what is left of the
+    // total cap, whatever happens to the path afterwards.
     const read = await readRegularFile(abs, {
       noFollow: true,
       maxBytes: Math.min(ENV_INPUT_FILE_CAP_BYTES, ENV_INPUT_TOTAL_CAP_BYTES - total),

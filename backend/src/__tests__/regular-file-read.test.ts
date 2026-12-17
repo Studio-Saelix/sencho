@@ -1,7 +1,8 @@
 /**
- * The one helper every env-file read on a stack goes through: a file is read
- * only if the descriptor it was opened on is a regular file, never past a cap,
- * and nothing it is pointed at can make it wait. Real files in a scratch dir.
+ * Tests for `readRegularFile`, which the encrypted-env guard, the Blueprint
+ * delivery bundle and delivered-file removal use to read a file through one
+ * descriptor: only if it is regular, never past a cap, and never waiting on a
+ * FIFO. Real files in a scratch dir.
  */
 import fs from 'fs';
 import os from 'os';
@@ -65,7 +66,7 @@ describe('readRegularFile', () => {
     expect(await readRegularFile(at('dir.env'))).toEqual({ status: 'not_regular' });
   });
 
-  it('follows a link unless told not to, and refuses a link loop only when not following', async () => {
+  it('follows a link unless noFollow; a link loop is not regular with noFollow and throws ELOOP when followed', async () => {
     fs.writeFileSync(at('target.env'), 'T=1\n');
     fs.symlinkSync('target.env', at('link.env'));
     expect(await readRegularFile(at('link.env'))).toEqual({ status: 'ok', bytes: Buffer.from('T=1\n') });
@@ -75,12 +76,17 @@ describe('readRegularFile', () => {
     await expect(readRegularFile(at('loop.env'))).rejects.toMatchObject({ code: 'ELOOP' });
   });
 
-  it('throws every other failure to open', async () => {
+  it('throws for a loop in a parent directory even with noFollow', async () => {
+    fs.symlinkSync('ploop', at('ploop'));
+    await expect(readRegularFile(path.join(at('ploop'), 'x.env'), { noFollow: true })).rejects.toMatchObject({ code: 'ELOOP' });
+  });
+
+  it('throws an open failure that is not a missing file or a special file (ENOTDIR)', async () => {
     fs.writeFileSync(at('notdir'), 'x');
     await expect(readRegularFile(path.join(at('notdir'), 'child.env'))).rejects.toMatchObject({ code: 'ENOTDIR' });
   });
 
-  it('classifies a special file it may not open by its type instead of failing', async () => {
+  it('classifies a directory it may not open as not regular, and throws for an unreadable regular file', async () => {
     const realOpen = fs.promises.open.bind(fs.promises);
     fs.mkdirSync(at('locked.env'));
     const open = vi.spyOn(fs.promises, 'open').mockImplementation(async (target, flags, mode) => {
@@ -97,7 +103,16 @@ describe('readRegularFile', () => {
     }
   });
 
-  it('closes the descriptor on every outcome', async () => {
+  it('answers absent when a file it may not open is gone before its type is read', async () => {
+    const open = vi.spyOn(fs.promises, 'open').mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+    try {
+      expect(await readRegularFile(at('vanished.env'))).toEqual({ status: 'absent' });
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it('closes the descriptor on every outcome that opened one', async () => {
     fs.writeFileSync(at('close-ok.env'), 'A=1\n');
     fs.writeFileSync(at('close-big.env'), 'A=12345\n');
     fs.mkdirSync(at('close-dir.env'));

@@ -1395,8 +1395,18 @@ export class ComposeService {
     const markerPath = path.resolve(stackDir, BLUEPRINT_MARKER_FILENAME);
     if (!markerPath.startsWith(stackDir + path.sep)) return [];
     // Read like the env files: a FIFO or other special file in its place is
-    // no marker, and never makes the guard wait.
-    const read = await readRegularFile(markerPath);
+    // no marker, and never makes the guard wait. A marker that cannot be read
+    // refuses the guard by name.
+    let read: Awaited<ReturnType<typeof readRegularFile>>;
+    try {
+      read = await readRegularFile(markerPath);
+    } catch (err) {
+      console.error(
+        '[ComposeService] could not read the Blueprint marker while checking encrypted env:',
+        err instanceof Error ? err.message : String(err),
+      );
+      throw new Error(`Could not read the Blueprint marker of stack "${path.basename(stackDir)}".`, { cause: err });
+    }
     if (read.status !== 'ok') return [];
     const marker = parseBlueprintMarker(read.bytes.toString('utf8'));
     return (marker?.envInputs ?? [])

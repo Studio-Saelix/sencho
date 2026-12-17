@@ -225,8 +225,8 @@ describe('readAppliedDeliveryBundle', () => {
       '.env': `A=${'x'.repeat(envInputs.ENV_INPUT_FILE_CAP_BYTES * 2)}\n`,
     });
     // Every size check reports a small file, as if the file grew right after
-    // it: the descriptor's stat, which the reader uses, and a check by path,
-    // which keeps this test failing if the reader ever goes back to one.
+    // it: the descriptor's stat (what the reader uses) and an lstat by path (so
+    // a reader that sized the file by path would be fooled and fail this test).
     const small = <T extends { size: number }>(stat: T): T => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { size: 10 });
     const realLstat = fsPromises.lstat.bind(fsPromises);
     vi.spyOn(fsPromises, 'lstat').mockImplementation(async (target, opts) => {
