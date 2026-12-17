@@ -37,7 +37,7 @@ function input(overrides: Partial<DeliveryEnvInput> = {}): DeliveryEnvInput {
 }
 
 function bundle(envInputs: DeliveryEnvInput[], problems: DeliveryBundle['problems'] = []): DeliveryBundle {
-  return { composeContent: 'services: {}\n', envInputs, otherInputs: [], problems };
+  return { composeContent: 'services: {}\n', envInputs, otherInputs: [], otherInputsTruncated: false, problems };
 }
 
 function deps(overrides: Partial<import('../services/gitops/envInputReadiness').EnvInputReadinessDeps> = {}) {
@@ -172,6 +172,30 @@ describe('evaluateEnvInputReadiness', () => {
     expect(reason).toMatch(/HTTPS or a Pilot tunnel/);
     expect(reason).not.toMatch(/QT0x/);
   });
+});
+
+describe('generation-level problems name the file and the remedy', () => {
+  const cases: Array<[DeliveryBundle['problems'][number]['kind'], RegExp]> = [
+    ['input_missing', /commit it to the repository|required: false/i],
+    ['input_too_large', /make it smaller/i],
+    ['invalid_path', /regular file inside the stack directory/i],
+  ];
+  for (const [kind, remedy] of cases) {
+    it(`gives the same remedy at preflight and at dispatch for ${kind}`, async () => {
+      const { bundleProblemReason } = await import('../services/gitops/blueprintEnvInputs');
+      const problems = [{ path: 'app.env', kind }];
+      const result = await readiness.evaluateEnvInputReadiness(
+        { bundle: bundle([], problems), requiredNodeIds: [remoteNodeId] },
+        deps(),
+      );
+      const body = preflight.buildPreflightEvidence({ secretReadiness: result!.secretReadiness, secretTargets: result!.secretTargets });
+      const atPreflight = preflight.preflightBlockReason(body, readiness.nodeNameFromRecords);
+      expect(atPreflight).toMatch(/app\.env/);
+      expect(atPreflight).toMatch(remedy);
+      expect(atPreflight).toMatch(/then retry/);
+      expect(bundleProblemReason(problems)).toBe(atPreflight);
+    });
+  }
 });
 
 describe('preflight evidence encoding', () => {

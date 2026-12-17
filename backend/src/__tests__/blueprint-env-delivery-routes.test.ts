@@ -188,3 +188,76 @@ describe('key actions are authorized at the target node', () => {
     expect(post).not.toHaveBeenCalled();
   });
 });
+
+describe('a node the Blueprint has left', () => {
+  async function withdrawnNode() {
+    const { nodeId, blueprint } = seed();
+    const { GitOpsStore, emptyTargetRow } = await import('../services/gitops/store');
+    const { directApplicationFixture } = await import('./helpers/gitopsFixtures');
+    const store = GitOpsStore.getInstance();
+    const appId = `app-left-${counter}`;
+    store.insertApplication({
+      ...directApplicationFixture(appId, `src-left-${counter}`),
+      target_mode: 'blueprint',
+      stack_name: null,
+      configured_source_stack_name: `src-left-${counter}`,
+      blueprint_id: blueprint.id,
+    });
+    // The withdrawal leaves a tombstoned target row; placement no longer names the node.
+    store.upsertTarget({ ...emptyTargetRow(appId, nodeId, Date.now()), target_status: 'tombstoned' });
+    DatabaseService.getInstance().updateBlueprint(blueprint.id, { selector: { type: 'nodes', ids: [] } });
+    return { nodeId, blueprint };
+  }
+
+  it('lists the keys the node still holds for this Blueprint and lets them be removed', async () => {
+    const { nodeId, blueprint } = await withdrawnNode();
+    const hub = hubInstanceIdForBlueprintKeys();
+    vi.spyOn(axios, 'get').mockResolvedValue({
+      status: 200,
+      data: { identities: [{ id: 'k1', recipient: 'age1left', label: null, createdAt: 1, rotatedAt: null, pin: { hubInstanceId: hub, blueprintId: blueprint.id } }] },
+    });
+    const view = await request(app).get(`/api/blueprints/${blueprint.id}/env-delivery`).set('Cookie', adminCookie);
+    const left = view.body.nodes.find((n: { nodeId: number }) => n.nodeId === nodeId);
+    expect(left?.placed).toBe(false);
+    expect(left?.keys.map((k: { id: string }) => k.id)).toEqual(['k1']);
+
+    vi.spyOn(axios, 'delete').mockResolvedValue({ status: 204, data: '' });
+    const removed = await request(app).delete(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/k1`).set('Cookie', adminCookie);
+    expect(removed.status).toBe(204);
+  });
+});
+
+describe('re-pinning from the hub', () => {
+  it('pins a node key to this hub and Blueprint only', async () => {
+    const { nodeId, blueprint } = seed();
+    const post = vi.spyOn(axios, 'post').mockResolvedValue({
+      status: 200,
+      data: { id: 'k5', recipient: 'age1x', label: null, createdAt: 1, rotatedAt: null, pin: null },
+    });
+    const res = await request(app)
+      .post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/k5/pin`)
+      .set('Cookie', adminCookie)
+      .send({ hubInstanceId: 'someone-else', blueprintId: 999 });
+
+    expect(res.status).toBe(200);
+    const [url, body] = post.mock.calls[0] as [string, unknown];
+    expect(url).toBe(`https://remote.example.com:1852/api/stacks/${blueprint.name}/blueprint-target-keys/k5/pin`);
+    expect(body).toEqual({ hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id });
+  });
+});
+
+describe('who may see the delivery view', () => {
+  it('requires the node read permission', async () => {
+    const { blueprint } = seed();
+    counter += 1;
+    const db = DatabaseService.getInstance();
+    const userId = db.addUser({ username: `no-read-${counter}`, password_hash: await bcrypt.hash('pass12345', 1), role: 'viewer' });
+    db.getDb().prepare('UPDATE users SET role = ? WHERE id = ?').run('deployer', userId);
+    const login = await request(app).post('/api/auth/login').send({ username: `no-read-${counter}`, password: 'pass12345' });
+    const cookies = login.headers['set-cookie'] as string | string[];
+    const cookie = Array.isArray(cookies) ? cookies[0] : cookies;
+    const res = await request(app).get(`/api/blueprints/${blueprint.id}/env-delivery`).set('Cookie', cookie);
+    // A deployer holds no node:read, so it does not see recipients and file paths.
+    expect(res.status).toBe(403);
+  });
+});

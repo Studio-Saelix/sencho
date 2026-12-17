@@ -83,6 +83,7 @@ export class SopsIdentityStore {
     applicationId: string;
     stackName: string;
     label?: string | null;
+    pin?: BlueprintTargetPin;
   }): Promise<PublicSopsIdentity> {
     const age = await import('age-encryption');
     const identity = await age.generateIdentity();
@@ -93,6 +94,7 @@ export class SopsIdentityStore {
       identity,
       recipient,
       label: args.label ?? null,
+      pin: args.pin,
     });
   }
 
@@ -101,6 +103,7 @@ export class SopsIdentityStore {
     stackName: string;
     identity: string;
     label?: string | null;
+    pin?: BlueprintTargetPin;
   }): Promise<PublicSopsIdentity> {
     const trimmed = args.identity.trim();
     if (!trimmed.startsWith('AGE-SECRET-KEY-1')) {
@@ -114,6 +117,7 @@ export class SopsIdentityStore {
         identity: trimmed,
         recipient,
         label: args.label ?? null,
+        pin: args.pin,
       });
     });
   }
@@ -124,15 +128,21 @@ export class SopsIdentityStore {
     identity: string;
     recipient: string;
     label: string | null;
+    /** Written in the same row, so a key created with a pin is never seen unpinned. */
+    pin?: BlueprintTargetPin;
   }): PublicSopsIdentity {
     const id = crypto.randomUUID();
     const now = Date.now();
     const encrypted = CryptoService.getInstance().encrypt(args.identity);
     this.db().prepare(
       `INSERT INTO gitops_sops_identities (
-        id, application_id, stack_name, recipient, encrypted_identity, label, created_at, rotated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
-    ).run(id, args.applicationId, args.stackName, args.recipient, encrypted, args.label, now);
+        id, application_id, stack_name, recipient, encrypted_identity, label, created_at, rotated_at,
+        pin_hub_instance_id, pin_blueprint_id, pinned_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+    ).run(
+      id, args.applicationId, args.stackName, args.recipient, encrypted, args.label, now,
+      args.pin?.hubInstanceId ?? null, args.pin?.blueprintId ?? null, args.pin ? now : null,
+    );
     return { id, recipient: args.recipient, label: args.label, createdAt: now, rotatedAt: null };
   }
 
@@ -165,8 +175,12 @@ export class SopsIdentityStore {
     label?: string | null;
     pin?: BlueprintTargetPin;
   }): Promise<PublicBlueprintTargetIdentity> {
-    const created = await this.generateIdentity({ applicationId: BLUEPRINT_TARGET_SCOPE, stackName: args.stackName, label: args.label });
-    if (args.pin) this.pinBlueprintTargets(args.stackName, [created.id], args.pin);
+    const created = await this.generateIdentity({
+      applicationId: BLUEPRINT_TARGET_SCOPE,
+      stackName: args.stackName,
+      label: args.label,
+      pin: args.pin,
+    });
     return { ...created, pin: args.pin ?? null };
   }
 
@@ -181,8 +195,8 @@ export class SopsIdentityStore {
       stackName: args.stackName,
       identity: args.identity,
       label: args.label,
+      pin: args.pin,
     });
-    if (args.pin) this.pinBlueprintTargets(args.stackName, [created.id], args.pin);
     return { ...created, pin: args.pin ?? null };
   }
 

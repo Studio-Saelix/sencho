@@ -28,6 +28,7 @@ import {
   bundleProblemReason,
   readAppliedDeliveryBundle,
   recordDeclaredEnvInputs,
+  MaterializationMissingError,
   type DeliveryBundle,
 } from './blueprintEnvInputs';
 import { envInputsDelivered } from './envInputEvidence';
@@ -504,6 +505,17 @@ export async function ensureRolloutAuthorization(
         composeContent = bundle.composeContent;
         recordDeclaredEnvInputs(store, genRow.id, bundle);
       } catch (err) {
+        // A generation not materialized yet is waited out: dispatch blocks
+        // until it exists. One that exists but cannot be read is refused here,
+        // because authorizing it would skip the environment-file checks.
+        if (!(err instanceof MaterializationMissingError)) {
+          console.warn(
+            '[GitOps] Could not read the accepted generation for preflight:',
+            sanitizeForLog(applicationId),
+            sanitizeForLog(err instanceof Error ? err.message : String(err)),
+          );
+          return { ok: false, reason: ENV_INPUTS_UNREADABLE_REASON };
+        }
         console.warn(
           '[GitOps] Could not read applied compose for preflight:',
           sanitizeForLog(applicationId),
@@ -699,6 +711,10 @@ function blueprintKeyTargetFor(app: GitOpsApplicationRow): BlueprintKeyTarget | 
   if (!blueprint) return undefined;
   return { stackName: blueprint.name, blueprintId: blueprint.id, hubInstanceId: hubInstanceIdForBlueprintKeys() };
 }
+
+/** Shown when the accepted generation exists but its environment files cannot be read. */
+export const ENV_INPUTS_UNREADABLE_REASON =
+  "The environment files of the accepted generation could not be read, so the rollout was not authorized. Check the hub's data directory, then retry.";
 
 /** Shown when an authorization minted before environment files were evaluated is withdrawn. */
 export const ENV_INPUTS_REAUTHORIZE_REASON =
@@ -1935,11 +1951,27 @@ export async function withdrawUndeliveredEnvInputAuthorizations(): Promise<numbe
       });
       withdrawn += 1;
     } catch (err) {
+      // Not knowing what the generation declares is not evidence that it
+      // declares nothing: withdraw, so the rollout is re-authorized against a
+      // read that succeeds instead of reading as delivered.
       console.warn(
-        '[GitOps] Could not check environment-file delivery for %s: %s',
+        '[GitOps] Could not check environment-file delivery for %s; withdrawing its authorization: %s',
         sanitizeForLog(app.id),
         errorMessageForLog(err),
       );
+      try {
+        GitOpsTransitions.getInstance().invalidateAuthorizationOnPreflightDrift({
+          applicationId: app.id,
+          envelope: envelopeFor('system:startup', 'env_inputs_unreadable'),
+        });
+        withdrawn += 1;
+      } catch (withdrawErr) {
+        console.error(
+          '[GitOps] Could not withdraw the authorization of %s: %s',
+          sanitizeForLog(app.id),
+          errorMessageForLog(withdrawErr),
+        );
+      }
     }
   }
   return withdrawn;

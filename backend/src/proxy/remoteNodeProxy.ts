@@ -324,18 +324,18 @@ function releaseInteractiveReadDeadline(req: Request): void {
 }
 
 /**
+ * Headers only the hub's own service calls may set on a node request. A user
+ * request the hub forwards never carries one, whatever the client sent.
+ */
+export const PROXY_STRIPPED_CLIENT_HEADERS: readonly string[] = [BLUEPRINT_KEY_PIN_HEADER];
+
+/**
  * Replace the caller's headers with the ones this hop sends.
  *
  * Runs on `req.headers` before the hop is dispatched. The proxy library copies
  * those into the outgoing request and emits `proxyReq` only for some requests,
  * so nothing a remote relies on may wait for that event.
  */
-/**
- * Headers only the hub's own service calls may set on a node request. A user
- * request the hub forwards never carries one, whatever the client sent.
- */
-export const PROXY_STRIPPED_CLIENT_HEADERS: readonly string[] = [BLUEPRINT_KEY_PIN_HEADER];
-
 function prepareHopHeaders(req: Request, res: Response): boolean {
   const headers = req.headers;
 

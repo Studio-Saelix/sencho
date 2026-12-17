@@ -434,6 +434,46 @@ describe('BlueprintTargetAdapter unlock', () => {
     expect(JSON.parse(target.kept_env_files_json!)).toEqual([{ path: '.env', reason: 'modified', readByCompose: true }]);
   });
 
+  it("binds the hub's own source keys only to an apply on the hub's own node", async () => {
+    const fixture = seedAuthorizedReadyApp({ nodeCount: 2 });
+    const [localId, remoteId] = fixture.nodeIds;
+    DatabaseService.getInstance().getDb().prepare(
+      `UPDATE nodes SET type = 'remote', api_url = 'https://remote.example.com', api_token = 'tok' WHERE id = ?`,
+    ).run(remoteId);
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    vi.spyOn(NodeRegistry.getInstance(), 'probeRemoteMeta').mockResolvedValue({
+      kind: 'ok',
+      meta: { capabilities: ['blueprint-env-inputs-v1'] },
+    } as never);
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, '.env', 'DUMMY_DB=dummy\n');
+    const bindings = new Map<number, unknown[]>();
+    vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization').mockImplementation(async (args) => {
+      bindings.set(args.node.id, [...(bindings.get(args.node.id) ?? []), args.hubDecrypt]);
+      return { status: 'active' };
+    });
+    const store = GitOpsStore.getInstance();
+    const dispatchTo = (nodeId: number) => new BlueprintTargetAdapter().dispatch(
+      buildAcceptedGeneration(store.getGeneration(fixture.generationId)!),
+      { targetMode: 'blueprint', nodeId, bindingRevision: null },
+    );
+
+    expect((await dispatchTo(localId)).status).toBe('dispatched');
+    expect((await dispatchTo(remoteId)).status).toBe('dispatched');
+
+    const local = bindings.get(localId) ?? [];
+    const remote = bindings.get(remoteId) ?? [];
+    expect(local.length).toBeGreaterThan(0);
+    expect(remote.length).toBeGreaterThan(0);
+    for (const binding of local) {
+      expect(binding).toEqual(expect.objectContaining({
+        application: expect.objectContaining({ id: fixture.applicationId }),
+        generation: expect.objectContaining({ id: fixture.generationId }),
+      }));
+    }
+    for (const binding of remote) expect(binding).toBeUndefined();
+  });
+
   it('blocks before any deploy when a required env_file is missing from the generation', async () => {
     const fixture = seedAuthorizedReadyApp();
     await writeAppliedCompose(fixture.applicationId, fixture.generationId,
@@ -2338,6 +2378,21 @@ describe('environment files in authorization preflight', () => {
     expect(app.rollout_generation_id).toBeNull();
   });
 
+  it('refuses before minting when the generation cannot be read, instead of skipping the check', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    const app = GitOpsStore.getInstance().getApplication(fixture.applicationId)!;
+    const gen = GitOpsStore.getInstance().getGeneration(fixture.generationId)!;
+    const nodeId = (await import('../services/NodeRegistry')).NodeRegistry.getInstance().getDefaultNodeId();
+    const applied = path.join(dataDir, 'git-managed', String(nodeId), app.configured_source_stack_name!, gen.applied_dir);
+    await fsPromises.mkdir(path.join(applied, 'compose.yaml'), { recursive: true });
+
+    const result = await ensureRolloutAuthorization(fixture.applicationId, 'tester');
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toMatch(/environment files .* could not be read/);
+    expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBeNull();
+  });
+
   async function authorizedBeforeEnvEvaluation(policy: 'manual' | 'automatic') {
     const fixture = seedAuthorizedReadyApp();
     await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
@@ -2405,6 +2460,18 @@ describe('withdrawing authorizations whose environment files were never delivere
     const again = await withdrawUndeliveredEnvInputAuthorizations();
     expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBeNull();
     expect(again).toBe(0);
+  });
+
+  it('withdraws when it cannot read what the generation declares, rather than assuming nothing', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    // No applied materialization on disk: the declared set cannot be read.
+    authorize(fixture.applicationId);
+    ackWithoutEvidence(fixture.applicationId, fixture.nodeId);
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    await withdrawUndeliveredEnvInputAuthorizations();
+
+    expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBeNull();
   });
 
   it('leaves an application with no environment files authorized', async () => {

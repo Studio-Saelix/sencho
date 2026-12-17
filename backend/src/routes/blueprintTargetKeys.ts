@@ -42,21 +42,32 @@ function stackNameOf(req: Request, res: Response): string | null {
  */
 async function refuseNonBlueprintStack(req: Request, res: Response, stackName: string): Promise<boolean> {
   const stackDir = path.join(FileSystemService.getInstance(req.nodeId).getBaseDir(), stackName);
-  try {
-    await fsPromises.access(stackDir);
-  } catch {
-    return false;
+  // Only a missing path proves absence. Any other failure to look is answered
+  // as this node's error, never read as "no stack here" or "no marker".
+  const exists = async (target: string): Promise<boolean | 'error'> => {
+    try {
+      await fsPromises.access(target);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      console.error('[BlueprintTargetKeys] Could not check the stack directory:', sanitizeForLog(getErrorMessage(err, 'unknown')));
+      return 'error';
+    }
+  };
+  const dir = await exists(stackDir);
+  const marker = dir === true ? await exists(path.join(stackDir, BLUEPRINT_MARKER_FILENAME)) : false;
+  if (dir === 'error' || marker === 'error') {
+    res.status(500).json({ error: 'Could not check the stack on this node' });
+    return true;
   }
-  try {
-    await fsPromises.access(path.join(stackDir, BLUEPRINT_MARKER_FILENAME));
-    return false;
-  } catch {
+  if (dir && !marker) {
     res.status(409).json({
       error: `A stack named "${stackName}" exists on this node and is not managed by a Blueprint, so a Blueprint key cannot be attached to it.`,
       code: 'not_blueprint_stack',
     });
     return true;
   }
+  return false;
 }
 
 function writeFailure(res: Response, error: unknown, action: string): void {
@@ -90,8 +101,8 @@ blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}`, async (req: Request, res
     }
     pin = parsed;
   }
-  if (await refuseNonBlueprintStack(req, res, stackName)) return;
   try {
+    if (await refuseNonBlueprintStack(req, res, stackName)) return;
     const label = typeof body.label === 'string' ? body.label.slice(0, 120) : null;
     const created = await SopsIdentityStore.getInstance().generateBlueprintTarget({ stackName, label, pin });
     res.locals.auditSummary = `Created a Blueprint key for stack "${stackName}" (recipient ${created.recipient})`;
@@ -110,8 +121,8 @@ blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}/import`, async (req: Reque
     res.status(400).json({ error: 'identity is required' });
     return;
   }
-  if (await refuseNonBlueprintStack(req, res, stackName)) return;
   try {
+    if (await refuseNonBlueprintStack(req, res, stackName)) return;
     const label = typeof req.body?.label === 'string' ? req.body.label.slice(0, 120) : null;
     const imported = await SopsIdentityStore.getInstance().importBlueprintTarget({ stackName, identity, label });
     res.locals.auditSummary = `Imported a Blueprint key for stack "${stackName}" (recipient ${imported.recipient})`;
@@ -125,6 +136,13 @@ blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}/:id/pin`, (req: Request, r
   const stackName = stackNameOf(req, res);
   if (!stackName) return;
   if (!requirePermission(req, res, 'stack:edit', 'stack', stackName)) return;
+  // Only the hub moves a pin, and only to itself and a Blueprint it authorized
+  // the person for. A person here, or a person's request the hub forwards,
+  // could otherwise point a key at any hub or Blueprint.
+  if (!isHubLeafMachineHop(req) || req.hubBackgroundCall !== true) {
+    res.status(403).json({ error: "A key is re-pinned only from the Blueprint's hub" });
+    return;
+  }
   const pin = parseBlueprintKeyPin(req.body);
   if (!pin) {
     res.status(400).json({ error: 'hubInstanceId and a positive integer blueprintId are required' });

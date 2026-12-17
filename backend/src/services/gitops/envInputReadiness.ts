@@ -8,8 +8,9 @@
  * rollout never starts services on compose defaults.
  *
  * Decryption placement follows the key: the hub's own target decrypts with the
- * source stack's identities, read from hub records only. A remote target is
- * sent only plaintext over a hop the transport policy allows.
+ * source stack's identities, read from hub records only, and a remote target
+ * decrypts with its own keys pinned to this hub and Blueprint. A plaintext file
+ * goes to a remote target only over a hop the transport policy allows.
  */
 import { DatabaseService } from '../DatabaseService';
 import { NodeRegistry } from '../NodeRegistry';
@@ -103,7 +104,10 @@ async function probeNodeHeldRecipients(
       },
     );
     const files = (res.data as { files?: unknown } | null)?.files;
-    if (res.status !== 200 || !Array.isArray(files)) return null;
+    if (res.status !== 200 || !Array.isArray(files)) {
+      console.warn('[envInputReadiness] Key probe for node %d answered %d without a file list', nodeId, res.status);
+      return null;
+    }
     return files.flatMap((entry) => {
       const file = entry as { path?: unknown; held?: unknown } | null;
       if (!file || typeof file.path !== 'string' || !Array.isArray(file.held)) return [];

@@ -91,17 +91,28 @@ describe('Blueprint target key routes', () => {
     expect(res.status).toBe(403);
   });
 
-  it('re-pins explicitly with an audit summary, and deletes', async () => {
+  it('re-pins only on the hub service call, with an audit summary, and deletes', async () => {
     const stackName = stack();
     const created = await request(app).post(base(stackName)).set('Cookie', adminCookie).send({});
-    const repin = await request(app)
-      .post(`${base(stackName)}/${created.body.id}/pin`)
-      .set('Cookie', adminCookie)
+    const pinUrl = `${base(stackName)}/${created.body.id}/pin`;
+
+    // A person, directly or through the hub's proxy, cannot point a key at a
+    // hub or Blueprint of their choosing.
+    const fromBrowser = await request(app).post(pinUrl).set('Cookie', adminCookie).send({ hubInstanceId: 'hub-y', blueprintId: 9 });
+    expect(fromBrowser.status).toBe(403);
+    const forwarded = await request(app).post(pinUrl)
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .set('x-sencho-actor-role', 'admin')
+      .send({ hubInstanceId: 'hub-y', blueprintId: 9 });
+    expect(forwarded.status).toBe(403);
+
+    const repin = await request(app).post(pinUrl)
+      .set('Authorization', `Bearer ${machineToken()}`)
       .send({ hubInstanceId: 'hub-y', blueprintId: 9 });
     expect(repin.status).toBe(200);
     expect(repin.body.pin).toEqual({ hubInstanceId: 'hub-y', blueprintId: 9 });
     const audit = DatabaseService.getInstance().getAuditLogs({ limit: 50 }).entries
-      .find((entry) => entry.path === `/api/stacks/${stackName}/blueprint-target-keys/${created.body.id}/pin`);
+      .find((entry) => entry.path === pinUrl);
     expect(audit?.summary).toMatch(/Blueprint 9/);
 
     const deleted = await request(app).delete(`${base(stackName)}/${created.body.id}`).set('Cookie', adminCookie);
@@ -116,6 +127,20 @@ describe('Blueprint target key routes', () => {
     fs.writeFileSync(path.join(process.env.COMPOSE_DIR!, stackName, 'compose.yaml'), 'services: {}\n');
     const res = await request(app).post(base(stackName)).set('Cookie', adminCookie).send({});
     expect(res.status).toBe(409);
+  });
+
+  it('answers an error, and attaches no key, when the node cannot look for the stack', async () => {
+    const stackName = stack();
+    const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    const access = vi.spyOn(fs.promises, 'access').mockRejectedValue(denied);
+    try {
+      const res = await request(app).post(base(stackName)).set('Cookie', adminCookie).send({});
+      expect(res.status).toBe(500);
+    } finally {
+      access.mockRestore();
+    }
+    const listed = await request(app).get(base(stackName)).set('Cookie', adminCookie);
+    expect(listed.body.identities).toEqual([]);
   });
 });
 
@@ -141,6 +166,29 @@ describe('a private key never crosses a plain hop', () => {
     expect(blueprintKeyImportRefusal(importReq, 5, { apiUrl: 'http://127.0.0.1:4000', apiToken: '', trustedLoopback: true })).toMatch(/HTTPS/);
     expect(blueprintKeyImportRefusal({ method: 'POST', path: '/stacks/app/blueprint-target-keys' }, 5,
       { apiUrl: 'http://lan:1852', apiToken: 't', trustedLoopback: false })).toBeNull();
+    vi.restoreAllMocks();
+  });
+});
+
+describe('the hub proxy never forwards a key import over a plain hop', () => {
+  it('refuses a user import to a plain HTTP node before anything is sent', async () => {
+    const db = DatabaseService.getInstance();
+    const nodeId = db.getDb().prepare(
+      `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+       VALUES (?, 'remote', 'proxy', '/app/compose', 0, 'online', 'http://lan-node.example:1852', 'tok', ?)`,
+    ).run(`plain-${Date.now()}`, Date.now()).lastInsertRowid as number;
+    db.setNodeEnvTrustedNetwork(nodeId, true);
+    const axiosMod = (await import('axios')).default;
+    const outbound = vi.spyOn(axiosMod, 'request');
+    const res = await request(app)
+      .post('/api/stacks/app/blueprint-target-keys/import')
+      .set('Cookie', adminCookie)
+      .set('x-node-id', String(nodeId))
+      .send({ identity: 'AGE-SECRET-KEY-1SYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYN' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('KEY_IMPORT_TLS_REQUIRED');
+    expect(outbound).not.toHaveBeenCalled();
     vi.restoreAllMocks();
   });
 });

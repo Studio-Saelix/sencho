@@ -11,7 +11,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { createHash } from 'crypto';
-import { promises as fsPromises } from 'fs';
+import fs, { promises as fsPromises } from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
@@ -185,6 +185,17 @@ describe('apply-local environment inputs', () => {
     expect(res.status).toBe(200);
   });
 
+  it('keeps the default limit on the neighbouring Blueprint routes', async () => {
+    const big = { files: [], padding: 'x'.repeat(200 * 1024) };
+    for (const route of ['/api/blueprints/apply-local/', '/api/blueprints/sops-readiness', '/api/blueprints']) {
+      const res = await request(app)
+        .post(route)
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send(big);
+      expect(res.status, route).toBe(413);
+    }
+  });
+
   it('still refuses a body past the route limit', async () => {
     const { blueprint, applicationId } = converted();
     const body = applyBody(blueprint, applicationId, []);
@@ -346,5 +357,130 @@ describe('apply-local environment inputs', () => {
     expect(res.status).toBe(200);
     expect(res.body.envInputs).toBeUndefined();
     expect(await fsPromises.readFile(path.join(composeDir(), blueprint.name, '.env'), 'utf8')).toBe('A=1\n');
+  });
+
+  function applyWith(blueprint: import('../services/DatabaseService').Blueprint, applicationId: string, files: ReturnType<typeof envFile>[]) {
+    return request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, files));
+  }
+
+  function readMarker(stackName: string): { envInputs?: Array<{ path: string; sha256: string }> } {
+    return JSON.parse(fs.readFileSync(path.join(composeDir(), stackName, '.blueprint.json'), 'utf8'));
+  }
+
+  it('puts the previous environment files back when the apply fails', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n'), envFile('old.env', 'B=2\n')]).expect(200);
+    vi.restoreAllMocks();
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(new Error('compose up failed'));
+
+    const res = await applyWith(blueprint, applicationId, [envFile('.env', 'A=2\n')]);
+
+    expect(res.status).toBe(500);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    expect(fs.readFileSync(path.join(stackDir, '.env'), 'utf8')).toBe('A=1\n');
+    expect(fs.readFileSync(path.join(stackDir, 'old.env'), 'utf8')).toBe('B=2\n');
+  });
+
+  it('removes a file the failed apply created', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, []).expect(200);
+    vi.restoreAllMocks();
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(new Error('compose up failed'));
+
+    await applyWith(blueprint, applicationId, [envFile('new.env', 'N=1\n')]);
+
+    expect(fs.existsSync(path.join(composeDir(), blueprint.name, 'new.env'))).toBe(false);
+  });
+
+  it('keeps reporting an edited file on every apply until it is gone', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n')]).expect(200);
+    const envPath = path.join(composeDir(), blueprint.name, '.env');
+    fs.writeFileSync(envPath, 'A=edited\n');
+
+    const second = await applyWith(blueprint, applicationId, []);
+    expect(second.body.envInputs.kept).toEqual([{ path: '.env', reason: 'modified' }]);
+    const third = await applyWith(blueprint, applicationId, []);
+    expect(third.body.envInputs.kept).toEqual([{ path: '.env', reason: 'modified' }]);
+
+    fs.rmSync(envPath);
+    const fourth = await applyWith(blueprint, applicationId, []);
+    expect(fourth.body.envInputs.kept).toEqual([]);
+    expect(readMarker(blueprint.name).envInputs ?? []).toEqual([]);
+  });
+
+  it('keeps the delivered list when an apply carries no environment contract, so a later rollout can still remove them', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    const env = envFile('.env', 'A=1\n');
+    await applyWith(blueprint, applicationId, [env]).expect(200);
+
+    await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({
+        stackName: blueprint.name,
+        composeContent: 'services:\n  web:\n    image: alpine:3.20\n',
+        markerContent: marker(blueprint, applicationId),
+        allowGitManagedContent: true,
+      })
+      .expect(200);
+    expect(readMarker(blueprint.name).envInputs).toEqual([{ path: '.env', sha256: env.sha256 }]);
+
+    const dropped = await applyWith(blueprint, applicationId, []);
+    expect(dropped.body.envInputs.removed).toEqual(['.env']);
+  });
+
+  it.each([
+    ['a parent segment', '../escape.env', 'invalid_path'],
+    ['an absolute path', '/etc/escape.env', 'invalid_path'],
+  ])('keeps a recorded path with %s instead of removing through it', async (_label, recorded, reason) => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, []).expect(200);
+    const markerPath = path.join(composeDir(), blueprint.name, '.blueprint.json');
+    const current = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    fs.writeFileSync(markerPath, JSON.stringify({ ...current, envInputs: [{ path: recorded, sha256: 'a'.repeat(64) }] }));
+
+    const res = await applyWith(blueprint, applicationId, []);
+
+    expect(res.status).toBe(200);
+    expect(res.body.envInputs.kept).toEqual([{ path: recorded, reason }]);
+  });
+
+  it('keeps a recorded path that is now a directory', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('d.env', 'A=1\n')]).expect(200);
+    const target = path.join(composeDir(), blueprint.name, 'd.env');
+    fs.rmSync(target);
+    fs.mkdirSync(target);
+
+    const res = await applyWith(blueprint, applicationId, []);
+
+    expect(res.body.envInputs.kept).toEqual([{ path: 'd.env', reason: 'not_regular' }]);
+    expect(fs.statSync(target).isDirectory()).toBe(true);
+  });
+
+  it('keeps a recorded path whose parent directory now links outside the stack', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('sub/x.env', 'A=1\n')]).expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-'));
+    fs.writeFileSync(path.join(outside, 'x.env'), 'A=1\n');
+    fs.rmSync(path.join(stackDir, 'sub'), { recursive: true });
+    fs.symlinkSync(outside, path.join(stackDir, 'sub'));
+
+    const res = await applyWith(blueprint, applicationId, []);
+
+    expect(res.body.envInputs.kept).toEqual([{ path: 'sub/x.env', reason: 'invalid_path' }]);
+    expect(fs.existsSync(path.join(outside, 'x.env'))).toBe(true);
   });
 });

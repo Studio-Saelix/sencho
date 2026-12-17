@@ -124,10 +124,11 @@ Every card carries a three-dot **Node actions** kebab in the top-right corner:
 | **Edit node** | Opens the Edit dialog prefilled with the node's connection details. For proxy-mode remotes, saving with a changed API URL or token re-runs the connection test automatically. |
 | **Delete node** | Opens a destructive confirmation. The local (default) node has no Delete option. Deleting a remote only removes it from this console; the remote instance and its containers are untouched. |
 | **Cordon node** / **Uncordon node** | Marks the node unschedulable so new blueprint deployments skip it. Existing deployments keep running. Requires the `node:manage` permission (admin, or node-admin when scoped to that node). |
-| **Trusted network** | On a remote node's details, marks the node as on a trusted network so a Blueprint rollout may send it unencrypted environment files over a connection that is not HTTPS. Off by default, confirmed before it turns on, and recorded in the audit log. Requires the `node:manage` permission. See [Trusted network](/features/git-managed-blueprints#trusted-network). |
 | **Mute** submenu | Mute node notifications, mute update notifications, mute monitor alerts for this node, or open the full mute-rule manager. Shown to whoever can manage mute rules for the node. See [Alerts & Notifications](/features/alerts-notifications). |
 
 Edit, delete, cordon, and mute stay gated on `node:manage` or mute permission as before. Every card shows the kebab with at least **Node details**, even for a viewer with no manage permissions.
+
+A remote node's **Node details** sheet also carries the **Trusted network** toggle. Turned on, it lets a Blueprint rollout send that node unencrypted environment files over a connection that is not HTTPS. It is off by default, confirmed before it turns on, recorded in the audit log, and turned off again when the node's address or connection mode changes. Changing it requires the `node:manage` permission. See [Trusted network](/features/git-managed-blueprints#trusted-network).
 
 ### Topology view
 

@@ -7757,6 +7757,12 @@ stmt.run('gitops_schema_version', '1');
             values.push(apiToken ? CryptoService.getInstance().encrypt(apiToken) : '');
         }
         if (updates.mode !== undefined) { fields.push('mode = ?'); values.push(updates.mode); }
+        // The trusted network mark vouches for the path to one address in one
+        // mode. A node that now lives elsewhere, or is reached another way,
+        // needs an admin to mark it again.
+        const movedAddress = updates.api_url !== undefined && updates.api_url !== node.api_url;
+        const changedMode = updates.mode !== undefined && updates.mode !== node.mode;
+        if ((movedAddress || changedMode) && node.env_trusted_network) fields.push('env_trusted_network = 0');
         if (updates.pilot_last_seen !== undefined) { fields.push('pilot_last_seen = ?'); values.push(updates.pilot_last_seen); }
         if (updates.pilot_agent_version !== undefined) { fields.push('pilot_agent_version = ?'); values.push(updates.pilot_agent_version); }
         if (updates.pilot_credential_verified_at !== undefined) { fields.push('pilot_credential_verified_at = ?'); values.push(updates.pilot_credential_verified_at); }

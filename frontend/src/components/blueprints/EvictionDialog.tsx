@@ -16,6 +16,7 @@ interface EvictionDialogProps {
     /** Keys this node holds for the Blueprint, which a withdrawal leaves in place. */
     keysLeftBehind?: ReadonlyArray<{ id: string; recipient: string }>;
     removeKeys?: boolean;
+    /** Present only when the person may remove keys on this node; without it the keys are named, not offered. */
     onRemoveKeysChange?: (next: boolean) => void;
 }
 
@@ -51,18 +52,21 @@ export function EvictionDialog({
                         ? 'This blueprint is stateful. Choose how to handle its data on this node.'
                         : 'Sencho will run docker compose down and remove the blueprint directory on this node.'}
                 </p>
-                {keysLeftBehind.length > 0 && onRemoveKeysChange && (
+                {keysLeftBehind.length > 0 && (
                     <div className="flex items-start justify-between gap-3 border-t border-card-border/40 pt-3" data-testid="eviction-keys-left-behind">
                         <p className="text-xs text-stat-subtitle leading-relaxed">
                             {nodeName} keeps {keysLeftBehind.length === 1 ? 'a key' : `${keysLeftBehind.length} keys`} for this Blueprint after the withdrawal
-                            ({keysLeftBehind.map((key) => key.recipient).join(', ')}). Remove {keysLeftBehind.length === 1 ? 'it' : 'them'} too?
+                            ({keysLeftBehind.map((key) => key.recipient).join(', ')}).
+                            {onRemoveKeysChange && ` Remove ${keysLeftBehind.length === 1 ? 'it' : 'them'} too?`}
                         </p>
-                        <TogglePill
-                            checked={removeKeys}
-                            onChange={onRemoveKeysChange}
-                            disabled={busy}
-                            aria-label="Remove the keys left behind"
-                        />
+                        {onRemoveKeysChange && (
+                            <TogglePill
+                                checked={removeKeys}
+                                onChange={onRemoveKeysChange}
+                                disabled={busy}
+                                aria-label="Remove the keys left behind"
+                            />
+                        )}
                     </div>
                 )}
                 {isStateful && (

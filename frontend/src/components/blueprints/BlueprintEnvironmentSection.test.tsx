@@ -8,6 +8,7 @@ const api = {
     createBlueprintKey: vi.fn(),
     importBlueprintKey: vi.fn(),
     removeBlueprintKey: vi.fn(),
+    pinBlueprintKeyHere: vi.fn(),
 };
 vi.mock('@/lib/blueprintEnvApi', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/lib/blueprintEnvApi')>();
@@ -17,6 +18,7 @@ vi.mock('@/lib/blueprintEnvApi', async (importOriginal) => {
         createBlueprintKey: (...args: unknown[]) => api.createBlueprintKey(...args),
         importBlueprintKey: (...args: unknown[]) => api.importBlueprintKey(...args),
         removeBlueprintKey: (...args: unknown[]) => api.removeBlueprintKey(...args),
+        pinBlueprintKeyHere: (...args: unknown[]) => api.pinBlueprintKeyHere(...args),
     };
 });
 
@@ -69,6 +71,25 @@ describe('BlueprintEnvironmentSection', () => {
         expect(await screen.findByText(/\.env will no longer decrypt on edge-b/)).toBeTruthy();
         fireEvent.click(screen.getByRole('button', { name: 'Remove key' }));
         await waitFor(() => expect(api.removeBlueprintKey).toHaveBeenCalledWith(7, 3, 'k1'));
+    });
+
+    it('moves a key pinned elsewhere to this Blueprint only after a confirm that says what it stops opening', async () => {
+        api.pinBlueprintKeyHere.mockResolvedValue({});
+        const elsewhere: BlueprintEnvDelivery = {
+            ...delivery,
+            nodes: [{
+                nodeId: 5, nodeName: 'edge-c', local: false, placed: true, readiness: 'identity_not_on_target', reason: null,
+                plaintextTransport: null, keysError: null,
+                keys: [{ id: 'k5', recipient: 'age1elsewhere', label: null, createdAt: 1, pin: 'other' }],
+            }],
+        };
+        api.getBlueprintEnvDelivery.mockResolvedValue(elsewhere);
+        render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => true} reloadKey={1} />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Use for this Blueprint' }));
+        expect(api.pinBlueprintKeyHere).not.toHaveBeenCalled();
+        expect(await screen.findByText(/stops opening files for the Blueprint it is pinned to now/)).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Use key here' }));
+        await waitFor(() => expect(api.pinBlueprintKeyHere).toHaveBeenCalledWith(7, 5, 'k5'));
     });
 
     it('offers no key verbs to someone who cannot edit the stack on that node', async () => {

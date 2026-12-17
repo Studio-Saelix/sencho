@@ -112,6 +112,30 @@ describe('node-side decrypt of a Blueprint .env', () => {
     expect(audit?.summary).not.toContain('hunter2');
   });
 
+  it('keeps a successful apply when the pin or the audit row cannot be written, and still removes the overlay', async () => {
+    const stackName = nextStack();
+    await importKey(stackName);
+    const overlayDirs: string[] = [];
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, ctx) => {
+      if (ctx?.overlayDir) overlayDirs.push(ctx.overlayDir);
+      return { recoveryId: null, deployedGenerationId: null, gitopsOperationId: null };
+    });
+    vi.spyOn(SopsIdentityStore.prototype, 'pinBlueprintTargets').mockImplementation(() => {
+      throw new Error('database is locked');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 43));
+
+    expect(res.status).toBe(200);
+    expect(overlayDirs).toHaveLength(1);
+    expect(fs.existsSync(overlayDirs[0])).toBe(false);
+    expect(logged.mock.calls.some((call) => String(call[0]).includes('key pin or decrypt audit'))).toBe(true);
+  });
+
   it('does not decrypt for Blueprint B with a key pinned to Blueprint A, and refuses before Compose', async () => {
     const stackName = nextStack();
     await importKey(stackName, { hubInstanceId: HUB, blueprintId: 7 });
@@ -183,6 +207,64 @@ describe('node-side decrypt of a Blueprint .env', () => {
 
     expect(res.status).toBeGreaterThanOrEqual(400);
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe('a failed node apply restores with the same keys', () => {
+  it('passes the hub pin to the compensation, so restored ciphertext can be decrypted', async () => {
+    const stackName = nextStack();
+    await importKey(stackName);
+    captureDeploy();
+    await request(app).post('/api/blueprints/apply-local').set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 52)).expect(200);
+    vi.restoreAllMocks();
+
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const recovery = StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'captureCandidate').mockResolvedValue({ id: 'rec-pin' } as never);
+    vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
+    vi.spyOn(recovery, 'handoff').mockReturnValue(true);
+    vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
+    const compensate = vi.spyOn(recovery, 'compensateWithCandidate').mockResolvedValue(true);
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(new Error('compose up failed'));
+
+    const res = await request(app).post('/api/blueprints/apply-local').set('Authorization', `Bearer ${machineToken()}`)
+      .send({ ...applyBody(stackName, 52), captureRecovery: true });
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(compensate).toHaveBeenCalledWith('rec-pin', expect.any(Function), undefined, { blueprintKeyPin: { hubInstanceId: HUB, blueprintId: 52 } });
+  });
+});
+
+describe("the node's rollback route", () => {
+  it("hands the hub's pin to the restore, and a user's request names none", async () => {
+    const stackName = nextStack();
+    await importKey(stackName);
+    captureDeploy();
+    await request(app).post('/api/blueprints/apply-local').set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 61)).expect(200);
+    vi.restoreAllMocks();
+
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const { PROXY_ROLE_HEADER } = await import('../services/license-headers');
+    const { BLUEPRINT_KEY_PIN_HEADER, formatBlueprintKeyPinHeader } = await import('../helpers/blueprintKeyPin');
+    const recovery = StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'getCurrent').mockReturnValue({ id: 'rec-route', gitops_generation_id: null } as never);
+    const compensate = vi.spyOn(recovery, 'compensateWithCandidateOutcome')
+      .mockRejectedValue(new Error('restore stubbed'));
+    const pinHeader = formatBlueprintKeyPinHeader({ hubInstanceId: HUB, blueprintId: 61 });
+
+    await request(app).post(`/api/stacks/${stackName}/rollback`)
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .set(PROXY_ROLE_HEADER, 'admin')
+      .set(BLUEPRINT_KEY_PIN_HEADER, pinHeader);
+    await request(app).post(`/api/stacks/${stackName}/rollback`)
+      .set('Cookie', adminCookie)
+      .set(BLUEPRINT_KEY_PIN_HEADER, pinHeader);
+
+    expect(compensate).toHaveBeenCalledTimes(2);
+    expect(compensate.mock.calls[0][3]).toEqual({ blueprintKeyPin: { hubInstanceId: HUB, blueprintId: 61 } });
+    expect(compensate.mock.calls[1][3]).toEqual({ blueprintKeyPin: undefined });
   });
 });
 

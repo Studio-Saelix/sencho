@@ -3420,13 +3420,33 @@ export class FileSystemService {
   }
 
   /**
-   * Write `content` to a stack-relative path. `mode`, when given, is set on the
-   * staging file before promotion, so the target lands with that mode
-   * instead of the process umask's creation mode. `owner` names the owner and
-   * group the file should have when they are not the replaced file's. When the
-   * published file cannot be kept in that group the group bits are dropped;
-   * `writeStackFileAtomic` describes the rule.
+   * The bytes of a regular file at a stack-relative path, or null when nothing
+   * is there. A link or directory reads as null too: it was not a file this
+   * caller could have written. Used to put environment files back after a
+   * failed apply.
    */
+  async readRegularStackFile(stackName: string, relPath: string): Promise<Buffer | null> {
+    const safePath = await this.resolveScopedLeafPath(stackName, relPath);
+    try {
+      const stat = await fsPromises.lstat(safePath);
+      if (!stat.isFile()) return null;
+      return await fsPromises.readFile(safePath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
+    }
+  }
+
+  /** Remove a regular file at a stack-relative path if one is there. */
+  async removeRegularStackFile(stackName: string, relPath: string): Promise<void> {
+    const safePath = await this.resolveScopedLeafPath(stackName, relPath);
+    try {
+      if ((await fsPromises.lstat(safePath)).isFile()) await fsPromises.unlink(safePath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+  }
+
   /**
    * Remove a file a Blueprint delivered earlier, but only while it is still the
    * file that was delivered: a regular file (never a link, directory or device)
@@ -3454,6 +3474,14 @@ export class FileSystemService {
     return 'removed';
   }
 
+  /**
+   * Write `content` to a stack-relative path. `mode`, when given, is set on the
+   * staging file before promotion, so the target lands with that mode
+   * instead of the process umask's creation mode. `owner` names the owner and
+   * group the file should have when they are not the replaced file's. When the
+   * published file cannot be kept in that group the group bits are dropped;
+   * `writeStackFileAtomic` describes the rule.
+   */
   async writeStackFile(
     stackName: string,
     relPath: string,
