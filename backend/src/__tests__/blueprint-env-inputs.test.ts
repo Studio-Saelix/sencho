@@ -179,6 +179,18 @@ describe('readAppliedDeliveryBundle', () => {
     expect(bundle.problems).toEqual([{ path: '../shared.env', kind: 'invalid_path' }]);
   });
 
+  it('leaves an optional env_file outside the stack directory to the node, without refusing', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file:\n      - path: ../shared.env\n        required: false\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs).toEqual([]);
+    expect(bundle.problems).toEqual([]);
+  });
+
   it('refuses an env input that is a symlink', async () => {
     const { app, gen } = appAndGeneration();
     const dir = await writeApplied(app, gen, {
@@ -245,6 +257,26 @@ describe('readAppliedDeliveryBundle', () => {
     const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
 
     expect(bundle.problems).toEqual([{ path: 'deploy/prod.env', kind: 'input_missing' }]);
+  });
+});
+
+describe('a large applied directory', () => {
+  it('still delivers the environment files and lists a bounded set of the rest', async () => {
+    const { app, gen } = appAndGeneration();
+    const dir = await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n',
+      '.env': 'A=1\n',
+    });
+    await fsPromises.mkdir(path.join(dir, 'data'), { recursive: true });
+    for (let i = 0; i < envInputs.OTHER_INPUTS_LIST_LIMIT + 5; i += 1) {
+      await fsPromises.writeFile(path.join(dir, 'data', `f${i}.txt`), 'x');
+    }
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs.map((input) => input.path)).toEqual(['.env']);
+    expect(bundle.otherInputs.length).toBe(envInputs.OTHER_INPUTS_LIST_LIMIT);
+    expect(bundle.otherInputsTruncated).toBe(true);
   });
 });
 

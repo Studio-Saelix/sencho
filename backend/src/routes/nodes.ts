@@ -925,7 +925,8 @@ nodesRouter.post('/:id/operator-identity/refresh', async (req: Request, res: Res
 // Mark or clear a node as on a trusted network. While marked, a Blueprint
 // rollout may send that node plaintext environment files over a hop that is not
 // confidential. Same guards as editing the node, and every change carries its
-// own audit summary. Nothing else reads the mark.
+// own audit summary. The mark widens nothing else: never a key import, never a
+// registry credential.
 nodesRouter.put('/:id/env-trusted-network', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
   if (!requireLocalUserSession(req, res)) return;

@@ -51,7 +51,7 @@ export function NodeTrustedNetworkField({ nodeId, nodeName, trusted, canManage, 
                 )}
             </div>
             <p className="text-xs text-stat-subtitle">
-                When marked, Blueprint rollouts may send this node unencrypted environment files over a connection that is not HTTPS. Keys and encrypted files are never sent this way.
+                When marked, Blueprint rollouts may send this node unencrypted environment files over a connection that is not HTTPS. The mark never applies to keys, and encrypted files need no mark.
             </p>
             <ConfirmModal
                 open={confirmOpen}

@@ -150,6 +150,8 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
         && (can ? can('stack:deploy', 'stack', blueprint.name, nodeId) : canEdit);
     const canWithdrawFromNode = (nodeId: number) => !!blueprint
         && (can ? can('stack:delete', 'stack', blueprint.name, nodeId) : canEdit);
+    const canEditKeysOnNode = (nodeId: number) => !!blueprint
+        && (can ? can('stack:edit', 'stack', blueprint.name, nodeId) : canEdit);
 
     async function handleRolloutApplied() {
         await refresh();
@@ -230,7 +232,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
         setBusyNodeId(nodeId);
         try {
             const result = await withdrawDeployment(blueprint.id, nodeId, confirm);
-            if (!result.error && removeKeysOnWithdraw) await removeKeysLeftBehind(nodeId);
+            if (!result.error && removeKeysOnWithdraw && canEditKeysOnNode(nodeId)) await removeKeysLeftBehind(nodeId);
             if (result.error) toast.error(result.error);
             else if (confirm === 'evict_and_destroy') toast.success('Evicted and data removed');
             else if (confirm === 'snapshot_then_evict' && result.snapshotId !== null) {
@@ -550,7 +552,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                         {gitManaged && (
                             <BlueprintEnvironmentSection
                                 blueprintId={blueprint.id}
-                                canEditOnNode={(nodeId) => (can ? can('stack:edit', 'stack', blueprint.name, nodeId) : canEdit)}
+                                canEditOnNode={canEditKeysOnNode}
                                 reloadKey={envReload}
                                 onLoaded={setEnvDelivery}
                             />
@@ -578,7 +580,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                         nodeName={evictTarget.nodeName}
                         keysLeftBehind={gitManaged ? keysLeftBehind(envDelivery, evictTarget.nodeId) : []}
                         removeKeys={removeKeysOnWithdraw}
-                        onRemoveKeysChange={setRemoveKeysOnWithdraw}
+                        onRemoveKeysChange={canEditKeysOnNode(evictTarget.nodeId) ? setRemoveKeysOnWithdraw : undefined}
                         isStateful={blueprint.classification === 'stateful' || blueprint.classification === 'unknown'}
                         busy={busyNodeId === evictTarget.nodeId}
                         onConfirm={(mode) => performWithdraw(evictTarget.nodeId, mode)}

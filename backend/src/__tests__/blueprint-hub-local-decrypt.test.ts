@@ -127,6 +127,39 @@ describe('hub-local decrypt for a Blueprint rollout', () => {
     expect(deployStack).not.toHaveBeenCalled();
   });
 
+  it('refuses a binding whose generation belongs to another application, before Compose', async () => {
+    const seeded = await seed({ withSourceKey: true });
+    const deployStack = vi.spyOn(ComposeService.prototype, 'deployStack');
+    seeded.generation = { ...seeded.generation, application_id: 'another-app' };
+
+    const result = await deploy(seeded);
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/does not name a Git-managed Blueprint generation/);
+    expect(deployStack).not.toHaveBeenCalled();
+  });
+
+  it('decrypts only the bytes this apply delivered, refusing a file changed on disk', async () => {
+    const seeded = await seed({ withSourceKey: true });
+    const { openHubBlueprintOverlay } = await import('../services/gitops/hubBlueprintDecrypt');
+    const stackDir = path.join(process.env.COMPOSE_DIR!, `changed-${counter}`);
+    fs.mkdirSync(stackDir, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, '.env'), CIPHERTEXT.replace('sops_version', 'sops_version_edited'));
+
+    await expect(openHubBlueprintOverlay({
+      stackName: `changed-${counter}`,
+      nodeId: seeded.node.id,
+      stackDir,
+      files: [{
+        path: '.env',
+        encryption: 'sops-age',
+        content: Buffer.from(CIPHERTEXT),
+        sha256: createHash('sha256').update(CIPHERTEXT).digest('hex'),
+      }],
+      binding: { application: seeded.application, generation: seeded.generation },
+    })).rejects.toThrow(/changed on disk/);
+  });
+
   it('refuses ciphertext when the caller supplies no hub binding', async () => {
     const seeded = await seed({ withSourceKey: true });
     const deployStack = vi.spyOn(ComposeService.prototype, 'deployStack');

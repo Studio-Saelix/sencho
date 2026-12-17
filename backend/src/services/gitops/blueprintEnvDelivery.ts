@@ -58,6 +58,24 @@ export class BlueprintKeyActionError extends Error {
   }
 }
 
+/**
+ * The nodes this Blueprint runs on now, and the nodes it has left. A withdrawal
+ * deletes the deployment row, so the nodes it left come from the GitOps target
+ * rows of its live application, which a withdrawal keeps as tombstones.
+ */
+function blueprintNodeSets(blueprint: Blueprint, allNodes: Node[]): { placedIds: Set<number>; leftIds: Set<number> } {
+  const db = DatabaseService.getInstance();
+  const placedIds = new Set(BlueprintReconciler.getInstance().listDesiredNodes(blueprint, allNodes).map((node) => node.id));
+  for (const dep of db.listDeployments(blueprint.id)) if (dep.status !== 'withdrawn') placedIds.add(dep.node_id);
+  const leftIds = new Set<number>();
+  for (const dep of db.listDeployments(blueprint.id)) if (dep.status === 'withdrawn') leftIds.add(dep.node_id);
+  const app = GitOpsStore.getInstance().getLiveBlueprintApplication(blueprint.id);
+  for (const target of app ? GitOpsStore.getInstance().listTargets(app.id) : []) {
+    if (!placedIds.has(target.node_id)) leftIds.add(target.node_id);
+  }
+  return { placedIds, leftIds };
+}
+
 function headers(target: ProxyTarget): Record<string, string> {
   return target.apiToken ? { Authorization: `Bearer ${target.apiToken}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
 }
@@ -132,24 +150,25 @@ export async function describeBlueprintEnvDelivery(
   const blueprint = db.getBlueprint(blueprintId);
   if (!blueprint) return null;
   const allNodes = db.getNodes();
-  const placedIds = new Set(BlueprintReconciler.getInstance().listDesiredNodes(blueprint, allNodes).map((node) => node.id));
-  for (const dep of db.listDeployments(blueprintId)) if (dep.status !== 'withdrawn') placedIds.add(dep.node_id);
-  const leftIds = new Set(db.listDeployments(blueprintId).filter((dep) => dep.status === 'withdrawn').map((dep) => dep.node_id));
+  const { placedIds, leftIds } = blueprintNodeSets(blueprint, allNodes);
 
   const app = GitOpsStore.getInstance().getLiveBlueprintApplication(blueprintId);
   const evidence = app?.latest_preflight_evidence_json ? decodePreflightEvidenceJson(app.latest_preflight_evidence_json) : null;
 
+  const relevant = allNodes.filter((node) => (placedIds.has(node.id) || leftIds.has(node.id)) && canReadNode(node.id));
+  // Listed side by side, so one slow node does not hold the sheet for the others.
+  const listings = await Promise.all(relevant.map((node) => (
+    node.type === 'local' ? Promise.resolve({ keys: [] as NodeKeyView[], error: null }) : listNodeKeys(node, blueprint)
+  )));
   const nodes: NodeEnvDeliveryView[] = [];
-  for (const node of allNodes) {
+  for (const [index, node] of relevant.entries()) {
     const placed = placedIds.has(node.id);
-    if (!placed && !leftIds.has(node.id)) continue;
-    if (!canReadNode(node.id)) continue;
     const row = evidence?.secretTargets.find((target) => target.nodeId === node.id) ?? null;
     const reason = row && row.readiness !== 'ready'
       ? preflightBlockReason(buildPreflightEvidence({ secretReadiness: 'blocked', secretTargets: [row] }), nodeNameFromRecords)
       : null;
     const local = node.type === 'local';
-    const listed = local ? { keys: [], error: null } : await listNodeKeys(node, blueprint);
+    const listed = listings[index];
     // A node the Blueprint has left shows only the keys pinned to it.
     const keys = placed ? listed.keys : listed.keys.filter((key) => key.pin === 'this');
     if (!placed && keys.length === 0) continue;
@@ -179,9 +198,10 @@ function remoteTarget(blueprintId: number, nodeId: number): { blueprint: Bluepri
   }
   // Keys are managed only where this Blueprint runs or once ran, so the
   // route cannot be used to place keys on an unrelated node.
-  const placed = BlueprintReconciler.getInstance().listDesiredNodes(blueprint, db.getNodes()).some((n) => n.id === nodeId)
-    || db.listDeployments(blueprintId).some((dep) => dep.node_id === nodeId);
-  if (!placed) throw new BlueprintKeyActionError('This Blueprint has never been placed on that node.', 404);
+  const { placedIds, leftIds } = blueprintNodeSets(blueprint, db.getNodes());
+  if (!placedIds.has(nodeId) && !leftIds.has(nodeId)) {
+    throw new BlueprintKeyActionError('This Blueprint has never been placed on that node.', 404);
+  }
   const target = NodeRegistry.getInstance().getProxyTarget(nodeId);
   if (!target) throw new BlueprintKeyActionError('The node is not reachable.', 502);
   return { blueprint, node, target };
@@ -227,6 +247,17 @@ export async function importBlueprintTargetKey(
     { ...safeAxiosTransport(target.trustedLoopback), headers: headers(target), timeout: KEY_CALL_TIMEOUT_MS, validateStatus: () => true },
   );
   return nodeAnswer(res, 'import the key');
+}
+
+/** Pin a node key to this hub and Blueprint. The hub names itself; the caller chooses neither. */
+export async function repinBlueprintTargetKey(blueprintId: number, nodeId: number, keyId: string): Promise<unknown> {
+  const { blueprint, target } = remoteTarget(blueprintId, nodeId);
+  const res = await axios.post(
+    keyUrl(target, blueprint.name, `/${encodeURIComponent(keyId)}/pin`),
+    { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id },
+    { ...safeAxiosTransport(target.trustedLoopback), headers: headers(target), timeout: KEY_CALL_TIMEOUT_MS, validateStatus: () => true },
+  );
+  return nodeAnswer(res, 're-pin the key');
 }
 
 export async function deleteBlueprintTargetKey(blueprintId: number, nodeId: number, keyId: string): Promise<void> {

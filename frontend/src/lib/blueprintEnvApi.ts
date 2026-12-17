@@ -98,6 +98,16 @@ export async function removeBlueprintKey(blueprintId: number, nodeId: number, ke
   if (!res.ok) throw await errorFrom(res, 'Failed to remove the key');
 }
 
+/** Move a key pinned to another Blueprint or hub so it opens this Blueprint's files instead. */
+export async function pinBlueprintKeyHere(blueprintId: number, nodeId: number, keyId: string): Promise<void> {
+  const res = await apiFetch(`/blueprints/${blueprintId}/target-keys/${nodeId}/${encodeURIComponent(keyId)}/pin`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    localOnly: true,
+  });
+  if (!res.ok) throw await errorFrom(res, 'Failed to move the key');
+}
+
 /**
  * The encrypted files that no other key on the node opens once this key is
  * gone. Keys pinned to another Blueprint never open this Blueprint's files, so

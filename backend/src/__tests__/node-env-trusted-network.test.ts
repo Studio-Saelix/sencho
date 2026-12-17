@@ -51,6 +51,7 @@ const bundle: DeliveryBundle = {
   composeContent: 'services: {}\n',
   envInputs: [{ path: '.env', encryption: 'none', recipients: [], contentBase64: 'QT0xCg==', sha256: 'a'.repeat(64) }],
   otherInputs: [],
+  otherInputsTruncated: false,
   problems: [],
 };
 
@@ -121,6 +122,23 @@ describe('trusted network mark', () => {
     const nodeId = remoteNode();
     await request(app).put(`/api/nodes/${nodeId}`).set('Cookie', adminCookie).send({ env_trusted_network: true });
     expect(DatabaseService.getInstance().getNode(nodeId)?.env_trusted_network).toBe(false);
+  });
+
+  it('is cleared when the node moves to another address or mode, and kept through a rename', () => {
+    const db = DatabaseService.getInstance();
+    const moved = remoteNode();
+    db.setNodeEnvTrustedNetwork(moved, true);
+    db.updateNode(moved, { name: `renamed-${moved}` });
+    expect(db.getNode(moved)?.env_trusted_network).toBe(true);
+    db.updateNode(moved, { api_url: 'http://lan-node.example:1852' });
+    expect(db.getNode(moved)?.env_trusted_network).toBe(true);
+    db.updateNode(moved, { api_url: 'http://other-node.example:1852' });
+    expect(db.getNode(moved)?.env_trusted_network).toBe(false);
+
+    const remoded = remoteNode();
+    db.setNodeEnvTrustedNetwork(remoded, true);
+    db.updateNode(remoded, { mode: 'pilot_agent' });
+    expect(db.getNode(remoded)?.env_trusted_network).toBe(false);
   });
 
   it('is the only thing besides a confidential hop the policy accepts', () => {

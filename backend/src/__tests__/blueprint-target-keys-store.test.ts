@@ -4,7 +4,7 @@
  * use it, and invisible to every Direct Git reader of the same stack name.
  * Keys are throwaway and generated per test.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 
 let tmpDir: string;
@@ -36,6 +36,23 @@ describe('Blueprint target keys', () => {
     const listed = store.listBlueprintTarget(stackName);
     expect(listed).toEqual([expect.objectContaining({ id: created.id, recipient: created.recipient, pin: PIN_A })]);
     expect(JSON.stringify(listed)).not.toMatch(/AGE-SECRET-KEY/);
+  });
+
+  it('writes a created or imported key and its pin together, so it is never stored unpinned', async () => {
+    const stackName = stack();
+    const age = await import('age-encryption');
+    const update = vi.spyOn(store, 'pinBlueprintTargets').mockImplementation(() => {
+      throw new Error('a second write is not expected');
+    });
+    try {
+      const created = await store.generateBlueprintTarget({ stackName, pin: PIN_A });
+      const imported = await store.importBlueprintTarget({ stackName, identity: await age.generateIdentity(), pin: PIN_B });
+      expect(created.pin).toEqual(PIN_A);
+      expect(imported.pin).toEqual(PIN_B);
+    } finally {
+      update.mockRestore();
+    }
+    expect(store.listBlueprintTarget(stackName).map((key) => key.pin)).toEqual([PIN_A, PIN_B]);
   });
 
   it('opens with a key pinned to this hub and Blueprint, or not pinned yet, and never with one pinned elsewhere', async () => {
@@ -80,6 +97,19 @@ describe('Blueprint target keys', () => {
       policy: 'allow_plaintext',
       inputs: [{ encryption: 'sops-age', recipientIds: [key.recipient] }],
     }).ready).toBe(false);
+  });
+
+  it('cannot be rotated or adopted by a Direct Git source of the same stack name', async () => {
+    const stackName = stack();
+    const key = await store.generateBlueprintTarget({ stackName, pin: PIN_A });
+    await expect(store.rotateIdentity({ id: key.id, applicationId: stackName, stackName }))
+      .rejects.toThrow(/^Identity not found$/);
+    store.adoptStackScopedIdentities('direct-app-1', stackName);
+    expect(store.listBlueprintTarget(stackName)).toEqual([
+      expect.objectContaining({ id: key.id, recipient: key.recipient, pin: PIN_A, rotatedAt: null }),
+    ]);
+    expect(store.blueprintTargetIdentityMap(stackName, PIN_A).identities.has(key.recipient)).toBe(true);
+    expect(store.getIdentityMap('direct-app-1', stackName).size).toBe(0);
   });
 
   it('keeps a Direct key out of the Blueprint scope', async () => {

@@ -394,6 +394,21 @@ function defaultNodeName(nodeId: number): string {
   return `node ${nodeId}`;
 }
 
+/**
+ * A generation-level env-file problem in one sentence with its remedy. The
+ * same for every node, so preflight and dispatch say it the same way.
+ */
+export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large' | 'invalid_path', file: string): string {
+  switch (kind) {
+    case 'input_missing':
+      return `The generation declares "${file}" but does not hold it, so the rollout cannot deliver it. Commit it to the repository, or mark the env_file entry required: false, then retry.`;
+    case 'input_too_large':
+      return `"${file}" is larger than a rollout carries (64 KiB per file, 128 KiB in all). Make it smaller in the repository, then retry.`;
+    case 'invalid_path':
+      return `"${file}" is not a regular file inside the stack directory, so the rollout cannot deliver it. Make it a regular file inside the stack directory in the repository, then retry.`;
+  }
+}
+
 function envInputBlockReason(body: PreflightEvidenceBody, nodeName: (nodeId: number) => string): string | null {
   const hit = body.secretTargets.find((t) => t.readiness !== 'ready');
   if (!hit) return null;
@@ -401,11 +416,9 @@ function envInputBlockReason(body: PreflightEvidenceBody, nodeName: (nodeId: num
   const file = hit.inputs[0]?.path ?? '.env';
   switch (hit.readiness) {
     case 'input_missing':
-      return `The generation declares "${file}" but does not hold it, so the rollout cannot deliver it.`;
     case 'input_too_large':
-      return `"${file}" is larger than a rollout carries (64 KiB per file, 128 KiB in all).`;
     case 'invalid_path':
-      return `"${file}" is not a regular file inside the stack directory, so the rollout cannot deliver it.`;
+      return envInputProblemSentence(hit.readiness, file);
     case 'encryption_unsupported':
       return `"${file}" is encrypted with a SOPS backend Sencho cannot decrypt. Encrypt it with age recipients, then retry.`;
     case 'identity_missing':
@@ -413,7 +426,7 @@ function envInputBlockReason(body: PreflightEvidenceBody, nodeName: (nodeId: num
     case 'identity_not_on_target':
       return `${name} holds no key that opens "${file}" (recipients ${hit.missingRecipients.join(', ')}). Create a key on ${name}, add its recipient to .sops.yaml, re-encrypt, then retry.`;
     case 'transport_not_confidential':
-      return `${name} is reached over plain HTTP, so "${file}" is not sent. Connect it over HTTPS or a Pilot tunnel, or mark the node as on a trusted network, then retry.`;
+      return `${name} is reached over plain HTTP, so "${file}" is not sent. Connect it over HTTPS or a Pilot tunnel that connects over HTTPS, or mark the node as on a trusted network, then retry.`;
     case 'capability_unsupported':
       return `${name} runs a Sencho version that cannot receive environment files from a Blueprint rollout. Upgrade it, then retry.`;
     case 'unreachable':

@@ -14,6 +14,7 @@ import {
     filesLosingDecryption,
     getBlueprintEnvDelivery,
     importBlueprintKey,
+    pinBlueprintKeyHere,
     removeBlueprintKey,
     type BlueprintEnvDelivery,
     type EnvInputReadiness,
@@ -66,6 +67,8 @@ export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reload
     const [importing, setImporting] = useState(false);
     const [removeTarget, setRemoveTarget] = useState<{ node: NodeEnvDelivery; key: NodeKey } | null>(null);
     const [removing, setRemoving] = useState(false);
+    const [pinTarget, setPinTarget] = useState<{ node: NodeEnvDelivery; key: NodeKey } | null>(null);
+    const [pinning, setPinning] = useState(false);
     const { showBusy } = useVisualBusy(loading && delivery === null);
     const onLoadedRef = useRef(onLoaded);
     useEffect(() => { onLoadedRef.current = onLoaded; }, [onLoaded]);
@@ -129,6 +132,21 @@ export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reload
             toast.error(err instanceof Error ? err.message : 'Failed to remove the key');
         } finally {
             setRemoving(false);
+        }
+    }
+
+    async function confirmPin() {
+        if (!pinTarget) return;
+        setPinning(true);
+        try {
+            await pinBlueprintKeyHere(blueprintId, pinTarget.node.nodeId, pinTarget.key.id);
+            toast.success(`Key on ${pinTarget.node.nodeName} now opens this Blueprint's files`);
+            setPinTarget(null);
+            await load();
+        } catch (err) {
+            toast.error(err instanceof Error ? err.message : 'Failed to move the key');
+        } finally {
+            setPinning(false);
         }
     }
 
@@ -200,6 +218,17 @@ export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reload
                                     <Button type="button" size="sm" variant="ghost" aria-label="Copy recipient" onClick={() => void copy(key.recipient)}>
                                         <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
                                     </Button>
+                                    {canEdit && key.pin === 'other' && (
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="ghost"
+                                            className="max-md:hidden"
+                                            onClick={() => setPinTarget({ node, key })}
+                                        >
+                                            Use for this Blueprint
+                                        </Button>
+                                    )}
                                     {canEdit && key.pin !== 'other' && (
                                         <Button
                                             type="button"
@@ -270,7 +299,7 @@ export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reload
                             disabled={importing}
                         />
                         <p className="text-xs text-stat-subtitle">
-                            The key is sent to the node, so Sencho refuses unless the node is reached over HTTPS or a Pilot tunnel. Creating a key on the node sends nothing secret.
+                            The key is sent to the node, so Sencho refuses unless the node is reached over HTTPS or a Pilot tunnel that connects over HTTPS. Creating a key on the node sends nothing secret.
                         </p>
                     </div>
                 </ModalBody>
@@ -299,6 +328,21 @@ export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reload
             >
                 <p className="text-sm text-stat-subtitle">
                     {removeTarget && removeKeyConsequence(delivery, removeTarget.node, removeTarget.key)}
+                </p>
+            </ConfirmModal>
+
+            <ConfirmModal
+                open={pinTarget !== null}
+                onOpenChange={(open) => { if (!open) setPinTarget(null); }}
+                kicker={`BLUEPRINT KEY · ${pinTarget?.node.nodeName ?? ''}`}
+                title="Use key for this Blueprint"
+                confirmLabel="Use key here"
+                busyConfirmLabel="Moving..."
+                confirming={pinning}
+                onConfirm={() => confirmPin()}
+            >
+                <p className="text-sm text-stat-subtitle">
+                    {pinTarget && `${pinTarget.key.recipient} on ${pinTarget.node.nodeName} will open this Blueprint's files and stops opening files for the Blueprint it is pinned to now. The move is recorded in the audit log.`}
                 </p>
             </ConfirmModal>
         </>

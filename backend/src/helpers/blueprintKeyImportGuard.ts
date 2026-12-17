@@ -20,5 +20,5 @@ export function blueprintKeyImportRefusal(
 ): string | null {
   if (req.method !== 'POST' || !KEY_IMPORT_PATH.test(req.path)) return null;
   if (isResolvedTargetConfidential(nodeId, target)) return null;
-  return 'Importing a key to this node needs HTTPS or a confidential Pilot tunnel, because the key would cross the connection unencrypted. Create the key on the node instead, or connect the node over HTTPS.';
+  return 'Importing a key to this node needs HTTPS or a Pilot tunnel that connects over HTTPS, because the key would cross the connection unencrypted. Create the key on the node instead, or connect the node over HTTPS.';
 }

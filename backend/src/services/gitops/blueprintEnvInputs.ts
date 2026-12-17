@@ -3,9 +3,8 @@
  *
  * The accepted generation's applied directory on the hub holds everything the
  * source materialized: the compose file, the synced stack-root `.env`, every
- * env file the compose names, and any other managed file. A rollout used to
- * read only `compose.yaml` from it, so a target's services started on compose
- * defaults. This module reads the environment inputs as a bundle, with the path
+ * env file the compose names, and any other managed file. This module reads the
+ * environment inputs as a bundle, with the path
  * and size rules both ends of the hub-to-node hop apply, so a declared input is
  * either delivered or named as the reason the rollout is refused.
  *
@@ -27,15 +26,19 @@ import type { GitOpsApplicationRow, GitOpsGenerationRow } from './types';
 import { stackManagedRoot } from './directApplication';
 import { CANDIDATE_COMPLETE_MARKER } from '../GitProjectManifestService';
 import type { FileSystemService } from '../FileSystemService';
-import { NO_ENV_INPUTS, type KeptEnvFile } from './envInputEvidence';
+import { NO_ENV_INPUTS, isKeptEnvReason, type KeptEnvFile, type KeptEnvReason } from './envInputEvidence';
+import { envInputProblemSentence } from './preflight';
 
 export const ENV_INPUTS_CONTRACT_VERSION = 1;
 /** Largest single environment file a rollout carries. */
 export const ENV_INPUT_FILE_CAP_BYTES = 64 * 1024;
 /** Largest combined size of the environment files one apply carries. */
 export const ENV_INPUT_TOTAL_CAP_BYTES = 128 * 1024;
-/** Bound on the applied directory walk; a generation is a project, not a tree of data. */
-const APPLIED_WALK_MAX_ENTRIES = 2000;
+/**
+ * How many undelivered files the preview names. The list is evidence, never a
+ * gate, so a large tree truncates it instead of failing the read.
+ */
+export const OTHER_INPUTS_LIST_LIMIT = 200;
 
 const COMPOSE_FILENAME = 'compose.yaml';
 const RESERVED_PATHS = new Set([COMPOSE_FILENAME, BLUEPRINT_MARKER_FILENAME]);
@@ -66,6 +69,8 @@ export interface DeliveryBundle {
   envInputs: DeliveryEnvInput[];
   /** Materialized files that are not environment inputs, stack-relative. */
   otherInputs: string[];
+  /** True when there were more such files than the list names. */
+  otherInputsTruncated: boolean;
   problems: BundleProblem[];
 }
 
@@ -98,6 +103,18 @@ export function envInputRecords(inputs: readonly Pick<DeliveryEnvInput, 'path' |
   return inputs.map((input) => ({ path: input.path, sha256: input.sha256 }));
 }
 
+/**
+ * The accepted generation has not been materialized on the hub yet. Distinct
+ * from a read that failed: the first is waited out (dispatch blocks until it
+ * exists), the second refuses the rollout.
+ */
+export class MaterializationMissingError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'MaterializationMissingError';
+  }
+}
+
 /** The applied directory of a generation, validated against the managed root. */
 export function appliedDirFor(app: GitOpsApplicationRow, genRow: GitOpsGenerationRow): string {
   const stackName = app.configured_source_stack_name;
@@ -105,7 +122,7 @@ export function appliedDirFor(app: GitOpsApplicationRow, genRow: GitOpsGeneratio
     throw new Error('Bound application has no retained source stack identity');
   }
   if (!genRow.applied_dir || genRow.applied_dir.trim() === '') {
-    throw new Error('accepted generation has no applied materialization directory');
+    throw new MaterializationMissingError('accepted generation has no applied materialization directory');
   }
   const managedRoot = stackManagedRoot(stackName);
   const appliedAbs = path.resolve(managedRoot, genRow.applied_dir);
@@ -149,24 +166,29 @@ function declaredEnvFiles(composeContent: string): Array<{ rawPath: string; requ
   return [...byPath].map(([rawPath, required]) => ({ rawPath, required }));
 }
 
-async function walkFiles(root: string): Promise<string[]> {
+/** The files under `root` other than `excluded`, at most `limit` of them. */
+async function listOtherFiles(
+  root: string,
+  excluded: ReadonlySet<string>,
+  limit: number,
+): Promise<{ files: string[]; truncated: boolean }> {
   const out: string[] = [];
   const pending: string[] = [''];
-  let seen = 0;
   while (pending.length > 0) {
     const rel = pending.pop() as string;
     const entries = await fsPromises.readdir(path.join(root, rel), { withFileTypes: true });
     for (const entry of entries) {
-      seen += 1;
-      if (seen > APPLIED_WALK_MAX_ENTRIES) {
-        throw new Error('applied materialization holds more files than a rollout can describe');
-      }
       const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`;
-      if (entry.isDirectory()) pending.push(childRel);
-      else out.push(childRel);
+      if (entry.isDirectory()) {
+        pending.push(childRel);
+        continue;
+      }
+      if (excluded.has(childRel)) continue;
+      if (out.length >= limit) return { files: out.sort(), truncated: true };
+      out.push(childRel);
     }
   }
-  return out.sort();
+  return { files: out.sort(), truncated: false };
 }
 
 /**
@@ -186,7 +208,7 @@ export async function readAppliedDeliveryBundle(
     composeContent = await fsPromises.readFile(path.join(appliedAbs, COMPOSE_FILENAME), 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error('accepted generation materialization is missing compose.yaml', { cause: err });
+      throw new MaterializationMissingError('accepted generation materialization is missing compose.yaml', { cause: err });
     }
     throw err;
   }
@@ -197,7 +219,9 @@ export async function readAppliedDeliveryBundle(
   const addDeclared = (raw: string, required: boolean): void => {
     const rel = normalizeEnvInputPath(raw);
     if (rel === null) {
-      problems.push({ path: raw, kind: 'invalid_path' });
+      // An optional file outside the stack is the node's own: Compose reads it
+      // there when it exists, and the rollout neither delivers nor needs it.
+      if (required) problems.push({ path: raw, kind: 'invalid_path' });
       return;
     }
     declared.set(rel, (declared.get(rel) ?? false) || required);
@@ -254,9 +278,9 @@ export async function readAppliedDeliveryBundle(
     CANDIDATE_COMPLETE_MARKER,
     ...declared.keys(),
   ]);
-  const otherInputs = (await walkFiles(appliedAbs)).filter((rel) => !excluded.has(rel));
+  const other = await listOtherFiles(appliedAbs, excluded, OTHER_INPUTS_LIST_LIMIT);
 
-  return { composeContent, envInputs, otherInputs, problems };
+  return { composeContent, envInputs, otherInputs: other.files, otherInputsTruncated: other.truncated, problems };
 }
 
 function normalizeComposePath(file: string): string {
@@ -314,14 +338,12 @@ export function parseEnvInputsBody(
   return { ok: true, files };
 }
 
-export type KeptEnvInputReason = 'modified' | 'not_regular' | 'invalid_path';
-
 /** What one apply did with the environment files, as the node reports it to the hub. */
 export interface EnvInputsEcho {
   contractVersion: typeof ENV_INPUTS_CONTRACT_VERSION;
   written: EnvInputRecord[];
   removed: string[];
-  kept: Array<{ path: string; reason: KeptEnvInputReason }>;
+  kept: Array<{ path: string; reason: KeptEnvReason }>;
 }
 
 /** A node that cannot decrypt was sent SOPS ciphertext; nothing was written. */
@@ -372,20 +394,40 @@ export function assertMarkerRecordsEnvInputs(
   }
 }
 
+type EnvFileSystem = Pick<
+  FileSystemService,
+  'writeStackFile' | 'removeDeliveredStackFile' | 'readRegularStackFile' | 'removeRegularStackFile'
+>;
+
 /**
  * Write the delivered environment files owner-only and remove the ones the
  * previous apply delivered that this one does not. A removal candidate is
  * deleted only while it is still the regular file that was delivered; an
  * edited file, a link, or a path that no longer resolves inside the stack is
  * kept and reported.
+ *
+ * Every path it touches is read first, and `undo` puts each one back, so an
+ * apply that fails after this point leaves the environment files as they were.
  */
 export async function writeDeliveredEnvInputs(
-  fs: Pick<FileSystemService, 'writeStackFile' | 'removeDeliveredStackFile'>,
+  fs: EnvFileSystem,
   stackName: string,
   files: readonly ParsedEnvInputFile[],
   previousMarker: { envInputs?: EnvInputRecord[] } | null,
-): Promise<EnvInputsEcho> {
+): Promise<{ echo: EnvInputsEcho; undo: () => Promise<void> }> {
+  const before = new Map<string, Buffer | null>();
+  const remember = async (rel: string): Promise<void> => {
+    if (!before.has(rel)) before.set(rel, await fs.readRegularStackFile(stackName, rel));
+  };
+  const undo = async (): Promise<void> => {
+    for (const [rel, bytes] of before) {
+      if (bytes === null) await fs.removeRegularStackFile(stackName, rel);
+      else await fs.writeStackFile(stackName, rel, bytes, { mode: 0o600 });
+    }
+  };
+
   for (const file of files) {
+    await remember(file.path);
     await fs.writeStackFile(stackName, file.path, file.content, { mode: 0o600 });
   }
   const delivered = new Set(files.map((file) => file.path));
@@ -399,10 +441,12 @@ export async function writeDeliveredEnvInputs(
     }
     let outcome: Awaited<ReturnType<FileSystemService['removeDeliveredStackFile']>>;
     try {
+      await remember(prior.path);
       outcome = await fs.removeDeliveredStackFile(stackName, prior.path, prior.sha256);
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       if (code !== 'INVALID_PATH' && code !== 'SYMLINK_ESCAPE') throw err;
+      before.delete(prior.path);
       kept.push({ path: prior.path, reason: 'invalid_path' });
       continue;
     }
@@ -410,11 +454,35 @@ export async function writeDeliveredEnvInputs(
     else if (outcome === 'modified' || outcome === 'not_regular') kept.push({ path: prior.path, reason: outcome });
   }
   return {
-    contractVersion: ENV_INPUTS_CONTRACT_VERSION,
-    written: files.map((file) => ({ path: file.path, sha256: file.sha256 })),
-    removed,
-    kept,
+    echo: {
+      contractVersion: ENV_INPUTS_CONTRACT_VERSION,
+      written: files.map((file) => ({ path: file.path, sha256: file.sha256 })),
+      removed,
+      kept,
+    },
+    undo,
   };
+}
+
+/**
+ * The environment-file list the marker this apply writes must carry. It is the
+ * removal authority for the next apply:
+ * - an apply that carries the contract records what it wrote, plus every file
+ *   it kept because it was edited, so that file stays reported until it is
+ *   gone or Git declares it again;
+ * - an apply without the contract (a drift repair, an older hub) keeps the
+ *   previous list, so it never forgets what was delivered.
+ */
+export function markerEnvInputsAfterApply(
+  echo: EnvInputsEcho | undefined,
+  previousMarker: { envInputs?: EnvInputRecord[] } | null,
+): EnvInputRecord[] | undefined {
+  if (!echo) return previousMarker?.envInputs;
+  const keptPaths = new Set(
+    echo.kept.filter((entry) => entry.reason !== 'invalid_path').map((entry) => entry.path),
+  );
+  const keptRecords = (previousMarker?.envInputs ?? []).filter((record) => keptPaths.has(record.path));
+  return [...echo.written, ...keptRecords];
 }
 
 /** What a confirmed apply delivered, in the form the ack records. */
@@ -436,13 +504,13 @@ export function envDeliveryFrom(sent: readonly DeliveryEnvInput[], echo: EnvInpu
   return { digest: envInputsDigest(envInputRecords(sent)), kept: echo?.kept ?? [] };
 }
 
-const KEPT_REASONS: ReadonlySet<string> = new Set(['modified', 'not_regular', 'invalid_path']);
-
 /**
  * The node's echo must name exactly the files that were sent. A node that
  * answers without an echo either ignored the field or is an older build; with
  * files to deliver that is a failed apply, not a quiet success. With nothing to
- * deliver there is nothing an older node could have dropped.
+ * deliver, a missing echo dropped nothing, so the apply stands; such a node
+ * also removes no file an earlier rollout delivered, which the next apply on a
+ * current build does.
  */
 export function verifyEnvInputsEcho(
   nodeName: string,
@@ -479,8 +547,8 @@ function parseEnvInputsEcho(raw: unknown): EnvInputsEcho | null {
   const kept: EnvInputsEcho['kept'] = [];
   for (const entry of obj.kept) {
     const e = entry as Record<string, unknown> | null;
-    if (!e || typeof e.path !== 'string' || typeof e.reason !== 'string' || !KEPT_REASONS.has(e.reason)) return null;
-    kept.push({ path: e.path, reason: e.reason as KeptEnvInputReason });
+    if (!e || typeof e.path !== 'string' || !isKeptEnvReason(e.reason)) return null;
+    kept.push({ path: e.path, reason: e.reason });
   }
   return { contractVersion: ENV_INPUTS_CONTRACT_VERSION, written, removed, kept };
 }
@@ -505,14 +573,7 @@ export function recordDeclaredEnvInputs(
 export function bundleProblemReason(problems: readonly BundleProblem[]): string {
   const first = problems[0];
   if (!first) return 'The environment files of this generation could not be read.';
-  switch (first.kind) {
-    case 'input_missing':
-      return `The generation declares "${first.path}" but does not hold it, so the rollout cannot deliver it.`;
-    case 'input_too_large':
-      return `"${first.path}" is larger than a rollout carries (64 KiB per file, 128 KiB in all).`;
-    case 'invalid_path':
-      return `"${first.path}" is not a regular file inside the stack directory, so the rollout cannot deliver it.`;
-  }
+  return envInputProblemSentence(first.kind, first.path);
 }
 
 /** Whether the compose file reads this stack-relative env file: the root `.env`, or an `env_file`. */

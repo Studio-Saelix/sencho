@@ -23,10 +23,12 @@ const WRITE_ROUTES = [
   // FleetSyncService pushes; nodes.ts resets a replica's control anchor.
   ['POST', /^\/api\/fleet\/(?:sync\/[^/]+|role\/reanchor)$/],
   ['POST', /^\/api\/blueprints\/(?:apply-local|withdraw-local)$/],
-  // A Blueprint's own key creation and its preflight key probe. The hub
-  // authorizes the person on its side first; the node sees the hub's service.
+  // A Blueprint's key create, import, delete and re-pin, and its preflight key
+  // probe. The hub authorizes the person on its side first; the node sees the
+  // hub's service.
   ['POST', /^\/api\/stacks\/[^/]+\/blueprint-target-keys(?:\/import)?$/],
   ['DELETE', /^\/api\/stacks\/[^/]+\/blueprint-target-keys\/[^/]+$/],
+  ['POST', /^\/api\/stacks\/[^/]+\/blueprint-target-keys\/[^/]+\/pin$/],
   ['POST', /^\/api\/blueprints\/sops-readiness$/],
   ['POST', /^\/api\/(?:auto-update\/execute-checked|image-updates\/(?:inspect-facts|refresh)|registry-delivery\/discover)$/],
   ['GET', /^\/api\/sealed-secrets(?:\/[^/]+){0,2}$/],

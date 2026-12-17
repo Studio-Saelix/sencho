@@ -53,6 +53,7 @@ import {
     deleteBlueprintTargetKey,
     describeBlueprintEnvDelivery,
     importBlueprintTargetKey,
+    repinBlueprintTargetKey,
 } from '../services/gitops/blueprintEnvDelivery';
 import { SopsIdentityStore } from '../services/gitops/sops/identityStore';
 import { GitOpsStore } from '../services/gitops/store';
@@ -1224,6 +1225,7 @@ function respondKeyActionFailure(res: Response, error: unknown, context: string)
 }
 
 blueprintsRouter.get('/:id/env-delivery', async (req: Request, res: Response): Promise<void> => {
+    if (!requirePermission(req, res, 'node:read')) return;
     const blueprint = loadBlueprintForKeys(req, res);
     if (!blueprint) return;
     try {
@@ -1268,6 +1270,21 @@ blueprintsRouter.post('/:id/target-keys/:nodeId/import', async (req: Request, re
         res.status(201).json(imported);
     } catch (error) {
         respondKeyActionFailure(res, error, 'import key');
+    }
+});
+
+// The audited re-pin: points a node key at this hub and this Blueprint, for an
+// operator who may edit the Blueprint's stack on that node.
+blueprintsRouter.post('/:id/target-keys/:nodeId/:keyId/pin', async (req: Request, res: Response): Promise<void> => {
+    const keyTarget = loadKeyActionTarget(req, res);
+    if (!keyTarget) return;
+    const { blueprint, nodeId } = keyTarget;
+    try {
+        const key = await repinBlueprintTargetKey(blueprint.id, nodeId, req.params.keyId as string);
+        res.locals.auditSummary = `Pinned a key on node ${nodeId} to Blueprint "${blueprint.name}"`;
+        res.json(key);
+    } catch (error) {
+        respondKeyActionFailure(res, error, 're-pin key');
     }
 });
 

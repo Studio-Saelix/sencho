@@ -1,6 +1,5 @@
 import path from 'path';
 import { envInputsDelivered, keptEnvFileMessage, parseKeptEnvFiles } from './envInputEvidence';
-import { nodeNameFromRecords } from './envInputReadiness';
 
 import {
   decodeArtifactEvidenceJson,
@@ -1609,7 +1608,7 @@ function derivePlacementAuthority(
   if (stored && isPreflightBlocked(stored)) {
     return {
       status: 'preflight_blocked',
-      reason: preflightBlockReason(stored, nodeNameFromRecords),
+      reason: preflightBlockReason(stored, (id) => DatabaseService.getInstance().getNode(id)?.name ?? `node ${id}`),
       binding,
     };
   }

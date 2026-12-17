@@ -11,6 +11,11 @@ export const NO_ENV_INPUTS = 'none';
  * Whether a target's acknowledged apply delivered what the generation declares.
  * A generation that declares nothing, or that no rollout has read yet, asks for
  * no evidence.
+ *
+ * Both digests are taken over the same records: path and sha256 of each file.
+ * The generation side also folds in an `undeliverable:<kind>` record for each
+ * problem, which no apply can echo, so a generation with a problem never
+ * counts as delivered on any target.
  */
 export function envInputsDelivered(
   generationDigest: string | null | undefined,
@@ -25,9 +30,16 @@ export function envInputsDelivered(
  * it was edited on the node. `readByCompose` is whether the deployed compose
  * still reads it: the stack-root `.env`, or a file an `env_file` names.
  */
+export const KEPT_ENV_REASONS = ['modified', 'not_regular', 'invalid_path'] as const;
+export type KeptEnvReason = (typeof KEPT_ENV_REASONS)[number];
+
+export function isKeptEnvReason(value: unknown): value is KeptEnvReason {
+  return typeof value === 'string' && (KEPT_ENV_REASONS as readonly string[]).includes(value);
+}
+
 export interface KeptEnvFile {
   path: string;
-  reason: 'modified' | 'not_regular' | 'invalid_path';
+  reason: KeptEnvReason;
   readByCompose: boolean;
 }
 
@@ -44,7 +56,7 @@ export function parseKeptEnvFiles(raw: string | null | undefined): KeptEnvFile[]
   for (const entry of parsed) {
     const e = entry as Record<string, unknown> | null;
     if (!e || typeof e.path !== 'string' || typeof e.readByCompose !== 'boolean') continue;
-    if (e.reason !== 'modified' && e.reason !== 'not_regular' && e.reason !== 'invalid_path') continue;
+    if (!isKeptEnvReason(e.reason)) continue;
     out.push({ path: e.path, reason: e.reason, readByCompose: e.readByCompose });
   }
   return out;

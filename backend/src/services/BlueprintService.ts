@@ -71,6 +71,7 @@ import {
     envInputRecords,
     toParsedEnvInputs,
     verifyEnvInputsEcho,
+    markerEnvInputsAfterApply,
     writeDeliveredEnvInputs,
     type DeliveryEnvInput,
     type EnvDelivery,
@@ -201,6 +202,14 @@ function diagnosticLog(message: string, fields: Record<string, string | number |
 }
 
 export type { BlueprintMarker };
+
+/** The marker the hub sent, with the environment-file list this node records as its removal authority. */
+function markerWithEnvInputs(markerContent: string, envInputs: BlueprintMarker['envInputs']): string {
+    const marker = parseBlueprintMarker(markerContent);
+    if (!marker) return markerContent;
+    const { envInputs: _sent, ...rest } = marker;
+    return JSON.stringify(envInputs && envInputs.length > 0 ? { ...rest, envInputs } : rest, null, 2);
+}
 
 export class BlueprintNameConflictError extends Error {
     readonly code = 'name_conflict' as const;
@@ -693,7 +702,7 @@ export class BlueprintService {
         });
         if (transport === null) {
             throw new Error(
-                `Remote node "${node.name}" is reached over plain HTTP, so its environment files were not sent. Connect it over HTTPS or a Pilot tunnel, or mark the node as on a trusted network, then retry.`,
+                `Remote node "${node.name}" is reached over plain HTTP, so its environment files were not sent. Connect it over HTTPS or a Pilot tunnel that connects over HTTPS, or mark the node as on a trusted network, then retry.`,
             );
         }
     }
@@ -1744,6 +1753,7 @@ export class BlueprintService {
             async () => {
                 let createdStack = false;
                 let previousMarker: BlueprintMarker | null = null;
+                let undoEnvInputs: (() => Promise<void>) | null = null;
                 if (await this.stackDirExists(nodeId, stackName)) {
                     const existing = await this.readLocalMarkerFromDisk(nodeId, stackName);
                     if (existing.kind === 'failed') {
@@ -1813,7 +1823,9 @@ export class BlueprintService {
                     // Before anything renders the project: the model and the
                     // deploy must both read the environment this apply delivers.
                     if (options.envInputs) {
-                        envEcho = await writeDeliveredEnvInputs(fs, stackName, options.envInputs, previousMarker);
+                        const delivery = await writeDeliveredEnvInputs(fs, stackName, options.envInputs, previousMarker);
+                        envEcho = delivery.echo;
+                        undoEnvInputs = delivery.undo;
                     }
                     if (options.digestPins) {
                         const model = await buildEffectiveServiceModel(nodeId, stackName);
@@ -1867,27 +1879,49 @@ export class BlueprintService {
                             ),
                         );
                     } finally {
-                        if (overlay) await destroyGitOpsOverlay(overlay.binding);
+                        // A cleanup failure must not replace the deploy's own
+                        // outcome; the startup sweep removes what is left.
+                        if (overlay) {
+                            try {
+                                await destroyGitOpsOverlay(overlay.binding);
+                            } catch (cleanupErr) {
+                                console.error(
+                                    '[BlueprintService] Could not remove the decrypt overlay for "%s": %s',
+                                    sanitizeForLog(stackName),
+                                    sanitizeForLog(BlueprintService.formatError(cleanupErr)),
+                                );
+                            }
+                        }
                     }
                     if (overlay) {
                         // Pinned only after the keys proved they open this
                         // Blueprint's files, so a key is never claimed by a
-                        // deploy that failed.
-                        if (options.targetDecrypt && overlay.unpinnedIds.length > 0) {
-                            SopsIdentityStore.getInstance().pinBlueprintTargets(stackName, overlay.unpinnedIds, {
-                                hubInstanceId: options.targetDecrypt.hubInstanceId,
-                                blueprintId: options.targetDecrypt.blueprintId,
+                        // deploy that failed. The deploy has succeeded by now,
+                        // so bookkeeping that fails is logged, not turned into
+                        // a failed apply that would compensate a healthy stack.
+                        try {
+                            if (options.targetDecrypt && overlay.unpinnedIds.length > 0) {
+                                SopsIdentityStore.getInstance().pinBlueprintTargets(stackName, overlay.unpinnedIds, {
+                                    hubInstanceId: options.targetDecrypt.hubInstanceId,
+                                    blueprintId: options.targetDecrypt.blueprintId,
+                                });
+                            }
+                            recordBlueprintDecryptAudit({
+                                nodeId,
+                                stackName,
+                                blueprintId: expected.blueprintId,
+                                generationId: expected.generationId ?? null,
+                                paths: overlay.paths,
+                                recipients: overlay.recipients,
+                                action: 'apply',
                             });
+                        } catch (bookkeepingErr) {
+                            console.error(
+                                '[BlueprintService] Could not record the key pin or decrypt audit for "%s": %s',
+                                sanitizeForLog(stackName),
+                                sanitizeForLog(BlueprintService.formatError(bookkeepingErr)),
+                            );
                         }
-                        recordBlueprintDecryptAudit({
-                            nodeId,
-                            stackName,
-                            blueprintId: expected.blueprintId,
-                            generationId: expected.generationId ?? null,
-                            paths: overlay.paths,
-                            recipients: overlay.recipients,
-                            action: 'apply',
-                        });
                     }
                     if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
@@ -1898,7 +1932,11 @@ export class BlueprintService {
                             );
                         }
                     }
-                    await fs.writeStackFile(stackName, BLUEPRINT_MARKER_FILENAME, markerContent);
+                    await fs.writeStackFile(
+                        stackName,
+                        BLUEPRINT_MARKER_FILENAME,
+                        markerWithEnvInputs(markerContent, markerEnvInputsAfterApply(envEcho, previousMarker)),
+                    );
                 } catch (err) {
                     // A failed apply attempts to restore the project and the
                     // runtime the recovery point captured, so the node is not
@@ -1915,6 +1953,12 @@ export class BlueprintService {
                                 recoveryId,
                                 (overridePath, invocation, overlay) => ComposeService.getInstance(nodeId)
                                     .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay),
+                                undefined,
+                                // A node restores encrypted files with the same
+                                // pinned keys the apply used.
+                                options.targetDecrypt
+                                    ? { blueprintKeyPin: { hubInstanceId: options.targetDecrypt.hubInstanceId, blueprintId: options.targetDecrypt.blueprintId } }
+                                    : undefined,
                             );
                             if (!recovered) {
                                 console.warn(
@@ -1959,6 +2003,21 @@ export class BlueprintService {
                                 sanitizeForLog(stackName),
                                 sanitizeForLog(BlueprintService.formatError(restoreErr)),
                             );
+                        }
+                        // The recovery point, when there is one, restored the
+                        // environment files with the project. Without one, put
+                        // back each file this apply wrote or removed, so the
+                        // previous marker still describes what is on disk.
+                        if (recoveryId === null && undoEnvInputs) {
+                            try {
+                                await undoEnvInputs();
+                            } catch (undoErr) {
+                                console.error(
+                                    '[BlueprintService] Failed to restore environment files for "%s" after apply error: %s',
+                                    sanitizeForLog(stackName),
+                                    sanitizeForLog(BlueprintService.formatError(undoErr)),
+                                );
+                            }
                         }
                     }
                     throw err;

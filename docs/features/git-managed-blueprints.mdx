@@ -131,7 +131,9 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | A file the compose requires is not in the repository | Commit the file, or mark it `required: false` in the compose |
 | A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
 | The node runs a Sencho version that cannot receive environment files | Upgrade the node |
-| The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel, or mark it as on a trusted network |
+| The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |
+| A file the compose requires is a link, a directory, or outside the stack directory | Make it a regular file inside the stack directory in the repository |
+| A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
 | A file is encrypted and no key on the node opens it | Create a key on the node and add its recipient to the file (see below) |
 
 Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists each one per node as "not delivered by the rollout and must exist on the node".
@@ -141,7 +143,7 @@ Other files the repository holds, such as configs mounted from the project, are 
 A SOPS-encrypted environment file is decrypted on the node that runs it, with an age key that node holds, only in a short-lived overlay while Compose starts the services. Ciphertext is what travels and what stays on disk; keys never leave the node they are on.
 
 - **This node** (the one that holds the Git source) decrypts with the keys in the source's [Repository secrets](/features/git-secrets).
-- **Every other node** holds its own keys for this Blueprint. **Create key on** a node in the Environment files section, then add the recipient it shows to the file. A key is tied to this Blueprint and this Sencho instance, so it never opens files for another Blueprint or another instance, even one with the same stack name.
+- **Every other node** holds its own keys for this Blueprint. **Create key on** a node in the Environment files section, then add the recipient it shows to the file. A key is tied to this Blueprint and to the Sencho instance that created it or first used it, so it never opens files for another Blueprint, even one with the same stack name. A key pinned elsewhere shows **Use for this Blueprint**, which moves it here after a confirmation and is recorded in the audit log; it then stops opening the other Blueprint's files.
 
 To deliver one file to several nodes, encrypt it to every node's recipient:
 
@@ -162,17 +164,17 @@ To deliver one file to several nodes, encrypt it to every node's recipient:
 
 To add a node, repeat the steps for its recipient. To retire a node, remove its recipient, run `sops updatekeys`, and remove the key on that node. Removing a recipient does not revoke values the node already decrypted. If a key is stolen, rotate the secret values themselves, not only the recipients.
 
-**Import key** sends an existing age key to the node. Sencho sends it only when the node is reached over HTTPS or a Pilot tunnel, whatever else is configured. Prefer **Create key**, which sends nothing secret.
+**Import key** sends an existing age key to the node. Sencho sends it only when the node is reached over HTTPS or a Pilot tunnel that connects over HTTPS, whatever else is configured. Prefer **Create key**, which sends nothing secret.
 
 A key stays on its node when the Blueprint is withdrawn from it. The withdrawal confirmation lists the keys left behind and offers to remove them, and the Environment files section lists such keys under **Left behind** with **Remove**.
 
 ### Trusted network
 
-A plaintext environment file reaches a node over plain HTTP only when an admin marks that node as on a trusted network, from the node's details in the Fleet view. Marking is confirmed first and every change is recorded in the audit log. While a file travels that way, the node's row in the Environment files section says "Sent unencrypted: node marked as trusted network". The mark never applies to a key import, and encrypted files need no mark.
+A plaintext environment file reaches a node over plain HTTP only when an admin marks that node as on a trusted network, from the node's details in the Fleet view. Marking is confirmed first, every change is recorded in the audit log, and the mark is cleared when the node's address or connection mode changes. While a file travels that way, the node's row in the Environment files section says "Sent unencrypted: node marked as trusted network". The mark never applies to a key import, and encrypted files need no mark.
 
 ### When a delivered file is edited on the node
 
-A later rollout replaces each file it delivers. A file an earlier rollout delivered and the generation no longer declares is removed, unless it was edited on the node since: an edited file is left in place and reported on the node's row. When Compose still reads that file (the stack-root `.env`, or a file a service names with `env_file`), the target is held short of exact convergence until you delete the file on the node or put it back in Git. Drift repair never deletes or rewrites it. An edit to a delivered file between rollouts takes effect only when the next rollout writes the file.
+A later rollout replaces each file it delivers. A file an earlier rollout delivered and the generation no longer declares is removed, unless it was edited on the node since: an edited file is left in place and reported on the node's row. When Compose still reads that file (the stack-root `.env`, or a file a service names with `env_file`), the target is held short of exact convergence. Delete the file on the node, or put it back in Git; the next rollout then clears the hold. Drift repair never deletes or rewrites it. An edit to a delivered file between rollouts takes effect only when the next rollout writes the file.
 
 A rollback restores the previous files from the node's recovery generation, which stores environment files encrypted with the node's instance key and readable only by its owner. An encrypted file is decrypted for the restore with the same keys a rollout uses, and a restore that finds ciphertext it cannot decrypt is refused before Compose starts.
 

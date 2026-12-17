@@ -1479,8 +1479,9 @@ export class StackUpdateRecoveryService {
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
+    recoveryOptions?: RecoveryDecryptOptions,
   ): Promise<boolean> {
-    const outcome = await this.compensateWithCandidateOutcome(generationId, composeUp, policyOptions);
+    const outcome = await this.compensateWithCandidateOutcome(generationId, composeUp, policyOptions, recoveryOptions);
     return outcome.rolledBack;
   }
 
