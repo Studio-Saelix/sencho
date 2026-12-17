@@ -38,10 +38,11 @@ import { safeRemoteFetch } from '../../utils/outboundTarget';
 import { NOT_APPLICABLE_REVISION, projectStackRevision, stackResourceSet, healthGateDisabled } from '../../helpers/gitopsResponse';
 import { filterRemoteIdentityPayload, rewriteIdentityPayload } from '../../proxy/gitopsIdentityProxy';
 import { projectApplication } from './derive';
+import { buildGitOpsReadBatch } from './readBatch';
 import { comparableObservationMatches } from './artifactIdentity';
 import { latestTransitionByApplication } from './history';
 import { classifySourceRow, satisfiesGitOpsRead } from './readAuth';
-import { GitOpsStore } from './store';
+import { GitOpsStore, runWithGitOpsReadBatch } from './store';
 import { attentionReasons, currentDrift, hasFailureReason } from './attention';
 import { FACET_EVIDENCE_SOURCE } from './types';
 import type {
@@ -807,33 +808,44 @@ export async function aggregateGitOpsPortfolio(req: Request, options: AggregateO
     localDirect.map(application => application.id),
   );
   const stackPresent = await stackResourceSet(req.nodeId);
-  for (const application of localDirect) {
-    const projection = projectApplication(application.id, healthGateDisabled());
-    const requirement = classifySourceRow({
-      stackName: application.stack_name,
-      gitopsRevision: projection,
-      stackResourcePresent: application.stack_name !== null && stackPresent.has(application.stack_name),
-    });
-    if (!satisfiesGitOpsRead(req, requirement)) continue;
-    rows.push(rowFromProjection({
-      id: `${localNodeId}:${application.id}`,
-      projection,
-      name: application.stack_name ?? application.configured_source_stack_name ?? 'unknown',
-      stackName: application.stack_name,
-      blueprintId: null,
-      nodeId: localNodeId,
-      nodeName: nodeNames.get(localNodeId) ?? null,
-      lastActivityAt: latestByApp.get(application.id) ?? null,
-      partialNodes: [],
-      nodeNames,
-    }));
-  }
+  // One preload for the whole loop: the projection's point reads (targets,
+  // intents, generations, Git sources, latest health runs) are answered from
+  // memory instead of costing a query per application and per target.
+  const gitSources = db.getGitSources();
+  runWithGitOpsReadBatch(buildGitOpsReadBatch(localDirect, gitSources), () => {
+    for (const application of localDirect) {
+      const projection = projectApplication(application.id, healthGateDisabled());
+      const requirement = classifySourceRow({
+        stackName: application.stack_name,
+        gitopsRevision: projection,
+        stackResourcePresent: application.stack_name !== null && stackPresent.has(application.stack_name),
+      });
+      if (!satisfiesGitOpsRead(req, requirement)) continue;
+      rows.push(rowFromProjection({
+        id: `${localNodeId}:${application.id}`,
+        projection,
+        name: application.stack_name ?? application.configured_source_stack_name ?? 'unknown',
+        stackName: application.stack_name,
+        blueprintId: null,
+        nodeId: localNodeId,
+        nodeName: nodeNames.get(localNodeId) ?? null,
+        lastActivityAt: latestByApp.get(application.id) ?? null,
+        partialNodes: [],
+        nodeNames,
+      }));
+    }
+  });
 
   // Hub-local Git sources with no application behind them (they predate the
   // revision model, or their application write failed). Remote nodes report
   // these through their `/git-sources` rows; the hub reports its own the same
   // way, so a stack's Git indicator never leads to a portfolio without it.
-  for (const source of db.getGitSources()) {
+  // A source whose stack a live Direct application above already owns is not
+  // legacy by definition, so it is skipped without projecting that application a
+  // second time.
+  const liveDirectStacks = new Set(localDirect.map(application => application.stack_name));
+  for (const source of gitSources) {
+    if (liveDirectStacks.has(source.stack_name)) continue;
     const projection = projectStackRevision(source.stack_name);
     if (projection !== NOT_APPLICABLE_REVISION) continue;
     const requirement = classifySourceRow({
@@ -940,30 +952,35 @@ export async function aggregateGitOpsPortfolio(req: Request, options: AggregateO
       db.getDb(),
       blueprintRows.map(application => application.id),
     );
-    for (const application of blueprintRows) {
-      if (application.blueprint_id === null) continue;
-      const projection = withSilentNodes(
-        projectApplication(application.id, healthGateDisabled()),
-        silent,
-      );
-      const blueprint = db.getBlueprint(application.blueprint_id);
-      rows.push(rowFromProjection({
-        id: `bp:${application.blueprint_id}`,
-        projection,
-        name: blueprint?.name ?? `blueprint #${application.blueprint_id}`,
-        stackName: null,
-        blueprintId: application.blueprint_id,
-        nodeId: null,
-        nodeName: null,
-        lastActivityAt: blueprintTransitions.get(application.id) ?? null,
-        // No partial node list: the overlay above already marked the silent
-        // targets unreachable, and the row derives its own unreachable set from
-        // the current targets. Deriving it twice here would be a second source
-        // of truth for a fact the row already owns.
-        partialNodes: [],
-        nodeNames,
-      }));
-    }
+    // The Git sources are read again here, not reused from above: the remote
+    // probe in between awaits, and this batch must describe the same moment the
+    // projections below read.
+    runWithGitOpsReadBatch(buildGitOpsReadBatch(blueprintRows, db.getGitSources()), () => {
+      for (const application of blueprintRows) {
+        if (application.blueprint_id === null) continue;
+        const projection = withSilentNodes(
+          projectApplication(application.id, healthGateDisabled()),
+          silent,
+        );
+        const blueprint = db.getBlueprint(application.blueprint_id);
+        rows.push(rowFromProjection({
+          id: `bp:${application.blueprint_id}`,
+          projection,
+          name: blueprint?.name ?? `blueprint #${application.blueprint_id}`,
+          stackName: null,
+          blueprintId: application.blueprint_id,
+          nodeId: null,
+          nodeName: null,
+          lastActivityAt: blueprintTransitions.get(application.id) ?? null,
+          // No partial node list: the overlay above already marked the silent
+          // targets unreachable, and the row derives its own unreachable set from
+          // the current targets. Deriving it twice here would be a second source
+          // of truth for a fact the row already owns.
+          partialNodes: [],
+          nodeNames,
+        }));
+      }
+    });
   }
 
   // Remote Direct applications, from the probe results already collected. Every

@@ -6350,6 +6350,32 @@ stmt.run('gitops_schema_version', '1');
         ).get(nodeId, stackName) as HealthGateRunRow | undefined;
     }
 
+    /**
+     * The most recent stack-scoped run for each (node, stack) pair, in one pass.
+     * A pair with no run is simply absent from the result.
+     */
+    public getLatestStackHealthGateRuns(pairs: Array<{ nodeId: number; stackName: string }>): HealthGateRunRow[] {
+        const found: HealthGateRunRow[] = [];
+        for (let i = 0; i < pairs.length; i += 400) {
+            const chunk = pairs.slice(i, i + 400);
+            const values = chunk.map(() => '(?, ?)').join(', ');
+            const rows = this.db.prepare(
+                `SELECT * FROM (
+                   SELECT *, ROW_NUMBER() OVER (
+                     PARTITION BY node_id, stack_name ORDER BY started_at DESC, id DESC
+                   ) AS run_rank
+                   FROM health_gate_runs
+                   WHERE target_scope = 'stack' AND (node_id, stack_name) IN (VALUES ${values})
+                 ) WHERE run_rank = 1`
+            ).all(...chunk.flatMap((pair) => [pair.nodeId, pair.stackName])) as Array<HealthGateRunRow & { run_rank?: number }>;
+            for (const row of rows) {
+                delete row.run_rank;
+                found.push(row);
+            }
+        }
+        return found;
+    }
+
     /** Finalize runs left observing by a previous process (startup sweep). */
     /**
      * Runs a previous process left observing.
