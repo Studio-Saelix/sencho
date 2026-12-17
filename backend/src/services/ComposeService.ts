@@ -862,7 +862,7 @@ export class ComposeService {
     if (!claim.safe) {
       throw new ComposeProjectClaimError(
         `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
-        + 'Nothing was started or replaced; give one stack its own Compose project name or stop the other stack, then try again.',
+        + `Nothing was started or replaced; ${claim.remedy ?? 'fix that'}, then try again.`,
       );
     }
   }
@@ -902,7 +902,7 @@ export class ComposeService {
       options,
     );
     if (!claim.safe) {
-      const nextStep = claim.remedy ?? 'give one stack its own Compose project name or stop the other stack';
+      const nextStep = claim.remedy ?? 'fix the cause';
       throw new ComposeProjectClaimError(
         `Sencho cannot ${action} "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
         + `Nothing was stopped; ${nextStep}, then try again.`,
@@ -4407,7 +4407,7 @@ export class ComposeService {
       if (!claim.safe) {
         const nextStep = claim.remedy ?? 'fix the cause';
         throw new ComposeProjectClaimError(
-          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; ${nextStep} and try again.`,
+          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; ${nextStep}, then try again.`,
         );
       }
       const snapshot = await this.materializeTeardownSnapshot(result.rendered);

@@ -1348,6 +1348,104 @@ describe('ComposeService - same-named Compose project', () => {
     },
   );
 
+  describe('refusal remedy matches the cause', () => {
+    const rename = 'rename the Compose project "shop" in one of the stacks (set a different "name:" in its compose file, or remove COMPOSE_PROJECT_NAME from its .env, which wins over "name:")';
+
+    it('tells an up refused for a name collision to rename the project', async () => {
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockUpProjectClaim.mockResolvedValue({
+        safe: false,
+        reason: 'the Compose project is claimed by more than one stack',
+        remedy: rename,
+      });
+
+      const error = await ComposeService.getInstance(1).deployStack('my-stack', undefined, true).then(() => null, (e: unknown) => e);
+
+      expect(error).toMatchObject({
+        code: 'project_claim_conflict',
+        message: `Sencho cannot run this operation on "my-stack" because the Compose project is claimed by more than one stack. Nothing was started or replaced; ${rename}, then try again.`,
+      });
+      expect((error as Error).message).not.toContain('stop the other stack');
+    });
+
+    it('tells an up refused for a removed folder to stop or remove the container', async () => {
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockUpProjectClaim.mockResolvedValue({
+        safe: false,
+        reason: 'the Compose project has a running container from a folder that no longer exists (old-shop)',
+        remedy: 'stop or remove that container',
+      });
+
+      await expect(ComposeService.getInstance(1).updateStack('my-stack', undefined, true)).rejects.toMatchObject({
+        code: 'project_claim_conflict',
+        message: 'Sencho cannot run this operation on "my-stack" because the Compose project has a running container from a folder that no longer exists (old-shop). Nothing was started or replaced; stop or remove that container, then try again.',
+      });
+    });
+
+    it('does not invent a remedy for an up refused for another cause', async () => {
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockUpProjectClaim.mockResolvedValue({ safe: false, reason: 'the containers on this node could not be listed' });
+
+      const error = await ComposeService.getInstance(1).deployStack('my-stack', undefined, true).then(() => null, (e: unknown) => e);
+
+      expect((error as Error).message).toContain('Nothing was started or replaced; fix that, then try again.');
+      expect((error as Error).message).not.toContain('stop the other stack');
+    });
+
+    it('tells a stack action refused for a name collision to rename the project', async () => {
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockTeardownProjectClaim.mockResolvedValueOnce({
+        safe: false,
+        reason: 'the Compose project belongs to another stack',
+        remedy: rename,
+      });
+
+      await expect(ComposeService.getInstance(1).runCommand('my-stack', 'stop')).rejects.toMatchObject({
+        code: 'project_claim_conflict',
+        message: `Sencho cannot stop "my-stack" because the Compose project belongs to another stack. Nothing was stopped; ${rename}, then try again.`,
+      });
+    });
+
+    it('tells a stack action refused for a one-off to remove it', async () => {
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockTeardownProjectClaim.mockResolvedValueOnce({
+        safe: false,
+        reason: 'the Compose project has a running one-off container (shop_web_run_1) started from another stack folder (other)',
+        remedy: 'remove that one-off container',
+      });
+
+      await expect(ComposeService.getInstance(1).runCommand('my-stack', 'restart')).rejects.toMatchObject({
+        message: 'Sencho cannot restart "my-stack" because the Compose project has a running one-off container (shop_web_run_1) started from another stack folder (other). Nothing was stopped; remove that one-off container, then try again.',
+      });
+    });
+
+    it('never falls back to advice about stopping the other stack', async () => {
+      mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+      mockTeardownProjectClaim.mockResolvedValueOnce({ safe: false, reason: 'the stack roster could not be read' });
+
+      const error = await ComposeService.getInstance(1).runCommand('my-stack', 'stop').then(() => null, (e: unknown) => e);
+
+      expect((error as Error).message).toContain('Nothing was stopped; fix the cause, then try again.');
+      expect((error as Error).message).not.toContain('stop the other stack');
+    });
+
+    it('tells a teardown refused for a name collision to rename the project', async () => {
+      setupAutoCloseSpawn();
+      mockTeardownProjectClaim.mockResolvedValueOnce({
+        safe: false,
+        reason: 'the Compose project is claimed by more than one stack',
+        remedy: rename,
+      });
+      const svc = ComposeService.getInstance(1);
+      stubRenderedVolumes(svc, ['my-stack_data']);
+
+      await expect(svc.downStack('my-stack')).rejects.toMatchObject({
+        code: 'project_claim_conflict',
+        message: `Sencho cannot take "my-stack" down because the Compose project is claimed by more than one stack. Nothing was stopped; ${rename}, then try again.`,
+      });
+    });
+  });
+
   it('refuses Take down before Compose runs when the project is claimed twice', async () => {
     setupAutoCloseSpawn();
     mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });

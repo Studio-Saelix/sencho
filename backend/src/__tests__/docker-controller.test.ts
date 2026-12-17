@@ -159,6 +159,12 @@ const mockDfSections = (sections: { volume?: object; container?: object }) => {
 
 // ── validateApiData ────────────────────────────────────────────────────
 
+// The remedy has to match the cause of the refusal: a name collision is fixed by
+// renaming the project, a container left by a removed folder by stopping it.
+const renameRemedy = (project: string) =>
+  `rename the Compose project "${project}" in one of the stacks (set a different "name:" in its compose file, or remove COMPOSE_PROJECT_NAME from its .env, which wins over "name:")`;
+const REMOVED_FOLDER_REMEDY = 'stop or remove that container';
+
 describe('DockerController - validateApiData', () => {
   it('throws when response is a string (HTML from wrong port)', async () => {
     mockDocker.listImages.mockResolvedValue('<html>Not Docker</html>');
@@ -5379,6 +5385,7 @@ describe('DockerController - teardown project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project is claimed by more than one stack',
+      remedy: renameRemedy('shop'),
     });
   });
 
@@ -5576,6 +5583,7 @@ describe('DockerController - teardown project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has containers in another stack folder (original)',
+      remedy: renameRemedy('shop'),
     });
   });
 
@@ -5639,7 +5647,7 @@ describe('DockerController - teardown project claim', () => {
       expect(result).toEqual({
         safe: false,
         reason: `the Compose project has a ${state} one-off container (shop_web_run_1a2b) started from another stack folder (original)`,
-        remedy: 'stop or remove that one-off container',
+        remedy: 'remove that one-off container',
       });
     },
   );
@@ -5676,7 +5684,7 @@ describe('DockerController - teardown project claim', () => {
       expect(result).toEqual({
         safe: false,
         reason: 'the Compose project has a one-off container (shop_web_run_1a2b) whose state could not be confirmed, started from another stack folder (original)',
-        remedy: 'stop or remove that one-off container',
+        remedy: 'remove that one-off container',
       });
     },
   );
@@ -5826,6 +5834,7 @@ describe('DockerController - teardown project claim', () => {
       expect(result).toEqual({
         safe: false,
         reason: `the Compose project has a container running from another folder (${folder})`,
+        remedy: renameRemedy('shop'),
       });
     }
   });
@@ -5856,6 +5865,7 @@ describe('DockerController - teardown project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a running container from a folder that no longer exists (original)',
+      remedy: REMOVED_FOLDER_REMEDY,
     });
   });
 
@@ -5918,6 +5928,7 @@ describe('DockerController - teardown project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a container running from another folder (/srv/project-dir)',
+      remedy: renameRemedy('shop'),
     });
   });
 
@@ -6097,6 +6108,7 @@ describe('DockerController - up project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a container started from another stack folder (copy)',
+      remedy: renameRemedy('shop'),
     });
   });
 
@@ -6116,6 +6128,7 @@ describe('DockerController - up project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a container running from another folder (/srv/hand-made-shop)',
+      remedy: renameRemedy('shop'),
     });
   });
 
@@ -6137,6 +6150,7 @@ describe('DockerController - up project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a running container from a folder that no longer exists (hand-made-shop)',
+      remedy: REMOVED_FOLDER_REMEDY,
     });
   });
 
@@ -6186,6 +6200,7 @@ describe('DockerController - up project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project is claimed by more than one stack',
+      remedy: renameRemedy('shop'),
     });
   });
 });
