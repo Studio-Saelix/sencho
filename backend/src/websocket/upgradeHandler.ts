@@ -263,10 +263,11 @@ export function attachUpgrade(
           console.log('[Auth] WS session rejected:', resolved.reason, 'for:', decoded.username);
           return rejectWith(401, 'Unauthorized', 'unauthorized');
         }
+        const { user } = resolved;
         wsResolvedUser = {
-          username: resolved.user.username,
-          role: resolved.user.role as UserRole,
-          token_version: resolved.user.token_version,
+          username: user.username,
+          role: user.role as UserRole,
+          token_version: user.token_version,
         };
         // Signing out of this session destroys the socket, whichever handler
         // (local or a bridge to a remote node) ends up owning it. Keep this

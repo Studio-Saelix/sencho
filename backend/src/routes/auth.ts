@@ -216,12 +216,11 @@ authRouter.put('/password', authMiddleware, async (req: Request, res: Response):
  * challenge cookie. A stray or foreign Bearer therefore cannot shield the
  * cookie's session. An expired copy still names its session, so the signature
  * is checked with expiry ignored; that verification decides only which
- * session to end and never authenticates anything. Each signed-in session ended here leaves one audit
- * row; a pending challenge ends without one.
+ * session to end and never authenticates anything. Each signed-in session
+ * ended here leaves one audit row; a pending challenge ends without one.
  */
 function endPresentedSessions(req: Request): void {
-  const db = DatabaseService.getInstance();
-  const jwtSecret = db.getGlobalSettings().auth_jwt_secret;
+  const jwtSecret = DatabaseService.getInstance().getGlobalSettings().auth_jwt_secret;
   if (!jwtSecret) return;
   const authorization = req.headers.authorization;
   const bearerToken = authorization?.startsWith('Bearer ') ? authorization.slice(7) : undefined;
