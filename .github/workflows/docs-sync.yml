@@ -25,7 +25,7 @@ on:
         default: false
         type: boolean
 
-# Queue instead of cancel: two releases in a row must publish in order.
+# Never cancel a run that is mid-push; at most one newer run waits behind it.
 concurrency:
   group: docs-sync
   cancel-in-progress: false
@@ -54,14 +54,24 @@ jobs:
           ALLOW_UNTAGGED: ${{ inputs.allow_untagged_ref }}
         run: |
           set -euo pipefail
+          latest=$(gh release view --repo "$REPO" --json tagName --jq .tagName)
           if [ "$EVENT_NAME" = "release" ]; then
             ref="$RELEASE_TAG"
             is_tag=true
+            if [ "$ref" != "$latest" ]; then
+              echo "::notice::$ref is not the latest release ($latest); not overwriting the public docs with an older tree."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           elif [ -z "$INPUT_REF" ]; then
-            ref=$(gh release view --repo "$REPO" --json tagName --jq .tagName)
+            ref="$latest"
             is_tag=true
           else
             ref="$INPUT_REF"
+            if ! printf '%s' "$ref" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+              echo "::error::Invalid ref."
+              exit 1
+            fi
             if gh api "repos/$REPO/git/ref/tags/$ref" --silent 2>/dev/null; then
               is_tag=true
             else
@@ -76,16 +86,24 @@ jobs:
             echo "::error::'$ref' is not a release tag. Docs publish from a release tag. To publish a docs-only fix, rerun with allow_untagged_ref set to true and ref set to the merge commit SHA."
             exit 1
           fi
-          sha=$(gh api "repos/$REPO/commits/$ref" --jq .sha)
+          if [ "$is_tag" = "true" ]; then
+            sha=$(gh api "repos/$REPO/commits/refs/tags/$ref" --jq .sha)
+          else
+            sha=$(gh api "repos/$REPO/commits/$ref" --jq .sha)
+          fi
           echo "Resolved ref: $ref"
           echo "Resolved SHA: $sha"
           echo "Release tag:  $is_tag"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "skip=false"
+            echo "ref=$ref"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
 
       # Mint an installation token scoped to the mirror repository only. The
       # default GITHUB_TOKEN cannot push to Studio-Saelix/sencho-docs.
       - name: Generate GitHub App installation token
+        if: steps.resolve.outputs.skip != 'true'
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -96,12 +114,14 @@ jobs:
           permission-contents: write
 
       - name: Checkout Sencho repo
+        if: steps.resolve.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.resolve.outputs.sha }}
           path: sencho
 
       - name: Checkout sencho-docs repo
+        if: steps.resolve.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/sencho-docs
@@ -109,9 +129,11 @@ jobs:
           path: sencho-docs
 
       - name: Copy /docs into sencho-docs root
+        if: steps.resolve.outputs.skip != 'true'
         run: rsync -av --delete --exclude='.git' sencho/docs/ sencho-docs/
 
       - name: Commit and push to sencho-docs
+        if: steps.resolve.outputs.skip != 'true'
         working-directory: sencho-docs
         env:
           DOCS_REF: ${{ steps.resolve.outputs.ref }}
