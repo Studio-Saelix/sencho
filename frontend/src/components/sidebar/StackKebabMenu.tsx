@@ -185,7 +185,7 @@ export function StackKebabMenu({ file, ctx }: StackKebabMenuProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" className={hitTarget('extend', 'h-6 w-6')}>
+        <Button aria-label="Stack actions" variant="ghost" size="icon" className={hitTarget('extend', 'h-6 w-6')}>
           <MoreVertical className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>

@@ -254,7 +254,7 @@ export function DeployFeedbackModal({ isMinimized, onMinimize }: DeployFeedbackM
               showCountdown={canAutoClose}
               gateStatus={healthGate?.status ?? null}
             />
-            <Button
+            <Button aria-label="Minimize"
               variant="ghost"
               size="icon"
               className="h-7 w-7"
@@ -263,7 +263,7 @@ export function DeployFeedbackModal({ isMinimized, onMinimize }: DeployFeedbackM
             >
               <Minimize2 className="h-3.5 w-3.5" />
             </Button>
-            <Button
+            <Button aria-label="Close"
               variant="ghost"
               size="icon"
               className="h-7 w-7 hover:bg-destructive/10 hover:text-destructive"

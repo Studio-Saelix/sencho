@@ -1,4 +1,5 @@
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 import type { TypeChipOption } from './typeOptions';
 import { useRovingRadio } from './useRovingRadio';
 
@@ -44,7 +45,7 @@ export function TypeChips<T extends string>({
                         onClick={() => onChange(o.id)}
                         {...itemProps(i)}
                         className={cn(
-                            'flex flex-col items-center justify-center gap-1.5 rounded-md border px-2 py-2.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50',
+                            hitTarget('grow', 'flex flex-col items-center justify-center gap-1.5 rounded-md border px-2 py-2.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50'),
                             active
                                 ? 'border-brand/40 bg-brand/10'
                                 : 'border-card-border bg-card hover:bg-accent',

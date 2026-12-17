@@ -156,4 +156,63 @@ test.describe('hit-target check (phone screens)', () => {
       }, STACK);
     }
   });
+
+  test('stack editor: Compose and .env tabs and save actions are 44px', async ({ page }) => {
+    await loginAs(page);
+    await page.evaluate(async (name) => {
+      await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      await fetch('/api/stacks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ stackName: name }),
+      });
+    }, STACK);
+    try {
+      await page.reload();
+      await waitForStacksLoaded(page);
+      await page.getByText(STACK).first().click();
+      await page.getByRole('tab', { name: /compose/i }).first().click();
+      await page.getByRole('button', { name: /edit compose/i }).click();
+      await expect(page.getByRole('tab', { name: '.env' })).toBeVisible();
+      await expectNoViolations(page, 8);
+      await page.getByRole('tab', { name: '.env' }).click();
+      await expectNoViolations(page, 8);
+    } finally {
+      await page.evaluate(async (name) => {
+        await fetch(`/api/stacks/${name}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      }, STACK);
+    }
+  });
+
+  test('Support Sencho card: dismiss, open and snooze actions are 44px', async ({ page }) => {
+    await page.route('**/api/community-support/state*', async (route) => {
+      const userId = Number(new URL(route.request().url()).searchParams.get('expectedUserId') ?? 1);
+      await route.fulfill({
+        json: {
+          userId, campaignId: 'hit-target', enabled: true, eligible: true, eligibleAt: 1, status: 'active',
+          promptCount: 1, displayCount: 1, promptActive: true, promptId: 'prompt-1', promptDue: true,
+          lastPromptAt: 1, nextPromptAt: null, suppressionUntil: null, optedOutAt: null, selfReportedAt: null,
+          revision: 1, repositoryUrl: 'https://github.com/Studio-Saelix/sencho', manual: false,
+        },
+      });
+    });
+    await loginAs(page);
+    const card = page.getByTestId('community-support-card');
+    await expect(card).toBeVisible();
+    const report = await measureHitTargets(page, { rootSelector: '[data-testid="community-support-card"]' });
+    // Dismiss, Open on GitHub, Maybe later, Don't show again.
+    expect(report.measured.length).toBeGreaterThanOrEqual(4);
+    expect(report.violations, formatViolations(report)).toEqual([]);
+  });
+
+  test('settings: the list and the Appearance section are 44px', async ({ page }) => {
+    await loginAs(page);
+    await page.getByRole('button', { name: /settings/i }).first().click();
+    await expect(page.getByTestId('mobile-settings-list')).toBeVisible();
+    await expectNoViolations(page, 20);
+    await page.getByTestId('mobile-settings-list').getByRole('button', { name: /appearance/i }).click();
+    await expect(page.getByRole('radiogroup', { name: 'Accent' })).toBeVisible();
+    await expectNoViolations(page, 20);
+  });
 });

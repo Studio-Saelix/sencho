@@ -221,7 +221,7 @@ export function WebhooksSection() {
                             <span>This secret will not be shown again. Store it securely.</span>
                             <div className="flex items-center gap-2">
                                 <code className="flex-1 text-xs font-mono bg-muted px-3 py-2 rounded-md break-all">{newSecret.secret}</code>
-                                <Button variant="outline" size="sm" onClick={() => handleCopy(newSecret.secret, 'Secret')}>
+                                <Button aria-label="Copy secret" variant="outline" size="sm" onClick={() => handleCopy(newSecret.secret, 'Secret')}>
                                     <Copy className="w-4 h-4" />
                                 </Button>
                             </div>
@@ -278,7 +278,7 @@ export function WebhooksSection() {
                                                 {canManageWebhooks ? (
                                                     <>
                                                         <TogglePill checked={wh.enabled} onChange={(c) => handleToggle(wh.id!, c)} />
-                                                        <Button variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => handleDelete(wh.id!)}>
+                                                        <Button aria-label="Delete webhook" variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => handleDelete(wh.id!)}>
                                                             <Trash2 className="w-4 h-4 text-stat-subtitle" />
                                                         </Button>
                                                     </>
@@ -294,7 +294,7 @@ export function WebhooksSection() {
                                             <div className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">Trigger URL</div>
                                             <div className="flex items-center gap-2">
                                                 <code className="flex-1 text-[11px] font-mono bg-muted px-2.5 py-1.5 rounded-md truncate">{triggerUrl}</code>
-                                                <Button variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
+                                                <Button aria-label="Copy URL" variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
                                                     <Copy className="w-3 h-3" />
                                                 </Button>
                                             </div>

@@ -297,11 +297,11 @@ export function HistoryTab({ onInspect }: HistoryTabProps) {
 
       {total > PAGE_SIZE && (
         <div className="flex items-center justify-end gap-1">
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.max(0, safePage - 1))} disabled={safePage === 0}>
+          <Button aria-label="Previous page" variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.max(0, safePage - 1))} disabled={safePage === 0}>
             <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
           </Button>
           <span className="text-xs text-stat-subtitle tabular-nums px-1">{safePage + 1} / {totalPages}</span>
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))} disabled={safePage >= totalPages - 1}>
+          <Button aria-label="Next page" variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))} disabled={safePage >= totalPages - 1}>
             <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
           </Button>
         </div>

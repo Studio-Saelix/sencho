@@ -56,6 +56,7 @@ import type { StackServiceUpdateStatus } from '@/types/imageUpdates';
 import { isConfirmedServiceUpdate } from '@/types/imageUpdates';
 import { serviceUpdateButtonState } from './serviceUpdatePolicy';
 import { isServiceStoppable, type StackRuntimeMode } from './stackRuntimeMode';
+import { hitTarget } from '@/lib/hit-target';
 
 const extractUptime = (status: string | undefined): string | null => {
     if (!status) return null;
@@ -1159,7 +1160,7 @@ export function StackLogsSection({ stackName, logsMode, setLogsMode, showService
                         type="button"
                         onClick={() => setLogsMode('structured')}
                         className={cn(
-                            'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors',
+                            hitTarget('grow', 'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors'),
                             logsMode === 'structured' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground',
                         )}
                     >
@@ -1169,7 +1170,7 @@ export function StackLogsSection({ stackName, logsMode, setLogsMode, showService
                         type="button"
                         onClick={() => setLogsMode('raw')}
                         className={cn(
-                            'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors',
+                            hitTarget('grow', 'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors'),
                             logsMode === 'raw' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground',
                         )}
                     >

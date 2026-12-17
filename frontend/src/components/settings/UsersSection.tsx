@@ -523,7 +523,7 @@ export function UsersSection() {
                                                         <span className="text-muted-foreground"> @ {nodeLabel}</span>
                                                     )}
                                                 </span>
-                                                <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => removeRoleAssignment(a.id)}>
+                                                <Button aria-label="Remove role assignment" variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => removeRoleAssignment(a.id)}>
                                                     <Trash2 className="w-3 h-3 text-destructive" strokeWidth={1.5} />
                                                 </Button>
                                             </div>
@@ -661,14 +661,14 @@ export function UsersSection() {
                                                 </td>
                                                 <td className="px-4 py-2.5 text-right">
                                                     <div className="flex gap-1 justify-end">
-                                                        <Button variant="ghost" size="sm" onClick={() => startEdit(u)}>
+                                                        <Button aria-label="Edit user" variant="ghost" size="sm" onClick={() => startEdit(u)}>
                                                             <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
                                                         </Button>
                                                         {u.mfaEnabled && (
                                                             <TooltipProvider>
                                                                 <Tooltip>
                                                                     <TooltipTrigger asChild>
-                                                                        <Button
+                                                                        <Button aria-label="Reset 2FA"
                                                                             variant="ghost"
                                                                             size="sm"
                                                                             onClick={() => setResetMfaTarget(u)}
@@ -680,7 +680,7 @@ export function UsersSection() {
                                                                 </Tooltip>
                                                             </TooltipProvider>
                                                         )}
-                                                        <Button
+                                                        <Button aria-label="Delete user"
                                                             variant="ghost"
                                                             size="sm"
                                                             disabled={isSelf}

@@ -510,7 +510,7 @@ export function NotificationSuppressionSection({
                                         return (
                                             <Badge key={id} variant="secondary" className="text-xs gap-1 pr-1">
                                                 {lbl?.name ?? `Label ${id}`}
-                                                <button type="button" onClick={() => removeLabel(id)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
+                                                <button aria-label="Remove label filter" type="button" onClick={() => removeLabel(id)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
                                             </Badge>
                                         );
                                     })}
@@ -526,7 +526,7 @@ export function NotificationSuppressionSection({
                                     {formCategories.map((c) => (
                                         <Badge key={c} variant="secondary" className="text-xs gap-1 pr-1">
                                             {CATEGORY_LABELS[c]}
-                                            <button type="button" onClick={() => removeCategory(c)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
+                                            <button aria-label="Remove category filter" type="button" onClick={() => removeCategory(c)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
                                         </Badge>
                                     ))}
                                 </div>
@@ -541,7 +541,7 @@ export function NotificationSuppressionSection({
                                     {formLevels.map((l) => (
                                         <Badge key={l} variant="outline" className="text-xs gap-1 pr-1">
                                             {LEVEL_LABELS[l]}
-                                            <button type="button" onClick={() => removeLevel(l)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
+                                            <button aria-label="Remove level filter" type="button" onClick={() => removeLevel(l)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
                                         </Badge>
                                     ))}
                                 </div>
@@ -707,8 +707,8 @@ export function NotificationSuppressionSection({
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                                 <TogglePill checked={rule.enabled} onChange={() => handleToggleEnabled(rule)} className="scale-75" />
-                                <Button variant="ghost" size="sm" onClick={() => startEdit(rule)} title="Edit"><Pencil className="w-4 h-4" strokeWidth={1.5} /></Button>
-                                <Button variant="ghost" size="sm" className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground" title="Delete" onClick={() => setDeleteRuleId(rule.id)}>
+                                <Button aria-label="Edit rule" variant="ghost" size="sm" onClick={() => startEdit(rule)} title="Edit"><Pencil className="w-4 h-4" strokeWidth={1.5} /></Button>
+                                <Button aria-label="Delete rule" variant="ghost" size="sm" className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground" title="Delete" onClick={() => setDeleteRuleId(rule.id)}>
                                     <Trash2 className="w-4 h-4" strokeWidth={1.5} />
                                 </Button>
                             </div>
