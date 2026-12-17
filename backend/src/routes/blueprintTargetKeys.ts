@@ -41,7 +41,12 @@ function stackNameOf(req: Request, res: Response): string | null {
  * the key may decrypt.
  */
 async function refuseNonBlueprintStack(req: Request, res: Response, stackName: string): Promise<boolean> {
-  const stackDir = path.join(FileSystemService.getInstance(req.nodeId).getBaseDir(), stackName);
+  const baseDir = path.resolve(FileSystemService.getInstance(req.nodeId).getBaseDir());
+  const stackDir = path.resolve(baseDir, stackName);
+  if (!stackDir.startsWith(baseDir + path.sep)) {
+    res.status(400).json({ error: 'Invalid path' });
+    return true;
+  }
   // Only a missing path proves absence. Any other failure to look is answered
   // as this node's error, never read as "no stack here" or "no marker".
   const exists = async (target: string): Promise<boolean | 'error'> => {

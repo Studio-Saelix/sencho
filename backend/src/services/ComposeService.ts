@@ -50,6 +50,7 @@ import {
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
+import { readRegularFile } from '../utils/regularFileRead';
 import { randomUUID } from 'crypto';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
@@ -1352,6 +1353,9 @@ export class ComposeService {
    */
   private async assertLiveEnvNotEncrypted(stackName: string): Promise<void> {
     const stackDir = path.resolve(this.baseDir, stackName);
+    if (!stackDir.startsWith(path.resolve(this.baseDir) + path.sep)) {
+      throw new Error(`Invalid stack name "${stackName}".`);
+    }
     const names = new Set<string>(['.env']);
     for (const file of DatabaseService.getInstance().getStackProjectEnvFiles(this.nodeId, stackName)) {
       if (file && !file.includes('/') && !file.includes('\\') && !file.includes('..')) names.add(file);
@@ -1362,13 +1366,14 @@ export class ComposeService {
       if (!target.startsWith(stackDir + path.sep)) continue;
       let content: string;
       try {
-        // Only a regular file is read. A FIFO would block the read for ever,
-        // and every special file is refused by the env-file regularity check
-        // before Compose opens it anyway.
-        if (!(await fs.promises.stat(target)).isFile()) continue;
-        content = await fs.promises.readFile(target, 'utf8');
+        // Only a regular file is read, through the descriptor that proved it
+        // regular. A FIFO would block a plain read for ever, and every special
+        // file is refused by the env-file regularity check before Compose
+        // opens it anyway.
+        const read = await readRegularFile(target);
+        if (read.status !== 'ok') continue;
+        content = read.bytes.toString('utf8');
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
         console.error(
           '[ComposeService] could not read %s while checking encrypted env:',
           sanitizeForLog(name),
@@ -1387,9 +1392,11 @@ export class ComposeService {
    * what the guard reads; a marker never selects a key or authorizes a decrypt.
    */
   private async markerEnvInputPaths(stackDir: string): Promise<string[]> {
+    const markerPath = path.resolve(stackDir, BLUEPRINT_MARKER_FILENAME);
+    if (!markerPath.startsWith(stackDir + path.sep)) return [];
     let raw: string;
     try {
-      raw = await fs.promises.readFile(path.join(stackDir, BLUEPRINT_MARKER_FILENAME), 'utf8');
+      raw = await fs.promises.readFile(markerPath, 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw err;

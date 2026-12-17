@@ -163,8 +163,14 @@ vi.mock('../services/preparedSourceStore', () => ({
 
 vi.mock('child_process', () => ({ spawn: mockSpawn, execFile: vi.fn() }));
 
-vi.mock('fs', () => ({
+vi.mock('fs', async () => {
+  const { constants } = await vi.importActual<typeof import('fs')>('fs');
+  // Every deploy reads the stack's env files for SOPS ciphertext; none exist here.
+  const absent = () => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+  return {
+  constants,
   default: {
+    constants,
     existsSync: () => false,
     mkdtempSync: (...args: unknown[]) => mockMkdtempSync(...args),
     writeFileSync: (...args: unknown[]) => mockWriteFileSync(...args),
@@ -175,8 +181,8 @@ vi.mock('fs', () => ({
       mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
       writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
       rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
-      // Every deploy reads the stack's env files for SOPS ciphertext; none exist here.
-      readFile: () => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
+      readFile: absent,
+      open: absent,
     },
   },
   existsSync: () => false,
@@ -189,10 +195,11 @@ vi.mock('fs', () => ({
     mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
     writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
     rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
-    // Every deploy reads the stack's env files for SOPS ciphertext; none exist here.
-    readFile: () => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
+    readFile: absent,
+    open: absent,
   },
-}));
+};
+});
 
 const { mockEvaluateDockerEndpointGuard } = vi.hoisted(() => ({
   mockEvaluateDockerEndpointGuard: vi.fn(),

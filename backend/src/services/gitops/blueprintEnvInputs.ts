@@ -21,6 +21,7 @@ import { normalizeEnvFileField } from '../../helpers/envFileResolution';
 import { BLUEPRINT_MARKER_FILENAME } from '../../helpers/blueprintMarker';
 import { isValidRelativeStackPath } from '../../utils/validation';
 import { sanitizeForLog } from '../../utils/safeLog';
+import { readRegularFile } from '../../utils/regularFileRead';
 import { classifyInputEncryption, parseSecretCapabilityFromJson } from './sops/capability';
 import type { InputEncryptionKind } from './sops/types';
 import type { GitOpsApplicationRow, GitOpsGenerationRow } from './types';
@@ -248,24 +249,26 @@ export async function readAppliedDeliveryBundle(
       problems.push({ path: rel, kind: 'invalid_path' });
       continue;
     }
-    let stat;
-    try {
-      stat = await fsPromises.lstat(abs);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    // One descriptor decides the file is regular, measures it and reads it, and
+    // never more than the cap allows, whatever happens to the path meanwhile.
+    const read = await readRegularFile(abs, {
+      noFollow: true,
+      maxBytes: Math.min(ENV_INPUT_FILE_CAP_BYTES, ENV_INPUT_TOTAL_CAP_BYTES - total),
+    });
+    if (read.status === 'absent') {
       if (required) problems.push({ path: rel, kind: 'input_missing' });
       continue;
     }
-    if (!stat.isFile()) {
+    if (read.status === 'not_regular') {
       problems.push({ path: rel, kind: 'invalid_path' });
       continue;
     }
-    if (stat.size > ENV_INPUT_FILE_CAP_BYTES || total + stat.size > ENV_INPUT_TOTAL_CAP_BYTES) {
+    if (read.status === 'too_large') {
       problems.push({ path: rel, kind: 'input_too_large' });
       continue;
     }
-    total += stat.size;
-    const bytes = await fsPromises.readFile(abs);
+    const bytes = read.bytes;
+    total += bytes.length;
     const classified = classifyInputEncryption(bytes.toString('utf8'), 'env');
     envInputs.push({
       path: rel,

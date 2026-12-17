@@ -320,7 +320,7 @@ describe('keys left by a Blueprint whose application is no longer live', () => {
       { apiUrl: id === secondId ? 'https://second.example.com:1852' : 'https://remote.example.com:1852', apiToken: 'tok', trustedLoopback: false }
     ));
     vi.spyOn(axios, 'get').mockImplementation(async (url: string) => {
-      if (url.startsWith('https://second.example.com')) throw new Error('connect ECONNREFUSED');
+      if (new URL(url).host === 'second.example.com:1852') throw new Error('connect ECONNREFUSED');
       return { status: 200, data: { identities: [{ id: 'k1', recipient: 'age1ok', label: null, createdAt: 1, rotatedAt: null, pin: null }] } };
     });
 
