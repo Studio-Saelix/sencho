@@ -103,7 +103,7 @@ function scanText(file: string, text: string): string[] {
 
 describe('icon-only buttons have accessible names', () => {
   it('no Button or button holds only an icon without aria-label or aria-labelledby', () => {
-    const hits = Object.entries(SOURCES).flatMap(([file, text]) => scanText(file.replace('../', ''), text));
+    const hits = Object.entries(SOURCES).flatMap(([file, text]) => scanText(file.slice('../'.length), text));
     expect(hits).toEqual([]);
   });
 
