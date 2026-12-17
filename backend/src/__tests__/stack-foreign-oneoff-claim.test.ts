@@ -107,7 +107,7 @@ describe('ComposeService - take down with another folder\'s one-off', () => {
       code: 'project_claim_conflict',
       message: expect.stringContaining('shop_web_run_1a2b'),
     });
-    expect(error).toMatchObject({ message: expect.stringContaining('stop or remove that one-off container') });
+    expect(error).toMatchObject({ message: expect.stringContaining('remove that one-off container') });
   });
 
   it.each(['running', 'paused'] as const)(
@@ -138,7 +138,7 @@ describe('ComposeService - take down with another folder\'s one-off', () => {
         message: expect.stringContaining(`${state} one-off container`),
       });
       expect(error).toMatchObject({
-        message: expect.stringContaining('stop or remove that one-off container'),
+        message: expect.stringContaining('remove that one-off container'),
       });
       expect(mockSpawn).not.toHaveBeenCalled();
     },

@@ -1681,6 +1681,38 @@ class DockerController {
     return { safe: true };
   }
 
+  /** What to do when two stacks resolve to the same Compose project name. */
+  private static renameProjectRemedy(project: string): string {
+    return `rename the Compose project "${DockerController.projectLabel(project)}" by giving one of the stacks a different project name`;
+  }
+
+  private static projectLabel(project: string): string {
+    return normalizeComposeProjectName(project) || project;
+  }
+
+  /** What to do about containers left under this project name by another folder. */
+  private static leftoverContainersRemedy(project: string, folder: string): string {
+    return `remove the containers of project "${DockerController.projectLabel(project)}" that were started from ${folder}, or give this stack a different Compose project name`;
+  }
+
+  /** What to do about containers of this project started from a folder that is not a stack. */
+  private static foreignFolderRemedy(project: string, dir: string): string {
+    return `give this stack a different Compose project name, or remove the containers of project "${DockerController.projectLabel(project)}" started from ${dir}`;
+  }
+
+  /** What to do when a running container of the project outlives its removed folder. */
+  private static readonly REMOVED_FOLDER_REMEDY = 'stop or remove that container';
+
+  /** The remedy that matches the cause of a refused volume cleanup claim, when one applies. */
+  private static volumeCleanupClaimRemedy(claim: { reason: string }, project: string): string | undefined {
+    switch (claim.reason) {
+      case 'ambiguous-project':
+      case 'other-stack': return DockerController.renameProjectRemedy(project);
+      case 'container-outside-stack': return DockerController.REMOVED_FOLDER_REMEDY;
+      default: return undefined;
+    }
+  }
+
   /** Operator-readable reason for a refused volume cleanup claim. */
   private static volumeCleanupClaimReason(
     claim: { reason: 'identity-unreadable' | 'ambiguous-project' | 'other-stack' | 'unreadable-stack' | 'roster-unreadable' | 'container-outside-stack' | 'volume-before-stack' | 'volume-list-unreadable'; unreadableStack?: string },
@@ -1867,6 +1899,7 @@ class DockerController {
     project: string,
     options: { requireVolumeAttribution?: boolean } = {},
   ): Promise<{ safe: boolean; reason?: string; remedy?: string }> {
+    const renameRemedy = DockerController.renameProjectRemedy(project);
     let roster: { stacks: string[]; unreadable: string[] };
     try {
       roster = await FileSystemService.getInstance(this.nodeId).listStacksForTeardown();
@@ -1877,11 +1910,11 @@ class DockerController {
     const baseDirForProject = this.composeBaseDir();
     const index = await DockerController.buildOwnershipIndex(allStackNames, baseDirForProject, this.nodeId);
     if (index.ambiguousProjects.has(project)) {
-      return { safe: false, reason: 'the Compose project is claimed by more than one stack' };
+      return { safe: false, reason: 'the Compose project is claimed by more than one stack', remedy: renameRemedy };
     }
     const owner = index.projectToStack.get(project);
     if (owner && owner !== stackName) {
-      return { safe: false, reason: 'the Compose project belongs to another stack' };
+      return { safe: false, reason: 'the Compose project belongs to another stack', remedy: renameRemedy };
     }
     // A container carrying this project but owned by another known stack is
     // the strongest evidence that the project is in use elsewhere. It covers
@@ -1936,12 +1969,13 @@ class DockerController {
           return {
             safe: false,
             reason,
-            remedy: 'stop or remove that one-off container',
+            remedy: 'remove that one-off container',
           };
         }
         return {
           safe: false,
           reason: `the Compose project has containers in another stack folder (${directory.stack})`,
+          remedy: DockerController.leftoverContainersRemedy(project, directory.stack),
         };
       }
       for (const folder of roster.unreadable) {
@@ -1966,6 +2000,7 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
+          remedy: DockerController.foreignFolderRemedy(project, foreignWorkingDir),
         };
       }
       // A running container started from a folder removed outside Sencho is
@@ -1981,6 +2016,7 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(removedFolder)})`,
+          remedy: DockerController.REMOVED_FOLDER_REMEDY,
         };
       }
     }
@@ -2005,7 +2041,11 @@ class DockerController {
     if (options.requireVolumeAttribution) {
       const volumeClaim = await this.volumeCleanupClaim(stackName, project);
       if (!volumeClaim.safe) {
-        return { safe: false, reason: DockerController.volumeCleanupClaimReason(volumeClaim) };
+        return {
+          safe: false,
+          reason: DockerController.volumeCleanupClaimReason(volumeClaim),
+          remedy: DockerController.volumeCleanupClaimRemedy(volumeClaim, project),
+        };
       }
     }
     return { safe: true };
@@ -2027,7 +2067,7 @@ class DockerController {
   public async upProjectClaim(
     stackName: string,
     project: string,
-  ): Promise<{ safe: boolean; reason?: string }> {
+  ): Promise<{ safe: boolean; reason?: string; remedy?: string }> {
     let stackNames: string[];
     try {
       stackNames = await FileSystemService.getInstance(this.nodeId).getStacks();
@@ -2039,21 +2079,24 @@ class DockerController {
     if (!normalizedProject) {
       return { safe: false, reason: 'the Compose project name is empty' };
     }
+    const renameRemedy = DockerController.renameProjectRemedy(normalizedProject);
     const index = await DockerController.buildOwnershipIndex(stackNames, baseDir, this.nodeId);
     if (index.ambiguousProjects.has(normalizedProject)) {
-      return { safe: false, reason: 'the Compose project is claimed by more than one stack' };
+      return { safe: false, reason: 'the Compose project is claimed by more than one stack', remedy: renameRemedy };
     }
     const owner = index.projectToStack.get(normalizedProject);
     if (owner && owner !== stackName) {
-      return { safe: false, reason: `the Compose project belongs to another stack (${owner})` };
+      return { safe: false, reason: `the Compose project belongs to another stack (${owner})`, remedy: renameRemedy };
     }
 
     const ownDir = path.join(baseDir, stackName);
     const absDirToStack = DockerController.buildAbsDirMap(stackNames, baseDir);
-    let containers: Array<{ State?: string; Labels?: Record<string, string> }>;
+    let containers: Array<{ State?: string; Id?: string; Names?: string[]; Labels?: Record<string, string> }>;
     try {
       containers = await this.docker.listContainers({ all: true }) as Array<{
         State?: string;
+        Id?: string;
+        Names?: string[];
         Labels?: Record<string, string>;
       }>;
     } catch {
@@ -2072,9 +2115,17 @@ class DockerController {
       }
       if (paths.stack === stackName) continue;
       if (paths.stack !== null) {
+        if (DockerController.isComposeOneOff(labels)) {
+          return {
+            safe: false,
+            reason: `the Compose project has a one-off container (${DockerController.containerDisplayName(container)}) started from another stack folder (${paths.stack})`,
+            remedy: 'remove that one-off container',
+          };
+        }
         return {
           safe: false,
           reason: `the Compose project has a container started from another stack folder (${paths.stack})`,
+          remedy: DockerController.leftoverContainersRemedy(normalizedProject, paths.stack),
         };
       }
       if (DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
@@ -2090,6 +2141,7 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
+          remedy: DockerController.foreignFolderRemedy(project, foreignWorkingDir),
         };
       }
       const removedFolder = await DockerController.runningContainerFromRemovedFolder(
@@ -2101,6 +2153,7 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(removedFolder)})`,
+          remedy: DockerController.REMOVED_FOLDER_REMEDY,
         };
       }
     }

@@ -245,6 +245,7 @@ describe('DockerController - fail-closed teardown roster', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project is claimed by more than one stack',
+      remedy: expect.stringContaining('rename the Compose project "shared"'),
     });
   });
 
