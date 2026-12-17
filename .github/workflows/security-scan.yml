@@ -45,6 +45,21 @@ jobs:
           trivy-config: trivy.yaml
           ignore-unfixed: false
 
+      # Drift check: a Node security release can land after an image shipped.
+      # Trivy cannot see the node binary, so compare the published runtime with
+      # the latest security release of its major line. Warn only; the warning
+      # shows on the run so a release can be cut.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+
+      - name: Check the published Node runtime against Node security releases
+        run: |
+          set -euo pipefail
+          node scripts/check-node-runtime.mjs --label amd64 --image saelix/sencho:latest --platform linux/amd64 --mode warn
+          node scripts/check-node-runtime.mjs --label arm64 --image saelix/sencho:latest --platform linux/arm64 --mode warn
+
       # if: always() so findings still upload when trivy itself failed mid-run
       # (e.g. CVE DB pull timeout). The categorical separation from the
       # scan-main job below keeps the two result sets distinct in the UI.

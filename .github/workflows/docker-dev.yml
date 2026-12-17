@@ -177,6 +177,23 @@ jobs:
           format: 'table'
           trivy-config: trivy.yaml
 
+      # Trivy has no Node runtime analyzer, so it cannot see the version of the
+      # node binary itself. This reads `node --version` and the OpenSSL version
+      # from the built amd64 image, then from the runtime base image of the
+      # Dockerfile for arm64 (the arm64 image is only built by the multi-arch
+      # push, after the gates), run under QEMU. The step fails if the final
+      # Dockerfile stage installs or copies its own node, since the arm64 read
+      # would then be wrong. Node is compared with the latest security release
+      # of the same major line from nodejs.org. OpenSSL is printed for release
+      # evidence, not compared: Node bundles it, so it moves with Node.
+      # Warn only here, so an unrelated push is not blocked; the release gate
+      # fails. An unreachable index also warns.
+      - name: Check the Node runtime against Node security releases
+        run: |
+          set -euo pipefail
+          node scripts/check-node-runtime.mjs --label amd64 --image localhost/sencho:dev-scan --mode warn
+          node scripts/check-node-runtime.mjs --label arm64 --dockerfile Dockerfile --platform linux/arm64 --mode warn
+
       # Mirror of the release pre-publish smoke gate in docker-publish.yml:
       # verify the source-built Docker CLI/Compose binaries exec, then start the
       # container and poll /api/health until it returns 200. Runs BEFORE the push
