@@ -56,6 +56,30 @@ test.describe('Authentication', () => {
     await page.waitForTimeout(1_000);
     expect(await isDashboard(page)).toBe(false);
   });
+
+  test('signing out ends the session on the server and leaves other browsers signed in', async ({ page, browser }) => {
+    const otherContext = await browser.newContext();
+    try {
+      const otherPage = await otherContext.newPage();
+      await loginAs(otherPage);
+      await loginAs(page);
+      const cookie = (await page.context().cookies()).find((c) => c.name === 'sencho_token');
+      expect(cookie).toBeDefined();
+      const replay = () => page.request.get('/api/auth/check', { headers: { Cookie: `sencho_token=${cookie!.value}` } });
+      expect((await replay()).status()).toBe(200);
+
+      await page.getByRole('button', { name: /profile/i }).click();
+      await page.getByRole('button', { name: /log out/i }).click();
+      await expect(page.locator('#username')).toBeVisible({ timeout: 10_000 });
+
+      // A copy of the cookie taken before signing out is refused.
+      expect((await replay()).status()).toBe(401);
+      // The same account in another browser is still signed in.
+      expect((await otherPage.request.get('/api/auth/check')).status()).toBe(200);
+    } finally {
+      await otherContext.close();
+    }
+  });
 });
 
 /**
