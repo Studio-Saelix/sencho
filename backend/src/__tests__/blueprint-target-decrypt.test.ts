@@ -136,6 +136,31 @@ describe('node-side decrypt of a Blueprint .env', () => {
     expect(logged.mock.calls.some((call) => String(call[0]).includes('key pin or decrypt audit'))).toBe(true);
   });
 
+  it('keeps a successful apply when the decrypt overlay cannot be removed, and logs it', async () => {
+    const stackName = nextStack();
+    await importKey(stackName);
+    captureDeploy();
+    const { GitOpsDecryptOverlay } = await import('../services/gitops/sops/overlay');
+    const overlay = GitOpsDecryptOverlay.getInstance();
+    const realDestroy = overlay.destroy.bind(overlay);
+    let removedOverlay: string | null = null;
+    // Opening the overlay clears any stale one first; only the cleanup after the deploy fails.
+    vi.spyOn(overlay, 'destroy').mockImplementationOnce(realDestroy).mockImplementation(async (...args) => {
+      removedOverlay = args[2];
+      throw new Error('device busy');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 44));
+
+    expect(res.status).toBe(200);
+    expect(removedOverlay).not.toBeNull();
+    expect(logged.mock.calls.some((call) => String(call[0]).includes('Could not remove the decrypt overlay'))).toBe(true);
+  });
+
   it('does not decrypt for Blueprint B with a key pinned to Blueprint A, and refuses before Compose', async () => {
     const stackName = nextStack();
     await importKey(stackName, { hubInstanceId: HUB, blueprintId: 7 });

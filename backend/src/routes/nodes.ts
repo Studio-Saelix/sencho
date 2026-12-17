@@ -1050,6 +1050,11 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
     }
 
     DatabaseService.getInstance().updateNode(id, updates);
+    // A new address or connection mode clears the trusted network mark; the
+    // audit row names that, so the mark never changes without a record.
+    if (existingNode.env_trusted_network && DatabaseService.getInstance().getNode(id)?.env_trusted_network === false) {
+      res.locals.auditSummary = `Updated node "${existingNode.name}"; its trusted network mark was cleared because its address or connection mode changed`;
+    }
 
     NodeRegistry.getInstance().evictConnection(id);
     NodeRegistry.getInstance().notifyNodeUpdated(id);

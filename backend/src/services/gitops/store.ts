@@ -271,6 +271,17 @@ export class GitOpsStore {
   }
 
   /**
+   * Every application that has belonged to a Blueprint, live or not: where its
+   * nodes were placed outlives the application, and a node may still hold that
+   * Blueprint's keys.
+   */
+  listApplicationIdsForBlueprint(blueprintId: number): string[] {
+    return (this.db().prepare(
+      'SELECT id FROM gitops_applications WHERE blueprint_id = ?',
+    ).all(blueprintId) as Array<{ id: string }>).map((row) => row.id);
+  }
+
+  /**
    * The live application for a Blueprint, in either Blueprint mode.
    *
    * One query across both modes because a Blueprint owns at most one live

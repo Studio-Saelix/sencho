@@ -397,6 +397,73 @@ describe('apply-local environment inputs', () => {
     expect(fs.existsSync(path.join(composeDir(), blueprint.name, 'new.env'))).toBe(false);
   });
 
+  it('puts back the files already written when a later write of the same apply fails', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n')]).expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    // A regular file where the next apply needs a directory makes its second write fail.
+    fs.writeFileSync(path.join(stackDir, 'sub'), 'not a directory\n');
+
+    const res = await applyWith(blueprint, applicationId, [envFile('.env', 'A=2\n'), envFile('new.env', 'N=1\n'), envFile('sub/x.env', 'X=1\n')]);
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(fs.readFileSync(path.join(stackDir, '.env'), 'utf8')).toBe('A=1\n');
+    expect(fs.existsSync(path.join(stackDir, 'new.env'))).toBe(false);
+  });
+
+  it('puts the files back when the recovery point cannot restore them', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n')]).expect(200);
+    vi.restoreAllMocks();
+    const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+    const recovery = StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'captureCandidate').mockResolvedValue({ id: 'rec-undo' } as never);
+    vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
+    vi.spyOn(recovery, 'handoff').mockReturnValue(true);
+    vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
+    vi.spyOn(recovery, 'compensateWithCandidate').mockResolvedValue(false);
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(new Error('compose up failed'));
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=2\n')]), captureRecovery: true });
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(fs.readFileSync(path.join(composeDir(), blueprint.name, '.env'), 'utf8')).toBe('A=1\n');
+  });
+
+  it('leaves a kept file exactly as the operator left it when the apply fails', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('edited.env', 'E=1\n')]).expect(200);
+    const editedPath = path.join(composeDir(), blueprint.name, 'edited.env');
+    fs.writeFileSync(editedPath, 'E=mine\n');
+    fs.chmodSync(editedPath, 0o644);
+    vi.restoreAllMocks();
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockRejectedValue(new Error('compose up failed'));
+
+    await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n')]);
+
+    expect(fs.readFileSync(editedPath, 'utf8')).toBe('E=mine\n');
+    expect(fs.statSync(editedPath).mode & 0o777).toBe(0o644);
+  });
+
+  it('keeps marker fields this node does not know when it records the delivered files', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    const body = applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n')]);
+    body.markerContent = JSON.stringify({ ...JSON.parse(body.markerContent), laterHubField: { kept: true } });
+
+    await request(app).post('/api/blueprints/apply-local').set('Authorization', `Bearer ${machineToken()}`).send(body).expect(200);
+
+    const written = readMarker(blueprint.name) as Record<string, unknown>;
+    expect(written.laterHubField).toEqual({ kept: true });
+    expect(written.envInputs).toEqual([{ path: '.env', sha256: envFile('.env', 'A=1\n').sha256 }]);
+  });
+
   it('keeps reporting an edited file on every apply until it is gone', async () => {
     const { blueprint, applicationId } = converted();
     stubDeploy();
@@ -482,5 +549,8 @@ describe('apply-local environment inputs', () => {
 
     expect(res.body.envInputs.kept).toEqual([{ path: 'sub/x.env', reason: 'invalid_path' }]);
     expect(fs.existsSync(path.join(outside, 'x.env'))).toBe(true);
+    // Reported once, then dropped from the removal authority: a later apply
+    // must never try to remove through that link again.
+    expect(readMarker(blueprint.name).envInputs ?? []).toEqual([]);
   });
 });

@@ -4,9 +4,9 @@
  * The accepted generation's applied directory on the hub holds everything the
  * source materialized: the compose file, the synced stack-root `.env`, every
  * env file the compose names, and any other managed file. This module reads the
- * environment inputs as a bundle, with the path
- * and size rules both ends of the hub-to-node hop apply, so a declared input is
- * either delivered or named as the reason the rollout is refused.
+ * environment inputs as a bundle, with the path and size rules both ends of the
+ * hub-to-node hop apply, so a declared input is either delivered or named as
+ * the reason the rollout is refused.
  *
  * Generation rows do not persist the full input manifest, so the declared set is
  * read from what the generation holds: the stack-root `.env` Compose reads for
@@ -20,6 +20,7 @@ import { parse as parseYaml } from 'yaml';
 import { normalizeEnvFileField } from '../../helpers/envFileResolution';
 import { BLUEPRINT_MARKER_FILENAME } from '../../helpers/blueprintMarker';
 import { isValidRelativeStackPath } from '../../utils/validation';
+import { sanitizeForLog } from '../../utils/safeLog';
 import { classifyInputEncryption, parseSecretCapabilityFromJson } from './sops/capability';
 import type { InputEncryptionKind } from './sops/types';
 import type { GitOpsApplicationRow, GitOpsGenerationRow } from './types';
@@ -176,7 +177,9 @@ async function listOtherFiles(
   const pending: string[] = [''];
   while (pending.length > 0) {
     const rel = pending.pop() as string;
-    const entries = await fsPromises.readdir(path.join(root, rel), { withFileTypes: true });
+    // Sorted, so a truncated list names the same files on every read.
+    const entries = (await fsPromises.readdir(path.join(root, rel), { withFileTypes: true }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`;
       if (entry.isDirectory()) {
@@ -406,8 +409,10 @@ type EnvFileSystem = Pick<
  * edited file, a link, or a path that no longer resolves inside the stack is
  * kept and reported.
  *
- * Every path it touches is read first, and `undo` puts each one back, so an
- * apply that fails after this point leaves the environment files as they were.
+ * Every path it writes or removes is read first, and `undo` puts each one
+ * back, so an apply that fails after this point leaves the environment files
+ * as they were. A failure partway through runs `undo` itself before it
+ * rethrows. A file it keeps is never touched, by the apply or by `undo`.
  */
 export async function writeDeliveredEnvInputs(
   fs: EnvFileSystem,
@@ -426,32 +431,50 @@ export async function writeDeliveredEnvInputs(
     }
   };
 
-  for (const file of files) {
-    await remember(file.path);
-    await fs.writeStackFile(stackName, file.path, file.content, { mode: 0o600 });
-  }
-  const delivered = new Set(files.map((file) => file.path));
   const removed: string[] = [];
   const kept: EnvInputsEcho['kept'] = [];
-  for (const prior of previousMarker?.envInputs ?? []) {
-    if (delivered.has(prior.path)) continue;
-    if (normalizeEnvInputPath(prior.path) !== prior.path) {
-      kept.push({ path: prior.path, reason: 'invalid_path' });
-      continue;
+  try {
+    for (const file of files) {
+      await remember(file.path);
+      await fs.writeStackFile(stackName, file.path, file.content, { mode: 0o600 });
     }
-    let outcome: Awaited<ReturnType<FileSystemService['removeDeliveredStackFile']>>;
+    const delivered = new Set(files.map((file) => file.path));
+    for (const prior of previousMarker?.envInputs ?? []) {
+      if (delivered.has(prior.path)) continue;
+      if (normalizeEnvInputPath(prior.path) !== prior.path) {
+        kept.push({ path: prior.path, reason: 'invalid_path' });
+        continue;
+      }
+      let outcome: Awaited<ReturnType<FileSystemService['removeDeliveredStackFile']>>;
+      try {
+        await remember(prior.path);
+        outcome = await fs.removeDeliveredStackFile(stackName, prior.path, prior.sha256);
+      } catch (err) {
+        const code = (err as { code?: unknown }).code;
+        if (code !== 'INVALID_PATH' && code !== 'SYMLINK_ESCAPE') throw err;
+        before.delete(prior.path);
+        kept.push({ path: prior.path, reason: 'invalid_path' });
+        continue;
+      }
+      if (outcome === 'removed') {
+        removed.push(prior.path);
+      } else {
+        // Nothing was changed at this path, so undo must leave it alone.
+        before.delete(prior.path);
+        if (outcome === 'modified' || outcome === 'not_regular') kept.push({ path: prior.path, reason: outcome });
+      }
+    }
+  } catch (err) {
     try {
-      await remember(prior.path);
-      outcome = await fs.removeDeliveredStackFile(stackName, prior.path, prior.sha256);
-    } catch (err) {
-      const code = (err as { code?: unknown }).code;
-      if (code !== 'INVALID_PATH' && code !== 'SYMLINK_ESCAPE') throw err;
-      before.delete(prior.path);
-      kept.push({ path: prior.path, reason: 'invalid_path' });
-      continue;
+      await undo();
+    } catch (undoErr) {
+      console.error(
+        '[blueprintEnvInputs] Could not put back environment files for "%s" after a failed write: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog(undoErr instanceof Error ? undoErr.message : String(undoErr)),
+      );
     }
-    if (outcome === 'removed') removed.push(prior.path);
-    else if (outcome === 'modified' || outcome === 'not_regular') kept.push({ path: prior.path, reason: outcome });
+    throw err;
   }
   return {
     echo: {
@@ -468,8 +491,8 @@ export async function writeDeliveredEnvInputs(
  * The environment-file list the marker this apply writes must carry. It is the
  * removal authority for the next apply:
  * - an apply that carries the contract records what it wrote, plus every file
- *   it kept because it was edited, so that file stays reported until it is
- *   gone or Git declares it again;
+ *   it kept in place (edited, or no longer a regular file), so that file stays
+ *   reported until it is gone or Git declares it again;
  * - an apply without the contract (a drift repair, an older hub) keeps the
  *   previous list, so it never forgets what was delivered.
  */
@@ -508,8 +531,8 @@ export function envDeliveryFrom(sent: readonly DeliveryEnvInput[], echo: EnvInpu
  * The node's echo must name exactly the files that were sent. A node that
  * answers without an echo either ignored the field or is an older build; with
  * files to deliver that is a failed apply, not a quiet success. With nothing to
- * deliver, a missing echo dropped nothing, so the apply stands; such a node
- * also removes no file an earlier rollout delivered, which the next apply on a
+ * deliver, a missing echo dropped nothing, so the apply stands. Such an older
+ * node also removes no file an earlier rollout delivered; the next apply on a
  * current build does.
  */
 export function verifyEnvInputsEcho(

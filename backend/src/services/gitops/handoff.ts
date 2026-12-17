@@ -1930,21 +1930,24 @@ export async function withdrawUndeliveredEnvInputAuthorizations(): Promise<numbe
   const store = GitOpsStore.getInstance();
   let withdrawn = 0;
   for (const app of store.listAuthorizedBlueprintApplications()) {
+    // A target that applied the live generation under the live authorization:
+    // only such a target can read as deployed, so only it can need withdrawing.
+    let ackedTargets: ReturnType<GitOpsStore['listTargets']> = [];
     try {
       const binding = liveRolloutBinding(app);
       if (!binding) continue;
       const generation = store.getGeneration(binding.acceptedGenerationId);
       if (!generation) continue;
+      ackedTargets = store.listTargets(app.id).filter((target) =>
+        target.target_status === 'active'
+        && target.rollout_authorization_ref === app.rollout_authorization_ref
+        && target.applied_generation_id === binding.acceptedGenerationId);
+      if (ackedTargets.length === 0) continue;
       if (generation.env_inputs_digest == null) {
         recordDeclaredEnvInputs(store, generation.id, await readAppliedDeliveryBundle(app, generation));
       }
       const declared = store.getGeneration(generation.id)?.env_inputs_digest ?? null;
-      const undelivered = store.listTargets(app.id).some((target) =>
-        target.target_status === 'active'
-        && target.rollout_authorization_ref === app.rollout_authorization_ref
-        && target.applied_generation_id === binding.acceptedGenerationId
-        && !envInputsDelivered(declared, target.applied_env_inputs_digest));
-      if (!undelivered) continue;
+      if (ackedTargets.every((target) => envInputsDelivered(declared, target.applied_env_inputs_digest))) continue;
       GitOpsTransitions.getInstance().invalidateAuthorizationOnPreflightDrift({
         applicationId: app.id,
         envelope: envelopeFor('system:startup', 'env_inputs_undelivered'),
@@ -1952,13 +1955,17 @@ export async function withdrawUndeliveredEnvInputAuthorizations(): Promise<numbe
       withdrawn += 1;
     } catch (err) {
       // Not knowing what the generation declares is not evidence that it
-      // declares nothing: withdraw, so the rollout is re-authorized against a
-      // read that succeeds instead of reading as delivered.
+      // declares nothing. A target that applied it with no delivery evidence
+      // would read as deployed, so withdraw; with no such target nothing reads
+      // as delivered, and dispatch reads the generation again before it acts.
+      const unproven = ackedTargets.some((target) => target.applied_env_inputs_digest == null);
       console.warn(
-        '[GitOps] Could not check environment-file delivery for %s; withdrawing its authorization: %s',
+        '[GitOps] Could not check environment-file delivery for %s%s: %s',
         sanitizeForLog(app.id),
+        unproven ? '; withdrawing its authorization' : '',
         errorMessageForLog(err),
       );
+      if (!unproven) continue;
       try {
         GitOpsTransitions.getInstance().invalidateAuthorizationOnPreflightDrift({
           applicationId: app.id,

@@ -17,6 +17,8 @@ let viewerCookie: string;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
 let NodeRegistry: typeof import('../services/NodeRegistry').NodeRegistry;
 let hubInstanceIdForBlueprintKeys: typeof import('../services/gitops/hubIdentity').hubInstanceIdForBlueprintKeys;
+let GitOpsStore: typeof import('../services/gitops/store').GitOpsStore;
+let directApplicationFixture: typeof import('./helpers/gitopsFixtures').directApplicationFixture;
 let counter = 0;
 
 beforeAll(async () => {
@@ -25,6 +27,8 @@ beforeAll(async () => {
   ({ DatabaseService } = await import('../services/DatabaseService'));
   ({ NodeRegistry } = await import('../services/NodeRegistry'));
   ({ hubInstanceIdForBlueprintKeys } = await import('../services/gitops/hubIdentity'));
+  ({ GitOpsStore } = await import('../services/gitops/store'));
+  ({ directApplicationFixture } = await import('./helpers/gitopsFixtures'));
   adminCookie = await loginAsTestAdmin(app);
   DatabaseService.getInstance().addUser({ username: 'env-viewer', password_hash: await bcrypt.hash('viewerpass', 1), role: 'viewer' });
   const login = await request(app).post('/api/auth/login').send({ username: 'env-viewer', password: 'viewerpass' });
@@ -38,7 +42,7 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
-function seed(apiUrl = 'https://remote.example.com:1852') {
+function seed(apiUrl = 'https://remote.example.com:1852', opts: { withApplication?: boolean } = {}) {
   counter += 1;
   const db = DatabaseService.getInstance();
   const nodeId = db.getDb().prepare(
@@ -57,6 +61,18 @@ function seed(apiUrl = 'https://remote.example.com:1852') {
     created_by: 'tester',
   });
   vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({ apiUrl, apiToken: 'tok', trustedLoopback: false });
+  if (opts.withApplication !== false) {
+    // The Blueprint has had a GitOps application, so its nodes may hold keys.
+    // Detached, so a test that adds the live one does not collide with it.
+    GitOpsStore.getInstance().insertApplication({
+      ...directApplicationFixture(`app-seed-${counter}`, `src-seed-${counter}`),
+      target_mode: 'blueprint',
+      stack_name: null,
+      configured_source_stack_name: `src-seed-${counter}`,
+      blueprint_id: blueprint.id,
+      lifecycle_status: 'detached',
+    });
+  }
   return { nodeId, blueprint };
 }
 
@@ -192,8 +208,7 @@ describe('key actions are authorized at the target node', () => {
 describe('a node the Blueprint has left', () => {
   async function withdrawnNode() {
     const { nodeId, blueprint } = seed();
-    const { GitOpsStore, emptyTargetRow } = await import('../services/gitops/store');
-    const { directApplicationFixture } = await import('./helpers/gitopsFixtures');
+    const { emptyTargetRow } = await import('../services/gitops/store');
     const store = GitOpsStore.getInstance();
     const appId = `app-left-${counter}`;
     store.insertApplication({
@@ -224,6 +239,69 @@ describe('a node the Blueprint has left', () => {
     vi.spyOn(axios, 'delete').mockResolvedValue({ status: 204, data: '' });
     const removed = await request(app).delete(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/k1`).set('Cookie', adminCookie);
     expect(removed.status).toBe(204);
+  });
+});
+
+describe('keys left by a Blueprint whose application is no longer live', () => {
+  it('still lists them once the application is detached', async () => {
+    const { nodeId, blueprint } = seed();
+    const { emptyTargetRow } = await import('../services/gitops/store');
+    const store = GitOpsStore.getInstance();
+    const appId = `app-gone-${counter}`;
+    store.insertApplication({
+      ...directApplicationFixture(appId, `src-gone-${counter}`),
+      target_mode: 'blueprint',
+      stack_name: null,
+      configured_source_stack_name: `src-gone-${counter}`,
+      blueprint_id: blueprint.id,
+      lifecycle_status: 'detached',
+    });
+    store.upsertTarget({ ...emptyTargetRow(appId, nodeId, Date.now()), target_status: 'tombstoned' });
+    DatabaseService.getInstance().updateBlueprint(blueprint.id, { selector: { type: 'nodes', ids: [] } });
+    vi.spyOn(axios, 'get').mockResolvedValue({
+      status: 200,
+      data: { identities: [{ id: 'k1', recipient: 'age1gone', label: null, createdAt: 1, rotatedAt: null, pin: { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id } }] },
+    });
+
+    const view = await request(app).get(`/api/blueprints/${blueprint.id}/env-delivery`).set('Cookie', adminCookie);
+
+    const left = view.body.nodes.find((n: { nodeId: number }) => n.nodeId === nodeId);
+    expect(left?.keys.map((k: { id: string }) => k.id)).toEqual(['k1']);
+  });
+
+  it('asks no node for keys when the Blueprint never had an application', async () => {
+    const { blueprint } = seed(undefined, { withApplication: false });
+    const get = vi.spyOn(axios, 'get');
+
+    const view = await request(app).get(`/api/blueprints/${blueprint.id}/env-delivery`).set('Cookie', adminCookie);
+
+    expect(view.status).toBe(200);
+    expect(view.body).toEqual({ nodes: [], encryptedFiles: [] });
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("keeps one node's listing failure out of the other nodes' keys", async () => {
+    const first = seed();
+    const db = DatabaseService.getInstance();
+    const secondId = db.getDb().prepare(
+      `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+       VALUES (?, 'remote', 'proxy', '/app/compose', 0, 'online', 'https://second.example.com:1852', 'tok', ?)`,
+    ).run(`keys-node-second-${counter}`, Date.now()).lastInsertRowid as number;
+    db.updateBlueprint(first.blueprint.id, { selector: { type: 'nodes', ids: [first.nodeId, secondId] } });
+    vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockImplementation((id: number) => (
+      { apiUrl: id === secondId ? 'https://second.example.com:1852' : 'https://remote.example.com:1852', apiToken: 'tok', trustedLoopback: false }
+    ));
+    vi.spyOn(axios, 'get').mockImplementation(async (url: string) => {
+      if (url.startsWith('https://second.example.com')) throw new Error('connect ECONNREFUSED');
+      return { status: 200, data: { identities: [{ id: 'k1', recipient: 'age1ok', label: null, createdAt: 1, rotatedAt: null, pin: null }] } };
+    });
+
+    const view = await request(app).get(`/api/blueprints/${first.blueprint.id}/env-delivery`).set('Cookie', adminCookie);
+
+    expect(view.status).toBe(200);
+    const byId = new Map(view.body.nodes.map((n: { nodeId: number }) => [n.nodeId, n]));
+    expect((byId.get(first.nodeId) as { keys: Array<{ id: string }> }).keys.map((k) => k.id)).toEqual(['k1']);
+    expect((byId.get(secondId) as { keysError: string | null }).keysError).toBeTruthy();
   });
 });
 

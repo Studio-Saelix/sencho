@@ -747,6 +747,8 @@ async function gitManagedDeliveryPreview(blueprintId: number): Promise<{
     composeContent: string;
     deliveredEnvWarningIds: Set<string>;
     notDelivered: string[];
+    /** True when the generation holds more such files than `notDelivered` names. */
+    notDeliveredTruncated: boolean;
 } | null> {
     const store = GitOpsStore.getInstance();
     const app = store.getLiveBlueprintApplication(blueprintId);
@@ -761,7 +763,7 @@ async function gitManagedDeliveryPreview(blueprintId: number): Promise<{
             const rel = normalizeEnvInputPath(entry.path);
             if (rel && delivered.has(rel)) deliveredEnvWarningIds.add(`req:envfile:${entry.path}`);
         }
-        return { composeContent: bundle.composeContent, deliveredEnvWarningIds, notDelivered: bundle.otherInputs };
+        return { composeContent: bundle.composeContent, deliveredEnvWarningIds, notDelivered: bundle.otherInputs, notDeliveredTruncated: bundle.otherInputsTruncated };
     } catch (err) {
         console.warn(
             '[BlueprintPreview] Could not read the accepted generation of Blueprint %d: %s',
@@ -873,6 +875,14 @@ export async function buildBlueprintPreview(
                     source: 'requirement',
                     severity: 'warning',
                     message: `${node.name}: ${rel} is not delivered by the rollout and must exist on the node`,
+                });
+            }
+            if (delivery.notDeliveredTruncated) {
+                warnings.push({
+                    id: `undelivered:${node.id}:more`,
+                    source: 'requirement',
+                    severity: 'warning',
+                    message: `${node.name}: more files than listed here are not delivered by the rollout; each must exist on the node`,
                 });
             }
         }

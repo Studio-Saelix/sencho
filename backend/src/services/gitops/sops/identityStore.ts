@@ -153,7 +153,7 @@ export class SopsIdentityStore {
       `SELECT id, recipient, label, created_at, rotated_at, pin_hub_instance_id, pin_blueprint_id
        FROM gitops_sops_identities
        WHERE stack_name = ? AND application_id = ?
-       ORDER BY created_at ASC`,
+       ORDER BY created_at ASC, rowid ASC`,
     ).all(stackName, BLUEPRINT_TARGET_SCOPE) as Array<{
       id: string; recipient: string; label: string | null; created_at: number; rotated_at: number | null;
       pin_hub_instance_id: string | null; pin_blueprint_id: number | null;
