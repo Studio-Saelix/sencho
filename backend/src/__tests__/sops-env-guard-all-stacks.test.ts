@@ -107,6 +107,39 @@ describe('encrypted env guard on stacks without a Git source', () => {
   });
 });
 
+describe('special files the guard meets', () => {
+  async function within<T>(promise: Promise<T>, ms: number): Promise<T | 'timed out'> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<'timed out'>((resolve) => { timer = setTimeout(() => resolve('timed out'), ms); });
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const guard = (stackName: string) => (compose() as unknown as {
+    assertLiveEnvNotEncrypted(name: string): Promise<void>;
+  }).assertLiveEnvNotEncrypted(stackName);
+  const mkfifo = async (target: string) => {
+    const { execFile } = await import('child_process');
+    await new Promise<void>((resolve, reject) => execFile('mkfifo', [target], (err) => (err ? reject(err) : resolve())));
+  };
+
+  it('does not wait on a FIFO in place of the Blueprint marker', async () => {
+    const stackName = plainStack({});
+    const dir = path.join(NodeRegistry.getInstance().getComposeDir(NodeRegistry.getInstance().getDefaultNodeId()), stackName);
+    await mkfifo(path.join(dir, '.blueprint.json'));
+    expect(await within(guard(stackName), 2000)).toBeUndefined();
+  });
+
+  it('still refuses with its own message when .env is a link loop', async () => {
+    const stackName = plainStack({});
+    const dir = path.join(NodeRegistry.getInstance().getComposeDir(NodeRegistry.getInstance().getDefaultNodeId()), stackName);
+    fs.symlinkSync('.env', path.join(dir, '.env'));
+    await expect(guard(stackName)).rejects.toThrow(/Could not read project env file "\.env"/);
+  });
+});
+
 describe('recovery up without a decrypt overlay', () => {
   it('refuses restored ciphertext before Compose runs', async () => {
     const stackName = plainStack({ '.env': AGE_DOTENV });

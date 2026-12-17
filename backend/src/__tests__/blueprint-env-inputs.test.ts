@@ -224,7 +224,9 @@ describe('readAppliedDeliveryBundle', () => {
       'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n',
       '.env': `A=${'x'.repeat(envInputs.ENV_INPUT_FILE_CAP_BYTES * 2)}\n`,
     });
-    // Every size check reports a small file, as if the file grew right after it.
+    // Every size check reports a small file, as if the file grew right after
+    // it: the descriptor's stat, which the reader uses, and a check by path,
+    // which keeps this test failing if the reader ever goes back to one.
     const small = <T extends { size: number }>(stat: T): T => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { size: 10 });
     const realLstat = fsPromises.lstat.bind(fsPromises);
     vi.spyOn(fsPromises, 'lstat').mockImplementation(async (target, opts) => {

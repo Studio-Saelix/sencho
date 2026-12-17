@@ -249,8 +249,9 @@ export async function readAppliedDeliveryBundle(
       problems.push({ path: rel, kind: 'invalid_path' });
       continue;
     }
-    // One descriptor decides the file is regular, measures it and reads it, and
-    // never more than the cap allows, whatever happens to the path meanwhile.
+    // Once opened, one descriptor decides the file is regular, measures it and
+    // reads it, never reading more than the remaining cap, whatever happens to
+    // the path afterwards.
     const read = await readRegularFile(abs, {
       noFollow: true,
       maxBytes: Math.min(ENV_INPUT_FILE_CAP_BYTES, ENV_INPUT_TOTAL_CAP_BYTES - total),
