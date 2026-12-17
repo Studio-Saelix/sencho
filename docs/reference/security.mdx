@@ -41,7 +41,7 @@ Every self-hosted instance includes the full security stack. Some advanced gover
 </Card>
 
 <Card title="Encryption at rest" icon="lock">
-  AES-256-GCM encryption for all sensitive values, with the key stored separately from the database.
+  AES-256-GCM encryption for stored secrets and credentials, with the key stored separately from the database.
 </Card>
 
 <Card title="Rate limiting" icon="gauge">
@@ -219,19 +219,26 @@ For details, see [Audit Log](/features/audit-log).
 
 ## Encryption at rest
 
-Sencho encrypts all sensitive values with AES-256-GCM before writing them to the database. Encrypted fields include:
+Sencho encrypts the secrets and credentials it stores with AES-256-GCM before writing them to disk. Encrypted values include the following, all in the database unless noted:
 
 - TOTP secrets (two-factor authentication)
 - OIDC client secrets and LDAP bind passwords (SSO providers)
-- Git source access tokens
+- Git source credentials (access tokens and SSH deploy keys)
+- Git provider webhook secrets (the current secret and, during a rotation overlap, the previous one)
+- Private keys of SOPS age identities
 - Remote node API tokens
 - Registry credentials (private image registries)
 - Fleet Secrets bundle payloads (env-var key/value pairs)
 - Deploy webhook secrets (the HMAC secret that authenticates each trigger)
 - Cloud backup credentials, for Snapshot Vault and custom S3-compatible storage (access key and secret key)
+- The cloud backup archive passphrase
+- The recovery repository password for volume recovery points
+- The Cloudflare API token of a connected public exposure account
 - Notification channel URLs for Discord, Slack, ntfy, generic webhook and Apprise, because the token is part of the URL
 - The instance signing secret, which signs session cookies, node tokens and Pilot credentials
 - The license key
+- The compose and environment file contents captured in each Fleet Snapshot
+- The private keys in the hub's operator-signing key store, which live in `operator/hub-key.json` in the data directory rather than in the database
 
 A single 32-byte data key seals all of the above. The key is generated automatically on first startup and stored in a dedicated file with 0600 permissions (owner-only read/write). If the file permissions are found to be too permissive at startup, Sencho corrects them automatically.
 
