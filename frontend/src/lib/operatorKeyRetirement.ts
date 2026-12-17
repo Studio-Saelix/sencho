@@ -89,7 +89,7 @@ export const RETIREMENT_STATE_LABEL: Record<RetirementState, string> = {
 
 /**
  * What each state means for this node, and what closes it. A proxy node has no
- * tunnel: the hub pushes the signed retirement to nodes running 0.99.1 or
+ * tunnel: the hub pushes the signed retirement to nodes running 0.100.0 or
  * later. An older proxy node cannot receive it, so updating it closes the gap;
  * removing the retired pin on the node itself closes it sooner.
  */
@@ -105,7 +105,7 @@ export function retirementStateLine(state: RetirementState, nodeMode?: string | 
         case 'cannot_enforce':
             return nodeMode === 'pilot_agent'
                 ? 'This node cannot retire keys and still accepts this key. Update the node, then reconnect it.'
-                : `This node runs a version that cannot receive a retirement from the hub, so it still accepts this key. Update the node to 0.99.1 or later and the hub sends it the retirement. Until then, remove the retired pin on the node itself with DELETE /api/operator-trust/trusted-hubs/${kid ?? '<kid>'}.`;
+                : `This node runs a version that cannot receive a retirement from the hub, so it still accepts this key. Update the node to 0.100.0 or later and the hub sends it the retirement. Until then, remove the retired pin on the node itself with DELETE /api/operator-trust/trusted-hubs/${kid ?? '<kid>'}.`;
         case 'unknown':
             if (nodeMode === 'proxy') {
                 return 'The hub has not been able to reach this node since the key was retired, so it cannot say whether the node still accepts this key.';

@@ -496,7 +496,7 @@ describe('RemoteAdministrationSheet', () => {
             renderPanel({ node: { ...NODE, mode: 'proxy' }, onUpdateNode: vi.fn() });
             const row = await screen.findByTestId('retired-key-row');
             expect(row).toHaveTextContent('cannot receive a retirement from the hub');
-            expect(row).toHaveTextContent('Update the node to 0.99.1 or later');
+            expect(row).toHaveTextContent('Update the node to 0.100.0 or later');
             expect(row).toHaveTextContent(`DELETE /api/operator-trust/trusted-hubs/${RETIRED_KID}`);
             expect(screen.getByTestId('retired-key-update')).toBeInTheDocument();
         });
