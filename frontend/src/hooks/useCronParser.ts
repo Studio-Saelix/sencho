@@ -1,20 +1,32 @@
 import { useEffect, useState } from 'react';
-import { isCronParserLoaded, loadCronParser } from '@/lib/scheduling';
+import { getCronParserStatus, loadCronParser } from '@/lib/scheduling';
+
+export interface CronParserState {
+  ready: boolean;
+  failed: boolean;
+}
 
 /**
- * Starts loading the cron parser and re-renders the caller once it is ready, so
- * `getCronError` and `getCronDescription` apply the scheduler's full rules.
- * Returns whether the parser is loaded.
+ * Starts loading the cron parser and re-renders the caller once it settles, so
+ * `getCronError` and `getCronDescription` apply the scheduler's full rules. A
+ * failed load is reported as `failed` and retried the next time a component
+ * using this hook mounts.
  */
-export function useCronParser(): boolean {
-  const [ready, setReady] = useState(isCronParserLoaded);
+export function useCronParser(): CronParserState {
+  const [status, setStatus] = useState(getCronParserStatus);
   useEffect(() => {
-    if (ready) return;
+    if (getCronParserStatus() === 'ready') {
+      setStatus('ready');
+      return;
+    }
     let active = true;
-    loadCronParser().then(() => { if (active) setReady(true); }).catch((e) => {
-      console.error('Failed to load the cron parser:', e);
-    });
+    loadCronParser()
+      .then(() => { if (active) setStatus('ready'); })
+      .catch((e) => {
+        console.error('Failed to load the cron parser:', e);
+        if (active) setStatus('failed');
+      });
     return () => { active = false; };
-  }, [ready]);
-  return ready;
+  }, []);
+  return { ready: status === 'ready', failed: status === 'failed' };
 }

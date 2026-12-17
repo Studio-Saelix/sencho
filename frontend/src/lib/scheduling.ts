@@ -1,23 +1,47 @@
 import cronstrue from 'cronstrue';
 
 type CronParserModule = typeof import('cron-parser');
+export type CronParserStatus = 'idle' | 'loading' | 'ready' | 'failed';
 
 let cronParser: CronParserModule | null = null;
 let cronParserLoad: Promise<CronParserModule> | null = null;
+let cronParserFailed = false;
+
+// Parse results for the loaded parser, so a render that asks for both the error
+// and the description (or a table with many rows) parses each expression once.
+const MAX_CACHED_EXPRESSIONS = 200;
+const errorCache = new Map<string, string | null>();
+
+export function getCronParserStatus(): CronParserStatus {
+  if (cronParser) return 'ready';
+  if (cronParserLoad) return 'loading';
+  return cronParserFailed ? 'failed' : 'idle';
+}
 
 /**
  * Load the cron parser on demand. It is the same parser the scheduler uses, but
  * it is only needed once an operator edits a schedule, so it stays out of the
- * entry bundle. Until it resolves, `getCronError` applies only the field-count
- * rule and `getCronDescription` returns an empty string.
+ * entry bundle. Until it resolves (or if its chunk fails to load) `getCronError`
+ * applies only the field-count rule and `getCronDescription` falls back to the
+ * plain description library. A failed load is not cached: the next call retries.
  */
 export function loadCronParser(): Promise<CronParserModule> {
-  cronParserLoad ??= import('cron-parser').then((m) => (cronParser = m));
+  if (!cronParserLoad) {
+    cronParserFailed = false;
+    cronParserLoad = import('cron-parser').then(
+      (m) => {
+        cronParser = m;
+        errorCache.clear();
+        return m;
+      },
+      (e: unknown) => {
+        cronParserLoad = null;
+        cronParserFailed = true;
+        throw e;
+      },
+    );
+  }
   return cronParserLoad;
-}
-
-export function isCronParserLoaded(): boolean {
-  return cronParser !== null;
 }
 
 /**
@@ -35,28 +59,35 @@ export function getCronError(expression: string): string | null {
   if (trimmed.split(/\s+/).length >= 6) {
     return 'Cron expression must use 5 fields (minute hour day month weekday). The seconds field is not supported.';
   }
-  if (!cronParser) return null;
+  const parser = cronParser;
+  if (!parser) return null;
+  if (errorCache.has(expression)) return errorCache.get(expression) ?? null;
+  let error: string | null = null;
   try {
-    cronParser.CronExpressionParser.parse(expression).next();
+    parser.CronExpressionParser.parse(expression).next();
   } catch (e) {
-    return `Invalid cron expression: ${e instanceof Error ? e.message : 'unknown'}`;
+    error = `Invalid cron expression: ${e instanceof Error ? e.message : 'unknown'}`;
   }
-  return null;
+  if (errorCache.size >= MAX_CACHED_EXPRESSIONS) errorCache.clear();
+  errorCache.set(expression, error);
+  return error;
 }
 
 /**
- * Human-readable description of a cron expression. Anything the scheduler
- * would refuse is never described. An expression the scheduler accepts but the
- * description library cannot read still gets a neutral line, so the preview
- * never contradicts what save will do.
+ * Human-readable description of a cron expression, empty for blank input.
+ * Anything the scheduler would refuse is never described once the parser has
+ * loaded. While the parser is absent (still loading, or its chunk failed) the
+ * plain description library answers, so the schedule is never blanked. An
+ * expression the scheduler accepts but the description library cannot read gets
+ * a neutral line, so the preview never contradicts what save will do.
  */
 export function getCronDescription(expression: string): string {
-  if (!cronParser) return '';
+  if (!expression.trim()) return '';
   if (getCronError(expression) !== null) return 'Invalid expression';
   try {
     return cronstrue.toString(expression);
   } catch {
-    return 'Custom schedule';
+    return cronParser ? 'Custom schedule' : 'Invalid expression';
   }
 }
 

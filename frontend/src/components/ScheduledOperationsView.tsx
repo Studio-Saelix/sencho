@@ -21,6 +21,7 @@ import { Combobox } from '@/components/ui/combobox';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import type { ScheduledTask, TaskRun, NodeOption } from '@/types/scheduling';
 import { useCronParser } from '@/hooks/useCronParser';
+import { CronCheckerNotice } from '@/components/CronCheckerNotice';
 import {
   getCronDescription,
   getCronError,
@@ -112,7 +113,7 @@ interface ScheduledOperationsViewProps {
 }
 
 export default function ScheduledOperationsView({ filterNodeId, onClearFilter, prefill, onPrefillConsumed }: ScheduledOperationsViewProps) {
-  useCronParser();
+  const cronParser = useCronParser();
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState<'timeline' | 'table'>('timeline');
@@ -673,7 +674,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
   );
   const scheduleInvalid = scheduleMode === 'simple'
     ? !!simpleCronError
-    : (!formCron || !!cronFieldError);
+    : (!formCron.trim() || !!cronFieldError);
   const canSaveWithCurrentTarget = useMemo(() => {
     if (!currentAction) return false;
     return canScheduleAction(can, currentAction, {
@@ -1393,6 +1394,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                   {cronFieldError
                     ? <p className="text-xs text-destructive">{cronFieldError}</p>
                     : <p className="text-xs text-muted-foreground">{getCronDescription(formCron)}</p>}
+                  {cronParser.failed && <CronCheckerNotice />}
                 </>
               )}
             </div>
