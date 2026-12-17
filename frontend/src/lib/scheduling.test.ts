@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import {
   getCronError,
+  loadCronParser,
   getCronDescription,
   buildCron,
   parseCron,
@@ -8,6 +9,10 @@ import {
   getOnceRunAt,
   type SimpleSchedule,
 } from './scheduling';
+
+beforeAll(async () => {
+  await loadCronParser();
+});
 
 function schedule(overrides: Partial<SimpleSchedule> = {}): SimpleSchedule {
   return {

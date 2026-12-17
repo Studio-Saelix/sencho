@@ -1,5 +1,24 @@
 import cronstrue from 'cronstrue';
-import { CronExpressionParser } from 'cron-parser';
+
+type CronParserModule = typeof import('cron-parser');
+
+let cronParser: CronParserModule | null = null;
+let cronParserLoad: Promise<CronParserModule> | null = null;
+
+/**
+ * Load the cron parser on demand. It is the same parser the scheduler uses, but
+ * it is only needed once an operator edits a schedule, so it stays out of the
+ * entry bundle. Until it resolves, `getCronError` applies only the field-count
+ * rule and `getCronDescription` returns an empty string.
+ */
+export function loadCronParser(): Promise<CronParserModule> {
+  cronParserLoad ??= import('cron-parser').then((m) => (cronParser = m));
+  return cronParserLoad;
+}
+
+export function isCronParserLoaded(): boolean {
+  return cronParser !== null;
+}
 
 /**
  * Validate a cron expression with the scheduler's own rules: the same parser
@@ -16,8 +35,9 @@ export function getCronError(expression: string): string | null {
   if (trimmed.split(/\s+/).length >= 6) {
     return 'Cron expression must use 5 fields (minute hour day month weekday). The seconds field is not supported.';
   }
+  if (!cronParser) return null;
   try {
-    CronExpressionParser.parse(expression).next();
+    cronParser.CronExpressionParser.parse(expression).next();
   } catch (e) {
     return `Invalid cron expression: ${e instanceof Error ? e.message : 'unknown'}`;
   }
@@ -31,6 +51,7 @@ export function getCronError(expression: string): string | null {
  * never contradicts what save will do.
  */
 export function getCronDescription(expression: string): string {
+  if (!cronParser) return '';
   if (getCronError(expression) !== null) return 'Invalid expression';
   try {
     return cronstrue.toString(expression);

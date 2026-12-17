@@ -17,6 +17,7 @@ import { SENCHO_SETTINGS_CHANGED } from '@/lib/events';
 import { useNodes } from '@/context/NodeContext';
 import { useAuth } from '@/context/AuthContext';
 import { formatTimeAgo, formatTimeUntil } from '@/lib/relativeTime';
+import { useCronParser } from '@/hooks/useCronParser';
 import { getCronDescription, getCronError } from '@/lib/scheduling';
 import { SettingsSection } from './SettingsSection';
 import { SettingsField } from './SettingsField';
@@ -46,6 +47,7 @@ function SectionSkeleton() {
 }
 
 export function UpdatesSection() {
+  useCronParser();
     const { activeNode, activeNodeMeta } = useNodes();
     const nodeId = activeNode?.id ?? null;
     const usesHubScanner = activeNode?.type === 'remote'

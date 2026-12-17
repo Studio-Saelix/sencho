@@ -9,6 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { useCronParser } from '@/hooks/useCronParser';
 import { getCronDescription, type SimpleFrequency, type SimpleSchedule } from '@/lib/scheduling';
 import { cn } from '@/lib/utils';
 
@@ -62,6 +63,7 @@ interface ScheduleSimplePanelProps {
 }
 
 export function ScheduleSimplePanel({ value, onChange, derivedCron, error }: ScheduleSimplePanelProps) {
+  useCronParser();
   const patch = (partial: Partial<SimpleSchedule>) => onChange({ ...value, ...partial });
 
   const toggleWeekday = (day: number, checked: boolean) => {

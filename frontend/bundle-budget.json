@@ -6,7 +6,7 @@
     "preload-js": 75,
     "first-load-js": 2170,
     "initial-css": 75,
-    "lazy-js": 290,
+    "lazy-js": 325,
     "lazy-css": 10,
     "workers": 2320,
     "monaco": 1225,
