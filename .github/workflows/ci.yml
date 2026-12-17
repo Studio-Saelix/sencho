@@ -331,10 +331,13 @@ jobs:
       # node binary itself. This reads `node --version` and the OpenSSL version
       # from the built amd64 image, then from the runtime base image of the
       # Dockerfile for arm64 (the arm64 image is only built by the multi-arch
-      # push, after the gates, and the final stage adds no other node binary),
-      # run under QEMU. Warn only in PR CI, so an unrelated PR is not blocked when a security release lands; the release gate fails. It compares both with the latest security release of the
-      # same Node major line from nodejs.org. An unreachable index is a warning,
-      # never a silent pass.
+      # push, after the gates), run under QEMU. The step fails if the final
+      # Dockerfile stage installs or copies its own node, since the arm64 read
+      # would then be wrong. Node is compared with the latest security release
+      # of the same major line from nodejs.org. OpenSSL is printed for release
+      # evidence, not compared: Node bundles it, so it moves with Node.
+      # Warn only in PR CI, so an unrelated PR is not blocked when a security
+      # release lands; the release gate fails. An unreachable index also warns.
       - name: Check the Node runtime against Node security releases
         run: |
           set -euo pipefail

@@ -38,6 +38,10 @@ on:
         description: 'Published recovery helper digest (sha256:...)'
         type: string
         required: false
+      node_runtime_check_override:
+        description: 'Reason to accept an unreachable Node release index in the Node runtime gate (a nodejs.org outage); never excuses a runtime that is behind'
+        type: string
+        required: false
 
 concurrency:
   # Ref-scoped so two different release tags (e.g. v0.86.4 and v0.86.5) cannot
@@ -236,11 +240,19 @@ jobs:
       # node binary itself. This reads `node --version` and the OpenSSL version
       # from the built amd64 image, then from the runtime base image of the
       # Dockerfile for arm64 (the arm64 image is only built by the multi-arch
-      # push, after the gates, and the final stage adds no other node binary),
-      # run under QEMU. Release gate: it fails when the runtime is behind. It compares both with the latest security release of the
-      # same Node major line from nodejs.org. An unreachable index is a warning,
-      # never a silent pass.
+      # push, after the gates), run under QEMU. The step fails if the final
+      # Dockerfile stage installs or copies its own node, since the arm64 read
+      # would then be wrong. Node is compared with the latest security release
+      # of the same major line from nodejs.org. OpenSSL is printed for release
+      # evidence, not compared: Node bundles it, so it moves with Node.
+      # Release gate: fails when the runtime is behind. An unreachable or
+      # unusable release index also fails, because the runtime would ship
+      # unchecked. For a nodejs.org outage, record a reason in the
+      # NODE_RUNTIME_CHECK_OVERRIDE repository variable (or the workflow
+      # dispatch input); the reason is printed in this log for the release audit.
       - name: Check the Node runtime against Node security releases
+        env:
+          NODE_RUNTIME_CHECK_OVERRIDE: ${{ inputs.node_runtime_check_override || vars.NODE_RUNTIME_CHECK_OVERRIDE }}
         run: |
           set -euo pipefail
           node scripts/check-node-runtime.mjs --label amd64 --image localhost/sencho:release-scan --mode fail

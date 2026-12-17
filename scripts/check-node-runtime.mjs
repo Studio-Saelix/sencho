@@ -22,10 +22,19 @@
  *   fail (default) exits 1 when the runtime is behind a security release.
  *   warn           prints a warning annotation and exits 0.
  *
- * An unreachable or malformed index.json never passes silently: it prints a
- * warning annotation and exits 0 in both modes, because the verdict is unknown
- * and a nodejs.org outage must not block an unrelated PR or a release re-run.
- * An image whose version cannot be read exits 1 in both modes.
+ * An unknown verdict never passes silently. Unknown means the index is
+ * unreachable, is not an array, is empty, or lists no security release for the
+ * image's major line. In warn mode it prints a warning annotation and exits 0.
+ * In fail mode it prints the same annotation as an error and exits 1, so a
+ * release cannot ship unchecked. Two recorded overrides turn that failure into
+ * a warning:
+ *   --override <reason>   or the NODE_RUNTIME_CHECK_OVERRIDE environment
+ *                         variable, for a nodejs.org outage. The reason is
+ *                         printed so the release audit can quote it.
+ *   --index-file <path>   a pinned index snapshot, read instead of the network.
+ * An image whose version cannot be read exits 1 in both modes, and so does a
+ * Dockerfile whose final stage installs or copies its own node (the arm64
+ * check reads the runtime base image, so that would make it read the wrong one).
  */
 
 import { execFileSync } from 'node:child_process'
@@ -102,6 +111,29 @@ export function lastFromRef(dockerfile) {
   return ref
 }
 
+/**
+ * Lines of the final Dockerfile stage that bring in a node other than the base
+ * image's: an apk install of nodejs or a copied `node` binary. A copied
+ * node_modules directory is fine.
+ */
+export function finalStageNodeViolations(dockerfile) {
+  const joined = dockerfile.replace(/\\\r?\n/g, ' ')
+  const lines = joined.split(/\r?\n/)
+  let start = 0
+  lines.forEach((line, i) => {
+    if (/^\s*FROM\s/i.test(line)) start = i
+  })
+  return lines
+    .slice(start + 1)
+    .map((line) => line.trim())
+    .filter((line) => !line.startsWith('#'))
+    .filter(
+      (line) =>
+        /\bapk\s+(?:\S+\s+)*?add\b.*(?:^|[\s'"])(?:nodejs|nodejs-current|node)(?:[=<>~][^\s]*)?(?:['"\s]|$)/.test(line) ||
+        (/^(?:COPY|ADD)\s/i.test(line) && /(?:^|[\s/])node(?:\s|$)/.test(line)),
+    )
+}
+
 function readFromImage(image, platform) {
   const args = ['run', '--rm']
   if (platform) args.push('--platform', platform)
@@ -136,8 +168,18 @@ export async function run(argv, { fetchImpl = fetch, fetchOptions = {}, read = r
     return 2
   }
 
-  let runtime
   const label = opts.label ?? opts.platform ?? 'image'
+  const override = (opts.override ?? process.env.NODE_RUNTIME_CHECK_OVERRIDE ?? '').trim()
+
+  if (opts.dockerfile) {
+    const violations = finalStageNodeViolations(readFile(opts.dockerfile, 'utf8'))
+    if (violations.length > 0) {
+      annotate('error', `[${label}] the final Dockerfile stage brings in its own node (${violations.join(' | ')}); the arm64 check reads the runtime base image and would read the wrong runtime`)
+      return 1
+    }
+  }
+
+  let runtime
   try {
     if (opts.nodeVersion) {
       runtime = { version: opts.nodeVersion, openssl: opts.openssl ?? 'unknown' }
@@ -150,28 +192,40 @@ export async function run(argv, { fetchImpl = fetch, fetchOptions = {}, read = r
     annotate('error', `[${label}] could not read the Node runtime version: ${err.message}`)
     return 1
   }
+  console.log(`[${label}] image Node ${runtime.version}, OpenSSL ${runtime.openssl}`)
+  if (opts.indexFile) console.log(`[${label}] using the pinned Node release index snapshot ${opts.indexFile}`)
+
+  // The verdict is unknown: warn mode warns, fail mode fails unless overridden.
+  const unknown = (why) => {
+    const message = `[${label}] the runtime was NOT checked against Node security releases: ${why}`
+    if (opts.mode === 'warn') {
+      annotate('warning', message)
+      return 0
+    }
+    if (override) {
+      annotate('warning', `${message}. Overridden by NODE_RUNTIME_CHECK_OVERRIDE: ${override}`)
+      return 0
+    }
+    annotate('error', `${message}. Fix the cause and re-run, or record an override with NODE_RUNTIME_CHECK_OVERRIDE=<reason>`)
+    return 1
+  }
 
   let index
   try {
     index = opts.indexFile ? JSON.parse(readFile(opts.indexFile, 'utf8')) : await fetchIndex(fetchImpl, fetchOptions)
   } catch (err) {
-    console.log(`[${label}] image Node ${runtime.version}, OpenSSL ${runtime.openssl}`)
-    annotate('warning', `[${label}] could not read the Node release index (${err.message}); the runtime was NOT checked against security releases`)
-    return 0
+    return unknown(`could not read the Node release index (${err.message})`)
   }
 
   const verdict = evaluate(runtime.version, index)
-  console.log(`[${label}] image Node ${runtime.version}, OpenSSL ${runtime.openssl}`)
   switch (verdict.status) {
     case 'unreadable':
       annotate('error', `[${label}] unrecognised Node version "${runtime.version}"`)
       return 1
     case 'index-invalid':
-      annotate('warning', `[${label}] the Node release index has an unexpected shape; the runtime was NOT checked`)
-      return 0
+      return unknown('the Node release index is not an array')
     case 'no-security-release':
-      console.log(`[${label}] the release index lists no security release for the v${verdict.major} line`)
-      return 0
+      return unknown(`the release index lists no security release for the v${verdict.major} line`)
     case 'current':
       console.log(`[${label}] latest Node security release: ${verdict.latest} (${verdict.latestDate}); the image is not behind it`)
       return 0

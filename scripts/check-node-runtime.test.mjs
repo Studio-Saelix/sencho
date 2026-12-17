@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { evaluate, fetchIndex, lastFromRef, latestSecurityRelease, parseVersion, run } from './check-node-runtime.mjs'
+import { evaluate, fetchIndex, finalStageNodeViolations, lastFromRef, latestSecurityRelease, parseVersion, run } from './check-node-runtime.mjs'
 
 const entry = (version, security, date = '2026-01-01') => ({ version, date, security })
 
@@ -76,6 +76,24 @@ describe('lastFromRef', () => {
   it('returns null without a FROM', () => assert.equal(lastFromRef('RUN x'), null))
 })
 
+describe('finalStageNodeViolations', () => {
+  const stage = (body) => `FROM node:26 AS build\nRUN apk add --no-cache nodejs\nFROM node:26.15.0-alpine\n${body}\n`
+  it('ignores earlier stages and a copied node_modules', () => {
+    assert.deepEqual(finalStageNodeViolations(stage('COPY --from=prod-deps /app/node_modules ./node_modules\nRUN apk add --no-cache bash git')), [])
+  })
+  it('flags an apk install of nodejs, including a continuation and quotes', () => {
+    assert.equal(finalStageNodeViolations(stage('RUN apk upgrade --no-cache && \\\n    apk add --no-cache bash "nodejs>=26"')).length, 1)
+    assert.equal(finalStageNodeViolations(stage('RUN apk add nodejs-current')).length, 1)
+  })
+  it('flags a copied node binary', () => {
+    assert.equal(finalStageNodeViolations(stage('COPY --from=build /usr/local/bin/node /usr/local/bin/node')).length, 1)
+  })
+  it('passes the repository Dockerfile', async () => {
+    const { readFileSync } = await import('node:fs')
+    assert.deepEqual(finalStageNodeViolations(readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8')), [])
+  })
+})
+
 describe('fetchIndex', () => {
   const ok = (body) => async () => ({ ok: true, status: 200, json: async () => body })
   it('returns the parsed index', async () => {
@@ -131,14 +149,80 @@ describe('run', () => {
     const { code } = await capture(() => run(args('v26.15.0', 'fail'), withIndex(BEHIND_NON_SECURITY)))
     assert.equal(code, 0)
   })
-  it('warns loudly, and still prints the image versions, when the index is unreachable', async () => {
-    const down = { fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND') }, fetchOptions: { delayMs: 0 } }
-    for (const mode of ['fail', 'warn']) {
-      const { code, lines } = await capture(() => run(args('v26.15.0', mode), down))
-      assert.equal(code, 0)
+  const down = { fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND') }, fetchOptions: { delayMs: 0 } }
+  const keepEnv = async (value, fn) => {
+    const saved = process.env.NODE_RUNTIME_CHECK_OVERRIDE
+    if (value === undefined) delete process.env.NODE_RUNTIME_CHECK_OVERRIDE
+    else process.env.NODE_RUNTIME_CHECK_OVERRIDE = value
+    try {
+      return await fn()
+    } finally {
+      if (saved === undefined) delete process.env.NODE_RUNTIME_CHECK_OVERRIDE
+      else process.env.NODE_RUNTIME_CHECK_OVERRIDE = saved
+    }
+  }
+  const unknownCases = {
+    'an unreachable index': down,
+    'a non-array body': withIndex({ not: 'an array' }),
+    'an empty index': withIndex([]),
+    'an index without a security release for the line': withIndex(NO_LINE),
+  }
+
+  for (const [name, deps] of Object.entries(unknownCases)) {
+    it(`fails closed in fail mode on ${name}, still printing the image versions`, async () => {
+      const { code, lines } = await keepEnv(undefined, () => capture(() => run(args('v26.15.0', 'fail'), deps)))
+      assert.equal(code, 1)
       assert.match(lines.join('\n'), /image Node v26\.15\.0, OpenSSL 3\.5\.4/)
       assert.match(lines.join('\n'), /NOT checked/)
+      assert.match(lines.join('\n'), /NODE_RUNTIME_CHECK_OVERRIDE/)
+    })
+    it(`only warns in warn mode on ${name}`, async () => {
+      const { code, lines } = await keepEnv(undefined, () => capture(() => run(args('v26.15.0', 'warn'), deps)))
+      assert.equal(code, 0)
+      assert.match(lines.join('\n'), /NOT checked/)
+    })
+    it(`turns the failure into a recorded warning with an override reason on ${name}`, async () => {
+      const { code, lines } = await keepEnv(undefined, () =>
+        capture(() => run([...args('v26.15.0', 'fail'), '--override', 'nodejs.org outage'], deps)))
+      assert.equal(code, 0)
+      assert.match(lines.join('\n'), /Overridden by NODE_RUNTIME_CHECK_OVERRIDE: nodejs\.org outage/)
+    })
+  }
+
+  it('reads the override reason from the environment variable', async () => {
+    const { code, lines } = await keepEnv('outage 2026-12', () => capture(() => run(args('v26.15.0', 'fail'), down)))
+    assert.equal(code, 0)
+    assert.match(lines.join('\n'), /outage 2026-12/)
+  })
+  it('does not treat an empty or blank override as an override', async () => {
+    const { code } = await keepEnv('   ', () => capture(() => run(args('v26.15.0', 'fail'), down)))
+    assert.equal(code, 1)
+  })
+  it('never lets an override excuse an image that is behind', async () => {
+    const { code } = await keepEnv('outage', () => capture(() => run([...args('v26.15.0', 'fail'), '--override', 'x'], withIndex(BEHIND_SECURITY))))
+    assert.equal(code, 1)
+  })
+  it('reads a pinned index snapshot instead of the network', async () => {
+    const readFile = (path) => {
+      assert.equal(path, 'snapshot.json')
+      return JSON.stringify(CURRENT)
     }
+    const { code, lines } = await keepEnv(undefined, () =>
+      capture(() => run([...args('v26.15.0', 'fail'), '--index-file', 'snapshot.json'], { ...down, readFile })))
+    assert.equal(code, 0)
+    assert.match(lines.join('\n'), /pinned Node release index snapshot snapshot\.json/)
+    assert.match(lines.join('\n'), /not behind it/)
+  })
+  it('fails closed on a pinned snapshot that cannot be read', async () => {
+    const readFile = () => { throw new Error('ENOENT') }
+    const { code } = await keepEnv(undefined, () =>
+      capture(() => run([...args('v26.15.0', 'fail'), '--index-file', 'missing.json'], { ...down, readFile })))
+    assert.equal(code, 1)
+  })
+  it('fails when the final Dockerfile stage brings in its own node', async () => {
+    const readFile = () => 'FROM node:26.15.0\nRUN apk add --no-cache nodejs\n'
+    const { code } = await capture(() => run(['--dockerfile', 'Dockerfile', '--mode', 'warn'], { ...withIndex(CURRENT), readFile, read: () => ({ version: 'v26.15.0', openssl: '3' }) }))
+    assert.equal(code, 1)
   })
   it('reads the version from the image through the injected reader', async () => {
     const read = (image, platform) => {
