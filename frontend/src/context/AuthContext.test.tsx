@@ -143,6 +143,24 @@ describe('AuthContext sign out', () => {
 
     expect(calls).toHaveLength(2);
     expect(result.current.appStatus).toBe('authenticated');
-    expect(toastError).toHaveBeenCalledWith('Could not sign out: the server did not answer. You are still signed in. Try again.');
+    expect(toastError).toHaveBeenCalledWith('Could not sign out: the server could not confirm it. You are still signed in. Try again.');
+  });
+
+  it('keeps a cancelled two-factor challenge on screen and says so when the server never confirms', async () => {
+    const { toast } = await import('@/components/ui/toast-store');
+    const toastError = vi.spyOn(toast, 'error');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const calls = stubServer([
+      () => Promise.reject(new TypeError('network down')),
+      () => Promise.reject(new TypeError('network down')),
+    ]);
+    const { result } = renderHook(() => useAuth(), { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.appStatus).toBe('authenticated'));
+
+    await act(async () => result.current.cancelMfa());
+
+    expect(calls).toHaveLength(2);
+    expect(result.current.appStatus).toBe('authenticated');
+    expect(toastError).toHaveBeenCalledWith('Could not cancel the sign-in: the server could not confirm it. Try again.');
   });
 });

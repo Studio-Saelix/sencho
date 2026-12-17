@@ -67,6 +67,9 @@ function signalAuthChanged(): void {
   }
 }
 
+/** How long one sign-out request may wait for the server. */
+const SIGN_OUT_TIMEOUT_MS = 10_000;
+
 /**
  * Ask the server to end this browser's session, retrying once. Resolves true
  * only when the server confirmed it. The session cookie is httpOnly, so the
@@ -75,7 +78,11 @@ function signalAuthChanged(): void {
 async function requestSignOut(): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const response = await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      const response = await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        signal: AbortSignal.timeout(SIGN_OUT_TIMEOUT_MS),
+      });
       if (response.ok) return true;
       console.error('Sign out failed with status', response.status);
     } catch (error) {
@@ -329,7 +336,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const cancelMfa = async () => {
     if (!(await requestSignOut())) {
-      toast.error('Could not cancel the sign-in: the server did not answer. Try again.');
+      toast.error('Could not cancel the sign-in: the server could not confirm it. Try again.');
       return;
     }
     clearStackStatusesFetch();
@@ -342,7 +349,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     if (!(await requestSignOut())) {
-      toast.error('Could not sign out: the server did not answer. You are still signed in. Try again.');
+      toast.error('Could not sign out: the server could not confirm it. You are still signed in. Try again.');
       return;
     }
     clearStackStatusesFetch();

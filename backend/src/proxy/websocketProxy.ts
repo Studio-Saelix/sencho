@@ -20,6 +20,9 @@ wsProxyServer.on('error', (err, _req, socket) => {
   } catch { /* ignore */ }
 });
 
+/** How long the client leg may take to flush after the node's leg closes. */
+const BRIDGE_CLOSE_GRACE_MS = 1000;
+
 /**
  * Tie the two legs of every bridged WebSocket together. http-proxy pipes the
  * client socket and the upstream socket into each other, but a destroyed
@@ -30,6 +33,10 @@ wsProxyServer.on('error', (err, _req, socket) => {
  */
 export function bindBridgedSocketLifetimes(proxyReq: ClientRequest, socket: Duplex): void {
   const abortUpstream = (): void => { proxyReq.destroy(); };
+  if (socket.destroyed) {
+    abortUpstream();
+    return;
+  }
   socket.once('close', abortUpstream);
   proxyReq.once('upgrade', (_res: IncomingMessage, proxySocket: Duplex) => {
     socket.off('close', abortUpstream);
@@ -38,7 +45,13 @@ export function bindBridgedSocketLifetimes(proxyReq: ClientRequest, socket: Dupl
       return;
     }
     socket.once('close', () => proxySocket.destroy());
-    proxySocket.once('close', () => socket.destroy());
+    // Let the client side flush what the node already sent (its close frame,
+    // the last terminal output) before the socket goes, then make sure it does.
+    proxySocket.once('close', () => {
+      if (socket.destroyed) return;
+      socket.end();
+      setTimeout(() => socket.destroy(), BRIDGE_CLOSE_GRACE_MS).unref();
+    });
   });
 }
 

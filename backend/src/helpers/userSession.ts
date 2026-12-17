@@ -9,8 +9,8 @@ import { SessionConnectionRegistry } from '../services/SessionConnectionRegistry
 import { MAX_ACTIVE_SESSIONS_PER_USER } from './constants';
 
 /**
- * Why a presented session was refused. Every reason produces the same answer
- * to the client; the reason is only logged.
+ * Why a presented session was refused. The reason is logged; on HTTP only a
+ * missing user gets its own message, and every WebSocket refusal is the same.
  */
 export type SessionRefusal =
   | 'no-user'
@@ -22,7 +22,8 @@ export type SessionRefusal =
   | 'expired'
   | 'version';
 
-type RowCheck = { ok: true; session: UserSession } | { ok: false; reason: SessionRefusal };
+export type SessionRefused = { ok: false; reason: SessionRefusal };
+export type SessionRowCheck = { ok: true; session: UserSession } | SessionRefused;
 
 /**
  * A session row is usable when it exists, belongs to `userId`, is of `kind`,
@@ -30,7 +31,7 @@ type RowCheck = { ok: true; session: UserSession } | { ok: false; reason: Sessio
  * the rule is default deny, so a token minted before sessions had ids, a lost
  * row or a restored database signs the user out rather than letting a token in.
  */
-function checkSessionRow(sid: unknown, userId: number, kind: UserSessionKind): RowCheck {
+function checkSessionRow(sid: unknown, userId: number, kind: UserSessionKind): SessionRowCheck {
   if (typeof sid !== 'string' || sid.length === 0) return { ok: false, reason: 'no-sid' };
   const session = DatabaseService.getInstance().getUserSession(sid);
   if (!session) return { ok: false, reason: 'unknown-session' };
@@ -43,7 +44,7 @@ function checkSessionRow(sid: unknown, userId: number, kind: UserSessionKind): R
 
 export type UserSessionResolution =
   | { ok: true; user: User; session: UserSession }
-  | { ok: false; reason: SessionRefusal };
+  | SessionRefused;
 
 /**
  * The one check for a user-session token (a verified JWT without a scope), on
@@ -59,14 +60,14 @@ export function resolveUserSession(claims: { username?: unknown; tv?: unknown; s
   if (!user) return { ok: false, reason: 'no-user' };
   const row = checkSessionRow(claims.sid, user.id, 'session');
   if (!row.ok) return row;
-  // A token without a tv claim was minted when token_version was 1.
+  // A missing tv claim counts as version 1, as it always has.
   const tv = typeof claims.tv === 'number' ? claims.tv : 1;
   if (user.token_version !== tv) return { ok: false, reason: 'version' };
   return { ok: true, user, session: row.session };
 }
 
 /** The same check for a pending two-factor challenge token. */
-export function resolvePendingSession(claims: { user_id?: unknown; sid?: unknown }): RowCheck {
+export function resolvePendingSession(claims: { user_id?: unknown; sid?: unknown }): SessionRowCheck {
   if (typeof claims.user_id !== 'number') return { ok: false, reason: 'no-user' };
   return checkSessionRow(claims.sid, claims.user_id, 'mfa_pending');
 }

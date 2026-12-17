@@ -211,12 +211,13 @@ authRouter.put('/password', authMiddleware, async (req: Request, res: Response):
 });
 
 /**
- * End the sessions this request presents: the session token (Bearer first,
- * then cookie, the same precedence as authMiddleware) and any pending
- * two-factor challenge cookie. An expired copy still names its session, so the
- * signature is checked with expiry ignored; that verification decides only
- * which session to end and never authenticates anything. Each session ended
- * here leaves one audit row.
+ * End every session this request presents: a session token sent as Bearer,
+ * the session cookie, and the pending two-factor challenge cookie. A stray or
+ * foreign Bearer therefore cannot shield the cookie's session. An expired copy
+ * still names its session, so the signature is checked with expiry ignored;
+ * that verification decides only which session to end and never
+ * authenticates anything. Each signed-in session ended here leaves one audit
+ * row; a pending challenge ends without one.
  */
 function endPresentedSessions(req: Request): void {
   const db = DatabaseService.getInstance();
@@ -224,7 +225,7 @@ function endPresentedSessions(req: Request): void {
   if (!jwtSecret) return;
   const authorization = req.headers.authorization;
   const bearerToken = authorization?.startsWith('Bearer ') ? authorization.slice(7) : undefined;
-  const presented = [bearerToken || req.cookies?.[COOKIE_NAME], req.cookies?.[MFA_PENDING_COOKIE_NAME]];
+  const presented = [bearerToken, req.cookies?.[COOKIE_NAME], req.cookies?.[MFA_PENDING_COOKIE_NAME]];
   for (const token of presented) {
     if (typeof token !== 'string' || !token) continue;
     let claims: { scope?: unknown; sid?: unknown };
@@ -264,8 +265,10 @@ function auditSignOut(req: Request, session: UserSession): void {
   }
 }
 
-// Always answers 200 with the same body and clears both cookies, whatever was
-// presented: a missing, expired or foreign token simply ends nothing.
+// Answers 200 with the same body and clears both cookies whatever was
+// presented: a missing, expired or foreign token simply ends nothing. Only a
+// failure to end a presented session answers 500 and keeps the cookies, so the
+// client knows the session is still live and can retry.
 authRouter.post('/logout', (req: Request, res: Response): void => {
   try {
     endPresentedSessions(req);

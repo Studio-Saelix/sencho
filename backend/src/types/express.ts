@@ -22,7 +22,7 @@ declare global {
       mfaPendingUserId?: number;
       /** True when the pending MFA session originated from an SSO login (LDAP or OIDC) rather than a password login. */
       mfaPendingSso?: boolean;
-      /** True when the caller's current user-session cookie was issued with "stay signed in". Read by reissueSessionAfterTokenBump so a password/MFA change doesn't silently shorten a remembered session. */
+      /** True when the caller's session was started with "stay signed in" (read from its session record). Read by reissueSessionAfterTokenBump so a password/MFA change doesn't silently shorten a remembered session. */
       sessionRemember?: boolean;
       /** Id of the user session that authenticated this request (the token's sid). Set by authMiddleware for session cookies and session Bearer tokens only. */
       sessionId?: string;

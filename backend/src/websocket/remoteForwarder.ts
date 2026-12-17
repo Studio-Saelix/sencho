@@ -157,5 +157,8 @@ export async function handleRemoteForwarder(
   fwdUrl.searchParams.delete('nodeId');
   req.url = fwdUrl.pathname + (fwdUrl.searchParams.toString() ? `?${fwdUrl.searchParams.toString()}` : '');
   const agent = target.apiUrl.startsWith('https:') ? safeHttpsAgent : safeHttpAgent;
+  // The awaits above leave time for the client to go away (or for sign out to
+  // close it). Do not open the remote leg for a socket that is already gone.
+  if (socket.destroyed) return;
   wsProxyServer.ws(req, socket, head, isPilotLoopback ? { target: wsTarget } : { target: wsTarget, agent });
 }

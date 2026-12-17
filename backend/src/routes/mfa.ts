@@ -91,7 +91,8 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
     }
 
     // The challenge is a session of its own: one that was cancelled, already
-    // completed or timed out is refused before any code is checked.
+    // completed or timed out is refused before any code is checked. Ending it
+    // below is what makes it single use.
     const pending = resolvePendingSession(decoded);
     if (!pending.ok) {
       clearMfaPendingCookie(res, req);
@@ -184,8 +185,14 @@ mfaRouter.post('/login/mfa', authRateLimiter, async (req: Request, res: Response
 
     db.clearMfaFailures(decoded.user_id);
     clearMfaPendingCookie(res, req);
-    // The challenge is spent: a copy of its cookie cannot complete it again.
-    endUserSession(pending.session.id);
+    // Ending the challenge is the single decision point: only the request that
+    // ends it gets a session. A concurrent completion, or a sign out (Cancel)
+    // that landed while the code was being checked, already ended it.
+    if (!endUserSession(pending.session.id)) {
+      console.log('[Auth] Two-factor challenge already ended, no session issued:', user.username);
+      res.status(401).json({ error: 'Two-factor challenge expired. Please sign in again.' });
+      return;
+    }
     issueSessionCookie(res, req, user, jwtSecret, pending.session.remember === 1);
     console.log('[Auth] MFA challenge cleared:', user.username);
     if (isDebugEnabled()) console.log('[MFA:diag] login/mfa: success user=', user.username, 'durationMs=', Date.now() - startedAt);

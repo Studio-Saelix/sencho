@@ -249,12 +249,13 @@ export function attachUpgrade(
       // granted interactive terminal access (host console or container exec).
       const isProxyToken = decoded.scope === 'node_proxy';
 
-      // For user session tokens (no scope), resolve against DB for up-to-date
-      // role and token_version checks. Scoped tokens (api_token, node_proxy,
+      // Every unscoped token is a user session and goes through the session
+      // resolver (role, session and token_version), with no exception for a
+      // token that names no user. Scoped tokens (api_token, node_proxy,
       // console_session) skip this: they are validated by their own logic
       // above or by the gateway that issued them.
       let wsResolvedUser: { username: string; role: UserRole; token_version: number } | undefined;
-      if (!decoded.scope && decoded.username) {
+      if (!decoded.scope) {
         // The same resolver as authMiddleware: user exists, the token's session
         // is active, and the token version matches.
         const resolved = resolveUserSession(decoded);

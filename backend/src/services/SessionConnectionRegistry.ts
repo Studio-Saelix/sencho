@@ -1,6 +1,7 @@
 import type { Duplex } from 'stream';
 import type { IncomingMessage } from 'http';
 import type { Request, Response } from 'express';
+import { DatabaseService } from './DatabaseService';
 
 /**
  * Live connections opened with a user session, keyed by the session id (sid).
@@ -8,8 +9,9 @@ import type { Request, Response } from 'express';
  * Authentication on a WebSocket or a server-sent event stream happens once,
  * when it opens. Signing out ends the session in the database, and this
  * registry is how the same sign out also ends the streams that session already
- * holds open. Entries are removed when their connection closes, so the map
- * holds only open connections. Per process; sessions never cross instances.
+ * holds open, and a connection registered after its session ended is closed
+ * at once. Entries are removed when their connection closes, so the map holds
+ * only open connections. Per process; sessions never cross instances.
  */
 export class SessionConnectionRegistry {
   private static instance: SessionConnectionRegistry | undefined;
@@ -60,13 +62,26 @@ export class SessionConnectionRegistry {
 }
 
 /**
+ * True when the session row is still usable. Checked after registering, so a
+ * sign out that ran between authentication and registration (a remote stream
+ * registers only when the node's headers arrive) cannot leave a connection
+ * open under a session that is already over.
+ */
+function sessionStillActive(sid: string): boolean {
+  const row = DatabaseService.getInstance().getUserSession(sid);
+  return row !== undefined && row.revoked_at === null && row.expires_at >= Date.now();
+}
+
+/**
  * Tie a raw upgrade socket to its session: signing out destroys it. Destroying
  * the socket ends any handler built on it, local or bridged to a remote node.
  */
 export function trackSessionSocket(sid: string, socket: Duplex): void {
   if (socket.destroyed) return;
-  const unregister = SessionConnectionRegistry.getInstance().register(sid, () => socket.destroy());
+  const close = (): void => { socket.destroy(); };
+  const unregister = SessionConnectionRegistry.getInstance().register(sid, close);
   socket.once('close', unregister);
+  if (!sessionStillActive(sid)) close();
 }
 
 /**
@@ -78,9 +93,11 @@ export function trackSessionSocket(sid: string, socket: Duplex): void {
 export function trackSessionStream(req: Request, res: Response, upstream?: IncomingMessage): void {
   const sid = req.sessionId;
   if (!sid || res.writableEnded || res.destroyed) return;
-  const unregister = SessionConnectionRegistry.getInstance().register(sid, () => {
+  const close = (): void => {
     upstream?.destroy();
     res.destroy();
-  });
+  };
+  const unregister = SessionConnectionRegistry.getInstance().register(sid, close);
   res.once('close', unregister);
+  if (!sessionStillActive(sid)) close();
 }

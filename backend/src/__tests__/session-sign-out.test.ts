@@ -8,7 +8,7 @@
  * builds minted, is refused. The pending two-factor challenge is a session of
  * its own and ends the same way.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
@@ -341,3 +341,68 @@ describe('session rows', () => {
     expect(db.getUserSession(kept)).toBeUndefined();
   });
 });
+
+describe('sign out edge cases', () => {
+  it('ends the cookie\'s session even when a stray Bearer header comes with it', async () => {
+    const token = await signIn();
+    const res = await request(app)
+      .post('/api/auth/logout')
+      .set('Authorization', 'Bearer not-a-session')
+      .set('Cookie', `sencho_token=${token}`);
+    expect(res.status).toBe(200);
+    expect((await check(token)).status).toBe(401);
+  });
+
+  it('answers 500 and keeps the cookies when the session cannot be ended', async () => {
+    const token = await signIn();
+    const db = DatabaseService.getInstance();
+    const spy = vi.spyOn(db, 'revokeUserSession').mockImplementation(() => { throw new Error('database is locked'); });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await signOut(token);
+      expect(res.status).toBe(500);
+      const cleared = (res.headers['set-cookie'] as unknown as string[] | undefined) ?? [];
+      expect(cleared.some((c) => c.startsWith('sencho_token='))).toBe(false);
+    } finally {
+      spy.mockRestore();
+      vi.mocked(console.error).mockRestore();
+    }
+    expect((await check(token)).status).toBe(200);
+  });
+
+  it('writes nothing to the session row on an ordinary request', async () => {
+    const token = await signIn();
+    const db = DatabaseService.getInstance();
+    db.getDb().prepare('UPDATE user_sessions SET last_refreshed_at = 1 WHERE id = ?').run(sidOf(token));
+    expect((await check(token)).status).toBe(200);
+    expect(db.getUserSession(sidOf(token))!.last_refreshed_at).toBe(1);
+  });
+
+  it('issues no cookie for a session that ended while its request was in flight', async () => {
+    const token = await signIn();
+    const sid = sidOf(token);
+    userSession.endUserSession(sid);
+    const { issueSessionCookie } = await import('../middleware/auth');
+    const cookie = vi.fn();
+    const fakeRes = { cookie, getHeader: () => undefined, setHeader: () => undefined } as unknown as import('express').Response;
+    const fakeReq = { secure: false, headers: {} } as unknown as import('express').Request;
+    const admin = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!;
+    issueSessionCookie(fakeRes, fakeReq, admin, TEST_JWT_SECRET, false, sid);
+    expect(cookie).not.toHaveBeenCalled();
+  });
+
+  it('lets only one of two concurrent completions of one two-factor challenge through', async () => {
+    const { backupCodes } = await seedMfaUser('mfa-race', 'mfa-password-123');
+    const res = await request(app).post('/api/auth/login').send({ username: 'mfa-race', password: 'mfa-password-123' });
+    const pending = tokenFrom(res.headers['set-cookie'], 'sencho_mfa_pending');
+    const complete = (code: string) => request(app)
+      .post('/api/auth/login/mfa')
+      .set('Cookie', `sencho_mfa_pending=${pending}`)
+      .send({ code, isBackupCode: true });
+
+    const [a, b] = await Promise.all([complete(backupCodes[0]), complete(backupCodes[1])]);
+
+    expect([a.status, b.status].sort()).toEqual([200, 401]);
+  });
+});
+

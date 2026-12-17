@@ -357,8 +357,6 @@ export const authMiddleware: RequestHandler = async (req: Request, res: Response
     // User session tokens: the shared resolver checks that the user exists,
     // that the token's session is still active (not signed out, not expired)
     // and that the user's token version has not moved since it was issued.
-    // Using the database role (not the JWT role) makes role changes take
-    // effect immediately.
     const resolved = resolveUserSession(decoded);
     if (!resolved.ok) {
       if (resolved.reason === 'no-user') {
@@ -436,7 +434,8 @@ function dropQueuedCookie(res: Response, name: string): void {
  * id goes into the token's `sid` claim. With `sessionId` (sliding refresh in
  * authMiddleware, reissue after a token-version bump) the token keeps the same
  * sid and the row's expiry moves forward, so every generation of one session's
- * token ends together when that session signs out.
+ * token ends together when that session signs out. A session that has already
+ * ended gets no cookie.
  */
 export function issueSessionCookie(
   res: Response,
@@ -450,7 +449,12 @@ export function issueSessionCookie(
   const expiresAt = Date.now() + maxAgeMs;
   let sid: string;
   if (sessionId) {
-    DatabaseService.getInstance().extendUserSession(sessionId, expiresAt);
+    // A session that ended while this request was in flight (signed out on
+    // another request) gets no new cookie: it would name a dead session.
+    if (!DatabaseService.getInstance().extendUserSession(sessionId, expiresAt)) {
+      if (isDebugEnabled()) console.log('[Auth:diag] Not reissuing a cookie for an ended session');
+      return;
+    }
     sid = sessionId;
   } else {
     sid = startUserSession(user.id, 'session', remember, expiresAt);
@@ -501,14 +505,16 @@ export function clearMfaPendingCookie(res: Response, req: Request): void {
  * Re-issue the session cookie after bumping `token_version`. Routes that
  * call `bumpTokenVersion` (password change, MFA enrol, MFA disable) use this
  * so the caller stays signed in after their previous cookie is invalidated.
- * No-ops silently when the JWT secret is missing or the user has been
- * deleted mid-request.
+ * No-ops silently when the JWT secret is missing, the user has been deleted
+ * mid-request, the request carries no session, or its session has ended.
  */
 export function reissueSessionAfterTokenBump(req: Request, res: Response, userId: number): void {
   const db = DatabaseService.getInstance();
   const refreshed = db.getUserById(userId);
   const settings = db.getGlobalSettings();
-  if (refreshed && settings.auth_jwt_secret) {
+  // Only a request authenticated by a session has one to keep. Never start a
+  // new session here: that is a sign-in.
+  if (refreshed && settings.auth_jwt_secret && req.sessionId) {
     issueSessionCookie(res, req, refreshed, settings.auth_jwt_secret, req.sessionRemember === true, req.sessionId);
   }
 }

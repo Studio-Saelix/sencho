@@ -7,14 +7,16 @@
  * node and for a Pilot node reached through its loopback bridge. Closing the
  * upstream leg must close the browser side as well.
  */
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import http from 'http';
 import type { Duplex } from 'stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import { handleRemoteForwarder } from '../websocket/remoteForwarder';
-import { SessionConnectionRegistry, trackSessionSocket } from '../services/SessionConnectionRegistry';
+import { SessionConnectionRegistry } from '../services/SessionConnectionRegistry';
 import type { ProxyTarget } from '../services/NodeRegistry';
+import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 
+let tmpDir: string;
 let upstream: http.Server;
 let upstreamWss: WebSocketServer;
 let hub: http.Server;
@@ -24,6 +26,7 @@ let lastSid = '';
 let lastHubSocket: Duplex | undefined;
 
 beforeAll(async () => {
+  tmpDir = await setupTestDb();
   upstream = http.createServer();
   upstreamWss = new WebSocketServer({ server: upstream });
   upstreamWss.on('connection', (ws) => { upstreamSockets.push(ws); });
@@ -35,7 +38,9 @@ beforeAll(async () => {
     counter += 1;
     lastSid = `bridge-session-${counter}`;
     lastHubSocket = socket;
-    trackSessionSocket(lastSid, socket);
+    // The registry entry that sign out tears down; the session row check in
+    // trackSessionSocket is covered by the sign-out connection tests.
+    SessionConnectionRegistry.getInstance().register(lastSid, () => socket.destroy());
     void handleRemoteForwarder(req, socket, head, { pathname: '/ws/notifications', target });
   });
   await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', resolve));
@@ -51,6 +56,7 @@ afterAll(async () => {
   await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
   upstream.closeAllConnections();
   await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  cleanupTestDb(tmpDir);
 });
 
 function upstreamUrl(): string {
@@ -103,6 +109,44 @@ describe.each(TARGETS)('bridge to a %s', (_label, makeTarget) => {
     remote.terminate();
 
     await closed(client);
-    expect(lastHubSocket?.destroyed).toBe(true);
+    const hubSocket = lastHubSocket!;
+    if (!hubSocket.destroyed) await new Promise((resolve) => hubSocket.once('close', resolve));
+    expect(hubSocket.destroyed).toBe(true);
+  });
+});
+
+describe('a bridge whose client is already gone', () => {
+  it('aborts the upstream request instead of opening the remote leg', async () => {
+    const { EventEmitter } = await import('events');
+    const { PassThrough } = await import('stream');
+    const { bindBridgedSocketLifetimes } = await import('../proxy/websocketProxy');
+    const proxyReq = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+    const socket = new PassThrough();
+    socket.destroy();
+
+    bindBridgedSocketLifetimes(proxyReq as unknown as import('http').ClientRequest, socket);
+
+    expect(proxyReq.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('never forwards a client socket destroyed while the forwarder was still preparing', async () => {
+    const { PassThrough } = await import('stream');
+    const { IncomingMessage } = await import('http');
+    const { Socket } = await import('net');
+    const { wsProxyServer } = await import('../proxy/websocketProxy');
+    const proxySpy = vi.spyOn(wsProxyServer, 'ws').mockImplementation(() => {});
+    const req = new IncomingMessage(new Socket());
+    req.url = '/ws/notifications';
+    req.headers.host = 'hub.example';
+    const socket = new PassThrough();
+    socket.destroy();
+
+    await handleRemoteForwarder(req, socket, Buffer.alloc(0), {
+      pathname: '/ws/notifications',
+      target: { apiUrl: upstreamUrl(), apiToken: '', trustedLoopback: true },
+    });
+
+    expect(proxySpy).not.toHaveBeenCalled();
+    proxySpy.mockRestore();
   });
 });
