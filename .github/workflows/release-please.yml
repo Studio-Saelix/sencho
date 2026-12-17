@@ -51,6 +51,28 @@ jobs:
         with:
           node-version-file: '.node-version'
 
+      # release-please force-rewrites the release branch and the Release PR body
+      # whenever main moves, which drops the reviewed Highlights block. Keep the
+      # open release branch's CHANGELOG.md before that happens so the block can be
+      # put back afterwards. No open release PR (the first run after a release, or
+      # the run that publishes one) leaves the output empty. A failure here stops
+      # the job before anything is rewritten, so the reviewed text is never lost
+      # to a transient API error; re-run the job.
+      - name: Save the open release branch changelog
+        id: previous
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          BRANCH="$(gh pr list --state open --base main --label 'autorelease: pending' --json headRefName --jq '.[0].headRefName // empty')"
+          if [ -z "$BRANCH" ]; then
+            echo "No open release PR; nothing to carry over."
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BRANCH"
+          git show FETCH_HEAD:CHANGELOG.md > "$RUNNER_TEMP/previous-changelog.md"
+          echo "path=$RUNNER_TEMP/previous-changelog.md" >> "$GITHUB_OUTPUT"
+
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
@@ -104,13 +126,18 @@ jobs:
       # operator can read. It is reviewed in the Release PR diff before merge.
       # A generator failure (missing key, API error, unusable answer) never fails
       # the release: the step warns, records it in the job summary, and ships no
-      # block. Runs after the credit step so it reads the final bullets. Both
+      # block. A block that was on the branch before release-please rewrote it is
+      # restored exactly as written instead of being generated again; if the
+      # change list moved since, it is kept and the "Highlights need review"
+      # check on the Release PR fails until the hash line is updated. Runs after
+      # the credit step so it reads the final bullets. Both
       # scripts are copied out first because the script imports the credit
       # script's section parser and the checkout below swaps the working tree.
       - name: Write release highlights into changelog
         if: ${{ steps.release.outputs.prs_created == 'true' }}
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          HIGHLIGHTS_PREVIOUS_CHANGELOG: ${{ steps.previous.outputs.path }}
           RELEASE_BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName || '' }}
         run: |
           if [ -z "$RELEASE_BRANCH" ]; then
@@ -128,4 +155,23 @@ jobs:
             git commit -m "chore: write release highlights in changelog" \
               -m "Overview regenerated for the current change list. Read it before merging."
             git push origin "HEAD:$RELEASE_BRANCH"
+          fi
+
+      # release-please also rebuilds the Release PR body from commit subjects on
+      # every rewrite, so the block is copied there from the branch changelog,
+      # the text the published notes are built from. Only the block changes.
+      - name: Mirror highlights into the Release PR body
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ fromJSON(steps.release.outputs.pr || '{}').number || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PR_NUMBER" ]; then
+            echo "PR_NUMBER is empty; aborting."
+            exit 1
+          fi
+          gh pr view "$PR_NUMBER" --json body --jq .body > "$RUNNER_TEMP/pr-body.md"
+          if [ "$(node "$RUNNER_TEMP/release-highlights.mjs" --sync-pr-body "$RUNNER_TEMP/pr-body.md")" = "changed" ]; then
+            gh pr edit "$PR_NUMBER" --body-file "$RUNNER_TEMP/pr-body.md"
           fi
