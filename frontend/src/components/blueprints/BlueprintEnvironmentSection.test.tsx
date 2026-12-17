@@ -1,0 +1,80 @@
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { BlueprintEnvironmentSection } from './BlueprintEnvironmentSection';
+import type { BlueprintEnvDelivery } from '@/lib/blueprintEnvApi';
+
+const api = {
+    getBlueprintEnvDelivery: vi.fn(),
+    createBlueprintKey: vi.fn(),
+    importBlueprintKey: vi.fn(),
+    removeBlueprintKey: vi.fn(),
+};
+vi.mock('@/lib/blueprintEnvApi', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/lib/blueprintEnvApi')>();
+    return {
+        ...actual,
+        getBlueprintEnvDelivery: (...args: unknown[]) => api.getBlueprintEnvDelivery(...args),
+        createBlueprintKey: (...args: unknown[]) => api.createBlueprintKey(...args),
+        importBlueprintKey: (...args: unknown[]) => api.importBlueprintKey(...args),
+        removeBlueprintKey: (...args: unknown[]) => api.removeBlueprintKey(...args),
+    };
+});
+
+const delivery: BlueprintEnvDelivery = {
+    encryptedFiles: [{ path: '.env', recipients: ['age1node', 'age1hub'] }],
+    nodes: [
+        { nodeId: 1, nodeName: 'hub', local: true, placed: true, readiness: 'ready', reason: null, plaintextTransport: null, keys: [], keysError: null },
+        {
+            nodeId: 2, nodeName: 'edge-a', local: false, placed: true, readiness: 'identity_not_on_target',
+            reason: 'edge-a holds no key that opens ".env".', plaintextTransport: null, keys: [], keysError: null,
+        },
+        {
+            nodeId: 3, nodeName: 'edge-b', local: false, placed: true, readiness: 'ready', reason: null, plaintextTransport: 'trusted_network',
+            keys: [{ id: 'k1', recipient: 'age1node', label: null, createdAt: 1, pin: 'this' }], keysError: null,
+        },
+        {
+            nodeId: 4, nodeName: 'old-node', local: false, placed: false, readiness: null, reason: null, plaintextTransport: null,
+            keys: [{ id: 'k9', recipient: 'age1old', label: null, createdAt: 1, pin: 'this' }], keysError: null,
+        },
+    ],
+};
+
+describe('BlueprintEnvironmentSection', () => {
+    beforeEach(() => {
+        Object.values(api).forEach((fn) => fn.mockReset());
+        api.getBlueprintEnvDelivery.mockResolvedValue(delivery);
+    });
+
+    it('shows each node, the hub on the source keys, the trusted network evidence and what is left behind', async () => {
+        render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => true} reloadKey={1} />);
+        expect(await screen.findByText("uses the source's keys")).toBeTruthy();
+        expect(screen.getByText('edge-a holds no key that opens ".env".')).toBeTruthy();
+        expect(screen.getByText('Sent unencrypted: node marked as trusted network.')).toBeTruthy();
+        expect(within(screen.getByTestId('blueprint-env-left')).getByText('old-node')).toBeTruthy();
+    });
+
+    it('creates a key in place and shows the recipient with the next step', async () => {
+        api.createBlueprintKey.mockResolvedValue({ id: 'k2', recipient: 'age1fresh' });
+        render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => true} reloadKey={1} />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Create key on edge-a' }));
+        await waitFor(() => expect(api.createBlueprintKey).toHaveBeenCalledWith(7, 2));
+        expect(await screen.findByText('age1fresh')).toBeTruthy();
+    });
+
+    it('names the files a removal stops decrypting before it removes', async () => {
+        api.removeBlueprintKey.mockResolvedValue(undefined);
+        render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => true} reloadKey={1} />);
+        await screen.findByText('edge-b');
+        fireEvent.click(screen.getAllByRole('button', { name: 'Remove key' })[0]);
+        expect(await screen.findByText(/\.env will no longer decrypt on edge-b/)).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Remove key' }));
+        await waitFor(() => expect(api.removeBlueprintKey).toHaveBeenCalledWith(7, 3, 'k1'));
+    });
+
+    it('offers no key verbs to someone who cannot edit the stack on that node', async () => {
+        render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => false} reloadKey={1} />);
+        await screen.findByText('edge-a');
+        expect(screen.queryByRole('button', { name: /Create key/ })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Remove key' })).toBeNull();
+    });
+});

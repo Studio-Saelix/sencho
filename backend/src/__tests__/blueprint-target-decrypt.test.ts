@@ -1,0 +1,211 @@
+/**
+ * A node decrypts a Blueprint rollout's SOPS-encrypted .env with its own key.
+ *
+ * The key decrypts only for the hub and Blueprint it is pinned to, or, when not
+ * pinned yet, for the first one it opens files for, after which it is pinned.
+ * Only the bytes this apply delivered are decrypted, a Direct key of the same
+ * stack name is never used, and each decrypting apply writes an audit row with
+ * paths and recipient ids, never values. Uses the repository's test-only key.
+ */
+import fs from 'fs';
+import path from 'path';
+import { createHash } from 'crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import request from 'supertest';
+import jwt from 'jsonwebtoken';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
+
+let tmpDir: string;
+let app: import('express').Express;
+let adminCookie: string;
+let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
+let ComposeService: typeof import('../services/ComposeService').ComposeService;
+let SopsIdentityStore: typeof import('../services/gitops/sops/identityStore').SopsIdentityStore;
+let counter = 0;
+
+const fixtureDir = path.join(__dirname, 'fixtures', 'sops');
+const IDENTITY = fs.readFileSync(path.join(fixtureDir, 'test-only-identity.txt'), 'utf8').trim();
+const CIPHERTEXT = fs.readFileSync(path.join(fixtureDir, 'secrets.enc.env'), 'utf8');
+const RECIPIENT = /sops_age__list_0__map_recipient=(age1[0-9a-z]+)/.exec(CIPHERTEXT)![1];
+const HUB = 'hub-instance-test';
+
+beforeAll(async () => {
+  tmpDir = await setupTestDb();
+  ({ app } = await import('../index'));
+  ({ DatabaseService } = await import('../services/DatabaseService'));
+  ({ ComposeService } = await import('../services/ComposeService'));
+  ({ SopsIdentityStore } = await import('../services/gitops/sops/identityStore'));
+  adminCookie = await loginAsTestAdmin(app);
+});
+
+afterAll(() => cleanupTestDb(tmpDir));
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
+
+const machineToken = (): string => jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+const sha = (value: string): string => createHash('sha256').update(value).digest('hex');
+
+function nextStack(): string {
+  counter += 1;
+  return `leaf-sops-${counter}`;
+}
+
+function applyBody(stackName: string, blueprintId: number, opts: { hubInstanceId?: string; content?: string; encryption?: string } = {}) {
+  const content = opts.content ?? CIPHERTEXT;
+  return {
+    stackName,
+    composeContent: 'services:\n  web:\n    image: alpine:3.20\n',
+    markerContent: JSON.stringify({
+      blueprintId,
+      revision: 1,
+      lastApplied: Date.now(),
+      applicationId: 'hub-app-1',
+      generationId: 'gen-1',
+      envInputs: [{ path: '.env', sha256: sha(content) }],
+    }),
+    allowGitManagedContent: true,
+    envInputs: {
+      contractVersion: 1,
+      files: [{ path: '.env', encryption: opts.encryption ?? 'sops-age', contentBase64: Buffer.from(content).toString('base64'), sha256: sha(content) }],
+    },
+    ...(opts.hubInstanceId === undefined ? { hubInstanceId: HUB } : opts.hubInstanceId === '' ? {} : { hubInstanceId: opts.hubInstanceId }),
+  };
+}
+
+function captureDeploy() {
+  const seen: { env: string | null; ctxSource?: string } = { env: null };
+  const spy = vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, ctx) => {
+    seen.ctxSource = ctx?.source;
+    seen.env = ctx?.overlayDir ? fs.readFileSync(path.join(ctx.overlayDir, '.env'), 'utf8') : null;
+    return { recoveryId: null, deployedGenerationId: null, gitopsOperationId: null };
+  });
+  return { seen, spy };
+}
+
+async function importKey(stackName: string, pin?: { hubInstanceId: string; blueprintId: number }) {
+  return SopsIdentityStore.getInstance().importBlueprintTarget({ stackName, identity: IDENTITY, pin });
+}
+
+describe('node-side decrypt of a Blueprint .env', () => {
+  it('decrypts with an unpinned key, pins it to this hub and Blueprint, and audits without values', async () => {
+    const stackName = nextStack();
+    const key = await importKey(stackName);
+    const { seen } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 41));
+
+    expect(res.status).toBe(200);
+    expect(seen.env).toContain('DB_PASSWORD=hunter2');
+    expect(seen.ctxSource).toBe('blueprint');
+    expect(fs.readFileSync(path.join(process.env.COMPOSE_DIR!, stackName, '.env'), 'utf8')).toBe(CIPHERTEXT);
+    const pinned = SopsIdentityStore.getInstance().listBlueprintTarget(stackName).find((k) => k.id === key.id);
+    expect(pinned?.pin).toEqual({ hubInstanceId: HUB, blueprintId: 41 });
+    const audit = DatabaseService.getInstance().getAuditLogs({ limit: 50 }).entries
+      .find((entry) => entry.summary.includes(`Blueprint 41`) && entry.summary.includes('Decrypted'));
+    expect(audit?.summary).toContain(RECIPIENT);
+    expect(audit?.summary).toContain('.env');
+    expect(audit?.summary).not.toContain('hunter2');
+  });
+
+  it('does not decrypt for Blueprint B with a key pinned to Blueprint A, and refuses before Compose', async () => {
+    const stackName = nextStack();
+    await importKey(stackName, { hubInstanceId: HUB, blueprintId: 7 });
+    const { spy } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 8));
+
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('missing_key');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('does not decrypt for another hub', async () => {
+    const stackName = nextStack();
+    await importKey(stackName, { hubInstanceId: HUB, blueprintId: 7 });
+    const { spy } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 7, { hubInstanceId: 'some-other-hub' }));
+
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('missing_key');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('never uses a Direct key left under the same stack name', async () => {
+    const stackName = nextStack();
+    await SopsIdentityStore.getInstance().importIdentity({ applicationId: stackName, stackName, identity: IDENTITY });
+    const { spy } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 9));
+
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('missing_key');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('refuses encrypted files that arrive without the hub identity', async () => {
+    const stackName = nextStack();
+    await importKey(stackName);
+    const { spy } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 9, { hubInstanceId: '' }));
+
+    expect(res.status).toBe(400);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a file the hub calls encrypted when its bytes are not an age document', async () => {
+    const stackName = nextStack();
+    await importKey(stackName);
+    const { spy } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 9, { content: 'A=plain\n' }));
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe('key readiness probe', () => {
+  it('answers only the held subset of the recipients asked about, on the hub hop only', async () => {
+    const stackName = nextStack();
+    await importKey(stackName, { hubInstanceId: HUB, blueprintId: 5 });
+    const body = {
+      stackName,
+      blueprintId: 5,
+      hubInstanceId: HUB,
+      files: [{ path: '.env', recipients: [RECIPIENT, 'age1notheldnotheldnotheldnotheldnotheldnotheldnotheldnothe'] }],
+    };
+
+    const fromHub = await request(app).post('/api/blueprints/sops-readiness').set('Authorization', `Bearer ${machineToken()}`).send(body);
+    expect(fromHub.status).toBe(200);
+    expect(fromHub.body).toEqual({ contractVersion: 1, files: [{ path: '.env', held: [RECIPIENT] }] });
+
+    const otherBlueprint = await request(app).post('/api/blueprints/sops-readiness')
+      .set('Authorization', `Bearer ${machineToken()}`).send({ ...body, blueprintId: 6 });
+    expect(otherBlueprint.body.files[0].held).toEqual([]);
+
+    const fromBrowser = await request(app).post('/api/blueprints/sops-readiness').set('Cookie', adminCookie).send(body);
+    expect(fromBrowser.status).toBe(403);
+  });
+});

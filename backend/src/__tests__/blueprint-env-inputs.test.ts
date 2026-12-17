@@ -1,0 +1,309 @@
+/**
+ * Environment inputs a Git-managed Blueprint rollout carries to its targets.
+ *
+ * The rollout used to read only compose.yaml from the accepted generation, so a
+ * stack's .env never reached a target and services started on compose
+ * defaults. These tests pin what the delivery bundle reads from the applied
+ * generation and the path and size rules both sides of the hop share.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createHash, randomUUID } from 'crypto';
+import { promises as fsPromises } from 'fs';
+import path from 'path';
+import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import { directApplicationFixture } from './helpers/gitopsFixtures';
+import type { GitOpsApplicationRow, GitOpsGenerationRow } from '../services/gitops/types';
+
+let tmpDir: string;
+let GitOpsStore: typeof import('../services/gitops/store').GitOpsStore;
+let stackManagedRoot: typeof import('../services/gitops/directApplication').stackManagedRoot;
+let envInputs: typeof import('../services/gitops/blueprintEnvInputs');
+
+beforeAll(async () => {
+  tmpDir = await setupTestDb();
+  ({ GitOpsStore } = await import('../services/gitops/store'));
+  ({ stackManagedRoot } = await import('../services/gitops/directApplication'));
+  envInputs = await import('../services/gitops/blueprintEnvInputs');
+});
+
+afterAll(() => cleanupTestDb(tmpDir));
+
+beforeEach(() => {
+  GitOpsStore.resetForTests();
+});
+
+const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
+
+/** A flattened SOPS dotenv store with one throwaway age recipient. Synthetic. */
+const SOPS_DOTENV = [
+  'DB_PASSWORD=ENC[AES256_GCM,data:Zm9v,iv:YmFy,tag:YmF6,type:str]',
+  'sops_age__list_0__map_recipient=age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq',
+  'sops_mac=ENC[AES256_GCM,data:bWFj,iv:aXY=,tag:dGFn,type:str]',
+  'sops_version=3.9.0',
+  '',
+].join('\n');
+
+function appAndGeneration(secretCapability: unknown = null): { app: GitOpsApplicationRow; gen: GitOpsGenerationRow } {
+  const applicationId = `app-${randomUUID().slice(0, 8)}`;
+  const stackName = `src-${applicationId}`;
+  const sha = randomUUID().replace(/-/g, '').padEnd(40, 'a').slice(0, 40);
+  const app: GitOpsApplicationRow = {
+    ...directApplicationFixture(applicationId, stackName),
+    target_mode: 'blueprint',
+    stack_name: null,
+    configured_source_stack_name: stackName,
+  };
+  const gen = {
+    id: `gen-${randomUUID().slice(0, 8)}`,
+    application_id: applicationId,
+    commit_sha: sha,
+    applied_dir: `generations/applied-${sha}-1`,
+    candidate_dir: `generations/candidate-${sha}`,
+    compose_inputs_json: '{"composeFileOrder":["compose.yaml"]}',
+    secret_capability_json: secretCapability === null ? null : JSON.stringify(secretCapability),
+  } as GitOpsGenerationRow;
+  return { app, gen };
+}
+
+async function writeApplied(
+  app: GitOpsApplicationRow,
+  gen: GitOpsGenerationRow,
+  files: Record<string, string>,
+): Promise<string> {
+  const dir = path.join(stackManagedRoot(app.configured_source_stack_name!), gen.applied_dir);
+  await fsPromises.mkdir(dir, { recursive: true });
+  await fsPromises.writeFile(path.join(dir, '.candidate-complete'), gen.commit_sha, 'utf8');
+  for (const [rel, content] of Object.entries(files)) {
+    await fsPromises.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+    await fsPromises.writeFile(path.join(dir, rel), content, 'utf8');
+  }
+  return dir;
+}
+
+describe('readAppliedDeliveryBundle', () => {
+  it('carries the stack-root .env a compose file only interpolates', async () => {
+    const { app, gen } = appAndGeneration();
+    const env = 'DUMMY_DB_PASSWORD=dummy-db-pass\n';
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    environment:\n      DB_PASSWORD: ${DUMMY_DB_PASSWORD:-DEFAULT}\n',
+      '.env': env,
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.composeContent).toContain('alpine:3.20');
+    expect(bundle.envInputs).toEqual([{
+      path: '.env',
+      encryption: 'none',
+      recipients: [],
+      contentBase64: Buffer.from(env).toString('base64'),
+      sha256: sha256(env),
+    }]);
+    expect(bundle.problems).toEqual([]);
+    expect(bundle.otherInputs).toEqual([]);
+  });
+
+  it('carries every env_file the compose file names, in short and long form', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': [
+        'services:',
+        '  web:',
+        '    image: alpine:3.20',
+        '    env_file: ./config/web.env',
+        '  worker:',
+        '    image: alpine:3.20',
+        '    env_file:',
+        '      - path: worker.env',
+        '        required: true',
+        '',
+      ].join('\n'),
+      'config/web.env': 'A=1\n',
+      'worker.env': 'B=2\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs.map((input) => input.path).sort()).toEqual(['config/web.env', 'worker.env']);
+    expect(bundle.problems).toEqual([]);
+  });
+
+  it('classifies a SOPS dotenv store from its bytes and keeps its recipients', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n',
+      '.env': SOPS_DOTENV,
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs).toHaveLength(1);
+    expect(bundle.envInputs[0].encryption).toBe('sops-age');
+    expect(bundle.envInputs[0].recipients).toEqual([
+      'age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq',
+    ]);
+  });
+
+  it('reports a required env_file the generation does not hold as missing', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file: app.env\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs).toEqual([]);
+    expect(bundle.problems).toEqual([{ path: 'app.env', kind: 'input_missing' }]);
+  });
+
+  it('ignores an optional env_file the generation does not hold', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file:\n      - path: app.env\n        required: false\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs).toEqual([]);
+    expect(bundle.problems).toEqual([]);
+  });
+
+  it('refuses an env_file outside the stack directory', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file: ../shared.env\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.problems).toEqual([{ path: '../shared.env', kind: 'invalid_path' }]);
+  });
+
+  it('refuses an env input that is a symlink', async () => {
+    const { app, gen } = appAndGeneration();
+    const dir = await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n',
+      'real.env': 'A=1\n',
+    });
+    await fsPromises.symlink(path.join(dir, 'real.env'), path.join(dir, '.env'));
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs.map((input) => input.path)).not.toContain('.env');
+    expect(bundle.problems).toContainEqual({ path: '.env', kind: 'invalid_path' });
+  });
+
+  it('refuses an env input larger than the per-file cap', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n',
+      '.env': `A=${'x'.repeat(envInputs.ENV_INPUT_FILE_CAP_BYTES)}\n`,
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.envInputs).toEqual([]);
+    expect(bundle.problems).toEqual([{ path: '.env', kind: 'input_too_large' }]);
+  });
+
+  it('refuses env inputs whose total exceeds the total cap', async () => {
+    const { app, gen } = appAndGeneration();
+    const half = 'x'.repeat(envInputs.ENV_INPUT_FILE_CAP_BYTES - 16);
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  a:\n    image: alpine\n    env_file: [a.env, b.env, c.env]\n',
+      'a.env': `A=${half}\n`,
+      'b.env': `B=${half}\n`,
+      'c.env': `C=${half}\n`,
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.problems.map((problem) => problem.kind)).toContain('input_too_large');
+  });
+
+  it('lists materialized files that are not environment inputs separately', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n',
+      'config/app.yml': 'a: 1\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.otherInputs).toEqual(['config/app.yml']);
+  });
+
+  it('treats an env-role input the generation recorded as declared, missing or not', async () => {
+    const { app, gen } = appAndGeneration({
+      policy: 'allow_plaintext',
+      inputs: [{ role: 'env', encryption: 'none', recipientIds: [], sourcePath: 'deploy/prod.env', materializedPath: 'deploy/prod.env' }],
+      ready: true,
+      requiredRecipients: [],
+    });
+    await writeApplied(app, gen, { 'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n' });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.problems).toEqual([{ path: 'deploy/prod.env', kind: 'input_missing' }]);
+  });
+});
+
+describe('envInputsDigest', () => {
+  it('is order independent and null for an empty set', () => {
+    const a = { path: '.env', sha256: 'a'.repeat(64) };
+    const b = { path: 'x.env', sha256: 'b'.repeat(64) };
+    expect(envInputs.envInputsDigest([])).toBeNull();
+    expect(envInputs.envInputsDigest([a, b])).toBe(envInputs.envInputsDigest([b, a]));
+    expect(envInputs.envInputsDigest([a])).not.toBe(envInputs.envInputsDigest([b]));
+  });
+});
+
+describe('parseEnvInputsBody', () => {
+  const file = (overrides: Record<string, unknown> = {}) => {
+    const content = 'A=1\n';
+    return {
+      path: '.env',
+      encryption: 'none',
+      contentBase64: Buffer.from(content).toString('base64'),
+      sha256: sha256(content),
+      ...overrides,
+    };
+  };
+
+  it('accepts a well-formed body', () => {
+    const parsed = envInputs.parseEnvInputsBody({ contractVersion: 1, files: [file()] });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.files).toEqual([{ path: '.env', encryption: 'none', content: Buffer.from('A=1\n'), sha256: sha256('A=1\n') }]);
+    }
+  });
+
+  it.each([
+    ['an absolute path', { path: '/etc/passwd' }],
+    ['a parent segment', { path: '../x.env' }],
+    ['a NUL byte', { path: 'a\0.env' }],
+    ['the compose file', { path: 'compose.yaml' }],
+    ['the Blueprint marker', { path: '.blueprint.json' }],
+    ['a sha that does not match the bytes', { sha256: 'f'.repeat(64) }],
+  ])('refuses %s', (_label, overrides) => {
+    const parsed = envInputs.parseEnvInputsBody({ contractVersion: 1, files: [file(overrides)] });
+    expect(parsed.ok).toBe(false);
+  });
+
+  it('refuses an unknown contract version', () => {
+    expect(envInputs.parseEnvInputsBody({ contractVersion: 2, files: [file()] }).ok).toBe(false);
+  });
+
+  it('refuses a duplicate path', () => {
+    expect(envInputs.parseEnvInputsBody({ contractVersion: 1, files: [file(), file()] }).ok).toBe(false);
+  });
+
+  it('refuses a file over the per-file cap', () => {
+    const big = `A=${'x'.repeat(envInputs.ENV_INPUT_FILE_CAP_BYTES)}`;
+    const parsed = envInputs.parseEnvInputsBody({
+      contractVersion: 1,
+      files: [file({ contentBase64: Buffer.from(big).toString('base64'), sha256: sha256(big) })],
+    });
+    expect(parsed.ok).toBe(false);
+  });
+});

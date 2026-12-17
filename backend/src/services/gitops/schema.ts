@@ -245,6 +245,10 @@ CREATE TABLE IF NOT EXISTS gitops_generations (
   support_requirements_json TEXT NULL,
   compatibility_requirements_json TEXT NULL,
   secret_capability_json TEXT NULL,
+  -- Digest over the environment files this generation declares, as a rollout
+  -- reads them for delivery; 'none' when it declares none. NULL until a
+  -- rollout has read the generation.
+  env_inputs_digest TEXT NULL,
   created_at INTEGER NOT NULL
 );
 
@@ -256,7 +260,12 @@ CREATE TABLE IF NOT EXISTS gitops_sops_identities (
   encrypted_identity TEXT NOT NULL,
   label TEXT NULL,
   created_at INTEGER NOT NULL,
-  rotated_at INTEGER NULL
+  rotated_at INTEGER NULL,
+  -- A Blueprint target key's pin: the hub and Blueprint it may decrypt for.
+  -- NULL until pinned at creation or on the first successful decrypt.
+  pin_hub_instance_id TEXT NULL,
+  pin_blueprint_id INTEGER NULL,
+  pinned_at INTEGER NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gitops_sops_id_app_stack
   ON gitops_sops_identities(application_id, stack_name);
@@ -555,6 +564,13 @@ CREATE TABLE IF NOT EXISTS gitops_target_current (
   partial_json TEXT NULL,
   -- Why this target could not prove something, recorded at write time.
   evidence_limitations_json TEXT NULL,
+  -- Digest over the environment files the acknowledged apply delivered, as the
+  -- node confirmed them. Counted as delivered only when it matches the
+  -- generation's declared digest.
+  applied_env_inputs_digest TEXT NULL,
+  -- Files an earlier apply delivered that the last apply left in place because
+  -- they were edited on the node, with whether Compose still reads each one.
+  kept_env_files_json TEXT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (application_id, node_id),
   CHECK (

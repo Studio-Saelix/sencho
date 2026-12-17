@@ -300,6 +300,15 @@ export type CompensationComposeUp = (
   overlay?: { overlayDir: string; overlayBinding: import('./gitops/sops/types').OverlayBinding },
 ) => Promise<ComposeMutationResult | void>;
 
+/**
+ * What a hub-driven rollback of a Blueprint stack on a node tells the restore:
+ * the hub and Blueprint the node's own keys must be pinned to, to decrypt the
+ * restored environment files. Set only from the hub-to-node rollback hop.
+ */
+export interface RecoveryDecryptOptions {
+  blueprintKeyPin?: import('./gitops/sops/identityStore').BlueprintTargetPin;
+}
+
 export class StackUpdateRecoveryService {
   private static instance: StackUpdateRecoveryService;
   private started = false;
@@ -1122,6 +1131,7 @@ export class StackUpdateRecoveryService {
     generationId: string,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
+    recoveryOptions?: RecoveryDecryptOptions,
   ): Promise<CompensationOutcome> {
     const row = this.get(generationId);
     // No row means there is nothing to restore here, so the failure moved
@@ -1149,7 +1159,7 @@ export class StackUpdateRecoveryService {
       throw error;
     }
     try {
-      return await this.compensateUnderFileLease(generationId, row, composeUp, policyOptions);
+      return await this.compensateUnderFileLease(generationId, row, composeUp, policyOptions, recoveryOptions);
     } finally {
       lease.release();
     }
@@ -1207,6 +1217,7 @@ export class StackUpdateRecoveryService {
     row: StackUpdateRecoveryGenerationRow,
     composeUp: CompensationComposeUp,
     policyOptions?: PolicyEnforcementOptions,
+    recoveryOptions?: RecoveryDecryptOptions,
   ): Promise<CompensationOutcome> {
     // Finish any leftover restore transaction for this generation before a new
     // restore can overwrite pre-restore/ with an already-restored tree.
@@ -1308,6 +1319,7 @@ export class StackUpdateRecoveryService {
           stackName: row.stack_name,
           nodeId: row.node_id,
           gitopsGenerationId: row.gitops_generation_id,
+          blueprintKeyPin: recoveryOptions?.blueprintKeyPin,
         });
         if (overlayPrep && 'error' in overlayPrep) {
           throw Object.assign(new Error(overlayPrep.error), { code: overlayPrep.failureClass });

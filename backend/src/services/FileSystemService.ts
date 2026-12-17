@@ -3427,6 +3427,33 @@ export class FileSystemService {
    * published file cannot be kept in that group the group bits are dropped;
    * `writeStackFileAtomic` describes the rule.
    */
+  /**
+   * Remove a file a Blueprint delivered earlier, but only while it is still the
+   * file that was delivered: a regular file (never a link, directory or device)
+   * whose bytes still hash to `expectedSha256`. Anything else is reported and
+   * left in place, because an edited file belongs to whoever edited it.
+   */
+  async removeDeliveredStackFile(
+    stackName: string,
+    relPath: string,
+    expectedSha256: string,
+  ): Promise<'removed' | 'absent' | 'modified' | 'not_regular'> {
+    // The leaf is not followed, so a link at the path is judged as the link.
+    const safePath = await this.resolveScopedLeafPath(stackName, relPath);
+    let stat;
+    try {
+      stat = await fsPromises.lstat(safePath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 'absent';
+      throw e;
+    }
+    if (!stat.isFile()) return 'not_regular';
+    const bytes = await fsPromises.readFile(safePath);
+    if (sha256HexBuffer(bytes) !== expectedSha256) return 'modified';
+    await fsPromises.unlink(safePath);
+    return 'removed';
+  }
+
   async writeStackFile(
     stackName: string,
     relPath: string,

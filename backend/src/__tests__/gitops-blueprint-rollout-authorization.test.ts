@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fsPromises } from 'fs';
 import path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { encodeGitOpsApprovedTargetEffectJson, encodeGitOpsRequiredTargetsJson } from '../services/gitops/json';
 import {
@@ -405,6 +405,49 @@ describe('BlueprintTargetAdapter unlock', () => {
     expect(seen[0]).toContain('fromgen');
     expect(seen[0]).not.toContain('snapshot');
     expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)?.rollout_authorization_ref).toBeTruthy();
+  });
+
+  it('sends the generation .env with the apply and records what the node confirmed', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId,
+      'services:\n  web:\n    image: alpine:3.20\n    environment:\n      DB: ${DUMMY_DB:-DEFAULT}\n');
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, '.env', 'DUMMY_DB=dummy\n');
+    const { envInputsDigest } = await import('../services/gitops/blueprintEnvInputs');
+    const digest = envInputsDigest([{ path: '.env', sha256: sha256Hex('DUMMY_DB=dummy\n') }]);
+
+    const sent: unknown[] = [];
+    vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization').mockImplementation(async (args) => {
+      sent.push(args.envInputs);
+      return { status: 'active', envDelivery: { digest, kept: [{ path: '.env', reason: 'modified' }] } };
+    });
+    const store = GitOpsStore.getInstance();
+    const result = await new BlueprintTargetAdapter().dispatch(
+      buildAcceptedGeneration(store.getGeneration(fixture.generationId)!),
+      { targetMode: 'blueprint', nodeId: fixture.nodeId, bindingRevision: null },
+    );
+
+    expect(result.status).toBe('dispatched');
+    expect(sent).toEqual([[expect.objectContaining({ path: '.env', encryption: 'none', sha256: sha256Hex('DUMMY_DB=dummy\n') })]]);
+    expect(store.getGeneration(fixture.generationId)?.env_inputs_digest).toBe(digest);
+    const target = store.getTarget(fixture.applicationId, fixture.nodeId)!;
+    expect(target.applied_env_inputs_digest).toBe(digest);
+    expect(JSON.parse(target.kept_env_files_json!)).toEqual([{ path: '.env', reason: 'modified', readByCompose: true }]);
+  });
+
+  it('blocks before any deploy when a required env_file is missing from the generation', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId,
+      'services:\n  web:\n    image: alpine:3.20\n    env_file: app.env\n');
+    const deploySpy = vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization')
+      .mockResolvedValue({ status: 'active' });
+    const result = await new BlueprintTargetAdapter().dispatch(
+      buildAcceptedGeneration(GitOpsStore.getInstance().getGeneration(fixture.generationId)!),
+      { targetMode: 'blueprint', nodeId: fixture.nodeId, bindingRevision: null },
+    );
+
+    expect(result.status).toBe('blocked');
+    if (result.status === 'blocked') expect(result.reason).toMatch(/"app\.env"/);
+    expect(deploySpy).not.toHaveBeenCalled();
   });
 
   it('creates a target row for every frozen node before the first deploy', async () => {
@@ -2043,6 +2086,101 @@ describe('derive facets for authorization and convergence', () => {
   });
 });
 
+describe('a rollout is not deployed until its environment files are', () => {
+  const DECLARED = 'd'.repeat(64);
+
+  function ackedTarget(fixture: ReturnType<typeof seedAuthorizedReadyApp>, extra: Record<string, unknown> = {}) {
+    const store = GitOpsStore.getInstance();
+    const app = store.getApplication(fixture.applicationId)!;
+    const binding = store.currentAuthorizationBinding(app)!;
+    store.upsertTarget({
+      ...emptyTarget(fixture.applicationId, fixture.nodeId),
+      intent_revision_id: binding.intentRevisionId,
+      applied_generation_id: binding.acceptedGenerationId,
+      desired_generation_id: binding.acceptedGenerationId,
+      deployed_generation_id: binding.acceptedGenerationId,
+      healthy_generation_id: binding.acceptedGenerationId,
+      expected_artifact_set_id: binding.artifactSetId,
+      latest_artifact_set_id: binding.artifactSetId,
+      rollout_authorization_ref: app.rollout_authorization_ref,
+      latest_stage: 'blueprint_ack_recorded',
+      observed_artifact_identity_json: JSON.stringify({ kind: 'exact', identity: 'sha256:deadbeef', observedAt: 1 }),
+      ...extra,
+    });
+  }
+
+  function declare(generationId: string, digest: string | null): void {
+    DatabaseService.getInstance().getDb()
+      .prepare('UPDATE gitops_generations SET env_inputs_digest = ? WHERE id = ?')
+      .run(digest, generationId);
+  }
+
+  function project(applicationId: string) {
+    const store = GitOpsStore.getInstance();
+    return deriveGitOpsRevision({
+      application: store.getApplication(applicationId)!,
+      targets: store.listTargets(applicationId),
+      healthDisabled: false,
+    }, null);
+  }
+
+  it('keeps a target acked without delivery evidence out of the deployed count', () => {
+    const fixture = seedAuthorizedReadyApp({ artifactQualification: 'exact' });
+    authorize(fixture.applicationId);
+    declare(fixture.generationId, DECLARED);
+    ackedTarget(fixture);
+
+    expect(project(fixture.applicationId).facets?.rollout.status).toBe('rollout_queued');
+  });
+
+  it('counts a target whose delivered digest matches the declared one', () => {
+    const fixture = seedAuthorizedReadyApp({ artifactQualification: 'exact' });
+    authorize(fixture.applicationId);
+    declare(fixture.generationId, DECLARED);
+    ackedTarget(fixture, { applied_env_inputs_digest: DECLARED });
+
+    expect(project(fixture.applicationId).facets?.rollout.status).toBe('exactly_converged_healthy');
+  });
+
+  it('leaves a generation that declares no environment files unchanged', () => {
+    const fixture = seedAuthorizedReadyApp({ artifactQualification: 'exact' });
+    authorize(fixture.applicationId);
+    declare(fixture.generationId, 'none');
+    ackedTarget(fixture);
+
+    expect(project(fixture.applicationId).facets?.rollout.status).toBe('exactly_converged_healthy');
+  });
+
+  it('holds exact convergence and names the file while an edited .env Compose still reads is kept', () => {
+    const fixture = seedAuthorizedReadyApp({ artifactQualification: 'exact' });
+    authorize(fixture.applicationId);
+    declare(fixture.generationId, 'none');
+    ackedTarget(fixture, {
+      kept_env_files_json: JSON.stringify([{ path: '.env', reason: 'modified', readByCompose: true }]),
+    });
+
+    const projection = project(fixture.applicationId);
+    expect(projection.facets?.rollout.status).not.toBe('exactly_converged_healthy');
+    const kept = projection.limitations.find((item) => item.code === 'env_file_kept');
+    expect(kept?.message).toMatch(/"\.env"/);
+    expect(kept?.message).toMatch(/delete it on the node, or put it back in Git/i);
+    expect(kept?.evidence).toEqual({ nodeId: fixture.nodeId, path: '.env' });
+  });
+
+  it('only reports a kept file Compose no longer reads', () => {
+    const fixture = seedAuthorizedReadyApp({ artifactQualification: 'exact' });
+    authorize(fixture.applicationId);
+    declare(fixture.generationId, 'none');
+    ackedTarget(fixture, {
+      kept_env_files_json: JSON.stringify([{ path: 'old.env', reason: 'modified', readByCompose: false }]),
+    });
+
+    const projection = project(fixture.applicationId);
+    expect(projection.facets?.rollout.status).toBe('exactly_converged_healthy');
+    expect(projection.limitations.some((item) => item.code === 'env_file_kept')).toBe(false);
+  });
+});
+
 describe('a detached Blueprint has no rollout authorization to wait for', () => {
   /**
    * Re-mint a placement approval the way an Inline Apply writes one.
@@ -2175,6 +2313,130 @@ describe('a detached Blueprint has no rollout authorization to wait for', () => 
       healthDisabled: false,
     }, null);
     expect(projection.facets?.placement.status).toBe('rollout_authorization_pending');
+  });
+});
+
+describe('environment files in authorization preflight', () => {
+  const SOPS_DOTENV = [
+    'DB=ENC[AES256_GCM,data:Zm9v,iv:YmFy,tag:YmF6,type:str]',
+    'sops_age__list_0__map_recipient=age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq',
+    'sops_mac=ENC[AES256_GCM,data:bWFj,iv:aXY=,tag:dGFn,type:str]',
+    '',
+  ].join('\n');
+
+  it('refuses before minting when no hub key opens an encrypted .env', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, '.env', SOPS_DOTENV);
+
+    const result = await ensureRolloutAuthorization(fixture.applicationId, 'tester');
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toMatch(/No age key on .* opens "\.env"/);
+    const app = GitOpsStore.getInstance().getApplication(fixture.applicationId)!;
+    expect(app.rollout_authorization_ref).toBeNull();
+    expect(app.rollout_generation_id).toBeNull();
+  });
+
+  async function authorizedBeforeEnvEvaluation(policy: 'manual' | 'automatic') {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
+    // Minted under evidence that never looked at environment files, as every
+    // authorization made before this change was.
+    authorize(fixture.applicationId);
+    DatabaseService.getInstance().getDb()
+      .prepare('UPDATE gitops_applications SET rollout_authorization_policy = ? WHERE id = ?')
+      .run(policy, fixture.applicationId);
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, '.env', 'A=1\n');
+    return { fixture, before: GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref };
+  }
+
+  it('withdraws a manual application\'s earlier authorization and waits for an operator', async () => {
+    const { fixture, before } = await authorizedBeforeEnvEvaluation('manual');
+    expect(before).toBeTruthy();
+
+    const result = await ensureRolloutAuthorization(fixture.applicationId, 'system:reconciler');
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toMatch(/Authorize the rollout again/);
+    expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBeNull();
+  });
+
+  it('re-mints an automatic application under its own policy', async () => {
+    const { fixture, before } = await authorizedBeforeEnvEvaluation('automatic');
+
+    const result = await ensureRolloutAuthorization(fixture.applicationId, 'system:reconciler');
+
+    expect(result.ok).toBe(true);
+    const after = GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref;
+    expect(after).toBeTruthy();
+    expect(after).not.toBe(before);
+  });
+});
+
+describe('withdrawing authorizations whose environment files were never delivered', () => {
+  function ackWithoutEvidence(applicationId: string, nodeId: number): void {
+    const store = GitOpsStore.getInstance();
+    const app = store.getApplication(applicationId)!;
+    const binding = store.currentAuthorizationBinding(app)!;
+    store.upsertTarget({
+      ...emptyTarget(applicationId, nodeId),
+      intent_revision_id: binding.intentRevisionId,
+      applied_generation_id: binding.acceptedGenerationId,
+      desired_generation_id: binding.acceptedGenerationId,
+      rollout_authorization_ref: app.rollout_authorization_ref,
+      latest_stage: 'blueprint_ack_recorded',
+    });
+  }
+
+  it('withdraws the live authorization of an application acked before delivery existed, once', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, '.env', 'A=1\n');
+    authorize(fixture.applicationId);
+    ackWithoutEvidence(fixture.applicationId, fixture.nodeId);
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    expect(await withdrawUndeliveredEnvInputAuthorizations()).toBeGreaterThanOrEqual(1);
+    const app = GitOpsStore.getInstance().getApplication(fixture.applicationId)!;
+    expect(app.rollout_authorization_ref).toBeNull();
+    expect(GitOpsStore.getInstance().getGeneration(fixture.generationId)?.env_inputs_digest).toMatch(/^[0-9a-f]{64}$/);
+
+    const again = await withdrawUndeliveredEnvInputAuthorizations();
+    expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBeNull();
+    expect(again).toBe(0);
+  });
+
+  it('leaves an application with no environment files authorized', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
+    authorize(fixture.applicationId);
+    ackWithoutEvidence(fixture.applicationId, fixture.nodeId);
+    const before = GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref;
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    await withdrawUndeliveredEnvInputAuthorizations();
+
+    expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBe(before);
+    expect(GitOpsStore.getInstance().getGeneration(fixture.generationId)?.env_inputs_digest).toBe('none');
+  });
+});
+
+describe('Git-managed preview of what the rollout delivers', () => {
+  it('drops the env_file warning for a delivered file and names each file the rollout does not deliver, per node', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId,
+      'services:\n  web:\n    image: alpine:3.20\n    env_file: .env\n    volumes:\n      - ./config/app.yml:/etc/app.yml\n');
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, '.env', 'A=1\n');
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, 'config/app.yml', 'a: 1\n');
+    const { buildBlueprintPreview } = await import('../services/blueprintPreviewProjection');
+
+    const preview = await buildBlueprintPreview(fixture.blueprintId);
+
+    const messages = (preview?.warnings ?? []).map((item) => item.message);
+    expect(messages.some((m) => /env_file "\.env" must exist/.test(m))).toBe(false);
+    const nodeName = DatabaseService.getInstance().getNode(fixture.nodeId)!.name;
+    expect(messages).toContain(`${nodeName}: config/app.yml is not delivered by the rollout and must exist on the node`);
   });
 });
 
@@ -2925,6 +3187,19 @@ async function writeAppliedCompose(applicationId: string, generationId: string, 
   const dir = path.join(dataDir, 'git-managed', String(nodeId), stackName, gen.applied_dir);
   await fsPromises.mkdir(dir, { recursive: true });
   await fsPromises.writeFile(path.join(dir, 'compose.yaml'), content, 'utf8');
+}
+
+async function writeAppliedFile(applicationId: string, generationId: string, rel: string, content: string): Promise<void> {
+  const app = GitOpsStore.getInstance().getApplication(applicationId)!;
+  const gen = GitOpsStore.getInstance().getGeneration(generationId)!;
+  const nodeId = (await import('../services/NodeRegistry')).NodeRegistry.getInstance().getDefaultNodeId();
+  const dir = path.join(dataDir, 'git-managed', String(nodeId), app.configured_source_stack_name!, gen.applied_dir);
+  await fsPromises.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+  await fsPromises.writeFile(path.join(dir, rel), content, 'utf8');
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
 }
 
 /** A staged candidate as the poller leaves it: compose plus the completeness marker. */

@@ -15,6 +15,8 @@
  * rules.
  */
 import { DOCKER_ENDPOINT_PROTECTED_CODE, type DockerEndpointRefusal } from '../../helpers/dockerEndpointError';
+import { hubInstanceIdForBlueprintKeys } from './hubIdentity';
+import { BLUEPRINT_KEY_PIN_HEADER, formatBlueprintKeyPinHeader } from '../../helpers/blueprintKeyPin';
 import axios from 'axios';
 import type { PermissionAction } from '../../middleware/permissions';
 import { DatabaseService } from '../DatabaseService';
@@ -423,6 +425,7 @@ function restoreLocal(args: {
 }
 
 async function restoreRemote(args: {
+  app?: GitOpsApplicationRow;
   nodeId: number;
   stackName: string;
   generationId: string;
@@ -472,6 +475,15 @@ async function restoreRemote(args: {
   };
   if (args.actor) headers[PROXY_DEPLOY_ACTOR_HEADER] = args.actor;
   if (target.apiToken) headers.Authorization = `Bearer ${target.apiToken}`;
+  // A Blueprint stack's restored ciphertext is decrypted on the node with its
+  // own keys pinned to this hub and Blueprint. The pin travels in a header the
+  // hub's proxy strips from user requests, so only this call can name it.
+  if (args.app?.target_mode === 'blueprint' && args.app.blueprint_id) {
+    headers[BLUEPRINT_KEY_PIN_HEADER] = formatBlueprintKeyPinHeader({
+      hubInstanceId: hubInstanceIdForBlueprintKeys(),
+      blueprintId: args.app.blueprint_id,
+    });
+  }
 
   try {
     const res = await axios.post(

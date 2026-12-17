@@ -120,6 +120,62 @@ Under **Evidence**, each decision carries its own policy line. The line says who
 
 The admin and node-admin roles carry all of these. The deployer role carries stack deploy only, so it can run a rollout that others have approved but cannot accept source or approve placement.
 
+## Environment files
+
+A rollout carries the generation's environment files with its compose file: the stack-root `.env` the source syncs, every file a service names with `env_file`, and every environment file the source records. Each target receives the files the generation holds, written owner-only (mode 600), before Compose starts. Authorization checks every target first. A target that cannot receive a file is refused before anything changes, with a reason that names the node, the file, and what to do, so a rollout never starts services on compose defaults. A target counts as deployed only once the node confirms it received every file.
+
+The Blueprint sheet's **Environment files** section shows each node's state and the verbs that fix a refusal.
+
+| A target is refused when | What to do |
+|---|---|
+| A file the compose requires is not in the repository | Commit the file, or mark it `required: false` in the compose |
+| A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
+| The node runs a Sencho version that cannot receive environment files | Upgrade the node |
+| The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel, or mark it as on a trusted network |
+| A file is encrypted and no key on the node opens it | Create a key on the node and add its recipient to the file (see below) |
+
+Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists each one per node as "not delivered by the rollout and must exist on the node".
+
+### Encrypted environment files
+
+A SOPS-encrypted environment file is decrypted on the node that runs it, with an age key that node holds, only in a short-lived overlay while Compose starts the services. Ciphertext is what travels and what stays on disk; keys never leave the node they are on.
+
+- **This node** (the one that holds the Git source) decrypts with the keys in the source's [Repository secrets](/features/git-secrets).
+- **Every other node** holds its own keys for this Blueprint. **Create key on** a node in the Environment files section, then add the recipient it shows to the file. A key is tied to this Blueprint and this Sencho instance, so it never opens files for another Blueprint or another instance, even one with the same stack name.
+
+To deliver one file to several nodes, encrypt it to every node's recipient:
+
+1. Create a key on each node that runs the Blueprint, and copy each recipient.
+2. List every recipient in `.sops.yaml`:
+
+   ```yaml
+   creation_rules:
+     - path_regex: \.env$
+       age: >-
+         age1...source-node,
+         age1...node-a,
+         age1...node-b
+   ```
+
+   The source node's recipient is needed only for this node's own target and for validating the source.
+3. Run `sops updatekeys .env`, commit, and push. Authorize the rollout again.
+
+To add a node, repeat the steps for its recipient. To retire a node, remove its recipient, run `sops updatekeys`, and remove the key on that node. Removing a recipient does not revoke values the node already decrypted. If a key is stolen, rotate the secret values themselves, not only the recipients.
+
+**Import key** sends an existing age key to the node. Sencho sends it only when the node is reached over HTTPS or a Pilot tunnel, whatever else is configured. Prefer **Create key**, which sends nothing secret.
+
+A key stays on its node when the Blueprint is withdrawn from it. The withdrawal confirmation lists the keys left behind and offers to remove them, and the Environment files section lists such keys under **Left behind** with **Remove**.
+
+### Trusted network
+
+A plaintext environment file reaches a node over plain HTTP only when an admin marks that node as on a trusted network, from the node's details in the Fleet view. Marking is confirmed first and every change is recorded in the audit log. While a file travels that way, the node's row in the Environment files section says "Sent unencrypted: node marked as trusted network". The mark never applies to a key import, and encrypted files need no mark.
+
+### When a delivered file is edited on the node
+
+A later rollout replaces each file it delivers. A file an earlier rollout delivered and the generation no longer declares is removed, unless it was edited on the node since: an edited file is left in place and reported on the node's row. When Compose still reads that file (the stack-root `.env`, or a file a service names with `env_file`), the target is held short of exact convergence until you delete the file on the node or put it back in Git. Drift repair never deletes or rewrites it. An edit to a delivered file between rollouts takes effect only when the next rollout writes the file.
+
+A rollback restores the previous files from the node's recovery generation, which stores environment files encrypted with the node's instance key and readable only by its owner. An encrypted file is decrypted for the restore with the same keys a rollout uses, and a restore that finds ciphertext it cannot decrypt is refused before Compose starts.
+
 ## Pause, resume, replan, or supersede a rollout
 
 A live rollout offers lifecycle controls in the **Rollout controls** row of the GitOps section:
@@ -168,6 +224,7 @@ Retire is refused while deployments are still active. Withdraw them first, then 
 - **Not every Compose shape can be resolved.** A generation that uses an interpolated image reference, `profiles`, `extends`, `include`, or YAML merge keys is refused until a commit the resolver can read.
 - **Rollback restores the authored project, not data.** See [Roll back a rollout](#roll-back-a-rollout).
 - **No Apply now.** A placement runs only from an authorized accepted generation.
+- **Environment files only.** A rollout delivers environment files; other files in the repository must already exist on the node. See [Environment files](#environment-files).
 
 ## Troubleshooting
 
@@ -178,6 +235,10 @@ Retire is refused while deployments are still active. Withdraw them first, then 
 
   <Accordion title="The rollout is waiting and says why">
     The approved placement changed, or rollout authorization became automatic, after you confirmed. Open the application, review the placement, and **Resume rollout** or **Authorize rollout**.
+  </Accordion>
+
+  <Accordion title="A node is refused because no key opens an encrypted file">
+    Open the Blueprint's **Environment files** section, choose **Create key on** that node, add the recipient to `.sops.yaml`, run `sops updatekeys` on the file, commit, and authorize the rollout again. See [Encrypted environment files](#encrypted-environment-files).
   </Accordion>
 
   <Accordion title="Apply now is not offered">

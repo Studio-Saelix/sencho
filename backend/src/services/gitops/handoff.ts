@@ -15,14 +15,30 @@ import {
   executableArtifactRefusalReason,
   fingerprintPreflightEvidence,
   isPreflightBlocked,
-  registryPreflightBlockReason,
+  preflightBlockReason,
+  buildPreflightEvidence,
 } from './preflight';
 import {
   evaluateRegistryReadiness,
   setRegistryReadinessDepsForTests,
   type RegistryReadinessDeps,
 } from './registryReadiness';
-import { readAppliedComposeContent } from './gitManagedMaterialization';
+import {
+  ackEnvDelivery,
+  bundleProblemReason,
+  readAppliedDeliveryBundle,
+  recordDeclaredEnvInputs,
+  type DeliveryBundle,
+} from './blueprintEnvInputs';
+import { envInputsDelivered } from './envInputEvidence';
+import {
+  defaultEnvInputReadinessDeps,
+  evaluateEnvInputReadiness,
+  nodeNameFromRecords,
+  type BlueprintKeyTarget,
+  type EnvInputReadinessDeps,
+} from './envInputReadiness';
+import { hubInstanceIdForBlueprintKeys } from './hubIdentity';
 import {
   driftHoldReason,
   sourceConfirmationDrift,
@@ -375,7 +391,7 @@ export async function ensureRolloutAuthorization(
   applicationId: string,
   actor: string | null,
   trigger = 'blueprint_dispatch',
-  depsPartial?: Partial<RegistryReadinessDeps>,
+  depsPartial?: Partial<RegistryReadinessDeps> & { envInputs?: EnvInputReadinessDeps },
   authority: 'operator' | 'configured_policy' = 'configured_policy',
   shouldAbort?: () => boolean,
 ): Promise<{ ok: true; binding: FutureRolloutAuthorizationBinding } | { ok: false; reason: string }> {
@@ -480,10 +496,13 @@ export async function ensureRolloutAuthorization(
     if (artifactRefusal) return { ok: false, reason: artifactRefusal };
 
     let composeContent: string | null = null;
+    let bundle: DeliveryBundle | null = null;
     const genRow = store.getGeneration(ingredients.acceptedGenerationId);
     if (genRow) {
       try {
-        composeContent = await readAppliedComposeContent(app, genRow);
+        bundle = await readAppliedDeliveryBundle(app, genRow);
+        composeContent = bundle.composeContent;
+        recordDeclaredEnvInputs(store, genRow.id, bundle);
       } catch (err) {
         console.warn(
           '[GitOps] Could not read applied compose for preflight:',
@@ -497,7 +516,7 @@ export async function ensureRolloutAuthorization(
       ?? AbortSignal.timeout(PREFLIGHT_EVAL_TIMEOUT_MS);
     const deps = { ...depsPartial, abortSignal };
 
-    const preflight = await evaluateRegistryReadiness(
+    const registryEvidence = await evaluateRegistryReadiness(
       {
         artifactSetId: ingredients.artifactSetId,
         requiredNodeIds: ingredients.requiredNodeIds,
@@ -506,6 +525,21 @@ export async function ensureRolloutAuthorization(
       },
       deps,
     );
+    // The environment files travel with the same apply, so their readiness is
+    // decided here too, per required target and before anything is minted.
+    const envReadiness = bundle
+      ? await evaluateEnvInputReadiness(
+        { bundle, requiredNodeIds: ingredients.requiredNodeIds, target: blueprintKeyTargetFor(app) },
+        depsPartial?.envInputs ?? defaultEnvInputReadinessDeps(app),
+      )
+      : null;
+    const preflight = envReadiness
+      ? buildPreflightEvidence({
+        ...registryEvidence,
+        secretReadiness: envReadiness.secretReadiness,
+        secretTargets: envReadiness.secretTargets,
+      })
+      : registryEvidence;
     // Re-read after the await: a pause placed while preflight ran must not
     // mint, supersede, or invalidate the authorization it is holding.
     if (shouldAbort?.()) return { ok: false, reason: 'The rollout is paused.' };
@@ -545,7 +579,7 @@ export async function ensureRolloutAuthorization(
           envelope: envelopeFor(actor, trigger),
         });
       }
-      return { ok: false, reason: registryPreflightBlockReason(preflight) };
+      return { ok: false, reason: preflightBlockReason(preflight, nodeNameFromRecords) };
     }
 
     const live = liveRolloutBinding(store.getApplication(applicationId) ?? app);
@@ -557,6 +591,18 @@ export async function ensureRolloutAuthorization(
         applicationId: app.id,
         envelope: envelopeFor(actor, trigger),
       });
+      // The first evaluation that sees environment files changes the
+      // fingerprint of an authorization minted before they were evaluated.
+      // Re-delivery then follows the application's own policy: an automatic
+      // one re-mints below, any other waits for an operator to authorize.
+      if (
+        preflight.secretTargets.length > 0
+        && !hadEnvInputEvidence(app.latest_preflight_evidence_json)
+        && authority === 'configured_policy'
+        && app.rollout_authorization_policy !== 'automatic'
+      ) {
+        return { ok: false, reason: ENV_INPUTS_REAUTHORIZE_REASON };
+      }
     }
 
     const approvalId = randomUUID();
@@ -647,6 +693,23 @@ export async function ensureRolloutAuthorization(
   });
 }
 
+/** The Blueprint stack and this hub's identity, for probing a node's own keys. */
+function blueprintKeyTargetFor(app: GitOpsApplicationRow): BlueprintKeyTarget | undefined {
+  const blueprint = app.blueprint_id ? DatabaseService.getInstance().getBlueprint(app.blueprint_id) : undefined;
+  if (!blueprint) return undefined;
+  return { stackName: blueprint.name, blueprintId: blueprint.id, hubInstanceId: hubInstanceIdForBlueprintKeys() };
+}
+
+/** Shown when an authorization minted before environment files were evaluated is withdrawn. */
+export const ENV_INPUTS_REAUTHORIZE_REASON =
+  'This rollout now delivers its environment files, so its earlier authorization was withdrawn. Authorize the rollout again to deliver them.';
+
+/** Whether the evidence an authorization was minted under already evaluated environment files. */
+function hadEnvInputEvidence(priorEvidenceJson: string | null): boolean {
+  if (!priorEvidenceJson) return false;
+  return decodePreflightEvidenceJson(priorEvidenceJson).secretTargets.length > 0;
+}
+
 /**
  * Whether a target has already acknowledged this exact rollout.
  *
@@ -666,7 +729,13 @@ function targetAlreadyAcked(
   if (!target || target.target_status !== 'active') return false;
   return target.intent_revision_id === binding.intentRevisionId
     && target.applied_generation_id === binding.acceptedGenerationId
-    && target.rollout_authorization_ref === liveAuthorizationRef;
+    && target.rollout_authorization_ref === liveAuthorizationRef
+    // The same delivery rule the projection reads: an ack without the
+    // environment files the generation declares has not deployed it.
+    && envInputsDelivered(
+      GitOpsStore.getInstance().getGeneration(binding.acceptedGenerationId)?.env_inputs_digest,
+      target.applied_env_inputs_digest,
+    );
 }
 
 /**
@@ -1114,9 +1183,9 @@ export class BlueprintTargetAdapter implements TargetAdapter {
       return { status: 'blocked', reason: 'The authorized generation row could not be read.', holdable: false };
     }
 
-    let composeContent: string;
+    let bundle: DeliveryBundle;
     try {
-      composeContent = await readAppliedComposeContent(liveApp, genRow);
+      bundle = await readAppliedDeliveryBundle(liveApp, genRow);
     } catch (err) {
       // Not held: a missing materialization is a file state rather than a
       // verdict on the rollout. A caller that can re-drive it does (the
@@ -1124,6 +1193,14 @@ export class BlueprintTargetAdapter implements TargetAdapter {
       // health executor holds it because nothing else re-drives its queue.
       return { status: 'blocked', reason: errorMessage(err), holdable: false };
     }
+    recordDeclaredEnvInputs(store, genRow.id, bundle);
+    // Preflight refuses these before authorization. Checked again here because
+    // the files on disk are what the apply sends, and a rollout must never send
+    // a subset of what the generation declares.
+    if (bundle.problems.length > 0) {
+      return { status: 'blocked', reason: bundleProblemReason(bundle.problems), holdable: true };
+    }
+    const composeContent = bundle.composeContent;
 
     const blueprint = DatabaseService.getInstance().getBlueprint(blueprintId);
     if (!blueprint) {
@@ -1369,6 +1446,11 @@ export class BlueprintTargetAdapter implements TargetAdapter {
           lockHeld: true,
           captureRecovery: !isRetry,
           recoveryBinding: recoveryBindingForTarget(liveApp, recoveryTarget),
+          envInputs: bundle.envInputs,
+          // The hub's own target decrypts with the source stack's key, from
+          // the records this dispatch already resolved. A remote target never
+          // gets a binding.
+          hubDecrypt: node.type === 'local' ? { application: liveApp, generation: genRow } : undefined,
         });
 
         if (outcome.status !== 'active') {
@@ -1415,6 +1497,9 @@ export class BlueprintTargetAdapter implements TargetAdapter {
             recoveryGenerationId: isRetry
               ? null
               : recoveryBindingForTarget(liveApp, recoveryTarget).gitops_generation_id,
+            envDelivery: outcome.envDelivery
+              ? ackEnvDelivery(outcome.envDelivery, bundle.composeContent)
+              : undefined,
             envelope: envelopeFor(generation.actor, trigger),
           });
         } catch (err) {
@@ -1811,6 +1896,53 @@ function hasStoredPreflightEvidence(store: GitOpsStore, applicationId: string): 
     );
     return false;
   }
+}
+
+/**
+ * Withdraw the live rollout authorization of every Git-managed Blueprint
+ * application whose acknowledged targets never confirmed the environment files
+ * its generation declares. Those targets were deployed before delivery existed
+ * and run on compose defaults, so the rollout must not keep reading as done.
+ *
+ * Runs once at startup, before the queue is reconstructed, so nothing is
+ * redeployed under the old authorization. A new one comes only through the
+ * application's own policy: an automatic application is re-minted after
+ * preflight, any other waits for an operator. Idempotent: a withdrawn
+ * application has no live authorization to find on the next run.
+ */
+export async function withdrawUndeliveredEnvInputAuthorizations(): Promise<number> {
+  const store = GitOpsStore.getInstance();
+  let withdrawn = 0;
+  for (const app of store.listAuthorizedBlueprintApplications()) {
+    try {
+      const binding = liveRolloutBinding(app);
+      if (!binding) continue;
+      const generation = store.getGeneration(binding.acceptedGenerationId);
+      if (!generation) continue;
+      if (generation.env_inputs_digest == null) {
+        recordDeclaredEnvInputs(store, generation.id, await readAppliedDeliveryBundle(app, generation));
+      }
+      const declared = store.getGeneration(generation.id)?.env_inputs_digest ?? null;
+      const undelivered = store.listTargets(app.id).some((target) =>
+        target.target_status === 'active'
+        && target.rollout_authorization_ref === app.rollout_authorization_ref
+        && target.applied_generation_id === binding.acceptedGenerationId
+        && !envInputsDelivered(declared, target.applied_env_inputs_digest));
+      if (!undelivered) continue;
+      GitOpsTransitions.getInstance().invalidateAuthorizationOnPreflightDrift({
+        applicationId: app.id,
+        envelope: envelopeFor('system:startup', 'env_inputs_undelivered'),
+      });
+      withdrawn += 1;
+    } catch (err) {
+      console.warn(
+        '[GitOps] Could not check environment-file delivery for %s: %s',
+        sanitizeForLog(app.id),
+        errorMessageForLog(err),
+      );
+    }
+  }
+  return withdrawn;
 }
 
 /**

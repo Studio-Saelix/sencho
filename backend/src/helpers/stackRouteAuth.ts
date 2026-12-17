@@ -76,6 +76,7 @@ const EXACT_SUFFIX_RULES: readonly SuffixRule[] = [
   { method: 'GET', suffix: '/git-source/history', action: 'stack:read' },
   { method: 'GET', suffix: '/git-source/manifest', action: 'stack:read' },
   { method: 'GET', suffix: '/git-source/provider-hooks', action: 'stack:read' },
+  { method: 'GET', suffix: '/blueprint-target-keys', action: 'stack:read' },
 
   // Edit
   { method: 'PUT', suffix: '', action: 'stack:edit' },
@@ -109,6 +110,8 @@ const EXACT_SUFFIX_RULES: readonly SuffixRule[] = [
   { method: 'POST', suffix: '/git-source/resume', action: 'stack:edit' },
   { method: 'POST', suffix: '/git-source/retry', action: 'stack:edit' },
   { method: 'POST', suffix: '/git-source/provider-hooks', action: 'stack:edit' },
+  { method: 'POST', suffix: '/blueprint-target-keys', action: 'stack:edit' },
+  { method: 'POST', suffix: '/blueprint-target-keys/import', action: 'stack:edit' },
 
   // Deploy
   { method: 'POST', suffix: '/deploy', action: 'stack:deploy' },
@@ -145,6 +148,10 @@ const PREFLIGHT_ACK_DELETE_RE = /^\/preflight\/acknowledgements\/[^/]+$/;
 const GIT_PROVIDER_HOOK_ID_RE = /^\/git-source\/provider-hooks\/[^/]+$/;
 /** `/git-source/provider-hooks/:id/rotate` */
 const GIT_PROVIDER_HOOK_ROTATE_RE = /^\/git-source\/provider-hooks\/[^/]+\/rotate$/;
+/** `/blueprint-target-keys/:id` */
+const BLUEPRINT_TARGET_KEY_ID_RE = /^\/blueprint-target-keys\/[^/]+$/;
+/** `/blueprint-target-keys/:id/pin` */
+const BLUEPRINT_TARGET_KEY_PIN_RE = /^\/blueprint-target-keys\/[^/]+\/pin$/;
 /** `/git-source/provider-hooks/:id/test-result` */
 const GIT_PROVIDER_HOOK_TEST_RE = /^\/git-source\/provider-hooks\/[^/]+\/test-result$/;
 
@@ -256,6 +263,12 @@ export function classifyStackApiPath(method: string, pathAfterApiStrip: string):
     return { kind: 'named-stack', stackName, action: 'stack:edit' };
   }
   if ((methodUpper === 'PATCH' || methodUpper === 'DELETE') && GIT_PROVIDER_HOOK_ID_RE.test(suffix)) {
+    return { kind: 'named-stack', stackName, action: 'stack:edit' };
+  }
+  if (methodUpper === 'DELETE' && BLUEPRINT_TARGET_KEY_ID_RE.test(suffix)) {
+    return { kind: 'named-stack', stackName, action: 'stack:edit' };
+  }
+  if (methodUpper === 'POST' && BLUEPRINT_TARGET_KEY_PIN_RE.test(suffix)) {
     return { kind: 'named-stack', stackName, action: 'stack:edit' };
   }
 

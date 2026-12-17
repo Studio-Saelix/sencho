@@ -12,7 +12,7 @@ import { ComposeService } from './ComposeService';
 import { StackOpLockService, stackOpSkipMessage, type StackOpAction } from './StackOpLockService';
 import { DeployedStackDeletionService } from './DeployedStackDeletionService';
 import { FileSystemService } from './FileSystemService';
-import { NodeRegistry } from './NodeRegistry';
+import { NodeRegistry, type ProxyTarget } from './NodeRegistry';
 import { awaitHubPostUpdateVerification } from './hubPostUpdateVerification';
 import { safeAxiosTransport } from '../utils/outboundTarget';
 import { PROXY_TIER_HEADER, deployProvenanceHeaders } from './license-headers';
@@ -21,6 +21,7 @@ import { assertPolicyGateAllows, buildSystemPolicyGateOptions, describePolicyBlo
 import {
     appendRegistryDeliveryCode,
     prepareOutboundRegistryDeliveryBody,
+    isResolvedTargetConfidential,
     registryDeliveryRefusal,
     throwRegistryDeliveryRefusal,
 } from '../helpers/registryDeliveryOutbound';
@@ -28,7 +29,12 @@ import { getRegistryDeliveryLockContext } from '../helpers/registryDeliveryConte
 import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
-import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
+import {
+    BLUEPRINT_DIGEST_PINS_V1_CAPABILITY,
+    BLUEPRINT_ENV_INPUTS_V1_CAPABILITY,
+    BLUEPRINT_SOPS_TARGET_V1_CAPABILITY,
+} from './CapabilityRegistry';
+import { hubInstanceIdForBlueprintKeys } from './gitops/hubIdentity';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
 import { BlueprintAnalyzer } from './BlueprintAnalyzer';
@@ -57,6 +63,30 @@ import {
     materializeAndFreezeGitManagedArtifactSet,
     readAppliedComposeContent,
 } from './gitops/gitManagedMaterialization';
+import {
+    assertEnvInputsDeliverableHere,
+    assertMarkerRecordsEnvInputs,
+    ENV_INPUTS_CONTRACT_VERSION,
+    envDeliveryFrom,
+    envInputRecords,
+    toParsedEnvInputs,
+    verifyEnvInputsEcho,
+    writeDeliveredEnvInputs,
+    type DeliveryEnvInput,
+    type EnvDelivery,
+    type EnvInputsEcho,
+    type ParsedEnvInputFile,
+} from './gitops/blueprintEnvInputs';
+import { plaintextEnvTransport } from './gitops/envInputPolicy';
+import {
+    openHubBlueprintOverlay,
+    openTargetBlueprintOverlay,
+    recordBlueprintDecryptAudit,
+    type HubDecryptBinding,
+    type TargetDecryptBinding,
+} from './gitops/hubBlueprintDecrypt';
+import { SopsIdentityStore } from './gitops/sops/identityStore';
+import { destroyGitOpsOverlay } from './gitops/sops/prepareOverlay';
 import {
     buildDigestPinsFromArtifactSet,
     DigestPinsMismatchError,
@@ -201,6 +231,12 @@ export class BlueprintOwnershipProbeError extends Error {
 export interface DeployOutcome {
     status: BlueprintDeploymentStatus;
     error?: string;
+    /**
+     * What a Git-managed apply delivered, as the target confirmed it: the
+     * digest over the environment files it wrote (null when there were none)
+     * and any previously delivered file it kept because it was edited.
+     */
+    envDelivery?: EnvDelivery;
     /** Machine-readable registry delivery refusal code, when the deploy failed on one. */
     code?: string;
     /**
@@ -397,6 +433,14 @@ export class BlueprintService {
         digestPins?: DigestPinsMap;
         captureRecovery?: boolean;
         recoveryBinding?: GitOpsRecoveryCapture;
+        /**
+         * The generation's environment files. Undefined for an apply that does
+         * not carry the env contract; an empty list still tells the target that
+         * nothing is delivered, so it can drop files an earlier apply delivered.
+         */
+        envInputs?: DeliveryEnvInput[];
+        /** Hub records to decrypt age-encrypted env files with, for the hub's own target only. */
+        hubDecrypt?: HubDecryptBinding;
     }): Promise<DeployOutcome> {
         const manageLock = !args.lockHeld;
         if (manageLock && !this.acquireLock(args.blueprint.id, args.node.id)) {
@@ -410,7 +454,11 @@ export class BlueprintService {
                 });
                 return { status: 'name_conflict', error: 'name_conflict' };
             }
-            const markerContent = JSON.stringify(args.marker, null, 2);
+            const marker: BlueprintMarker = args.envInputs
+                ? { ...args.marker, envInputs: envInputRecords(args.envInputs) }
+                : args.marker;
+            const markerContent = JSON.stringify(marker, null, 2);
+            let envDelivery: EnvDelivery | undefined;
             if (args.node.type === 'local') {
                 const outcome = await this.applyLocalUnderLock(
                     args.node.id,
@@ -423,13 +471,16 @@ export class BlueprintService {
                         digestPins: args.digestPins,
                         captureRecovery: args.captureRecovery,
                         recoveryBinding: args.recoveryBinding,
+                        envInputs: args.envInputs ? toParsedEnvInputs(args.envInputs) : undefined,
+                        hubDecrypt: args.hubDecrypt,
                     },
                 );
                 if (!outcome.ran) {
                     throw new Error(stackOpSkipMessage(args.blueprint.name, outcome.existingAction));
                 }
+                if (args.envInputs) envDelivery = envDeliveryFrom(args.envInputs, outcome.envInputs);
             } else {
-                await this.deployRemoteMaterialization(
+                const echo = await this.deployRemoteMaterialization(
                     args.blueprint,
                     args.node,
                     args.composeContent,
@@ -437,7 +488,9 @@ export class BlueprintService {
                     args.digestPins,
                     args.captureRecovery === true,
                     args.recoveryBinding,
+                    args.envInputs,
                 );
+                if (args.envInputs) envDelivery = envDeliveryFrom(args.envInputs, echo);
             }
             this.setStatus(args.blueprint.id, args.node.id, 'active', 'deploy_ack', {
                 applied_revision: args.blueprint.revision,
@@ -451,7 +504,7 @@ export class BlueprintService {
                 nodeId: args.node.id,
                 actor: null,
             });
-            return { status: 'active' };
+            return { status: 'active', ...(envDelivery ? { envDelivery } : {}) };
         } catch (err) {
             if (err instanceof BlueprintNameConflictError) {
                 this.setStatus(args.blueprint.id, args.node.id, 'name_conflict', 'name_conflict', { last_error: err.message });
@@ -508,9 +561,13 @@ export class BlueprintService {
         digestPins?: DigestPinsMap,
         captureRecovery = false,
         recoveryBinding?: GitOpsRecoveryCapture,
-    ): Promise<void> {
+        envInputs?: DeliveryEnvInput[],
+    ): Promise<EnvInputsEcho | null> {
         const target = NodeRegistry.getInstance().getProxyTarget(node.id);
         if (!target) throw new Error(`Remote node "${node.name}" has no proxy target configured`);
+        if (envInputs && envInputs.length > 0) {
+            await this.assertRemoteCanReceiveEnvInputs(node, target, envInputs);
+        }
         const baseUrl = target.apiUrl.replace(/\/$/, '');
         const headers = this.remoteHeaders(target.apiToken);
         const applyBody: Record<string, unknown> = {
@@ -522,6 +579,20 @@ export class BlueprintService {
         if (digestPins) {
             await this.assertRemoteSupportsDigestPins(node);
             applyBody.digestPins = digestPins;
+        }
+        if (envInputs?.some((input) => input.encryption === 'sops-age')) {
+            applyBody.hubInstanceId = hubInstanceIdForBlueprintKeys();
+        }
+        if (envInputs) {
+            applyBody.envInputs = {
+                contractVersion: ENV_INPUTS_CONTRACT_VERSION,
+                files: envInputs.map((input) => ({
+                    path: input.path,
+                    encryption: input.encryption,
+                    contentBase64: input.contentBase64,
+                    sha256: input.sha256,
+                })),
+            };
         }
         if (captureRecovery) {
             applyBody.captureRecovery = true;
@@ -568,6 +639,62 @@ export class BlueprintService {
         }
         if (res.status >= 400) {
             throw new Error(`blueprint apply: HTTP ${res.status} ${BlueprintService.extractApiError(res.data)}`);
+        }
+        if (!envInputs) return null;
+        return verifyEnvInputsEcho(node.name, envInputs, (res.data as { envInputs?: unknown } | null)?.envInputs);
+    }
+
+    /**
+     * Refuse before anything is sent when the node cannot take these files:
+     * it does not advertise the contract (it would ignore the field and the
+     * services would start on defaults), it is sent ciphertext it has no way to
+     * decrypt, or a plaintext file would cross a hop the transport policy does
+     * not allow.
+     */
+    private async assertRemoteCanReceiveEnvInputs(
+        node: Node,
+        target: ProxyTarget,
+        envInputs: DeliveryEnvInput[],
+    ): Promise<void> {
+        const probe = await probeRemoteCapability(node.id, BLUEPRINT_ENV_INPUTS_V1_CAPABILITY);
+        if (probe.kind === 'unsupported') {
+            throw new BlueprintRemoteUpgradeRequiredError(
+                `Remote node "${node.name}" runs a Sencho version that cannot receive environment files from a Blueprint rollout. Upgrade that Sencho instance, then retry.`,
+            );
+        }
+        if (probe.kind !== 'supported') {
+            throw new Error(
+                `Could not confirm that remote node "${node.name}" can receive environment files, so the apply was not sent. Check that node is online, then retry.`,
+            );
+        }
+        const unsupported = envInputs.find((input) => input.encryption === 'sops-unsupported');
+        if (unsupported) {
+            throw new Error(`"${unsupported.path}" is encrypted with a SOPS backend Sencho cannot decrypt, so the apply was not sent.`);
+        }
+        if (envInputs.some((input) => input.encryption === 'sops-age')) {
+            // Ciphertext is decrypted on the node with its own key, so the
+            // node must be able to; the hop itself carries nothing secret.
+            const keys = await probeRemoteCapability(node.id, BLUEPRINT_SOPS_TARGET_V1_CAPABILITY);
+            if (keys.kind === 'unsupported') {
+                throw new BlueprintRemoteUpgradeRequiredError(
+                    `Remote node "${node.name}" runs a Sencho version that cannot decrypt a Blueprint's encrypted environment files. Upgrade that Sencho instance, then retry.`,
+                );
+            }
+            if (keys.kind !== 'supported') {
+                throw new Error(
+                    `Could not confirm that remote node "${node.name}" can decrypt environment files, so the apply was not sent. Check that node is online, then retry.`,
+                );
+            }
+        }
+        if (envInputs.every((input) => input.encryption !== 'none')) return;
+        const transport = plaintextEnvTransport({
+            confidential: isResolvedTargetConfidential(node.id, target),
+            trustedNetwork: node.env_trusted_network === true,
+        });
+        if (transport === null) {
+            throw new Error(
+                `Remote node "${node.name}" is reached over plain HTTP, so its environment files were not sent. Connect it over HTTPS or a Pilot tunnel, or mark the node as on a trusted network, then retry.`,
+            );
         }
     }
 
@@ -1576,21 +1703,47 @@ export class BlueprintService {
             captureRecovery?: boolean;
             /** GitOps binding to record on that recovery generation, when known. */
             recoveryBinding?: GitOpsRecoveryCapture;
+            /**
+             * The environment files the hub sends with a Git-managed rollout.
+             * Undefined means the hub sent none (an older hub, or an Inline
+             * apply), and nothing on disk is written or removed.
+             */
+            envInputs?: ParsedEnvInputFile[];
+            /**
+             * In-process only, for the hub's own target: what the dispatcher
+             * resolved from hub records to decrypt age-encrypted env files with.
+             * The `apply-local` route never sets it, so a node never decrypts
+             * on a request's say-so.
+             */
+            hubDecrypt?: HubDecryptBinding;
+            /**
+             * From the hub-to-node hop: the hub and Blueprint this node's own
+             * keys must be pinned to. The route sets it only on that hop.
+             */
+            targetDecrypt?: TargetDecryptBinding;
         } = {},
-    ): Promise<{ ran: true; policyEvidence?: AllowedPolicyEvidence } | { ran: false; existingAction: StackOpAction }> {
+    ): Promise<{ ran: true; policyEvidence?: AllowedPolicyEvidence; envInputs?: EnvInputsEcho } | { ran: false; existingAction: StackOpAction }> {
         const expected = parseBlueprintMarker(markerContent);
         if (!expected) {
             throw new Error('Invalid blueprint marker');
+        }
+        if (options.envInputs) {
+            assertEnvInputsDeliverableHere(options.envInputs, {
+                canDecryptAge: options.hubDecrypt !== undefined || options.targetDecrypt !== undefined,
+            });
+            assertMarkerRecordsEnvInputs(expected, options.envInputs);
         }
         if (!options.allowGitManaged) {
             throwIfGitManagedDeploy(DatabaseService.getInstance().getBlueprint(expected.blueprintId));
         }
         const fs = FileSystemService.getInstance(nodeId);
         let policyEvidence: AllowedPolicyEvidence | undefined;
+        let envEcho: EnvInputsEcho | undefined;
         const lock = await StackOpLockService.getInstance().runExclusive(
             nodeId, stackName, 'deploy', 'system',
             async () => {
                 let createdStack = false;
+                let previousMarker: BlueprintMarker | null = null;
                 if (await this.stackDirExists(nodeId, stackName)) {
                     const existing = await this.readLocalMarkerFromDisk(nodeId, stackName);
                     if (existing.kind === 'failed') {
@@ -1603,6 +1756,7 @@ export class BlueprintService {
                             `A stack named "${stackName}" already exists on this node and is not managed by this blueprint.`,
                         );
                     }
+                    previousMarker = existing.marker;
                 } else {
                     await fs.createStack(stackName);
                     createdStack = true;
@@ -1656,6 +1810,11 @@ export class BlueprintService {
                     await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
                     // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
                     await fs.removeAlternateRootComposeFiles(stackName);
+                    // Before anything renders the project: the model and the
+                    // deploy must both read the environment this apply delivers.
+                    if (options.envInputs) {
+                        envEcho = await writeDeliveredEnvInputs(fs, stackName, options.envInputs, previousMarker);
+                    }
                     if (options.digestPins) {
                         const model = await buildEffectiveServiceModel(nodeId, stackName);
                         if (!model.renderable) {
@@ -1679,24 +1838,57 @@ export class BlueprintService {
                     });
                     const applyGate = await assertPolicyGateAllows(stackName, nodeId, applyPolicyOptions);
                     ({ policyEvidence } = applyGate);
-                    await ComposeService.getInstance(nodeId).deployStack(
-                        stackName,
-                        undefined,
-                        false,
-                        {
-                            source: 'blueprint',
-                            actor: 'system:blueprint',
-                            digestPins: options.digestPins,
-                        },
-                        evaluatedDeployCandidateVerification(
+                    const stackDir = path.join(fs.getBaseDir(), stackName);
+                    const overlay = !options.envInputs
+                        ? null
+                        : options.hubDecrypt
+                            ? await openHubBlueprintOverlay({ stackName, nodeId, stackDir, files: options.envInputs, binding: options.hubDecrypt })
+                            : options.targetDecrypt
+                                ? await openTargetBlueprintOverlay({ stackName, nodeId, stackDir, files: options.envInputs, binding: options.targetDecrypt })
+                                : null;
+                    try {
+                        await ComposeService.getInstance(nodeId).deployStack(
                             stackName,
+                            undefined,
+                            false,
+                            {
+                                source: 'blueprint',
+                                actor: 'system:blueprint',
+                                digestPins: options.digestPins,
+                                ...(overlay ? { overlayDir: overlay.overlayDir, overlayBinding: overlay.binding } : {}),
+                            },
+                            evaluatedDeployCandidateVerification(
+                                stackName,
+                                nodeId,
+                                applyGate.evaluatedCandidates,
+                                applyPolicyOptions,
+                                applyGate.pullServices,
+                                applyGate.noPullOnUp,
+                            ),
+                        );
+                    } finally {
+                        if (overlay) await destroyGitOpsOverlay(overlay.binding);
+                    }
+                    if (overlay) {
+                        // Pinned only after the keys proved they open this
+                        // Blueprint's files, so a key is never claimed by a
+                        // deploy that failed.
+                        if (options.targetDecrypt && overlay.unpinnedIds.length > 0) {
+                            SopsIdentityStore.getInstance().pinBlueprintTargets(stackName, overlay.unpinnedIds, {
+                                hubInstanceId: options.targetDecrypt.hubInstanceId,
+                                blueprintId: options.targetDecrypt.blueprintId,
+                            });
+                        }
+                        recordBlueprintDecryptAudit({
                             nodeId,
-                            applyGate.evaluatedCandidates,
-                            applyPolicyOptions,
-                            applyGate.pullServices,
-                            applyGate.noPullOnUp,
-                        ),
-                    );
+                            stackName,
+                            blueprintId: expected.blueprintId,
+                            generationId: expected.generationId ?? null,
+                            paths: overlay.paths,
+                            recipients: overlay.recipients,
+                            action: 'apply',
+                        });
+                    }
                     if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                         if (!StackUpdateRecoveryService.getInstance().markImmediateVerified(recoveryId)) {
@@ -1774,7 +1966,9 @@ export class BlueprintService {
             },
             getRegistryDeliveryLockContext(),
         );
-        return lock.ran ? { ran: true, ...(policyEvidence ? { policyEvidence } : {}) } : { ran: false, existingAction: lock.existing.action };
+        return lock.ran
+            ? { ran: true, ...(policyEvidence ? { policyEvidence } : {}), ...(envEcho ? { envInputs: envEcho } : {}) }
+            : { ran: false, existingAction: lock.existing.action };
     }
 
     private async withdrawLocal(blueprint: Blueprint, node: Node): Promise<DeployOutcome> {

@@ -35,6 +35,13 @@ const fleetSnapshotApplyJsonParser = jsonWithRawBody(FLEET_SNAPSHOT_APPLY_BODY_L
 
 const FLEET_SNAPSHOT_APPLY_PATH = /^\/api\/stacks\/[^/]+\/fleet-snapshot-apply$/;
 
+// A Git-managed Blueprint apply carries its compose file (up to 96 KiB) and its
+// environment files (up to 128 KiB together) base64-encoded in one body. Scoped
+// to that one route; every other body keeps the default limit.
+const BLUEPRINT_APPLY_LOCAL_PATH = '/api/blueprints/apply-local';
+const BLUEPRINT_APPLY_LOCAL_BODY_LIMIT = '512kb';
+const blueprintApplyLocalJsonParser = jsonWithRawBody(BLUEPRINT_APPLY_LOCAL_BODY_LIMIT);
+
 function isGitProviderHookJsonPath(path: string): boolean {
   const stripped = path.startsWith('/api') ? path.slice(4) : path;
   return GITOPS_HOOK_INGEST_RE.test(stripped) || GITOPS_HOOK_INTERNAL_RE.test(stripped);
@@ -88,6 +95,10 @@ export const conditionalJsonParser: RequestHandler = (req: Request, res: Respons
   }
   if (FLEET_SNAPSHOT_APPLY_PATH.test(req.path)) {
     fleetSnapshotApplyJsonParser(req, res, next);
+    return;
+  }
+  if (req.method === 'POST' && req.path === BLUEPRINT_APPLY_LOCAL_PATH) {
+    blueprintApplyLocalJsonParser(req, res, next);
     return;
   }
   if (isGitProviderHookJsonPath(req.path)) {
