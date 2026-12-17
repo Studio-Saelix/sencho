@@ -47,6 +47,7 @@ None, because
 - [ ] Small and focused, one concern
 - [ ] What changed and why explained
 - [ ] Risk stated, with the back-out
+- [ ] Docs impact listed: for user-facing changes, fixes included, each affected docs page, tutorial or screenshot is updated, unchanged with a reason, or deferred with a follow-up
 - [ ] Before/after screenshots attached, or `No visual proof` with a one-line reason
 - [ ] Self-reviewed for correctness, security and performance
 - [ ] Lint, typecheck, tests and build pass locally, or CI covers them
