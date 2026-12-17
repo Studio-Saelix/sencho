@@ -191,7 +191,7 @@ Sencho enforces user changes immediately by versioning JWT tokens at the user re
 
 Cookies and Bearer tokens go through the same auth middleware, so the same rules apply to API-token-based sessions where a token is bound to a user.
 
-None of the other events in the table closes live connections: a terminal, log stream or other live view a session already had open keeps running until it closes, even when the session's later requests are refused. Signing out is what closes the live connections of the session that signs out.
+None of the other events in the table closes live connections: a terminal, log stream or other live view a session already had open keeps running until it closes, even when the session's later requests are refused. Only signing out, or a newer sign-in that ends the session over the 50-session cap, closes its live connections.
 
 ### Session lifetime
 
