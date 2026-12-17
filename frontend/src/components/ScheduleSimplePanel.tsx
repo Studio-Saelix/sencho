@@ -9,8 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useCronParser } from '@/hooks/useCronParser';
-import { getCronDescription, type SimpleFrequency, type SimpleSchedule } from '@/lib/scheduling';
+import { getCronSavedDescription, type SimpleFrequency, type SimpleSchedule } from '@/lib/scheduling';
 import { cn } from '@/lib/utils';
 
 const FREQUENCY_OPTIONS: { value: SimpleFrequency; label: string }[] = [
@@ -63,7 +62,6 @@ interface ScheduleSimplePanelProps {
 }
 
 export function ScheduleSimplePanel({ value, onChange, derivedCron, error }: ScheduleSimplePanelProps) {
-  useCronParser();
   const patch = (partial: Partial<SimpleSchedule>) => onChange({ ...value, ...partial });
 
   const toggleWeekday = (day: number, checked: boolean) => {
@@ -158,7 +156,7 @@ export function ScheduleSimplePanel({ value, onChange, derivedCron, error }: Sch
         <p className="text-xs text-destructive">{error}</p>
       ) : (
         <p className="text-xs text-muted-foreground">
-          {getCronDescription(derivedCron)} <span className="font-mono text-stat-subtitle">· {derivedCron}</span>
+          {getCronSavedDescription(derivedCron)} <span className="font-mono text-stat-subtitle">· {derivedCron}</span>
         </p>
       )}
 

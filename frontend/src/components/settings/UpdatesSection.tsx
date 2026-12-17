@@ -19,7 +19,7 @@ import { useAuth } from '@/context/AuthContext';
 import { formatTimeAgo, formatTimeUntil } from '@/lib/relativeTime';
 import { useCronParser } from '@/hooks/useCronParser';
 import { CronCheckerNotice } from '@/components/CronCheckerNotice';
-import { getCronDescription, getCronError } from '@/lib/scheduling';
+import { getCronDraftDescription, getCronError } from '@/lib/scheduling';
 import { SettingsSection } from './SettingsSection';
 import { SettingsField } from './SettingsField';
 import { useMastheadStats } from './MastheadStatsContext';
@@ -297,7 +297,7 @@ function ScannerControls({ nodeId, overlayTargetNodeId, reportMasthead = true, o
 
     const cronTrimmed = draftCron.trim();
     const cronFieldError = getCronError(draftCron);
-    const cronDescription = cronTrimmed.length > 0 ? getCronDescription(draftCron) : '';
+    const cronDescription = cronTrimmed.length > 0 ? getCronDraftDescription(draftCron) : '';
     const canSaveCron = cronTrimmed.length > 0 && !cronFieldError && !isSaving && checksEnabled;
 
     const handleSaveCron = useCallback(async () => {

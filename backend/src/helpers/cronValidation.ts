@@ -11,7 +11,10 @@ import { sanitizeForLog } from '../utils/safeLog';
  * The scheduler ticks once per minute, so a leading seconds field (6 or more
  * fields) is rejected. Nicknames such as `@daily` are a single token and pass.
  * Returns the message to show the operator, or null when the expression is
- * valid. The parser's own reason is included so the operator learns what to fix.
+ * valid. The `.next()` call is a latent check (the parser has already
+ * accepted the expression by then); it is kept so an expression that parses but
+ * cannot produce a fire time is still refused. The parser's own reason is
+ * included so the operator learns what to fix.
  */
 export function validateCronExpression(cron: unknown): string | null {
   if (typeof cron !== 'string' || !cron.trim()) {

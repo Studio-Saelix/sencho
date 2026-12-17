@@ -23,7 +23,8 @@ import type { ScheduledTask, TaskRun, NodeOption } from '@/types/scheduling';
 import { useCronParser } from '@/hooks/useCronParser';
 import { CronCheckerNotice } from '@/components/CronCheckerNotice';
 import {
-  getCronDescription,
+  getCronDraftDescription,
+  getCronSavedDescription,
   getCronError,
   formatTimestamp,
   buildCron,
@@ -962,7 +963,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                               : task.target_type}
                     </TableCell>
                     <TableCell>
-                      <div className="text-sm">{getCronDescription(task.cron_expression)}</div>
+                      <div className="text-sm">{getCronSavedDescription(task.cron_expression)}</div>
                       <div className="text-xs text-muted-foreground font-mono">{task.cron_expression}</div>
                     </TableCell>
                     <TableCell>
@@ -1393,7 +1394,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                   />
                   {cronFieldError
                     ? <p className="text-xs text-destructive">{cronFieldError}</p>
-                    : <p className="text-xs text-muted-foreground">{getCronDescription(formCron)}</p>}
+                    : <p className="text-xs text-muted-foreground">{getCronDraftDescription(formCron)}</p>}
                   {cronParser.failed && <CronCheckerNotice />}
                 </>
               )}

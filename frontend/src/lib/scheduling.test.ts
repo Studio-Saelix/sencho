@@ -2,7 +2,8 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import {
   getCronError,
   loadCronParser,
-  getCronDescription,
+  getCronDraftDescription,
+  getCronSavedDescription,
   buildCron,
   parseCron,
   getSimpleScheduleError,
@@ -231,16 +232,37 @@ describe('getCronError matches the scheduler refusals', () => {
   });
 });
 
-describe('getCronDescription', () => {
+describe('getCronDraftDescription (parser loaded)', () => {
   it('does not describe an expression the scheduler refuses', () => {
-    expect(getCronDescription('0 0 31 2 *')).toBe('Invalid expression');
+    expect(getCronDraftDescription('0 0 31 2 *')).toBe('Invalid expression');
   });
 
-  it('still describes an expression the scheduler accepts but cronstrue cannot read', () => {
-    expect(getCronDescription('H * * * *')).not.toBe('Invalid expression');
+  it('says Custom schedule for an accepted expression the library cannot read', () => {
+    expect(getCronDraftDescription('H * * * *')).toBe('Custom schedule');
   });
 
   it('describes a normal expression', () => {
-    expect(getCronDescription('0 3 * * *')).toMatch(/03:00 AM|3:00 AM/);
+    expect(getCronDraftDescription('0 3 * * *')).toMatch(/03:00 AM|3:00 AM/);
+  });
+
+  it('is empty for blank input', () => {
+    expect(getCronDraftDescription('')).toBe('');
+    expect(getCronDraftDescription('   ')).toBe('');
+  });
+});
+
+describe('getCronSavedDescription', () => {
+  it('describes a stored expression and never calls it invalid', () => {
+    expect(getCronSavedDescription('0 3 * * *')).toMatch(/03:00 AM|3:00 AM/);
+    expect(getCronSavedDescription('0 0 31 2 *')).not.toBe('Invalid expression');
+    expect(getCronSavedDescription('0 0 31 2 *')).not.toBe('');
+  });
+
+  it('says Custom schedule when the library cannot read it', () => {
+    expect(getCronSavedDescription('H * * * *')).toBe('Custom schedule');
+  });
+
+  it('is empty for blank input', () => {
+    expect(getCronSavedDescription('  ')).toBe('');
   });
 });

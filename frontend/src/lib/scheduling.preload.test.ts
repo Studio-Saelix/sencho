@@ -19,48 +19,57 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.doUnmock('cron-parser');
+  vi.restoreAllMocks();
 });
 
+const REFUSED = ['0 0 31 2 *', '0 0 30 2 *', '0 0 31 4 *', '0 0 1W * *', '0 0 LW * *', '0 0 * * 5-1', '@reboot'];
+
 describe('before the cron parser has loaded', () => {
-  it('still applies the field-count rule', async () => {
+  it('still applies the field-count rule and nothing else', async () => {
     const s = await freshScheduling();
     expect(s.getCronError('30 0 3 * * *')).toMatch(/5 fields/);
     expect(s.getCronError('0 0 31 2 *')).toBeNull();
   });
 
-  it('describes with the plain description library instead of going blank', async () => {
+  it.each(REFUSED)('gives a typed %s no description', async (expr) => {
     const s = await freshScheduling();
-    expect(s.getCronDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
+    expect(s.getCronDraftDescription(expr)).toBe('');
   });
 
-  it('never describes a seconds-field expression', async () => {
+  it('gives a typed valid expression no description until the parser is ready', async () => {
     const s = await freshScheduling();
-    expect(s.getCronDescription('30 0 3 * * *')).toBe('Invalid expression');
+    expect(s.getCronDraftDescription('0 3 * * *')).toBe('');
   });
 
-  it('returns an empty description for blank input', async () => {
+  it('describes a stored expression with the plain library', async () => {
     const s = await freshScheduling();
-    expect(s.getCronDescription('')).toBe('');
-    expect(s.getCronDescription('   ')).toBe('');
+    expect(s.getCronSavedDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
+    expect(s.getCronSavedDescription('H * * * *')).toBe('Custom schedule');
   });
 
-  it('stops describing an expression the parser refuses once it has loaded', async () => {
+  it('returns an empty description for blank input on both surfaces', async () => {
+    const s = await freshScheduling();
+    expect(s.getCronDraftDescription('   ')).toBe('');
+    expect(s.getCronSavedDescription('   ')).toBe('');
+  });
+
+  it('starts describing and refusing drafts once it has loaded', async () => {
     const s = await freshScheduling();
     await s.loadCronParser();
-    expect(s.getCronDescription('0 0 31 2 *')).toBe('Invalid expression');
-    expect(s.getCronDescription('')).toBe('');
-    expect(s.getCronDescription('   ')).toBe('');
+    expect(s.getCronDraftDescription('0 0 31 2 *')).toBe('Invalid expression');
+    expect(s.getCronDraftDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
   });
 });
 
 describe('when the parser chunk fails to load', () => {
-  it('reports a failed state and keeps the permissive preview', async () => {
+  it('reports a failed state, keeps drafts undescribed and stored schedules described', async () => {
     failImport = true;
     const s = await freshScheduling();
     expect(s.getCronParserStatus()).toBe('idle');
     await expect(s.loadCronParser()).rejects.toThrow();
     expect(s.getCronParserStatus()).toBe('failed');
-    expect(s.getCronDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
+    expect(s.getCronDraftDescription('0 0 31 2 *')).toBe('');
+    expect(s.getCronSavedDescription('0 3 * * *')).toMatch(/3:00 AM|03:00 AM/);
     expect(s.getCronError('0 0 31 2 *')).toBeNull();
   });
 
@@ -72,5 +81,39 @@ describe('when the parser chunk fails to load', () => {
     await expect(s.loadCronParser()).resolves.toBeTruthy();
     expect(s.getCronParserStatus()).toBe('ready');
     expect(s.getCronError('0 0 31 2 *')).toMatch(/^Invalid cron expression: /);
+  });
+
+  it('reads as loading, not failed, while a retry is in flight, and notifies subscribers', async () => {
+    failImport = true;
+    const s = await freshScheduling();
+    const seen: string[] = [];
+    s.subscribeCronParserStatus(() => seen.push(s.getCronParserStatus()));
+    await expect(s.loadCronParser()).rejects.toThrow();
+    failImport = false;
+    const retry = s.loadCronParser();
+    expect(s.getCronParserStatus()).toBe('loading');
+    await retry;
+    expect(seen).toEqual(['loading', 'failed', 'loading', 'ready']);
+  });
+});
+
+describe('parse cache', () => {
+  it('parses the same expression once, including whitespace variants', async () => {
+    const s = await freshScheduling();
+    const parser = await s.loadCronParser();
+    const parse = vi.spyOn(parser.CronExpressionParser, 'parse');
+    s.getCronError('0 0 31 2 *');
+    s.getCronError('0 0 31 2 *');
+    s.getCronError('  0 0 31 2 *  ');
+    s.getCronDraftDescription('0 0 31 2 *');
+    expect(parse).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays within its bound across many distinct expressions', async () => {
+    const s = await freshScheduling();
+    await s.loadCronParser();
+    for (let i = 0; i < 450; i++) s.getCronError(`${i % 60} ${Math.floor(i / 60)} * * *`);
+    expect(s.getCronErrorCacheSize()).toBeGreaterThan(0);
+    expect(s.getCronErrorCacheSize()).toBeLessThanOrEqual(200);
   });
 });

@@ -5,7 +5,7 @@ import { CronCheckerNotice } from '../CronCheckerNotice';
 describe('CronCheckerNotice', () => {
   it('says the server still checks the expression on save', () => {
     render(<CronCheckerNotice />);
-    expect(screen.getByText(/Could not load the schedule checker/)).toBeTruthy();
-    expect(screen.getByText(/server still checks the expression when you save/)).toBeTruthy();
+    expect(screen.getByText(/Could not load the schedule checker/)).toBeInTheDocument();
+    expect(screen.getByText(/server still checks the expression when you save/)).toBeInTheDocument();
   });
 });
