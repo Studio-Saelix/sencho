@@ -25,7 +25,7 @@ Every self-hosted instance includes the full security stack. Some advanced gover
 </Card>
 
 <Card title="Session management" icon="cookie">
-  httpOnly, Secure, SameSite=strict cookies with immediate invalidation on password or role changes.
+  httpOnly, Secure, SameSite=strict cookies, ended on the server at sign out and invalidated immediately on password or role changes.
 </Card>
 
 <Card title="API tokens" icon="key" href="/features/api-tokens">
@@ -146,7 +146,11 @@ Sencho delivers sessions as JWT cookies with the following protections:
 
 Sessions are invalidated immediately when any of the following occur: password change, role change, account deletion, or an admin MFA reset. The current session survives its own triggering event (e.g., you stay logged in after changing your own password), but all other sessions for that account are terminated.
 
-During the MFA challenge, a separate short-lived session (5-minute window) restricts the user to the verification endpoint only. If the window expires, the user must re-authenticate from scratch.
+Signing out ends the session on the server straight away. Each sign-in is recorded on the instance that issued it and the session cookie names that record, so after you sign out every copy of that cookie is refused, including copies taken before a renewal, and the live connections it opened (terminals, log streams and other live views, on this instance or relayed to a node) close. Only the browser that signs out is affected: your other devices stay signed in. A user holds at most 50 active sessions on one instance; signing in past that ends the one renewed longest ago.
+
+Signing out ends the session but not credentials created with it: an API token, node token or Pilot enrollment made from a stolen session keeps working after the sign out, so review the [API token list](/features/api-tokens) and [rotate the signing secret](/operations/operator-administration#instance-local-surfaces-and-rotation) to revoke them.
+
+During the MFA challenge, a separate short-lived session (5-minute window) restricts the user to the verification endpoint only. If the window expires, the user must re-authenticate from scratch. Cancelling the challenge ends it on the server, and a challenge can be completed only once.
 
 ## API tokens
 
