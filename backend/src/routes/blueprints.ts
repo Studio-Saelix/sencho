@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { authMiddleware } from '../middleware/auth';
 import { requireBody } from '../middleware/tierGates';
-import { requirePermission } from '../middleware/permissions';
+import { checkPermission, requirePermission } from '../middleware/permissions';
 import {
     DatabaseService,
     type Blueprint,
@@ -40,6 +40,21 @@ import { rollbackCandidatesForApplication } from '../services/gitops/rolloutReco
 import { isValidStackName } from '../utils/validation';
 import { parseIntParam } from '../utils/parseIntParam';
 import { auditActorUsername } from '../helpers/auditActor';
+import {
+    EnvInputEncryptedUnsupportedError,
+    EnvInputsMarkerMismatchError,
+    parseEnvInputsBody,
+    type ParsedEnvInputFile,
+} from '../services/gitops/blueprintEnvInputs';
+import type { TargetDecryptBinding } from '../services/gitops/hubBlueprintDecrypt';
+import {
+    BlueprintKeyActionError,
+    createBlueprintTargetKey,
+    deleteBlueprintTargetKey,
+    describeBlueprintEnvDelivery,
+    importBlueprintTargetKey,
+} from '../services/gitops/blueprintEnvDelivery';
+import { SopsIdentityStore } from '../services/gitops/sops/identityStore';
 import { GitOpsStore } from '../services/gitops/store';
 import { GitOpsTransitionError, GitOpsTransitions } from '../services/gitops/transitions';
 import { newGitOpsId } from '../services/gitops/directApplication';
@@ -550,6 +565,8 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
         digestPins?: unknown;
         captureRecovery?: unknown;
         recoveryBinding?: unknown;
+        envInputs?: unknown;
+        hubInstanceId?: unknown;
     };
     if (typeof body.stackName !== 'string' || !isValidStackName(body.stackName)) {
         res.status(400).json({ error: 'Invalid stack name' });
@@ -612,6 +629,40 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
     // hub hop may request it, on the same rule as git-managed content.
     const captureRecovery = body.captureRecovery === true
         && isHubLeafMachineHop;
+    // Environment files travel only with git-managed content on the machine
+    // hop. Anywhere else they are refused rather than ignored, because an
+    // ignored file is exactly the silent drop a rollout must never report as
+    // deployed.
+    let envInputs: ParsedEnvInputFile[] | undefined;
+    if (body.envInputs !== undefined) {
+        if (!allowGitManaged) {
+            res.status(400).json({ error: 'envInputs are accepted only with git-managed content on the hub-to-node hop' });
+            return;
+        }
+        const parsed = parseEnvInputsBody(body.envInputs);
+        if (!parsed.ok) {
+            res.status(400).json({ error: parsed.error });
+            return;
+        }
+        envInputs = parsed.files;
+    }
+    // Encrypted files are decrypted here only with this node's own keys pinned
+    // to the hub and Blueprint the hop names. The marker sent with this request
+    // names the Blueprint; the hub names itself.
+    let targetDecrypt: TargetDecryptBinding | undefined;
+    if (envInputs?.some((file) => file.encryption === 'sops-age')) {
+        const hubInstanceId = body.hubInstanceId;
+        if (typeof hubInstanceId !== 'string' || hubInstanceId.trim() === '' || hubInstanceId.length > 200) {
+            res.status(400).json({ error: 'Encrypted environment files need the hub identity on the request' });
+            return;
+        }
+        targetDecrypt = {
+            hubInstanceId,
+            blueprintId: marker.blueprintId,
+            applicationId: marker.applicationId ?? 'unknown',
+            generationId: marker.generationId ?? 'unknown',
+        };
+    }
     try {
         const outcome = await BlueprintService.getInstance().applyLocalUnderLock(
             req.nodeId,
@@ -624,6 +675,8 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
                 digestPins,
                 captureRecovery,
                 recoveryBinding: recoveryBinding ?? undefined,
+                envInputs,
+                targetDecrypt,
             },
         );
         if (!outcome.ran) {
@@ -635,8 +688,24 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
             return;
         }
         markCommunitySupportMilestone(res, 'gitops');
-        res.json({ deployed: true, ...(outcome.policyEvidence ? { policyEvidence: outcome.policyEvidence } : {}) });
+        res.json({
+            deployed: true,
+            ...(outcome.policyEvidence ? { policyEvidence: outcome.policyEvidence } : {}),
+            ...(outcome.envInputs ? { envInputs: outcome.envInputs } : {}),
+        });
     } catch (error) {
+        if (error instanceof EnvInputEncryptedUnsupportedError) {
+            res.status(422).json({ error: error.message, code: error.code });
+            return;
+        }
+        if (error instanceof EnvInputsMarkerMismatchError) {
+            res.status(400).json({ error: error.message, code: error.code });
+            return;
+        }
+        if ((error as { code?: unknown } | null)?.code === 'missing_key') {
+            res.status(422).json({ error: getErrorMessage(error, 'No key on this node opens the encrypted files'), code: 'missing_key' });
+            return;
+        }
         if (error instanceof DigestPinsMismatchError) {
             res.status(400).json({ error: error.message });
             return;
@@ -656,6 +725,44 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
         console.error('[Blueprints] apply-local error:', sanitizeForLog(getErrorMessage(error, 'apply failed')));
         res.status(500).json({ error: getErrorMessage(error, 'Blueprint apply failed') });
     }
+});
+
+// Preflight key probe, hub-to-node hop only: which of the asked recipients
+// this node holds keys for, among its keys pinned to the named hub and
+// Blueprint or not pinned yet. Answers recipient ids only, and only ones the
+// hub asked about.
+blueprintsRouter.post('/sops-readiness', (req: Request, res: Response): void => {
+    if (req.machineAuthScope !== 'node_proxy' && req.machineAuthScope !== 'pilot_tunnel') {
+        res.status(403).json({ error: 'The key probe is answered to the hub only' });
+        return;
+    }
+    const body = (req.body ?? {}) as { stackName?: unknown; blueprintId?: unknown; hubInstanceId?: unknown; files?: unknown };
+    if (typeof body.stackName !== 'string' || !isValidStackName(body.stackName)) {
+        res.status(400).json({ error: 'Invalid stack name' });
+        return;
+    }
+    if (!requirePermission(req, res, 'stack:read', 'stack', body.stackName)) return;
+    if (typeof body.blueprintId !== 'number' || !Number.isInteger(body.blueprintId) || body.blueprintId <= 0
+        || typeof body.hubInstanceId !== 'string' || body.hubInstanceId.trim() === '' || !Array.isArray(body.files)
+        || body.files.length > 64) {
+        res.status(400).json({ error: 'blueprintId, hubInstanceId and files are required' });
+        return;
+    }
+    const held = new Set(SopsIdentityStore.getInstance().blueprintTargetIdentityMap(body.stackName, {
+        hubInstanceId: body.hubInstanceId,
+        blueprintId: body.blueprintId,
+    }).identities.keys());
+    const files: Array<{ path: string; held: string[] }> = [];
+    for (const entry of body.files) {
+        const file = entry as { path?: unknown; recipients?: unknown } | null;
+        if (!file || typeof file.path !== 'string' || !Array.isArray(file.recipients)) {
+            res.status(400).json({ error: 'Each file needs a path and recipients' });
+            return;
+        }
+        const asked = file.recipients.filter((r): r is string => typeof r === 'string');
+        files.push({ path: file.path, held: asked.filter((r) => held.has(r)) });
+    }
+    res.json({ contractVersion: 1, files });
 });
 
 // Node-to-node atomic blueprint withdraw. Ownership is validated under the
@@ -1081,6 +1188,99 @@ blueprintsRouter.get('/:id/preview', async (req: Request, res: Response): Promis
     } catch (error) {
         console.error('[Blueprints] Preview error:', error);
         res.status(500).json({ error: 'Failed to preview blueprint' });
+    }
+});
+
+// Environment-file delivery per node for a Git-managed Blueprint, with each
+// node's own keys for its stack. Hub-only, like the rest of the catalog.
+function loadBlueprintForKeys(req: Request, res: Response): Blueprint | null {
+    const id = parseIntParam(req, res, 'id');
+    if (id === null) return null;
+    const blueprint = DatabaseService.getInstance().getBlueprint(id);
+    if (!blueprint) {
+        res.status(404).json({ error: 'Blueprint not found' });
+        return null;
+    }
+    return blueprint;
+}
+
+/** A key action is authorized for the Blueprint's stack on the node it acts on. */
+function loadKeyActionTarget(req: Request, res: Response): { blueprint: Blueprint; nodeId: number } | null {
+    const blueprint = loadBlueprintForKeys(req, res);
+    if (!blueprint) return null;
+    const nodeId = parseIntParam(req, res, 'nodeId');
+    if (nodeId === null) return null;
+    if (!requirePermission(req, res, 'stack:edit', 'stack', blueprint.name, nodeId)) return null;
+    return { blueprint, nodeId };
+}
+
+function respondKeyActionFailure(res: Response, error: unknown, context: string): void {
+    if (error instanceof BlueprintKeyActionError) {
+        res.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+        return;
+    }
+    console.error(`[Blueprints] ${context}:`, sanitizeForLog(getErrorMessage(error, 'unknown')));
+    res.status(502).json({ error: 'The node could not be reached.' });
+}
+
+blueprintsRouter.get('/:id/env-delivery', async (req: Request, res: Response): Promise<void> => {
+    const blueprint = loadBlueprintForKeys(req, res);
+    if (!blueprint) return;
+    try {
+        // Each node row is shown only to a caller who may read the stack there.
+        res.json(await describeBlueprintEnvDelivery(
+            blueprint.id,
+            (nodeId) => checkPermission(req, 'stack:read', 'stack', blueprint.name, nodeId),
+        ));
+    } catch (error) {
+        console.error('[Blueprints] env delivery view failed:', sanitizeForLog(getErrorMessage(error, 'unknown')));
+        res.status(500).json({ error: 'Failed to read environment-file delivery' });
+    }
+});
+
+blueprintsRouter.post('/:id/target-keys/:nodeId', async (req: Request, res: Response): Promise<void> => {
+    const keyTarget = loadKeyActionTarget(req, res);
+    if (!keyTarget) return;
+    const { blueprint, nodeId } = keyTarget;
+    try {
+        const label = typeof req.body?.label === 'string' ? req.body.label.slice(0, 120) : null;
+        const created = await createBlueprintTargetKey(blueprint.id, nodeId, label);
+        res.locals.auditSummary = `Created a key for Blueprint "${blueprint.name}" on node ${nodeId}`;
+        res.status(201).json(created);
+    } catch (error) {
+        respondKeyActionFailure(res, error, 'create key');
+    }
+});
+
+blueprintsRouter.post('/:id/target-keys/:nodeId/import', async (req: Request, res: Response): Promise<void> => {
+    const keyTarget = loadKeyActionTarget(req, res);
+    if (!keyTarget) return;
+    const { blueprint, nodeId } = keyTarget;
+    const identity = typeof req.body?.identity === 'string' ? req.body.identity : '';
+    if (!identity.trim()) {
+        res.status(400).json({ error: 'identity is required' });
+        return;
+    }
+    try {
+        const label = typeof req.body?.label === 'string' ? req.body.label.slice(0, 120) : null;
+        const imported = await importBlueprintTargetKey(blueprint.id, nodeId, identity, label);
+        res.locals.auditSummary = `Imported a key for Blueprint "${blueprint.name}" on node ${nodeId}`;
+        res.status(201).json(imported);
+    } catch (error) {
+        respondKeyActionFailure(res, error, 'import key');
+    }
+});
+
+blueprintsRouter.delete('/:id/target-keys/:nodeId/:keyId', async (req: Request, res: Response): Promise<void> => {
+    const keyTarget = loadKeyActionTarget(req, res);
+    if (!keyTarget) return;
+    const { blueprint, nodeId } = keyTarget;
+    try {
+        await deleteBlueprintTargetKey(blueprint.id, nodeId, req.params.keyId as string);
+        res.locals.auditSummary = `Removed a key for Blueprint "${blueprint.name}" on node ${nodeId}`;
+        res.status(204).end();
+    } catch (error) {
+        respondKeyActionFailure(res, error, 'remove key');
     }
 });
 

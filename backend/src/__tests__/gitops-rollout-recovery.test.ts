@@ -284,7 +284,14 @@ describe('restoreTargetToGeneration on a remote node', () => {
     expect(outcome).toEqual({ ok: true });
     const [url, body, config] = postSpy.mock.calls[0] as [string, unknown, { headers: Record<string, string> }];
     expect(url).toBe('https://remote.example.com:1852/api/stacks/bp-stack/rollback');
+    // A Blueprint stack's restored ciphertext is decrypted on the node with
+    // its own keys, pinned to this hub and Blueprint.
+    const { hubInstanceIdForBlueprintKeys } = await import('../services/gitops/hubIdentity');
+    const { BLUEPRINT_KEY_PIN_HEADER, formatBlueprintKeyPinHeader } = await import('../helpers/blueprintKeyPin');
     expect(body).toEqual({ expectedGitopsGenerationId: 'gen-restore' });
+    expect(config.headers[BLUEPRINT_KEY_PIN_HEADER]).toBe(
+      formatBlueprintKeyPinHeader({ hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: app.blueprint_id! }),
+    );
     expect(config.headers.Authorization).toBe('Bearer remote-tok');
     expect(config.headers[PROXY_SCOPED_STACK_NAME_HEADER]).toBe('bp-stack');
     expect(config.headers[PROXY_SCOPED_STACK_ACTIONS_HEADER]).toContain('stack:deploy');

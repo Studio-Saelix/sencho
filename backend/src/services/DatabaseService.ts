@@ -637,6 +637,12 @@ export interface Node {
     cordoned: boolean;
     cordoned_at: number | null;
     cordoned_reason: string | null;
+    /**
+     * Whether an admin marked this node as on a trusted network, which lets a
+     * Blueprint rollout send it plaintext environment files over a hop that is
+     * not confidential. Off by default; never widens anything else.
+     */
+    env_trusted_network?: boolean;
 }
 
 export interface OperatorKeyRetirementAckRow {
@@ -3253,6 +3259,16 @@ export class DatabaseService {
         // inventing one would be worse than the absence.
         maybeAddCol('gitops_target_current', 'recovery_failure_class', 'TEXT NULL');
         maybeAddCol('gitops_target_current', 'recovery_failure_at', 'INTEGER NULL');
+        // Environment-file delivery evidence for Git-managed Blueprint
+        // rollouts. No backfill: a generation is read when a rollout next looks
+        // at it, and a target acknowledged before the evidence existed honestly
+        // has none.
+        maybeAddCol('gitops_generations', 'env_inputs_digest', 'TEXT NULL');
+        maybeAddCol('gitops_sops_identities', 'pin_hub_instance_id', 'TEXT NULL');
+        maybeAddCol('gitops_sops_identities', 'pin_blueprint_id', 'INTEGER NULL');
+        maybeAddCol('gitops_sops_identities', 'pinned_at', 'INTEGER NULL');
+        maybeAddCol('gitops_target_current', 'applied_env_inputs_digest', 'TEXT NULL');
+        maybeAddCol('gitops_target_current', 'kept_env_files_json', 'TEXT NULL');
         // Called on every boot, not only the one that created the column: a
         // process that died between the ALTER and the backfill would otherwise
         // skip it for ever, because every later boot sees a duplicate column.
@@ -4673,6 +4689,7 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('nodes', 'cordoned', 'INTEGER NOT NULL DEFAULT 0');
         this.tryAddColumn('nodes', 'cordoned_at', 'INTEGER');
         this.tryAddColumn('nodes', 'cordoned_reason', 'TEXT');
+        this.tryAddColumn('nodes', 'env_trusted_network', 'INTEGER NOT NULL DEFAULT 0');
     }
 
     private migrateAddBlueprintPinnedNode(): void {
@@ -7489,6 +7506,7 @@ stmt.run('gitops_schema_version', '1');
             cordoned: row.cordoned === 1,
             cordoned_at: row.cordoned_at ?? null,
             cordoned_reason: row.cordoned_reason ?? null,
+            env_trusted_network: row.env_trusted_network === 1,
             operator_installation_id: row.operator_installation_id ?? null,
             operator_identity_bound_at: row.operator_identity_bound_at ?? null,
             operator_pending_installation_id: row.operator_pending_installation_id ?? null,
@@ -7500,7 +7518,7 @@ stmt.run('gitops_schema_version', '1');
     }
 
     private static readonly NODE_COLUMNS =
-        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, operator_installation_id, operator_identity_bound_at, operator_pending_installation_id, operator_pending_identity_at, operator_reported_key_ids, operator_reported_at, operator_reported_retired_key_ids';
+        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, env_trusted_network, operator_installation_id, operator_identity_bound_at, operator_pending_installation_id, operator_pending_identity_at, operator_reported_key_ids, operator_reported_at, operator_reported_retired_key_ids';
 
     public getNodes(): Node[] {
         const stmt = this.db.prepare(`SELECT ${DatabaseService.NODE_COLUMNS} FROM nodes ORDER BY is_default DESC, name ASC`);
@@ -7842,6 +7860,12 @@ stmt.run('gitops_schema_version', '1');
                 'UPDATE nodes SET cordoned = 0, cordoned_at = NULL, cordoned_reason = NULL WHERE id = ?'
             ).run(id);
         }
+        return this.getNode(id);
+    }
+
+    /** Set the trusted-network mark. Only its own audited route calls this. */
+    public setNodeEnvTrustedNetwork(id: number, trusted: boolean): Node | undefined {
+        this.db.prepare('UPDATE nodes SET env_trusted_network = ? WHERE id = ?').run(trusted ? 1 : 0, id);
         return this.getNode(id);
     }
 

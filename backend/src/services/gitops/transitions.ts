@@ -1,4 +1,5 @@
 import type { RefKind } from '../git/types';
+import type { KeptEnvFile } from './envInputEvidence';
 import type { GitSourceErrorCode } from '../GitSourceService';
 import type { ReconcileResult } from './outcomes';
 import { DatabaseService } from '../DatabaseService';
@@ -3151,6 +3152,12 @@ export class GitOpsTransitions {
      * the pre-rollout point is not moved to the generation that just failed.
      */
     recoveryGenerationId?: string | null;
+    /**
+     * What the node confirmed it received with this apply, for a Git-managed
+     * rollout that carries the environment-file contract. Absent for an apply
+     * that does not, which leaves the recorded evidence untouched.
+     */
+    envDelivery?: { digest: string | null; kept: KeptEnvFile[] };
     envelope: EventEnvelope;
   }): TransitionResult {
     return this.mutateTarget(
@@ -3161,6 +3168,14 @@ export class GitOpsTransitions {
       null,
       (target) => {
         const app = this.requireApp(args.applicationId);
+        // Recorded on both paths below: the transport ack can land first, and
+        // the evidence is only known to the adapter.
+        if (args.envDelivery) {
+          target.applied_env_inputs_digest = args.envDelivery.digest;
+          target.kept_env_files_json = args.envDelivery.kept.length > 0
+            ? JSON.stringify(args.envDelivery.kept)
+            : null;
+        }
         if (this.alreadyAckedForThisRollout(target, args.intentRevisionId, args.rolloutCandidateId)) {
           // The transport ack is recorded by the deployment-status producer the
           // moment the apply returns, which is before the rollout adapter records

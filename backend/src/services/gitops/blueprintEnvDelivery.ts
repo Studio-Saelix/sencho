@@ -1,0 +1,241 @@
+/**
+ * The hub's view of a Git-managed Blueprint's environment-file delivery, per
+ * node, and the key actions the Blueprint sheet runs in place.
+ *
+ * Each node row carries what preflight last decided for it, whether a
+ * plaintext file reaches it only because an admin marked it as on a trusted
+ * network, and the node's own keys for this Blueprint stack, classified against
+ * this hub and Blueprint. A node the Blueprint has left is listed too, so keys
+ * it still holds for this Blueprint are visible and can be removed.
+ *
+ * Keys never pass through the hub except on an explicit import, which is sent
+ * only over a confidential hop.
+ */
+import axios from 'axios';
+import { DatabaseService, type Blueprint, type Node } from '../DatabaseService';
+import { NodeRegistry, type ProxyTarget } from '../NodeRegistry';
+import { BlueprintReconciler } from '../BlueprintReconciler';
+import { safeAxiosTransport } from '../../utils/outboundTarget';
+import { sanitizeForLog } from '../../utils/safeLog';
+import { blueprintKeyImportRefusal } from '../../helpers/blueprintKeyImportGuard';
+import { GitOpsStore } from './store';
+import { decodePreflightEvidenceJson, preflightBlockReason, buildPreflightEvidence, type EnvInputTargetReadiness } from './preflight';
+import { nodeNameFromRecords } from './envInputReadiness';
+import { hubInstanceIdForBlueprintKeys } from './hubIdentity';
+import { readAppliedDeliveryBundle } from './blueprintEnvInputs';
+
+const KEY_CALL_TIMEOUT_MS = 15_000;
+
+export type KeyPinState = 'this' | 'unpinned' | 'other';
+
+export interface NodeKeyView {
+  id: string;
+  recipient: string;
+  label: string | null;
+  createdAt: number;
+  pin: KeyPinState;
+}
+
+export interface NodeEnvDeliveryView {
+  nodeId: number;
+  nodeName: string;
+  local: boolean;
+  /** False for a node the Blueprint has left; its keys for this Blueprint are left behind. */
+  placed: boolean;
+  readiness: EnvInputTargetReadiness | null;
+  /** The refusal the operator acts on for this node, when preflight blocked it. */
+  reason: string | null;
+  plaintextTransport: 'trusted_network' | null;
+  keys: NodeKeyView[];
+  /** Why the node's keys could not be listed, when they could not. */
+  keysError: string | null;
+}
+
+export class BlueprintKeyActionError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+    this.name = 'BlueprintKeyActionError';
+  }
+}
+
+function headers(target: ProxyTarget): Record<string, string> {
+  return target.apiToken ? { Authorization: `Bearer ${target.apiToken}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+}
+
+function keyUrl(target: ProxyTarget, stackName: string, suffix = ''): string {
+  return `${target.apiUrl.replace(/\/$/, '')}/api/stacks/${encodeURIComponent(stackName)}/blueprint-target-keys${suffix}`;
+}
+
+async function listNodeKeys(node: Node, blueprint: Blueprint): Promise<{ keys: NodeKeyView[]; error: string | null }> {
+  const target = NodeRegistry.getInstance().getProxyTarget(node.id);
+  if (!target) return { keys: [], error: 'The node is not reachable.' };
+  try {
+    const res = await axios.get(keyUrl(target, blueprint.name), {
+      ...safeAxiosTransport(target.trustedLoopback),
+      headers: headers(target),
+      timeout: KEY_CALL_TIMEOUT_MS,
+      validateStatus: () => true,
+    });
+    if (res.status === 404) return { keys: [], error: 'The node runs a Sencho version without Blueprint keys.' };
+    const identities = (res.data as { identities?: unknown } | null)?.identities;
+    if (res.status !== 200 || !Array.isArray(identities)) return { keys: [], error: 'The node did not list its keys.' };
+    const hub = hubInstanceIdForBlueprintKeys();
+    const keys = identities.flatMap((raw): NodeKeyView[] => {
+      const key = raw as { id?: unknown; recipient?: unknown; label?: unknown; createdAt?: unknown; pin?: unknown } | null;
+      if (!key || typeof key.id !== 'string' || typeof key.recipient !== 'string') return [];
+      const pin = key.pin as { hubInstanceId?: unknown; blueprintId?: unknown } | null;
+      const state: KeyPinState = !pin
+        ? 'unpinned'
+        : pin.hubInstanceId === hub && pin.blueprintId === blueprint.id ? 'this' : 'other';
+      return [{
+        id: key.id,
+        recipient: key.recipient,
+        label: typeof key.label === 'string' ? key.label : null,
+        createdAt: typeof key.createdAt === 'number' ? key.createdAt : 0,
+        pin: state,
+      }];
+    });
+    return { keys, error: null };
+  } catch (err) {
+    console.warn('[BlueprintEnvDelivery] Could not list keys on node %d: %s', node.id, sanitizeForLog(err instanceof Error ? err.message : String(err)));
+    return { keys: [], error: 'The node did not answer.' };
+  }
+}
+
+export interface EncryptedFileView {
+  path: string;
+  recipients: string[];
+}
+
+/** The age-encrypted env files the accepted generation delivers, so a key removal can name what stops decrypting. */
+async function encryptedFilesFor(blueprintId: number): Promise<EncryptedFileView[]> {
+  const store = GitOpsStore.getInstance();
+  const app = store.getLiveBlueprintApplication(blueprintId);
+  const generation = app?.accepted_generation_id ? store.getGeneration(app.accepted_generation_id) : undefined;
+  if (!app || !generation) return [];
+  try {
+    const bundle = await readAppliedDeliveryBundle(app, generation);
+    return bundle.envInputs
+      .filter((input) => input.encryption === 'sops-age')
+      .map((input) => ({ path: input.path, recipients: input.recipients }));
+  } catch (err) {
+    console.warn('[BlueprintEnvDelivery] Could not read the accepted generation of Blueprint %d: %s', blueprintId, sanitizeForLog(err instanceof Error ? err.message : String(err)));
+    return [];
+  }
+}
+
+export async function describeBlueprintEnvDelivery(
+  blueprintId: number,
+  canReadNode: (nodeId: number) => boolean = () => true,
+): Promise<{ nodes: NodeEnvDeliveryView[]; encryptedFiles: EncryptedFileView[] } | null> {
+  const db = DatabaseService.getInstance();
+  const blueprint = db.getBlueprint(blueprintId);
+  if (!blueprint) return null;
+  const allNodes = db.getNodes();
+  const placedIds = new Set(BlueprintReconciler.getInstance().listDesiredNodes(blueprint, allNodes).map((node) => node.id));
+  for (const dep of db.listDeployments(blueprintId)) if (dep.status !== 'withdrawn') placedIds.add(dep.node_id);
+  const leftIds = new Set(db.listDeployments(blueprintId).filter((dep) => dep.status === 'withdrawn').map((dep) => dep.node_id));
+
+  const app = GitOpsStore.getInstance().getLiveBlueprintApplication(blueprintId);
+  const evidence = app?.latest_preflight_evidence_json ? decodePreflightEvidenceJson(app.latest_preflight_evidence_json) : null;
+
+  const nodes: NodeEnvDeliveryView[] = [];
+  for (const node of allNodes) {
+    const placed = placedIds.has(node.id);
+    if (!placed && !leftIds.has(node.id)) continue;
+    if (!canReadNode(node.id)) continue;
+    const row = evidence?.secretTargets.find((target) => target.nodeId === node.id) ?? null;
+    const reason = row && row.readiness !== 'ready'
+      ? preflightBlockReason(buildPreflightEvidence({ secretReadiness: 'blocked', secretTargets: [row] }), nodeNameFromRecords)
+      : null;
+    const local = node.type === 'local';
+    const listed = local ? { keys: [], error: null } : await listNodeKeys(node, blueprint);
+    // A node the Blueprint has left shows only the keys pinned to it.
+    const keys = placed ? listed.keys : listed.keys.filter((key) => key.pin === 'this');
+    if (!placed && keys.length === 0) continue;
+    nodes.push({
+      nodeId: node.id,
+      nodeName: node.name,
+      local,
+      placed,
+      readiness: row?.readiness ?? null,
+      reason,
+      plaintextTransport: row?.plaintextTransport ?? null,
+      keys,
+      keysError: listed.error,
+    });
+  }
+  return { nodes, encryptedFiles: await encryptedFilesFor(blueprintId) };
+}
+
+function remoteTarget(blueprintId: number, nodeId: number): { blueprint: Blueprint; node: Node; target: ProxyTarget } {
+  const db = DatabaseService.getInstance();
+  const blueprint = db.getBlueprint(blueprintId);
+  if (!blueprint) throw new BlueprintKeyActionError('Blueprint not found', 404);
+  const node = db.getNode(nodeId);
+  if (!node) throw new BlueprintKeyActionError('Node not found', 404);
+  if (node.type === 'local') {
+    throw new BlueprintKeyActionError("This node uses the keys in the source's Repository secrets.", 400, 'hub_uses_source_keys');
+  }
+  // Keys are managed only where this Blueprint runs or once ran, so the
+  // route cannot be used to place keys on an unrelated node.
+  const placed = BlueprintReconciler.getInstance().listDesiredNodes(blueprint, db.getNodes()).some((n) => n.id === nodeId)
+    || db.listDeployments(blueprintId).some((dep) => dep.node_id === nodeId);
+  if (!placed) throw new BlueprintKeyActionError('This Blueprint has never been placed on that node.', 404);
+  const target = NodeRegistry.getInstance().getProxyTarget(nodeId);
+  if (!target) throw new BlueprintKeyActionError('The node is not reachable.', 502);
+  return { blueprint, node, target };
+}
+
+function nodeAnswer(res: { status: number; data: unknown }, action: string): unknown {
+  if (res.status >= 200 && res.status < 300) return res.data;
+  const message = (res.data as { error?: unknown } | null)?.error;
+  throw new BlueprintKeyActionError(
+    typeof message === 'string' && message ? message : `The node could not ${action}.`,
+    res.status === 404 ? 502 : res.status,
+  );
+}
+
+/** Create a key on a node, pinned at creation to this hub and Blueprint. */
+export async function createBlueprintTargetKey(blueprintId: number, nodeId: number, label: string | null): Promise<unknown> {
+  const { blueprint, target } = remoteTarget(blueprintId, nodeId);
+  const res = await axios.post(
+    keyUrl(target, blueprint.name),
+    { label, pin: { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id } },
+    { ...safeAxiosTransport(target.trustedLoopback), headers: headers(target), timeout: KEY_CALL_TIMEOUT_MS, validateStatus: () => true },
+  );
+  return nodeAnswer(res, 'create the key');
+}
+
+/** Send an existing key to a node. Only over a confidential hop; the trusted-network mark never applies to a key. */
+export async function importBlueprintTargetKey(
+  blueprintId: number,
+  nodeId: number,
+  identity: string,
+  label: string | null,
+): Promise<unknown> {
+  const { blueprint, target } = remoteTarget(blueprintId, nodeId);
+  const refusal = blueprintKeyImportRefusal(
+    { method: 'POST', path: `/stacks/${blueprint.name}/blueprint-target-keys/import` },
+    nodeId,
+    target,
+  );
+  if (refusal) throw new BlueprintKeyActionError(refusal, 403, 'KEY_IMPORT_TLS_REQUIRED');
+  const res = await axios.post(
+    keyUrl(target, blueprint.name, '/import'),
+    { identity, label },
+    { ...safeAxiosTransport(target.trustedLoopback), headers: headers(target), timeout: KEY_CALL_TIMEOUT_MS, validateStatus: () => true },
+  );
+  return nodeAnswer(res, 'import the key');
+}
+
+export async function deleteBlueprintTargetKey(blueprintId: number, nodeId: number, keyId: string): Promise<void> {
+  const { blueprint, target } = remoteTarget(blueprintId, nodeId);
+  const res = await axios.delete(keyUrl(target, blueprint.name, `/${encodeURIComponent(keyId)}`), {
+    ...safeAxiosTransport(target.trustedLoopback),
+    headers: headers(target),
+    timeout: KEY_CALL_TIMEOUT_MS,
+    validateStatus: () => true,
+  });
+  nodeAnswer(res, 'remove the key');
+}

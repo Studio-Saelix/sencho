@@ -1,0 +1,190 @@
+/**
+ * The hub's view of a Blueprint's environment-file delivery per node, and the
+ * Keys actions the Blueprint sheet runs in place: create a key on a node
+ * pinned to this hub and Blueprint, import one (never over a plain hop), and
+ * remove one. Remote nodes are stubbed at the HTTP seam; keys are synthetic.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import request from 'supertest';
+import axios from 'axios';
+import bcrypt from 'bcrypt';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+
+let tmpDir: string;
+let app: import('express').Express;
+let adminCookie: string;
+let viewerCookie: string;
+let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
+let NodeRegistry: typeof import('../services/NodeRegistry').NodeRegistry;
+let hubInstanceIdForBlueprintKeys: typeof import('../services/gitops/hubIdentity').hubInstanceIdForBlueprintKeys;
+let counter = 0;
+
+beforeAll(async () => {
+  tmpDir = await setupTestDb();
+  ({ app } = await import('../index'));
+  ({ DatabaseService } = await import('../services/DatabaseService'));
+  ({ NodeRegistry } = await import('../services/NodeRegistry'));
+  ({ hubInstanceIdForBlueprintKeys } = await import('../services/gitops/hubIdentity'));
+  adminCookie = await loginAsTestAdmin(app);
+  DatabaseService.getInstance().addUser({ username: 'env-viewer', password_hash: await bcrypt.hash('viewerpass', 1), role: 'viewer' });
+  const login = await request(app).post('/api/auth/login').send({ username: 'env-viewer', password: 'viewerpass' });
+  const cookies = login.headers['set-cookie'] as string | string[];
+  viewerCookie = Array.isArray(cookies) ? cookies[0] : cookies;
+});
+
+afterAll(() => cleanupTestDb(tmpDir));
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
+
+function seed(apiUrl = 'https://remote.example.com:1852') {
+  counter += 1;
+  const db = DatabaseService.getInstance();
+  const nodeId = db.getDb().prepare(
+    `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+     VALUES (?, 'remote', 'proxy', '/app/compose', 0, 'online', ?, 'tok', ?)`,
+  ).run(`keys-node-${counter}`, apiUrl, Date.now()).lastInsertRowid as number;
+  const blueprint = db.createBlueprint({
+    name: `keys-bp-${counter}`,
+    description: null,
+    compose_content: 'services:\n  web:\n    image: alpine\n',
+    selector: { type: 'nodes', ids: [nodeId] },
+    drift_mode: 'suggest',
+    classification: 'stateless',
+    classification_reasons: [],
+    enabled: true,
+    created_by: 'tester',
+  });
+  vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({ apiUrl, apiToken: 'tok', trustedLoopback: false });
+  return { nodeId, blueprint };
+}
+
+describe('Blueprint env delivery view', () => {
+  it('lists each placed node with its keys, classified against this hub and Blueprint', async () => {
+    const { nodeId, blueprint } = seed();
+    const hub = hubInstanceIdForBlueprintKeys();
+    vi.spyOn(axios, 'get').mockResolvedValue({
+      status: 200,
+      data: {
+        identities: [
+          { id: 'k1', recipient: 'age1here', label: null, createdAt: 1, rotatedAt: null, pin: { hubInstanceId: hub, blueprintId: blueprint.id } },
+          { id: 'k2', recipient: 'age1new', label: null, createdAt: 2, rotatedAt: null, pin: null },
+          { id: 'k3', recipient: 'age1other', label: null, createdAt: 3, rotatedAt: null, pin: { hubInstanceId: hub, blueprintId: blueprint.id + 1000 } },
+        ],
+      },
+    });
+
+    const res = await request(app).get(`/api/blueprints/${blueprint.id}/env-delivery`).set('Cookie', viewerCookie);
+
+    expect(res.status).toBe(200);
+    const node = res.body.nodes.find((entry: { nodeId: number }) => entry.nodeId === nodeId);
+    expect(node.placed).toBe(true);
+    expect(node.keys.map((key: { id: string; pin: string }) => [key.id, key.pin])).toEqual([
+      ['k1', 'this'],
+      ['k2', 'unpinned'],
+      ['k3', 'other'],
+    ]);
+    expect(JSON.stringify(res.body)).not.toMatch(/AGE-SECRET-KEY/);
+    // No accepted generation here, so there are no encrypted files to name.
+    expect(res.body.encryptedFiles).toEqual([]);
+  });
+});
+
+describe('Blueprint key actions on a node', () => {
+  it('creates a key pinned to this hub and Blueprint', async () => {
+    const { nodeId, blueprint } = seed();
+    const post = vi.spyOn(axios, 'post').mockResolvedValue({
+      status: 201,
+      data: { id: 'k9', recipient: 'age1made', label: null, createdAt: 1, rotatedAt: null, pin: null },
+    });
+
+    const res = await request(app).post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}`).set('Cookie', adminCookie).send({});
+
+    expect(res.status).toBe(201);
+    expect(res.body.recipient).toBe('age1made');
+    const [url, body] = post.mock.calls[0] as [string, { pin: unknown }];
+    expect(url).toBe(`https://remote.example.com:1852/api/stacks/${blueprint.name}/blueprint-target-keys`);
+    expect(body.pin).toEqual({ hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id });
+  });
+
+  it('refuses a viewer', async () => {
+    const { nodeId, blueprint } = seed();
+    const res = await request(app).post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}`).set('Cookie', viewerCookie).send({});
+    expect(res.status).toBe(403);
+  });
+
+  it('refuses to send an imported key over plain HTTP, whatever the trusted network mark', async () => {
+    const { nodeId, blueprint } = seed('http://lan-node.example:1852');
+    DatabaseService.getInstance().setNodeEnvTrustedNetwork(nodeId, true);
+    const post = vi.spyOn(axios, 'post');
+
+    const res = await request(app)
+      .post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/import`)
+      .set('Cookie', adminCookie)
+      .send({ identity: 'AGE-SECRET-KEY-1SYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYN' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('KEY_IMPORT_TLS_REQUIRED');
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('removes a key on the node', async () => {
+    const { nodeId, blueprint } = seed();
+    const del = vi.spyOn(axios, 'delete').mockResolvedValue({ status: 204, data: '' });
+
+    const res = await request(app).delete(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/k1`).set('Cookie', adminCookie);
+
+    expect(res.status).toBe(204);
+    expect(del.mock.calls[0][0]).toBe(`https://remote.example.com:1852/api/stacks/${blueprint.name}/blueprint-target-keys/k1`);
+  });
+
+  it('does not offer keys on the hub node, which uses the source keys', async () => {
+    const { blueprint } = seed();
+    const local = NodeRegistry.getInstance().getDefaultNodeId();
+    const res = await request(app).post(`/api/blueprints/${blueprint.id}/target-keys/${local}`).set('Cookie', adminCookie).send({});
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('key actions are authorized at the target node', () => {
+  async function scopedCookie(blueprintName: string, nodeId: number): Promise<string> {
+    counter += 1;
+    const username = `scoped-${counter}`;
+    const db = DatabaseService.getInstance();
+    const userId = db.addUser({ username, password_hash: await bcrypt.hash('scopedpass', 1), role: 'viewer' });
+    db.addRoleAssignment({ user_id: userId, role: 'node-admin', resource_type: 'stack', resource_id: blueprintName, node_id: nodeId });
+    const login = await request(app).post('/api/auth/login').send({ username, password: 'scopedpass' });
+    const cookies = login.headers['set-cookie'] as string | string[];
+    return Array.isArray(cookies) ? cookies[0] : cookies;
+  }
+
+  it('lets a grant on one node act there and not on another node', async () => {
+    const first = seed();
+    const db = DatabaseService.getInstance();
+    const otherNode = db.getDb().prepare(
+      `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+       VALUES (?, 'remote', 'proxy', '/app/compose', 0, 'online', 'https://remote.example.com:1852', 'tok', ?)`,
+    ).run(`keys-other-${counter}`, Date.now()).lastInsertRowid as number;
+    db.updateBlueprint(first.blueprint.id, { selector: { type: 'nodes', ids: [first.nodeId, otherNode] } });
+    const cookie = await scopedCookie(first.blueprint.name, first.nodeId);
+    vi.spyOn(axios, 'post').mockResolvedValue({ status: 201, data: { id: 'k', recipient: 'age1x', label: null, createdAt: 1, rotatedAt: null, pin: null } });
+
+    const here = await request(app).post(`/api/blueprints/${first.blueprint.id}/target-keys/${first.nodeId}`).set('Cookie', cookie).send({});
+    expect(here.status).toBe(201);
+    const there = await request(app).post(`/api/blueprints/${first.blueprint.id}/target-keys/${otherNode}`).set('Cookie', cookie).send({});
+    expect(there.status).toBe(403);
+  });
+
+  it('refuses a node this Blueprint was never placed on', async () => {
+    const { blueprint } = seed();
+    const stray = DatabaseService.getInstance().getDb().prepare(
+      `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+       VALUES (?, 'remote', 'proxy', '/app/compose', 0, 'online', 'https://remote.example.com:1852', 'tok', ?)`,
+    ).run(`keys-stray-${counter}`, Date.now()).lastInsertRowid as number;
+    const post = vi.spyOn(axios, 'post');
+    const res = await request(app).post(`/api/blueprints/${blueprint.id}/target-keys/${stray}`).set('Cookie', adminCookie).send({});
+    expect(res.status).toBe(404);
+    expect(post).not.toHaveBeenCalled();
+  });
+});

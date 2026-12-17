@@ -1,0 +1,350 @@
+/**
+ * The node side of a Git-managed Blueprint rollout: `apply-local` writes the
+ * environment files the hub sends, removes only files it delivered earlier and
+ * that nobody edited since, and echoes exactly what it did, so the hub never
+ * counts a target as deployed on inputs that did not arrive.
+ *
+ * Runs the real route and `applyLocalUnderLock`; only the Compose run is
+ * stubbed. Values and keys are synthetic.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import request from 'supertest';
+import jwt from 'jsonwebtoken';
+import { createHash } from 'crypto';
+import { promises as fsPromises } from 'fs';
+import path from 'path';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { directApplicationFixture } from './helpers/gitopsFixtures';
+
+let tmpDir: string;
+let app: import('express').Express;
+let adminCookie: string;
+let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
+let ComposeService: typeof import('../services/ComposeService').ComposeService;
+let GitOpsStore: typeof import('../services/gitops/store').GitOpsStore;
+let GitOpsTransitions: typeof import('../services/gitops/transitions').GitOpsTransitions;
+let GitOpsBindingService: typeof import('../services/gitops/binding').GitOpsBindingService;
+let commitBlueprintCreate: typeof import('../services/gitops/blueprintProducers').commitBlueprintCreate;
+let counter = 0;
+
+beforeAll(async () => {
+  tmpDir = await setupTestDb();
+  ({ app } = await import('../index'));
+  ({ DatabaseService } = await import('../services/DatabaseService'));
+  ({ ComposeService } = await import('../services/ComposeService'));
+  ({ GitOpsStore } = await import('../services/gitops/store'));
+  ({ GitOpsTransitions } = await import('../services/gitops/transitions'));
+  ({ GitOpsBindingService } = await import('../services/gitops/binding'));
+  ({ commitBlueprintCreate } = await import('../services/gitops/blueprintProducers'));
+  adminCookie = await loginAsTestAdmin(app);
+});
+
+afterAll(() => cleanupTestDb(tmpDir));
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  GitOpsStore.resetForTests();
+  GitOpsTransitions.resetForTests();
+  GitOpsBindingService.resetForTests();
+});
+
+const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
+const machineToken = (): string => jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+const composeDir = (): string => process.env.COMPOSE_DIR as string;
+
+function converted(): { blueprint: import('../services/DatabaseService').Blueprint; applicationId: string } {
+  counter += 1;
+  const nodeId = DatabaseService.getInstance().getDb().prepare(
+    `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, created_at)
+     VALUES (?, 'local', 'proxy', '/tmp/compose', 0, 'online', ?)`,
+  ).run(`bp-env-${counter}`, Date.now()).lastInsertRowid as number;
+  const blueprint = commitBlueprintCreate({
+    name: `bp-env-${counter}`,
+    description: null,
+    compose_content: 'services:\n  web:\n    image: nginx:1.27\n',
+    selector: { type: 'nodes', ids: [nodeId] },
+    drift_mode: 'suggest',
+    classification: 'stateless',
+    classification_reasons: [],
+    enabled: true,
+    created_by: 'tester',
+  }, () => [nodeId]);
+  const stackName = `env-src-${counter}`;
+  const application = {
+    ...directApplicationFixture(`app-${stackName}`, stackName),
+    configured_repo_url: `https://github.com/example/${stackName}.git`,
+  };
+  GitOpsTransitions.getInstance().activateDirect({
+    application,
+    nodeId,
+    envelope: { operationId: `op-${stackName}`, actor: 'tester', trigger: 'manual', at: Date.now() },
+  });
+  GitOpsBindingService.getInstance().convertInlineToGit({
+    blueprintId: blueprint.id,
+    applicationId: application.id,
+    actor: 'tester',
+  });
+  return { blueprint: DatabaseService.getInstance().getBlueprint(blueprint.id)!, applicationId: application.id };
+}
+
+function envFile(rel: string, content: string, encryption = 'none') {
+  return { path: rel, encryption, contentBase64: Buffer.from(content).toString('base64'), sha256: sha256(content) };
+}
+
+function marker(
+  blueprint: import('../services/DatabaseService').Blueprint,
+  applicationId: string,
+  envInputs?: Array<{ path: string; sha256: string }>,
+): string {
+  return JSON.stringify({
+    blueprintId: blueprint.id,
+    revision: blueprint.revision,
+    lastApplied: Date.now(),
+    applicationId,
+    ...(envInputs ? { envInputs } : {}),
+  });
+}
+
+function stubDeploy() {
+  return vi.spyOn(ComposeService.prototype, 'deployStack').mockResolvedValue({
+    recoveryId: null,
+    deployedGenerationId: null,
+    gitopsOperationId: null,
+  });
+}
+
+function applyBody(
+  blueprint: import('../services/DatabaseService').Blueprint,
+  applicationId: string,
+  files: ReturnType<typeof envFile>[],
+) {
+  return {
+    stackName: blueprint.name,
+    composeContent: 'services:\n  web:\n    image: alpine:3.20\n',
+    markerContent: marker(blueprint, applicationId, files.map((file) => ({ path: file.path, sha256: file.sha256 }))),
+    allowGitManagedContent: true,
+    envInputs: { contractVersion: 1, files },
+  };
+}
+
+describe('apply-local environment inputs', () => {
+  it('writes a plaintext .env owner-only and echoes what it wrote', async () => {
+    const { blueprint, applicationId } = converted();
+    const deploy = stubDeploy();
+    const file = envFile('.env', 'DUMMY_DB_PASSWORD=dummy-db-pass\n');
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, [file]));
+
+    expect(res.status).toBe(200);
+    expect(res.body.envInputs).toEqual({
+      contractVersion: 1,
+      written: [{ path: '.env', sha256: file.sha256 }],
+      removed: [],
+      kept: [],
+    });
+    const abs = path.join(composeDir(), blueprint.name, '.env');
+    expect(await fsPromises.readFile(abs, 'utf8')).toBe('DUMMY_DB_PASSWORD=dummy-db-pass\n');
+    expect((await fsPromises.stat(abs)).mode & 0o777).toBe(0o600);
+    expect(deploy).toHaveBeenCalled();
+  });
+
+  it('writes the env file before Compose runs', async () => {
+    const { blueprint, applicationId } = converted();
+    let seenAtDeploy: string | null = null;
+    vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementation(async () => {
+      seenAtDeploy = await fsPromises.readFile(path.join(composeDir(), blueprint.name, 'nested', 'app.env'), 'utf8');
+      return { recoveryId: null, deployedGenerationId: null, gitopsOperationId: null };
+    });
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, [envFile('nested/app.env', 'A=1\n')]));
+
+    expect(res.status).toBe(200);
+    expect(seenAtDeploy).toBe('A=1\n');
+  });
+
+  it('accepts a full compose file plus capped env files, over the default body limit', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    const body = applyBody(blueprint, applicationId, [
+      envFile('a.env', `A=${'x'.repeat(60 * 1024)}\n`),
+      envFile('b.env', `B=${'y'.repeat(60 * 1024)}\n`),
+    ]);
+    body.composeContent = `services:\n  web:\n    image: alpine:3.20\n# ${'z'.repeat(90 * 1024)}\n`;
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(body);
+
+    expect(res.status).toBe(200);
+  });
+
+  it('still refuses a body past the route limit', async () => {
+    const { blueprint, applicationId } = converted();
+    const body = applyBody(blueprint, applicationId, []);
+    body.composeContent = 'x'.repeat(600 * 1024);
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(body);
+
+    expect(res.status).toBe(413);
+  });
+
+  it('refuses a SOPS backend the node cannot decrypt before writing anything or running Compose', async () => {
+    const { blueprint, applicationId } = converted();
+    const deploy = stubDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=ENC[AES256_GCM,data:x]\n', 'sops-unsupported')]), hubInstanceId: 'hub-1' });
+
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('env_input_encrypted_unsupported');
+    expect(deploy).not.toHaveBeenCalled();
+    await expect(fsPromises.access(path.join(composeDir(), blueprint.name, '.env'))).rejects.toBeTruthy();
+  });
+
+  it('refuses env inputs from a browser session instead of ignoring them', async () => {
+    const { blueprint, applicationId } = converted();
+    const deploy = stubDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Cookie', adminCookie)
+      .send(applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n')]));
+
+    expect(res.status).toBe(400);
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a body whose sha256 does not match the bytes', async () => {
+    const { blueprint, applicationId } = converted();
+    const deploy = stubDeploy();
+    const file = { ...envFile('.env', 'A=1\n'), sha256: 'f'.repeat(64) };
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, [file]));
+
+    expect(res.status).toBe(400);
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a marker that records different env inputs than the body carries', async () => {
+    const { blueprint, applicationId } = converted();
+    const deploy = stubDeploy();
+    const body = applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n')]);
+    body.markerContent = marker(blueprint, applicationId, [{ path: '.env', sha256: 'e'.repeat(64) }]);
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(body);
+
+    expect(res.status).toBe(400);
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it('removes a file it delivered earlier that is unchanged, and keeps an edited one', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    const first = [envFile('.env', 'A=1\n'), envFile('old.env', 'B=2\n')];
+    const firstRes = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, first));
+    expect(firstRes.status).toBe(200);
+    // The operator edits the delivered .env between rollouts.
+    await fsPromises.writeFile(path.join(composeDir(), blueprint.name, '.env'), 'A=edited\n');
+
+    const second = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, []));
+
+    expect(second.status).toBe(200);
+    expect(second.body.envInputs.removed).toEqual(['old.env']);
+    expect(second.body.envInputs.kept).toEqual([{ path: '.env', reason: 'modified' }]);
+    await expect(fsPromises.access(path.join(composeDir(), blueprint.name, 'old.env'))).rejects.toBeTruthy();
+    expect(await fsPromises.readFile(path.join(composeDir(), blueprint.name, '.env'), 'utf8')).toBe('A=edited\n');
+  });
+
+  it('keeps a delivered path that is now a symlink rather than deleting through it', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    const first = [envFile('old.env', 'B=2\n')];
+    await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, first))
+      .expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    await fsPromises.writeFile(path.join(stackDir, 'target.env'), 'B=2\n');
+    await fsPromises.rm(path.join(stackDir, 'old.env'));
+    await fsPromises.symlink(path.join(stackDir, 'target.env'), path.join(stackDir, 'old.env'));
+
+    const second = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, []));
+
+    expect(second.status).toBe(200);
+    expect(second.body.envInputs.kept).toEqual([{ path: 'old.env', reason: 'not_regular' }]);
+    expect(await fsPromises.readFile(path.join(stackDir, 'target.env'), 'utf8')).toBe('B=2\n');
+  });
+
+  it('never removes a file the Blueprint did not deliver', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, []))
+      .expect(200);
+    const operatorFile = path.join(composeDir(), blueprint.name, 'operator.env');
+    await fsPromises.writeFile(operatorFile, 'C=3\n');
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, []));
+
+    expect(res.status).toBe(200);
+    expect(res.body.envInputs.removed).toEqual([]);
+    expect(await fsPromises.readFile(operatorFile, 'utf8')).toBe('C=3\n');
+  });
+
+  it('leaves files alone when the hub sends no env inputs at all', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n')]))
+      .expect(200);
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({
+        stackName: blueprint.name,
+        composeContent: 'services:\n  web:\n    image: alpine:3.20\n',
+        markerContent: marker(blueprint, applicationId),
+        allowGitManagedContent: true,
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.envInputs).toBeUndefined();
+    expect(await fsPromises.readFile(path.join(composeDir(), blueprint.name, '.env'), 'utf8')).toBe('A=1\n');
+  });
+});

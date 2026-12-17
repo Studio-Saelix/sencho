@@ -403,6 +403,14 @@ export async function startServer(server: Server): Promise<void> {
     // could have watched.
     HealthGateService.getInstance().start();
 
+    // Before reconstruction, so nothing redeploys under an authorization whose
+    // targets never received the environment files their generation declares.
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+    const withdrawn = await withdrawUndeliveredEnvInputAuthorizations();
+    if (withdrawn > 0) {
+      console.log(`[GitOps] Withdrew ${withdrawn} Blueprint rollout authorization(s) whose environment files were never delivered`);
+    }
+
     const resumed = await reconstructBlueprintRolloutQueue();
     if (resumed > 0) {
       console.log(`[GitOps] Resumed ${resumed} Blueprint rollout(s) after restart`);

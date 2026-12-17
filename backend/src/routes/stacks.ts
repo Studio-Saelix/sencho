@@ -1,4 +1,5 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
+import { blueprintKeyPinFromHub } from '../helpers/blueprintKeyPin';
 import { z } from 'zod';
 import path from 'path';
 import os from 'os';
@@ -3765,6 +3766,7 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
             );
           },
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
+          { blueprintKeyPin: blueprintKeyPinFromHub(req) },
         );
         if (!compensation.rolledBack) {
           res.status(500).json({

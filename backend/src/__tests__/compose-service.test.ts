@@ -126,7 +126,7 @@ const {
   mockCompensateWithCandidate: vi.fn().mockResolvedValue(true),
   mockBuildUnifiedHeldImagePredicate: vi.fn().mockReturnValue(() => false),
   mockGetRecovery: vi.fn().mockReturnValue(undefined),
-  mockFsStat: vi.fn().mockResolvedValue({ isDirectory: () => true }),
+  mockFsStat: vi.fn().mockResolvedValue({ isDirectory: () => true, isFile: () => false }),
   mockPromisesMkdtemp: vi.fn<(prefix: string) => Promise<string>>().mockResolvedValue('/tmp/sencho-digest-pins-XXXX'),
   mockPromisesWriteFile: vi.fn<(path: string, data: string | Buffer, opts?: unknown) => Promise<void>>().mockResolvedValue(undefined),
   mockPromisesRm: vi.fn<(path: string, opts?: unknown) => Promise<void>>().mockResolvedValue(undefined),
@@ -175,6 +175,8 @@ vi.mock('fs', () => ({
       mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
       writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
       rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
+      // Every deploy reads the stack's env files for SOPS ciphertext; none exist here.
+      readFile: () => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
     },
   },
   existsSync: () => false,
@@ -187,6 +189,8 @@ vi.mock('fs', () => ({
     mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
     writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
     rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
+    // Every deploy reads the stack's env files for SOPS ciphertext; none exist here.
+    readFile: () => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
   },
 }));
 
@@ -468,7 +472,7 @@ beforeEach(() => {
   mockIsMeshStackEnabled.mockReturnValue(false);
   mockCompensateWithCandidate.mockResolvedValue(true);
   mockBuildUnifiedHeldImagePredicate.mockReturnValue(() => false);
-  mockFsStat.mockResolvedValue({ isDirectory: () => true });
+  mockFsStat.mockResolvedValue({ isDirectory: () => true, isFile: () => false });
   mockPromisesMkdtemp.mockResolvedValue('/tmp/sencho-digest-pins-XXXX');
   mockPromisesWriteFile.mockResolvedValue(undefined);
   mockPromisesRm.mockResolvedValue(undefined);

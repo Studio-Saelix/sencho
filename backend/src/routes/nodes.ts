@@ -922,6 +922,38 @@ nodesRouter.post('/:id/operator-identity/refresh', async (req: Request, res: Res
   res.json({ success: true, installationId: presented, boundAt: Date.now() });
 });
 
+// Mark or clear a node as on a trusted network. While marked, a Blueprint
+// rollout may send that node plaintext environment files over a hop that is not
+// confidential. Same guards as editing the node, and every change carries its
+// own audit summary. Nothing else reads the mark.
+nodesRouter.put('/:id/env-trusted-network', async (req: Request, res: Response) => {
+  if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
+  if (!requireLocalUserSession(req, res)) return;
+  const nodeId = req.params.id as string;
+  if (!requirePermission(req, res, 'node:manage', 'node', nodeId)) return;
+  const trusted = (req.body as { trusted?: unknown } | undefined)?.trusted;
+  if (typeof trusted !== 'boolean') {
+    res.status(400).json({ error: 'trusted must be a boolean' });
+    return;
+  }
+  const id = parseInt(nodeId, 10);
+  const node = Number.isInteger(id) ? DatabaseService.getInstance().getNode(id) : undefined;
+  if (!node) {
+    res.status(404).json({ error: 'Node not found' });
+    return;
+  }
+  try {
+    const updated = DatabaseService.getInstance().setNodeEnvTrustedNetwork(id, trusted);
+    res.locals.auditSummary = trusted
+      ? `Marked node "${node.name}" as on a trusted network: Blueprint rollouts may send it unencrypted environment files`
+      : `Cleared the trusted network mark on node "${node.name}"`;
+    res.json({ trusted: updated?.env_trusted_network === true });
+  } catch (error) {
+    console.error('[Nodes] Failed to set the trusted network mark:', sanitizeForLog(getErrorMessage(error, 'unknown')));
+    res.status(500).json({ error: 'Could not update the trusted network mark' });
+  }
+});
+
 nodesRouter.put('/:id', async (req: Request, res: Response) => {
   if (rejectApiTokenScope(req, res, NODE_SCOPE_MESSAGE)) return;
   if (!requireLocalUserSession(req, res)) return;

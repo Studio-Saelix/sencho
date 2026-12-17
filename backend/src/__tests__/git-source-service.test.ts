@@ -12297,7 +12297,7 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
             .spyOn(svcForSpy as unknown as { runDockerCompose: (a: string[], c: string, t: number) => Promise<{ code: number; stdout: string; stderr: string }> }, 'runDockerCompose')
             .mockResolvedValue({ code: 0, stdout: '', stderr: '' });
         const { ComposeService } = await import('../services/ComposeService');
-        const { SOPS_DIRECT_MUTATION_MESSAGE } = await import('../services/gitops/sops/prepareOverlay');
+        const { encryptedEnvFileRefusal } = await import('../services/gitops/sops/prepareOverlay');
         const { NodeRegistry } = await import('../services/NodeRegistry');
         const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
         const compose = ComposeService.getInstance(nodeId);
@@ -12322,8 +12322,11 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
                 .prepare('UPDATE gitops_target_current SET deployed_generation_id = ? WHERE application_id = ? AND node_id = ?')
                 .run(appliedId, app.id, nodeId);
 
-            await expect(compose.deployStack(stackName)).rejects.toThrow(SOPS_DIRECT_MUTATION_MESSAGE);
-            await expect(compose.updateStack(stackName)).rejects.toThrow(SOPS_DIRECT_MUTATION_MESSAGE);
+            // The live-file refusal names the file and the remedy rather than the
+            // fixed recipient-based message.
+            const refusal = encryptedEnvFileRefusal('.env', stackName);
+            await expect(compose.deployStack(stackName)).rejects.toThrow(refusal);
+            await expect(compose.updateStack(stackName)).rejects.toThrow(refusal);
             expect(nextStep).not.toHaveBeenCalled();
         } finally {
             nextStep.mockRestore();

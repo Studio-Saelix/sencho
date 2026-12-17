@@ -1,0 +1,154 @@
+/**
+ * A node's own age keys for a Blueprint stack it runs.
+ *
+ * A Git-managed Blueprint rollout delivers SOPS ciphertext to a node and the
+ * node decrypts it with a key it holds itself, so keys never travel. These
+ * routes create, import, list, re-pin and delete those keys. They need no Git
+ * source, they are reached like every other stack route (on this node, or
+ * through the hub's proxy with the node active), and they never return key
+ * material. Every write carries its own audit summary.
+ */
+import { Router, type Request, type Response } from 'express';
+import { promises as fsPromises } from 'fs';
+import path from 'path';
+import { requirePermission } from '../middleware/permissions';
+import { FileSystemService } from '../services/FileSystemService';
+import { BLUEPRINT_MARKER_FILENAME } from '../helpers/blueprintMarker';
+import { SopsIdentityStore, type BlueprintTargetPin } from '../services/gitops/sops/identityStore';
+import { isHubLeafMachineHop, parseBlueprintKeyPin } from '../helpers/blueprintKeyPin';
+import { isValidStackName } from '../utils/validation';
+import { getErrorMessage } from '../utils/errors';
+import { sanitizeForLog } from '../utils/safeLog';
+
+export const blueprintTargetKeysRouter = Router();
+
+const SUFFIX = 'blueprint-target-keys';
+
+function stackNameOf(req: Request, res: Response): string | null {
+  const stackName = req.params.stackName as string;
+  if (!isValidStackName(stackName)) {
+    res.status(400).json({ error: 'Invalid stack name' });
+    return null;
+  }
+  return stackName;
+}
+
+/**
+ * A key may be attached to a stack this node does not run yet, or to one a
+ * Blueprint runs here. A stack on the node with no Blueprint marker is someone
+ * else's, and a key attached to it would be one a Blueprint could later reach.
+ * The marker only decides where a key may be attached; the pin decides what
+ * the key may decrypt.
+ */
+async function refuseNonBlueprintStack(req: Request, res: Response, stackName: string): Promise<boolean> {
+  const stackDir = path.join(FileSystemService.getInstance(req.nodeId).getBaseDir(), stackName);
+  try {
+    await fsPromises.access(stackDir);
+  } catch {
+    return false;
+  }
+  try {
+    await fsPromises.access(path.join(stackDir, BLUEPRINT_MARKER_FILENAME));
+    return false;
+  } catch {
+    res.status(409).json({
+      error: `A stack named "${stackName}" exists on this node and is not managed by a Blueprint, so a Blueprint key cannot be attached to it.`,
+      code: 'not_blueprint_stack',
+    });
+    return true;
+  }
+}
+
+function writeFailure(res: Response, error: unknown, action: string): void {
+  console.error(`[BlueprintTargetKeys] ${action} failed:`, sanitizeForLog(getErrorMessage(error, 'unknown')));
+  res.status(400).json({ error: getErrorMessage(error, `Could not ${action}`) });
+}
+
+blueprintTargetKeysRouter.get(`/:stackName/${SUFFIX}`, (req: Request, res: Response): void => {
+  const stackName = stackNameOf(req, res);
+  if (!stackName) return;
+  if (!requirePermission(req, res, 'stack:read', 'stack', stackName)) return;
+  res.json({ identities: SopsIdentityStore.getInstance().listBlueprintTarget(stackName) });
+});
+
+blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}`, async (req: Request, res: Response): Promise<void> => {
+  const stackName = stackNameOf(req, res);
+  if (!stackName) return;
+  if (!requirePermission(req, res, 'stack:edit', 'stack', stackName)) return;
+  const body = (req.body ?? {}) as { label?: unknown; pin?: unknown };
+  let pin: BlueprintTargetPin | undefined;
+  if (body.pin !== undefined) {
+    // Only the hub, creating the key from its Blueprint, knows which hub and
+    // Blueprint the key is for. Anyone else creates an unpinned key, pinned on
+    // its first successful decrypt.
+    // A role-free hub service call only: a user request the hub forwards is a
+    // machine hop too, and must not choose a pin.
+    const parsed = parseBlueprintKeyPin(body.pin);
+    if (!parsed || !isHubLeafMachineHop(req) || req.hubBackgroundCall !== true) {
+      res.status(400).json({ error: 'A key is pinned at creation only by the hub' });
+      return;
+    }
+    pin = parsed;
+  }
+  if (await refuseNonBlueprintStack(req, res, stackName)) return;
+  try {
+    const label = typeof body.label === 'string' ? body.label.slice(0, 120) : null;
+    const created = await SopsIdentityStore.getInstance().generateBlueprintTarget({ stackName, label, pin });
+    res.locals.auditSummary = `Created a Blueprint key for stack "${stackName}" (recipient ${created.recipient})`;
+    res.status(201).json(created);
+  } catch (error) {
+    writeFailure(res, error, 'create the key');
+  }
+});
+
+blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}/import`, async (req: Request, res: Response): Promise<void> => {
+  const stackName = stackNameOf(req, res);
+  if (!stackName) return;
+  if (!requirePermission(req, res, 'stack:edit', 'stack', stackName)) return;
+  const identity = typeof req.body?.identity === 'string' ? req.body.identity : '';
+  if (!identity.trim()) {
+    res.status(400).json({ error: 'identity is required' });
+    return;
+  }
+  if (await refuseNonBlueprintStack(req, res, stackName)) return;
+  try {
+    const label = typeof req.body?.label === 'string' ? req.body.label.slice(0, 120) : null;
+    const imported = await SopsIdentityStore.getInstance().importBlueprintTarget({ stackName, identity, label });
+    res.locals.auditSummary = `Imported a Blueprint key for stack "${stackName}" (recipient ${imported.recipient})`;
+    res.status(201).json(imported);
+  } catch (error) {
+    writeFailure(res, error, 'import the key');
+  }
+});
+
+blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}/:id/pin`, (req: Request, res: Response): void => {
+  const stackName = stackNameOf(req, res);
+  if (!stackName) return;
+  if (!requirePermission(req, res, 'stack:edit', 'stack', stackName)) return;
+  const pin = parseBlueprintKeyPin(req.body);
+  if (!pin) {
+    res.status(400).json({ error: 'hubInstanceId and a positive integer blueprintId are required' });
+    return;
+  }
+  const id = req.params.id as string;
+  if (!SopsIdentityStore.getInstance().repinBlueprintTarget(stackName, id, pin)) {
+    res.status(404).json({ error: 'Key not found' });
+    return;
+  }
+  res.locals.auditSummary = `Pinned a Blueprint key for stack "${stackName}" to Blueprint ${pin.blueprintId} of hub ${pin.hubInstanceId}`;
+  const key = SopsIdentityStore.getInstance().listBlueprintTarget(stackName).find((entry) => entry.id === id);
+  res.json(key);
+});
+
+blueprintTargetKeysRouter.delete(`/:stackName/${SUFFIX}/:id`, (req: Request, res: Response): void => {
+  const stackName = stackNameOf(req, res);
+  if (!stackName) return;
+  if (!requirePermission(req, res, 'stack:edit', 'stack', stackName)) return;
+  const id = req.params.id as string;
+  if (!SopsIdentityStore.getInstance().deleteBlueprintTarget(stackName, id)) {
+    res.status(404).json({ error: 'Key not found' });
+    return;
+  }
+  res.locals.auditSummary = `Deleted a Blueprint key for stack "${stackName}"`;
+  res.status(204).end();
+});
