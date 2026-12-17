@@ -1,17 +1,37 @@
 name: Sync Docs
 
+# Public docs publish when a release ships, not on every merge to main. The sync
+# copies /docs as it was at the release tag. A manual run defaults to the latest
+# published release tag and never to main; see the PR that introduced this
+# trigger for the docs-only fix procedure.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - docs/**
-      - .github/workflows/docs-sync.yml
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag, or commit SHA, to sync docs from. Leave empty for the latest published release tag.'
+        required: false
+        default: ''
+        type: string
+      allow_untagged_ref:
+        description: 'Allow a ref that is not the latest release tag (a commit SHA, branch, other tag or older release). Required for a docs-only fix merged after the release.'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Resolve the ref and show what would change, without pushing to sencho-docs.'
+        required: false
+        default: false
+        type: boolean
 
+# Never cancel a run that is mid-push. GitHub keeps one pending run per group, so
+# the group carries the event name: a manual run can never replace a queued
+# release run. Two overlapping runs would race on the push; the later push is
+# rejected as non-fast-forward and the run can simply be rerun.
 concurrency:
-  group: docs-sync-main
-  cancel-in-progress: true
+  group: docs-sync-${{ github.event_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -21,10 +41,81 @@ jobs:
     name: Sync docs to sencho-docs
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # A draft never fires the published event, but a prerelease does; skip it.
+    if: github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft)
     steps:
+      # Decide exactly what to publish before any checkout. Event values are
+      # passed through env, never interpolated into the script.
+      - name: Resolve docs ref
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          ALLOW_UNTAGGED: ${{ inputs.allow_untagged_ref }}
+        run: |
+          set -euo pipefail
+          # Highest published, non-prerelease, non-draft release tag by version
+          # order. This does not depend on which release GitHub flags as latest.
+          latest=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases \
+            --limit 100 --json tagName --jq '.[].tagName' | sort -V | tail -n 1)
+          if [ -z "$latest" ]; then
+            echo "::error::No published release found."
+            exit 1
+          fi
+          is_tag=true
+          if [ "$EVENT_NAME" = "release" ]; then
+            ref="$RELEASE_TAG"
+            if [ "$ref" != "$latest" ]; then
+              echo "::notice::$ref is not the highest published release ($latest); not overwriting the public docs with an older tree."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ -z "$INPUT_REF" ]; then
+            ref="$latest"
+          else
+            ref="$INPUT_REF"
+            if ! printf '%s' "$ref" | grep -Eq '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' \
+              || [[ "$ref" == *..* ]]; then
+              echo "::error::Invalid ref."
+              exit 1
+            fi
+            # Only the latest published, non-prerelease, non-draft release counts as
+            # a release tag. Any other tag, or an older release, needs the flag.
+            if [ "$(gh release view "$ref" --repo "$REPO" --json isPrerelease,isDraft \
+              --jq '(.isPrerelease or .isDraft) | not' 2>/dev/null || echo false)" != "true" ] \
+              || [ "$ref" != "$latest" ]; then
+              is_tag=false
+            fi
+          fi
+          if [ -z "$ref" ]; then
+            echo "::error::Could not resolve a release tag to sync docs from."
+            exit 1
+          fi
+          if [ "$is_tag" != "true" ] && [ "$ALLOW_UNTAGGED" != "true" ]; then
+            echo "::error::'$ref' is not the latest published release tag (a branch, SHA, other tag, prerelease or older release). Docs publish from the latest release tag. To publish a docs-only fix, rerun with allow_untagged_ref set to true and ref set to the merge commit SHA."
+            exit 1
+          fi
+          if [ "$is_tag" = "true" ]; then
+            sha=$(gh api "repos/$REPO/commits/refs/tags/$ref" --jq .sha)
+          else
+            sha=$(gh api "repos/$REPO/commits/$ref" --jq .sha)
+          fi
+          echo "Resolved ref: $ref"
+          echo "Resolved SHA: $sha"
+          echo "Latest release tag: $is_tag"
+          {
+            echo "skip=false"
+            echo "ref=$ref"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
       # Mint an installation token scoped to the mirror repository only. The
       # default GITHUB_TOKEN cannot push to Studio-Saelix/sencho-docs.
       - name: Generate GitHub App installation token
+        if: steps.resolve.outputs.skip != 'true'
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -35,11 +126,14 @@ jobs:
           permission-contents: write
 
       - name: Checkout Sencho repo
+        if: steps.resolve.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.resolve.outputs.sha }}
           path: sencho
 
       - name: Checkout sencho-docs repo
+        if: steps.resolve.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/sencho-docs
@@ -47,10 +141,16 @@ jobs:
           path: sencho-docs
 
       - name: Copy /docs into sencho-docs root
+        if: steps.resolve.outputs.skip != 'true'
         run: rsync -av --delete --exclude='.git' sencho/docs/ sencho-docs/
 
       - name: Commit and push to sencho-docs
+        if: steps.resolve.outputs.skip != 'true'
         working-directory: sencho-docs
+        env:
+          DOCS_REF: ${{ steps.resolve.outputs.ref }}
+          DOCS_SHA: ${{ steps.resolve.outputs.sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           git config user.email "docs-bot@sencho.io"
           git config user.name "Sencho Docs Bot"
@@ -61,5 +161,11 @@ jobs:
             exit 0
           fi
 
-          git commit -m "docs: sync from main@${{ github.sha }}"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: would push these changes for $DOCS_REF ($DOCS_SHA)."
+            git diff --cached --stat
+            exit 0
+          fi
+
+          git commit -m "docs: sync from $DOCS_REF@$DOCS_SHA"
           git push origin HEAD:main
