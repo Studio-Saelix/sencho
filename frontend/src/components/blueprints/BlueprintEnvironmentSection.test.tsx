@@ -92,6 +92,22 @@ describe('BlueprintEnvironmentSection', () => {
         await waitFor(() => expect(api.pinBlueprintKeyHere).toHaveBeenCalledWith(7, 5, 'k5'));
     });
 
+    it('shows nothing while loading, and nothing once loaded, for a Blueprint with no keys or files', async () => {
+        let resolve: (value: BlueprintEnvDelivery) => void = () => undefined;
+        api.getBlueprintEnvDelivery.mockReturnValue(new Promise<BlueprintEnvDelivery>((r) => { resolve = r; }));
+        const { container } = render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => true} reloadKey={1} reserveSpace={false} />);
+        expect(container.textContent).toBe('');
+        resolve({ nodes: [], encryptedFiles: [] });
+        await waitFor(() => expect(api.getBlueprintEnvDelivery).toHaveBeenCalled());
+        await waitFor(() => expect(container.textContent).toBe(''));
+    });
+
+    it('holds its place while loading for a Git-managed Blueprint', () => {
+        api.getBlueprintEnvDelivery.mockReturnValue(new Promise<BlueprintEnvDelivery>(() => undefined));
+        render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => true} reloadKey={1} reserveSpace />);
+        expect(screen.getByText('Environment files')).toBeTruthy();
+    });
+
     it('offers no key verbs to someone who cannot edit the stack on that node', async () => {
         render(<BlueprintEnvironmentSection blueprintId={7} canEditOnNode={() => false} reloadKey={1} />);
         await screen.findByText('edge-a');

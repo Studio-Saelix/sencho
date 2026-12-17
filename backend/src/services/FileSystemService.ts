@@ -3420,15 +3420,15 @@ export class FileSystemService {
   }
 
   /**
-   * The bytes of a regular file at a stack-relative path, or null when nothing
-   * is there. A link or directory reads as null too: it was not a file this
-   * caller could have written. Used to put environment files back after a
+   * The bytes of the file `writeStackFile` would write at a stack-relative
+   * path, resolved the same way (a link inside the stack is followed), or null
+   * when no regular file is there. Used to put environment files back after a
    * failed apply.
    */
   async readRegularStackFile(stackName: string, relPath: string): Promise<Buffer | null> {
-    const safePath = await this.resolveScopedLeafPath(stackName, relPath);
+    const safePath = await this.resolveSafeStackPath(stackName, relPath);
     try {
-      const stat = await fsPromises.lstat(safePath);
+      const stat = await fsPromises.stat(safePath);
       if (!stat.isFile()) return null;
       return await fsPromises.readFile(safePath);
     } catch (e) {
@@ -3437,11 +3437,11 @@ export class FileSystemService {
     }
   }
 
-  /** Remove a regular file at a stack-relative path if one is there. */
+  /** Remove the regular file `writeStackFile` would write at a stack-relative path, if one is there. */
   async removeRegularStackFile(stackName: string, relPath: string): Promise<void> {
-    const safePath = await this.resolveScopedLeafPath(stackName, relPath);
+    const safePath = await this.resolveSafeStackPath(stackName, relPath);
     try {
-      if ((await fsPromises.lstat(safePath)).isFile()) await fsPromises.unlink(safePath);
+      if ((await fsPromises.stat(safePath)).isFile()) await fsPromises.unlink(safePath);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }

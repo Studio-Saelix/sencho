@@ -1906,6 +1906,7 @@ export class DatabaseService {
         this.migrateAddNodeLastContact();
         this.migrateAddNodeCordonFields();
         this.migrateAddBlueprintPinnedNode();
+        this.migrateBlueprintKeyNodes();
         this.migrateAddBlueprintApproval();
         this.migrateBlueprintContentBinding();
         this.migrateAutoHealNodeId();
@@ -4690,6 +4691,29 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('nodes', 'cordoned_at', 'INTEGER');
         this.tryAddColumn('nodes', 'cordoned_reason', 'TEXT');
         this.tryAddColumn('nodes', 'env_trusted_network', 'INTEGER NOT NULL DEFAULT 0');
+    }
+
+    /**
+     * The nodes that may hold a Blueprint's own keys: recorded when the hub
+     * creates, imports or re-pins a key there, or sends it encrypted files.
+     * It outlives placement, deployment rows and the GitOps application, so
+     * keys left behind stay listable and removable from the Blueprint sheet.
+     */
+    private migrateBlueprintKeyNodes(): void {
+        try {
+            this.db.prepare(`
+                CREATE TABLE IF NOT EXISTS blueprint_key_nodes (
+                    blueprint_id INTEGER NOT NULL,
+                    node_id INTEGER NOT NULL,
+                    recorded_at INTEGER NOT NULL,
+                    PRIMARY KEY (blueprint_id, node_id),
+                    FOREIGN KEY (blueprint_id) REFERENCES blueprints(id) ON DELETE CASCADE,
+                    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+                )
+            `).run();
+        } catch (e) {
+            console.warn('[DatabaseService] Could not create blueprint_key_nodes:', (e as Error).message);
+        }
     }
 
     private migrateAddBlueprintPinnedNode(): void {
@@ -7870,6 +7894,18 @@ stmt.run('gitops_schema_version', '1');
     }
 
     /** Set the trusted-network mark. Only its own audited route calls this. */
+    public recordBlueprintKeyNode(blueprintId: number, nodeId: number): void {
+        this.db.prepare(
+            'INSERT OR IGNORE INTO blueprint_key_nodes (blueprint_id, node_id, recorded_at) VALUES (?, ?, ?)',
+        ).run(blueprintId, nodeId, Date.now());
+    }
+
+    public listBlueprintKeyNodeIds(blueprintId: number): number[] {
+        return (this.db.prepare(
+            'SELECT node_id FROM blueprint_key_nodes WHERE blueprint_id = ? ORDER BY node_id',
+        ).all(blueprintId) as Array<{ node_id: number }>).map((row) => row.node_id);
+    }
+
     public setNodeEnvTrustedNetwork(id: number, trusted: boolean): Node | undefined {
         this.db.prepare('UPDATE nodes SET env_trusted_network = ? WHERE id = ?').run(trusted ? 1 : 0, id);
         return this.getNode(id);

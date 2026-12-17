@@ -474,6 +474,43 @@ describe('BlueprintTargetAdapter unlock', () => {
     for (const binding of remote) expect(binding).toBeUndefined();
   });
 
+  it('records a remote node that receives encrypted files as holding keys for the Blueprint', async () => {
+    const fixture = seedAuthorizedReadyApp({ nodeCount: 2 });
+    const [localId, remoteId] = fixture.nodeIds;
+    DatabaseService.getInstance().getDb().prepare(
+      `UPDATE nodes SET type = 'remote', api_url = 'https://remote.example.com', api_token = 'tok' WHERE id = ?`,
+    ).run(remoteId);
+    const ciphertext = await fsPromises.readFile(path.join(__dirname, 'fixtures', 'sops', 'secrets.enc.env'), 'utf8');
+    const recipient = /sops_age__list_0__map_recipient=(age1[0-9a-z]+)/.exec(ciphertext)![1];
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
+    await writeAppliedFile(fixture.applicationId, fixture.generationId, '.env', ciphertext);
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    vi.spyOn(NodeRegistry.getInstance(), 'probeRemoteMeta').mockResolvedValue({
+      kind: 'ok',
+      meta: { capabilities: ['blueprint-env-inputs-v1', 'blueprint-sops-target-v1'] },
+    } as never);
+    const axiosMod = (await import('axios')).default;
+    vi.spyOn(axiosMod, 'post').mockResolvedValue({ status: 200, data: { files: [{ path: '.env', held: [recipient] }] } });
+    const { SopsIdentityStore } = await import('../services/gitops/sops/identityStore');
+    const app = GitOpsStore.getInstance().getApplication(fixture.applicationId)!;
+    await SopsIdentityStore.getInstance().importIdentity({
+      applicationId: app.id,
+      stackName: app.configured_source_stack_name!,
+      identity: (await fsPromises.readFile(path.join(__dirname, 'fixtures', 'sops', 'test-only-identity.txt'), 'utf8')).trim(),
+    });
+    vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization').mockResolvedValue({ status: 'active' });
+    const store = GitOpsStore.getInstance();
+
+    for (const nodeId of [localId, remoteId]) {
+      await new BlueprintTargetAdapter().dispatch(
+        buildAcceptedGeneration(store.getGeneration(fixture.generationId)!),
+        { targetMode: 'blueprint', nodeId, bindingRevision: null },
+      );
+    }
+
+    expect(DatabaseService.getInstance().listBlueprintKeyNodeIds(fixture.blueprintId)).toEqual([remoteId]);
+  });
+
   it('blocks before any deploy when a required env_file is missing from the generation', async () => {
     const fixture = seedAuthorizedReadyApp();
     await writeAppliedCompose(fixture.applicationId, fixture.generationId,
@@ -2431,7 +2468,7 @@ describe('environment files in authorization preflight', () => {
 });
 
 describe('withdrawing authorizations whose environment files were never delivered', () => {
-  function ackWithoutEvidence(applicationId: string, nodeId: number): void {
+  function ackWithoutEvidence(applicationId: string, nodeId: number, appliedEnvInputsDigest: string | null = null): void {
     const store = GitOpsStore.getInstance();
     const app = store.getApplication(applicationId)!;
     const binding = store.currentAuthorizationBinding(app)!;
@@ -2442,6 +2479,7 @@ describe('withdrawing authorizations whose environment files were never delivere
       desired_generation_id: binding.acceptedGenerationId,
       rollout_authorization_ref: app.rollout_authorization_ref,
       latest_stage: 'blueprint_ack_recorded',
+      applied_env_inputs_digest: appliedEnvInputsDigest,
     });
   }
 
@@ -2479,15 +2517,42 @@ describe('withdrawing authorizations whose environment files were never delivere
     const failing = seedAuthorizedReadyApp();
     authorize(failing.applicationId);
     ackWithoutEvidence(failing.applicationId, failing.nodeId);
+    const next = seedAuthorizedReadyApp();
+    authorize(next.applicationId);
+    ackWithoutEvidence(next.applicationId, next.nodeId);
     const { GitOpsTransitions } = await import('../services/gitops/transitions');
-    vi.spyOn(GitOpsTransitions.getInstance(), 'invalidateAuthorizationOnPreflightDrift').mockImplementation(() => {
-      throw new Error('database is locked');
+    const transitions = GitOpsTransitions.getInstance();
+    const realInvalidate = transitions.invalidateAuthorizationOnPreflightDrift.bind(transitions);
+    vi.spyOn(transitions, 'invalidateAuthorizationOnPreflightDrift').mockImplementation((args) => {
+      if (args.applicationId === failing.applicationId) throw new Error('database is locked');
+      return realInvalidate(args);
     });
     const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
 
-    await expect(withdrawUndeliveredEnvInputAuthorizations()).resolves.toBeGreaterThanOrEqual(0);
+    await withdrawUndeliveredEnvInputAuthorizations();
+
     expect(logged.mock.calls.some((call) => String(call[0]).includes('Could not withdraw the authorization'))).toBe(true);
+    expect(GitOpsStore.getInstance().getApplication(next.applicationId)!.rollout_authorization_ref).toBeNull();
+  });
+
+  it('keeps the authorization when the generation cannot be read but every acked target proved its delivery', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    // No applied materialization on disk: the declared set cannot be read.
+    authorize(fixture.applicationId);
+    ackWithoutEvidence(fixture.applicationId, fixture.nodeId, 'a'.repeat(64));
+    const before = GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref;
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    await withdrawUndeliveredEnvInputAuthorizations();
+
+    expect(before).toBeTruthy();
+    expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBe(before);
+    const line = warned.mock.calls.find((call) => String(call[0]).includes('Could not check environment-file delivery')
+      && call.includes(fixture.applicationId));
+    expect(line).toBeTruthy();
+    expect(line?.includes('; withdrawing its authorization')).toBe(false);
   });
 
   it('keeps the authorization when it cannot read the generation but no target applied it yet', async () => {

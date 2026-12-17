@@ -155,6 +155,19 @@ describe('trusted network mark', () => {
     expect(entry?.summary).toContain(`lan-node-${counter}`);
   });
 
+  it('leaves the node edit audit entry alone when the mark is not changed', async () => {
+    const nodeId = remoteNode();
+    DatabaseService.getInstance().setNodeEnvTrustedNetwork(nodeId, true);
+
+    const res = await request(app).put(`/api/nodes/${nodeId}`).set('Cookie', adminCookie).send({ name: `renamed-node-${nodeId}` });
+
+    expect(res.status).toBe(200);
+    expect(DatabaseService.getInstance().getNode(nodeId)?.env_trusted_network).toBe(true);
+    const mentions = DatabaseService.getInstance().getAuditLogs({ limit: 50 }).entries
+      .filter((row) => row.summary.includes(`renamed-node-${nodeId}`) || row.summary.includes(`lan-node-${counter}`));
+    expect(mentions.some((row) => row.summary.includes('trusted network mark was cleared'))).toBe(false);
+  });
+
   it('is the only thing besides a confidential hop the policy accepts', () => {
     expect(policy.plaintextEnvTransport({ confidential: true, trustedNetwork: false })).toBe('confidential');
     expect(policy.plaintextEnvTransport({ confidential: false, trustedNetwork: true })).toBe('trusted_network');

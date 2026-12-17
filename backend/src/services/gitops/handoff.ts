@@ -1453,6 +1453,12 @@ export class BlueprintTargetAdapter implements TargetAdapter {
         // generation that just failed health, which is the one a rollback has to
         // restore *from*.
         const recoveryTarget = store.getTarget(liveApp.id, nodeId);
+        // A remote node that receives encrypted files decrypts them with its
+        // own keys and may pin one on this apply: record it, so those keys
+        // stay listed after the Blueprint leaves the node.
+        if (node.type !== 'local' && bundle.envInputs.some((input) => input.encryption === 'sops-age')) {
+          DatabaseService.getInstance().recordBlueprintKeyNode(blueprint.id, nodeId);
+        }
         const outcome = await svc.deployAuthorizedMaterialization({
           blueprint,
           node,

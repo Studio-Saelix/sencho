@@ -1930,7 +1930,7 @@ function deriveTarget(
     if (!file.readByCompose) continue;
     limitations.push({
       code: 'env_file_kept',
-      message: keptEnvFileMessage(file.path),
+      message: keptEnvFileMessage(file.path, file.reason),
       evidence: { nodeId: target.node_id, path: file.path },
     });
   }

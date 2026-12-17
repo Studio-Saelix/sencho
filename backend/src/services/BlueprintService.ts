@@ -1872,9 +1872,9 @@ export class BlueprintService {
                         );
                     } finally {
                         // A cleanup failure must not replace the deploy's own
-                        // outcome. What is left stays until a startup sweep
-                        // finds it older than a day, so the failure is logged
-                        // with the stack it belongs to.
+                        // outcome. It is logged with the stack's name; what is
+                        // left stays until a startup sweep finds it older than
+                        // a day.
                         if (overlay) {
                             try {
                                 await destroyGitOpsOverlay(overlay.binding);

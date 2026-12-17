@@ -66,6 +66,11 @@ export function parseKeptEnvFiles(raw: string | null | undefined): KeptEnvFile[]
 }
 
 /** The operator-facing sentence for a kept file Compose still reads. Values never appear. */
-export function keptEnvFileMessage(path: string): string {
-  return `"${path}" was edited on this node after a rollout delivered it, so the rollout left it in place and Compose still reads it. Delete it on the node, or put it back in Git; the next rollout then clears this.`;
+export function keptEnvFileMessage(path: string, reason: KeptEnvReason): string {
+  const why = {
+    modified: 'was edited on this node after a rollout delivered it',
+    not_regular: 'is no longer a regular file on this node',
+    invalid_path: 'no longer resolves inside the stack directory on this node',
+  }[reason];
+  return `"${path}" ${why}, so the rollout left it in place and Compose still reads it. Delete it on the node, or put it back in Git; the next rollout then clears this.`;
 }

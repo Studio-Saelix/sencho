@@ -49,6 +49,12 @@ interface BlueprintEnvironmentSectionProps {
     reloadKey: number;
     /** Reports the loaded view, so the withdraw confirmation can name the keys left behind. */
     onLoaded?: (delivery: BlueprintEnvDelivery | null) => void;
+    /**
+     * Hold the section's place while loading. True for a Git-managed Blueprint,
+     * which always has something to show; otherwise the section appears only
+     * once it knows it has keys to list.
+     */
+    reserveSpace?: boolean;
 }
 
 /**
@@ -56,7 +62,7 @@ interface BlueprintEnvironmentSectionProps {
  * node's own keys for its encrypted files, with the verbs that fix a refusal
  * running in place: create a key, import one, remove one.
  */
-export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reloadKey, onLoaded }: BlueprintEnvironmentSectionProps) {
+export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reloadKey, onLoaded, reserveSpace = true }: BlueprintEnvironmentSectionProps) {
     const [delivery, setDelivery] = useState<BlueprintEnvDelivery | null>(null);
     const [loading, setLoading] = useState(true);
     const [failed, setFailed] = useState(false);
@@ -170,6 +176,7 @@ export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reload
                 </SheetSection>
             );
         }
+        if (!reserveSpace) return null;
         return (
             <SheetSection title="Environment files">
                 <div className="min-h-[3.5rem]">{showBusy && <Skeleton className="h-14 w-full" />}</div>

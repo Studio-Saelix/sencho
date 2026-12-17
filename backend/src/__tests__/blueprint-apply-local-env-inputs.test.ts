@@ -412,6 +412,22 @@ describe('apply-local environment inputs', () => {
     expect(fs.existsSync(path.join(stackDir, 'new.env'))).toBe(false);
   });
 
+  it('puts back a file it wrote through a link inside the stack when a later write fails', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, []).expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    fs.writeFileSync(path.join(stackDir, 'shared.env'), 'S=orig\n');
+    fs.symlinkSync('shared.env', path.join(stackDir, '.env'));
+    fs.writeFileSync(path.join(stackDir, 'sub'), 'not a directory\n');
+
+    const res = await applyWith(blueprint, applicationId, [envFile('.env', 'A=2\n'), envFile('sub/x.env', 'X=1\n')]);
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(fs.lstatSync(path.join(stackDir, '.env')).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(path.join(stackDir, 'shared.env'), 'utf8')).toBe('S=orig\n');
+  });
+
   it('puts the files back when the recovery point cannot restore them', async () => {
     const { blueprint, applicationId } = converted();
     stubDeploy();

@@ -60,9 +60,10 @@ export class BlueprintKeyActionError extends Error {
 
 /**
  * The nodes this Blueprint runs on now, and the nodes it has left. Leaving is
- * read from withdrawn deployment rows and, because a withdrawal can delete the
- * row, from the target rows of every application the Blueprint has had, live,
- * detached or deleted, which keep a node as a tombstone.
+ * read from withdrawn deployment rows; because a withdrawal can delete the row,
+ * from the target rows of every application the Blueprint has had, live,
+ * detached or deleted, which keep a node as a tombstone; and, because Retire
+ * takes the application away, from the nodes the hub recorded as holding keys.
  */
 function blueprintNodeSets(blueprint: Blueprint, allNodes: Node[]): { placedIds: Set<number>; leftIds: Set<number> } {
   const db = DatabaseService.getInstance();
@@ -76,7 +77,18 @@ function blueprintNodeSets(blueprint: Blueprint, allNodes: Node[]): { placedIds:
       if (!placedIds.has(target.node_id)) leftIds.add(target.node_id);
     }
   }
+  for (const nodeId of db.listBlueprintKeyNodeIds(blueprint.id)) {
+    if (!placedIds.has(nodeId)) leftIds.add(nodeId);
+  }
   return { placedIds, leftIds };
+}
+
+/**
+ * Record, before the request, that this node may hold a key for the Blueprint:
+ * a node that acted on a request the hub never heard back from still shows up.
+ */
+function noteKeyNode(blueprintId: number, nodeId: number): void {
+  DatabaseService.getInstance().recordBlueprintKeyNode(blueprintId, nodeId);
 }
 
 function headers(target: ProxyTarget): Record<string, string> {
@@ -152,9 +164,9 @@ export async function describeBlueprintEnvDelivery(
   const db = DatabaseService.getInstance();
   const blueprint = db.getBlueprint(blueprintId);
   if (!blueprint) return null;
-  // Keys for a Blueprint come only from its Git-managed life, which always has
-  // an application: without one there is nothing to show and no node to ask.
-  if (GitOpsStore.getInstance().listApplicationIdsForBlueprint(blueprintId).length === 0) {
+  // A Blueprint that is not Git-managed has keys only on nodes the hub
+  // recorded while it was; with none recorded there is no node to ask.
+  if (blueprint.content_origin !== 'git' && db.listBlueprintKeyNodeIds(blueprintId).length === 0) {
     return { nodes: [], encryptedFiles: [] };
   }
   const allNodes = db.getNodes();
@@ -227,6 +239,7 @@ function nodeAnswer(res: { status: number; data: unknown }, action: string): unk
 /** Create a key on a node, pinned at creation to this hub and Blueprint. */
 export async function createBlueprintTargetKey(blueprintId: number, nodeId: number, label: string | null): Promise<unknown> {
   const { blueprint, target } = remoteTarget(blueprintId, nodeId);
+  noteKeyNode(blueprint.id, nodeId);
   const res = await axios.post(
     keyUrl(target, blueprint.name),
     { label, pin: { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id } },
@@ -249,6 +262,7 @@ export async function importBlueprintTargetKey(
     target,
   );
   if (refusal) throw new BlueprintKeyActionError(refusal, 403, 'KEY_IMPORT_TLS_REQUIRED');
+  noteKeyNode(blueprint.id, nodeId);
   const res = await axios.post(
     keyUrl(target, blueprint.name, '/import'),
     { identity, label },
@@ -260,6 +274,7 @@ export async function importBlueprintTargetKey(
 /** Pin a node key to this hub and Blueprint. The hub names itself; the caller chooses neither. */
 export async function repinBlueprintTargetKey(blueprintId: number, nodeId: number, keyId: string): Promise<unknown> {
   const { blueprint, target } = remoteTarget(blueprintId, nodeId);
+  noteKeyNode(blueprint.id, nodeId);
   const res = await axios.post(
     keyUrl(target, blueprint.name, `/${encodeURIComponent(keyId)}/pin`),
     { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id },
