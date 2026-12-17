@@ -194,9 +194,9 @@ export function BlueprintEnvironmentSection({ blueprintId, canEditOnNode, reload
     const nodeRow = (node: NodeEnvDelivery) => {
         const canEdit = canEditOnNode(node.nodeId);
         const blocked = node.readiness !== null && node.readiness !== 'ready';
-        const word = node.local
-            ? "uses the source's keys"
-            : node.readiness ? READINESS_WORD[node.readiness] : null;
+        let word: string | null = null;
+        if (node.local) word = "uses the source's keys";
+        else if (node.readiness) word = READINESS_WORD[node.readiness];
         const showKeyVerbs = encrypted && node.placed && !node.local && canEdit;
         return (
             <li key={node.nodeId} className="space-y-1.5 border-t border-card-border/40 py-2.5 first:border-t-0 first:pt-0">

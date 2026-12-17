@@ -92,8 +92,9 @@ export async function openTargetBlueprintOverlay(args: {
   });
   if (!opened) return null;
   const used = new Set(opened.recipients);
+  const keys = SopsIdentityStore.getInstance().listBlueprintTarget(args.stackName);
   const unpinnedUsed = unpinnedIds.filter((id) => {
-    const key = SopsIdentityStore.getInstance().listBlueprintTarget(args.stackName).find((entry) => entry.id === id);
+    const key = keys.find((entry) => entry.id === id);
     return key !== undefined && used.has(key.recipient);
   });
   return { ...opened, unpinnedIds: unpinnedUsed };

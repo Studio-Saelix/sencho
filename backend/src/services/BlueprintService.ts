@@ -84,6 +84,7 @@ import {
     openTargetBlueprintOverlay,
     recordBlueprintDecryptAudit,
     type HubDecryptBinding,
+    type OpenedOverlay,
     type TargetDecryptBinding,
 } from './gitops/hubBlueprintDecrypt';
 import { SopsIdentityStore } from './gitops/sops/identityStore';
@@ -1856,13 +1857,12 @@ export class BlueprintService {
                     const applyGate = await assertPolicyGateAllows(stackName, nodeId, applyPolicyOptions);
                     ({ policyEvidence } = applyGate);
                     const stackDir = path.join(fs.getBaseDir(), stackName);
-                    const overlay = !options.envInputs
-                        ? null
-                        : options.hubDecrypt
-                            ? await openHubBlueprintOverlay({ stackName, nodeId, stackDir, files: options.envInputs, binding: options.hubDecrypt })
-                            : options.targetDecrypt
-                                ? await openTargetBlueprintOverlay({ stackName, nodeId, stackDir, files: options.envInputs, binding: options.targetDecrypt })
-                                : null;
+                    let overlay: OpenedOverlay | null = null;
+                    if (options.envInputs && options.hubDecrypt) {
+                        overlay = await openHubBlueprintOverlay({ stackName, nodeId, stackDir, files: options.envInputs, binding: options.hubDecrypt });
+                    } else if (options.envInputs && options.targetDecrypt) {
+                        overlay = await openTargetBlueprintOverlay({ stackName, nodeId, stackDir, files: options.envInputs, binding: options.targetDecrypt });
+                    }
                     try {
                         await ComposeService.getInstance(nodeId).deployStack(
                             stackName,
