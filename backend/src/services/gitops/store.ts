@@ -507,33 +507,27 @@ export class GitOpsStore {
   }
 
   getIntentRevisions(ids: string[]): Map<string, GitOpsIntentRevisionRow | undefined> {
-    const found = new Map<string, GitOpsIntentRevisionRow | undefined>(ids.map((id) => [id, undefined]));
-    for (const chunk of chunked(ids)) {
-      const rows = this.db().prepare(
-        `SELECT * FROM gitops_intent_revisions WHERE id IN (${placeholders(chunk.length)})`,
-      ).all(...chunk) as GitOpsIntentRevisionRow[];
-      for (const row of rows) found.set(row.id, row);
-    }
-    return found;
+    return this.getRowsById<GitOpsIntentRevisionRow>('gitops_intent_revisions', ids);
   }
 
   getGenerations(ids: string[]): Map<string, GitOpsGenerationRow | undefined> {
-    const found = new Map<string, GitOpsGenerationRow | undefined>(ids.map((id) => [id, undefined]));
-    for (const chunk of chunked(ids)) {
-      const rows = this.db().prepare(
-        `SELECT * FROM gitops_generations WHERE id IN (${placeholders(chunk.length)})`,
-      ).all(...chunk) as GitOpsGenerationRow[];
-      for (const row of rows) found.set(row.id, row);
-    }
-    return found;
+    return this.getRowsById<GitOpsGenerationRow>('gitops_generations', ids);
   }
 
   getRolloutCandidates(ids: string[]): Map<string, GitOpsRolloutCandidateRow | undefined> {
-    const found = new Map<string, GitOpsRolloutCandidateRow | undefined>(ids.map((id) => [id, undefined]));
+    return this.getRowsById<GitOpsRolloutCandidateRow>('gitops_rollout_candidates', ids);
+  }
+
+  /** Rows of `table` by id, every requested id present; an absent row maps to `undefined`. */
+  private getRowsById<Row extends { id: string }>(
+    table: 'gitops_intent_revisions' | 'gitops_generations' | 'gitops_rollout_candidates',
+    ids: string[],
+  ): Map<string, Row | undefined> {
+    const found = new Map<string, Row | undefined>(ids.map((id) => [id, undefined]));
     for (const chunk of chunked(ids)) {
       const rows = this.db().prepare(
-        `SELECT * FROM gitops_rollout_candidates WHERE id IN (${placeholders(chunk.length)})`,
-      ).all(...chunk) as GitOpsRolloutCandidateRow[];
+        `SELECT * FROM ${table} WHERE id IN (${placeholders(chunk.length)})`,
+      ).all(...chunk) as Row[];
       for (const row of rows) found.set(row.id, row);
     }
     return found;

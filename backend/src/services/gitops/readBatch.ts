@@ -60,11 +60,17 @@ export function buildGitOpsReadBatch(
   const generations = store.getGenerations([...generationIds]);
   const rolloutCandidates = store.getRolloutCandidates([...candidateIds]);
 
+  // Every health-run pair and every stack the projection can ask about, in one walk.
   const pairs = new Map<string, { nodeId: number; stackName: string }>();
+  const askedStacks = new Set<string>();
   for (const app of applications) {
+    if (app.stack_name) askedStacks.add(app.stack_name);
+    if (app.configured_source_stack_name) askedStacks.add(app.configured_source_stack_name);
     const currentIntent = app.intent_revision_id ? intents.get(app.intent_revision_id) : undefined;
+    if (currentIntent?.deploy_stack_name) askedStacks.add(currentIntent.deploy_stack_name);
     for (const target of targets.get(app.id) ?? []) {
       const targetIntent = target.intent_revision_id ? intents.get(target.intent_revision_id) : undefined;
+      if (targetIntent?.deploy_stack_name) askedStacks.add(targetIntent.deploy_stack_name);
       const stackName = healthStackName(app, currentIntent, targetIntent);
       if (stackName) pairs.set(healthRunKey(target.node_id, stackName), { nodeId: target.node_id, stackName });
     }
@@ -81,17 +87,6 @@ export function buildGitOpsReadBatch(
   const gitSourceByStack = new Map<string, StackGitSource | undefined>(
     gitSources.map((source) => [source.stack_name, source]),
   );
-  const askedStacks = new Set<string>();
-  for (const app of applications) {
-    if (app.stack_name) askedStacks.add(app.stack_name);
-    if (app.configured_source_stack_name) askedStacks.add(app.configured_source_stack_name);
-    const currentIntent = app.intent_revision_id ? intents.get(app.intent_revision_id) : undefined;
-    if (currentIntent?.deploy_stack_name) askedStacks.add(currentIntent.deploy_stack_name);
-    for (const target of targets.get(app.id) ?? []) {
-      const targetIntent = target.intent_revision_id ? intents.get(target.intent_revision_id) : undefined;
-      if (targetIntent?.deploy_stack_name) askedStacks.add(targetIntent.deploy_stack_name);
-    }
-  }
   for (const stackName of askedStacks) {
     if (!gitSourceByStack.has(stackName)) gitSourceByStack.set(stackName, undefined);
   }
