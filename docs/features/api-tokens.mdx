@@ -290,7 +290,7 @@ The masthead `TOKENS` counter is the number of your active tokens; you can hold 
 
 **Expiry.** Tokens past their `expires_at` are rejected at the auth step with the same `401 Invalid or expired token` body as a revoked or unknown token.
 
-**Revocation.** Clicking the trash icon opens a confirmation modal. Confirming revokes the token immediately; the next call returns `401`. Revocation is one-way.
+**Revocation.** Clicking the trash icon opens a confirmation modal. Confirming revokes the token immediately; the next call returns `401`. Revocation is one-way. Signing out does not revoke an API token created from that session, so a token made from a stolen session keeps working after sign out; revoke any token you do not recognise in the token list. See [Session management](/reference/security#session-management) for the full caveat.
 
 <Frame caption="Revoke confirmation. The kicker `API TOKEN · REVOKE · IRREVERSIBLE` and the body call out the named token so you know exactly which credential is about to die.">
   <img src="/images/api-tokens/api-tokens-revoke-modal.png" alt="Revoke API token confirmation modal naming fleet-admin-rotation" />
