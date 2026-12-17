@@ -1,0 +1,47 @@
+name: Release Highlights
+
+# The Highlights block in the Release PR is reviewed text that release-please
+# does not know about. This check fails in two cases, so the release is not
+# merged on prose nobody has read against the current list:
+#   - the block is a model draft (it still has the unreviewed line under its
+#     hash line), including a draft written after a failed run lost the saved
+#     copy of the reviewed text;
+#   - the generated change list moved after the block was written. The text is
+#     kept (see scripts/release-highlights.mjs) but its stored hash no longer
+#     matches.
+# Fix it by reading the block against the current list, then deleting the
+# unreviewed line and/or setting the hash line to the value the failure prints,
+# in CHANGELOG.md on the release branch. A release branch with no block passes
+# with a notice: shipping without one is allowed. The result comes from
+# CHANGELOG.md alone, so it re-evaluates on every push to the release branch and
+# needs no state of its own.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-highlights-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  highlights-current:
+    name: Release highlights are current
+    if: ${{ startsWith(github.event.pull_request.head.ref, 'release-please--') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version-file: '.node-version'
+
+      - name: Check the Highlights block against the change list
+        run: node scripts/release-highlights.mjs --check

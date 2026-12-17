@@ -111,6 +111,8 @@ An open, draft, or failing pull request never blocks a release. A release stops 
 
 If `main` is unsafe and a production fix cannot wait for the next release, cut a `release/0.98` branch from the latest tag at that moment, run release-please against that branch, and retire the branch once the fix is out. Nothing is automated for this path; it exists so the normal single-line flow does not have to be bent under pressure.
 
+The Release PR opens with a plain-language Highlights block that a maintainer reviews and edits before merging. Edit the block in `CHANGELOG.md` on the release branch. Edits made only in the PR body are overwritten, because the body is rebuilt on every rewrite and the block in it is copied from `CHANGELOG.md`. release-please rewrites that PR every time `main` moves, and the release workflow puts the block back unchanged, in both places. A block written by the model carries an `<!-- highlights-reviewed: no -->` line under its `highlights-hash` line; delete that line once you have read the block. The hash line identifies the change list the block was written for. When new entries land after the review, the text is kept but the `Release highlights are current` check fails until you read the block against the new list and update the hash line to the value the check prints. If the version changed too, for example from `0.99.1` to `0.100.0`, the check says so. A Release PR with no block passes and ships without one.
+
 Do not put a version number or a milestone name in code, documentation, or UI text. The version lives in `.release-please-manifest.json`, `CHANGELOG.md`, and the release notes.
 
 ## Reporting Bugs

@@ -24,10 +24,33 @@
  * The hash covers the cleaned change list. When the stored block's hash matches
  * and the block has text, the LLM is not called again, so a rerun against an
  * untouched release branch (a retried workflow, a manual dispatch) is a no-op.
- * When main moves, release-please rewrites the whole section, which drops the
- * block, and the next run generates a new one for the new change list. Edits to
- * the block are lost whenever main moves, so review the text last, just before
- * merging the Release PR.
+ *
+ * Whenever main moves, release-please force-rewrites the release branch and the
+ * Release PR body, which drops the block. The workflow saves the CHANGELOG.md of
+ * the open release branch before that happens and passes it in as
+ * HIGHLIGHTS_PREVIOUS_CHANGELOG. A block found there is the reviewed text: it is
+ * put back byte for byte and the model is not asked again. If the change list
+ * moved since the block was written, the text is still kept (a maintainer's
+ * edits are never discarded) but the hash no longer matches, and `--check` fails
+ * until someone reads it against the new list and updates the hash line.
+ * Nothing is regenerated over an existing block; only a release branch that has
+ * no block at all gets a generated draft.
+ *
+ * A generated draft carries `<!-- highlights-reviewed: no -->` under the hash
+ * line. `--check` fails while that line is there, so a draft never passes as
+ * reviewed text, including one regenerated after a failed run lost the saved
+ * copy. The maintainer removes the line after reading the block. When a carried
+ * block meets a new change list under a new release version, the writer also
+ * records `<!-- highlights-carried-from: X.Y.Z -->` so the check can say the
+ * version change is why it fired.
+ *
+ * Trust: a block that is already on the branch, or carried over from it, is
+ * maintainer text and is kept as written. Only the model's draft is sanitized.
+ *
+ * Modes:
+ *   (none)                    write or restore the block in ./CHANGELOG.md
+ *   --check                   exit 1 when the block no longer matches the change list
+ *   --sync-pr-body <file>     copy ./CHANGELOG.md's block into a Release PR body file
  *
  * The block is written here and read by two other parsers that must stay in
  * sync with it: frontend/src/lib/releaseHighlights.ts and the website Worker's
@@ -39,7 +62,9 @@
  * presence), and leaves the rest of the changelog untouched.
  *
  * Inputs (env):
- *   DEEPSEEK_API_KEY (optional)  without it the step warns and does nothing
+ *   DEEPSEEK_API_KEY (optional)             without it the step warns and does nothing
+ *   HIGHLIGHTS_PREVIOUS_CHANGELOG (optional) path to the release branch's CHANGELOG.md
+ *                                            from before release-please rewrote it
  */
 
 import { createHash } from 'node:crypto'
@@ -54,6 +79,13 @@ const CATEGORY_HEADING_RE = /^###\s+(.+?)\s*$/
 const ANY_HEADING_RE = /^ {0,3}#{1,3}\s/
 const HIGHLIGHTS_HEADING_RE = /^###\s+Highlights\s*$/
 const HASH_RE = /^<!--\s*highlights-hash:\s*([0-9a-f]{16})\s*-->$/
+export const UNREVIEWED_MARKER = '<!-- highlights-reviewed: no -->'
+const UNREVIEWED_RE = /^<!--\s*highlights-reviewed:\s*no\s*-->$/
+const CARRIED_RE = /^<!--\s*highlights-carried-from:\s*(\d+(?:\.\d+)*)\s*-->$/
+const isMarkerLine = (line) => {
+  const text = line.trim()
+  return HASH_RE.test(text) || UNREVIEWED_RE.test(text) || CARRIED_RE.test(text)
+}
 const MAX_HIGHLIGHTS_CHARS = 6000
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions'
 const REQUEST_TIMEOUT_MS = 60_000
@@ -159,13 +191,27 @@ export function readStoredHash(sectionText) {
   return null
 }
 
+/** The review state recorded in a block: draft flag and the version a carried block was written for. */
+export function readMarkers(sectionText) {
+  const block = findBlock(sectionText)
+  const markers = { unreviewed: false, carriedFrom: null }
+  if (!block) return markers
+  for (const { content } of splitLines(sectionText.slice(block.start, block.end))) {
+    const text = content.trim()
+    if (UNREVIEWED_RE.test(text)) markers.unreviewed = true
+    const carried = text.match(CARRIED_RE)
+    if (carried) markers.carriedFrom = carried[1]
+  }
+  return markers
+}
+
 /** The paragraphs of an existing block (hash comment excluded); '' when it has none. */
 export function readBlockText(sectionText) {
   const block = findBlock(sectionText)
   if (!block) return ''
   return splitLines(sectionText.slice(block.start, block.end))
     .map((line) => line.content)
-    .filter((line) => !HIGHLIGHTS_HEADING_RE.test(line.trim()) && !HASH_RE.test(line.trim()))
+    .filter((line) => !HIGHLIGHTS_HEADING_RE.test(line.trim()) && !isMarkerLine(line))
     .join('\n')
     .trim()
 }
@@ -176,10 +222,20 @@ export function removeHighlights(sectionText) {
   return sectionText.slice(0, block.start) + sectionText.slice(block.end)
 }
 
-/** Insert the block before the first category heading (or at the end). */
-export function insertHighlights(sectionText, hash, paragraphs) {
+/**
+ * The block as written, from its heading to just before the next heading, with
+ * trailing blank lines trimmed; null when there is no block or it has no text.
+ */
+export function extractBlock(sectionText) {
+  if (!readBlockText(sectionText)) return null
+  const block = findBlock(sectionText)
+  return sectionText.slice(block.start, block.end).replace(/\s+$/, '')
+}
+
+/** Insert a block exactly as written before the first category heading (or at the end). */
+export function insertBlock(sectionText, rawBlock) {
   const base = removeHighlights(sectionText)
-  const block = `${HIGHLIGHTS_HEADING}\n\n<!-- highlights-hash: ${hash} -->\n\n${paragraphs}\n\n`
+  const block = `${rawBlock.replace(/\s+$/, '')}\n\n`
   const lines = splitLines(base)
   let offset = 0
   for (const line of lines) {
@@ -189,6 +245,37 @@ export function insertHighlights(sectionText, hash, paragraphs) {
     offset += line.raw.length
   }
   return `${base.replace(/\s*$/, '')}\n\n${block.trimEnd()}\n`
+}
+
+/** Add one comment line to a block, directly under its hash line (or under the heading). */
+export function addMarkerLine(rawBlock, marker) {
+  const lines = splitLines(rawBlock)
+  let at = lines.findIndex((line) => HASH_RE.test(line.content.trim()))
+  if (at === -1) at = lines.findIndex((line) => HIGHLIGHTS_HEADING_RE.test(line.content.trim()))
+  if (at === -1) return rawBlock
+  const newline = lines[at].raw.slice(lines[at].content.length) || '\n'
+  const head = lines
+    .slice(0, at + 1)
+    .map((line) => line.raw)
+    .join('')
+  const tail = lines
+    .slice(at + 1)
+    .map((line) => line.raw)
+    .join('')
+  return `${head.endsWith(newline) ? head : head + newline}${marker}${newline}${tail}`
+}
+
+/**
+ * Insert a freshly generated block before the first category heading (or at
+ * the end). A model draft is always marked unreviewed; pass `reviewed` only for
+ * text a maintainer has already read.
+ */
+export function insertHighlights(sectionText, hash, paragraphs, { reviewed = false } = {}) {
+  const marker = reviewed ? '' : `${UNREVIEWED_MARKER}\n`
+  return insertBlock(
+    sectionText,
+    `${HIGHLIGHTS_HEADING}\n\n<!-- highlights-hash: ${hash} -->\n${marker}\n${paragraphs}`,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -340,56 +427,186 @@ function warn(message) {
   }
 }
 
+function versionOf(sectionText) {
+  return sectionText.match(/^##\s+\[([\d.]+)]/)?.[1]
+}
+
+/** The newest section of a changelog with its version and change list, or null when it has no changes. */
+function readNewestSection(text) {
+  const section = parseVersionSection(text)
+  if (!section) return null
+  const sectionText = text.slice(section.start, section.end)
+  const version = versionOf(sectionText)
+  const grouped = collectChanges(sectionText)
+  if (!version || Object.keys(grouped).length === 0) return null
+  return { section, sectionText, version, grouped, hash: hashChanges(grouped) }
+}
+
+function reviewMessage(stored, hash, version, carriedFrom) {
+  const versionMoved = carriedFrom && carriedFrom !== version
+  const cause = versionMoved
+    ? `The release version changed from ${carriedFrom} to ${version}, and with it the change list moved since these Highlights were written`
+    : 'The change list moved since these Highlights were written'
+  return (
+    `${cause} (stored ${stored ?? 'none'}, now ${hash}). ` +
+    `Read them against the Release PR, edit what no longer fits, then set the hash line in the block to ` +
+    `<!-- highlights-hash: ${hash} -->.`
+  )
+}
+
+const DRAFT_MESSAGE =
+  `These Highlights are an unreviewed draft. Read them, edit what needs it, then delete the line ` +
+  `${UNREVIEWED_MARKER} from the block in CHANGELOG.md on the release branch.`
+
 /**
  * Compute the new CHANGELOG text. Returns the input unchanged when nothing
  * needs doing. Never throws for generation problems.
+ *
+ * Order of precedence for the newest section:
+ *   1. a block that is already there stays, whatever its hash (a stale hash is
+ *      reported, not repaired);
+ *   2. otherwise the block from `previousText`, the release branch as it was
+ *      before release-please rewrote it, is put back exactly as written;
+ *   3. otherwise a draft is generated.
  */
-export async function applyToChangelog(text, apiKey, fetchImpl = fetch, retryDelayMs = RETRY_DELAY_MS) {
-  const section = parseVersionSection(text)
-  if (!section) {
-    warn('No version heading found in CHANGELOG.md; skipping.')
+export async function applyToChangelog(
+  text,
+  apiKey,
+  fetchImpl = fetch,
+  retryDelayMs = RETRY_DELAY_MS,
+  previousText = null,
+) {
+  const newest = readNewestSection(text)
+  if (!newest) {
+    if (parseVersionSection(text)) warn('The newest changelog section has no change bullets to summarize; skipping.')
+    else warn('No version heading found in CHANGELOG.md; skipping.')
     return text
   }
-  const sectionText = text.slice(section.start, section.end)
-  const version = sectionText.match(/^##\s+\[([\d.]+)]/)?.[1]
-  const grouped = collectChanges(sectionText)
-  if (!version || Object.keys(grouped).length === 0) {
-    warn('The newest changelog section has no change bullets to summarize; skipping.')
+  const { section, sectionText, version, hash } = newest
+  const splice = (next) => text.slice(0, section.start) + next + text.slice(section.end)
+
+  if (readBlockText(sectionText)) {
+    const stored = readStoredHash(sectionText)
+    if (stored === hash) console.log(`Highlights for ${version} are up to date (${hash}).`)
+    else warn(reviewMessage(stored, hash, version, readMarkers(sectionText).carriedFrom))
     return text
   }
 
-  const hash = hashChanges(grouped)
-  if (readStoredHash(sectionText) === hash && readBlockText(sectionText)) {
-    console.log(`Highlights for ${version} are up to date (${hash}).`)
-    return text
+  const previousSection = previousText ? parseVersionSection(previousText) : null
+  const carried = previousSection ? extractBlock(previousText.slice(previousSection.start, previousSection.end)) : null
+  if (carried) {
+    const stored = readStoredHash(carried)
+    let kept = carried
+    if (stored === hash) {
+      console.log(`Kept the highlights for ${version} (${hash}).`)
+    } else {
+      // Remember which version the text was written for, once, so the check can say why it fired.
+      const writtenFor = versionOf(previousText.slice(previousSection.start, previousSection.end))
+      if (writtenFor && writtenFor !== version && !readMarkers(carried).carriedFrom) {
+        kept = addMarkerLine(carried, `<!-- highlights-carried-from: ${writtenFor} -->`)
+      }
+      warn(reviewMessage(stored, hash, version, readMarkers(kept).carriedFrom))
+    }
+    return splice(insertBlock(sectionText, kept))
   }
 
-  const withoutStale = text.slice(0, section.start) + removeHighlights(sectionText) + text.slice(section.end)
+  const withoutHollowBlock = splice(removeHighlights(sectionText))
   if (!apiKey) {
     warn('DEEPSEEK_API_KEY is not set; the release will ship without a Highlights block.')
-    return withoutStale
+    return withoutHollowBlock
   }
   try {
-    const paragraphs = await generateHighlights(version, grouped, apiKey, fetchImpl, retryDelayMs)
-    const next = insertHighlights(sectionText, hash, paragraphs)
-    console.log(`Wrote highlights for ${version} (${hash}).`)
-    return text.slice(0, section.start) + next + text.slice(section.end)
+    const paragraphs = await generateHighlights(version, newest.grouped, apiKey, fetchImpl, retryDelayMs)
+    console.log(`Wrote a draft of the highlights for ${version} (${hash}); it stays flagged until a maintainer removes the unreviewed line.`)
+    return splice(insertHighlights(sectionText, hash, paragraphs))
   } catch (err) {
     warn(`Could not generate highlights (${err.message}); the release will ship without a Highlights block.`)
-    return withoutStale
+    return withoutHollowBlock
   }
 }
 
-export async function main() {
-  const changelogPath = resolve(process.cwd(), 'CHANGELOG.md')
-  let text
+/**
+ * Judge a changelog as it stands. `review` means a block with text whose hash
+ * is not the hash of the current change list, and `draft` means it still carries
+ * the unreviewed line (alone or together with a moved list). Both fail the
+ * check. A missing block is only noted, because shipping without one is allowed.
+ * @returns {{ status: 'ok' | 'missing' | 'review' | 'draft' | 'skip', message: string }}
+ */
+export function checkChangelog(text) {
+  const newest = readNewestSection(text)
+  if (!newest) return { status: 'skip', message: 'The newest changelog section has no change bullets.' }
+  if (!readBlockText(newest.sectionText)) {
+    return { status: 'missing', message: `The ${newest.version} section has no Highlights block.` }
+  }
+  const stored = readStoredHash(newest.sectionText)
+  const { unreviewed, carriedFrom } = readMarkers(newest.sectionText)
+  const moved = stored !== newest.hash
+  if (!unreviewed && !moved) return { status: 'ok', message: `Highlights match the change list (${stored}).` }
+  const reasons = []
+  if (unreviewed) reasons.push(DRAFT_MESSAGE)
+  if (moved) reasons.push(reviewMessage(stored, newest.hash, newest.version, carriedFrom))
+  return { status: unreviewed ? 'draft' : 'review', message: reasons.join(' ') }
+}
+
+/**
+ * Make a Release PR body carry the same block as CHANGELOG.md, which is what
+ * the published notes are built from. release-please rebuilds the body from
+ * commit subjects on every rewrite, so the block has to be put back there too.
+ * @returns {{ body: string, changed: boolean }}
+ */
+export function syncPrBody(body, changelogText) {
+  const unchanged = { body, changed: false }
+  const log = parseVersionSection(changelogText)
+  const pr = parseVersionSection(body)
+  if (!log || !pr) return unchanged
+  const logSection = changelogText.slice(log.start, log.end)
+  const prSection = body.slice(pr.start, pr.end)
+  if (versionOf(logSection) !== versionOf(prSection)) return unchanged
+
+  const wanted = extractBlock(logSection)
+  if (extractBlock(prSection) === wanted) return unchanged
+  const next = wanted ? insertBlock(prSection, wanted) : removeHighlights(prSection)
+  return { body: body.slice(0, pr.start) + next + body.slice(pr.end), changed: true }
+}
+
+function readOrExit(path, label) {
   try {
-    text = readFileSync(changelogPath, 'utf-8')
+    return readFileSync(path, 'utf-8')
   } catch (err) {
-    console.error(`Cannot read CHANGELOG.md: ${err.message}`)
+    console.error(`Cannot read ${label}: ${err.message}`)
     process.exit(1)
   }
-  const next = await applyToChangelog(text, process.env.DEEPSEEK_API_KEY)
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const changelogPath = resolve(process.cwd(), 'CHANGELOG.md')
+  const text = readOrExit(changelogPath, 'CHANGELOG.md')
+
+  if (argv[0] === '--check') {
+    const { status, message } = checkChangelog(text)
+    if (status === 'review' || status === 'draft') {
+      console.log(`::error title=Highlights need review::${message}`)
+      process.exit(1)
+    }
+    console.log(status === 'missing' ? `::notice title=Release highlights::${message}` : message)
+    return
+  }
+
+  if (argv[0] === '--sync-pr-body') {
+    if (!argv[1]) {
+      console.error('Usage: release-highlights.mjs --sync-pr-body <body-file>')
+      process.exit(2)
+    }
+    const bodyPath = resolve(process.cwd(), argv[1])
+    const { body, changed } = syncPrBody(readOrExit(bodyPath, 'the PR body file'), text)
+    if (changed) writeFileSync(bodyPath, body, 'utf-8')
+    console.log(changed ? 'changed' : 'unchanged')
+    return
+  }
+
+  const previousPath = process.env.HIGHLIGHTS_PREVIOUS_CHANGELOG
+  const previousText = previousPath ? readOrExit(resolve(process.cwd(), previousPath), 'the previous changelog') : null
+  const next = await applyToChangelog(text, process.env.DEEPSEEK_API_KEY, fetch, RETRY_DELAY_MS, previousText)
   if (next !== text) writeFileSync(changelogPath, next, 'utf-8')
 }
 

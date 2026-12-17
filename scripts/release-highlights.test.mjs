@@ -15,16 +15,22 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  UNREVIEWED_MARKER,
+  addMarkerLine,
   applyToChangelog,
+  checkChangelog,
   cleanBullet,
   collectChanges,
+  extractBlock,
   hashChanges,
   generateHighlights,
   insertHighlights,
   readBlockText,
+  readMarkers,
   readStoredHash,
   removeHighlights,
   sanitizeHighlights,
+  syncPrBody,
 } from './release-highlights.mjs'
 
 const PREAMBLE = '# Changelog\n\nAll notable changes are documented here.\n\n'
@@ -136,28 +142,33 @@ describe('applyToChangelog', () => {
     assert.equal(second, first)
   })
 
-  it('regenerates when the change list moved', async () => {
+  it('keeps an existing block and reports it when the change list moved, without calling the model', async () => {
     const first = await applyToChangelog(CHANGELOG, 'key', okFetch('Old overview.'), 0)
     const grown = first.replace('### Fixed', '### Fixed\n\n* another fix ([#12](https://x/issues/12))')
-    const second = await applyToChangelog(grown, 'key', okFetch('New overview.'), 0)
-    assert.ok(second.includes('New overview.'))
-    assert.ok(!second.includes('Old overview.'))
+    const calls = []
+    const lines = []
+    const original = console.log
+    console.log = (line) => lines.push(String(line))
+    let second
+    try {
+      second = await applyToChangelog(grown, 'key', okFetch('New overview.', calls), 0)
+    } finally {
+      console.log = original
+    }
+    assert.equal(calls.length, 0)
+    assert.equal(second, grown)
+    assert.ok(lines.some((l) => l.startsWith('::warning') && l.includes('change list moved')))
   })
 
-  it('drops a stale block and warns when no key is available', async () => {
-    const withBlock = insertHighlights(CHANGELOG, 'ffffffffffffffff', 'Stale.')
-    const out = await applyToChangelog(withBlock, undefined)
-    assert.ok(!out.includes('### Highlights'))
-    assert.equal(out, CHANGELOG)
+  it('strips a hollow block (heading and hash, no text) when nothing can be generated', async () => {
+    const hollow = insertHighlights(CHANGELOG, 'ffffffffffffffff', '')
+    assert.equal(await applyToChangelog(hollow, undefined), CHANGELOG)
   })
 
-  it('fails soft on an API error and on an unusable answer, removing a stale block', async () => {
-    const stale = insertHighlights(CHANGELOG, 'ffffffffffffffff', 'Stale.')
+  it('fails soft on an API error and on an unusable answer', async () => {
     const failing = async () => ({ ok: false, status: 503, json: async () => ({}) })
     assert.equal(await applyToChangelog(CHANGELOG, 'key', failing, 0), CHANGELOG)
-    assert.equal(await applyToChangelog(stale, 'key', failing, 0), CHANGELOG)
     assert.equal(await applyToChangelog(CHANGELOG, 'key', okFetch(''), 0), CHANGELOG)
-    assert.equal(await applyToChangelog(stale, 'key', okFetch(''), 0), CHANGELOG)
   })
 
   it('rejects a cut-off answer (finish_reason length) instead of publishing it', async () => {
@@ -209,6 +220,23 @@ describe('applyToChangelog', () => {
     const calls = []
     assert.equal(await applyToChangelog(empty, 'key', okFetch('x', calls), 0), empty)
     assert.equal(calls.length, 0)
+  })
+})
+
+describe('addMarkerLine', () => {
+  it('puts the line under the hash line and keeps the rest byte for byte', () => {
+    const block = '### Highlights\n\n<!-- highlights-hash: 0123456789abcdef -->\n\nOne.\n\n\nTwo.'
+    assert.equal(
+      addMarkerLine(block, '<!-- x -->'),
+      '### Highlights\n\n<!-- highlights-hash: 0123456789abcdef -->\n<!-- x -->\n\nOne.\n\n\nTwo.',
+    )
+  })
+
+  it('keeps CRLF line endings and falls back to the heading when there is no hash line', () => {
+    assert.equal(
+      addMarkerLine('### Highlights\r\n\r\nOne.', '<!-- x -->'),
+      '### Highlights\r\n<!-- x -->\r\n\r\nOne.',
+    )
   })
 })
 
@@ -283,10 +311,23 @@ describe('block boundaries', () => {
 
 describe('block layout contract', () => {
   it('writes exactly the layout the app and the website extractors read', () => {
-    const out = insertHighlights(SECTION, '0123456789abcdef', 'One.\n\nTwo.')
+    const out = insertHighlights(SECTION, '0123456789abcdef', 'One.\n\nTwo.', { reviewed: true })
     assert.ok(
       out.includes('### Highlights\n\n<!-- highlights-hash: 0123456789abcdef -->\n\nOne.\n\nTwo.\n\n### Added'),
     )
+  })
+
+  it('marks a model draft as unreviewed on the line under the hash, and the marker is not text', () => {
+    const out = insertHighlights(SECTION, '0123456789abcdef', 'One.')
+    assert.ok(
+      out.includes(
+        '### Highlights\n\n<!-- highlights-hash: 0123456789abcdef -->\n<!-- highlights-reviewed: no -->\n\nOne.\n\n### Added',
+      ),
+    )
+    assert.equal(readBlockText(out), 'One.')
+    assert.deepEqual(readMarkers(out), { unreviewed: true, carriedFrom: null })
+    assert.equal(readStoredHash(out), '0123456789abcdef')
+    assert.equal(removeHighlights(out), SECTION)
   })
 
   it('ignores credit suffixes and the Thanks section when building the change list', () => {
@@ -396,6 +437,200 @@ describe('sanitizeHighlights against hostile output', () => {
   })
 })
 
+const FIXTURES = fileURLToPath(new URL('./fixtures/release-highlights/', import.meta.url))
+const fixture = (name) => readFileSync(join(FIXTURES, name), 'utf-8')
+
+// The 0.99.0 release branch: `previous` is the tip before main moved (generated
+// entries plus the reviewed block), `rewritten` is what release-please left
+// after the force rewrite (same entries, no block), and the two bodies are the
+// Release PR body with and without the block.
+describe('release branch rewrite', () => {
+  const previous = fixture('previous-branch-changelog.md')
+  const rewritten = fixture('rewritten-branch-changelog.md')
+  const approvedBody = fixture('approved-pr-body.md')
+  const rewrittenBody = fixture('rewritten-pr-body.md')
+  const noModel = async () => {
+    throw new Error('the model must not be called')
+  }
+
+  async function captureLog(fn) {
+    const lines = []
+    const original = console.log
+    console.log = (line) => lines.push(String(line))
+    try {
+      return { value: await fn(), lines }
+    } finally {
+      console.log = original
+    }
+  }
+
+  it('fixtures: the reviewed block matches the change list and the rewrite dropped it', () => {
+    assert.equal(checkChangelog(previous).status, 'ok')
+    assert.equal(checkChangelog(rewritten).status, 'missing')
+    assert.equal(extractBlock(rewritten), null)
+  })
+
+  it('puts the reviewed block back byte for byte when the change list is unchanged', async () => {
+    const { value, lines } = await captureLog(() => applyToChangelog(rewritten, 'key', noModel, 0, previous))
+    assert.equal(value, previous)
+    assert.equal(extractBlock(value), extractBlock(previous))
+    assert.ok(!lines.some((l) => l.startsWith('::warning')))
+    assert.equal(checkChangelog(value).status, 'ok')
+  })
+
+  it('keeps hand-edited layout exactly, including extra blank lines inside the block', async () => {
+    const edited = previous.replace('\n\nStack and project handling', '\n\n\n\nStack and project handling')
+    assert.notEqual(edited, previous)
+    const out = await applyToChangelog(rewritten, undefined, noModel, 0, edited)
+    assert.equal(extractBlock(out), extractBlock(edited))
+    assert.ok(out.includes('\n\n\n\nStack and project handling'))
+  })
+
+  it('keeps the text and flags it when the change list moved, without calling the model', async () => {
+    const moved = rewritten.replace('### Added', '### Fixed\n\n* a late fix ([#9999](https://github.com/Studio-Saelix/sencho/issues/9999))\n\n### Added')
+    const { value, lines } = await captureLog(() => applyToChangelog(moved, 'key', noModel, 0, previous))
+    assert.equal(extractBlock(value), extractBlock(previous))
+    assert.ok(lines.some((l) => l.startsWith('::warning') && l.includes('change list moved')))
+    const check = checkChangelog(value)
+    assert.equal(check.status, 'review')
+    assert.match(check.message, /highlights-hash: [0-9a-f]{16} -->/)
+  })
+
+  it('stays flagged across further rewrites until the hash line is updated', async () => {
+    const moved = rewritten.replace('### Added', '### Fixed\n\n* a late fix ([#9999](https://github.com/Studio-Saelix/sencho/issues/9999))\n\n### Added')
+    const once = await applyToChangelog(moved, undefined, noModel, 0, previous)
+    const again = await applyToChangelog(moved, undefined, noModel, 0, once)
+    assert.equal(again, once)
+    assert.equal(checkChangelog(again).status, 'review')
+
+    const fresh = checkChangelog(again).message.match(/<!-- highlights-hash: [0-9a-f]{16} -->/)[0]
+    const approved = again.replace(/<!-- highlights-hash: [0-9a-f]{16} -->/, fresh)
+    assert.equal(checkChangelog(approved).status, 'ok')
+    assert.equal(await applyToChangelog(approved, 'key', noModel, 0, once), approved)
+  })
+
+  it('a block already on the branch wins over the saved one', async () => {
+    const other = insertHighlights(rewritten, readStoredHash(previous), 'A newer hand edit.')
+    const out = await applyToChangelog(other, 'key', noModel, 0, previous)
+    assert.equal(out, other)
+  })
+
+  it('generates a draft only when neither the branch nor the saved text has a block', async () => {
+    const calls = []
+    const out = await applyToChangelog(rewritten, 'key', okFetch('A draft.', calls), 0, rewritten)
+    assert.equal(calls.length, 1)
+    assert.ok(out.includes('A draft.'))
+    assert.ok(out.includes(UNREVIEWED_MARKER))
+  })
+
+  it('a draft written because the saved copy was lost does not pass the check, with or without a saved file', async () => {
+    for (const saved of [null, rewritten]) {
+      const out = await applyToChangelog(rewritten, 'key', okFetch('A draft.'), 0, saved)
+      const check = checkChangelog(out)
+      assert.equal(check.status, 'draft')
+      assert.match(check.message, /unreviewed draft/)
+      assert.ok(check.message.includes(UNREVIEWED_MARKER))
+      assert.equal(readStoredHash(out), readStoredHash(previous), 'the hash alone cannot tell it from reviewed text')
+    }
+  })
+
+  it('stays flagged across reruns and a carry-over until a maintainer deletes the marker', async () => {
+    const draft = await applyToChangelog(rewritten, 'key', okFetch('A draft.'), 0)
+    assert.equal(await applyToChangelog(draft, 'key', noModel, 0), draft)
+    const carried = await applyToChangelog(rewritten, 'key', noModel, 0, draft)
+    assert.equal(carried, draft)
+    assert.equal(checkChangelog(carried).status, 'draft')
+    const reviewed = carried.replace(`${UNREVIEWED_MARKER}\n`, '')
+    assert.equal(checkChangelog(reviewed).status, 'ok')
+  })
+
+  it('reports a draft and a moved change list together', async () => {
+    const draft = await applyToChangelog(rewritten, 'key', okFetch('A draft.'), 0)
+    const moved = draft.replace('### Added', '### Fixed\n\n* a late fix\n\n### Added')
+    const check = checkChangelog(moved)
+    assert.equal(check.status, 'draft')
+    assert.match(check.message, /unreviewed draft/)
+    assert.match(check.message, /change list moved/)
+  })
+
+  describe('version change', () => {
+    const bumped = (text) => text.replace('## [0.99.0]', '## [0.100.0]')
+    const movedList = (text) => text.replace('### Added', '### Fixed\n\n* a late fix\n\n### Added')
+
+    it('says the version change is why the check fired when an old block meets a new version and list', async () => {
+      const prior = previous.replace('## [0.99.0]', '## [0.99.1]')
+      const next = movedList(bumped(rewritten))
+      const out = await applyToChangelog(next, undefined, noModel, 0, prior)
+      assert.deepEqual(readMarkers(out), { unreviewed: false, carriedFrom: '0.99.1' })
+      assert.equal(readBlockText(out), readBlockText(previous))
+      const check = checkChangelog(out)
+      assert.equal(check.status, 'review')
+      assert.match(check.message, /release version changed from 0\.99\.1 to 0\.100\.0/)
+      assert.match(check.message, /highlights-hash: [0-9a-f]{16} -->/)
+    })
+
+    it('keeps the first recorded version on later rewrites', async () => {
+      const prior = previous.replace('## [0.99.0]', '## [0.99.1]')
+      const once = await applyToChangelog(movedList(bumped(rewritten)), undefined, noModel, 0, prior)
+      const later = bumped(rewritten).replace('## [0.100.0]', '## [0.101.0]')
+      const twice = await applyToChangelog(movedList(later), undefined, noModel, 0, once)
+      assert.equal(readMarkers(twice).carriedFrom, '0.99.1')
+    })
+
+    it('adds nothing when the version is the same or the change list did not move', async () => {
+      const sameVersion = await applyToChangelog(movedList(rewritten), undefined, noModel, 0, previous)
+      assert.equal(readMarkers(sameVersion).carriedFrom, null)
+      assert.match(checkChangelog(sameVersion).message, /^The change list moved/)
+
+      const prior = previous.replace('## [0.99.0]', '## [0.99.1]')
+      const sameList = await applyToChangelog(bumped(rewritten), undefined, noModel, 0, prior)
+      assert.equal(extractBlock(sameList), extractBlock(previous))
+      assert.equal(checkChangelog(sameList).status, 'ok')
+    })
+  })
+
+  it('ignores a saved changelog with no usable block and falls back to the usual flow', async () => {
+    const hollow = insertHighlights(previous, '0123456789abcdef', '')
+    assert.equal(await applyToChangelog(rewritten, undefined, noModel, 0, hollow), rewritten)
+  })
+
+  describe('Release PR body', () => {
+    it('gets the same block, byte for byte, back after a rewrite', () => {
+      const { body, changed } = syncPrBody(rewrittenBody, previous)
+      assert.equal(changed, true)
+      assert.equal(body, approvedBody)
+      assert.equal(extractBlock(body), extractBlock(previous))
+    })
+
+    it('is left alone when it already carries the block, or the versions differ', () => {
+      assert.deepEqual(syncPrBody(approvedBody, previous), { body: approvedBody, changed: false })
+      const other = previous.replace('## [0.99.0]', '## [0.100.0]')
+      assert.deepEqual(syncPrBody(rewrittenBody, other), { body: rewrittenBody, changed: false })
+    })
+
+    it('follows the changelog when the changelog has no block', () => {
+      assert.deepEqual(syncPrBody(approvedBody, rewritten), { body: rewrittenBody, changed: true })
+    })
+  })
+})
+
+describe('checkChangelog', () => {
+  it('passes with a matching hash, notes a missing block, and fails on a moved change list', () => {
+    const good = hashChanges(collectChanges(SECTION))
+    const ok = insertHighlights(CHANGELOG, good, 'Fine.', { reviewed: true })
+    assert.equal(checkChangelog(ok).status, 'ok')
+    assert.equal(checkChangelog(CHANGELOG).status, 'missing')
+    assert.equal(checkChangelog(insertHighlights(CHANGELOG, 'ffffffffffffffff', 'Old.', { reviewed: true })).status, 'review')
+    assert.equal(checkChangelog(insertHighlights(CHANGELOG, good, 'Draft.')).status, 'draft')
+    assert.equal(checkChangelog(PREAMBLE).status, 'skip')
+  })
+
+  it('treats a block with text but no hash line as needing review', () => {
+    const noHash = CHANGELOG.replace('### Added', '### Highlights\n\nHand written.\n\n### Added')
+    assert.equal(checkChangelog(noHash).status, 'review')
+  })
+})
+
 describe('command line', () => {
   const script = fileURLToPath(new URL('./release-highlights.mjs', import.meta.url))
 
@@ -421,21 +656,80 @@ describe('command line', () => {
     }
   }
 
-  it('without a key exits 0, warns, records it in the job summary, and strips a stale block', () => {
-    const stale = insertHighlights(CHANGELOG, 'ffffffffffffffff', 'Stale.')
-    const { result, written, summary } = run(stale)
+  it('without a key exits 0, warns, and records it in the job summary', () => {
+    const { result, written, summary } = run(CHANGELOG)
     assert.equal(result.status, 0)
     assert.match(result.stdout, /::warning title=Release highlights::DEEPSEEK_API_KEY is not set/)
     assert.match(summary, /DEEPSEEK_API_KEY is not set/)
     assert.equal(written, CHANGELOG)
   })
 
-  it('still exits 0 and strips the stale block when the job summary cannot be written', () => {
-    const stale = insertHighlights(CHANGELOG, 'ffffffffffffffff', 'Stale.')
-    const { result, written } = run(stale, { GITHUB_STEP_SUMMARY: tmpdir() })
+  it('still exits 0 when the job summary cannot be written', () => {
+    const { result, written } = run(CHANGELOG, { GITHUB_STEP_SUMMARY: tmpdir() })
     assert.equal(result.status, 0)
     assert.match(result.stderr, /Could not write the job summary/)
     assert.equal(written, CHANGELOG)
+  })
+
+  it('restores the reviewed block from HIGHLIGHTS_PREVIOUS_CHANGELOG and does not need a key', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'release-highlights-'))
+    try {
+      const previous = readFileSync(join(FIXTURES, 'previous-branch-changelog.md'), 'utf-8')
+      writeFileSync(join(dir, 'CHANGELOG.md'), readFileSync(join(FIXTURES, 'rewritten-branch-changelog.md'), 'utf-8'))
+      writeFileSync(join(dir, 'previous.md'), previous)
+      const result = spawnSync(process.execPath, [script], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, HIGHLIGHTS_PREVIOUS_CHANGELOG: 'previous.md' },
+        encoding: 'utf-8',
+      })
+      assert.equal(result.status, 0)
+      assert.match(result.stdout, /Kept the highlights/)
+      assert.equal(readFileSync(join(dir, 'CHANGELOG.md'), 'utf-8'), previous)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('exits nonzero when HIGHLIGHTS_PREVIOUS_CHANGELOG points at a missing file', () => {
+    const { result } = run(CHANGELOG, { HIGHLIGHTS_PREVIOUS_CHANGELOG: 'nope.md' })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Cannot read the previous changelog/)
+  })
+
+  it('--check exits 1 with an error annotation when the change list moved, 0 otherwise', () => {
+    const stale = insertHighlights(CHANGELOG, 'ffffffffffffffff', 'Old.', { reviewed: true })
+    const dir = mkdtempSync(join(tmpdir(), 'release-highlights-'))
+    try {
+      const check = (changelog) => {
+        writeFileSync(join(dir, 'CHANGELOG.md'), changelog)
+        return spawnSync(process.execPath, [script, '--check'], { cwd: dir, encoding: 'utf-8' })
+      }
+      const bad = check(stale)
+      assert.equal(bad.status, 1)
+      assert.match(bad.stdout, /::error title=Highlights need review::/)
+      assert.equal(check(CHANGELOG).status, 0)
+      const good = hashChanges(collectChanges(SECTION))
+      assert.equal(check(insertHighlights(CHANGELOG, good, 'Fine.', { reviewed: true })).status, 0)
+      const draft = check(insertHighlights(CHANGELOG, good, 'A draft.'))
+      assert.equal(draft.status, 1)
+      assert.match(draft.stdout, /::error title=Highlights need review::These Highlights are an unreviewed draft/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('--sync-pr-body rewrites the body file in place and reports whether it changed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'release-highlights-'))
+    try {
+      writeFileSync(join(dir, 'CHANGELOG.md'), readFileSync(join(FIXTURES, 'previous-branch-changelog.md'), 'utf-8'))
+      writeFileSync(join(dir, 'body.md'), readFileSync(join(FIXTURES, 'rewritten-pr-body.md'), 'utf-8'))
+      const sync = () => spawnSync(process.execPath, [script, '--sync-pr-body', 'body.md'], { cwd: dir, encoding: 'utf-8' })
+      assert.equal(sync().stdout.trim(), 'changed')
+      assert.equal(readFileSync(join(dir, 'body.md'), 'utf-8'), readFileSync(join(FIXTURES, 'approved-pr-body.md'), 'utf-8'))
+      assert.equal(sync().stdout.trim(), 'unchanged')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('exits nonzero when CHANGELOG.md cannot be read', () => {
