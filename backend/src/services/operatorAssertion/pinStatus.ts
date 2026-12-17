@@ -1,3 +1,5 @@
+import crypto from 'crypto';
+
 /**
  * Advisory pin state for one node, derived from the key ids it last reported.
  *
@@ -6,6 +8,11 @@
  * the state is to tell an operator which recovery step applies without reading
  * agent logs.
  */
+
+/** Identifies where a proxy node row points, so evidence about one target never speaks for another. */
+export function retirementTargetFingerprint(apiUrl: string | null | undefined): string {
+  return crypto.createHash('sha256').update(apiUrl ?? '').digest('hex').slice(0, 32);
+}
 
 export type OperatorPinStatus =
   | 'pinned'
@@ -63,8 +70,14 @@ export function deriveOperatorPinState(input: DeriveOperatorPinStateInput): Oper
  *   trusted; it learns the retirement on its next authenticated connect.
  * - `cannot_enforce`: the node cannot enforce retirement and still holds the
  *   key, or may: a Pilot agent that predates retirement reports every pin as
- *   trusted, and a proxy node has no channel that delivers a retirement.
- * - `unknown`: the node has not reported a key set, so nothing is known.
+ *   trusted, and a proxy node that does not advertise retirement delivery has
+ *   no channel that delivers one. Upgrading the node is the way out.
+ * - `unknown`: nothing is known: a Pilot agent that has not reported a key
+ *   set, or a proxy node the hub has never reached.
+ *
+ * A proxy node is `enforced` only when it answered the hub's signed
+ * retirement notice. One that advertises delivery and has not answered (offline,
+ * a failed push, not yet attempted) is `pending`.
  *
  * Only `enforced` is a pass. `unknown` and `cannot_enforce` are never shown as
  * one, and the value is display and gating evidence only: it never decides
@@ -77,6 +90,8 @@ export interface RetirementNodeView {
   name: string;
   type: 'local' | 'remote';
   mode: 'proxy' | 'pilot_agent';
+  operator_installation_id?: string | null;
+  api_url?: string | null;
   operator_reported_key_ids?: string | null;
   operator_reported_retired_key_ids?: string | null;
 }
@@ -85,16 +100,61 @@ function splitKeyIds(value: string): string[] {
   return value.split(',').map((kid) => kid.trim()).filter(Boolean);
 }
 
+/** One proxy node's answer to a signed retirement notice, as the hub stored it. */
+export interface RetirementAckView {
+  nodeId: number;
+  kid: string;
+  /** Null while the node has not given an answer that proves it refuses the key. */
+  ackedAt: number | null;
+  /** The installation identity bound when the answer was taken. */
+  installationId: string | null;
+  /** Fingerprint of the node's URL when the answer was taken. */
+  target: string;
+}
+
+/** What the hub has learned from delivering retirements to proxy nodes. */
+export interface RetirementDeliveryEvidence {
+  /** Proxy node id to whether it last advertised retirement delivery. Absent: never reached. */
+  capable: ReadonlyMap<number, { capable: boolean; target: string }>;
+  acks: readonly RetirementAckView[];
+}
+
+export const NO_DELIVERY_EVIDENCE: RetirementDeliveryEvidence = { capable: new Map(), acks: [] };
+
+function deriveProxyRetirementState(
+  node: RetirementNodeView,
+  kid: string,
+  delivery: RetirementDeliveryEvidence,
+): RetirementState {
+  const target = retirementTargetFingerprint(node.api_url);
+  const ack = delivery.acks.find((entry) => entry.nodeId === node.id && entry.kid === kid);
+  // An answer taken under another installation identity says nothing about the
+  // node that is bound now (a restored or replaced node), so it is not a pass.
+  if (ack && ack.ackedAt !== null && ack.installationId === (node.operator_installation_id ?? null)
+    && ack.target === target) {
+    return 'enforced';
+  }
+  const seen = delivery.capable.get(node.id);
+  // A capability answer about another target says nothing about this one.
+  if (seen === undefined || seen.target !== target) return 'unknown';
+  return seen.capable ? 'pending' : 'cannot_enforce';
+}
+
 /**
  * Derive one node's state for one retired key from what the node reported on
  * its last authenticated tunnel connect. Returns null for the local node: it
  * is the hub itself and takes no operator assertion from a hub key.
  */
-export function deriveRetirementState(node: RetirementNodeView, kid: string): RetirementState | null {
+export function deriveRetirementState(
+  node: RetirementNodeView,
+  kid: string,
+  delivery: RetirementDeliveryEvidence = NO_DELIVERY_EVIDENCE,
+): RetirementState | null {
   if (node.type === 'local') return null;
-  // A proxy node never connects a tunnel, so it reports nothing and nothing
-  // delivers a retirement to it. It is never shown as passed.
-  if (node.mode !== 'pilot_agent') return 'cannot_enforce';
+  // A proxy node never connects a tunnel, so it reports no key set. What the
+  // hub knows comes from its own delivery: the node's answer to a signed
+  // notice, and whether the node advertises that route at all.
+  if (node.mode !== 'pilot_agent') return deriveProxyRetirementState(node, kid, delivery);
   const trusted = node.operator_reported_key_ids;
   if (trusted === null || trusted === undefined) return 'unknown';
   const holdsKey = splitKeyIds(trusted).includes(kid);
@@ -123,10 +183,11 @@ export interface NodeRetirementEntry {
 export function retirementStatesForKey(
   nodes: readonly RetirementNodeView[],
   kid: string,
+  delivery: RetirementDeliveryEvidence = NO_DELIVERY_EVIDENCE,
 ): NodeRetirementEntry[] {
   const entries: NodeRetirementEntry[] = [];
   for (const node of nodes) {
-    const state = deriveRetirementState(node, kid);
+    const state = deriveRetirementState(node, kid, delivery);
     if (state !== null) entries.push({ nodeId: node.id, name: node.name, state });
   }
   return entries;

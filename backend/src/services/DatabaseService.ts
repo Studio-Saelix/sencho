@@ -639,6 +639,20 @@ export interface Node {
     cordoned_reason: string | null;
 }
 
+export interface OperatorKeyRetirementAckRow {
+    node_id: number;
+    kid: string;
+    /** The node's last answer, or `failed` when it could not be reached or refused. */
+    result: string;
+    attempted_at: number;
+    /** Set only when the node answered with a result that proves the key is not accepted. */
+    acked_at: number | null;
+    /** The installation identity bound when the ack was taken; a changed identity voids it. */
+    installation_id: string | null;
+    /** Fingerprint of the node's URL when the answer was taken; a node pointed elsewhere voids it. */
+    target: string;
+}
+
 export interface PilotEnrollment {
     node_id: number;
     token_hash: string;
@@ -4250,6 +4264,28 @@ stmt.run('gitops_schema_version', '1');
     }
 
     private migrateNodeUpdateSkips(): void {
+        // Hub operator key retirement delivery to proxy nodes. Two small tables,
+        // both additive: a rollback to an older build ignores them. The ack row is
+        // evidence that a node answered; nothing here ever decides whether the
+        // hub mints or whether a node trusts a key.
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS operator_key_retirement_nodes (
+                node_id INTEGER PRIMARY KEY,
+                capable INTEGER NOT NULL,
+                probed_at INTEGER NOT NULL,
+                target TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS operator_key_retirement_acks (
+                node_id INTEGER NOT NULL,
+                kid TEXT NOT NULL,
+                result TEXT NOT NULL,
+                attempted_at INTEGER NOT NULL,
+                acked_at INTEGER,
+                installation_id TEXT,
+                target TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (node_id, kid)
+            );
+        `);
         try {
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS node_update_skips (
@@ -5725,6 +5761,44 @@ stmt.run('gitops_schema_version', '1');
             this.setRecordedHubOperatorKeyId(kid);
             this.setRecordedHubOperatorKeySet(set);
         });
+    }
+
+    /** Whether a proxy node last answered that it implements retirement delivery. Absent: never probed. */
+    public getOperatorKeyRetirementCapabilities(): Array<{ node_id: number; capable: boolean; probed_at: number; target: string }> {
+        return (this.db.prepare('SELECT node_id, capable, probed_at, target FROM operator_key_retirement_nodes').all() as Array<{
+            node_id: number; capable: number; probed_at: number; target: string;
+        }>).map((row) => ({ node_id: row.node_id, capable: row.capable === 1, probed_at: row.probed_at, target: row.target }));
+    }
+
+    public setOperatorKeyRetirementCapability(nodeId: number, capable: boolean, probedAt: number, target: string): void {
+        this.db.prepare(`
+            INSERT INTO operator_key_retirement_nodes (node_id, capable, probed_at, target) VALUES (?, ?, ?, ?)
+            ON CONFLICT(node_id) DO UPDATE SET capable = excluded.capable, probed_at = excluded.probed_at, target = excluded.target
+        `).run(nodeId, capable ? 1 : 0, probedAt, target);
+    }
+
+    public getOperatorKeyRetirementAcks(): OperatorKeyRetirementAckRow[] {
+        return this.db.prepare(
+            'SELECT node_id, kid, result, attempted_at, acked_at, installation_id, target FROM operator_key_retirement_acks',
+        ).all() as OperatorKeyRetirementAckRow[];
+    }
+
+    /**
+     * Record one delivery attempt. A row that already holds an ack is never
+     * downgraded by a later failed attempt: the earlier answer stays evidence.
+     */
+    public recordOperatorKeyRetirementAttempt(row: OperatorKeyRetirementAckRow): void {
+        this.db.prepare(`
+            INSERT INTO operator_key_retirement_acks (node_id, kid, result, attempted_at, acked_at, installation_id, target)
+            VALUES (@node_id, @kid, @result, @attempted_at, @acked_at, @installation_id, @target)
+            ON CONFLICT(node_id, kid) DO UPDATE SET
+                result = CASE WHEN @acked_at IS NULL AND operator_key_retirement_acks.acked_at IS NOT NULL
+                              THEN operator_key_retirement_acks.result ELSE @result END,
+                attempted_at = @attempted_at,
+                acked_at = COALESCE(@acked_at, operator_key_retirement_acks.acked_at),
+                installation_id = CASE WHEN @acked_at IS NULL THEN operator_key_retirement_acks.installation_id ELSE @installation_id END,
+                target = CASE WHEN @acked_at IS NULL THEN operator_key_retirement_acks.target ELSE @target END
+        `).run(row);
     }
 
     /**
@@ -7708,6 +7782,8 @@ stmt.run('gitops_schema_version', '1');
             this.deleteRoleAssignmentsByStackNode(id);
             this.db.prepare('DELETE FROM fleet_sync_status WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM node_update_skips WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM operator_key_retirement_nodes WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM operator_key_retirement_acks WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM node_sealing_keys WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM sealed_secret_deliveries WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM node_readiness WHERE node_id = ?').run(id);

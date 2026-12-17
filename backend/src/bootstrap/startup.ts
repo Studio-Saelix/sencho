@@ -28,6 +28,7 @@ import { MfaService } from '../services/MfaService';
 import { MeshService } from '../services/MeshService';
 import { BlueprintReconciler } from '../services/BlueprintReconciler';
 import { CveIntelService } from '../services/CveIntelService';
+import { RetirementDeliverySweep, deliverRetirementsToNode } from '../services/operatorAssertion/retirementDelivery';
 import { applyPilotModeCapabilityFilter } from '../services/CapabilityRegistry';
 import { PilotTunnelManager } from '../services/PilotTunnelManager';
 import { PilotMetrics } from '../services/PilotMetrics';
@@ -513,6 +514,21 @@ export async function startServer(server: Server): Promise<void> {
   });
   BlueprintReconciler.getInstance().start();
   CveIntelService.getInstance().start();
+  // Signed hub key retirements for proxy nodes: retried from stored state, so a
+  // pending delivery survives a restart. A node added or edited gets its own
+  // attempt at once instead of waiting for the next sweep.
+  RetirementDeliverySweep.getInstance().start();
+  // A node added or edited by hand is asked again whatever it answered before.
+  const pushRetirementsTo = (nodeId: number): void => {
+    deliverRetirementsToNode(nodeId, { force: true }).catch((error) => {
+      console.warn(
+        `[OperatorKeyRetirement] Delivery to node ${nodeId} failed:`,
+        error instanceof Error ? error.message : 'unknown',
+      );
+    });
+  };
+  NodeRegistry.getInstance().on('node-updated', pushRetirementsTo);
+  NodeRegistry.getInstance().on('node-added', pushRetirementsTo);
 
   // Drop the cached /api/meta entry on tunnel reconnect so the next
   // /api/nodes/:id/meta refetches fresh capabilities and version through
