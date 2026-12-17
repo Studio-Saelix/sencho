@@ -226,6 +226,10 @@ function endPresentedSessions(req: Request): void {
   const bearerToken = authorization?.startsWith('Bearer ') ? authorization.slice(7) : undefined;
   const presented = [bearerToken, req.cookies?.[COOKIE_NAME], req.cookies?.[MFA_PENDING_COOKIE_NAME]];
   for (const token of presented) {
+    // Skipping an empty value only ends nothing. A session is ended only for a
+    // token whose signature this instance verifies, so no presented value can
+    // widen what is revoked.
+    // codeql[js/user-controlled-bypass]
     if (typeof token !== 'string' || !token) continue;
     let claims: { scope?: unknown; sid?: unknown };
     try {
