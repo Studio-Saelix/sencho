@@ -50,6 +50,42 @@ The most common causes:
 
 ---
 
+## A stack action is refused because another stack shares its Compose project
+
+**Symptom:** A deploy, update, rollback, take down or delete stops with a message that begins `Sencho cannot` and says `Nothing was started or replaced` or `Nothing was stopped`. A scheduled task (**Start / Bring Up Stack**, auto-update, **Stop Stack**, **Take Stack Down** or **Restart Stack**) or a webhook records the same message as its failure. Through the API the answer is `409` with `"code": "project_claim_conflict"`. A delete that removes volumes can instead end with `500`, `"code": "volume_cleanup_failed"` and a `keptVolumes` list.
+
+**Cause:** Docker Compose acts on every container that carries the project name, whichever folder started it. Sencho refuses before it runs, because the action would also reach another stack's containers or volumes. The message names the stack you acted on, not the project, and gives the reason:
+
+- `the Compose project is claimed by more than one stack` or `belongs to another stack`: two stack folders resolve to the same project name, for example a copied folder that kept the original's `name:`, or two folders whose names differ only in case or punctuation (`Media.Stack` and `mediastack` both run as `mediastack`). This comes from the Compose files on disk, so stopping containers does not clear it.
+- `has a container started from another stack folder`, `has containers in another stack folder` or `has a container running from another folder`: a container of the project, in any state, was started from a different folder that still exists. The message names that folder. Stopping the container does not clear it.
+- `has a running container from a folder that no longer exists`: the stack that started the project was removed from disk but its container still runs, so it still owns the project and its volumes. Stopping that container clears the refusal.
+- `the stack folder "X" cannot be read` or `an unreadable stack (X) may claim the Compose project`: another folder on the node has a Compose or `.env` file Sencho cannot read, so it cannot rule out a claim. A refusal that names it is not a fault in the stack you acted on.
+- `its Compose identity could not be read`: this stack's own project name cannot be worked out, for example from a YAML error, a `name:` that resolves to an empty value (`name: ${APP}` with `APP` unset) or uses `${VAR:?}` with the variable unset, an empty `COMPOSE_PROJECT_NAME`, or an env or Compose file Sencho cannot read.
+- `the stack folder still holds a container of Compose project "X"`: this stack's containers carry a different project name than the one it renders now, for example after the project name was removed from its `.env`. Acting on the new name would leave those containers behind.
+- `has a running one-off container` (the state can also be paused, restarting or removing) or `a one-off container ... whose state could not be confirmed`: a `docker compose run` container of the project, started from another stack folder, is still active or in an unknown state. A deploy or update is also refused by a stopped one-off container from another folder, with the `started from another stack folder` message. A take down or delete is not.
+- `a volume of the Compose project was created before this stack folder`: with volume removal requested, a project volume predates the folder, so it may belong to a stack that was removed or renamed.
+
+**Check:** First get the project name. In the [Host Console](/features/host-console), run `docker compose config` in the stack's folder and read the `name:` line. That is the normalized name: lowercased, with every character other than `a-z`, `0-9`, `_` and `-` dropped and leading `_` and `-` stripped, so a folder named `Media.Stack` prints `mediastack`. Then list the containers that carry it, with the folder each was started from:
+
+```bash
+docker ps -a --filter "label=com.docker.compose.project=<project>" \
+  --format '{{.Names}}\t{{.State}}\t{{.Label "com.docker.compose.project.working_dir"}}'
+```
+
+Use the normalized name in the filter. A raw folder name or stack name with capitals or punctuation matches nothing.
+
+`docker compose ls --all` lists every project name with the Compose files its containers were started from; a project whose files sit in two stack folders is the shared one. To see which source supplied a stack's name, check in this order: `COMPOSE_PROJECT_NAME` in the Sencho container's environment or the stack's `.env`, then the top-level `name:` of its Compose files (the last file that sets it wins, so a `name:` in `compose.override.yaml` replaces the one in `compose.yaml`), then the folder name. A stack deployed from a Git source with several Compose files always runs under its stack folder name.
+
+**Fix:** The refusal changed nothing, so retry after the cause is gone.
+
+- For a shared name, give the stack that has no containers yet (usually the copy) its own: change the value that supplies the name, which is `COMPOSE_PROJECT_NAME` in its `.env` when one is set and `name:` in its Compose file otherwise, then deploy it. Renaming a stack that is already deployed leaves its containers under the old name, and a later take down or delete of it is refused until you remove them (the `the stack folder still holds a container` reason above). Alternatively, stop the stack that should not be running.
+- For a container from a removed folder or an active one-off container, stop or remove that container once you have confirmed it is not in use. For a container started from another folder that still exists, stopping it is not enough: remove it, or give one side its own project name instead. A leftover stopped one-off container only blocks a deploy or update, so remove it to clear that.
+- For an unreadable folder, open the stack the message names and fix its Compose file, `.env` or file permissions. See the **"Permission denied" when editing or deleting a stack** entry on this page. While any stack on the node is unreadable, every take down or delete that removes volumes is refused, whichever stack it names.
+- For a volume that predates the stack folder, take the stack down or delete it without the volume option. A filesystem that does not record when a folder was created reports the time of its last change instead, so any change in the folder can make the stack's own volumes look older than it; a folder recreated after its volumes, such as one restored from a backup, can do the same on any filesystem. Before you remove such a volume with `docker volume rm`, confirm it is not this stack's own data: `docker ps -a --filter volume=<volume>` lists the containers that mount it, and the volume names in the stack's Compose file show whether the stack declares it. If it is leftover data, browse it first in [Resources](/features/resources#volumes) (read only) and then remove it yourself.
+- After `volume_cleanup_failed` the containers are already down and the stack's files are kept on purpose, so the leftover volumes stay attributable to it. Fix the cause in the message, then delete the stack again. `keptVolumes` names the volumes that stayed; volumes that a container still uses, Sencho's own volumes, recovery repository volumes and volumes that hold delivered secrets are skipped and not listed. See [Shared Compose project names](/features/stack-management#shared-compose-project-names).
+
+---
+
 ## The 1:1 path rule - volumes resolve to wrong paths
 
 **Symptom:** Stacks deploy but relative volume paths (e.g. `./config:/config`) point to the wrong location inside the container, or `docker compose` exits with a path error.
