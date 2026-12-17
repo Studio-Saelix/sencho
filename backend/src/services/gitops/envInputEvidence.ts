@@ -25,18 +25,21 @@ export function envInputsDelivered(
   return targetDigest === generationDigest;
 }
 
-/**
- * A file an earlier apply delivered that the last apply left in place because
- * it was edited on the node. `readByCompose` is whether the deployed compose
- * still reads it: the stack-root `.env`, or a file an `env_file` names.
- */
+/** Why a delivered file was left in place instead of removed. */
 export const KEPT_ENV_REASONS = ['modified', 'not_regular', 'invalid_path'] as const;
 export type KeptEnvReason = (typeof KEPT_ENV_REASONS)[number];
 
+/** Narrows a value read back from JSON to a known kept reason. */
 export function isKeptEnvReason(value: unknown): value is KeptEnvReason {
   return typeof value === 'string' && (KEPT_ENV_REASONS as readonly string[]).includes(value);
 }
 
+/**
+ * A file an earlier apply delivered that the last apply left in place: edited
+ * on the node, no longer a regular file, or at a path that no longer resolves
+ * inside the stack. `readByCompose` is whether the deployed compose still reads
+ * it: the stack-root `.env`, or a file an `env_file` names.
+ */
 export interface KeptEnvFile {
   path: string;
   reason: KeptEnvReason;
@@ -64,5 +67,5 @@ export function parseKeptEnvFiles(raw: string | null | undefined): KeptEnvFile[]
 
 /** The operator-facing sentence for a kept file Compose still reads. Values never appear. */
 export function keptEnvFileMessage(path: string): string {
-  return `"${path}" was edited on this node after a rollout delivered it, so the rollout left it in place and Compose still reads it. Delete it on the node, or put it back in Git.`;
+  return `"${path}" was edited on this node after a rollout delivered it, so the rollout left it in place and Compose still reads it. Delete it on the node, or put it back in Git; the next rollout then clears this.`;
 }

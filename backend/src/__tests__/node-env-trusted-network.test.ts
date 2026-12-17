@@ -141,6 +141,20 @@ describe('trusted network mark', () => {
     expect(db.getNode(remoded)?.env_trusted_network).toBe(false);
   });
 
+  it('records in the audit log that a node edit cleared the mark', async () => {
+    const nodeId = remoteNode();
+    DatabaseService.getInstance().setNodeEnvTrustedNetwork(nodeId, true);
+
+    const res = await request(app).put(`/api/nodes/${nodeId}`).set('Cookie', adminCookie)
+      .send({ api_url: 'https://moved-node.example.com:1852' });
+
+    expect(res.status).toBe(200);
+    expect(DatabaseService.getInstance().getNode(nodeId)?.env_trusted_network).toBe(false);
+    const entry = DatabaseService.getInstance().getAuditLogs({ limit: 50 }).entries
+      .find((row) => row.summary.includes('trusted network mark was cleared'));
+    expect(entry?.summary).toContain(`lan-node-${counter}`);
+  });
+
   it('is the only thing besides a confidential hop the policy accepts', () => {
     expect(policy.plaintextEnvTransport({ confidential: true, trustedNetwork: false })).toBe('confidential');
     expect(policy.plaintextEnvTransport({ confidential: false, trustedNetwork: true })).toBe('trusted_network');

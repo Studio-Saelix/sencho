@@ -2204,6 +2204,7 @@ describe('a rollout is not deployed until its environment files are', () => {
     const kept = projection.limitations.find((item) => item.code === 'env_file_kept');
     expect(kept?.message).toMatch(/"\.env"/);
     expect(kept?.message).toMatch(/delete it on the node, or put it back in Git/i);
+    expect(kept?.message).toMatch(/next rollout/i);
     expect(kept?.evidence).toEqual({ nodeId: fixture.nodeId, path: '.env' });
   });
 
@@ -2474,6 +2475,33 @@ describe('withdrawing authorizations whose environment files were never delivere
     expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBeNull();
   });
 
+  it('logs and goes on to the next application when the withdrawal itself fails', async () => {
+    const failing = seedAuthorizedReadyApp();
+    authorize(failing.applicationId);
+    ackWithoutEvidence(failing.applicationId, failing.nodeId);
+    const { GitOpsTransitions } = await import('../services/gitops/transitions');
+    vi.spyOn(GitOpsTransitions.getInstance(), 'invalidateAuthorizationOnPreflightDrift').mockImplementation(() => {
+      throw new Error('database is locked');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    await expect(withdrawUndeliveredEnvInputAuthorizations()).resolves.toBeGreaterThanOrEqual(0);
+    expect(logged.mock.calls.some((call) => String(call[0]).includes('Could not withdraw the authorization'))).toBe(true);
+  });
+
+  it('keeps the authorization when it cannot read the generation but no target applied it yet', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    authorize(fixture.applicationId);
+    const before = GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref;
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    await withdrawUndeliveredEnvInputAuthorizations();
+
+    expect(before).toBeTruthy();
+    expect(GitOpsStore.getInstance().getApplication(fixture.applicationId)!.rollout_authorization_ref).toBe(before);
+  });
+
   it('leaves an application with no environment files authorized', async () => {
     const fixture = seedAuthorizedReadyApp();
     await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
@@ -2490,6 +2518,24 @@ describe('withdrawing authorizations whose environment files were never delivere
 });
 
 describe('Git-managed preview of what the rollout delivers', () => {
+  it('says when there are more undelivered files than it lists, and lists the same ones every time', async () => {
+    const fixture = seedAuthorizedReadyApp();
+    await writeAppliedCompose(fixture.applicationId, fixture.generationId, 'services:\n  web:\n    image: alpine:3.20\n');
+    for (let i = 0; i < 205; i += 1) {
+      await writeAppliedFile(fixture.applicationId, fixture.generationId, `conf/f${String(i).padStart(3, '0')}.yml`, 'a: 1\n');
+    }
+    const { buildBlueprintPreview } = await import('../services/blueprintPreviewProjection');
+
+    const first = (await buildBlueprintPreview(fixture.blueprintId))?.warnings.map((item) => item.message) ?? [];
+    const second = (await buildBlueprintPreview(fixture.blueprintId))?.warnings.map((item) => item.message) ?? [];
+
+    const nodeName = DatabaseService.getInstance().getNode(fixture.nodeId)!.name;
+    expect(first.filter((m) => m.includes('is not delivered by the rollout'))).toHaveLength(200);
+    expect(first).toContain(`${nodeName}: more files than listed here are not delivered by the rollout; each must exist on the node`);
+    expect(first.some((m) => m.includes('conf/f000.yml'))).toBe(true);
+    expect(second).toEqual(first);
+  });
+
   it('drops the env_file warning for a delivered file and names each file the rollout does not deliver, per node', async () => {
     const fixture = seedAuthorizedReadyApp();
     await writeAppliedCompose(fixture.applicationId, fixture.generationId,

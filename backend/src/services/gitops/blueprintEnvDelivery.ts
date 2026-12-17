@@ -59,9 +59,10 @@ export class BlueprintKeyActionError extends Error {
 }
 
 /**
- * The nodes this Blueprint runs on now, and the nodes it has left. A withdrawal
- * deletes the deployment row, so the nodes it left come from the GitOps target
- * rows of its live application, which a withdrawal keeps as tombstones.
+ * The nodes this Blueprint runs on now, and the nodes it has left. Leaving is
+ * read from withdrawn deployment rows and, because a withdrawal can delete the
+ * row, from the target rows of every application the Blueprint has had, live,
+ * detached or deleted, which keep a node as a tombstone.
  */
 function blueprintNodeSets(blueprint: Blueprint, allNodes: Node[]): { placedIds: Set<number>; leftIds: Set<number> } {
   const db = DatabaseService.getInstance();
@@ -69,9 +70,11 @@ function blueprintNodeSets(blueprint: Blueprint, allNodes: Node[]): { placedIds:
   for (const dep of db.listDeployments(blueprint.id)) if (dep.status !== 'withdrawn') placedIds.add(dep.node_id);
   const leftIds = new Set<number>();
   for (const dep of db.listDeployments(blueprint.id)) if (dep.status === 'withdrawn') leftIds.add(dep.node_id);
-  const app = GitOpsStore.getInstance().getLiveBlueprintApplication(blueprint.id);
-  for (const target of app ? GitOpsStore.getInstance().listTargets(app.id) : []) {
-    if (!placedIds.has(target.node_id)) leftIds.add(target.node_id);
+  const store = GitOpsStore.getInstance();
+  for (const appId of store.listApplicationIdsForBlueprint(blueprint.id)) {
+    for (const target of store.listTargets(appId)) {
+      if (!placedIds.has(target.node_id)) leftIds.add(target.node_id);
+    }
   }
   return { placedIds, leftIds };
 }
@@ -149,6 +152,11 @@ export async function describeBlueprintEnvDelivery(
   const db = DatabaseService.getInstance();
   const blueprint = db.getBlueprint(blueprintId);
   if (!blueprint) return null;
+  // Keys for a Blueprint come only from its Git-managed life, which always has
+  // an application: without one there is nothing to show and no node to ask.
+  if (GitOpsStore.getInstance().listApplicationIdsForBlueprint(blueprintId).length === 0) {
+    return { nodes: [], encryptedFiles: [] };
+  }
   const allNodes = db.getNodes();
   const { placedIds, leftIds } = blueprintNodeSets(blueprint, allNodes);
 

@@ -6,7 +6,7 @@
  * defaults. These tests pin what the delivery bundle reads from the applied
  * generation and the path and size rules both sides of the hop share.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'crypto';
 import { promises as fsPromises } from 'fs';
 import path from 'path';
@@ -337,5 +337,35 @@ describe('parseEnvInputsBody', () => {
       files: [file({ contentBase64: Buffer.from(big).toString('base64'), sha256: sha256(big) })],
     });
     expect(parsed.ok).toBe(false);
+  });
+});
+
+describe('writing delivered environment files', () => {
+  it('surfaces the write failure, not the undo failure, when putting files back also fails', async () => {
+    const disk = new Map<string, Buffer>([['.env', Buffer.from('A=1\n')]]);
+    const writeFailure = new Error('disk full');
+    const fakeFs = {
+      readRegularStackFile: async (_stack: string, rel: string) => disk.get(rel) ?? null,
+      writeStackFile: async (_stack: string, rel: string, content: string | Buffer) => {
+        if (rel === 'second.env') throw writeFailure;
+        if (disk.has('.env') && rel === '.env' && Buffer.from(content).toString() === 'A=1\n') throw new Error('undo cannot write');
+        disk.set(rel, Buffer.from(content));
+      },
+      removeRegularStackFile: async () => undefined,
+      removeDeliveredStackFile: async () => 'absent' as const,
+    };
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const file = (rel: string, content: string) => ({
+      path: rel, encryption: 'none' as const, content: Buffer.from(content), sha256: sha256(content),
+    });
+
+    await expect(envInputs.writeDeliveredEnvInputs(
+      fakeFs as never,
+      'stack',
+      [file('.env', 'A=2\n'), file('second.env', 'B=1\n')],
+      null,
+    )).rejects.toBe(writeFailure);
+    expect(logged.mock.calls.some((call) => String(call[0]).includes('Could not put back environment files'))).toBe(true);
+    logged.mockRestore();
   });
 });

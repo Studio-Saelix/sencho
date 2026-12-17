@@ -150,6 +150,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
         && (can ? can('stack:deploy', 'stack', blueprint.name, nodeId) : canEdit);
     const canWithdrawFromNode = (nodeId: number) => !!blueprint
         && (can ? can('stack:delete', 'stack', blueprint.name, nodeId) : canEdit);
+    const canReadEnvDelivery = can ? can('node:read') : true;
     const canEditKeysOnNode = (nodeId: number) => !!blueprint
         && (can ? can('stack:edit', 'stack', blueprint.name, nodeId) : canEdit);
 
@@ -549,7 +550,10 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                             />
                         </SheetSection>
 
-                        {gitManaged && (
+                        {/* Shown whatever the content origin: keys a Git-managed
+                            past left on a node stay listed after a detach. The
+                            section hides itself when there is nothing to show. */}
+                        {canReadEnvDelivery && (
                             <BlueprintEnvironmentSection
                                 blueprintId={blueprint.id}
                                 canEditOnNode={canEditKeysOnNode}
@@ -578,7 +582,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                         onOpenChange={(o) => { if (!o) { setEvictTarget(null); setRemoveKeysOnWithdraw(false); } }}
                         blueprintName={blueprint.name}
                         nodeName={evictTarget.nodeName}
-                        keysLeftBehind={gitManaged ? keysLeftBehind(envDelivery, evictTarget.nodeId) : []}
+                        keysLeftBehind={keysLeftBehind(envDelivery, evictTarget.nodeId)}
                         removeKeys={removeKeysOnWithdraw}
                         onRemoveKeysChange={canEditKeysOnNode(evictTarget.nodeId) ? setRemoveKeysOnWithdraw : undefined}
                         isStateful={blueprint.classification === 'stateful' || blueprint.classification === 'unknown'}

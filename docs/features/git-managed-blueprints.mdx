@@ -136,7 +136,7 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
 | A file is encrypted and no key on the node opens it | Create a key on the node and add its recipient to the file (see below) |
 
-Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists each one per node as "not delivered by the rollout and must exist on the node".
+Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists them per node as "not delivered by the rollout and must exist on the node", up to 200 per node, and says so when there are more.
 
 ### Encrypted environment files
 
@@ -166,7 +166,7 @@ To add a node, repeat the steps for its recipient. To retire a node, remove its 
 
 **Import key** sends an existing age key to the node. Sencho sends it only when the node is reached over HTTPS or a Pilot tunnel that connects over HTTPS, whatever else is configured. Prefer **Create key**, which sends nothing secret.
 
-A key stays on its node when the Blueprint is withdrawn from it. The withdrawal confirmation lists the keys left behind and offers to remove them, and the Environment files section lists such keys under **Left behind** with **Remove**.
+A key stays on its node when the Blueprint is withdrawn from it. The withdrawal confirmation lists the keys left behind and offers to remove them to anyone who may manage keys on that node, and the Environment files section lists such keys under **Left behind** with **Remove**. The section stays on the Blueprint sheet after **Detach Git**, so keys from its Git-managed time can still be removed.
 
 ### Trusted network
 

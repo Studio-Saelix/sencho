@@ -4,7 +4,7 @@
  * before anything is authorized or changed. Also pins the fingerprint encoding
  * so an application with no environment files keeps its fingerprint exactly.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { DeliveryBundle, DeliveryEnvInput } from '../services/gitops/blueprintEnvInputs';
 
@@ -196,6 +196,23 @@ describe('generation-level problems name the file and the remedy', () => {
       expect(bundleProblemReason(problems)).toBe(atPreflight);
     });
   }
+});
+
+describe('the key probe', () => {
+  it('logs the status of a node that answers without a file list, and reads that as unanswered', async () => {
+    const axios = (await import('axios')).default;
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({ apiUrl: 'https://remote.example.com', apiToken: 'tok', trustedLoopback: false });
+    vi.spyOn(axios, 'post').mockResolvedValue({ status: 503, data: { error: 'busy' } });
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const probe = readiness.defaultEnvInputReadinessDeps({ id: 'app-probe', configured_source_stack_name: 'src' }).probeHeldRecipients;
+
+    const answer = await probe(remoteNodeId, { target: { hubInstanceId: 'hub-1', blueprintId: 1, stackName: 'web' }, files: [{ path: '.env', recipients: [RECIPIENT] }] });
+
+    expect(answer).toBeNull();
+    expect(warned.mock.calls.some((call) => String(call[0]).includes('answered') && call.includes(503))).toBe(true);
+    vi.restoreAllMocks();
+  });
 });
 
 describe('preflight evidence encoding', () => {

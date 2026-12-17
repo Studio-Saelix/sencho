@@ -129,6 +129,24 @@ describe('Blueprint target key routes', () => {
     expect(res.status).toBe(409);
   });
 
+  it('answers an error, and attaches no key, when the node cannot look for the stack marker', async () => {
+    const stackName = stack();
+    fs.mkdirSync(path.join(process.env.COMPOSE_DIR!, stackName), { recursive: true });
+    const realAccess = fs.promises.access.bind(fs.promises);
+    const access = vi.spyOn(fs.promises, 'access').mockImplementation(async (target, mode) => {
+      if (String(target).endsWith('.blueprint.json')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      return realAccess(target, mode);
+    });
+    try {
+      const res = await request(app).post(base(stackName)).set('Cookie', adminCookie).send({});
+      expect(res.status).toBe(500);
+    } finally {
+      access.mockRestore();
+    }
+    const listed = await request(app).get(base(stackName)).set('Cookie', adminCookie);
+    expect(listed.body.identities).toEqual([]);
+  });
+
   it('answers an error, and attaches no key, when the node cannot look for the stack', async () => {
     const stackName = stack();
     const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
@@ -166,6 +184,8 @@ describe('a private key never crosses a plain hop', () => {
     expect(blueprintKeyImportRefusal(importReq, 5, { apiUrl: 'http://127.0.0.1:4000', apiToken: '', trustedLoopback: true })).toMatch(/HTTPS/);
     expect(blueprintKeyImportRefusal({ method: 'POST', path: '/stacks/app/blueprint-target-keys' }, 5,
       { apiUrl: 'http://lan:1852', apiToken: 't', trustedLoopback: false })).toBeNull();
+    vi.spyOn(PilotTunnelManager.getInstance(), 'isTunnelConfidential').mockReturnValue(true);
+    expect(blueprintKeyImportRefusal(importReq, 5, { apiUrl: 'http://127.0.0.1:4000', apiToken: '', trustedLoopback: true })).toBeNull();
     vi.restoreAllMocks();
   });
 });

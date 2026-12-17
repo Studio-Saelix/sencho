@@ -42,7 +42,7 @@ const delivery: BlueprintEnvDelivery = {
 vi.mock('./BlueprintEnvironmentSection', () => ({
     BlueprintEnvironmentSection: ({ onLoaded }: { onLoaded: (d: BlueprintEnvDelivery) => void }) => {
         useEffect(() => { onLoaded(delivery); }, [onLoaded]);
-        return null;
+        return <div data-testid="env-section" />;
     },
 }));
 vi.mock('./EvictionDialog', () => ({
@@ -114,6 +114,19 @@ describe('BlueprintDetail withdraw and the keys left behind', () => {
         fireEvent.click(screen.getByText('confirm-withdraw'));
         await waitFor(() => expect(withdrawDeployment).toHaveBeenCalled());
         expect(removeBlueprintKey).not.toHaveBeenCalled();
+    });
+
+    it('shows the environment files after a detach, and not to someone without node read', async () => {
+        const detached = gitSummary();
+        detached.blueprint = { ...detached.blueprint, content_origin: 'inline', application_id: null };
+        vi.mocked(getBlueprint).mockResolvedValue(detached);
+        const { unmount } = render(<BlueprintDetail blueprintId={1} open onOpenChange={() => {}} onChanged={() => {}} canEdit={false} can={() => true} nodeLabels={{}} />);
+        expect(await screen.findByTestId('env-section')).toBeTruthy();
+        unmount();
+
+        renderDetail((action) => action !== 'node:read');
+        await screen.findByText('withdraw-7');
+        expect(screen.queryByTestId('env-section')).toBeNull();
     });
 
     it('names the keys but offers no removal to someone who may withdraw but not edit keys', async () => {

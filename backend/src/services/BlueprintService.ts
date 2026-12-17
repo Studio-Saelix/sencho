@@ -203,12 +203,17 @@ function diagnosticLog(message: string, fields: Record<string, string | number |
 
 export type { BlueprintMarker };
 
-/** The marker the hub sent, with the environment-file list this node records as its removal authority. */
+/**
+ * The marker the hub sent, with the environment-file list this node records as
+ * its removal authority. Only that list changes: a field a newer hub added and
+ * this node does not know is written back as it came.
+ */
 function markerWithEnvInputs(markerContent: string, envInputs: BlueprintMarker['envInputs']): string {
-    const marker = parseBlueprintMarker(markerContent);
-    if (!marker) return markerContent;
-    const { envInputs: _sent, ...rest } = marker;
-    return JSON.stringify(envInputs && envInputs.length > 0 ? { ...rest, envInputs } : rest, null, 2);
+    if (!parseBlueprintMarker(markerContent)) return markerContent;
+    const raw = JSON.parse(markerContent) as Record<string, unknown>;
+    delete raw.envInputs;
+    if (envInputs && envInputs.length > 0) raw.envInputs = envInputs;
+    return JSON.stringify(raw, null, 2);
 }
 
 export class BlueprintNameConflictError extends Error {
@@ -1880,7 +1885,9 @@ export class BlueprintService {
                         );
                     } finally {
                         // A cleanup failure must not replace the deploy's own
-                        // outcome; the startup sweep removes what is left.
+                        // outcome. What is left stays until a startup sweep
+                        // finds it older than a day, so the failure is logged
+                        // with the stack it belongs to.
                         if (overlay) {
                             try {
                                 await destroyGitOpsOverlay(overlay.binding);
@@ -1943,6 +1950,7 @@ export class BlueprintService {
                     // left running a half-applied generation. A restore that
                     // cannot complete is logged and the original failure still
                     // surfaces.
+                    let compensated = false;
                     if (recoveryId !== null) {
                         try {
                             // A data restore overwriting a compose file the
@@ -1960,6 +1968,7 @@ export class BlueprintService {
                                     ? { blueprintKeyPin: { hubInstanceId: options.targetDecrypt.hubInstanceId, blueprintId: options.targetDecrypt.blueprintId } }
                                     : undefined,
                             );
+                            compensated = recovered;
                             if (!recovered) {
                                 console.warn(
                                     '[BlueprintService] Recovery compensation did not complete for "%s"',
@@ -2004,11 +2013,12 @@ export class BlueprintService {
                                 sanitizeForLog(BlueprintService.formatError(restoreErr)),
                             );
                         }
-                        // The recovery point, when there is one, restored the
-                        // environment files with the project. Without one, put
-                        // back each file this apply wrote or removed, so the
-                        // previous marker still describes what is on disk.
-                        if (recoveryId === null && undoEnvInputs) {
+                        // A completed restore put the environment files back
+                        // with the project. Otherwise, with no recovery point or
+                        // one that could not restore, put back each file this
+                        // apply wrote or removed, so the previous marker still
+                        // describes what is on disk.
+                        if (!compensated && undoEnvInputs) {
                             try {
                                 await undoEnvInputs();
                             } catch (undoErr) {
