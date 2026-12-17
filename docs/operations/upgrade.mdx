@@ -216,7 +216,7 @@ Sencho handles all schema changes internally. When the application starts, it ch
 - **New tables and columns** for features introduced in newer versions
 - **Config import** from an on-disk JSON config file, if one exists from a manual setup
 - **Admin account consolidation** into the multi-user system
-- **Encryption of node API tokens**, deploy webhook secrets, and cloud backup S3 access keys stored in plaintext (registry credentials are always stored encrypted, so they need no migration)
+- **Encryption of node API tokens**, deploy webhook secrets, cloud backup S3 access keys, notification channel URLs, the instance signing secret, and the license key stored in plaintext (registry credentials are always stored encrypted, so they need no migration)
 - **SSO and RBAC setup** for single sign-on provider config and role-based access
 - **Obsolete column cleanup**, removing unused SSH/TLS configuration columns no longer read or written by the current schema
 - **GitOps history** tables and a default retention window of 30 days, set under **Settings → GitOps**, after which older entries are pruned
