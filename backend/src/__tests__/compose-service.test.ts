@@ -1349,7 +1349,7 @@ describe('ComposeService - same-named Compose project', () => {
   );
 
   describe('refusal remedy matches the cause', () => {
-    const rename = 'rename the Compose project "shop" in one of the stacks (set a different "name:" in its compose file, or remove COMPOSE_PROJECT_NAME from its .env, which wins over "name:")';
+    const rename = 'rename the Compose project "shop" by giving one of the stacks a different project name';
 
     it('tells an up refused for a name collision to rename the project', async () => {
       mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });

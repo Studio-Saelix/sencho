@@ -1683,7 +1683,21 @@ class DockerController {
 
   /** What to do when two stacks resolve to the same Compose project name. */
   private static renameProjectRemedy(project: string): string {
-    return `rename the Compose project "${normalizeComposeProjectName(project) || project}" in one of the stacks (set a different "name:" in its compose file, or remove COMPOSE_PROJECT_NAME from its .env, which wins over "name:")`;
+    return `rename the Compose project "${DockerController.projectLabel(project)}" by giving one of the stacks a different project name`;
+  }
+
+  private static projectLabel(project: string): string {
+    return normalizeComposeProjectName(project) || project;
+  }
+
+  /** What to do about containers left under this project name by another folder. */
+  private static leftoverContainersRemedy(project: string, folder: string): string {
+    return `remove the containers of project "${DockerController.projectLabel(project)}" that were started from ${folder}, or give this stack a different Compose project name`;
+  }
+
+  /** What to do about containers of this project started from a folder that is not a stack. */
+  private static foreignFolderRemedy(project: string, dir: string): string {
+    return `give this stack a different Compose project name, or remove the containers of project "${DockerController.projectLabel(project)}" started from ${dir}`;
   }
 
   /** What to do when a running container of the project outlives its removed folder. */
@@ -1961,7 +1975,7 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has containers in another stack folder (${directory.stack})`,
-          remedy: renameRemedy,
+          remedy: DockerController.leftoverContainersRemedy(project, directory.stack),
         };
       }
       for (const folder of roster.unreadable) {
@@ -1986,7 +2000,7 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
-          remedy: renameRemedy,
+          remedy: DockerController.foreignFolderRemedy(project, foreignWorkingDir),
         };
       }
       // A running container started from a folder removed outside Sencho is
@@ -2077,10 +2091,12 @@ class DockerController {
 
     const ownDir = path.join(baseDir, stackName);
     const absDirToStack = DockerController.buildAbsDirMap(stackNames, baseDir);
-    let containers: Array<{ State?: string; Labels?: Record<string, string> }>;
+    let containers: Array<{ State?: string; Id?: string; Names?: string[]; Labels?: Record<string, string> }>;
     try {
       containers = await this.docker.listContainers({ all: true }) as Array<{
         State?: string;
+        Id?: string;
+        Names?: string[];
         Labels?: Record<string, string>;
       }>;
     } catch {
@@ -2099,10 +2115,17 @@ class DockerController {
       }
       if (paths.stack === stackName) continue;
       if (paths.stack !== null) {
+        if (DockerController.isComposeOneOff(labels)) {
+          return {
+            safe: false,
+            reason: `the Compose project has a one-off container (${DockerController.containerDisplayName(container)}) started from another stack folder (${paths.stack})`,
+            remedy: 'remove that one-off container',
+          };
+        }
         return {
           safe: false,
           reason: `the Compose project has a container started from another stack folder (${paths.stack})`,
-          remedy: renameRemedy,
+          remedy: DockerController.leftoverContainersRemedy(normalizedProject, paths.stack),
         };
       }
       if (DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
@@ -2118,7 +2141,7 @@ class DockerController {
         return {
           safe: false,
           reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
-          remedy: renameRemedy,
+          remedy: DockerController.foreignFolderRemedy(project, foreignWorkingDir),
         };
       }
       const removedFolder = await DockerController.runningContainerFromRemovedFolder(

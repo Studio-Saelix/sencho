@@ -162,7 +162,14 @@ const mockDfSections = (sections: { volume?: object; container?: object }) => {
 // The remedy has to match the cause of the refusal: a name collision is fixed by
 // renaming the project, a container left by a removed folder by stopping it.
 const renameRemedy = (project: string) =>
-  `rename the Compose project "${project}" in one of the stacks (set a different "name:" in its compose file, or remove COMPOSE_PROJECT_NAME from its .env, which wins over "name:")`;
+  `rename the Compose project "${project}" by giving one of the stacks a different project name`;
+// Containers left under the project name by another stack folder: renaming that
+// folder's stack changes nothing, so the containers go or this stack renames.
+const leftoverRemedy = (project: string, folder: string) =>
+  `remove the containers of project "${project}" that were started from ${folder}, or give this stack a different Compose project name`;
+// A folder that is not a stack cannot be renamed or stopped through Sencho.
+const foreignFolderRemedy = (project: string, dir: string) =>
+  `give this stack a different Compose project name, or remove the containers of project "${project}" started from ${dir}`;
 const REMOVED_FOLDER_REMEDY = 'stop or remove that container';
 
 describe('DockerController - validateApiData', () => {
@@ -5583,7 +5590,7 @@ describe('DockerController - teardown project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has containers in another stack folder (original)',
-      remedy: renameRemedy('shop'),
+      remedy: leftoverRemedy('shop', 'original'),
     });
   });
 
@@ -5834,7 +5841,7 @@ describe('DockerController - teardown project claim', () => {
       expect(result).toEqual({
         safe: false,
         reason: `the Compose project has a container running from another folder (${folder})`,
-        remedy: renameRemedy('shop'),
+        remedy: foreignFolderRemedy('shop', folder),
       });
     }
   });
@@ -5861,6 +5868,35 @@ describe('DockerController - teardown project claim', () => {
     vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
 
     const result = await DockerController.getInstance(1).teardownProjectClaim('copy', 'shared');
+
+    expect(result).toEqual({
+      safe: false,
+      reason: 'the Compose project has a running container from a folder that no longer exists (original)',
+      remedy: REMOVED_FOLDER_REMEDY,
+    });
+  });
+
+  it('tells a volume-removing teardown refused for a running container of a removed folder to stop or remove it', async () => {
+    allStacksRef.current = ['copy'];
+    CacheService.getInstance().flush();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      if (String(filePath).includes('/copy/compose.yaml')) {
+        return 'name: shared\nservices:\n  web:\n    image: alpine\n';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    mockDocker.listContainers.mockResolvedValue([{
+      State: 'running',
+      Labels: {
+        'com.docker.compose.project': 'shared',
+        'com.docker.compose.project.working_dir': '/test/compose/original',
+        'com.docker.compose.project.config_files': '/test/compose/original/compose.yaml',
+      },
+    }]);
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+
+    const result = await DockerController.getInstance(1)
+      .teardownProjectClaim('copy', 'shared', { requireVolumeAttribution: true });
 
     expect(result).toEqual({
       safe: false,
@@ -5928,7 +5964,7 @@ describe('DockerController - teardown project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a container running from another folder (/srv/project-dir)',
-      remedy: renameRemedy('shop'),
+      remedy: foreignFolderRemedy('shop', '/srv/project-dir'),
     });
   });
 
@@ -6108,9 +6144,36 @@ describe('DockerController - up project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a container started from another stack folder (copy)',
-      remedy: renameRemedy('shop'),
+      remedy: leftoverRemedy('shop', 'copy'),
     });
   });
+
+  it.each(['running', 'exited', 'created'] as const)(
+    'tells an up refused for a %s one-off from another stack folder to remove that one-off',
+    async (state) => {
+      allStacksRef.current = ['shop', 'copy'];
+      vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+        const file = String(filePath);
+        if (file.endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+        if (file.endsWith('/copy/compose.yaml')) return 'name: copy\nservices:\n  web:\n    image: alpine\n';
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      });
+      const base = containerFrom('shop_web_run_1a2b', 'shop', '/test/compose/copy');
+      mockDocker.listContainers.mockResolvedValue([{
+        ...base,
+        State: state,
+        Labels: { ...base.Labels, 'com.docker.compose.oneoff': 'True' },
+      }]);
+
+      const result = await DockerController.getInstance(1).upProjectClaim('shop', 'shop');
+
+      expect(result).toEqual({
+        safe: false,
+        reason: 'the Compose project has a one-off container (shop_web_run_1a2b) started from another stack folder (copy)',
+        remedy: 'remove that one-off container',
+      });
+    },
+  );
 
   it('refuses an up when a same-named project still runs from an outside folder', async () => {
     allStacksRef.current = ['shop'];
@@ -6128,7 +6191,7 @@ describe('DockerController - up project claim', () => {
     expect(result).toEqual({
       safe: false,
       reason: 'the Compose project has a container running from another folder (/srv/hand-made-shop)',
-      remedy: renameRemedy('shop'),
+      remedy: foreignFolderRemedy('shop', '/srv/hand-made-shop'),
     });
   });
 
