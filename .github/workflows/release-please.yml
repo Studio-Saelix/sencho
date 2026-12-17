@@ -19,6 +19,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # A re-run downloads the changelog copy its earlier attempt uploaded.
+  actions: read
 
 jobs:
   release-please:
@@ -58,20 +60,51 @@ jobs:
       # the run that publishes one) leaves the output empty. A failure here stops
       # the job before anything is rewritten, so the reviewed text is never lost
       # to a transient API error; re-run the job.
+      #
+      # The copy is also uploaded as a short-lived artifact. If a later step fails
+      # after release-please rewrote the branch, the branch no longer holds the
+      # block, so a re-run of this run restores the uploaded copy instead of
+      # reading the rewritten branch. A new push to main starts a new run and
+      # reads the branch; a draft generated there is marked unreviewed and fails
+      # the Release highlights check until a maintainer reads it.
       - name: Save the open release branch changelog
         id: previous
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUN_TOKEN: ${{ github.token }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
+          SAVED="$RUNNER_TEMP/previous-changelog.md"
+          if [ "$RUN_ATTEMPT" -gt 1 ]; then
+            mkdir -p "$RUNNER_TEMP/saved-artifact"
+            if GH_TOKEN="$RUN_TOKEN" gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name release-highlights-previous --dir "$RUNNER_TEMP/saved-artifact"; then
+              mv "$RUNNER_TEMP/saved-artifact/previous-changelog.md" "$SAVED"
+              echo "path=$SAVED" >> "$GITHUB_OUTPUT"
+              echo "restored=true" >> "$GITHUB_OUTPUT"
+              echo "Restored the changelog saved by an earlier attempt of this run."
+              exit 0
+            fi
+            echo "No saved changelog from an earlier attempt; reading the release branch."
+          fi
           BRANCH="$(gh pr list --state open --base main --label 'autorelease: pending' --json headRefName --jq '.[0].headRefName // empty')"
           if [ -z "$BRANCH" ]; then
             echo "No open release PR; nothing to carry over."
             exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BRANCH"
-          git show FETCH_HEAD:CHANGELOG.md > "$RUNNER_TEMP/previous-changelog.md"
-          echo "path=$RUNNER_TEMP/previous-changelog.md" >> "$GITHUB_OUTPUT"
+          git show FETCH_HEAD:CHANGELOG.md > "$SAVED"
+          echo "path=$SAVED" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the saved changelog for a re-run
+        if: ${{ steps.previous.outputs.path != '' && steps.previous.outputs.restored != 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-highlights-previous
+          path: ${{ steps.previous.outputs.path }}
+          retention-days: 3
+          if-no-files-found: error
 
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
@@ -128,8 +161,10 @@ jobs:
       # the release: the step warns, records it in the job summary, and ships no
       # block. A block that was on the branch before release-please rewrote it is
       # restored exactly as written instead of being generated again; if the
-      # change list moved since, it is kept and the "Highlights need review"
-      # check on the Release PR fails until the hash line is updated. Runs after
+      # change list moved since, it is kept and the "Release highlights are
+      # current" check on the Release PR fails until the hash line is updated. A
+      # generated draft is marked unreviewed and fails the same check until a
+      # maintainer deletes that line. Runs after
       # the credit step so it reads the final bullets. Both
       # scripts are copied out first because the script imports the credit
       # script's section parser and the checkout below swaps the working tree.

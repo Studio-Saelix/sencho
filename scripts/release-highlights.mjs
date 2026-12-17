@@ -36,6 +36,17 @@
  * Nothing is regenerated over an existing block; only a release branch that has
  * no block at all gets a generated draft.
  *
+ * A generated draft carries `<!-- highlights-reviewed: no -->` under the hash
+ * line. `--check` fails while that line is there, so a draft never passes as
+ * reviewed text, including one regenerated after a failed run lost the saved
+ * copy. The maintainer removes the line after reading the block. When a carried
+ * block meets a new change list under a new release version, the writer also
+ * records `<!-- highlights-carried-from: X.Y.Z -->` so the check can say the
+ * version change is why it fired.
+ *
+ * Trust: a block that is already on the branch, or carried over from it, is
+ * maintainer text and is kept as written. Only the model's draft is sanitized.
+ *
  * Modes:
  *   (none)                    write or restore the block in ./CHANGELOG.md
  *   --check                   exit 1 when the block no longer matches the change list
@@ -68,6 +79,13 @@ const CATEGORY_HEADING_RE = /^###\s+(.+?)\s*$/
 const ANY_HEADING_RE = /^ {0,3}#{1,3}\s/
 const HIGHLIGHTS_HEADING_RE = /^###\s+Highlights\s*$/
 const HASH_RE = /^<!--\s*highlights-hash:\s*([0-9a-f]{16})\s*-->$/
+export const UNREVIEWED_MARKER = '<!-- highlights-reviewed: no -->'
+const UNREVIEWED_RE = /^<!--\s*highlights-reviewed:\s*no\s*-->$/
+const CARRIED_RE = /^<!--\s*highlights-carried-from:\s*(\d+(?:\.\d+)*)\s*-->$/
+const isMarkerLine = (line) => {
+  const text = line.trim()
+  return HASH_RE.test(text) || UNREVIEWED_RE.test(text) || CARRIED_RE.test(text)
+}
 const MAX_HIGHLIGHTS_CHARS = 6000
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions'
 const REQUEST_TIMEOUT_MS = 60_000
@@ -173,13 +191,27 @@ export function readStoredHash(sectionText) {
   return null
 }
 
+/** The review state recorded in a block: draft flag and the version a carried block was written for. */
+export function readMarkers(sectionText) {
+  const block = findBlock(sectionText)
+  const markers = { unreviewed: false, carriedFrom: null }
+  if (!block) return markers
+  for (const { content } of splitLines(sectionText.slice(block.start, block.end))) {
+    const text = content.trim()
+    if (UNREVIEWED_RE.test(text)) markers.unreviewed = true
+    const carried = text.match(CARRIED_RE)
+    if (carried) markers.carriedFrom = carried[1]
+  }
+  return markers
+}
+
 /** The paragraphs of an existing block (hash comment excluded); '' when it has none. */
 export function readBlockText(sectionText) {
   const block = findBlock(sectionText)
   if (!block) return ''
   return splitLines(sectionText.slice(block.start, block.end))
     .map((line) => line.content)
-    .filter((line) => !HIGHLIGHTS_HEADING_RE.test(line.trim()) && !HASH_RE.test(line.trim()))
+    .filter((line) => !HIGHLIGHTS_HEADING_RE.test(line.trim()) && !isMarkerLine(line))
     .join('\n')
     .trim()
 }
@@ -215,9 +247,35 @@ export function insertBlock(sectionText, rawBlock) {
   return `${base.replace(/\s*$/, '')}\n\n${block.trimEnd()}\n`
 }
 
-/** Insert a freshly generated block before the first category heading (or at the end). */
-export function insertHighlights(sectionText, hash, paragraphs) {
-  return insertBlock(sectionText, `${HIGHLIGHTS_HEADING}\n\n<!-- highlights-hash: ${hash} -->\n\n${paragraphs}`)
+/** Add one comment line to a block, directly under its hash line (or under the heading). */
+export function addMarkerLine(rawBlock, marker) {
+  const lines = splitLines(rawBlock)
+  let at = lines.findIndex((line) => HASH_RE.test(line.content.trim()))
+  if (at === -1) at = lines.findIndex((line) => HIGHLIGHTS_HEADING_RE.test(line.content.trim()))
+  if (at === -1) return rawBlock
+  const newline = lines[at].raw.slice(lines[at].content.length) || '\n'
+  const head = lines
+    .slice(0, at + 1)
+    .map((line) => line.raw)
+    .join('')
+  const tail = lines
+    .slice(at + 1)
+    .map((line) => line.raw)
+    .join('')
+  return `${head.endsWith(newline) ? head : head + newline}${marker}${newline}${tail}`
+}
+
+/**
+ * Insert a freshly generated block before the first category heading (or at
+ * the end). A model draft is always marked unreviewed; pass `reviewed` only for
+ * text a maintainer has already read.
+ */
+export function insertHighlights(sectionText, hash, paragraphs, { reviewed = false } = {}) {
+  const marker = reviewed ? '' : `${UNREVIEWED_MARKER}\n`
+  return insertBlock(
+    sectionText,
+    `${HIGHLIGHTS_HEADING}\n\n<!-- highlights-hash: ${hash} -->\n${marker}\n${paragraphs}`,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -384,13 +442,21 @@ function readNewestSection(text) {
   return { section, sectionText, version, grouped, hash: hashChanges(grouped) }
 }
 
-function reviewMessage(stored, hash) {
+function reviewMessage(stored, hash, version, carriedFrom) {
+  const versionMoved = carriedFrom && carriedFrom !== version
+  const cause = versionMoved
+    ? `The release version changed from ${carriedFrom} to ${version}, and with it the change list moved since these Highlights were written`
+    : 'The change list moved since these Highlights were written'
   return (
-    `The change list moved since these Highlights were written (stored ${stored ?? 'none'}, now ${hash}). ` +
+    `${cause} (stored ${stored ?? 'none'}, now ${hash}). ` +
     `Read them against the Release PR, edit what no longer fits, then set the hash line in the block to ` +
     `<!-- highlights-hash: ${hash} -->.`
   )
 }
+
+const DRAFT_MESSAGE =
+  `These Highlights are an unreviewed draft. Read them, edit what needs it, then delete the line ` +
+  `${UNREVIEWED_MARKER} from the block in CHANGELOG.md on the release branch.`
 
 /**
  * Compute the new CHANGELOG text. Returns the input unchanged when nothing
@@ -422,7 +488,7 @@ export async function applyToChangelog(
   if (readBlockText(sectionText)) {
     const stored = readStoredHash(sectionText)
     if (stored === hash) console.log(`Highlights for ${version} are up to date (${hash}).`)
-    else warn(reviewMessage(stored, hash))
+    else warn(reviewMessage(stored, hash, version, readMarkers(sectionText).carriedFrom))
     return text
   }
 
@@ -430,9 +496,18 @@ export async function applyToChangelog(
   const carried = previousSection ? extractBlock(previousText.slice(previousSection.start, previousSection.end)) : null
   if (carried) {
     const stored = readStoredHash(carried)
-    if (stored === hash) console.log(`Kept the reviewed highlights for ${version} (${hash}).`)
-    else warn(reviewMessage(stored, hash))
-    return splice(insertBlock(sectionText, carried))
+    let kept = carried
+    if (stored === hash) {
+      console.log(`Kept the highlights for ${version} (${hash}).`)
+    } else {
+      // Remember which version the text was written for, once, so the check can say why it fired.
+      const writtenFor = versionOf(previousText.slice(previousSection.start, previousSection.end))
+      if (writtenFor && writtenFor !== version && !readMarkers(carried).carriedFrom) {
+        kept = addMarkerLine(carried, `<!-- highlights-carried-from: ${writtenFor} -->`)
+      }
+      warn(reviewMessage(stored, hash, version, readMarkers(kept).carriedFrom))
+    }
+    return splice(insertBlock(sectionText, kept))
   }
 
   const withoutHollowBlock = splice(removeHighlights(sectionText))
@@ -442,7 +517,7 @@ export async function applyToChangelog(
   }
   try {
     const paragraphs = await generateHighlights(version, newest.grouped, apiKey, fetchImpl, retryDelayMs)
-    console.log(`Wrote highlights for ${version} (${hash}).`)
+    console.log(`Wrote a draft of the highlights for ${version} (${hash}); it stays flagged until a maintainer removes the unreviewed line.`)
     return splice(insertHighlights(sectionText, hash, paragraphs))
   } catch (err) {
     warn(`Could not generate highlights (${err.message}); the release will ship without a Highlights block.`)
@@ -452,9 +527,10 @@ export async function applyToChangelog(
 
 /**
  * Judge a changelog as it stands. `review` means a block with text whose hash
- * is not the hash of the current change list; a missing block is only noted,
- * because shipping without one is allowed.
- * @returns {{ status: 'ok' | 'missing' | 'review' | 'skip', message: string }}
+ * is not the hash of the current change list, and `draft` means it still carries
+ * the unreviewed line (alone or together with a moved list). Both fail the
+ * check. A missing block is only noted, because shipping without one is allowed.
+ * @returns {{ status: 'ok' | 'missing' | 'review' | 'draft' | 'skip', message: string }}
  */
 export function checkChangelog(text) {
   const newest = readNewestSection(text)
@@ -463,8 +539,13 @@ export function checkChangelog(text) {
     return { status: 'missing', message: `The ${newest.version} section has no Highlights block.` }
   }
   const stored = readStoredHash(newest.sectionText)
-  if (stored === newest.hash) return { status: 'ok', message: `Highlights match the change list (${stored}).` }
-  return { status: 'review', message: reviewMessage(stored, newest.hash) }
+  const { unreviewed, carriedFrom } = readMarkers(newest.sectionText)
+  const moved = stored !== newest.hash
+  if (!unreviewed && !moved) return { status: 'ok', message: `Highlights match the change list (${stored}).` }
+  const reasons = []
+  if (unreviewed) reasons.push(DRAFT_MESSAGE)
+  if (moved) reasons.push(reviewMessage(stored, newest.hash, newest.version, carriedFrom))
+  return { status: unreviewed ? 'draft' : 'review', message: reasons.join(' ') }
 }
 
 /**
@@ -503,7 +584,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (argv[0] === '--check') {
     const { status, message } = checkChangelog(text)
-    if (status === 'review') {
+    if (status === 'review' || status === 'draft') {
       console.log(`::error title=Highlights need review::${message}`)
       process.exit(1)
     }
