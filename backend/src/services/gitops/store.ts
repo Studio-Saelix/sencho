@@ -159,6 +159,62 @@ const APPLICATION_INSERT_COLUMNS = [
   'updated_at',
 ] as const;
 
+const BULK_CHUNK = 500;
+
+function placeholders(count: number): string {
+  return Array(count).fill('?').join(',');
+}
+
+function* chunked<T>(items: T[]): Generator<T[]> {
+  for (let i = 0; i < items.length; i += BULK_CHUNK) yield items.slice(i, i + BULK_CHUNK);
+}
+
+/**
+ * Rows a request preloaded in bulk so a projection loop reads them from memory.
+ *
+ * A key present with `undefined` means the row was looked up and is absent; a
+ * key that is not present was never requested and falls through to the query,
+ * so a read the preload did not anticipate still answers from the database.
+ * `applications` and `targets` carry no absent marker: an id missing from either
+ * always falls through to the query.
+ */
+export type GitOpsReadBatch = {
+  applications: Map<string, GitOpsApplicationRow>;
+  targets: Map<string, GitOpsTargetCurrentRow[]>;
+  intents: Map<string, GitOpsIntentRevisionRow | undefined>;
+  generations: Map<string, GitOpsGenerationRow | undefined>;
+  rolloutCandidates: Map<string, GitOpsRolloutCandidateRow | undefined>;
+  gitSources: Map<string, StackGitSource | undefined>;
+  /** Keyed by `healthRunKey(nodeId, stackName)`. */
+  healthRuns: Map<string, HealthGateRunRow | undefined>;
+};
+
+export function healthRunKey(nodeId: number, stackName: string): string {
+  return `${nodeId}\u0000${stackName}`;
+}
+
+let activeReadBatch: GitOpsReadBatch | null = null;
+
+/**
+ * Run a synchronous read loop against a preloaded batch.
+ *
+ * Synchronous on purpose: the batch is process-wide for the duration of the
+ * call, which is only sound because nothing else can run between its start and
+ * its end. An async callback would let another request read this request's
+ * snapshot, so a returned promise is refused rather than awaited.
+ */
+export function runWithGitOpsReadBatch<T>(batch: GitOpsReadBatch, fn: () => T): T {
+  if (activeReadBatch !== null) throw new Error('a GitOps read batch is already active');
+  activeReadBatch = batch;
+  try {
+    const result = fn();
+    if (typeof (result as { then?: unknown } | null)?.then === 'function') throw new Error('a GitOps read batch cannot span an await');
+    return result;
+  } finally {
+    activeReadBatch = null;
+  }
+}
+
 export class GitOpsStore {
   private static instance: GitOpsStore | undefined;
 
@@ -202,6 +258,8 @@ export class GitOpsStore {
   }
 
   getApplication(id: string): GitOpsApplicationRow | undefined {
+    const batched = activeReadBatch?.applications.get(id);
+    if (batched) return batched;
     return this.db().prepare('SELECT * FROM gitops_applications WHERE id = ?').get(id) as GitOpsApplicationRow | undefined;
   }
 
@@ -415,6 +473,7 @@ export class GitOpsStore {
   }
 
   getGeneration(id: string): GitOpsGenerationRow | undefined {
+    if (activeReadBatch?.generations.has(id)) return activeReadBatch.generations.get(id);
     return this.db().prepare('SELECT * FROM gitops_generations WHERE id = ?').get(id) as GitOpsGenerationRow | undefined;
   }
 
@@ -423,12 +482,55 @@ export class GitOpsStore {
    * tables (the manifest cache and the configured source policy). Read-only.
    */
   getStackGitSource(stackName: string): StackGitSource | undefined {
+    if (activeReadBatch?.gitSources.has(stackName)) return activeReadBatch.gitSources.get(stackName);
     return DatabaseService.getInstance().getGitSource(stackName);
   }
 
   /** Latest stack-scoped health gate run on one node, for health drift. Read-only. */
   getLatestStackHealthRun(nodeId: number, stackName: string): HealthGateRunRow | undefined {
+    const key = healthRunKey(nodeId, stackName);
+    if (activeReadBatch?.healthRuns.has(key)) return activeReadBatch.healthRuns.get(key);
     return DatabaseService.getInstance().getLatestStackHealthGateRun(nodeId, stackName);
+  }
+
+  /** The targets of many applications in one pass, grouped by application and ordered by node. */
+  listTargetsForApplications(applicationIds: string[]): Map<string, GitOpsTargetCurrentRow[]> {
+    const grouped = new Map<string, GitOpsTargetCurrentRow[]>(applicationIds.map((id) => [id, []]));
+    for (const chunk of chunked(applicationIds)) {
+      const rows = this.db().prepare(
+        `SELECT * FROM gitops_target_current WHERE application_id IN (${placeholders(chunk.length)})
+         ORDER BY application_id ASC, node_id ASC`,
+      ).all(...chunk) as GitOpsTargetCurrentRow[];
+      for (const row of rows) grouped.get(row.application_id)?.push(row);
+    }
+    return grouped;
+  }
+
+  getIntentRevisions(ids: string[]): Map<string, GitOpsIntentRevisionRow | undefined> {
+    return this.getRowsById<GitOpsIntentRevisionRow>('gitops_intent_revisions', ids);
+  }
+
+  getGenerations(ids: string[]): Map<string, GitOpsGenerationRow | undefined> {
+    return this.getRowsById<GitOpsGenerationRow>('gitops_generations', ids);
+  }
+
+  getRolloutCandidates(ids: string[]): Map<string, GitOpsRolloutCandidateRow | undefined> {
+    return this.getRowsById<GitOpsRolloutCandidateRow>('gitops_rollout_candidates', ids);
+  }
+
+  /** Rows of `table` by id, every requested id present; an absent row maps to `undefined`. */
+  private getRowsById<Row extends { id: string }>(
+    table: 'gitops_intent_revisions' | 'gitops_generations' | 'gitops_rollout_candidates',
+    ids: string[],
+  ): Map<string, Row | undefined> {
+    const found = new Map<string, Row | undefined>(ids.map((id) => [id, undefined]));
+    for (const chunk of chunked(ids)) {
+      const rows = this.db().prepare(
+        `SELECT * FROM ${table} WHERE id IN (${placeholders(chunk.length)})`,
+      ).all(...chunk) as Row[];
+      for (const row of rows) found.set(row.id, row);
+    }
+    return found;
   }
 
   listGenerationsForApplication(applicationId: string): GitOpsGenerationRow[] {
@@ -477,6 +579,7 @@ export class GitOpsStore {
   }
 
   getIntentRevision(id: string): GitOpsIntentRevisionRow | undefined {
+    if (activeReadBatch?.intents.has(id)) return activeReadBatch.intents.get(id);
     return this.db().prepare('SELECT * FROM gitops_intent_revisions WHERE id = ?').get(id) as GitOpsIntentRevisionRow | undefined;
   }
 
@@ -521,6 +624,7 @@ export class GitOpsStore {
   }
 
   getRolloutCandidate(id: string): GitOpsRolloutCandidateRow | undefined {
+    if (activeReadBatch?.rolloutCandidates.has(id)) return activeReadBatch.rolloutCandidates.get(id);
     return this.db().prepare('SELECT * FROM gitops_rollout_candidates WHERE id = ?').get(id) as GitOpsRolloutCandidateRow | undefined;
   }
 
@@ -628,6 +732,8 @@ export class GitOpsStore {
   }
 
   listTargets(applicationId: string): GitOpsTargetCurrentRow[] {
+    const batched = activeReadBatch?.targets.get(applicationId);
+    if (batched) return batched;
     return this.db().prepare(
       'SELECT * FROM gitops_target_current WHERE application_id = ? ORDER BY node_id ASC',
     ).all(applicationId) as GitOpsTargetCurrentRow[];
