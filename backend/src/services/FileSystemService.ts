@@ -2,6 +2,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { promises as fsPromises, constants as fsConstants, createReadStream } from 'fs';
+import { readRegularFile } from '../utils/regularFileRead';
 import type { Dirent } from 'fs';
 import { Readable } from 'stream';
 import { NodeRegistry } from './NodeRegistry';
@@ -3427,14 +3428,8 @@ export class FileSystemService {
    */
   async readRegularStackFile(stackName: string, relPath: string): Promise<Buffer | null> {
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
-    try {
-      const stat = await fsPromises.stat(safePath);
-      if (!stat.isFile()) return null;
-      return await fsPromises.readFile(safePath);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw e;
-    }
+    const read = await readRegularFile(safePath);
+    return read.status === 'ok' ? read.bytes : null;
   }
 
   /** Remove the regular file `writeStackFile` would write at a stack-relative path, if one is there. */
@@ -3459,17 +3454,15 @@ export class FileSystemService {
     expectedSha256: string,
   ): Promise<'removed' | 'absent' | 'modified' | 'not_regular'> {
     // The leaf is not followed, so a link at the path is judged as the link.
+    // The bytes compared are read through the descriptor that proved the file
+    // regular. The unlink is by name, as Node has no unlink through a
+    // descriptor: only someone who can already write the stack directory could
+    // swap the file in that gap, and what is removed is then their file.
     const safePath = await this.resolveScopedLeafPath(stackName, relPath);
-    let stat;
-    try {
-      stat = await fsPromises.lstat(safePath);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 'absent';
-      throw e;
-    }
-    if (!stat.isFile()) return 'not_regular';
-    const bytes = await fsPromises.readFile(safePath);
-    if (sha256HexBuffer(bytes) !== expectedSha256) return 'modified';
+    const read = await readRegularFile(safePath, { noFollow: true });
+    if (read.status === 'absent') return 'absent';
+    if (read.status !== 'ok') return 'not_regular';
+    if (sha256HexBuffer(read.bytes) !== expectedSha256) return 'modified';
     await fsPromises.unlink(safePath);
     return 'removed';
   }

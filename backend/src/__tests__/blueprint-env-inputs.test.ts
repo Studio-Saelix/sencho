@@ -218,6 +218,38 @@ describe('readAppliedDeliveryBundle', () => {
     expect(bundle.problems).toEqual([{ path: '.env', kind: 'input_too_large' }]);
   });
 
+  it('refuses a file that grows past the cap after its size was checked, reading no more than the cap', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n',
+      '.env': `A=${'x'.repeat(envInputs.ENV_INPUT_FILE_CAP_BYTES * 2)}\n`,
+    });
+    // Every size check reports a small file, as if the file grew right after it.
+    const small = <T extends { size: number }>(stat: T): T => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { size: 10 });
+    const realLstat = fsPromises.lstat.bind(fsPromises);
+    vi.spyOn(fsPromises, 'lstat').mockImplementation(async (target, opts) => {
+      const stat = await realLstat(target, opts as never);
+      return String(target).endsWith('.env') ? small(stat) : stat;
+    });
+    const realOpen = fsPromises.open.bind(fsPromises);
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (target, flags, mode) => {
+      const handle = await realOpen(target, flags, mode);
+      if (String(target).endsWith('.env')) {
+        const realStat = handle.stat.bind(handle);
+        handle.stat = (async (opts?: never) => small(await realStat(opts))) as typeof handle.stat;
+      }
+      return handle;
+    });
+    try {
+      const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+      expect(bundle.envInputs).toEqual([]);
+      expect(bundle.problems).toEqual([{ path: '.env', kind: 'input_too_large' }]);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('refuses env inputs whose total exceeds the total cap', async () => {
     const { app, gen } = appAndGeneration();
     const half = 'x'.repeat(envInputs.ENV_INPUT_FILE_CAP_BYTES - 16);

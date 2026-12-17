@@ -314,6 +314,23 @@ describe('apply-local environment inputs', () => {
     expect(await fsPromises.readFile(path.join(stackDir, 'target.env'), 'utf8')).toBe('B=2\n');
   });
 
+  it('keeps a link at a delivered path even when it points at the delivered bytes', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n')]).expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    fs.writeFileSync(path.join(stackDir, 'same.env'), 'A=1\n');
+    fs.rmSync(path.join(stackDir, '.env'));
+    fs.symlinkSync('same.env', path.join(stackDir, '.env'));
+
+    const res = await applyWith(blueprint, applicationId, []);
+
+    expect(res.status).toBe(200);
+    expect(res.body.envInputs.kept).toEqual([{ path: '.env', reason: 'not_regular' }]);
+    expect(fs.lstatSync(path.join(stackDir, '.env')).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(path.join(stackDir, 'same.env'), 'utf8')).toBe('A=1\n');
+  });
+
   it('never removes a file the Blueprint did not deliver', async () => {
     const { blueprint, applicationId } = converted();
     stubDeploy();
