@@ -138,7 +138,14 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | A file is encrypted and no key on another node opens it | Create a key on the node and add its recipient to the file (see [Encrypted environment files](#encrypted-environment-files)) |
 | Sencho cannot confirm that the node can receive the files | Check that the node is online, then retry |
 
-An `env_file` whose path is dynamic (`${VAR}` or `$VAR`, with or without a default), home-relative (`~/...`), absolute, or outside the repository (`../...`) is host-owned: the rollout does not deliver it and authorization does not require it. Compose on the node resolves it there, and does not start a service whose required env file is missing.
+Some `env_file` paths are host-owned: the rollout does not deliver them and authorization does not require them. Compose on the node resolves them there, and does not start a service whose required env file is missing. A path is host-owned when it:
+
+- names a variable (`${VAR}` or `$VAR`, with or without a default), even one that points at a file in the repository;
+- starts with `~`, as `~/app.env` and `~app.env` both do;
+- is absolute, such as `/etc/app/app.env`;
+- leads out of the directory that holds the compose file, such as `../shared.env` next to `apps/web/compose.yaml`, even when that file is in the repository.
+
+The Blueprint preview still lists a required host-owned file among the files that must exist on the target nodes.
 
 Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists them per node as "not delivered by the rollout and must exist on the node", up to 200 per node, and says so when there are more.
 
