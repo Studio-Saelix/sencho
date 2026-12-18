@@ -445,6 +445,62 @@ describe('apply-local environment inputs', () => {
     expect(fs.readFileSync(path.join(stackDir, 'shared.env'), 'utf8')).toBe('S=orig\n');
   });
 
+  it('restores the original bytes when two delivered paths are one file through a link', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, []).expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    fs.writeFileSync(path.join(stackDir, 'app.env'), 'ORIGINAL=1\n');
+    fs.symlinkSync('app.env', path.join(stackDir, '.env'));
+    // A regular file where the third delivery needs a directory makes it fail.
+    fs.writeFileSync(path.join(stackDir, 'sub'), 'not a directory\n');
+
+    const res = await applyWith(blueprint, applicationId, [
+      envFile('.env', 'A=1\n'),
+      envFile('app.env', 'B=1\n'),
+      envFile('sub/x.env', 'X=1\n'),
+    ]);
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(fs.lstatSync(path.join(stackDir, '.env')).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(path.join(stackDir, 'app.env'), 'utf8')).toBe('ORIGINAL=1\n');
+  });
+
+  it('refuses to overwrite an existing file it could not put back, before writing it', async () => {
+    const { blueprint, applicationId } = converted();
+    const deploy = stubDeploy();
+    await applyWith(blueprint, applicationId, []).expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    const big = `BIG=${'x'.repeat(70 * 1024)}\n`;
+    fs.writeFileSync(path.join(stackDir, 'app.env'), big);
+    fs.writeFileSync(path.join(stackDir, '.env'), 'ORIGINAL=1\n');
+    deploy.mockClear();
+
+    const res = await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n'), envFile('app.env', 'B=1\n')]);
+
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('env_input_restore_too_large');
+    expect(res.body.error).toMatch(/"app\.env" on this node is larger than 64 KiB/);
+    expect(fs.readFileSync(path.join(stackDir, 'app.env'), 'utf8')).toBe(big);
+    expect(fs.readFileSync(path.join(stackDir, '.env'), 'utf8')).toBe('ORIGINAL=1\n');
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it('keeps an edited file grown past the cap instead of reading it to remove it', async () => {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await applyWith(blueprint, applicationId, [envFile('old.env', 'A=1\n')]).expect(200);
+    const stackDir = path.join(composeDir(), blueprint.name);
+    const grown = `A=${'y'.repeat(70 * 1024)}\n`;
+    fs.writeFileSync(path.join(stackDir, 'old.env'), grown);
+
+    const res = await applyWith(blueprint, applicationId, []);
+
+    expect(res.status).toBe(200);
+    expect(res.body.envInputs.kept).toEqual([{ path: 'old.env', reason: 'modified' }]);
+    expect(fs.readFileSync(path.join(stackDir, 'old.env'), 'utf8')).toBe(grown);
+  });
+
   it('puts the files back when the recovery point cannot restore them', async () => {
     const { blueprint, applicationId } = converted();
     stubDeploy();

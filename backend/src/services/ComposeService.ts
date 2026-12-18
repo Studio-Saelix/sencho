@@ -1379,7 +1379,7 @@ export class ComposeService {
           sanitizeForLog(name),
           err instanceof Error ? err.message : String(err),
         );
-        throw new Error(`Could not read project env file "${name}" for stack "${stackName}".`);
+        throw new Error(`Could not read project env file "${name}" for stack "${stackName}".`, { cause: err });
       }
       if (isSopsEncryptedDocument(content)) {
         throw new Error(encryptedEnvFileRefusal(name, stackName));
@@ -1392,8 +1392,7 @@ export class ComposeService {
    * what the guard reads; a marker never selects a key or authorizes a decrypt.
    */
   private async markerEnvInputPaths(stackDir: string): Promise<string[]> {
-    const markerPath = path.resolve(stackDir, BLUEPRINT_MARKER_FILENAME);
-    if (!markerPath.startsWith(stackDir + path.sep)) return [];
+    const markerPath = path.join(stackDir, BLUEPRINT_MARKER_FILENAME);
     // Read like the env files: a FIFO or other special file in its place is
     // no marker, and never makes the guard wait. A marker that cannot be read
     // refuses the guard by name.

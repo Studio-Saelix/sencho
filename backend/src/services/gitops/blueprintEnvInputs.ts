@@ -362,6 +362,20 @@ export class EnvInputEncryptedUnsupportedError extends Error {
   }
 }
 
+/**
+ * A file already at a delivered path is too large to keep a copy of, so the
+ * apply could not put it back if it failed; the apply refuses before writing it.
+ */
+export class EnvInputRestoreTooLargeError extends Error {
+  readonly code = 'env_input_restore_too_large' as const;
+  constructor(rel: string) {
+    super(
+      `"${rel}" on this node is larger than ${ENV_INPUT_FILE_CAP_BYTES / 1024} KiB, so the rollout cannot keep a copy to put back if the apply fails, and does not overwrite it. Move or shrink the file on the node, then retry.`,
+    );
+    this.name = 'EnvInputRestoreTooLargeError';
+  }
+}
+
 /** The marker the hub sent does not record the files the same request carries. */
 export class EnvInputsMarkerMismatchError extends Error {
   readonly code = 'env_inputs_marker_mismatch' as const;
@@ -425,11 +439,20 @@ export async function writeDeliveredEnvInputs(
   previousMarker: { envInputs?: EnvInputRecord[] } | null,
 ): Promise<{ echo: EnvInputsEcho; undo: () => Promise<void> }> {
   const before = new Map<string, Buffer | null>();
-  const remember = async (rel: string): Promise<void> => {
-    if (!before.has(rel)) before.set(rel, await fs.readRegularStackFile(stackName, rel));
+  // A copy of what is at `rel` before this apply changes it, never read past
+  // the per-file cap: false when the file there is too large to keep.
+  const remember = async (rel: string): Promise<boolean> => {
+    if (before.has(rel)) return true;
+    const read = await fs.readRegularStackFile(stackName, rel, ENV_INPUT_FILE_CAP_BYTES);
+    if (read.status === 'too_large') return false;
+    before.set(rel, read.status === 'ok' ? read.bytes : null);
+    return true;
   };
+  // Two paths can be one file (a link to another delivered path). Its first
+  // snapshot holds the original bytes, a later one what this apply wrote, so
+  // undo replays newest first and the first snapshot is the last write.
   const undo = async (): Promise<void> => {
-    for (const [rel, bytes] of before) {
+    for (const [rel, bytes] of [...before].reverse()) {
       if (bytes === null) await fs.removeRegularStackFile(stackName, rel);
       else await fs.writeStackFile(stackName, rel, bytes, { mode: 0o600 });
     }
@@ -439,7 +462,7 @@ export async function writeDeliveredEnvInputs(
   const kept: EnvInputsEcho['kept'] = [];
   try {
     for (const file of files) {
-      await remember(file.path);
+      if (!(await remember(file.path))) throw new EnvInputRestoreTooLargeError(file.path);
       await fs.writeStackFile(stackName, file.path, file.content, { mode: 0o600 });
     }
     const delivered = new Set(files.map((file) => file.path));
@@ -451,8 +474,11 @@ export async function writeDeliveredEnvInputs(
       }
       let outcome: Awaited<ReturnType<FileSystemService['removeDeliveredStackFile']>>;
       try {
-        await remember(prior.path);
-        outcome = await fs.removeDeliveredStackFile(stackName, prior.path, prior.sha256);
+        // A file grown past the cap cannot be what was delivered (every
+        // delivery is within it), so it is kept as edited, unread.
+        outcome = (await remember(prior.path))
+          ? await fs.removeDeliveredStackFile(stackName, prior.path, prior.sha256)
+          : 'modified';
       } catch (err) {
         const code = (err as { code?: unknown }).code;
         if (code !== 'INVALID_PATH' && code !== 'SYMLINK_ESCAPE') throw err;
