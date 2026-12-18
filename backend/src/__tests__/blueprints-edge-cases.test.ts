@@ -15,7 +15,8 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import jwt from 'jsonwebtoken';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
+import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import type { Node } from '../services/DatabaseService';
 
@@ -24,6 +25,7 @@ let app: import('express').Express;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
 let LicenseService: typeof import('../services/LicenseService').LicenseService;
 let BlueprintService: typeof import('../services/BlueprintService').BlueprintService;
+let API_TOKEN_MARKER_READ_HINT: string;
 let adminCookie: string;
 let counter = 0;
 
@@ -91,7 +93,7 @@ beforeAll(async () => {
     tmpDir = await setupTestDb();
     ({ DatabaseService } = await import('../services/DatabaseService'));
     ({ LicenseService } = await import('../services/LicenseService'));
-    ({ BlueprintService } = await import('../services/BlueprintService'));
+    ({ BlueprintService, API_TOKEN_MARKER_READ_HINT } = await import('../services/BlueprintService'));
 
     vi.spyOn(LicenseService.getInstance(), 'getTier').mockReturnValue('paid');
 
@@ -977,11 +979,11 @@ describe('BlueprintService reads a remote marker through the node route', () => 
         await new Promise<void>((resolve) => server.close(() => resolve()));
     });
 
-    async function pointAtNode(node: Node): Promise<void> {
+    async function pointAtNode(node: Node, apiToken?: string): Promise<void> {
         const { NodeRegistry } = await import('../services/NodeRegistry');
         vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({
             apiUrl: nodeUrl,
-            apiToken: jwt.sign({ scope: 'node_proxy', nodeId: node.id }, TEST_JWT_SECRET, { expiresIn: '5m' }),
+            apiToken: apiToken ?? jwt.sign({ scope: 'node_proxy', nodeId: node.id }, TEST_JWT_SECRET, { expiresIn: '5m' }),
             trustedLoopback: false,
         });
     }
@@ -1030,6 +1032,46 @@ describe('BlueprintService reads a remote marker through the node route', () => 
         await expect(
             BlueprintService.getInstance().hasNameConflict(bpObj.name, remoteNode, bpObj.id),
         ).resolves.toBe(true);
+    });
+
+    it('tells the operator to reconnect a node that is connected with an API token', async () => {
+        // The node refuses the marker read to an API token on every version, so
+        // the update stays refused until the stored credential changes.
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        const adminId = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!.id;
+        const apiToken = createTestApiToken({
+            db: DatabaseService, scope: 'full-admin', userId: adminId, name: `marker-node-${bpObj.id}`,
+        });
+        await pointAtNode(remoteNode, apiToken);
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read.kind).toBe('failed');
+        if (read.kind === 'failed') {
+            expect(read.error).toContain('HTTP 403');
+            expect(read.error).toContain(API_TOKEN_MARKER_READ_HINT);
+            expect(read.error).not.toMatch(/\.\. /);
+        }
+        await expect(
+            BlueprintService.getInstance().hasNameConflict(bpObj.name, remoteNode, bpObj.id),
+        ).rejects.toThrow(/Cannot verify stack ownership[\s\S]*reconnect it with a node token/);
+    });
+
+    it('does not add the reconnect hint when a node token is refused', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, null);
+        // A marker that is a link is refused to the node credential too.
+        fs.writeFileSync(path.join(process.env.COMPOSE_DIR!, bpObj.name, 'notes.txt'), 'x');
+        fs.symlinkSync('notes.txt', path.join(process.env.COMPOSE_DIR!, bpObj.name, '.blueprint.json'));
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read.kind).toBe('failed');
+        if (read.kind === 'failed') {
+            expect(read.error).toContain('HTTP 403');
+            expect(read.error).not.toContain(API_TOKEN_MARKER_READ_HINT);
+        }
     });
 
     it('reads an absent marker as missing, not as a failed read', async () => {

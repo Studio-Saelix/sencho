@@ -29,6 +29,7 @@ import {
 import { isHubBackgroundRoute } from '../helpers/hubBackgroundRoutes';
 import { BLUEPRINT_MARKER_FILENAME } from '../helpers/blueprintMarker';
 import { PROXY_ROLE_HEADER } from '../services/license-headers';
+import { admitsHubBlueprintMarkerRead, isHubBlueprintMarkerRequest } from '../helpers/hubBlueprintMarkerRead';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -106,6 +107,20 @@ beforeAll(async () => {
   fs.mkdirSync(linkedDir, { recursive: true });
   fs.writeFileSync(path.join(linkedDir, 'compose.yaml'), 'services:\n  app:\n    image: nginx:alpine\n');
   fs.symlinkSync(outside, path.join(linkedDir, BLUEPRINT_MARKER_FILENAME));
+  // A marker planted as a link to another file inside the same stack.
+  const innerDir = path.join(process.env.COMPOSE_DIR!, 'inner-link');
+  fs.mkdirSync(innerDir, { recursive: true });
+  fs.writeFileSync(path.join(innerDir, 'compose.yaml'), 'services:\n  app:\n    image: nginx:alpine\n');
+  fs.writeFileSync(path.join(innerDir, 'notes.txt'), 'stack-local secret');
+  fs.symlinkSync('notes.txt', path.join(innerDir, BLUEPRINT_MARKER_FILENAME));
+  // A marker that is a dangling link, and one that is a directory.
+  const danglingDir = path.join(process.env.COMPOSE_DIR!, 'dangling-link');
+  fs.mkdirSync(danglingDir, { recursive: true });
+  fs.writeFileSync(path.join(danglingDir, 'compose.yaml'), 'services:\n  app:\n    image: nginx:alpine\n');
+  fs.symlinkSync('gone.json', path.join(danglingDir, BLUEPRINT_MARKER_FILENAME));
+  const dirMarker = path.join(process.env.COMPOSE_DIR!, 'dir-marker');
+  fs.mkdirSync(path.join(dirMarker, BLUEPRINT_MARKER_FILENAME), { recursive: true });
+  fs.writeFileSync(path.join(dirMarker, 'compose.yaml'), 'services:\n  app:\n    image: nginx:alpine\n');
 
   ({ app } = await import('../index'));
   const { DatabaseService } = await import('../services/DatabaseService');
@@ -276,8 +291,28 @@ describe('the node credential reads no other path', () => {
       .get(`/api/stacks/linked/files/content?path=${BLUEPRINT_MARKER_FILENAME}`)
       .set('Authorization', machineAuth);
 
-    expect(res.status).not.toBe(200);
+    expectSessionRefusal(res);
     expect(JSON.stringify(res.body)).not.toContain('host secret');
+  });
+
+  it('does not follow a marker planted as a link to another file in the same stack', async () => {
+    const res = await request(app)
+      .get(`/api/stacks/inner-link/files/content?path=${BLUEPRINT_MARKER_FILENAME}`)
+      .set('Authorization', machineAuth);
+
+    expectSessionRefusal(res);
+    expect(JSON.stringify(res.body)).not.toContain('stack-local secret');
+  });
+
+  it.each([
+    ['a dangling link', 'dangling-link'],
+    ['a directory', 'dir-marker'],
+  ])('refuses a marker that is %s, so the hub reports it unreadable rather than absent', async (_name, stack) => {
+    const res = await request(app)
+      .get(`/api/stacks/${stack}/files/content?path=${BLUEPRINT_MARKER_FILENAME}`)
+      .set('Authorization', machineAuth);
+
+    expectSessionRefusal(res);
   });
 
   it('refuses a stack name the stack routes do not accept', async () => {
@@ -295,6 +330,47 @@ describe('the node credential reads no other path', () => {
   ])('refuses the marker through %s', async (_name, url) => {
     const res = await request(app).get(url).set('Authorization', machineAuth);
     expectSessionRefusal(res);
+  });
+});
+
+describe('the marker-read predicate checks each condition on its own', () => {
+  // The auth middleware makes some of these imply others today; the predicate
+  // must not lean on that, so each is flipped alone on an otherwise admitted request.
+  const admitted = () => ({
+    machineAuthScope: 'node_proxy' as const,
+    hubBackgroundCall: true,
+    headers: {} as Record<string, string>,
+    query: {} as Record<string, string>,
+  });
+
+  it('admits the hub background read of the marker', () => {
+    expect(isHubBlueprintMarkerRequest(admitted(), BLUEPRINT_MARKER_FILENAME)).toBe(true);
+  });
+
+  it('refuses a background flag without the node credential scope', () => {
+    expect(isHubBlueprintMarkerRequest({ ...admitted(), machineAuthScope: undefined }, BLUEPRINT_MARKER_FILENAME)).toBe(false);
+  });
+
+  it('refuses the node credential without the background flag', () => {
+    expect(isHubBlueprintMarkerRequest({ ...admitted(), hubBackgroundCall: false }, BLUEPRINT_MARKER_FILENAME)).toBe(false);
+  });
+
+  it('refuses a background flag beside a forwarded role header', () => {
+    expect(isHubBlueprintMarkerRequest({ ...admitted(), headers: { [PROXY_ROLE_HEADER]: 'admin' } }, BLUEPRINT_MARKER_FILENAME)).toBe(false);
+  });
+
+  it('refuses a rootId', () => {
+    expect(isHubBlueprintMarkerRequest({ ...admitted(), query: { rootId: 'stack-source' } }, BLUEPRINT_MARKER_FILENAME)).toBe(false);
+  });
+
+  it('refuses any other path', () => {
+    expect(isHubBlueprintMarkerRequest(admitted(), 'compose.yaml')).toBe(false);
+  });
+
+  it('refuses a stack name that resolves outside the compose directory before touching the disk', async () => {
+    const base = process.env.COMPOSE_DIR!;
+    await expect(admitsHubBlueprintMarkerRead(admitted(), BLUEPRINT_MARKER_FILENAME, base, '..')).resolves.toBe(false);
+    await expect(admitsHubBlueprintMarkerRead(admitted(), BLUEPRINT_MARKER_FILENAME, base, 'web')).resolves.toBe(true);
   });
 });
 
