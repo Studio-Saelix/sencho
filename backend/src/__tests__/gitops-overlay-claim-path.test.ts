@@ -1,0 +1,103 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { isStackDecryptOverlayPath } from '../services/gitops/sops/overlay';
+
+// The project-claim guard accepts a running container whose recorded Compose
+// working folder is this stack's own decrypt overlay. These cases run against
+// a real directory tree, so links and folders that still exist are real too.
+describe('isStackDecryptOverlayPath', () => {
+  const OP = '98540e09-f2d1-405b-b383-04de45050184';
+  let root: string;
+  let dataDir: string;
+  let secrets: string;
+  let previousDataDir: string | undefined;
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'overlay-claim-')));
+    dataDir = path.join(root, 'data');
+    secrets = path.join(dataDir, 'git-secrets');
+    fs.mkdirSync(path.join(secrets, '1', 'shop'), { recursive: true });
+    previousDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = dataDir;
+  });
+
+  afterEach(() => {
+    if (previousDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = previousDataDir;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('accepts this stack\'s overlay after the deploy removed it', () => {
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(true);
+  });
+
+  it('accepts this stack\'s overlay when its node folder is gone too', () => {
+    fs.rmSync(path.join(secrets, '1'), { recursive: true });
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(true);
+  });
+
+  it('accepts this stack\'s overlay while it still exists', () => {
+    const dir = path.join(secrets, '1', 'shop', OP);
+    fs.mkdirSync(dir);
+    expect(isStackDecryptOverlayPath(dir, 1, 'shop')).toBe(true);
+  });
+
+  it('accepts the resolved overlay path when the data folder is reached through a link', () => {
+    const linkedData = path.join(root, 'linked-data');
+    fs.symlinkSync(dataDir, linkedData);
+    process.env.DATA_DIR = linkedData;
+    // Compose records the resolved working folder, not the linked one.
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(true);
+    expect(isStackDecryptOverlayPath(path.join(linkedData, 'git-secrets', '1', 'shop', OP), 1, 'shop')).toBe(true);
+  });
+
+  it.each([
+    ['another stack', () => path.join(secrets, '1', 'copy', OP)],
+    ['another node', () => path.join(secrets, '2', 'shop', OP)],
+    ['a leaf that is not an operation id', () => path.join(secrets, '1', 'shop', 'not-a-uuid')],
+    ['a folder below an overlay', () => path.join(secrets, '1', 'shop', OP, 'nested')],
+    ['the stack folder itself', () => path.join(secrets, '1', 'shop')],
+    ['a dot segment', () => `${secrets}/1/copy/../shop/${OP}`],
+    ['a current-folder segment', () => `${secrets}/1/./shop/${OP}`],
+    ['a doubled separator', () => `${secrets}/1//shop/${OP}`],
+    ['a trailing separator', () => `${secrets}/1/shop/${OP}/`],
+    ['a relative path', () => path.join('git-secrets', '1', 'shop', OP)],
+    ['a lookalike secrets folder', () => path.join(dataDir, 'git-secrets-old', '1', 'shop', OP)],
+  ])('refuses %s', (_label, candidate) => {
+    expect(isStackDecryptOverlayPath(candidate(), 1, 'shop')).toBe(false);
+  });
+
+  it('refuses a path through a link to the overlay area', () => {
+    const lookalike = path.join(root, 'elsewhere');
+    fs.symlinkSync(secrets, lookalike);
+    expect(isStackDecryptOverlayPath(path.join(lookalike, '1', 'shop', OP), 1, 'shop')).toBe(false);
+  });
+
+  it('refuses an overlay leaf that is a link to another folder', () => {
+    const foreign = path.join(root, 'foreign');
+    fs.mkdirSync(foreign);
+    fs.symlinkSync(foreign, path.join(secrets, '1', 'shop', OP));
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(false);
+  });
+
+  it('refuses an overlay whose stack folder is a link', () => {
+    const foreign = path.join(root, 'foreign-stack');
+    fs.mkdirSync(foreign);
+    fs.symlinkSync(foreign, path.join(secrets, '1', 'linked'));
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'linked', OP), 1, 'linked')).toBe(false);
+  });
+
+  it('refuses an overlay leaf that is a file', () => {
+    fs.writeFileSync(path.join(secrets, '1', 'shop', OP), 'x');
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(false);
+  });
+
+  it.each([
+    ['a node id that is not a positive integer', 0, 'shop'],
+    ['an invalid stack name', 1, '..'],
+  ])('refuses %s', (_label, nodeId, stackName) => {
+    expect(isStackDecryptOverlayPath(path.join(secrets, String(nodeId), stackName, OP), nodeId, stackName)).toBe(false);
+  });
+});

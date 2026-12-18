@@ -301,6 +301,61 @@ export class GitOpsDecryptOverlay {
   }
 }
 
+/**
+ * Whether `candidate` names a decrypt overlay of this node's stack:
+ * `<git-secrets>/<nodeId>/<stackName>/<operation uuid>`, with nothing else.
+ *
+ * A Git deploy with encrypted inputs runs Compose inside the overlay, so its
+ * containers record the overlay as their Compose working folder, and the
+ * overlay is destroyed once the deploy ends. The project-claim guard reads that
+ * recorded folder on the next deploy or delete, so it has to tell the stack's
+ * own earlier overlay apart from a folder that belongs to someone else.
+ *
+ * The match is strict: an absolute, already normalised path (no dot segments,
+ * repeated or trailing separators), directly under the git-secrets base in
+ * its configured or its resolved form (Compose records the resolved working
+ * folder), with exactly this node id, this stack name and a uuid leaf. Any
+ * part of it below the base that still exists must be a real directory rather
+ * than a link; a part that cannot be inspected fails closed.
+ */
+export function isStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): boolean {
+  if (!Number.isInteger(nodeId) || nodeId <= 0 || !isValidStackName(stackName)) return false;
+  if (!path.isAbsolute(candidate) || path.normalize(candidate) !== candidate || candidate.endsWith(path.sep)) return false;
+  const configured = path.resolve(gitSecretsAreaBase());
+  const bases = [configured];
+  try {
+    const real = fs.realpathSync(configured);
+    if (real !== configured) bases.push(real);
+  } catch {
+    // An absent git-secrets area has no resolved form; the configured one stands.
+  }
+  const expected = [String(nodeId), stackName];
+  const base = bases.find((root) => {
+    const segments = path.relative(root, candidate).split(path.sep);
+    return segments.length === 3
+      && segments[0] === expected[0]
+      && segments[1] === expected[1]
+      && OVERLAY_OPERATION_ID_RE.test(segments[2]);
+  });
+  if (base === undefined) return false;
+  const nodeDir = path.join(base, expected[0]);
+  const stackDir = path.join(nodeDir, expected[1]);
+  for (const part of [nodeDir, stackDir, candidate]) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(part);
+    } catch (err) {
+      // The overlay is gone after its deploy; that is the case this answers.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      return false;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  }
+  // The overlay still exists (its deploy is running, or a crash left it) and
+  // every part of it below the base is a real directory.
+  return true;
+}
+
 export function scrubOverlayPaths(message: string, dataDir: string): string {
   const overlayRoot = path.join(dataDir, GIT_SECRETS_ROOT_NAME);
   return message.split(overlayRoot).join('[git-secrets-overlay]');
