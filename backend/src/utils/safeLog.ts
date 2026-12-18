@@ -20,45 +20,61 @@ export function sanitizeForLog(value: unknown): string {
 
 /** Longest run of separator characters a key may be broken by and still be followed. */
 const KEY_GAP_MAX = 64;
-/** Data characters after the separator `1`: exact for a standard key, generous for the post-quantum form. */
+/** Letters and digits redacted after the prefix: a standard key's data, or the post-quantum form's. */
 const KEY_DATA_MAX = 58;
 const PQ_KEY_DATA_MAX = 160;
 /**
- * Data characters, from the key alphabet, that must follow the prefix before
- * anything is redacted. Text that only names the prefix ("expected
- * AGE-SECRET-KEY-1, got ...") is left as written.
+ * An escape a serialized line writes for one character: `\n`, `\t`, `\"`, `\\`,
+ * `\x0B`, `\u000b`, `\u{b}`, `\U0000000b`, octal `\013`, a percent escape
+ * `%0B`, or an HTML entity `&#11;`, `&#x0B;`, `&nbsp;`.
  */
-const KEY_DATA_MIN = 20;
-/** Characters outside the key alphabet those first data characters may hold, for a mistyped key. */
-const KEY_STRAYS_ALLOWED = 2;
-/** The Bech32 alphabet a key's data is written in. `b`, `i`, `o` and `1` are not in it. */
-const BECH32 = new Set('qpzry9x8gf2tvdw0s3jn54khce6mua7l');
-/** An escape a serialized log writes: `\n`, `\t`, `\"`, `\\`, `\u000b` and the like. */
-const ESCAPE = /\\(?:u[0-9A-Fa-f]{4}|[nrtbfv"/\\])/y;
+const ESCAPE_BODY = String.raw`\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[nrtbfv"'/\\])`
+  + String.raw`|%[0-9A-Fa-f]{2}|&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});`;
+const ESCAPE = new RegExp(ESCAPE_BODY, 'y');
+// The escape is tried first at a backslash, `%` or `&`; the generic run stops
+// before those characters so it cannot swallow the start of one.
+const ESCAPES = new RegExp(`${ESCAPE_BODY}|[^0-9A-Za-z\\\\%&]+|[\\\\%&]`, 'g');
+
+/** One character as the key view reads it: an ASCII letter or digit, lower-cased, or null. */
+function keyViewChar(ch: string): string | null {
+  if (/[0-9A-Za-z]/.test(ch)) return ch.toLowerCase();
+  // A fullwidth or other compatibility form of a letter or digit reads as it.
+  if (ch.charCodeAt(0) > 0x7f) {
+    const folded = ch.normalize('NFKC');
+    if (/^[0-9A-Za-z]$/.test(folded)) return folded.toLowerCase();
+  }
+  return null;
+}
 
 /**
  * Replace every age secret key in text. A parser that rejects a key quotes it
- * in its error, and a key with one character wrong is still the key, since
- * its checksum can correct it. Both log scrubbers run this, so a message that
- * reaches a log line through either one cannot carry a key.
+ * in its error, and a key with typos in it is still the key, since its checksum
+ * can correct it. Both log scrubbers run this, so a message that reaches a log
+ * line through either one cannot carry a key.
  *
- * A key is found on a view of the text that keeps only letters and digits:
- * everything else (spaces, line breaks, quotes and `+` from a split string,
- * commas, dots, zero-width and other invisible characters, control
- * characters) and every escape of a serialized line (`\n`, `\t`, `\"`, `\\`,
- * `\u000b`) are separators. On that view the key is `AGE-SECRET-KEY-1` or
- * `AGE-SECRET-KEY-PQ-1` without its hyphens, then its data up to a key's
- * length; a run of more than 64 separators ends it. The prefix is a key when
- * at least 18 of the next 20 data characters are in the key alphabet (two
- * strays allowed for a mistyped key); then the whole data window is redacted,
- * whatever it holds. Otherwise it is a mention of the prefix, left alone. The
- * matched span is
- * mapped back and replaced in the text as written. One pass builds the view
- * and one scans it, so the cost is linear in the input.
+ * No leak is acceptable and over-redaction is: after every occurrence of the
+ * prefix the text is redacted as far as a key could reach, whatever it holds.
+ * The prefix and the key are read on a view of the text that keeps only
+ * letters and digits (a compatibility form such as a fullwidth letter reads as
+ * the plain one); everything else, and every escape a serialized line writes
+ * for one character, is a separator. On that view the prefix is
+ * `AGE-SECRET-KEY-1` or `AGE-SECRET-KEY-PQ-1` without its hyphens, and the
+ * redaction runs over the next 58 letters and digits (160 for the post-quantum
+ * form), stopping earlier only at a run of more than 64 separators. Every
+ * occurrence of the prefix is taken on its own and the ranges are joined, so
+ * a mention of the prefix just before a key cannot use up the window and let
+ * the key's tail through. Text that only mentions the prefix is redacted with
+ * what follows it, by design: product messages name "an age secret key" in
+ * words instead. One pass builds the view and one scans it, so the cost is
+ * linear in the input.
+ *
+ * Known limits: a typo inside the prefix itself, a look-alike letter that is
+ * not a compatibility form (a Cyrillic `А`), or a gap of more than 64
+ * separators inside a key are not followed.
  */
 export function redactAgeSecretKeys(value: string): string {
   // Most text holds no key; the native scans below decide that cheaply.
-  if (!/agesecretkey/i.test(value.replace(/\\(?:u[0-9A-Fa-f]{4}|[nrtbfv"/\\])|[^0-9A-Za-z\\]+|\\/g, ''))) return value;
+  if (!/agesecretkey/i.test(value.normalize('NFKC').replace(ESCAPES, ''))) return value;
   const view: string[] = [];
   const origin: number[] = [];
   let gap = 0;
@@ -70,47 +86,54 @@ export function redactAgeSecretKeys(value: string): string {
       i += escape[0].length;
       continue;
     }
-    const ch = value[i];
-    if (/[0-9A-Za-z]/.test(ch)) {
+    // Code points, not code units, so a character outside the BMP is one.
+    const ch = String.fromCodePoint(value.codePointAt(i)!);
+    const read = keyViewChar(ch);
+    if (read !== null) {
       if (gap > KEY_GAP_MAX) {
         view.push('|');
         origin.push(-1);
       }
-      view.push(ch.toLowerCase());
+      view.push(read);
       origin.push(i);
       gap = 0;
     } else {
       gap += 1;
     }
-    i += 1;
+    i += ch.length;
   }
   const flat = view.join('');
-  const spans: Array<{ start: number; end: number; pq: boolean }> = [];
+  const ranges: Array<{ start: number; end: number; pq: boolean }> = [];
   const prefix = /agesecretkey(pq)?1/g;
   let match: RegExpExecArray | null;
   while ((match = prefix.exec(flat)) !== null) {
     const pq = match[1] !== undefined;
     const dataStart = match.index + match[0].length;
     const limit = dataStart + (pq ? PQ_KEY_DATA_MAX : KEY_DATA_MAX);
-    // The data window runs to a long gap or a key's length. Whether it is a
-    // key is decided on its first characters only; once it is, the whole
-    // window is redacted, so a key with typos in it never keeps its tail.
     let end = dataStart;
     while (end < flat.length && end < limit && flat[end] !== '|') end += 1;
-    if (end - dataStart < KEY_DATA_MIN) continue;
-    let keyChars = 0;
-    for (let j = dataStart; j < dataStart + KEY_DATA_MIN; j += 1) {
-      if (BECH32.has(flat[j])) keyChars += 1;
+    const lastChar = origin[end - 1];
+    ranges.push({ start: origin[match.index], end: lastChar + String.fromCodePoint(value.codePointAt(lastChar)!).length, pq });
+    // The next search starts just after this prefix, not after its window, so
+    // a later prefix inside the window opens a window of its own.
+    prefix.lastIndex = match.index + 1;
+  }
+  // Ranges arrive in order of their start; join those that overlap or touch.
+  const joined: Array<{ start: number; end: number; pq: boolean }> = [];
+  for (const range of ranges) {
+    const last = joined[joined.length - 1];
+    if (last && range.start <= last.end) {
+      last.end = Math.max(last.end, range.end);
+      last.pq = last.pq || range.pq;
+    } else {
+      joined.push({ ...range });
     }
-    if (keyChars < KEY_DATA_MIN - KEY_STRAYS_ALLOWED) continue;
-    spans.push({ start: origin[match.index], end: origin[end - 1] + 1, pq });
-    prefix.lastIndex = end;
   }
   let out = '';
   let from = 0;
-  for (const span of spans) {
-    out += value.slice(from, span.start) + (span.pq ? 'AGE-SECRET-KEY-PQ-1[redacted]' : 'AGE-SECRET-KEY-1[redacted]');
-    from = span.end;
+  for (const range of joined) {
+    out += value.slice(from, range.start) + (range.pq ? 'AGE-SECRET-KEY-PQ-1[redacted]' : 'AGE-SECRET-KEY-1[redacted]');
+    from = range.end;
   }
   return out + value.slice(from);
 }
