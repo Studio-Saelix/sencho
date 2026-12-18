@@ -1332,16 +1332,108 @@ describe('age secret key redaction, escapes and mentions', () => {
     }
   });
 
-  it('leaves text that only names the prefix as written, and still redacts a key beside it', async () => {
+  it('redacts what follows any mention of the prefix, by design, and a key after a mention whole', async () => {
+    // No leak is acceptable and over-redaction is: a mention of the prefix is
+    // redacted with what follows it. Product messages say "age secret key" in
+    // words, so none of them is mangled this way.
     const mention = 'expected AGE-SECRET-KEY-1, got something else for stack web on node alpha';
-    expect(redactSensitiveText(mention)).toBe(mention);
-    expect(sanitizeForLog(mention)).toBe(mention);
+    expect(redactSensitiveText(mention)).toMatch(/^expected AGE-SECRET-KEY-1\[redacted\]/);
     const age = await import('age-encryption');
     const key = await age.generateIdentity();
     const mistyped = await oneCharacterOffKey();
     for (const secret of [key, mistyped, key.toLowerCase()]) {
-      const scrubbed = redactSensitiveText(`${mention}; pasted ${secret} instead`);
-      expect(scrubbed).toBe(`${mention}; pasted AGE-SECRET-KEY-1[redacted] instead`);
+      for (const scrubbed of [redactSensitiveText(`expected AGE-SECRET-KEY-1, got ${secret}`), sanitizeForLog(`expected AGE-SECRET-KEY-1, got ${secret}`)]) {
+        expect(leakedFragment(scrubbed.toUpperCase(), secret.toUpperCase())).toBeNull();
+      }
+    }
+  });
+
+});
+
+describe('no fragment of an age secret key survives, whatever surrounds it', () => {
+  const OUT_OF_ALPHABET = ['b', 'i', 'o', '1'];
+
+  async function freshKey(): Promise<{ key: string; data: string }> {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    return { key, data: key.slice('AGE-SECRET-KEY-1'.length) };
+  }
+
+  function bothScrubbers(text: string): string[] {
+    return [sanitizeForLog(text), redactSensitiveText(text)];
+  }
+
+  it('redacts a key with 0 to 8 typos outside the key alphabet in its first 20 characters', async () => {
+    const { key, data } = await freshKey();
+    for (let typos = 0; typos <= 8; typos += 1) {
+      const chars = data.split('');
+      for (let t = 0; t < typos; t += 1) chars[t * 2 + 1] = OUT_OF_ALPHABET[t % OUT_OF_ALPHABET.length];
+      const mistyped = `AGE-SECRET-KEY-1${chars.join('')}`;
+      for (const scrubbed of bothScrubbers(`bad key ${mistyped} rejected`)) {
+        expect(leakedFragment(scrubbed.toUpperCase(), mistyped.toUpperCase()), `${typos} typos`).toBeNull();
+        expect(leakedFragment(scrubbed.toUpperCase(), key), `${typos} typos`).toBeNull();
+      }
+    }
+    // The shape the review found: AGE-SECRET-KEY-16G7bM8AWiNGTo94...
+    const shown = `AGE-SECRET-KEY-1${data.slice(0, 4)}b${data.slice(5, 9)}i${data.slice(10, 14)}o${data.slice(15)}`;
+    for (const scrubbed of bothScrubbers(shown)) expect(leakedFragment(scrubbed.toUpperCase(), shown.toUpperCase())).toBeNull();
+  });
+
+  it('redacts a key that follows a mention of the prefix, through its last character', async () => {
+    const { key } = await freshKey();
+    for (const scrubbed of bothScrubbers(`expected AGE-SECRET-KEY-1, got ${key}`)) {
+      expect(leakedFragment(scrubbed, key)).toBeNull();
+      // The two windows overlap and are joined: one marker, nothing after it.
+      expect(scrubbed).toBe('expected AGE-SECRET-KEY-1[redacted]');
+    }
+  });
+
+  it('reads Node, Python, C, percent and HTML escapes as separators, in the prefix and in the key', async () => {
+    const { key, data } = await freshKey();
+    const escapes = ['\\x0B', '\\x0b', '\\U0000000b', '\\013', '\\0', '\\u{b}', '\\u000b', '%0B', '%0b', '&#11;', '&#x0B;', '&nbsp;', '\\v', '\\f', '\\b', "\\'"];
+    for (const esc of escapes) {
+      const inPrefix = `AGE-SECRET-${esc}KEY-1${data}`;
+      const fiveInData = `AGE-SECRET-KEY-1${data.slice(0, 10)}${esc}${data.slice(10, 20)}${esc}${data.slice(20, 30)}${esc}${data.slice(30, 40)}${esc}${data.slice(40, 50)}${esc}${data.slice(50)}`;
+      for (const form of [inPrefix, fiveInData]) {
+        for (const scrubbed of bothScrubbers(`x ${form} y`)) {
+          expect(leakedFragment(scrubbed.toUpperCase(), key), `${esc} in ${form === inPrefix ? 'prefix' : 'data'}`).toBeNull();
+        }
+      }
+    }
+  });
+
+  it('follows a key across gaps up to the bound, and a fullwidth prefix', async () => {
+    const { key, data } = await freshKey();
+    for (const width of [1, 8, 16, 32, 63, 64]) {
+      const gap = ' '.repeat(width);
+      const split = `AGE-SECRET-KEY-1${data.slice(0, 29)}${gap}${data.slice(29)}`;
+      // The hyphen before `1` is a separator too, so the gap there is one wider.
+      const inPrefix = `AGE-SECRET-KEY-${gap.slice(1)}1${data}`;
+      for (const form of [split, inPrefix]) {
+        for (const scrubbed of bothScrubbers(form)) expect(leakedFragment(scrubbed.toUpperCase(), key), `gap ${width}`).toBeNull();
+      }
+    }
+    const fullwidth = `ＡＧＥ-SECRET-KEY-1${data}`;
+    for (const scrubbed of bothScrubbers(fullwidth)) expect(leakedFragment(scrubbed.toUpperCase(), key)).toBeNull();
+  });
+
+  it('stays linear on 100 KB of hostile input with escapes and repeated prefixes', () => {
+    const inputs = [
+      'AGE-SECRET-KEY-1'.repeat(6_400),
+      'expected AGE-SECRET-KEY-1, got '.repeat(3_300),
+      `AGE-SECRET-KEY-1${'\\x0B'.repeat(25_000)}`,
+      `AGE-SECRET-KEY-1${'&#x0B;'.repeat(16_000)}`,
+      `${'%0B'.repeat(33_000)}AGE-SECRET-KEY-1`,
+      '\\'.repeat(100_000),
+      '&'.repeat(100_000),
+      `${'Ａ'.repeat(50_000)}AGE-SECRET-KEY-1${'Q'.repeat(50_000)}`,
+    ];
+    for (const input of inputs) {
+      const started = process.hrtime.bigint();
+      redactSensitiveText(input);
+      sanitizeForLog(input);
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      expect(ms, input.slice(0, 24)).toBeLessThan(200);
     }
   });
 });

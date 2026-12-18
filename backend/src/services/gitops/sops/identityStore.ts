@@ -40,7 +40,9 @@ const NOT_BLUEPRINT_TARGET = `application_id != '${BLUEPRINT_TARGET_SCOPE}'`;
  */
 export class InvalidAgeIdentityError extends Error {
   constructor() {
-    super('That is not a valid age key. Paste the whole key: the line that starts with AGE-SECRET-KEY-1.');
+    // Says "age secret key" in words: the literal prefix would be redacted,
+    // with what follows it, wherever this message is logged.
+    super('That is not a valid age key. Paste the whole age secret key, the line age-keygen printed.');
     this.name = 'InvalidAgeIdentityError';
   }
 }
