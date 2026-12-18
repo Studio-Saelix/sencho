@@ -396,19 +396,31 @@ function defaultNodeName(nodeId: number): string {
 
 /**
  * A generation-level env-file problem in one sentence with its remedy. The
- * same for every node, so preflight and dispatch say it the same way.
+ * same for every node, so preflight and dispatch say it the same way. A path
+ * that cannot be delivered names the cause its spelling shows; one that is
+ * spelled plainly is a link, a directory, or a name Sencho keeps.
  */
 export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large' | 'invalid_path', file: string): string {
+  const shown = file.replace(/\0/g, '\\0');
   switch (kind) {
     case 'input_missing':
       if (file !== file.trim()) {
-        return `The generation declares "${file}" but holds no file by that name: a space at the start or end of an env_file path is part of the name, as Compose reads it. Remove the space from the entry, or commit a file by that exact name, then retry.`;
+        return `The generation declares "${shown}" but holds no file by that name: a space at the start or end of an env_file path is part of the name, as Compose reads it. Remove the space from the entry, or commit a file by that exact name, then retry.`;
       }
-      return `The generation declares "${file}" but does not hold it, so the rollout cannot deliver it. Commit it to the repository, or mark the env_file entry required: false, then retry.`;
+      return `The generation declares "${shown}" but does not hold it, so the rollout cannot deliver it. Commit it to the repository, or mark the env_file entry required: false, then retry.`;
     case 'input_too_large':
-      return `"${file}" is larger than a rollout carries (64 KiB per file, 128 KiB in all). Make it smaller in the repository, then retry.`;
+      return `"${shown}" is larger than a rollout carries (64 KiB per file, 128 KiB in all). Make it smaller in the repository, then retry.`;
     case 'invalid_path':
-      return `"${file}" is not a file the rollout can deliver: it is a link or a directory, a name Sencho reserves, or a path with a backslash, which Compose on Linux reads as part of one file name. Make it a regular file in the repository under a plain relative path, then retry.`;
+      if (file.includes('\0')) {
+        return `"${shown}" holds a NUL character, which no file name can hold, so the rollout cannot deliver it. Remove it from the env_file entry, then retry.`;
+      }
+      if (file.includes('\\')) {
+        return `"${shown}" has a backslash, which Compose on Linux reads as part of one file name, so the rollout cannot deliver it. Write the path with forward slashes, then retry.`;
+      }
+      if (/^[./]*$/.test(file.trim())) {
+        return `"${shown}" names the stack directory, not a file. Point the env_file entry at a file, then retry.`;
+      }
+      return `"${shown}" is not a file the rollout can deliver: it is a link or a directory in the repository, or a name Sencho keeps for its own files (compose.yaml, .blueprint.json). Replace it with a regular file, renamed if it has one of those names, then retry.`;
   }
 }
 

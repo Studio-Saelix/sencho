@@ -221,7 +221,7 @@ describe('generation-level problems name the file and the remedy', () => {
   const cases: Array<[DeliveryBundle['problems'][number]['kind'], RegExp]> = [
     ['input_missing', /commit it to the repository|required: false/i],
     ['input_too_large', /make it smaller/i],
-    ['invalid_path', /regular file in the repository under a plain relative path/i],
+    ['invalid_path', /replace it with a regular file/i],
   ];
   for (const [kind, remedy] of cases) {
     it(`gives the same remedy at preflight and at dispatch for ${kind}`, async () => {

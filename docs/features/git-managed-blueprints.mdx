@@ -132,7 +132,8 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
 | The node runs a Sencho version that cannot receive environment files | Upgrade the node |
 | The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |
-| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), has a name Sencho reserves, or has a backslash in its path (Compose on Linux reads it as part of one file name) | Make it a regular file in the repository under a plain relative path |
+| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), or has a name Sencho keeps for its own files (`compose.yaml`, `.blueprint.json`) | Replace it with a regular file, renamed if it has one of those names |
+| A required `env_file` path has a backslash, which Compose on Linux reads as part of one file name, or a NUL character | Write the path with forward slashes and no NUL |
 | A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
 | A file is encrypted and no key opens it on the node that holds the Git source | Add the key in the source's [Repository secrets](/features/git-secrets) |
 | A file is encrypted and no key on another node opens it | Create a key on the node and add its recipient to the file (see [Encrypted environment files](#encrypted-environment-files)) |
@@ -145,7 +146,7 @@ Some `env_file` paths are host-owned: the rollout does not deliver them and auth
 - is absolute, such as `/etc/app/app.env`;
 - leads out of the directory that holds the compose file, such as `../shared.env` next to `apps/web/compose.yaml`, even when that file is in the repository.
 
-Any other path is read the way Compose cleans it, so `./config/../app.env` and `app.env/` both name `app.env`.
+A required path with a backslash is refused, unless reading its backslashes as slashes leads it out of the compose file's directory: that path is host-owned. Any other path is read the way Compose cleans it, so `./config/../app.env` and `app.env/` both name `app.env`.
 
 The Blueprint preview still lists a required host-owned file among the files that must exist on the target nodes.
 
