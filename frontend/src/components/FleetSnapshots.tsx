@@ -1100,7 +1100,7 @@ export default function FleetSnapshots() {
                                                     <TooltipProvider>
                                                         <Tooltip>
                                                             <TooltipTrigger asChild>
-                                                                <Button aria-label="Upload snapshot to cloud"
+                                                                <Button aria-label={`Upload snapshot ${snapshot.description || snapshot.id} to cloud`}
                                                                     variant="ghost"
                                                                     size="sm"
                                                                     className="h-7 px-2 text-xs"
@@ -1119,7 +1119,7 @@ export default function FleetSnapshots() {
                                                     </TooltipProvider>
                                                 )}
                                                 {isAdmin && (
-                                                    <Button aria-label="Delete snapshot"
+                                                    <Button aria-label={`Delete snapshot ${snapshot.description || snapshot.id}`}
                                                         variant="ghost"
                                                         size="sm"
                                                         className="h-7 px-2 text-xs text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

@@ -259,7 +259,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
                 </div>
                 {canManage && !isReplica && row.replicated_from_control === 0 && (
                   <div className="flex items-center gap-1 shrink-0">
-                    <Button aria-label="Edit acknowledgement"
+                    <Button
                       variant="ghost"
                       size="icon"
                       className="h-8 w-8 text-stat-subtitle hover:text-stat-value"
@@ -268,7 +268,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
                     >
                       <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
                     </Button>
-                    <Button aria-label="Remove acknowledgement"
+                    <Button
                       variant="ghost"
                       size="icon"
                       className="h-8 w-8 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

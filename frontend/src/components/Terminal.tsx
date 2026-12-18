@@ -283,14 +283,14 @@ export default function TerminalComponent({ stackName, nodeId, deploySessionId, 
               placeholder="Find in terminal..."
               className="h-7 w-48 border-none focus-visible:ring-0 bg-transparent text-sm min-h-0"
             />
-            <Button aria-label="Previous match" variant="ghost" size="icon" className="h-6 w-6" onClick={handleSearchPrev} title="Previous (Shift+Enter)">
+            <Button variant="ghost" size="icon" className="h-6 w-6" onClick={handleSearchPrev} title="Previous (Shift+Enter)">
               <ChevronUp className="w-4 h-4" />
             </Button>
-            <Button aria-label="Next match" variant="ghost" size="icon" className="h-6 w-6" onClick={handleSearchNext} title="Next (Enter)">
+            <Button variant="ghost" size="icon" className="h-6 w-6" onClick={handleSearchNext} title="Next (Enter)">
               <ChevronDown className="w-4 h-4" />
             </Button>
             <div className="w-px h-4 bg-border mx-1" />
-            <Button aria-label="Close search" variant="ghost" size="icon" className="h-6 w-6 hover:bg-destructive/10 hover:text-destructive" onClick={() => setIsSearchVisible(false)} title="Close (Esc)">
+            <Button variant="ghost" size="icon" className="h-6 w-6 hover:bg-destructive/10 hover:text-destructive" onClick={() => setIsSearchVisible(false)} title="Close (Esc)">
               <X className="w-4 h-4" />
             </Button>
           </div>

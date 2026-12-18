@@ -18,7 +18,8 @@ const SOURCES = import.meta.glob<string>(
 );
 // TooltipTrigger renders its own button unless asChild hands the trigger to a child.
 const BUTTON_TAGS = new Set(['Button', 'button', 'TooltipTrigger']);
-const NAME_ATTRS = new Set(['aria-label', 'aria-labelledby']);
+// A title also names the control for assistive technology.
+const NAME_ATTRS = new Set(['aria-label', 'aria-labelledby', 'title']);
 
 function lucideNames(sf: ts.SourceFile): Set<string> {
   const names = new Set<string>();
@@ -102,7 +103,11 @@ function scanText(file: string, text: string): string[] {
 }
 
 describe('icon-only buttons have accessible names', () => {
-  it('no Button or button holds only an icon without aria-label or aria-labelledby', () => {
+  it('scans the component sources (a moved glob must not pass vacuously)', () => {
+    expect(Object.keys(SOURCES).length).toBeGreaterThan(100);
+  });
+
+  it('no Button or button holds only an icon without a name', () => {
     const hits = Object.entries(SOURCES).flatMap(([file, text]) => scanText(file.slice('../'.length), text));
     expect(hits).toEqual([]);
   });

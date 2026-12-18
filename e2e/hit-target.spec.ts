@@ -186,16 +186,21 @@ test.describe('hit-target check (phone screens)', () => {
   });
 
   test('Support Sencho card: dismiss, open and snooze actions are 44px', async ({ page }) => {
+    const supportState = (userId: number) => ({
+      userId, campaignId: 'hit-target', enabled: true, eligible: true, eligibleAt: 1, status: 'active',
+      promptCount: 1, displayCount: 1, promptActive: true, promptId: 'prompt-1', promptDue: true,
+      lastPromptAt: 1, nextPromptAt: null, suppressionUntil: null, optedOutAt: null, selfReportedAt: null,
+      revision: 1, repositoryUrl: 'https://github.com/Studio-Saelix/sencho', manual: false,
+    });
     await page.route('**/api/community-support/state*', async (route) => {
       const userId = Number(new URL(route.request().url()).searchParams.get('expectedUserId') ?? 1);
-      await route.fulfill({
-        json: {
-          userId, campaignId: 'hit-target', enabled: true, eligible: true, eligibleAt: 1, status: 'active',
-          promptCount: 1, displayCount: 1, promptActive: true, promptId: 'prompt-1', promptDue: true,
-          lastPromptAt: 1, nextPromptAt: null, suppressionUntil: null, optedOutAt: null, selfReportedAt: null,
-          revision: 1, repositoryUrl: 'https://github.com/Studio-Saelix/sencho', manual: false,
-        },
-      });
+      await route.fulfill({ json: supportState(userId) });
+    });
+    // The card reserves its display through /shown; serve the same state so no
+    // real campaign row is written.
+    await page.route('**/api/community-support/shown*', async (route) => {
+      const body = route.request().postDataJSON() as { expectedUserId?: number } | null;
+      await route.fulfill({ json: { ok: true, state: supportState(body?.expectedUserId ?? 1) } });
     });
     await loginAs(page);
     const card = page.getByTestId('community-support-card');
@@ -214,5 +219,20 @@ test.describe('hit-target check (phone screens)', () => {
     await page.getByTestId('mobile-settings-list').getByRole('button', { name: /appearance/i }).click();
     await expect(page.getByRole('radiogroup', { name: 'Accent' })).toBeVisible();
     await expectNoViolations(page, 20);
+  });
+
+  test('settings: an ON/OFF switch keeps its width when toggled', async ({ page }) => {
+    await loginAs(page);
+    await page.getByRole('button', { name: /settings/i }).first().click();
+    await page.getByTestId('mobile-settings-list').getByRole('button', { name: /appearance/i }).click();
+    const toggle = page.getByRole('switch', { name: 'Reduced motion' });
+    await toggle.scrollIntoViewIfNeeded();
+    const widthOf = async () => (await toggle.boundingBox())?.width ?? 0;
+    const before = await widthOf();
+    expect(before).toBeGreaterThanOrEqual(60);
+    await toggle.click();
+    await expect.poll(widthOf).toBe(before);
+    await toggle.click();
+    await expect.poll(widthOf).toBe(before);
   });
 });

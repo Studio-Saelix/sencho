@@ -707,8 +707,8 @@ export function NotificationSuppressionSection({
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                                 <TogglePill checked={rule.enabled} onChange={() => handleToggleEnabled(rule)} className="scale-75" />
-                                <Button aria-label="Edit rule" variant="ghost" size="sm" onClick={() => startEdit(rule)} title="Edit"><Pencil className="w-4 h-4" strokeWidth={1.5} /></Button>
-                                <Button aria-label="Delete rule" variant="ghost" size="sm" className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground" title="Delete" onClick={() => setDeleteRuleId(rule.id)}>
+                                <Button aria-label={`Edit rule ${rule.name}`} variant="ghost" size="sm" onClick={() => startEdit(rule)} title="Edit"><Pencil className="w-4 h-4" strokeWidth={1.5} /></Button>
+                                <Button aria-label={`Delete rule ${rule.name}`} variant="ghost" size="sm" className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground" title="Delete" onClick={() => setDeleteRuleId(rule.id)}>
                                     <Trash2 className="w-4 h-4" strokeWidth={1.5} />
                                 </Button>
                             </div>

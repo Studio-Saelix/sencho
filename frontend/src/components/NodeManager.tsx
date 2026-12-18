@@ -495,7 +495,7 @@ export function NodeManager() {
                     <TooltipProvider>
                       <Tooltip>
                         <TooltipTrigger asChild>
-                          <Button aria-label="View schedules"
+                          <Button aria-label={`View schedules for ${node.name}`}
                             variant="ghost"
                             size="icon"
                             className="h-8 w-8"
