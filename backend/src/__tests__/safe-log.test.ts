@@ -1253,3 +1253,56 @@ describe('an age secret key split by each separator the redaction allows', () =>
     }
   });
 });
+
+describe('an age secret key hidden the ways serialized logs and pastes hide it', () => {
+  it('is redacted through long gaps, split strings, escaped line breaks, punctuation and invisible characters', async () => {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    const data = key.slice('AGE-SECRET-KEY-1'.length);
+    const a = data.slice(0, 20);
+    const b = data.slice(20, 40);
+    const c = data.slice(40);
+    const forms: Array<[string, string]> = [
+      ['eight spaces', `AGE-SECRET-KEY-1${a}        ${b}        ${c}`],
+      ['a split string', `"AGE-SECRET-KEY-1${a}" + "${b}" + "${c}"`],
+      ['a JSON-escaped line break', `{"msg":"AGE-SECRET-KEY-1${a}\\n${b}\\r\\n${c}"}`],
+      ['a comma and a dot', `AGE-SECRET-KEY-1${a},${b}.${c}`],
+      ['a soft hyphen', `AGE-SECRET-KEY-1${a}\u00AD${b}\u00AD${c}`],
+      ['an invisible separator', `AGE-SECRET-KEY-1${a}\u2063${b}\u2063${c}`],
+      ['an escaped break in the prefix', `AGE-SECRET-\\nKEY-1${data}`],
+      ['a mixed case prefix', `Age-Secret-Key-1${data.toLowerCase()}`],
+    ];
+    for (const [name, form] of forms) {
+      for (const scrubbed of [sanitizeForLog(`error: ${form} rejected`), redactSensitiveText(`error: ${form} rejected`)]) {
+        expect(leakedFragment(scrubbed.toUpperCase(), key), name).toBeNull();
+        expect(scrubbed, name).toMatch(/AGE-SECRET-KEY-1\[redacted\]/);
+      }
+    }
+  });
+
+  it('stops at the key\'s length and at a long gap, so the rest of the line survives', async () => {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    expect(redactSensitiveText(`checksum in ${key}: rejected by node`)).toBe('checksum in AGE-SECRET-KEY-1[redacted]: rejected by node');
+    expect(redactSensitiveText(`checksum in ${key.slice(0, 30)}${' '.repeat(40)}tail words`))
+      .toBe(`checksum in AGE-SECRET-KEY-1[redacted]${' '.repeat(40)}tail words`);
+    expect(redactSensitiveText('nothing secret here, just words')).toBe('nothing secret here, just words');
+  });
+
+  it('takes a few milliseconds on 100 KB of hostile input', () => {
+    const inputs = [
+      'AGE-SECRET-KEY-1'.repeat(6_400),
+      'a-g-e-s-e-c-r-e-t-k-e-y-1 '.repeat(4_000),
+      `AGE-SECRET-KEY-1${'\\n'.repeat(50_000)}`,
+      'x'.repeat(100_000),
+      `${'\u200B'.repeat(50_000)}AGE-SECRET-KEY-1${'Q\u200B'.repeat(25_000)}`,
+    ];
+    for (const input of inputs) {
+      const started = process.hrtime.bigint();
+      redactSensitiveText(input);
+      sanitizeForLog(input);
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      expect(ms, input.slice(0, 20)).toBeLessThan(150);
+    }
+  });
+});

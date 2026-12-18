@@ -18,37 +18,76 @@ export function sanitizeForLog(value: unknown): string {
   return redactAgeSecretKeys(s.replace(CONTROL_CHARS_REGEX, ''));
 }
 
-// Invisible characters a key can be split by when it is pasted or wrapped:
-// whitespace (CR and LF included) and the zero-width ones.
-const KEY_GAP = '[\\s\\u200B-\\u200D\\u2060\\uFEFF]{0,4}';
-/** A literal spelled so that up to four gap characters may sit between any two of its characters. */
-function spelledWithGaps(literal: string): string {
-  return literal.split('').map((ch) => ch.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&')).join(KEY_GAP);
-}
-// An age secret key is Bech32: `AGE-SECRET-KEY-1` (or the post-quantum
-// `AGE-SECRET-KEY-PQ-1`), then data from the Bech32 alphabet. Matched without
-// regard to case because Bech32 is, with gaps tolerated inside the prefix, and
-// the data run is followed through up to four separators at a time (gaps,
-// quotes, hyphens, underscores), so a key broken by a space, a line break, a
-// zero-width character or a quote is still caught. The run is bounded and its
-// separators and characters are disjoint classes, so the match is linear in
-// the input. It can take words that follow a key with it; an over-redacted
-// line costs a word, an under-redacted one leaks a key.
-const AGE_SECRET_KEY_REGEX = new RegExp(
-  `${spelledWithGaps('AGE-SECRET-KEY-')}${KEY_GAP}(?:(${spelledWithGaps('PQ-')})${KEY_GAP})?1`
-    + `(?:[\\s\\u200B-\\u200D\\u2060\\uFEFF'"\`_\\-]{0,4}[0-9A-Z]){0,240}`,
-  'gi',
-);
+/** Longest run of separator characters a key may be broken by and still be followed. */
+const KEY_GAP_MAX = 16;
+/** Data characters after the separator `1`: exact for a standard key, generous for the post-quantum form. */
+const KEY_DATA_MAX = 58;
+const PQ_KEY_DATA_MAX = 160;
+/** A literal two-character escape as a serialized log writes a line break or tab. */
+const ESCAPED_BREAK = /\\[nrt]/y;
 
 /**
  * Replace every age secret key in text. A parser that rejects a key quotes it
  * in its error, and a key with one character wrong is still the key, since
  * its checksum can correct it. Both log scrubbers run this, so a message that
  * reaches a log line through either one cannot carry a key.
+ *
+ * A key is found on a view of the text that keeps only letters and digits:
+ * everything else (spaces, line breaks, quotes and `+` from a split string,
+ * commas, dots, zero-width and other invisible characters, control
+ * characters) and the escaped `\n`, `\r` and `\t` of a serialized line are
+ * separators. On that view the key is `AGE-SECRET-KEY-1` or
+ * `AGE-SECRET-KEY-PQ-1` without its hyphens, then its data, up to a key's
+ * length; a run of more than sixteen separators ends it. The matched span is
+ * mapped back and replaced in the text as written. One pass builds the view
+ * and one scans it, so the cost is linear in the input.
  */
 export function redactAgeSecretKeys(value: string): string {
-  return value.replace(AGE_SECRET_KEY_REGEX, (_match, pq: string | undefined) =>
-    (pq ? 'AGE-SECRET-KEY-PQ-1[redacted]' : 'AGE-SECRET-KEY-1[redacted]'));
+  // Most text holds no key; the native scans below decide that cheaply.
+  if (!/agesecretkey/i.test(value.replace(/\\[nrt]|[^0-9A-Za-z\\]+|\\/g, ''))) return value;
+  const view: string[] = [];
+  const origin: number[] = [];
+  let gap = 0;
+  for (let i = 0; i < value.length;) {
+    ESCAPED_BREAK.lastIndex = i;
+    if (ESCAPED_BREAK.test(value)) {
+      gap += 2;
+      i += 2;
+      continue;
+    }
+    const ch = value[i];
+    if (/[0-9A-Za-z]/.test(ch)) {
+      if (gap > KEY_GAP_MAX) {
+        view.push('|');
+        origin.push(-1);
+      }
+      view.push(ch.toLowerCase());
+      origin.push(i);
+      gap = 0;
+    } else {
+      gap += 1;
+    }
+    i += 1;
+  }
+  const flat = view.join('');
+  const spans: Array<{ start: number; end: number; pq: boolean }> = [];
+  const prefix = /agesecretkey(pq)?1/g;
+  let match: RegExpExecArray | null;
+  while ((match = prefix.exec(flat)) !== null) {
+    const pq = match[1] !== undefined;
+    let end = match.index + match[0].length;
+    const limit = end + (pq ? PQ_KEY_DATA_MAX : KEY_DATA_MAX);
+    while (end < flat.length && end < limit && flat[end] !== '|') end += 1;
+    spans.push({ start: origin[match.index], end: origin[end - 1] + 1, pq });
+    prefix.lastIndex = end;
+  }
+  let out = '';
+  let from = 0;
+  for (const span of spans) {
+    out += value.slice(from, span.start) + (span.pq ? 'AGE-SECRET-KEY-PQ-1[redacted]' : 'AGE-SECRET-KEY-1[redacted]');
+    from = span.end;
+  }
+  return out + value.slice(from);
 }
 
 /**
