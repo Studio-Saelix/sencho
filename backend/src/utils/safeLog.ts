@@ -31,13 +31,14 @@ const PQ_KEY_DATA_MAX = 160;
 const ESCAPE_BODY = String.raw`\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[nrtbfv"'/\\])`
   + String.raw`|%[0-9A-Fa-f]{2}|&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});`;
 const ESCAPE = new RegExp(ESCAPE_BODY, 'y');
-// The escape is tried first at a backslash, `%` or `&`; the generic run stops
-// before those characters so it cannot swallow the start of one.
-const ESCAPES = new RegExp(`${ESCAPE_BODY}|[^0-9A-Za-z\\\\%&]+|[\\\\%&]`, 'g');
 
 /** One character as the key view reads it: an ASCII letter or digit, lower-cased, or null. */
 function keyViewChar(ch: string): string | null {
-  if (/[0-9A-Za-z]/.test(ch)) return ch.toLowerCase();
+  if (ch.length === 1) {
+    const code = ch.charCodeAt(0);
+    if ((code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x7a)) return ch;
+    if (code >= 0x41 && code <= 0x5a) return String.fromCharCode(code + 0x20);
+  }
   // A fullwidth or other compatibility form of a letter or digit reads as it.
   if (ch.charCodeAt(0) > 0x7f) {
     const folded = ch.normalize('NFKC');
@@ -73,18 +74,23 @@ function keyViewChar(ch: string): string | null {
  * separators inside a key are not followed.
  */
 export function redactAgeSecretKeys(value: string): string {
-  // Most text holds no key; the native scans below decide that cheaply.
-  if (!/agesecretkey/i.test(value.normalize('NFKC').replace(ESCAPES, ''))) return value;
+  // One reading of the text, with no cheaper pre-check in front of it: a
+  // pre-check that read the text any other way (normalizing first, say) could
+  // decide there is no key where this scan would find one.
   const view: string[] = [];
   const origin: number[] = [];
   let gap = 0;
   for (let i = 0; i < value.length;) {
-    ESCAPE.lastIndex = i;
-    const escape = ESCAPE.exec(value);
-    if (escape) {
-      gap += escape[0].length;
-      i += escape[0].length;
-      continue;
+    const code = value.charCodeAt(i);
+    // Only `\`, `%` and `&` open an escape.
+    if (code === 0x5c || code === 0x25 || code === 0x26) {
+      ESCAPE.lastIndex = i;
+      const escape = ESCAPE.exec(value);
+      if (escape) {
+        gap += escape[0].length;
+        i += escape[0].length;
+        continue;
+      }
     }
     // Code points, not code units, so a character outside the BMP is one.
     const ch = String.fromCodePoint(value.codePointAt(i)!);
