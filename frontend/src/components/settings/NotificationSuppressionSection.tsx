@@ -685,8 +685,8 @@ export function NotificationSuppressionSection({
 
                 {!loading && rules.map((rule) => (
                     <div key={rule.id} className="rounded-lg border border-card-border border-t-card-border-top bg-card text-card-foreground shadow-card-bevel transition-colors hover:border-t-card-border-hover p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        <div className="flex items-center justify-between gap-2 max-md:flex-wrap max-md:gap-y-1">
+                            <div className="flex items-center gap-2 min-w-0 flex-wrap max-md:basis-full">
                                 <BellOff className="w-4 h-4 text-muted-foreground shrink-0" strokeWidth={1.5} />
                                 <span className="font-medium text-sm truncate">{rule.name}</span>
                                 <Badge variant="outline" className="text-[10px] shrink-0">{APPLIES_TO_LABELS[rule.applies_to]}</Badge>
@@ -705,7 +705,7 @@ export function NotificationSuppressionSection({
                                     </Badge>
                                 )}
                             </div>
-                            <div className="flex items-center gap-1 shrink-0">
+                            <div className="flex items-center gap-1 shrink-0 max-md:ml-auto">
                                 <TogglePill checked={rule.enabled} onChange={() => handleToggleEnabled(rule)} className="scale-75 max-md:scale-100" />
                                 <Button aria-label={`Edit rule ${rule.name}`} variant="ghost" size="sm" onClick={() => startEdit(rule)} title="Edit"><Pencil className="w-4 h-4" strokeWidth={1.5} /></Button>
                                 <Button aria-label={`Delete rule ${rule.name}`} variant="ghost" size="sm" className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground" title="Delete" onClick={() => setDeleteRuleId(rule.id)}>

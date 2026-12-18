@@ -1,9 +1,10 @@
 import { hitTarget } from '@/lib/hit-target';
 import { cn } from '@/lib/utils';
+import type { LabelColor } from '@/components/label-types';
 
 interface ColorSwatchProps {
-  /** Name of the colour, as used by the `--label-<name>` CSS variable. */
-  color: string;
+  /** Name of the color, as used by the `--label-<name>` CSS variable. */
+  color: LabelColor;
   selected: boolean;
   /** Zero-based position among the swatches, for the accessible name. */
   index: number;
@@ -13,7 +14,7 @@ interface ColorSwatchProps {
 }
 
 /**
- * One choice in a colour picker. The visible dot keeps its desktop size; below
+ * One choice in a color picker. The visible dot keeps its desktop size; below
  * md the outer button grows to the 44px phone target and the dot sits inside
  * it. On phones the selected dot is enlarged on the child (a scale on the
  * button itself would shrink its hit area); from md up the button is scaled
@@ -24,7 +25,7 @@ export function ColorSwatch({ color, selected, index, total, onSelect, size = 'm
   return (
     <button
       type="button"
-      aria-label={`Colour ${index + 1} of ${total}, ${color}`}
+      aria-label={`Color ${index + 1} of ${total}, ${color}`}
       aria-pressed={selected}
       onClick={onSelect}
       className={hitTarget('grow', cn('inline-flex items-center justify-center rounded-full', box, selected && size === 'md' && 'md:scale-110'))}
