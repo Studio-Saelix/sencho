@@ -1284,8 +1284,8 @@ describe('an age secret key hidden the ways serialized logs and pastes hide it',
     const age = await import('age-encryption');
     const key = await age.generateIdentity();
     expect(redactSensitiveText(`checksum in ${key}: rejected by node`)).toBe('checksum in AGE-SECRET-KEY-1[redacted]: rejected by node');
-    expect(redactSensitiveText(`checksum in ${key.slice(0, 30)}${' '.repeat(40)}tail words`))
-      .toBe(`checksum in AGE-SECRET-KEY-1[redacted]${' '.repeat(40)}tail words`);
+    expect(redactSensitiveText(`checksum in ${key.slice(0, 46)}${' '.repeat(80)}tail words`))
+      .toBe(`checksum in AGE-SECRET-KEY-1[redacted]${' '.repeat(80)}tail words`);
     expect(redactSensitiveText('nothing secret here, just words')).toBe('nothing secret here, just words');
   });
 
@@ -1303,6 +1303,44 @@ describe('an age secret key hidden the ways serialized logs and pastes hide it',
       sanitizeForLog(input);
       const ms = Number(process.hrtime.bigint() - started) / 1e6;
       expect(ms, input.slice(0, 20)).toBeLessThan(150);
+    }
+  });
+});
+
+describe('age secret key redaction, escapes and mentions', () => {
+  it('reads every escape a serialized log writes, and long indents, as separators', async () => {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    const data = key.slice('AGE-SECRET-KEY-1'.length);
+    const a = data.slice(0, 20);
+    const b = data.slice(20, 40);
+    const c = data.slice(40);
+    const forms: Array<[string, string]> = [
+      ['unicode escapes', `AGE-SECRET-KEY-1${a}\\u000b\\u000b${b}\\u000b${c}`],
+      ['form feed and backspace escapes', `AGE-SECRET-KEY-1${a}\\f${b}\\b${c}`],
+      ['escaped quote, slash and backslash', `AGE-SECRET-KEY-1${a}\\"${b}\\/\\\\${c}`],
+      ['a twenty-space indent', `AGE-SECRET-KEY-1${a}${' '.repeat(20)}${b}${' '.repeat(20)}${c}`],
+      ['spaces inside the prefix', `AGE-SECRET-KEY-${' '.repeat(20)}1${data}`],
+      ['a unicode escape inside the prefix', `AGE-SECRET-\\u000bKEY-1${data}`],
+      ['a typo outside the key alphabet early in the key', `AGE-SECRET-KEY-1${data.slice(0, 10)}b${data.slice(11)}`],
+    ];
+    for (const [name, form] of forms) {
+      for (const scrubbed of [sanitizeForLog(`x ${form} y`), redactSensitiveText(`x ${form} y`)]) {
+        expect(leakedFragment(scrubbed.toUpperCase(), key), name).toBeNull();
+      }
+    }
+  });
+
+  it('leaves text that only names the prefix as written, and still redacts a key beside it', async () => {
+    const mention = 'expected AGE-SECRET-KEY-1, got something else for stack web on node alpha';
+    expect(redactSensitiveText(mention)).toBe(mention);
+    expect(sanitizeForLog(mention)).toBe(mention);
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    const mistyped = await oneCharacterOffKey();
+    for (const secret of [key, mistyped, key.toLowerCase()]) {
+      const scrubbed = redactSensitiveText(`${mention}; pasted ${secret} instead`);
+      expect(scrubbed).toBe(`${mention}; pasted AGE-SECRET-KEY-1[redacted] instead`);
     }
   });
 });
