@@ -19,6 +19,7 @@ import { SettingsCallout } from './SettingsCallout';
 import { SettingsActions, SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
 import { hitTarget } from '@/lib/hit-target';
+import { rowLabel } from '@/lib/a11yLabels';
 
 interface WebhookItem {
     id: number;
@@ -261,10 +262,10 @@ export function WebhooksSection() {
                             return (
                                 <div key={wh.id} className="border border-card-border rounded-md overflow-hidden bg-card">
                                     <div className="p-4 space-y-3">
-                                        <div className="flex items-center justify-between gap-3">
-                                            <div className="flex items-center gap-2 min-w-0">
+                                        <div className="flex items-center justify-between gap-3 max-md:flex-wrap">
+                                            <div className="flex items-center gap-2 min-w-0 max-md:w-full max-md:flex-wrap">
                                                 <Webhook className="w-4 h-4 text-stat-subtitle shrink-0" />
-                                                <span className="font-medium text-sm truncate text-stat-value">{wh.name}</span>
+                                                <span className="font-medium text-sm truncate text-stat-value max-md:basis-[calc(100%_-_1.5rem)]">{wh.name}</span>
                                                 <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle border border-card-border rounded px-1.5 py-0.5 shrink-0">
                                                     {wh.action}
                                                 </span>
@@ -295,7 +296,7 @@ export function WebhooksSection() {
                                             <div className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">Trigger URL</div>
                                             <div className="flex items-center gap-2">
                                                 <code className="flex-1 text-[11px] font-mono bg-muted px-2.5 py-1.5 rounded-md truncate">{triggerUrl}</code>
-                                                <Button aria-label="Copy URL" variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
+                                                <Button aria-label={rowLabel('Copy URL for', wh.name)} variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
                                                     <Copy className="w-3 h-3" />
                                                 </Button>
                                             </div>
@@ -307,6 +308,7 @@ export function WebhooksSection() {
                                         </div>
 
                                         <button
+                                            aria-label={rowLabel('Recent executions for', wh.name)}
                                             onClick={() => fetchHistory(wh.id!)}
                                             className={hitTarget('grow', 'flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors')}
                                         >

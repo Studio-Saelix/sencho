@@ -18,6 +18,7 @@ import { computeDocDrift, type DocDriftFinding } from '@/lib/docDrift';
 import { RollbackReadinessSection } from './RollbackReadinessSection';
 import { useNodes } from '@/context/NodeContext';
 import { Textarea } from '@/components/ui/textarea';
+import { hitTarget } from '@/lib/hit-target';
 
 interface StackDossierPanelProps {
   stackName: string;
@@ -51,8 +52,10 @@ const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat
 const MONO_FACT_CLASS = 'font-mono text-[11px]';
 const TEXTAREA_CLASS =
   'min-h-0 text-[12px] md:text-[12px] resize-y';
-const ACTION_CLASS =
-  'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40 disabled:hover:text-stat-subtitle';
+const ACTION_CLASS = hitTarget(
+  'grow',
+  'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40 disabled:hover:text-stat-subtitle',
+);
 
 function pickFields(data: unknown): StackDossierFields {
   const out = { ...EMPTY_DOSSIER_FIELDS };
@@ -385,7 +388,7 @@ export default function StackDossierPanel({ stackName, anatomy, canEdit }: Stack
                 data-testid="dossier-save-btn"
                 onClick={() => { void handleSave(); }}
                 disabled={saving || !dirty}
-                className="inline-flex items-center gap-1.5 rounded-md border border-brand/40 px-3 py-1.5 font-mono text-[10px] uppercase tracking-wide text-brand transition-colors hover:bg-brand/10 disabled:opacity-40 disabled:hover:bg-transparent"
+                className={hitTarget('grow', 'inline-flex items-center gap-1.5 rounded-md border border-brand/40 px-3 py-1.5 font-mono text-[10px] uppercase tracking-wide text-brand transition-colors hover:bg-brand/10 disabled:opacity-40 disabled:hover:bg-transparent')}
               >
                 <Save className={cn('h-3 w-3', saving && 'animate-pulse')} strokeWidth={1.5} />
                 {saving ? 'saving…' : 'save'}

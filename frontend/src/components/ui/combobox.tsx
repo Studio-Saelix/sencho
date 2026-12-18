@@ -97,11 +97,12 @@ export function Combobox({
   }, [filtered, hasGroups])
 
   return (
-    <div ref={wrapperRef} className={cn("relative w-full", className)}>
-      {/* Trigger: static button when closed, inline search input when open */}
+    <div ref={wrapperRef} className={cn("relative w-full", className, "max-md:h-auto")}>
+      {/* Trigger: static button when closed, inline search input when open. The open
+          field is 46px on phones so the input inside its 1px borders is the full 44px. */}
       {open ? (
         <div
-          className="flex h-9 w-full items-center rounded-md border border-ring bg-transparent px-3 text-sm shadow-sm ring-1 ring-ring"
+          className="flex h-9 w-full items-center rounded-md border border-ring bg-transparent px-3 text-sm shadow-sm ring-1 ring-ring max-md:h-[46px]"
         >
           <input
             ref={inputRef}
@@ -154,7 +155,7 @@ export function Combobox({
                       type="button"
                       onClick={() => handleSelect(option)}
                       className={cn(
-                        "relative flex w-full cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none hover:bg-accent hover:text-accent-foreground",
+                        hitTarget("grow", "relative flex w-full cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none hover:bg-accent hover:text-accent-foreground"),
                         value === option.value && "bg-accent/50"
                       )}
                     >
@@ -177,7 +178,7 @@ export function Combobox({
                   type="button"
                   onClick={() => handleSelect(option)}
                   className={cn(
-                    "relative flex w-full cursor-default select-none items-center rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent hover:text-accent-foreground",
+                    hitTarget("grow", "relative flex w-full cursor-default select-none items-center rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent hover:text-accent-foreground"),
                     value === option.value && "bg-accent/50"
                   )}
                 >

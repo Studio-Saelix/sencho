@@ -25,7 +25,11 @@ import { cn } from '@/lib/utils';
  */
 export type HitTargetMode = 'grow' | 'extend';
 
-const GROW = 'max-md:min-h-11 max-md:min-w-11';
+// Written in px, not rem: the Text size setting scales the root font size, and a
+// rem minimum (2.75rem, which is what min-h-11 computes to) would fall to 38.7px at
+// the smallest size. The theme maps spacing step 11 to 44px on phones as well (see
+// --touch-target in index.css) for controls that spell the step out by hand.
+const GROW = 'max-md:min-h-[44px] max-md:min-w-[44px]';
 const EXTEND =
   "relative max-md:after:absolute max-md:after:inset-[calc(50%_-_22px)] max-md:after:content-['']";
 

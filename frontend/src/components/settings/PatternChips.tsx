@@ -1,7 +1,7 @@
 import { forwardRef, useImperativeHandle, useState, type KeyboardEvent } from 'react';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
-import { X } from 'lucide-react';
+import { ChipRemoveButton } from '@/components/ui/chip-remove-button';
 import { validateStackPatternClient } from './stackPatternClient';
 
 export type PrepareSaveResult =
@@ -114,14 +114,7 @@ export const PatternChips = forwardRef<PatternChipsHandle, PatternChipsProps>(fu
           {patterns.map((s) => (
             <Badge key={s} variant="secondary" className="font-mono text-xs gap-1 pr-1">
               {s}
-              <button
-                type="button"
-                onClick={() => onChange(patterns.filter((p) => p !== s))}
-                className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
-                aria-label={`Remove ${s}`}
-              >
-                <X className="w-3 h-3" />
-              </button>
+              <ChipRemoveButton label={`Remove ${s}`} onClick={() => onChange(patterns.filter((p) => p !== s))} />
             </Badge>
           ))}
         </div>

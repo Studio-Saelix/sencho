@@ -7,7 +7,10 @@
  *
  * The scan reads JSX opening elements (so a tag and its className on different
  * lines are still one element). An element is interactive when it is a known
- * control, has an onClick, or has a button-like role.
+ * control, has an onClick, or has a button-like role. A className that names a
+ * top-level constant of the same file (ACTION_CLASS and the like) is read
+ * through to the constant's value, so moving the classes out of the JSX does not
+ * hide a scale.
  */
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -49,11 +52,22 @@ function isInteractive(tag: string, attrs: ts.JsxAttributes): boolean {
 export function scaledInteractiveElements(file: string, text: string): number[] {
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const lines: number[] = [];
+  const consts = new Map<string, string>();
+  for (const statement of sf.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const decl of statement.declarationList.declarations) {
+      if (ts.isIdentifier(decl.name) && decl.initializer) consts.set(decl.name.text, decl.initializer.getText());
+    }
+  }
+  const withConstants = (value: string): string => {
+    const named = value.match(/\b[A-Za-z_$][\w$]*\b/g) ?? [];
+    return [value, ...named.filter((id) => consts.has(id)).map((id) => consts.get(id) ?? '')].join(' ');
+  };
   const check = (node: ts.JsxOpeningElement | ts.JsxSelfClosingElement) => {
     if (!isInteractive(node.tagName.getText(), node.attributes)) return;
     for (const attr of node.attributes.properties) {
       if (!ts.isJsxAttribute(attr) || attr.name.getText() !== 'className') continue;
-      const value = attrText(attr);
+      const value = withConstants(attrText(attr));
       if (UNPREFIXED_SCALE.test(value) && !value.includes('max-md:scale-100')) {
         lines.push(sf.getLineAndCharacterOfPosition(node.getStart()).line + 1);
       }
@@ -93,5 +107,14 @@ describe('no transform scale on phone controls', () => {
     expect(scaledInteractiveElements('a.tsx', '<span className="scale-110" />')).toEqual([]);
     expect(scaledInteractiveElements('a.tsx', '<Button className="hover:scale-105" />')).toEqual([]);
     expect(scaledInteractiveElements('a.tsx', '<Button className="group-hover:scale-95 md:scale-110" />')).toEqual([]);
+  });
+
+  it('reads a className that names a constant of the same file', () => {
+    const scaled = "const ACTION = hitTarget('grow', 'scale-90 text-xs');\nexport const A = () => (\n  <button\n    onClick={go}\n    className={cn(ACTION, 'p-1')}\n  />\n);";
+    const reset = "const ACTION = 'scale-90 max-md:scale-100';\nexport const A = () => <button onClick={go} className={ACTION} />;";
+    const plain = "const ACTION = 'text-xs';\nexport const A = () => <button onClick={go} className={ACTION} />;";
+    expect(scaledInteractiveElements('a.tsx', scaled)).toEqual([3]);
+    expect(scaledInteractiveElements('a.tsx', reset)).toEqual([]);
+    expect(scaledInteractiveElements('a.tsx', plain)).toEqual([]);
   });
 });
