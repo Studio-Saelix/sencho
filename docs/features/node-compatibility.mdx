@@ -121,6 +121,8 @@ Every Sencho release ships with a static list of capabilities. The current list 
 | `remote-auto-update-checked-v1` | Auto-update runs on a node that are checked and verified from the control instance |
 | `gitops-source-controller` | Git sources and their source policy |
 | `blueprint-digest-pins-v1` | Digest-pinned Blueprint rollouts |
+| `blueprint-env-inputs-v1` | A node that writes the environment files a Git-managed Blueprint rollout carries and confirms them back to the control instance. A node without it is refused when the rollout carries environment files, and its row in the Environment files section reads "upgrade needed" |
+| `blueprint-sops-target-v1` | A node that holds its own keys for a Blueprint stack, answers the control instance's key check, and decrypts a rollout's age-encrypted environment files with those keys. A node without it is refused when the rollout carries such a file, and its row in the Environment files section reads "upgrade needed" |
 | `fleet-readiness-v1` | Per-node readiness evidence and the per-stack readiness rollup behind the Readiness tab |
 | `health-gate-observation-v1` | Health observation of a stack on a remote node, for health-gated rollouts and updates |
 | `candidate-image-gate-v1` | Evaluating the image an update would pull, resolved by digest for the node's platform, rather than the image the node already holds |
