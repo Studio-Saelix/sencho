@@ -18,6 +18,7 @@ import { promises as fsPromises } from 'fs';
 import path from 'path';
 import { parse as parseYaml } from 'yaml';
 import { normalizeEnvFileField } from '../../helpers/envFileResolution';
+import { isDynamicPath, isHostAbsolutePath } from '../../helpers/composeInputParse';
 import { BLUEPRINT_MARKER_FILENAME } from '../../helpers/blueprintMarker';
 import { isValidRelativeStackPath } from '../../utils/validation';
 import { sanitizeForLog } from '../../utils/safeLog';
@@ -142,7 +143,8 @@ export class MaterializationMissingError extends Error {
  * the rollout neither delivers nor requires it, and a rollback leaves it to the
  * ordinary read. Every reader of the delivered set takes it from here, so the
  * bundle, the preflight, the dispatch, a repair's requirement and a rollback
- * cannot disagree about it.
+ * cannot disagree about it. An env_file the compose names joins the set only
+ * when it is not host-owned (`isHostOwnedEnvFilePath`).
  */
 export function deliveredCapabilityEnvPaths(capability: Pick<SecretCapability, 'inputs'> | null): string[] {
   const paths: string[] = [];
@@ -151,6 +153,20 @@ export function deliveredCapabilityEnvPaths(capability: Pick<SecretCapability, '
     paths.push(input.materializedPath);
   }
   return paths;
+}
+
+/**
+ * Whether an `env_file` path belongs to the node's host rather than the
+ * repository: a dynamic path (`$VAR`, `${VAR}`, with or without a default), a
+ * home-relative or absolute path, or one that leaves the project directory.
+ * Discovery records exactly these as unmanaged (the same helpers decide it
+ * there), so a rollout never delivers or requires one: Compose on the node
+ * resolves it, and fails there when a required one is absent.
+ */
+export function isHostOwnedEnvFilePath(raw: string): boolean {
+  if (isDynamicPath(raw) || isHostAbsolutePath(raw)) return true;
+  const normalized = path.posix.normalize(raw.replace(/\\/g, '/'));
+  return normalized === '..' || normalized.startsWith('../');
 }
 
 /** The applied directory of a generation, validated against the managed root. */
@@ -259,8 +275,10 @@ export async function readAppliedDeliveryBundle(
   const addDeclared = (raw: string, required: boolean): void => {
     const rel = normalizeEnvInputPath(raw);
     if (rel === null) {
-      // An optional file outside the stack is the node's own: Compose reads it
-      // there when it exists, and the rollout neither delivers nor needs it.
+      // A path inside the repository the rollout cannot write as a file of its
+      // own (a reserved name, or one it cannot spell as a stack path). Host
+      // paths never reach here. An optional one is left alone; a required one
+      // refuses the rollout.
       if (required) problems.push({ path: raw, kind: 'invalid_path' });
       return;
     }
@@ -269,7 +287,9 @@ export async function readAppliedDeliveryBundle(
 
   // Compose reads the stack-root .env for interpolation whenever it exists.
   declared.set('.env', false);
-  for (const entry of declaredEnvFiles(composeContent)) addDeclared(entry.rawPath, entry.required);
+  for (const entry of declaredEnvFiles(composeContent)) {
+    if (!isHostOwnedEnvFilePath(entry.rawPath)) addDeclared(entry.rawPath, entry.required);
+  }
   const capability = parseSecretCapabilityFromJson(genRow.secret_capability_json ?? null);
   for (const rel of deliveredCapabilityEnvPaths(capability)) addDeclared(rel, true);
 

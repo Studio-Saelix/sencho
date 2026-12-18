@@ -3597,6 +3597,51 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, 'local.env'), 'utf8')).toBe('LOCAL=1\n');
   });
 
+  // Paths the repository cannot hold: they belong to the node's host, are not
+  // delivered, and are left to Compose on the node, which fails when a
+  // required one is absent there.
+  const HOST_OWNED: Array<[string, string]> = [
+    ['a dynamic path with a default', '${APP_ENV_FILE:-/etc/app/app.env}'],
+    ['a dynamic path with no default', '${APP_ENV_FILE}'],
+    ['a home-relative path', '~/app.env'],
+    ['an absolute path', '/etc/app/app.env'],
+    ['a path outside the repository', '../shared/app.env'],
+  ];
+
+  it.each(HOST_OWNED)('rolls out a required env_file that is %s, leaving it to the node', async (_name, envFile) => {
+    const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: ${JSON.stringify(envFile)}\n`, '.env': 'MODE=repo\n' });
+    const { auth, dispatch, deployStack } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    expect(deployStack).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(HOST_OWNED)('keeps, re-authorizes and repairs an application acknowledged before delivery whose env_file is %s', async (_name, envFile) => {
+    const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: ${JSON.stringify(envFile)}\n` });
+    const first = await rollOut(fixture);
+    expect(first.dispatch?.status).toBe('dispatched');
+    // As a build that delivered no environment files left it: no declared set
+    // recorded on the generation, no delivery evidence on the acked target.
+    const store = GitOpsStore.getInstance();
+    const db = DatabaseService.getInstance().getDb();
+    db.prepare('UPDATE gitops_generations SET env_inputs_digest = NULL WHERE id = ?').run(fixture.generationId);
+    db.prepare('UPDATE gitops_target_current SET applied_env_inputs_digest = NULL WHERE application_id = ?').run(fixture.applicationId);
+    const authorizedRef = store.getApplication(fixture.applicationId)!.rollout_authorization_ref;
+    expect(authorizedRef).toBeTruthy();
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    await withdrawUndeliveredEnvInputAuthorizations();
+    expect(store.getApplication(fixture.applicationId)!.rollout_authorization_ref).toBe(authorizedRef);
+    const again = await ensureRolloutAuthorization(fixture.applicationId, 'tester', 'manual', undefined, 'operator');
+    expect(again).toMatchObject({ ok: true });
+    const blueprint = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!;
+    const node = DatabaseService.getInstance().getNode(fixture.nodeId)!;
+    const repair = vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization').mockResolvedValue({ status: 'active' });
+    const repaired = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(blueprint, node);
+    expect(repaired, JSON.stringify(repaired)).toEqual({ status: 'active' });
+    expect(repair.mock.calls[0]?.[0]?.requireEnvInputs).toBeUndefined();
+  });
+
   it('(e) refuses a required env_file that is not in the repository, naming it', async () => {
     const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: app.env\n` });
     const { auth, dispatch, deployStack } = await rollOut(fixture);
