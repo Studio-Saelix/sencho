@@ -514,7 +514,10 @@ export async function writeDeliveredEnvInputs(
         // The copy is of the path itself, as the removal judges it: a link
         // there is no longer a regular file and is left alone, and a regular
         // file grown past the cap cannot be what was delivered (every
-        // delivery is within it), so it is kept as edited, unread.
+        // delivery is within it), so it is kept as edited, unread. A link out
+        // of the stack is judged the same way: kept as not a regular file and
+        // still recorded in the marker, so it stays reported; nothing is
+        // removed through it.
         const leaf = await fs.readRegularStackFile(stackName, prior.path, { maxBytes: ENV_INPUT_FILE_CAP_BYTES, leaf: true });
         if (leaf.status === 'not_regular') {
           outcome = 'not_regular';

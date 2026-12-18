@@ -407,6 +407,41 @@ describe('writing delivered environment files', () => {
   });
 });
 
+describe('the write phase refuses a file that grew past the cap', () => {
+  it('refuses before writing it, and puts back what it already wrote', async () => {
+    const disk = new Map<string, Buffer>([['a.env', Buffer.from('A=orig\n')], ['b.env', Buffer.from('B=orig\n')]]);
+    const written: string[] = [];
+    const fakeFs = {
+      readRegularStackFile: async (_stack: string, rel: string) => {
+        // b.env grew after the apply's pre-check: only this read sees it too large.
+        if (rel === 'b.env') return { status: 'too_large' as const, resolvedRel: rel };
+        const bytes = disk.get(rel);
+        return bytes ? { status: 'ok' as const, bytes, resolvedRel: rel } : { status: 'absent' as const, resolvedRel: rel };
+      },
+      writeStackFile: async (_stack: string, rel: string, content: string | Buffer) => {
+        written.push(rel);
+        disk.set(rel, Buffer.from(content));
+      },
+      removeRegularStackFile: async () => undefined,
+      removeDeliveredStackFile: async () => 'absent' as const,
+    };
+    const file = (rel: string, content: string) => ({
+      path: rel, encryption: 'none' as const, content: Buffer.from(content), sha256: sha256(content),
+    });
+
+    await expect(envInputs.writeDeliveredEnvInputs(
+      fakeFs as never,
+      'stack',
+      [file('a.env', 'A=new\n'), file('b.env', 'B=new\n')],
+      null,
+    )).rejects.toBeInstanceOf(envInputs.EnvInputRestoreTooLargeError);
+
+    expect(disk.get('a.env')?.toString()).toBe('A=orig\n');
+    expect(disk.get('b.env')?.toString()).toBe('B=orig\n');
+    expect(written.filter((rel) => rel === 'b.env')).toEqual([]);
+  });
+});
+
 describe('undo after a failed write', () => {
   it('puts back every copy it can when one restore fails, and names the one that did not', async () => {
     const disk = new Map<string, Buffer>([['a.env', Buffer.from('A=orig\n')], ['b.env', Buffer.from('B=orig\n')]]);
