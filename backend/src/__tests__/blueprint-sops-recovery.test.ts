@@ -40,7 +40,12 @@ afterAll(() => cleanupTestDb(tmpDir));
 let counter = 0;
 
 /** A Git-managed Blueprint on the hub, its source stack's key, and a generation recording the encrypted .env. */
-async function seedBlueprint(opts: { withSourceKey: boolean; extraInputs?: Array<Record<string, unknown>> }) {
+async function seedBlueprint(opts: {
+  withSourceKey: boolean;
+  extraInputs?: Array<Record<string, unknown>>;
+  /** Replaces the generation's managed, encrypted .env entry. */
+  envInput?: Record<string, unknown>;
+}) {
   counter += 1;
   const blueprintName = `bp-sops-${counter}`;
   const sourceStack = `src-sops-${counter}`;
@@ -96,11 +101,11 @@ async function seedBlueprint(opts: { withSourceKey: boolean; extraInputs?: Array
     secret_capability_json: JSON.stringify({
       policy: 'allow_plaintext',
       inputs: [
-        { role: 'env', encryption: 'sops-age', recipientIds: [RECIPIENT], sourcePath: '.env', materializedPath: '.env' },
+        opts.envInput ?? { role: 'env', encryption: 'sops-age', recipientIds: [RECIPIENT], sourcePath: '.env', materializedPath: '.env' },
         ...(opts.extraInputs ?? []),
       ],
       ready: true,
-      requiredRecipients: [RECIPIENT],
+      requiredRecipients: opts.envInput ? [] : [RECIPIENT],
     }),
     created_at: Date.now(),
   } as GitOpsGenerationRow);
@@ -118,6 +123,29 @@ function writeStack(stackName: string, files: Record<string, string>): string {
 }
 
 describe('hub-local Blueprint SOPS recovery', () => {
+  it('reads the operator\'s own env files, which the rollout never wrote, as recovery always has', async () => {
+    // A repository with no .env and an optional local.env it does not hold:
+    // discovery records both unmanaged, with no materialized path.
+    const seeded = await seedBlueprint({
+      withSourceKey: true,
+      envInput: { role: 'env', encryption: 'none', recipientIds: [], sourcePath: '.env', materializedPath: null },
+      extraInputs: [{ role: 'env', encryption: 'none', recipientIds: [], sourcePath: 'local.env', materializedPath: null }],
+    });
+    const dir = writeStack(seeded.blueprintName, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine\n',
+      '.env': `A=${'x'.repeat(70 * 1024)}\n`,
+    });
+    const outside = fs.mkdtempSync(path.join(tmpDir, 'operator-host-'));
+    fs.writeFileSync(path.join(outside, 'local.env'), 'B=2\n');
+    fs.symlinkSync(path.join(outside, 'local.env'), path.join(dir, 'local.env'));
+
+    await expect(prepareRecoveryComposeOverlay({
+      stackName: seeded.blueprintName,
+      nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+      gitopsGenerationId: seeded.generationId,
+    })).resolves.toBeNull();
+  });
+
   it('reads a Blueprint generation\'s inputs that are not env files as recovery always has', async () => {
     const seeded = await seedBlueprint({
       withSourceKey: true,
