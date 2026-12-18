@@ -145,6 +145,8 @@ Some `env_file` paths are host-owned: the rollout does not deliver them and auth
 - is absolute, such as `/etc/app/app.env`;
 - leads out of the directory that holds the compose file, such as `../shared.env` next to `apps/web/compose.yaml`, even when that file is in the repository.
 
+Any other path is read the way Compose cleans it, so `./config/../app.env` and `app.env/` both name `app.env`.
+
 The Blueprint preview still lists a required host-owned file among the files that must exist on the target nodes.
 
 Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists them per node as "not delivered by the rollout and must exist on the node", up to 200 per node, and says so when there are more.

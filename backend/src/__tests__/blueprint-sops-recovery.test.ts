@@ -45,6 +45,7 @@ async function seedBlueprint(opts: {
   extraInputs?: Array<Record<string, unknown>>;
   /** Replaces the generation's managed, encrypted .env entry. */
   envInput?: Record<string, unknown>;
+  requiredRecipients?: string[];
 }) {
   counter += 1;
   const blueprintName = `bp-sops-${counter}`;
@@ -105,7 +106,7 @@ async function seedBlueprint(opts: {
         ...(opts.extraInputs ?? []),
       ],
       ready: true,
-      requiredRecipients: opts.envInput ? [] : [RECIPIENT],
+      requiredRecipients: opts.requiredRecipients ?? (opts.envInput ? [] : [RECIPIENT]),
     }),
     created_at: Date.now(),
   } as GitOpsGenerationRow);
@@ -184,6 +185,40 @@ describe('hub-local Blueprint SOPS recovery', () => {
       nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
       gitopsGenerationId: seeded.generationId,
     })).rejects.toThrow(/"\.env".*no longer a regular file/);
+  });
+
+  it('reads an env file discovery recorded with a trailing slash as the delivered file it is', async () => {
+    const seeded = await seedBlueprint({
+      withSourceKey: true,
+      envInput: { role: 'env', encryption: 'none', recipientIds: [], sourcePath: 'app.env/', materializedPath: 'app.env/' },
+    });
+    const dir = writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n' });
+    const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-slash-'));
+    fs.writeFileSync(path.join(outside, 'app.env'), CIPHERTEXT);
+    fs.symlinkSync(path.join(outside, 'app.env'), path.join(dir, 'app.env'));
+
+    await expect(prepareRecoveryComposeOverlay({
+      stackName: seeded.blueprintName,
+      nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+      gitopsGenerationId: seeded.generationId,
+    })).rejects.toThrow(/"app\.env".*no longer a regular file/);
+  });
+
+  it('decrypts an encrypted env file recorded with a trailing slash once, as one file', async () => {
+    const seeded = await seedBlueprint({
+      withSourceKey: true,
+      envInput: { role: 'env', encryption: 'sops-age', recipientIds: [RECIPIENT], sourcePath: 'app.env/', materializedPath: 'app.env/' },
+      requiredRecipients: [RECIPIENT],
+    });
+    writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n', 'app.env': CIPHERTEXT });
+    const prep = await prepareRecoveryComposeOverlay({
+      stackName: seeded.blueprintName,
+      nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+      gitopsGenerationId: seeded.generationId,
+    });
+
+    expect(prep && 'overlayDir' in prep, JSON.stringify(prep)).toBe(true);
+    if (prep && 'overlayDir' in prep) await destroyGitOpsOverlay(prep.binding);
   });
 
   it('decrypts the restored .env with the source stack key, resolved from hub records', async () => {

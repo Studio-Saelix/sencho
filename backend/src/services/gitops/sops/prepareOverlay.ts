@@ -227,8 +227,11 @@ export async function prepareRecoveryComposeOverlay(args: {
     capability: cap,
     blueprintDelivered: !direct,
   });
-  const recordedPaths = new Set(recorded.map((input) => input.materializedPath ?? ''));
-  const discovered = restored.filter((input) => !recordedPaths.has(input.materializedPath ?? ''));
+  // A recorded path may keep discovery's trailing slash; the restored read
+  // names the same file without it.
+  const fileKey = (input: ComposeInputEntry): string => (input.materializedPath ?? '').replace(/\/+$/, '');
+  const recordedPaths = new Set(recorded.map(fileKey));
+  const discovered = restored.filter((input) => !recordedPaths.has(fileKey(input)));
   const missingRestored = missingRecipientsForInputs(discovered.map(capabilityInputOf), available);
   if (missingRestored.length > 0) {
     return {
@@ -454,7 +457,9 @@ async function restoredEncryptedEnvInputs(args: {
     // A compose file is refused as an encrypted input everywhere else, and it
     // is not read here either.
     if (isComposePrimaryPath(input.role)) continue;
-    const rel = input.materializedPath ?? input.sourcePath;
+    // Discovery may record a trailing slash (`app.env/`); the file is the same
+    // one, and the delivered set below names it without the slash.
+    const rel = (input.materializedPath ?? input.sourcePath)?.replace(/\/+$/, '');
     if (rel && isValidRelativeStackPath(rel) && rel !== '') candidates.set(rel, input.role);
   }
   if (args.blueprintDelivered) {
