@@ -20,6 +20,7 @@ import { CategorySidebar } from '@/components/appstore/CategorySidebar';
 import { FeaturedHero } from '@/components/appstore/FeaturedHero';
 import { TemplateTile } from '@/components/appstore/TemplateTile';
 import type { Template } from '@/components/appstore/types';
+import { hitTarget } from '@/lib/hit-target';
 
 function isValidPort(value: string): boolean {
     if (!value) return true;
@@ -495,7 +496,7 @@ export function AppStoreView({ onDeploySuccess, headerActions }: AppStoreViewPro
                                     </p>
                                     <button
                                         type="button"
-                                        className="text-xs text-primary cursor-pointer hover:underline mt-1 inline-block"
+                                        className={hitTarget('grow', 'text-xs text-primary cursor-pointer hover:underline mt-1 inline-block')}
                                         onClick={() => setIsDescExpanded(!isDescExpanded)}
                                     >
                                         {isDescExpanded ? 'Read less' : 'Read more'}

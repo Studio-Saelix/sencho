@@ -21,6 +21,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { StatusPath } from '@/components/ui/status-path';
 import { useVisualBusy } from '@/hooks/useVisualBusy';
 import type { StatusTone } from '@/lib/statusTone';
+import { hitTarget } from '@/lib/hit-target';
 
 const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
 const ACTION_CLASS =
@@ -333,7 +334,7 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
                                 type="button"
                                 onClick={() => moveProjectEnvFile(idx, -1)}
                                 disabled={idx === 0 || savingProjectEnv}
-                                className="p-0.5 text-stat-subtitle hover:text-brand disabled:opacity-30"
+                                className={hitTarget('grow', 'p-0.5 text-stat-subtitle hover:text-brand disabled:opacity-30')}
                               >
                                 <ChevronUp className="h-3 w-3" strokeWidth={1.5} />
                               </button>
@@ -348,7 +349,7 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
                                 type="button"
                                 onClick={() => moveProjectEnvFile(idx, 1)}
                                 disabled={idx === projectEnvFiles.length - 1 || savingProjectEnv}
-                                className="p-0.5 text-stat-subtitle hover:text-brand disabled:opacity-30"
+                                className={hitTarget('grow', 'p-0.5 text-stat-subtitle hover:text-brand disabled:opacity-30')}
                               >
                                 <ChevronDown className="h-3 w-3" strokeWidth={1.5} />
                               </button>
@@ -363,7 +364,7 @@ function EnvironmentPanelBody({ stackName, onOpenFiles }: { stackName: string; o
                                 type="button"
                                 onClick={() => removeProjectEnvFile(idx)}
                                 disabled={savingProjectEnv}
-                                className="p-0.5 text-stat-subtitle hover:text-destructive disabled:opacity-30"
+                                className={hitTarget('grow', 'p-0.5 text-stat-subtitle hover:text-destructive disabled:opacity-30')}
                               >
                                 <X className="h-3 w-3" strokeWidth={1.5} />
                               </button>

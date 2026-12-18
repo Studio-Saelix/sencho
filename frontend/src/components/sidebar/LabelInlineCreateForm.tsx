@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { LABEL_COLORS, type LabelColor } from '@/components/label-types';
 import { LABEL_NAME_HINT, MAX_LABEL_NAME_LENGTH, validateLabelName } from '@/lib/labelName';
+import { ColorSwatch } from '@/components/ui/color-swatch';
 
 interface LabelInlineCreateFormProps {
   onSubmit: (name: string, color: LabelColor) => Promise<void>;
@@ -64,14 +65,15 @@ export function LabelInlineCreateForm({ onSubmit, onCancel }: LabelInlineCreateF
         </p>
       </div>
       <div className="flex flex-wrap gap-1">
-        {LABEL_COLORS.map(c => (
-          <button
+        {LABEL_COLORS.map((c, i) => (
+          <ColorSwatch
             key={c}
-            type="button"
-            aria-label={`Color ${c}`}
-            className={`w-5 h-5 rounded-full border-2 transition-colors ${c === color ? 'border-foreground' : 'border-transparent hover:border-muted-foreground/30'}`}
-            style={{ backgroundColor: `var(--label-${c})` }}
-            onClick={() => setColor(c)}
+            size="sm"
+            color={c}
+            index={i}
+            total={LABEL_COLORS.length}
+            selected={c === color}
+            onSelect={() => setColor(c)}
           />
         ))}
       </div>

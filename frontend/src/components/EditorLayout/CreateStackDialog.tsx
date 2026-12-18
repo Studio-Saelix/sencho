@@ -14,6 +14,7 @@ import { toast } from '@/components/ui/toast-store';
 import { useNodes } from '@/context/NodeContext';
 import { cn } from '@/lib/utils';
 import { Textarea } from '@/components/ui/textarea';
+import { hitTarget } from '@/lib/hit-target';
 
 export interface CreateStackDialogProps {
     open: boolean;
@@ -631,7 +632,7 @@ export function CreateStackDialog({ open, onOpenChange, onStackCreated, onStacks
                             onOpenChange(false);
                             onOpenAdopt();
                         }}
-                        className="font-mono text-[10px] uppercase tracking-[0.14em] text-brand hover:underline"
+                        className={hitTarget('grow', 'max-md:inline-flex max-md:items-center font-mono text-[10px] uppercase tracking-[0.14em] text-brand hover:underline')}
                     >
                         Adopt existing files instead
                     </button>

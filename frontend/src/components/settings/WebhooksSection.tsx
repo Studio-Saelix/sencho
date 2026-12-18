@@ -18,6 +18,7 @@ import { SettingsField } from './SettingsField';
 import { SettingsCallout } from './SettingsCallout';
 import { SettingsActions, SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
+import { hitTarget } from '@/lib/hit-target';
 
 interface WebhookItem {
     id: number;
@@ -307,7 +308,7 @@ export function WebhooksSection() {
 
                                         <button
                                             onClick={() => fetchHistory(wh.id!)}
-                                            className="flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors"
+                                            className={hitTarget('grow', 'flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors')}
                                         >
                                             {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                                             <History className="w-3 h-3" />
