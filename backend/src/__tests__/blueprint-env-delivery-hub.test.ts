@@ -172,6 +172,27 @@ describe('Blueprint env delivery to a remote node', () => {
     expect(postSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('reads the trusted network mark as it stands at the transport check, not as the deploy was handed it', async () => {
+    const { postSpy, deploy, node, db } = await setup({
+      target: { apiUrl: 'http://remote.example.com:1852', apiToken: 'tok', trustedLoopback: false },
+    });
+    db.setNodeEnvTrustedNetwork(node.id, true);
+    node.env_trusted_network = true;
+    // The node's address changes while the deploy awaits its checks, which
+    // clears the mark on the row; the node object the deploy holds still has it.
+    const probe = vi.mocked(NodeRegistry.getInstance().probeRemoteMeta);
+    const answer = await probe.getMockImplementation()!(node.id);
+    probe.mockImplementation(async () => {
+      db.setNodeEnvTrustedNetwork(node.id, false);
+      return answer;
+    });
+    const result = await deploy([{ path: '.env', encryption: 'none', content: 'A=1\n' }]);
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/plain HTTP/i);
+    expect(postSpy).not.toHaveBeenCalled();
+  });
+
   it('delivers over a confidential Pilot tunnel', async () => {
     const { postSpy, deploy } = await setup({
       target: { apiUrl: 'http://127.0.0.1:40001', apiToken: '', trustedLoopback: true },

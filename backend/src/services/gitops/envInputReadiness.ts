@@ -225,9 +225,11 @@ async function evaluateTarget(
     }
   }
   if (bundle.envInputs.every((file) => file.encryption !== 'none')) return row('ready');
+  // Read again after the awaited probes above, so a mark a change of address
+  // or connection mode cleared meanwhile is not reported as still standing.
   const transport = plaintextEnvTransport({
     confidential: deps.transportConfidential(nodeId),
-    trustedNetwork: node.env_trusted_network === true,
+    trustedNetwork: DatabaseService.getInstance().getNode(nodeId)?.env_trusted_network === true,
   });
   if (transport === null) {
     const first = bundle.envInputs.find((file) => file.encryption === 'none') ?? bundle.envInputs[0];
