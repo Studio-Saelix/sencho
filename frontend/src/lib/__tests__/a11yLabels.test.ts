@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ackScopeName,
+  containerDetailsLabel,
   containerDisplayName,
   roleAssignmentRemoveLabel,
   rowLabel,
@@ -43,5 +45,30 @@ describe('repeated-row accessible names', () => {
     expect(a).not.toBe(b);
     expect(roleAssignmentRemoveLabel('deployer', 'node', '', null)).toBe('Remove deployer role on node');
     expect(roleAssignmentRemoveLabel('deployer', '', '')).toBe('Remove deployer role');
+  });
+
+  it('tells acknowledgements of one rule on different stacks apart', () => {
+    const a = ackScopeName('DS002', 'web-*');
+    expect(a).toBe('DS002 on web-*');
+    expect(a).not.toBe(ackScopeName('DS002', 'db-*'));
+    expect(ackScopeName('DS002', '')).toBe('DS002');
+    expect(ackScopeName('DS002', '  ')).toBe('DS002');
+    expect(ackScopeName('DS002', null)).toBe('DS002');
+    expect(rowLabel('Remove acknowledgement for', ackScopeName('DS002', 'web-*')))
+      .toBe('Remove acknowledgement for DS002 on web-*');
+  });
+
+  it('adds the node to a container label only when it has a name', () => {
+    expect(containerDetailsLabel('web-1', 'abcdef0123456789', 'node-2')).toBe('Details for web-1 on node-2');
+    expect(containerDetailsLabel('web-1', 'abcdef0123456789', '')).toBe('Details for web-1');
+    expect(containerDetailsLabel('web-1', 'abcdef0123456789', undefined)).toBe('Details for web-1');
+    expect(containerDetailsLabel('', 'abcdef0123456789', 'node-2')).toBe('Details for abcdef012345 on node-2');
+  });
+
+  it('never splits a surrogate pair when shortening', () => {
+    const text = `${'a'.repeat(59)}\u{1F600}${'b'.repeat(20)}`;
+    const out = truncateForLabel(text, 60);
+    expect(out).toBe(`${'a'.repeat(59)}\u{1F600}...`);
+    expect(out).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
   });
 });

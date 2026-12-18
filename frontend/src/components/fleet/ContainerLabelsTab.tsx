@@ -21,7 +21,7 @@ import {
   type LabelSource,
   type LabelValue,
 } from '@/lib/labelInventory';
-import { containerDisplayName, rowLabel } from '@/lib/a11yLabels';
+import { containerDetailsLabel } from '@/lib/a11yLabels';
 
 type ViewMode = 'container' | 'label';
 
@@ -274,7 +274,7 @@ export function ContainerLabelsTab({ onNavigateToNode, nodes, nodesLoading = fal
                   <Fragment key={rowKey}>
                     <TableRow className="hover:bg-muted/30">
                       <TableCell>
-                        <button aria-label={rowLabel('Details for', containerDisplayName(c.name, c.id))} aria-expanded={isOpen} type="button" onClick={() => toggleExpanded(rowKey)} className="text-muted-foreground">
+                        <button aria-label={containerDetailsLabel(c.name, c.id, c.nodeName)} aria-expanded={isOpen} type="button" onClick={() => toggleExpanded(rowKey)} className="text-muted-foreground">
                           {isOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
                         </button>
                       </TableCell>
