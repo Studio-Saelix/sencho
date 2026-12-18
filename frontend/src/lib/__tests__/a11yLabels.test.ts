@@ -5,6 +5,7 @@ import {
   containerDisplayName,
   roleAssignmentRemoveLabel,
   rowLabel,
+  rowLabelFor,
   snapshotDisplayName,
   truncateForLabel,
 } from '../a11yLabels';
@@ -20,6 +21,14 @@ describe('repeated-row accessible names', () => {
       expect(label).toBe('Delete user');
       expect(label).not.toMatch(/undefined|null|\s$/);
     }
+  });
+
+  it('joins the action and the name with "for", and leaves "for" out when the name is empty', () => {
+    expect(rowLabelFor('Copy URL', 'Deploy storefront')).toBe('Copy URL for Deploy storefront');
+    for (const identity of ['', '   ', null, undefined]) {
+      expect(rowLabelFor('Copy URL', identity)).toBe('Copy URL');
+    }
+    expect(rowLabelFor('Copy URL', 'n'.repeat(80))).toBe(`Copy URL for ${'n'.repeat(60)}...`);
   });
 
   it('falls back to the short id for a container with no name', () => {

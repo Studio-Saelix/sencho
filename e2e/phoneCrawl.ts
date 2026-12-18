@@ -81,6 +81,8 @@ interface PageRow {
 
 interface PageMeasure {
   keys: string[];
+  /** Signatures of the controls walked on this page that were not short: see skipSignature. */
+  passed: string[];
   bad: PageRow[];
   obscured: number;
   route: string;
@@ -179,7 +181,32 @@ function measureInPage(args: { allowlist: AllowlistEntry[]; flagBelow: number; s
 
   const matchEntry = (el: Element): AllowlistEntry | undefined => allowlist.find((e) => el.matches(e.selector));
 
+  // The size a finger can reach before any walk: the box, cut to what clipping ancestors show.
+  const visibleBox = (el: Element): { w: number; h: number; vw: number; vh: number } => {
+    const own = el.getBoundingClientRect();
+    let left = own.left;
+    let top = own.top;
+    let right = own.right;
+    let bottom = own.bottom;
+    for (let node = el.parentElement; node; node = node.parentElement) {
+      const cs = getComputedStyle(node);
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+      const box = node.getBoundingClientRect();
+      if (cs.overflowX !== 'visible') {
+        left = Math.max(left, box.left);
+        right = Math.min(right, box.right);
+      }
+      if (cs.overflowY !== 'visible') {
+        top = Math.max(top, box.top);
+        bottom = Math.min(bottom, box.bottom);
+      }
+    }
+    const half = (n: number): number => Math.round(n * 2) / 2;
+    return { w: half(own.width), h: half(own.height), vw: half(Math.max(0, right - left)), vh: half(Math.max(0, bottom - top)) };
+  };
+
   const measured: string[] = [];
+  const passed: string[] = [];
   const bad: PageRow[] = [];
   let obscured = 0;
 
@@ -222,8 +249,12 @@ function measureInPage(args: { allowlist: AllowlistEntry[]; flagBelow: number; s
     const name = nameOf(el);
     const selector = selectorOf(el);
     const key = `${selector}|${name}`;
-    // A control already measured and passing on this screen is not walked again.
-    if (skip.has(key)) {
+    const vb = visibleBox(el);
+    const sig = `${key}|${vb.w}x${vb.h}|${vb.vw}x${vb.vh}`;
+    // A control already measured and passing on this screen is not walked again, but only
+    // when it is the same control in the same size and clipping. A short "Edit" in a later
+    // dialog shares the tag and text of a full-size one and must still be measured.
+    if (skip.has(sig)) {
       measured.push(key);
       continue;
     }
@@ -272,9 +303,11 @@ function measureInPage(args: { allowlist: AllowlistEntry[]; flagBelow: number; s
         continue;
       }
       bad.push({ key, selector, name, width, height });
+      continue;
     }
+    passed.push(sig);
   }
-  return { keys: measured, bad, obscured, route: location.pathname + location.search };
+  return { keys: measured, passed, bad, obscured, route: location.pathname + location.search };
 }
 
 interface Clickable {
@@ -391,8 +424,7 @@ export async function crawl(page: Page, screens: CrawlScreen[], options: CrawlOp
       await settle(page, settleMs);
       const m = await measureNow(page, { allowlist: options.allowlist, skip: Array.from(passedKeys) });
       m.keys.forEach((k) => measuredKeys.add(k));
-      const failing = new Set(m.bad.map((b) => b.key));
-      m.keys.forEach((k) => { if (!failing.has(k)) passedKeys.add(k); });
+      m.passed.forEach((sig) => passedKeys.add(sig));
       summary.obscured = Math.max(summary.obscured, m.obscured);
       for (const row of m.bad) {
         const id = `${screen.id}|${m.route}|${row.key}`;

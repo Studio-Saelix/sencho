@@ -8,11 +8,13 @@ describe('hitTarget', () => {
 
   it('extends through a centred ::after layer on phones only', () => {
     const cls = hitTarget('extend');
-    expect(cls).toContain('relative');
+    // Phone only: the unprefixed class would change the control's desktop position.
+    expect(cls).toContain('max-md:relative');
+    expect(cls.split(' ')).not.toContain('relative');
     expect(cls).toContain('max-md:after:absolute');
     expect(cls).toContain('max-md:after:inset-[calc(50%_-_22px)]');
     // Every pseudo-element class is phone-scoped.
-    expect(cls.split(' ').filter((c) => c.includes('after:') && !c.startsWith('max-md:'))).toEqual([]);
+    expect(cls.split(' ').filter((c) => !c.startsWith('max-md:'))).toEqual([]);
   });
 
   it('states the minimum in px, so the Text size setting cannot shrink it', () => {

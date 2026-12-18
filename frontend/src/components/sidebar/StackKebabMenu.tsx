@@ -184,7 +184,7 @@ export function StackKebabMenu({ file, ctx }: StackKebabMenuProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button aria-label={`Actions for ${file.replace(/\.(ya?ml)$/, '')}`} variant="ghost" size="icon" phoneTarget="extend" className="h-6 w-6">
+        <Button aria-label={`Actions for ${file.replace(/\.(ya?ml)$/, '')}`} variant="ghost" size="icon" phoneTarget="extend" className="relative h-6 w-6">
           <MoreVertical className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>

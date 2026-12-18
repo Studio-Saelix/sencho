@@ -331,7 +331,7 @@ export function NodeDetailsSheet({
                         <button
                             type="button"
                             onClick={() => setCapabilitiesExpanded(v => !v)}
-                            className={hitTarget('grow', 'inline-flex items-center text-[11px] text-muted-foreground hover:text-foreground transition-colors underline-offset-2 hover:underline')}
+                            className={hitTarget('grow', 'max-md:inline-flex max-md:items-center text-[11px] text-muted-foreground hover:text-foreground transition-colors underline-offset-2 hover:underline')}
                         >
                             {meta.capabilities.length} capabilities advertised {capabilitiesExpanded ? '(hide)' : '(show)'}
                         </button>

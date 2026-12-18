@@ -19,6 +19,15 @@ export function rowLabel(action: string, identity?: string | null): string {
   return name ? `${action} ${name}` : action;
 }
 
+/**
+ * "Copy URL for Deploy storefront", or just "Copy URL" when the row has no readable name
+ * (no dangling "for"). A long name is shortened.
+ */
+export function rowLabelFor(action: string, identity?: string | null): string {
+  const name = truncateForLabel(identity ?? '');
+  return name ? `${action} for ${name}` : action;
+}
+
 /** The container name, or the short id the visible cell falls back to. */
 export function containerDisplayName(name: string | null | undefined, id: string): string {
   return (name ?? '').trim() || id.slice(0, 12);

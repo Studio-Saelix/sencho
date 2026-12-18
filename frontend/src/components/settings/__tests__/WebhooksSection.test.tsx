@@ -33,7 +33,7 @@ describe('WebhooksSection row buttons', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes('/webhooks')) return jsonResponse([webhook(1, 'Deploy storefront'), webhook(2, 'Nightly pull'), webhook(3, '  ')]);
+      if (url.includes('/webhooks')) return jsonResponse([webhook(1, 'Deploy storefront'), webhook(2, 'Nightly pull'), webhook(3, '  '), webhook(4, 'n'.repeat(80))]);
       return jsonResponse([]);
     }));
   });
@@ -50,11 +50,25 @@ describe('WebhooksSection row buttons', () => {
     expect(screen.getByRole('button', { name: 'Recent executions for Nightly pull' })).toBeInTheDocument();
   });
 
-  it('falls back to the bare action when a webhook has no readable name (no trailing space)', async () => {
+  // The accessible name computation trims whitespace, so the exact attribute string is asserted.
+  const labelsStartingWith = (prefix: string): (string | null)[] =>
+    screen.getAllByRole('button').map((b) => b.getAttribute('aria-label')).filter((l) => l?.startsWith(prefix));
+
+  it('falls back to the bare action, with no dangling "for" or trailing space, when a webhook has no readable name', async () => {
     render(<WebhooksSection />);
     await screen.findByRole('button', { name: 'Copy URL for Deploy storefront' });
-    expect(screen.getByRole('button', { name: /^Copy URL for$/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /^Recent executions for$/ })).toBeInTheDocument();
+    expect(labelsStartingWith('Copy URL')).toContain('Copy URL');
+    expect(labelsStartingWith('Recent executions')).toContain('Recent executions');
+    for (const label of [...labelsStartingWith('Copy URL'), ...labelsStartingWith('Recent executions')]) {
+      expect(label).not.toMatch(/\sfor$|\s$/);
+    }
+  });
+
+  it('shortens a very long webhook name in the label', async () => {
+    render(<WebhooksSection />);
+    await screen.findByRole('button', { name: 'Copy URL for Deploy storefront' });
+    const long = labelsStartingWith('Copy URL for n');
+    expect(long).toEqual([`Copy URL for ${'n'.repeat(60)}...`]);
   });
 
   it('keeps the visible words in the accessible name of the expander', async () => {
