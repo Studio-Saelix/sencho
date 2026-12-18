@@ -115,6 +115,20 @@ function writeStack(stackName: string, files: Record<string, string>): string {
 }
 
 describe('hub-local Blueprint SOPS recovery', () => {
+  it('refuses a .env the generation records when it is a link out of the stack', async () => {
+    const seeded = await seedBlueprint({ withSourceKey: true });
+    const dir = writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n' });
+    const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-gen-'));
+    fs.writeFileSync(path.join(outside, 'secret.env'), CIPHERTEXT);
+    fs.symlinkSync(path.join(outside, 'secret.env'), path.join(dir, '.env'));
+
+    await expect(prepareRecoveryComposeOverlay({
+      stackName: seeded.blueprintName,
+      nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+      gitopsGenerationId: seeded.generationId,
+    })).rejects.toThrow(/"\.env".*no longer a regular file/);
+  });
+
   it('decrypts the restored .env with the source stack key, resolved from hub records', async () => {
     const seeded = await seedBlueprint({ withSourceKey: true });
     writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n', '.env': CIPHERTEXT });
@@ -287,7 +301,7 @@ describe('node-side Blueprint SOPS recovery', () => {
       const { stackName, dir } = markedStack(33);
       fs.writeFileSync(path.join(dir, 'conf/app.env'), `A=${'x'.repeat(64 * 1024)}\n`);
 
-      await expect(prepare(stackName, 33)).rejects.toThrow(/larger than a rollout delivers/);
+      await expect(prepare(stackName, 33)).rejects.toThrow(/larger than the 64 KiB a rollout delivers/);
     });
 
     it('still decrypts a listed file that is a regular file in the stack', async () => {
@@ -310,5 +324,90 @@ describe('node-side Blueprint SOPS recovery', () => {
       fs.writeFileSync(path.join(second.dir, '.env'), CIPHERTEXT);
       expect(await prepare(second.stackName, 36)).toBeNull();
     }, 5_000);
+  });
+  describe('reads every env file a record lists the same strict way, the stack-root .env included', () => {
+    function stackListing(blueprintId: number, listed: string[], files: Record<string, string> = {}): { stackName: string; dir: string } {
+      counter += 1;
+      const stackName = `leaf-ls-${counter}`;
+      const dir = writeStack(stackName, {
+        'compose.yaml': 'services:\n  web:\n    image: alpine\n',
+        '.blueprint.json': JSON.stringify({
+          blueprintId, revision: 1, lastApplied: 1, applicationId: 'hub-app', generationId: 'gen-prev',
+          envInputs: listed.map((rel) => ({ path: rel, sha256: 'a'.repeat(64) })),
+        }),
+        ...files,
+      });
+      return { stackName, dir };
+    }
+
+    async function prepareFor(stackName: string, blueprintId: number) {
+      await SopsIdentityStore.getInstance().importBlueprintTarget({ stackName, identity: IDENTITY, pin: { hubInstanceId: HUB, blueprintId } });
+      return prepareRecoveryComposeOverlay({
+        stackName,
+        nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+        gitopsGenerationId: 'gen-prev',
+        blueprintKeyPin: { hubInstanceId: HUB, blueprintId },
+      });
+    }
+
+    it('refuses a listed .env that is a link out of the stack', async () => {
+      const { stackName, dir } = stackListing(41, ['.env']);
+      const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-'));
+      fs.writeFileSync(path.join(outside, 'secret.env'), CIPHERTEXT);
+      fs.symlinkSync(path.join(outside, 'secret.env'), path.join(dir, '.env'));
+
+      await expect(prepareFor(stackName, 41)).rejects.toThrow(/"\.env".*no longer a regular file/);
+    });
+
+    it('refuses a listed .env larger than a rollout delivers, without reading it whole', async () => {
+      const { stackName } = stackListing(42, ['.env'], { '.env': `A=${'x'.repeat(200 * 1024)}\n` });
+
+      await expect(prepareFor(stackName, 42)).rejects.toThrow(/"\.env".*larger than the 64 KiB/);
+    });
+
+    it('refuses a listed .env that is a FIFO at once', async () => {
+      const { stackName, dir } = stackListing(43, ['.env']);
+      execFileSync('mkfifo', [path.join(dir, '.env')]);
+
+      await expect(prepareFor(stackName, 43)).rejects.toThrow(/"\.env".*no longer a regular file/);
+    }, 5_000);
+
+    it('refuses a listed file whose directory is a link, even to a regular file', async () => {
+      const { stackName, dir } = stackListing(44, ['conf/app.env']);
+      const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-dir-'));
+      fs.writeFileSync(path.join(outside, 'app.env'), CIPHERTEXT);
+      fs.symlinkSync(outside, path.join(dir, 'conf'));
+
+      await expect(prepareFor(stackName, 44)).rejects.toThrow(/"conf\/app\.env".*a directory on its path is a link/);
+    });
+
+    it('still decrypts a listed .env and conf/app.env that are regular files in the stack', async () => {
+      const { stackName, dir } = stackListing(45, ['.env', 'conf/app.env'], { '.env': CIPHERTEXT });
+      fs.mkdirSync(path.join(dir, 'conf'));
+      fs.writeFileSync(path.join(dir, 'conf/app.env'), CIPHERTEXT);
+
+      const prep = await prepareFor(stackName, 45);
+      expect(prep && 'overlayDir' in prep).toBe(true);
+      if (prep && 'overlayDir' in prep) {
+        expect(fs.readFileSync(path.join(prep.overlayDir, '.env'), 'utf8')).toContain('DB_PASSWORD=hunter2');
+        await destroyGitOpsOverlay(prep.binding);
+      }
+    });
+
+    it('reads a large but valid plaintext .env under the cap and proceeds', async () => {
+      const { stackName } = stackListing(46, ['.env'], { '.env': `A=${'x'.repeat(60 * 1024)}\n` });
+
+      await expect(prepareFor(stackName, 46)).resolves.toBeNull();
+    });
+
+    it('holds a configured project env file to the same rule', async () => {
+      const { stackName, dir } = stackListing(47, []);
+      const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-db-'));
+      fs.writeFileSync(path.join(outside, 'shared.env'), CIPHERTEXT);
+      fs.symlinkSync(path.join(outside, 'shared.env'), path.join(dir, 'shared.env'));
+      DatabaseService.getInstance().setStackProjectEnvFiles(NodeRegistry.getInstance().getDefaultNodeId(), stackName, ['shared.env']);
+
+      await expect(prepareFor(stackName, 47)).rejects.toThrow(/"shared\.env".*no longer a regular file/);
+    });
   });
 });
