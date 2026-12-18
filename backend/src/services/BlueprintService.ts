@@ -78,6 +78,7 @@ import {
     deliveredEnvInputPaths,
     envInputAbsence,
     parseEnvInputAbsenceAnswer,
+    ENV_INPUT_PRESENCE_BATCH,
     EnvInputsAbsentError,
     type DeliveryEnvInput,
     type EnvDelivery,
@@ -474,26 +475,29 @@ export class BlueprintService {
         if (probe.kind !== 'supported') return { kind: 'failed', error: `its version could not be checked (${probe.detail})` };
         const target = NodeRegistry.getInstance().getProxyTarget(node.id);
         if (!target) return { kind: 'failed', error: `no proxy target is configured for node "${node.name}"` };
-        try {
-            const res = await axios.post(
-                `${target.apiUrl.replace(/\/$/, '')}/api/blueprints/env-inputs-presence`,
-                { stackName: blueprintName, paths },
-                {
-                    ...safeAxiosTransport(target.trustedLoopback),
-                    headers: this.remoteHeaders(target.apiToken),
-                    timeout: REMOTE_HTTP_TIMEOUT_MS,
-                    validateStatus: () => true,
-                },
-            );
-            const answer = res.status === 200 ? parseEnvInputAbsenceAnswer(res.data) : null;
-            if (!answer) {
-                const detail = BlueprintService.extractApiError(res.data);
-                return { kind: 'failed', error: `the node answered HTTP ${res.status}${detail ? `: ${detail}` : ''}` };
+        for (let start = 0; start < paths.length; start += ENV_INPUT_PRESENCE_BATCH) {
+            try {
+                const res = await axios.post(
+                    `${target.apiUrl.replace(/\/$/, '')}/api/blueprints/env-inputs-presence`,
+                    { stackName: blueprintName, paths: paths.slice(start, start + ENV_INPUT_PRESENCE_BATCH) },
+                    {
+                        ...safeAxiosTransport(target.trustedLoopback),
+                        headers: this.remoteHeaders(target.apiToken),
+                        timeout: REMOTE_HTTP_TIMEOUT_MS,
+                        validateStatus: () => true,
+                    },
+                );
+                const answer = res.status === 200 ? parseEnvInputAbsenceAnswer(res.data) : null;
+                if (!answer) {
+                    const detail = BlueprintService.extractApiError(res.data);
+                    return { kind: 'failed', error: `the node answered HTTP ${res.status}${detail ? `: ${detail}` : ''}` };
+                }
+                if (answer.missing !== null) return { kind: 'absent' };
+            } catch (err) {
+                return { kind: 'failed', error: BlueprintService.formatError(err) };
             }
-            return answer.missing === null ? { kind: 'present' } : { kind: 'absent' };
-        } catch (err) {
-            return { kind: 'failed', error: BlueprintService.formatError(err) };
         }
+        return { kind: 'present' };
     }
 
     /**

@@ -23,7 +23,7 @@ import { isResolvedTargetConfidential } from '../../helpers/registryDeliveryOutb
 import { SopsIdentityStore } from './sops/identityStore';
 import { missingRecipientsForInputs } from './sops/capability';
 import { plaintextEnvTransport } from './envInputPolicy';
-import type { DeliveryBundle, BundleProblemKind } from './blueprintEnvInputs';
+import { KEY_PROBE_BATCH, type DeliveryBundle, type BundleProblemKind } from './blueprintEnvInputs';
 import type {
   EnvInputTargetReadiness,
   PreflightSecretTargetEvidence,
@@ -86,7 +86,24 @@ export function defaultEnvInputReadinessDeps(app: Pick<GitOpsApplicationRow, 'id
 
 const KEY_PROBE_TIMEOUT_MS = 10_000;
 
+/** Ask in batches the node's probe accepts, so a long list is never refused for its length. */
 async function probeNodeHeldRecipients(
+  nodeId: number,
+  request: { target: BlueprintKeyTarget; files: Array<{ path: string; recipients: string[] }> },
+): Promise<Array<{ path: string; held: string[] }> | null> {
+  const answers: Array<{ path: string; held: string[] }> = [];
+  for (let start = 0; start < request.files.length; start += KEY_PROBE_BATCH) {
+    const batch = await probeNodeHeldRecipientsOnce(nodeId, {
+      target: request.target,
+      files: request.files.slice(start, start + KEY_PROBE_BATCH),
+    });
+    if (batch === null) return null;
+    answers.push(...batch);
+  }
+  return answers;
+}
+
+async function probeNodeHeldRecipientsOnce(
   nodeId: number,
   request: { target: BlueprintKeyTarget; files: Array<{ path: string; recipients: string[] }> },
 ): Promise<Array<{ path: string; held: string[] }> | null> {

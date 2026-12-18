@@ -37,6 +37,21 @@ export const ENV_INPUT_FILE_CAP_BYTES = 64 * 1024;
 /** Largest combined size of the environment files one apply carries. */
 export const ENV_INPUT_TOTAL_CAP_BYTES = 128 * 1024;
 /**
+ * Most environment files one apply carries, and so the most a repair, the
+ * presence check or the key probe names. One cap for all of them, so a set a
+ * rollout could deliver is never too long for the checks that follow it. A
+ * delivered file costs at least about 100 bytes of the apply's 512 KiB body,
+ * so no deliverable set is longer.
+ */
+export const ENV_INPUT_FILE_COUNT_CAP = 4096;
+/**
+ * Most paths one presence question names, and most files one key probe names.
+ * Those requests keep the default body limit, so the hub sends a longer list in
+ * batches of this size rather than the node accepting a larger body.
+ */
+export const ENV_INPUT_PRESENCE_BATCH = 256;
+export const KEY_PROBE_BATCH = 64;
+/**
  * How many undelivered files the preview names. The list is evidence, never a
  * gate, so a large tree truncates it instead of failing the read.
  */
@@ -318,6 +333,7 @@ export function parseEnvInputsBody(
     return { ok: false, error: `envInputs.contractVersion must be ${ENV_INPUTS_CONTRACT_VERSION}` };
   }
   if (!Array.isArray(obj.files)) return { ok: false, error: 'envInputs.files must be an array' };
+  if (obj.files.length > ENV_INPUT_FILE_COUNT_CAP) return { ok: false, error: 'envInputs names too many files' };
   const files: ParsedEnvInputFile[] = [];
   const seen = new Set<string>();
   let total = 0;
@@ -502,14 +518,12 @@ export function parseEnvInputAbsenceAnswer(raw: unknown): { missing: EnvInputAbs
 }
 
 /** A required-files list as a node accepts it, or null when it is not one. */
-export function parseRequiredEnvInputs(raw: unknown): string[] | null {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > REQUIRED_ENV_INPUTS_CAP) return null;
+export function parseRequiredEnvInputs(raw: unknown, max = ENV_INPUT_FILE_COUNT_CAP): string[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > max) return null;
   if (!raw.every((entry) => typeof entry === 'string' && normalizeEnvInputPath(entry) === entry)) return null;
   return raw as string[];
 }
 
-/** Most required files one repair names. */
-export const REQUIRED_ENV_INPUTS_CAP = 64;
 
 /**
  * Refuse encrypted environment files on a node that has no Blueprint decrypt

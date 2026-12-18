@@ -119,6 +119,28 @@ describe('evaluateEnvInputReadiness', () => {
     }
   });
 
+  it('asks a node about many encrypted files in batches its probe accepts', async () => {
+    const { KEY_PROBE_BATCH } = await import('../services/gitops/blueprintEnvInputs');
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    const axios = (await import('axios')).default;
+    vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({ apiUrl: 'https://remote.example.com', apiToken: 'tok', trustedLoopback: false });
+    const sizes: number[] = [];
+    vi.spyOn(axios, 'post').mockImplementation(async (_url: string, body: unknown) => {
+      const files = (body as { files: Array<{ path: string; recipients: string[] }> }).files;
+      sizes.push(files.length);
+      return { status: 200, data: { contractVersion: 1, files: files.map((f) => ({ path: f.path, held: f.recipients })) } };
+    });
+    const deps = readiness.defaultEnvInputReadinessDeps({ id: 'app-x', configured_source_stack_name: null });
+    const files = Array.from({ length: KEY_PROBE_BATCH + 36 }, (_, i) => ({ path: `f${i}.env`, recipients: [RECIPIENT] }));
+    try {
+      const answer = await deps.probeHeldRecipients(remoteNodeId, { target: TARGET, files });
+      expect(sizes).toEqual([KEY_PROBE_BATCH, 36]);
+      expect(answer).toHaveLength(KEY_PROBE_BATCH + 36);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('decrypts on the hub only when a hub identity opens the file', async () => {
     const encrypted = input({ encryption: 'sops-age', recipients: [RECIPIENT] });
     const missing = await readiness.evaluateEnvInputReadiness(
