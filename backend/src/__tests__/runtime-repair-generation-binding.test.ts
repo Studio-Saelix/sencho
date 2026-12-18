@@ -833,6 +833,36 @@ describe('a repair never starts a stack without the environment files its genera
     }
   });
 
+  it('holds, rather than failing, when the files go between the hub check and the stack lease', async () => {
+    const dir = await composeRoot();
+    const { bp, node } = await delivering(dir);
+    await writeStack(dir, bp.name, {
+      '.blueprint.json': JSON.stringify({ blueprintId: bp.id, revision: bp.revision, lastApplied: 1, applicationId: 'x' }),
+    });
+    const service = BlueprintService.getInstance();
+
+    // The hub check is skipped by calling the deploy directly, as if the file
+    // went in the window after it passed.
+    const outcome = await service.deployAuthorizedMaterialization({
+      blueprint: bp,
+      node,
+      composeContent: ENV_COMPOSE,
+      marker: { blueprintId: bp.id, revision: bp.revision, lastApplied: Date.now(), applicationId: 'x' },
+      auditPath: `/api/blueprints/${bp.id}/enforce-reapply`,
+      requireEnvInputs: ['.env', 'config/app.env'],
+    });
+
+    expect(outcome.status).toBe('repair_held');
+    expect(outcome.holdReason).toBe('env_inputs_absent');
+    expect(DatabaseService.getInstance().getDeployment(bp.id, node.id)?.status).toBe('drifted');
+    // The started operation ends as refused with the workload intact, not as
+    // a live deploy and not as one that changed anything.
+    const target = GitOpsStore.getInstance().getTarget(GitOpsStore.getInstance().getLiveBlueprintApplication(bp.id)!.id, node.id)!;
+    expect(target.active_operation_stage).toBeNull();
+    expect(target.failure_class).toBe('env_inputs_absent');
+    expect(await fs.readFile(path.join(dir, bp.name, 'compose.yaml'), 'utf8')).toBe(ENV_COMPOSE);
+  });
+
   it('checks nothing for a generation that recorded it delivers no environment files', async () => {
     const dir = await composeRoot();
     const { bp, node } = seedBlueprint(dir);

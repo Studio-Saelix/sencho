@@ -613,6 +613,15 @@ export class BlueprintService {
                 this.setStatus(args.blueprint.id, args.node.id, 'name_conflict', 'name_conflict', { last_error: err.message });
                 return { status: 'name_conflict', error: 'name_conflict' };
             }
+            // The node's own check under its stack lease found a delivered
+            // file gone after the hub's check passed. Nothing was changed, so
+            // this is the same decision as the hub's hold, not a failed repair:
+            // the started operation ends as refused with the workload intact,
+            // the row stays drifted, and the caller records the hold.
+            if (err instanceof EnvInputsAbsentError) {
+                this.setStatus(args.blueprint.id, args.node.id, 'drifted', 'deploy_refused', { last_error: null });
+                return BlueprintService.heldRepair('env_inputs_absent');
+            }
             const refusal = registryDeliveryRefusal(err);
             const message = refusal
                 ? appendRegistryDeliveryCode(BlueprintService.formatError(err), refusal.code)
@@ -751,7 +760,7 @@ export class BlueprintService {
                 );
             }
             if (BlueprintService.extractApiCode(res.data) === 'env_inputs_absent') {
-                throw new Error(BlueprintService.extractApiError(res.data) || 'An environment file is not in the stack on the node, so the repair was not applied.');
+                throw new EnvInputsAbsentError('', 'absent', BlueprintService.extractApiError(res.data) || undefined);
             }
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
