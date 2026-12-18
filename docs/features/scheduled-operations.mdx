@@ -121,7 +121,7 @@ The **Schedule** section has two modes, toggled at the top right of the section.
 
 The generated cron and its plain-language description appear beneath the controls, and times run in the node's local timezone.
 
-**Advanced** swaps the controls for a single cron input where you type a raw 5-field expression. Use it for cadences Simple mode does not cover, such as "every 6 hours" (`0 */6 * * *`). Editing a task whose schedule is not expressible in Simple mode opens directly in Advanced; switching such a task to Simple replaces the custom expression and tells you so before you save.
+**Advanced** swaps the controls for a single cron input where you type a raw 5-field expression. Use it for cadences Simple mode does not cover, such as "every 6 hours" (`0 */6 * * *`). Editing a task whose schedule is not expressible in Simple mode opens directly in Advanced; switching such a task to Simple replaces the custom expression and tells you so before you save. While you type, a valid expression shows its plain-language description, and one that is valid but cannot be described reads **Custom schedule**. An expression the scheduler would refuse shows a red reason instead, and **Create** or **Update** stays disabled until the field is valid.
 
 #### One-time schedules
 
