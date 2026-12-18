@@ -137,3 +137,33 @@ async function generate(): Promise<{ identity: string }> {
   const age = await import('age-encryption');
   return { identity: await age.generateIdentity() };
 }
+
+describe('the hub\'s record of nodes holding a Blueprint\'s keys', () => {
+  it('is deleted with the Blueprint, because the connection enforces foreign keys', async () => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const db = DatabaseService.getInstance();
+    expect(db.getDb().pragma('foreign_keys', { simple: true })).toBe(1);
+    const nodeId = db.getDb().prepare(
+      `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+       VALUES ('key-nodes-cascade', 'remote', 'proxy', '/app/compose', 0, 'online', 'https://remote.example.com', 'tok', ?)`,
+    ).run(Date.now()).lastInsertRowid as number;
+    const blueprint = db.createBlueprint({
+      name: 'key-nodes-cascade',
+      description: null,
+      compose_content: 'services:\n  web:\n    image: alpine\n',
+      selector: { type: 'nodes', ids: [nodeId] },
+      drift_mode: 'suggest',
+      classification: 'stateless',
+      classification_reasons: [],
+      enabled: true,
+      created_by: 'tester',
+    });
+    db.recordBlueprintKeyNode(blueprint.id, nodeId);
+    expect(db.listBlueprintKeyNodeIds(blueprint.id)).toEqual([nodeId]);
+
+    expect(db.deleteBlueprint(blueprint.id)).toBe(true);
+
+    const left = db.getDb().prepare('SELECT COUNT(*) AS n FROM blueprint_key_nodes WHERE blueprint_id = ?').get(blueprint.id) as { n: number };
+    expect(left.n).toBe(0);
+  });
+});
