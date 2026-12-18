@@ -197,6 +197,31 @@ describe('readAppliedDeliveryBundle', () => {
     }
   });
 
+  it('delivers a repository env_file under its clean spelling, and names a backslash path truly', async () => {
+    const cleaned: Array<[string, string]> = [
+      ['./config/../app.env', 'app.env'],
+      ['config/./app.env', 'config/app.env'],
+      ['config//app.env', 'config/app.env'],
+      ['./config/../.env', '.env'],
+    ];
+    for (const [spelled, clean] of cleaned) {
+      expect(envInputs.normalizeEnvInputPath(spelled), spelled).toBe(clean);
+    }
+    for (const none of ['config/../../x.env', '..', '.', 'dir/', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml']) {
+      expect(envInputs.normalizeEnvInputPath(none), none).toBeNull();
+    }
+    expect(envInputs.isHostOwnedEnvFilePath('config/../../x.env')).toBe(true);
+
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file: ".\\\\config\\\\app.env"\n',
+    });
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+    expect(bundle.problems).toEqual([{ path: '.\\config\\app.env', kind: 'invalid_path' }]);
+    const { envInputProblemSentence } = await import('../services/gitops/preflight');
+    expect(envInputProblemSentence('invalid_path', '.\\config\\app.env')).toMatch(/backslash, which Compose on Linux reads as part of one file name/);
+  });
+
   it('leaves an optional env_file outside the stack directory to the node, without refusing', async () => {
     const { app, gen } = appAndGeneration();
     await writeApplied(app, gen, {

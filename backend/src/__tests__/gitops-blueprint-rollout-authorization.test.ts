@@ -3642,6 +3642,60 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     expect(repair.mock.calls[0]?.[0]?.requireEnvInputs).toBeUndefined();
   });
 
+  // Roundabout spellings of a file the repository holds: Compose cleans the
+  // path lexically, discovery manages the file, and the rollout delivers it.
+  const ROUNDABOUT: Array<[string, string, string]> = [
+    ['./config/../app.env', 'app.env', 'APP=1\n'],
+    ['./config/../.env', '.env', 'MODE=repo\n'],
+    ['config/./app.env', 'config/app.env', 'APP=2\n'],
+    ['config//app.env', 'config/app.env', 'APP=3\n'],
+  ];
+
+  it.each(ROUNDABOUT)('rolls out and delivers a repository env_file spelled %s', async (spelled, file, content) => {
+    const fixture = await seedFromRepo({
+      'compose.yaml': `${COMPOSE}    env_file: ${JSON.stringify(spelled)}\n`,
+      [file]: content,
+      'config/keep': '',
+    });
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
+    expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, file), 'utf8')).toBe(content);
+  });
+
+  it.each(ROUNDABOUT)('re-authorizes and delivers after the startup pass, for an application acknowledged before delivery with %s', async (spelled, file, content) => {
+    const fixture = await seedFromRepo({
+      'compose.yaml': `${COMPOSE}    env_file: ${JSON.stringify(spelled)}\n`,
+      [file]: content,
+      'config/keep': '',
+    });
+    // Acknowledged on a build that delivered no environment files.
+    authorize(fixture.applicationId);
+    const store = GitOpsStore.getInstance();
+    const app = store.getApplication(fixture.applicationId)!;
+    const binding = store.currentAuthorizationBinding(app)!;
+    store.upsertTarget({
+      ...emptyTarget(fixture.applicationId, fixture.nodeId),
+      intent_revision_id: binding.intentRevisionId,
+      applied_generation_id: binding.acceptedGenerationId,
+      desired_generation_id: binding.acceptedGenerationId,
+      rollout_authorization_ref: app.rollout_authorization_ref,
+      latest_stage: 'blueprint_ack_recorded',
+      applied_env_inputs_digest: null,
+    });
+    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
+
+    // The file it declares was never delivered, so the authorization is
+    // withdrawn once; a new one must then be possible.
+    await withdrawUndeliveredEnvInputAuthorizations();
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
+    expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, file), 'utf8')).toBe(content);
+  });
+
   it('(e) refuses a required env_file that is not in the repository, naming it', async () => {
     const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: app.env\n` });
     const { auth, dispatch, deployStack } = await rollOut(fixture);

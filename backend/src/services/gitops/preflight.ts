@@ -405,7 +405,7 @@ export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large
     case 'input_too_large':
       return `"${file}" is larger than a rollout carries (64 KiB per file, 128 KiB in all). Make it smaller in the repository, then retry.`;
     case 'invalid_path':
-      return `"${file}" is not a regular file inside the stack directory, so the rollout cannot deliver it. Make it a regular file inside the stack directory in the repository, then retry.`;
+      return `"${file}" is not a file the rollout can deliver: it is a link or a directory, a name Sencho reserves, or a path with a backslash, which Compose on Linux reads as part of one file name. Make it a regular file in the repository under a plain relative path, then retry.`;
   }
 }
 
