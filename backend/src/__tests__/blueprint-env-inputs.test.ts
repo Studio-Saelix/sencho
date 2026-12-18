@@ -203,11 +203,15 @@ describe('readAppliedDeliveryBundle', () => {
       ['config/./app.env', 'config/app.env'],
       ['config//app.env', 'config/app.env'],
       ['./config/../.env', '.env'],
+      // Compose drops a trailing slash when it cleans the path.
+      ['app.env/', 'app.env'],
+      ['config/app.env//', 'config/app.env'],
+      ['./config/../app.env/', 'app.env'],
     ];
     for (const [spelled, clean] of cleaned) {
       expect(envInputs.normalizeEnvInputPath(spelled), spelled).toBe(clean);
     }
-    for (const none of ['config/../../x.env', '..', '.', 'dir/', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml']) {
+    for (const none of ['config/../../x.env', '..', '.', './', '/', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml', 'compose.yaml/']) {
       expect(envInputs.normalizeEnvInputPath(none), none).toBeNull();
     }
     expect(envInputs.isHostOwnedEnvFilePath('config/../../x.env')).toBe(true);

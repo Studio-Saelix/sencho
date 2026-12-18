@@ -100,19 +100,19 @@ export function sha256Hex(value: string | Buffer): string {
 
 /**
  * A stack-relative path an environment input may be written to, in its one
- * clean spelling. The path is cleaned the way Compose cleans it (`./`, `//`
- * and `dir/..` collapse lexically), so `./config/../app.env` is `app.env`. A
- * path that still leaves the directory after cleaning, an absolute path, a
- * reserved name, and a path with a backslash (which Compose on Linux reads as
- * part of one literal file name) have no clean spelling.
+ * clean spelling. The path is cleaned the way Compose cleans it (`./`, `//`,
+ * `dir/..` and a trailing slash collapse lexically), so `./config/../app.env/`
+ * is `app.env`. A path that still leaves the directory after cleaning, an
+ * absolute path, a reserved name, and a path with a backslash (which Compose
+ * on Linux reads as part of one literal file name) have no clean spelling.
  */
 export function normalizeEnvInputPath(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed === '') return null;
-  const rel = path.posix.normalize(trimmed);
+  const rel = path.posix.normalize(trimmed).replace(/\/+$/, '');
   // The stack-path check refuses a backslash, an absolute path, and a `.` or
-  // `..` segment left after cleaning; a trailing slash names a directory.
-  if (rel.endsWith('/') || !isValidRelativeStackPath(rel)) return null;
+  // `..` segment left after cleaning.
+  if (rel === '' || !isValidRelativeStackPath(rel)) return null;
   if (RESERVED_PATHS.has(rel) || rel === CANDIDATE_COMPLETE_MARKER) return null;
   return rel;
 }
@@ -157,7 +157,10 @@ export function deliveredCapabilityEnvPaths(capability: Pick<SecretCapability, '
   const paths: string[] = [];
   for (const input of capability?.inputs ?? []) {
     if (input.role !== 'env' || !input.materializedPath) continue;
-    paths.push(input.materializedPath);
+    // Discovery keeps a trailing slash (`app.env/`); the rollout writes the
+    // file under its clean spelling, so every reader takes that one. A path
+    // with no clean spelling stays as recorded, for the bundle to refuse.
+    paths.push(normalizeEnvInputPath(input.materializedPath) ?? input.materializedPath);
   }
   return paths;
 }
