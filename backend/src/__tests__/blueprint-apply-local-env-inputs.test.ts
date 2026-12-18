@@ -918,16 +918,28 @@ describe('a drift repair needs the delivered files already in the stack', () => 
     expect((await ask(ENV_INPUT_PRESENCE_BATCH + 1)).status).toBe(400);
   });
 
-  it('answers the hub\'s role-free presence call as a read, with no default admin', async () => {
-    const { isHubBackgroundRoute } = await import('../helpers/hubBackgroundRoutes');
-    expect(isHubBackgroundRoute({ method: 'POST', originalUrl: '/api/blueprints/env-inputs-presence' })).toBe(false);
+  it('answers the hub\'s role-free presence call as a viewer reading the stack, never as a background admin call', async () => {
     const { blueprint } = await delivered();
-    const res = await request(app)
-      .post('/api/blueprints/env-inputs-presence')
-      .set('Authorization', `Bearer ${machineToken()}`)
-      .send({ stackName: blueprint.name, paths: ['.env'] });
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ contractVersion: 1, missing: null });
+    const permissions = await import('../middleware/permissions');
+    const asked: Array<{ role: unknown; background: unknown; action: string; stack: unknown }> = [];
+    const real = permissions.requirePermission;
+    const watch = vi.spyOn(permissions, 'requirePermission').mockImplementation((req, res, action, type, id, nodeId) => {
+      if (req.path.endsWith('/env-inputs-presence')) {
+        asked.push({ role: req.user?.role, background: req.hubBackgroundCall, action, stack: id });
+      }
+      return real(req, res, action, type, id, nodeId);
+    });
+    try {
+      const res = await request(app)
+        .post('/api/blueprints/env-inputs-presence')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send({ stackName: blueprint.name, paths: ['.env'] });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ contractVersion: 1, missing: null });
+    } finally {
+      watch.mockRestore();
+    }
+    expect(asked).toEqual([{ role: 'viewer', background: false, action: 'stack:read', stack: blueprint.name }]);
   });
 
   it('answers the presence question to the hub only, and only for plain paths', async () => {
