@@ -4751,15 +4751,15 @@ stmt.run('gitops_schema_version', '1');
      * one transaction, then recreate indexes. Existing Inline rows stay
      * inline with a null application_id; compose_content stays NOT NULL.
      *
-     * A future rebuild of this table must not reuse this shape as is. Foreign
-     * keys are enforced on this connection, so `DROP TABLE blueprints` deletes
-     * its rows first and cascades to every child declared ON DELETE CASCADE,
-     * blueprint_key_nodes among them; and a rebuild can reset the
-     * AUTOINCREMENT sequence, so an old Blueprint id could be reused. This
-     * one-time rebuild is safe only because it runs while those child tables
-     * are still empty. A later one must turn foreign keys off around the swap
-     * (as the recovery schema rebuild does) and carry the sqlite_sequence row
-     * over.
+     * Foreign keys are enforced on this connection, so `DROP TABLE blueprints`
+     * deletes its rows first and cascades to every child declared ON DELETE
+     * CASCADE. blueprint_deployments is one, created before this runs, so an
+     * upgrade from a database that predates the content-origin CHECK loses its
+     * deployment rows here (blueprint_key_nodes is created just before and is
+     * still empty on any database old enough to be rebuilt). A rebuild can also reset the AUTOINCREMENT sequence, so an old
+     * Blueprint id could be reused. A later rebuild of this table needs foreign
+     * keys off around the swap, as the recovery schema rebuild does, and the
+     * sqlite_sequence row carried over.
      */
     private migrateBlueprintContentBinding(): void {
         const tableSql = (this.db.prepare(

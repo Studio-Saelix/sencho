@@ -76,11 +76,6 @@ async function refuseNonBlueprintStack(req: Request, res: Response, stackName: s
 }
 
 /**
- * Answer a failed key write. A pasted key that is not valid gets its own fixed
- * message, and anything else a fixed one too: an error raised while handling a
- * pasted key may quote it, so no error text reaches the response.
- */
-/**
  * The pin a key is created or imported with. Only the hub, acting from its
  * Blueprint, knows which hub and Blueprint the key is for, so only a role-free
  * hub service call may name one: a user request the hub forwards is a machine
@@ -99,6 +94,11 @@ function pinFromHub(req: Request, res: Response): BlueprintTargetPin | undefined
   return parsed;
 }
 
+/**
+ * Answer a failed key write. A pasted key that is not valid gets its own fixed
+ * message, and anything else a fixed one too: an error raised while handling a
+ * pasted key may quote it, so no error text reaches the response.
+ */
 function writeFailure(res: Response, error: unknown, action: string): void {
   if (error instanceof InvalidAgeIdentityError) {
     res.status(400).json({ error: error.message, code: 'invalid_age_identity' });
