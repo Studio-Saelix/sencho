@@ -40,8 +40,10 @@ export const ENV_INPUT_TOTAL_CAP_BYTES = 128 * 1024;
  * Most environment files one apply carries, and so the most a repair, the
  * presence check or the key probe names. One cap for all of them, so a set a
  * rollout could deliver is never too long for the checks that follow it. A
- * delivered file costs at least about 100 bytes of the apply's 512 KiB body,
- * so no deliverable set is longer.
+ * delivered file costs at least about 270 bytes of the apply's 512 KiB body
+ * (its entry in the file list with its sha256, and its record in the marker,
+ * which travels as an escaped string), so no deliverable set reaches 2,000
+ * files, well under this cap.
  */
 export const ENV_INPUT_FILE_COUNT_CAP = 4096;
 /**

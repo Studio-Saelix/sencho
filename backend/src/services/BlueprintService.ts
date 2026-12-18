@@ -712,9 +712,14 @@ export class BlueprintService {
             // A node that does not know the field ignores it, and the recheck
             // under its stack lease would silently not happen.
             const recheck = await probeRemoteCapability(node.id, BLUEPRINT_REPAIR_ENV_CHECK_V1_CAPABILITY);
-            if (recheck.kind !== 'supported') {
+            if (recheck.kind === 'unsupported') {
                 throw new BlueprintRemoteUpgradeRequiredError(
                     `Remote node "${node.name}" cannot check the environment files a repair needs, so the repair was not sent. Upgrade that Sencho instance, then retry.`,
+                );
+            }
+            if (recheck.kind !== 'supported') {
+                throw new Error(
+                    `Could not confirm that remote node "${node.name}" can check the environment files a repair needs, so the repair was not sent. Check that node is online, then retry.`,
                 );
             }
             applyBody.requireEnvInputs = requireEnvInputs;
