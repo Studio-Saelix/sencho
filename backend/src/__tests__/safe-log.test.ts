@@ -1441,3 +1441,64 @@ describe('no fragment of an age secret key survives, whatever surrounds it', () 
     }
   });
 });
+
+describe('escapes written again, and the remaining one-letter escapes', () => {
+  async function freshKey(): Promise<{ key: string; data: string }> {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    return { key, data: key.slice('AGE-SECRET-KEY-1'.length) };
+  }
+  const scrub = (text: string) => [sanitizeForLog(text), redactSensitiveText(text)];
+
+  const FORMS = [
+    '\\a', '\\e', '\\E',
+    '\\\\x0B', '\\\\u000b', '\\\\n', '%250B', '&amp;amp;#11;', '&amp;amp;#x0B;',
+    '\\\\\\x0B', '\\\\\\\\x0B', '\\\\\\\\\\\\\\\\n', '%25250B', '%2525250B', '&amp;amp;amp;#11;', '&amp;amp;amp;amp;#x0B;',
+  ];
+
+  it('reads each form as one separator inside the prefix and five times inside the key', async () => {
+    const { key, data } = await freshKey();
+    for (const form of FORMS) {
+      const inPrefix = `AGE-SECRET-${form}KEY-1${data}`;
+      const inKey = `AGE-SECRET-KEY-1${data.slice(0, 10)}${form}${data.slice(10, 20)}${form}${data.slice(20, 30)}${form}${data.slice(30, 40)}${form}${data.slice(40, 50)}${form}${data.slice(50)}`;
+      for (const [where, text] of [['prefix', inPrefix], ['key', inKey]] as const) {
+        for (const scrubbed of scrub(`x ${text} y`)) {
+          expect(leakedFragment(scrubbed.toUpperCase(), key), `${form} in ${where}`).toBeNull();
+        }
+      }
+    }
+  });
+
+  it('redacts what real serializers write', async () => {
+    const util = await import('util');
+    const { key, data } = await freshKey();
+    // Go's %q writes the bell as \a.
+    const goQuoted = `"AGE-SECRET-\\aKEY-1${data}"`;
+    // A key with vertical tabs, inspected by Node and then put in JSON.
+    const withTabs = `AGE-SECRET-KEY-1${data.slice(0, 10)}\v${data.slice(10, 20)}\v${data.slice(20, 30)}\v${data.slice(30, 40)}\v${data.slice(40, 50)}\v${data.slice(50)}`;
+    const inspected = JSON.stringify(util.inspect(withTabs));
+    // A JSON string holding a line break, stringified twice.
+    const twice = JSON.stringify(JSON.stringify(`AGE-SECRET-KEY-1${data.slice(0, 29)}\n${data.slice(29)}`));
+    for (const text of [goQuoted, inspected, twice]) {
+      for (const scrubbed of scrub(text)) expect(leakedFragment(scrubbed.toUpperCase(), key), text.slice(0, 30)).toBeNull();
+    }
+  });
+
+  it('stays linear on 100 KB and 1 MB of escapes written again, and on 10,000 backslashes', () => {
+    const cases: Array<[string, string, number]> = [
+      ['100 KB double-escaped', `AGE-SECRET-KEY-1${'\\\\x0B'.repeat(16_000)}`, 200],
+      ['100 KB %25 leaders', `AGE-SECRET-KEY-1${'%25'.repeat(33_000)}0B`, 200],
+      ['100 KB &amp; leaders', `AGE-SECRET-KEY-1${'&amp;'.repeat(20_000)}#11;`, 200],
+      ['1 MB backslashes', '\\'.repeat(1_000_000), 1_500],
+      ['1 MB mixed', `${'AGE-SECRET-KEY-1\\\\a%250B&amp;amp;#11;'.repeat(28_000)}`, 3_000],
+      ['10,000 backslashes then a body', `${'\\'.repeat(10_000)}x0BAGE-SECRET-KEY-1`, 100],
+    ];
+    for (const [name, input, budget] of cases) {
+      const started = process.hrtime.bigint();
+      redactSensitiveText(input);
+      sanitizeForLog(input);
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      expect(ms, name).toBeLessThan(budget);
+    }
+  });
+});

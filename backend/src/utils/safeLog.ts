@@ -24,13 +24,39 @@ const KEY_GAP_MAX = 64;
 const KEY_DATA_MAX = 58;
 const PQ_KEY_DATA_MAX = 160;
 /**
- * An escape a serialized line writes for one character: `\n`, `\t`, `\"`, `\\`,
- * `\x0B`, `\u000b`, `\u{b}`, `\U0000000b`, octal `\013`, a percent escape
- * `%0B`, or an HTML entity `&#11;`, `&#x0B;`, `&nbsp;`.
+ * What may follow a run of backslashes to make one escaped character: `\n`,
+ * `\t`, `\a`, `\e`, `\"`, `\x0B`, `\u000b`, `\u{b}`, `\U0000000b`, octal
+ * `\013`. The run itself may be any length, so an escape whose backslash was
+ * escaped again (`\\x0B`, `\\\\n`) reads as one escape too. A run with no body
+ * after it is a run of separators.
  */
-const ESCAPE_BODY = String.raw`\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[nrtbfv"'/\\])`
-  + String.raw`|%[0-9A-Fa-f]{2}|&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});`;
-const ESCAPE = new RegExp(ESCAPE_BODY, 'y');
+const BACKSLASH_BODY = /x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[nrtbfvaeE"'/]/y;
+/**
+ * A percent escape (`%0B`) or an HTML entity (`&#11;`, `&#x0B;`, `&nbsp;`),
+ * each also with its leader escaped again any number of times (`%250B`,
+ * `&amp;amp;#11;`).
+ */
+const OTHER_ESCAPE = /%(?:25)*[0-9A-Fa-f]{2}|&(?:amp;)*(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/y;
+
+/** The length of the escape at `i`, or 0 when none starts there. Linear in what it reads. */
+function escapeLengthAt(value: string, i: number): number {
+  const code = value.charCodeAt(i);
+  if (code === 0x5c) {
+    // The run is counted here rather than in the pattern, so a long run of
+    // backslashes is read once instead of retried from every position.
+    let j = i;
+    while (j < value.length && value.charCodeAt(j) === 0x5c) j += 1;
+    BACKSLASH_BODY.lastIndex = j;
+    const body = BACKSLASH_BODY.exec(value);
+    return j - i + (body ? body[0].length : 0);
+  }
+  if (code === 0x25 || code === 0x26) {
+    OTHER_ESCAPE.lastIndex = i;
+    const escape = OTHER_ESCAPE.exec(value);
+    return escape ? escape[0].length : 0;
+  }
+  return 0;
+}
 
 /** One character as the key view reads it: an ASCII letter or digit, lower-cased, or null. */
 function keyViewChar(ch: string): string | null {
@@ -69,9 +95,11 @@ function keyViewChar(ch: string): string | null {
  * words instead. One pass builds the view and one scans it, so the cost is
  * linear in the input.
  *
- * Known limits: a typo inside the prefix itself, a look-alike letter that is
- * not a compatibility form (a Cyrillic `А`), or a gap of more than 64
- * separators inside a key are not followed.
+ * This is defence in depth: the error paths no longer carry a pasted key at
+ * all. Known limits, not followed: a typo inside the prefix itself; a
+ * look-alike letter that is not a compatibility form (a Cyrillic `А`); a gap
+ * of more than 64 separators inside a key; a key split across two arguments
+ * that are scrubbed separately; and other text interleaved into a key.
  */
 export function redactAgeSecretKeys(value: string): string {
   // One reading of the text, with no cheaper pre-check in front of it: a
@@ -81,16 +109,12 @@ export function redactAgeSecretKeys(value: string): string {
   const origin: number[] = [];
   let gap = 0;
   for (let i = 0; i < value.length;) {
-    const code = value.charCodeAt(i);
     // Only `\`, `%` and `&` open an escape.
-    if (code === 0x5c || code === 0x25 || code === 0x26) {
-      ESCAPE.lastIndex = i;
-      const escape = ESCAPE.exec(value);
-      if (escape) {
-        gap += escape[0].length;
-        i += escape[0].length;
-        continue;
-      }
+    const escaped = escapeLengthAt(value, i);
+    if (escaped > 0) {
+      gap += escaped;
+      i += escaped;
+      continue;
     }
     // Code points, not code units, so a character outside the BMP is one.
     const ch = String.fromCodePoint(value.codePointAt(i)!);
