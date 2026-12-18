@@ -99,6 +99,13 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(stackDir, 'sub', BLUEPRINT_MARKER_FILENAME), MARKER_TEXT);
   fs.writeFileSync(path.join(stackDir, '.BLUEPRINT.JSON'), MARKER_TEXT);
   fs.writeFileSync(path.join(stackDir, '.blueprint.json.bak'), MARKER_TEXT);
+  // A marker planted as a link to a file outside the compose directory.
+  const outside = path.join(tmpDir, 'outside-secret.txt');
+  fs.writeFileSync(outside, 'host secret');
+  const linkedDir = path.join(process.env.COMPOSE_DIR!, 'linked');
+  fs.mkdirSync(linkedDir, { recursive: true });
+  fs.writeFileSync(path.join(linkedDir, 'compose.yaml'), 'services:\n  app:\n    image: nginx:alpine\n');
+  fs.symlinkSync(outside, path.join(linkedDir, BLUEPRINT_MARKER_FILENAME));
 
   ({ app } = await import('../index'));
   const { DatabaseService } = await import('../services/DatabaseService');
@@ -149,6 +156,31 @@ describe('the hub background read of the Blueprint marker', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.content).toBe(MARKER_TEXT);
+  });
+
+  it('admits the request as the Pilot agent forwards it, with its own node credential and the hub\'s headers', async () => {
+    const { PilotAgent } = await import('../pilot/agent');
+    const agent = new PilotAgent({
+      primaryUrl: 'http://primary.invalid',
+      loopbackPort: 1,
+      initialToken: 'unused',
+      enrollToken: null,
+      enrolling: false,
+    });
+    const buildLoopbackHeaders = (agent as unknown as {
+      buildLoopbackHeaders: (frame: Record<string, string>) => Record<string, string>;
+    }).buildLoopbackHeaders.bind(agent);
+    // The hub's background marker read carries the tier and deploy provenance
+    // headers and no actor role; the hub's tunnel bridge drops its own empty
+    // bearer, and the agent signs the loopback hop itself.
+    const frame = { 'x-sencho-tier': 'community', 'x-sencho-deploy-source': 'blueprint' };
+
+    const admitted = await request(app).get(MARKER_URL).set(buildLoopbackHeaders(frame));
+    expect(admitted.status).toBe(200);
+    expect(admitted.body.content).toBe(MARKER_TEXT);
+
+    const relayed = await request(app).get(MARKER_URL).set(buildLoopbackHeaders({ ...frame, [PROXY_ROLE_HEADER]: 'admin' }));
+    expectSessionRefusal(relayed);
   });
 
   it('answers NOT_FOUND for a stack with no marker, which the hub reads as an absent marker', async () => {
@@ -239,6 +271,24 @@ describe('the node credential reads no other path', () => {
     expectSessionRefusal(res);
   });
 
+  it('does not follow a marker planted as a link out of the stack', async () => {
+    const res = await request(app)
+      .get(`/api/stacks/linked/files/content?path=${BLUEPRINT_MARKER_FILENAME}`)
+      .set('Authorization', machineAuth);
+
+    expect(res.status).not.toBe(200);
+    expect(JSON.stringify(res.body)).not.toContain('host secret');
+  });
+
+  it('refuses a stack name the stack routes do not accept', async () => {
+    const res = await request(app)
+      .get(`/api/stacks/bad%20name/files/content?path=${BLUEPRINT_MARKER_FILENAME}`)
+      .set('Authorization', machineAuth);
+
+    expect(res.status).toBe(400);
+    expect(res.body.content).toBeUndefined();
+  });
+
   it.each([
     ['download', `/api/stacks/web/files/download?path=${BLUEPRINT_MARKER_FILENAME}`],
     ['bulk download', `/api/stacks/web/files/bulk-download?path=${BLUEPRINT_MARKER_FILENAME}`],
@@ -269,9 +319,9 @@ describe('the route table around the exception', () => {
   });
 
   it('names the content route as the only gated row a hub background call can reach', () => {
-    // A hub background call is the only node-credential request without a
-    // forwarded role, so any gated row it can reach is a row where a person
-    // guard stands between a hub service and its work. A new overlap must be
+    // A hub background call is the only role-free node-credential request that
+    // is not downgraded to viewer, so any gated row it can reach is a row where
+    // a person guard stands between a hub service and its work. A new overlap must be
     // a deliberate, reviewed exception, not a side effect of a regex.
     const concrete = (pattern: string): string => pattern.replace(/:[A-Za-z]+/g, 'x1');
     const overlaps = SESSION_GATED_ADMIN_ROUTES

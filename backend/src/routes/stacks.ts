@@ -4570,14 +4570,17 @@ stacksRouter.get('/:stackName/files', fileOp(async (req: Request, res: Response)
  * updates or repairs a Blueprint on a remote node, so refusing it leaves every
  * deployed Blueprint on a remote node impossible to update.
  *
- * Every condition must hold. A node credential with no forwarded role is a hub
- * background call: an interactive proxy hop always carries the actor's role,
- * and a verified operator assertion clears both the machine scope and the
- * background flag. The path is compared exactly as sent, so a dot segment, a
- * trailing slash, another case or a marker-named file in a subdirectory does
- * not match. A rootId names another file root, so only the stack-source root
- * qualifies. The same credential can already write this stack, so the read
- * adds no reach beyond the marker's ids and revisions.
+ * Every condition must hold. A node credential with no forwarded role, on a
+ * route the hub background allowlist names, is a hub background call: an
+ * interactive proxy hop always carries the actor's role, and a verified
+ * operator assertion clears both the machine scope and the background flag.
+ * The path is compared as a literal string after query decoding, with no
+ * normalisation, so a dot segment, a trailing slash, another case or a
+ * marker-named file in a subdirectory does not match. A rootId names another
+ * file root, so only the stack-source root qualifies. The same credential
+ * already deploys this stack and writes its compose file and marker through
+ * Blueprint apply, so the read adds no reach beyond the marker's ids and
+ * revisions.
  */
 function isHubBlueprintMarkerRead(req: Request, relPath: string): boolean {
   return req.machineAuthScope === 'node_proxy'
