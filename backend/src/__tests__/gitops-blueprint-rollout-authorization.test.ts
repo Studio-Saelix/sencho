@@ -3495,3 +3495,113 @@ function candidate(
 function emptyTarget(applicationId: string, nodeId: number) {
   return emptyTargetRow(applicationId, nodeId, 1);
 }
+
+describe('a Blueprint rolls out from a capability built by real discovery', () => {
+  /**
+   * Run the real discovery, encryption classification and capability build on
+   * a working tree, as the hub does when it materializes a generation, and
+   * place the tree's files where the generation's applied directory is.
+   */
+  async function seedFromRepo(files: Record<string, string>) {
+    const fixture = seedAuthorizedReadyApp();
+    const clone = await fsPromises.mkdtemp(path.join(tmpDir, 'repo-'));
+    for (const [rel, content] of Object.entries(files)) {
+      await fsPromises.mkdir(path.dirname(path.join(clone, rel)), { recursive: true });
+      await fsPromises.writeFile(path.join(clone, rel), content, 'utf8');
+    }
+    const { ComposeInputDiscoveryService } = await import('../services/ComposeInputDiscoveryService');
+    const { GitProjectManifestService } = await import('../services/GitProjectManifestService');
+    const { classifyInventoryEncryption, buildSecretCapability } = await import('../services/gitops/sops/capability');
+    const inventory = await ComposeInputDiscoveryService.getInstance().discoverFromClone({
+      cloneDir: clone,
+      composePaths: ['compose.yaml'],
+      contextDir: null,
+      syncEnv: false,
+      bounds: GitProjectManifestService.getInstance().boundsConfig(),
+    });
+    const classified = await classifyInventoryEncryption(clone, inventory.inputs);
+    const { capability, refusal } = buildSecretCapability({
+      policy: 'allow_plaintext',
+      inputs: classified.inputs,
+      applicationId: fixture.applicationId,
+      stackName: 'src',
+    });
+    expect(refusal).toBeUndefined();
+    DatabaseService.getInstance().getDb().prepare('UPDATE gitops_generations SET secret_capability_json = ? WHERE id = ?')
+      .run(JSON.stringify(capability), fixture.generationId);
+    for (const [rel, content] of Object.entries(files)) {
+      await writeAppliedFile(fixture.applicationId, fixture.generationId, rel, content);
+    }
+    // The node the rollout applies to, with a compose directory of its own.
+    const composeDir = await fsPromises.mkdtemp(path.join(tmpDir, 'node-'));
+    DatabaseService.getInstance().getDb().prepare('UPDATE nodes SET compose_dir = ? WHERE id = ?').run(composeDir, fixture.nodeId);
+    return { ...fixture, capability, composeDir };
+  }
+
+  /** Authorize (with its preflight), then dispatch through the real apply on the node; only Compose is stubbed. */
+  async function rollOut(fixture: Awaited<ReturnType<typeof seedFromRepo>>) {
+    const { ComposeService } = await import('../services/ComposeService');
+    const deployStack = vi.spyOn(ComposeService.prototype, 'deployStack').mockResolvedValue({
+      recoveryId: null,
+      deployedGenerationId: null,
+      gitopsOperationId: null,
+    });
+    const auth = await ensureRolloutAuthorization(fixture.applicationId, 'tester', 'manual', undefined, 'operator');
+    if (!auth.ok) return { auth, dispatch: null, deployStack };
+    const store = GitOpsStore.getInstance();
+    const dispatch = await new BlueprintTargetAdapter().dispatch(
+      buildAcceptedGeneration(store.getGeneration(fixture.generationId)!),
+      { targetMode: 'blueprint', nodeId: fixture.nodeId, bindingRevision: null },
+    );
+    return { auth, dispatch, deployStack };
+  }
+
+  const COMPOSE = 'services:\n  web:\n    image: alpine:3.20\n    environment:\n      MODE: ${MODE:-plain}\n';
+
+  it('(a) rolls out a repository with no .env at all', async () => {
+    const fixture = await seedFromRepo({ 'compose.yaml': COMPOSE });
+    const { auth, dispatch, deployStack } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    expect(deployStack).toHaveBeenCalledTimes(1);
+  });
+
+  it('(b) rolls out with an optional env_file that is not in the repository', async () => {
+    const fixture = await seedFromRepo({
+      'compose.yaml': `${COMPOSE}    env_file:\n      - path: local.env\n        required: false\n`,
+    });
+    const { auth, dispatch, deployStack } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    expect(deployStack).toHaveBeenCalledTimes(1);
+  });
+
+  it('(c) rolls out a repository .env and delivers it', async () => {
+    const fixture = await seedFromRepo({ 'compose.yaml': COMPOSE, '.env': 'MODE=repo\n' });
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
+    expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, '.env'), 'utf8')).toBe('MODE=repo\n');
+  });
+
+  it('(d) rolls out and delivers an optional env_file that is in the repository', async () => {
+    const fixture = await seedFromRepo({
+      'compose.yaml': `${COMPOSE}    env_file:\n      - path: local.env\n        required: false\n`,
+      'local.env': 'LOCAL=1\n',
+    });
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
+    expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, 'local.env'), 'utf8')).toBe('LOCAL=1\n');
+  });
+
+  it('(e) refuses a required env_file that is not in the repository, naming it', async () => {
+    const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: app.env\n` });
+    const { auth, dispatch, deployStack } = await rollOut(fixture);
+    const refused = auth.ok ? dispatch : auth;
+    expect(refused && 'reason' in refused ? refused.reason : '').toMatch(/"app\.env"/);
+    expect(deployStack).not.toHaveBeenCalled();
+  });
+});
