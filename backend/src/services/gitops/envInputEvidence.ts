@@ -70,7 +70,7 @@ export function keptEnvFileMessage(path: string, reason: KeptEnvReason): string 
   const why = {
     modified: 'was edited on this node after a rollout delivered it',
     not_regular: 'is no longer a regular file on this node',
-    invalid_path: 'no longer resolves inside the stack directory on this node',
+    invalid_path: 'has a recorded path that is not a plain stack-relative path, or no longer resolves inside the stack directory on this node',
   }[reason];
   return `"${path}" ${why}, so the rollout left it in place and Compose still reads it. Delete it on the node, or put it back in Git; the next rollout then clears this.`;
 }

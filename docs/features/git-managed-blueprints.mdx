@@ -243,6 +243,10 @@ Retire is refused while deployments are still active. Withdraw them first, then 
     Open the Blueprint's **Environment files** section, choose **Create key on** that node, add the recipient to `.sops.yaml`, run `sops updatekeys` on the file, commit, and authorize the rollout again. See [Encrypted environment files](#encrypted-environment-files).
   </Accordion>
 
+  <Accordion title="A node refuses a file because the one already there is too large">
+    Before it overwrites a file it delivers, a node keeps a copy so a failed apply can put it back, and it keeps copies only up to 64 KiB. When the file already at that path on the node is larger, the node refuses the apply before writing it and names the file. Move or shrink that file on the node, then retry the rollout.
+  </Accordion>
+
   <Accordion title="Apply now is not offered">
     Git-managed Blueprints have no **Apply now**. Content comes from Git, and a placement runs from an authorized accepted generation. Use **Detach Git** if you need Inline editing and a confirmed apply.
   </Accordion>

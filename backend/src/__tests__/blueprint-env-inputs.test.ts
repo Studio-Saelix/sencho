@@ -379,7 +379,10 @@ describe('writing delivered environment files', () => {
     const disk = new Map<string, Buffer>([['.env', Buffer.from('A=1\n')]]);
     const writeFailure = new Error('disk full');
     const fakeFs = {
-      readRegularStackFile: async (_stack: string, rel: string) => disk.get(rel) ?? null,
+      readRegularStackFile: async (_stack: string, rel: string) => {
+        const bytes = disk.get(rel);
+        return bytes ? { status: 'ok' as const, bytes } : { status: 'absent' as const };
+      },
       writeStackFile: async (_stack: string, rel: string, content: string | Buffer) => {
         if (rel === 'second.env') throw writeFailure;
         if (disk.has('.env') && rel === '.env' && Buffer.from(content).toString() === 'A=1\n') throw new Error('undo cannot write');
@@ -411,6 +414,7 @@ describe('the kept-file message', () => {
     const notRegular = keptEnvFileMessage('.env', 'not_regular');
     expect(notRegular).toMatch(/is no longer a regular file/);
     expect(notRegular).not.toMatch(/edited/);
+    expect(keptEnvFileMessage('../x.env', 'invalid_path')).toMatch(/not a plain stack-relative path, or no longer resolves inside the stack/);
     for (const reason of ['modified', 'not_regular', 'invalid_path'] as const) {
       expect(keptEnvFileMessage('.env', reason)).toMatch(/next rollout then clears this/);
     }

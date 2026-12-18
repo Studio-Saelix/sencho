@@ -103,6 +103,45 @@ describe('readRegularFile', () => {
     }
   });
 
+  it('classifies by type on EPERM and ENODEV the same way as on EACCES', async () => {
+    fs.mkdirSync(at('eperm-dir.env'));
+    fs.writeFileSync(at('enodev-file.env'), 'x');
+    for (const [name, code, expected] of [
+      ['eperm-dir.env', 'EPERM', { status: 'not_regular' }],
+      ['enodev-file.env', 'ENODEV', null],
+    ] as const) {
+      const open = vi.spyOn(fs.promises, 'open').mockRejectedValue(Object.assign(new Error(code), { code }));
+      try {
+        if (expected) expect(await readRegularFile(at(name))).toEqual(expected);
+        else await expect(readRegularFile(at(name))).rejects.toMatchObject({ code });
+      } finally {
+        open.mockRestore();
+      }
+    }
+  });
+
+  it('closes the descriptor when stat or read fails after the open', async () => {
+    fs.writeFileSync(at('fails-after-open.env'), 'A=1\n');
+    const realOpen = fs.promises.open.bind(fs.promises);
+    let closed = 0;
+    for (const failing of ['stat', 'read'] as const) {
+      const open = vi.spyOn(fs.promises, 'open').mockImplementation(async (target, flags, mode) => {
+        const handle = await realOpen(target, flags, mode);
+        const realClose = handle.close.bind(handle);
+        handle.close = async () => { closed += 1; return realClose(); };
+        if (failing === 'stat') handle.stat = (async () => { throw new Error('stat failed'); }) as typeof handle.stat;
+        else handle.read = (async () => { throw new Error('read failed'); }) as typeof handle.read;
+        return handle;
+      });
+      try {
+        await expect(readRegularFile(at('fails-after-open.env'), { maxBytes: 64 })).rejects.toThrow(`${failing} failed`);
+      } finally {
+        open.mockRestore();
+      }
+    }
+    expect(closed).toBe(2);
+  });
+
   it('answers absent when a file it may not open is gone before its type is read', async () => {
     const open = vi.spyOn(fs.promises, 'open').mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
     try {

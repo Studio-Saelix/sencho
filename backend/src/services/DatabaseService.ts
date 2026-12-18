@@ -4698,6 +4698,9 @@ stmt.run('gitops_schema_version', '1');
      * creates, imports or re-pins a key there, or sends it encrypted files.
      * It outlives placement, deployment rows and the GitOps application, so
      * keys left behind stay listable and removable from the Blueprint sheet.
+     * Rows go with their Blueprint or node: foreign keys are enforced on this
+     * connection (better-sqlite3 turns them on by default), so ON DELETE
+     * CASCADE removes them.
      */
     private migrateBlueprintKeyNodes(): void {
         try {

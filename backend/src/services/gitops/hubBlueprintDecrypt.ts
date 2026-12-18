@@ -75,10 +75,14 @@ export async function openTargetBlueprintOverlay(args: {
   files: readonly ParsedEnvInputFile[];
   binding: TargetDecryptBinding;
 }): Promise<OpenedOverlay | null> {
-  const { identities, unpinnedIds } = SopsIdentityStore.getInstance().blueprintTargetIdentityMap(args.stackName, {
+  const store = SopsIdentityStore.getInstance();
+  const { identities, unpinnedIds } = store.blueprintTargetIdentityMap(args.stackName, {
     hubInstanceId: args.binding.hubInstanceId,
     blueprintId: args.binding.blueprintId,
   });
+  // Read before the overlay exists: nothing after it may throw and leave
+  // decrypted files behind.
+  const keys = store.listBlueprintTarget(args.stackName);
   const opened = await openDeliveredOverlay({
     stackName: args.stackName,
     nodeId: args.nodeId,
@@ -92,7 +96,6 @@ export async function openTargetBlueprintOverlay(args: {
   });
   if (!opened) return null;
   const used = new Set(opened.recipients);
-  const keys = SopsIdentityStore.getInstance().listBlueprintTarget(args.stackName);
   const unpinnedUsed = unpinnedIds.filter((id) => {
     const key = keys.find((entry) => entry.id === id);
     return key !== undefined && used.has(key.recipient);

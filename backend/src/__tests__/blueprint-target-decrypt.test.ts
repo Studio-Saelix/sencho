@@ -136,6 +136,34 @@ describe('node-side decrypt of a Blueprint .env', () => {
     expect(logged.mock.calls.some((call) => String(call[0]).includes('key pin or decrypt audit'))).toBe(true);
   });
 
+  it('leaves no decrypted overlay behind when the key list cannot be read', async () => {
+    const stackName = nextStack();
+    await importKey(stackName);
+    const deploy = captureDeploy();
+    const { GitOpsDecryptOverlay } = await import('../services/gitops/sops/overlay');
+    const overlay = GitOpsDecryptOverlay.getInstance();
+    const realBuild = overlay.buildFromTree.bind(overlay);
+    const built: string[] = [];
+    vi.spyOn(overlay, 'buildFromTree').mockImplementation(async (args) => {
+      const dir = await realBuild(args);
+      built.push(dir);
+      return dir;
+    });
+    vi.spyOn(SopsIdentityStore.prototype, 'listBlueprintTarget').mockImplementation(() => {
+      throw new Error('database is locked');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 45));
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(deploy.spy).not.toHaveBeenCalled();
+    for (const dir of built) expect(fs.existsSync(dir)).toBe(false);
+  });
+
   it('keeps a successful apply when the decrypt overlay cannot be removed, and logs it', async () => {
     const stackName = nextStack();
     await importKey(stackName);

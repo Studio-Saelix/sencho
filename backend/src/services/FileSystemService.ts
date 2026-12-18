@@ -2,7 +2,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { promises as fsPromises, constants as fsConstants, createReadStream } from 'fs';
-import { readRegularFile } from '../utils/regularFileRead';
+import { readRegularFile, type RegularFileRead } from '../utils/regularFileRead';
 import type { Dirent } from 'fs';
 import { Readable } from 'stream';
 import { NodeRegistry } from './NodeRegistry';
@@ -3421,15 +3421,14 @@ export class FileSystemService {
   }
 
   /**
-   * The bytes of the file `writeStackFile` would write at a stack-relative
-   * path, resolved the same way (a link inside the stack is followed), or null
-   * when no regular file is there. Used to put environment files back after a
-   * failed apply.
+   * The file `writeStackFile` would write at a stack-relative path, resolved
+   * the same way (a link inside the stack is followed), read through
+   * `readRegularFile` and never past `maxBytes` when one is given. Used to keep
+   * a copy of an environment file to put back after a failed apply.
    */
-  async readRegularStackFile(stackName: string, relPath: string): Promise<Buffer | null> {
+  async readRegularStackFile(stackName: string, relPath: string, maxBytes?: number): Promise<RegularFileRead> {
     const safePath = await this.resolveSafeStackPath(stackName, relPath);
-    const read = await readRegularFile(safePath);
-    return read.status === 'ok' ? read.bytes : null;
+    return readRegularFile(safePath, maxBytes === undefined ? {} : { maxBytes });
   }
 
   /** Remove the regular file `writeStackFile` would write at a stack-relative path, if one is there. */

@@ -42,6 +42,7 @@ import { parseIntParam } from '../utils/parseIntParam';
 import { auditActorUsername } from '../helpers/auditActor';
 import {
     EnvInputEncryptedUnsupportedError,
+    EnvInputRestoreTooLargeError,
     EnvInputsMarkerMismatchError,
     parseEnvInputsBody,
     type ParsedEnvInputFile,
@@ -695,7 +696,7 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
             ...(outcome.envInputs ? { envInputs: outcome.envInputs } : {}),
         });
     } catch (error) {
-        if (error instanceof EnvInputEncryptedUnsupportedError) {
+        if (error instanceof EnvInputEncryptedUnsupportedError || error instanceof EnvInputRestoreTooLargeError) {
             res.status(422).json({ error: error.message, code: error.code });
             return;
         }
