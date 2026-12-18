@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.100.0](https://github.com/Studio-Saelix/sencho/compare/v0.99.0...v0.100.0) (2026-12-18)
+
+
+### Highlights
+
+<!-- highlights-hash: 39f7ace1fb7674b2 -->
+
+Nodes can now learn about a retired hub key by authenticating with their own node credential. Previously that trust update depended on the hub key still being valid, which left a gap during key rotation. If you rotate hub keys, nodes should pick up the retirement on their next check-in without manual intervention.
+
+### Added
+
+* **operator-trust:** let a node learn a hub key retirement over its node credential ([#2538](https://github.com/Studio-Saelix/sencho/issues/2538)) ([57837e2](https://github.com/Studio-Saelix/sencho/commit/57837e24343da618b6d4feafb9729926736f973b))
+* **operator-trust:** send a retired hub key to proxy nodes and show whether they confirmed it ([#2537](https://github.com/Studio-Saelix/sencho/issues/2537)) ([c788573](https://github.com/Studio-Saelix/sencho/commit/c7885736909bc67b17e1537f1cf09fefe508e9f6))
+
+
+### Fixed
+
+* **auth:** end the session on the server when a user signs out ([#2562](https://github.com/Studio-Saelix/sencho/issues/2562)) ([16d877e](https://github.com/Studio-Saelix/sencho/commit/16d877e7a8063a96d038297876ea626030f60d6c))
+* **gitops:** batch per-application drift reads in the portfolio aggregate ([#2557](https://github.com/Studio-Saelix/sencho/issues/2557)) ([371fa0c](https://github.com/Studio-Saelix/sencho/commit/371fa0cb5483a737fef413db203f1029cc4327ef))
+* **scheduling:** flag cron expressions the scheduler refuses before save ([#2566](https://github.com/Studio-Saelix/sencho/issues/2566)) ([9b91b3d](https://github.com/Studio-Saelix/sencho/commit/9b91b3d8f224eb3ca42b099103451cad4e68a881))
+* **stacks:** give the right remedy when a shared Compose project is refused ([#2560](https://github.com/Studio-Saelix/sencho/issues/2560)) ([d8c1a86](https://github.com/Studio-Saelix/sencho/commit/d8c1a86094e8720bb217f5928b03659db44b9c17))
+
 ## [0.99.0](https://github.com/Studio-Saelix/sencho/compare/v0.98.7...v0.99.0) (2026-12-17)
 
 
