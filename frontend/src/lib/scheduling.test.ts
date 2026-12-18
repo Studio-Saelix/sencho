@@ -1,12 +1,19 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import {
-  getCronFieldError,
+  getCronError,
+  loadCronParser,
+  getCronDraftDescription,
+  getCronReadOnlyDescription,
   buildCron,
   parseCron,
   getSimpleScheduleError,
   getOnceRunAt,
   type SimpleSchedule,
 } from './scheduling';
+
+beforeAll(async () => {
+  await loadCronParser();
+});
 
 function schedule(overrides: Partial<SimpleSchedule> = {}): SimpleSchedule {
   return {
@@ -20,30 +27,30 @@ function schedule(overrides: Partial<SimpleSchedule> = {}): SimpleSchedule {
   };
 }
 
-describe('getCronFieldError', () => {
+describe('getCronError', () => {
   it('accepts a standard 5-field expression', () => {
-    expect(getCronFieldError('0 3 * * *')).toBeNull();
+    expect(getCronError('0 3 * * *')).toBeNull();
   });
 
   it('rejects a 6-field expression with a seconds field', () => {
-    expect(getCronFieldError('30 0 3 * * *')).toMatch(/5 fields/);
+    expect(getCronError('30 0 3 * * *')).toMatch(/5 fields/);
   });
 
   it('rejects expressions with extra fields beyond six', () => {
-    expect(getCronFieldError('0 0 3 * * * 2026')).toMatch(/5 fields/);
+    expect(getCronError('0 0 3 * * * 2026')).toMatch(/5 fields/);
   });
 
   it('accepts cron nicknames such as @daily', () => {
-    expect(getCronFieldError('@daily')).toBeNull();
+    expect(getCronError('@daily')).toBeNull();
   });
 
   it('ignores empty or whitespace-only input', () => {
-    expect(getCronFieldError('')).toBeNull();
-    expect(getCronFieldError('   ')).toBeNull();
+    expect(getCronError('')).toBeNull();
+    expect(getCronError('   ')).toBeNull();
   });
 
   it('tolerates irregular spacing between five fields', () => {
-    expect(getCronFieldError('  0   3 *  * * ')).toBeNull();
+    expect(getCronError('  0   3 *  * * ')).toBeNull();
   });
 });
 
@@ -205,5 +212,57 @@ describe('getSimpleScheduleError', () => {
 
   it('ignores the hour for hourly schedules', () => {
     expect(getSimpleScheduleError(schedule({ frequency: 'hourly', hour: 25, minute: 0 }), now)).toBeNull();
+  });
+});
+
+describe('getCronError matches the scheduler refusals', () => {
+  it.each(['0 0 31 2 *', '0 0 30 2 *', '0 0 1W * *', '0 0 LW * *', '5-1 * * * *', '@reboot', '0 24 * * *', '*/0 * * * *'])(
+    'refuses %s with the scheduler reason',
+    (expr) => {
+      expect(getCronError(expr)).toMatch(/^Invalid cron expression: /);
+    },
+  );
+
+  it('names the impossible calendar date', () => {
+    expect(getCronError('0 0 31 2 *')).toMatch(/day of month/i);
+  });
+
+  it.each(['@daily ', ' @hourly', '@daily\n', '\t@daily ', '0 0 L * *', '0 0 * * 7', '1/5 * * * *', '0 0 * JAN MON-FRI', '0 0 * * 5#2'])('accepts %s', (expr) => {
+    expect(getCronError(expr)).toBeNull();
+  });
+});
+
+describe('getCronDraftDescription (parser loaded)', () => {
+  it('does not describe an expression the scheduler refuses', () => {
+    expect(getCronDraftDescription('0 0 31 2 *')).toBe('Invalid expression');
+  });
+
+  it('says Custom schedule for an accepted expression the library cannot read', () => {
+    expect(getCronDraftDescription('H * * * *')).toBe('Custom schedule');
+  });
+
+  it('describes a normal expression', () => {
+    expect(getCronDraftDescription('0 3 * * *')).toMatch(/03:00 AM|3:00 AM/);
+  });
+
+  it('is empty for blank input', () => {
+    expect(getCronDraftDescription('')).toBe('');
+    expect(getCronDraftDescription('   ')).toBe('');
+  });
+});
+
+describe('getCronReadOnlyDescription', () => {
+  it('describes a stored expression and never calls it invalid', () => {
+    expect(getCronReadOnlyDescription('0 3 * * *')).toMatch(/03:00 AM|3:00 AM/);
+    expect(getCronReadOnlyDescription('0 0 31 2 *')).not.toBe('Invalid expression');
+    expect(getCronReadOnlyDescription('0 0 31 2 *')).not.toBe('');
+  });
+
+  it('says Custom schedule when the library cannot read it', () => {
+    expect(getCronReadOnlyDescription('H * * * *')).toBe('Custom schedule');
+  });
+
+  it('is empty for blank input', () => {
+    expect(getCronReadOnlyDescription('  ')).toBe('');
   });
 });

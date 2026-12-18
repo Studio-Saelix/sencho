@@ -9,7 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { getCronDescription, type SimpleFrequency, type SimpleSchedule } from '@/lib/scheduling';
+import { getCronReadOnlyDescription, type SimpleFrequency, type SimpleSchedule } from '@/lib/scheduling';
 import { cn } from '@/lib/utils';
 
 const FREQUENCY_OPTIONS: { value: SimpleFrequency; label: string }[] = [
@@ -156,7 +156,7 @@ export function ScheduleSimplePanel({ value, onChange, derivedCron, error }: Sch
         <p className="text-xs text-destructive">{error}</p>
       ) : (
         <p className="text-xs text-muted-foreground">
-          {getCronDescription(derivedCron)} <span className="font-mono text-stat-subtitle">· {derivedCron}</span>
+          {getCronReadOnlyDescription(derivedCron)} <span className="font-mono text-stat-subtitle">· {derivedCron}</span>
         </p>
       )}
 

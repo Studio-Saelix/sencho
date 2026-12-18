@@ -1,25 +1,134 @@
 import cronstrue from 'cronstrue';
 
-export function getCronDescription(expression: string): string {
+type CronParserModule = typeof import('cron-parser');
+export type CronParserStatus = 'idle' | 'loading' | 'ready' | 'failed';
+
+let cronParser: CronParserModule | null = null;
+let cronParserLoad: Promise<CronParserModule> | null = null;
+let cronParserFailed = false;
+const statusListeners = new Set<() => void>();
+
+// Parse results for the loaded parser, keyed by the trimmed expression, so a
+// render that asks for both the error and the description parses each
+// expression once. Only live input reaches the cache; read-only descriptions
+// do not consult the parser.
+const MAX_CACHED_EXPRESSIONS = 200;
+const errorCache = new Map<string, string | null>();
+
+export function getCronParserStatus(): CronParserStatus {
+  if (cronParser) return 'ready';
+  if (cronParserLoad) return 'loading';
+  return cronParserFailed ? 'failed' : 'idle';
+}
+
+/** Subscribe to parser status changes (for `useSyncExternalStore`). */
+export function subscribeCronParserStatus(listener: () => void): () => void {
+  statusListeners.add(listener);
+  return () => { statusListeners.delete(listener); };
+}
+
+function notifyStatusListeners(): void {
+  for (const listener of [...statusListeners]) listener();
+}
+
+/** Number of cached parse results, bounded by `MAX_CACHED_EXPRESSIONS`. */
+export function getCronErrorCacheSize(): number {
+  return errorCache.size;
+}
+
+/**
+ * Load the cron parser on demand. It is the same parser the scheduler uses and
+ * it stays out of the entry bundle: loading starts when the scheduled
+ * operations view or the Updates cadence section mounts (via `useCronParser`),
+ * not when the app starts. Until it resolves, or if its chunk fails to load,
+ * `getCronError` applies only the field-count rule and a draft expression gets
+ * no description. A failed load is not cached: the next call retries.
+ */
+export function loadCronParser(): Promise<CronParserModule> {
+  if (!cronParserLoad) {
+    cronParserLoad = import('cron-parser').then(
+      (m) => {
+        cronParser = m;
+        notifyStatusListeners();
+        return m;
+      },
+      (e: unknown) => {
+        cronParserLoad = null;
+        cronParserFailed = true;
+        notifyStatusListeners();
+        throw e;
+      },
+    );
+    notifyStatusListeners();
+  }
+  return cronParserLoad;
+}
+
+/**
+ * Validate a cron expression with the scheduler's own rules: the same parser
+ * and the same messages as the server (`validateCronExpression` in the backend
+ * helpers), so an expression is refused here for exactly the reason the server
+ * would refuse it on save. A leading seconds field (6 or more fields) is
+ * rejected because the scheduler is minute-granular; nicknames like `@daily`
+ * (one token) pass. An empty expression returns null: the form handles
+ * "required" itself. Returns an error message, or null when none was found.
+ * Until the parser has loaded (or if it failed to load) only the field-count
+ * rule applies, so null does not mean the expression is valid. The value is
+ * judged trimmed, so callers must send the trimmed string.
+ */
+export function getCronError(expression: string): string | null {
+  const trimmed = expression.trim();
+  if (!trimmed) return null;
+  if (trimmed.split(/\s+/).length >= 6) {
+    return 'Cron expression must use 5 fields (minute hour day month weekday). The seconds field is not supported.';
+  }
+  const parser = cronParser;
+  if (!parser) return null;
+  if (errorCache.has(trimmed)) return errorCache.get(trimmed) ?? null;
+  let error: string | null = null;
+  try {
+    parser.CronExpressionParser.parse(trimmed).next();
+  } catch (e) {
+    error = `Invalid cron expression: ${e instanceof Error ? e.message : 'unknown'}`;
+  }
+  if (errorCache.size >= MAX_CACHED_EXPRESSIONS) errorCache.clear();
+  errorCache.set(trimmed, error);
+  return error;
+}
+
+function describeWithLibrary(expression: string): string {
   try {
     return cronstrue.toString(expression);
   } catch {
-    return 'Invalid expression';
+    return 'Custom schedule';
   }
 }
 
 /**
- * Reject cron expressions with a leading seconds field (6 or more fields). The
- * scheduler is minute-granular, so the seconds field could never be honored.
- * Nicknames like `@daily` (one token) pass. Returns an error message or null
- * when the field count is acceptable.
+ * Description for an expression being typed or edited. It is only shown once
+ * the scheduler's parser is ready: until then (or if its chunk failed to load)
+ * the result is empty, so an expression the scheduler would refuse is never
+ * described. Once ready, a refused expression reads 'Invalid expression', and
+ * one the scheduler accepts but the description library cannot read reads
+ * 'Custom schedule'. Blank input gives an empty string.
  */
-export function getCronFieldError(expression: string): string | null {
-  const trimmed = expression.trim();
-  if (trimmed && trimmed.split(/\s+/).length >= 6) {
-    return 'Use 5 fields (minute hour day month weekday). The seconds field is not supported.';
-  }
-  return null;
+export function getCronDraftDescription(expression: string): string {
+  if (!expression.trim() || !cronParser) return '';
+  if (getCronError(expression) !== null) return 'Invalid expression';
+  return describeWithLibrary(expression);
+}
+
+/**
+ * Read-only description for a cron the app produced or stored (a table row, the
+ * simple-mode summary). The scheduler's verdict is not consulted, so a stored
+ * expression the scheduler would now refuse is still described; the description
+ * library answers immediately and never waits for the parser chunk. An
+ * expression it cannot read reads 'Custom schedule', never 'Invalid
+ * expression'. Blank input gives an empty string.
+ */
+export function getCronReadOnlyDescription(expression: string): string {
+  if (!expression.trim()) return '';
+  return describeWithLibrary(expression);
 }
 
 export function formatTimestamp(ts: number | null): string {
@@ -163,7 +272,7 @@ export function parseCron(cron: string, deleteAfterRun: boolean): SimpleSchedule
 /**
  * Validate a simple schedule. Returns a human-readable, save-blocking message
  * when the fields can't produce a schedule that will fire, or null when valid.
- * Returns the same `string | null` shape `getCronFieldError` uses for Advanced.
+ * Returns the same `string | null` shape `getCronError` uses for Advanced.
  */
 export function getSimpleScheduleError(s: SimpleSchedule, now: Date = new Date()): string | null {
   if (!Number.isInteger(s.minute) || s.minute < 0 || s.minute > 59) {

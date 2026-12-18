@@ -20,9 +20,12 @@ import { excludeLikelySenchoContainers } from '@/lib/senchoContainerFilter';
 import { Combobox } from '@/components/ui/combobox';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import type { ScheduledTask, TaskRun, NodeOption } from '@/types/scheduling';
+import { useCronParser } from '@/hooks/useCronParser';
+import { CronCheckerNotice } from '@/components/CronCheckerNotice';
 import {
-  getCronDescription,
-  getCronFieldError,
+  getCronDraftDescription,
+  getCronReadOnlyDescription,
+  getCronError,
   formatTimestamp,
   buildCron,
   parseCron,
@@ -111,6 +114,7 @@ interface ScheduledOperationsViewProps {
 }
 
 export default function ScheduledOperationsView({ filterNodeId, onClearFilter, prefill, onPrefillConsumed }: ScheduledOperationsViewProps) {
+  const cronParser = useCronParser();
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState<'timeline' | 'table'>('timeline');
@@ -475,8 +479,10 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
     }
 
     // Simple mode compiles its structured fields to the same cron string the
-    // backend stores; Advanced mode sends the raw expression as-is.
-    const cronExpression = scheduleMode === 'simple' ? buildCron(simpleSchedule) : formCron;
+    // backend stores; Advanced mode sends the trimmed input, the same value the
+    // live check parsed, because the server validates and stores exactly what it
+    // is sent and refuses a nickname such as `@daily` with whitespace around it.
+    const cronExpression = scheduleMode === 'simple' ? buildCron(simpleSchedule) : formCron.trim();
 
     // A one-time ('once') Simple schedule pins its exact run instant (including
     // year) via run_at, because the 5-field cron cannot encode a year. null for
@@ -595,14 +601,14 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
   };
 
   const currentAction = getActionById(formAction);
-  const cronFieldError = getCronFieldError(formCron);
+  const cronFieldError = getCronError(formCron);
   const simpleCronError = scheduleMode === 'simple' ? getSimpleScheduleError(simpleSchedule) : null;
-  // In Advanced mode the saved value is the raw input; in Simple mode it is the
+  // In Advanced mode the saved value is the trimmed input; in Simple mode it is the
   // compiled cron, short-circuited to '' on a validation error so buildCron is
   // never reached with an invalid (e.g. dateless one-time) schedule.
   const derivedCron = scheduleMode === 'simple'
     ? (simpleCronError ? '' : buildCron(simpleSchedule))
-    : formCron;
+    : formCron.trim();
 
   // Top-level Simple/Advanced toggle. Advanced -> Simple re-parses the typed
   // cron and pre-fills when it maps to a simple shape, otherwise flags that the
@@ -671,7 +677,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
   );
   const scheduleInvalid = scheduleMode === 'simple'
     ? !!simpleCronError
-    : (!formCron || !!cronFieldError);
+    : (!formCron.trim() || !!cronFieldError);
   const canSaveWithCurrentTarget = useMemo(() => {
     if (!currentAction) return false;
     return canScheduleAction(can, currentAction, {
@@ -959,7 +965,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                               : task.target_type}
                     </TableCell>
                     <TableCell>
-                      <div className="text-sm">{getCronDescription(task.cron_expression)}</div>
+                      <div className="text-sm">{getCronReadOnlyDescription(task.cron_expression)}</div>
                       <div className="text-xs text-muted-foreground font-mono">{task.cron_expression}</div>
                     </TableCell>
                     <TableCell>
@@ -1390,7 +1396,8 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                   />
                   {cronFieldError
                     ? <p className="text-xs text-destructive">{cronFieldError}</p>
-                    : <p className="text-xs text-muted-foreground">{getCronDescription(formCron)}</p>}
+                    : <p className="text-xs text-muted-foreground">{getCronDraftDescription(formCron)}</p>}
+                  {cronParser.failed && <CronCheckerNotice />}
                 </>
               )}
             </div>
