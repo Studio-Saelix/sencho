@@ -420,12 +420,23 @@ export class EnvInputsAbsentError extends Error {
 }
 
 /**
- * The stack-relative environment files a target's acknowledged generation
- * delivers, which a drift repair needs present on the node before it may run.
- * Empty when the generation recorded that it declares none.
+ * The stack-relative environment files a target actually received with its
+ * acknowledged generation, which a drift repair needs present on the node
+ * before it may run.
+ *
+ * The requirement comes from the target's own delivery evidence, read the way
+ * `envInputsDelivered` reads it: a target with no recorded delivery (one
+ * acknowledged before rollouts carried environment files, or one that was sent
+ * none) received nothing, and a repair requires nothing of it. Only a target
+ * that recorded a delivery is held to the files its generation declares.
  */
-export async function deliveredEnvInputPaths(app: GitOpsApplicationRow, genRow: GitOpsGenerationRow): Promise<string[]> {
-  if (genRow.env_inputs_digest === NO_ENV_INPUTS) return [];
+export async function deliveredEnvInputPaths(
+  app: GitOpsApplicationRow,
+  genRow: GitOpsGenerationRow,
+  target: { applied_env_inputs_digest?: string | null } | undefined,
+): Promise<string[]> {
+  if (!target?.applied_env_inputs_digest) return [];
+  if (!genRow.env_inputs_digest || genRow.env_inputs_digest === NO_ENV_INPUTS) return [];
   const bundle = await readAppliedDeliveryBundle(app, genRow);
   return bundle.envInputs.map((input) => input.path);
 }
