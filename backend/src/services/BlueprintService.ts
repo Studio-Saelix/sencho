@@ -79,6 +79,7 @@ import {
 } from './gitops/runtimeRepairBinding';
 import { GitOpsTransitions } from './gitops/transitions';
 import { envelopeFor, recordableApplication } from './gitops/blueprintProducers';
+import { classifyNodeCredential } from '../helpers/nodeCredential';
 import type {
     GitOpsApplicationRow,
     GitOpsArtifactSetRow,
@@ -87,6 +88,8 @@ import type {
 /** On-disk compose name for Blueprint applies. Must match createStack scaffold and Sencho discovery priority. */
 const COMPOSE_FILENAME = 'compose.yaml';
 const REMOTE_HTTP_TIMEOUT_MS = 30_000;
+/** Appended when a node connected with an API token refuses the marker read. */
+export const API_TOKEN_MARKER_READ_HINT = 'This node is connected with an API token, which cannot read the Blueprint marker; reconnect it with a node token in Settings → Nodes.';
 
 /**
  * Artifact qualifications a drift check re-resolves.
@@ -671,9 +674,19 @@ export class BlueprintService {
                 // 403 from the leaf's permission check is a permission deny, not
                 // a node that happened to be down.
                 const detail = BlueprintService.extractApiError(res.data);
+                const answer = `the node answered HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
+                // A node connected with an API token is refused this read on
+                // every version, because only the node credential's background
+                // call may read the marker. Upgrading cannot fix that; the
+                // stored credential has to change, so the error says so.
+                const viaApiToken = res.status === 403
+                    && !target.trustedLoopback
+                    && classifyNodeCredential(target.apiToken) === 'api-token';
                 return {
                     kind: 'failed',
-                    error: `the node answered HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
+                    error: viaApiToken
+                        ? `${answer}${/[.!?]$/.test(answer) ? ' ' : '. '}${API_TOKEN_MARKER_READ_HINT}`
+                        : answer,
                 };
             }
             const body = res.data;

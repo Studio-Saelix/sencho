@@ -132,6 +132,7 @@ import { getActiveCapabilities, STACK_DOWN_REMOVE_VOLUMES_CAPABILITY, SERVICE_SC
 import { ServiceUpdateRecoveryService } from '../services/ServiceUpdateRecoveryService';
 import { classifyStackApiPath } from '../helpers/stackRouteAuth';
 import { projectManagedStackRevision } from '../helpers/gitopsResponse';
+import { admitsHubBlueprintMarkerRead } from '../helpers/hubBlueprintMarkerRead';
 import type { GitOpsRevisionProjection } from '../services/gitops/types';
 
 /** The YAML library's alias-count refusal, distinct from its unresolved-alias ReferenceError. */
@@ -4562,10 +4563,11 @@ stacksRouter.get('/:stackName/files', fileOp(async (req: Request, res: Response)
 }));
 
 stacksRouter.get('/:stackName/files/content', fileOp(async (req: Request, res: Response) => {
-  if (!requireUserSession(req, res)) return;
-  const stackName = req.params.stackName as string;
-  if (!requirePermission(req, res, 'stack:read', 'stack', stackName)) return;
   const relPath = getRelPath(req);
+  const stackName = req.params.stackName as string;
+  const baseDir = FileSystemService.getInstance(req.nodeId).getBaseDir();
+  if (!(await admitsHubBlueprintMarkerRead(req, relPath, baseDir, stackName)) && !requireUserSession(req, res)) return;
+  if (!requirePermission(req, res, 'stack:read', 'stack', stackName)) return;
   if (!relPath) return res.status(400).json({ error: 'path query parameter is required', code: 'INVALID_PATH' });
   if (!isValidRelativeStackPath(relPath)) {
     return res.status(400).json({ error: 'Invalid path', code: 'INVALID_PATH' });

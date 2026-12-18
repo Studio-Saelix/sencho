@@ -5,11 +5,18 @@
  *   - DELETE /:id blocking only on live stateful deployments, not never-deployed reviews.
  *   - checkForDrift flagging revision drift when the on-node marker is stale.
  *   - withdrawFromNode refusing to act when the marker belongs to a different blueprint.
+ *   - the hub reading a remote node's marker through the node's own route with
+ *     the node credential, end to end over HTTP.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import axios from 'axios';
 import request from 'supertest';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import http from 'http';
+import fs from 'fs';
+import path from 'path';
+import jwt from 'jsonwebtoken';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET, TEST_USERNAME } from './helpers/setupTestDb';
+import { createTestApiToken } from './helpers/apiTokenTestHelper';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import type { Node } from '../services/DatabaseService';
 
@@ -18,6 +25,7 @@ let app: import('express').Express;
 let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
 let LicenseService: typeof import('../services/LicenseService').LicenseService;
 let BlueprintService: typeof import('../services/BlueprintService').BlueprintService;
+let API_TOKEN_MARKER_READ_HINT: string;
 let adminCookie: string;
 let counter = 0;
 
@@ -85,7 +93,7 @@ beforeAll(async () => {
     tmpDir = await setupTestDb();
     ({ DatabaseService } = await import('../services/DatabaseService'));
     ({ LicenseService } = await import('../services/LicenseService'));
-    ({ BlueprintService } = await import('../services/BlueprintService'));
+    ({ BlueprintService, API_TOKEN_MARKER_READ_HINT } = await import('../services/BlueprintService'));
 
     vi.spyOn(LicenseService.getInstance(), 'getTier').mockReturnValue('paid');
 
@@ -939,5 +947,210 @@ describe('BlueprintService developer-mode diagnostics', () => {
         await BlueprintService.getInstance().withdrawFromNode(bpObj, localNode);
 
         expect(infoSpy.mock.calls.some(([m]) => String(m).includes('[BlueprintService:diag]'))).toBe(true);
+    });
+});
+
+describe('BlueprintService reads a remote marker through the node route', () => {
+    // The hub and the node are the same app here, joined by a real HTTP hop: the
+    // node side runs its whole middleware stack and the stack file route, and
+    // the hub side presents the node credential exactly as it does in
+    // production, with no forwarded role. Only the proxy target lookup is
+    // stubbed, to point at this listener.
+    let server: http.Server;
+    let nodeUrl: string;
+    let loopbackOverride: string | undefined;
+    const stackDirs: string[] = [];
+
+    beforeAll(async () => {
+        // The node listens on loopback, which the outbound guard refuses
+        // outside this test-only allowance.
+        loopbackOverride = process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND;
+        process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND = 'true';
+        server = http.createServer(app);
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        nodeUrl = `http://127.0.0.1:${(server.address() as import('net').AddressInfo).port}`;
+    });
+
+    afterAll(async () => {
+        if (loopbackOverride === undefined) delete process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND;
+        else process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND = loopbackOverride;
+        for (const dir of stackDirs) fs.rmSync(dir, { recursive: true, force: true });
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    async function pointAtNode(node: Node, apiToken?: string): Promise<void> {
+        const { NodeRegistry } = await import('../services/NodeRegistry');
+        vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({
+            apiUrl: nodeUrl,
+            apiToken: apiToken ?? jwt.sign({ scope: 'node_proxy', nodeId: node.id }, TEST_JWT_SECRET, { expiresIn: '5m' }),
+            trustedLoopback: false,
+        });
+    }
+
+    function writeStack(name: string, marker: Record<string, unknown> | null): void {
+        const dir = path.join(process.env.COMPOSE_DIR!, name);
+        stackDirs.push(dir);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  app:\n    image: nginx\n');
+        if (marker) fs.writeFileSync(path.join(dir, '.blueprint.json'), JSON.stringify(marker));
+    }
+
+    async function seedRemoteBlueprint() {
+        const remoteNode = seedRemoteNode();
+        const bp = seedBlueprint([remoteNode.id]);
+        const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
+        await pointAtNode(remoteNode);
+        return { remoteNode, bpObj };
+    }
+
+    it('reads the marker the node holds', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read).toEqual({
+            kind: 'present',
+            marker: { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 },
+        });
+    });
+
+    it('confirms ownership of an existing stack, which an update of a deployed Blueprint needs', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        await expect(
+            BlueprintService.getInstance().hasNameConflict(bpObj.name, remoteNode, bpObj.id),
+        ).resolves.toBe(false);
+    });
+
+    it('still reports a stack this Blueprint does not own as a conflict', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, { blueprintId: bpObj.id + 1000, revision: 1, lastApplied: 1 });
+
+        await expect(
+            BlueprintService.getInstance().hasNameConflict(bpObj.name, remoteNode, bpObj.id),
+        ).resolves.toBe(true);
+    });
+
+    it('tells the operator to reconnect a node that is connected with an API token', async () => {
+        // The node refuses the marker read to an API token on every version, so
+        // the update stays refused until the stored credential changes.
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        const adminId = DatabaseService.getInstance().getUserByUsername(TEST_USERNAME)!.id;
+        const apiToken = createTestApiToken({
+            db: DatabaseService, scope: 'full-admin', userId: adminId, name: `marker-node-${bpObj.id}`,
+        });
+        await pointAtNode(remoteNode, apiToken);
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read.kind).toBe('failed');
+        if (read.kind === 'failed') {
+            expect(read.error).toContain('HTTP 403');
+            expect(read.error).toContain(API_TOKEN_MARKER_READ_HINT);
+            expect(read.error).not.toMatch(/\.\. /);
+        }
+        await expect(
+            BlueprintService.getInstance().hasNameConflict(bpObj.name, remoteNode, bpObj.id),
+        ).rejects.toThrow(/Cannot verify stack ownership[\s\S]*reconnect it with a node token/);
+    });
+
+    it('does not add the reconnect hint when a node token is refused', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, null);
+        // A marker that is a link is refused to the node credential too.
+        fs.writeFileSync(path.join(process.env.COMPOSE_DIR!, bpObj.name, 'notes.txt'), 'x');
+        fs.symlinkSync('notes.txt', path.join(process.env.COMPOSE_DIR!, bpObj.name, '.blueprint.json'));
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read.kind).toBe('failed');
+        if (read.kind === 'failed') {
+            expect(read.error).toContain('HTTP 403');
+            expect(read.error).not.toContain(API_TOKEN_MARKER_READ_HINT);
+        }
+    });
+
+    function apiTokenFor(bpId: number, suffix: string): { raw: string; id: number } {
+        const db = DatabaseService.getInstance();
+        const adminId = db.getUserByUsername(TEST_USERNAME)!.id;
+        const name = `marker-node-${bpId}-${suffix}`;
+        const raw = createTestApiToken({ db: DatabaseService, scope: 'full-admin', userId: adminId, name });
+        return { raw, id: db.getActiveApiTokenByNameAndUser(name, adminId)!.id };
+    }
+
+    it('adds no reconnect hint when a revoked API token is refused with 401', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        const token = apiTokenFor(bpObj.id, 'revoked');
+        DatabaseService.getInstance().revokeApiToken(token.id);
+        await pointAtNode(remoteNode, token.raw);
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read.kind).toBe('failed');
+        if (read.kind === 'failed') {
+            expect(read.error).toContain('HTTP 401');
+            expect(read.error).not.toContain(API_TOKEN_MARKER_READ_HINT);
+        }
+    });
+
+    it.each([401, 404, 500, 503])('adds no reconnect hint to an API-token node answering %i', async (status) => {
+        // Only a 403 is the node refusing the token this read; any other answer
+        // says nothing about the credential kind.
+        const stand = http.createServer((_req, res) => {
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: `stand-in ${status}` }));
+        });
+        await new Promise<void>((resolve) => stand.listen(0, '127.0.0.1', resolve));
+        try {
+            const { remoteNode, bpObj } = await seedRemoteBlueprint();
+            const { NodeRegistry } = await import('../services/NodeRegistry');
+            vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({
+                apiUrl: `http://127.0.0.1:${(stand.address() as import('net').AddressInfo).port}`,
+                apiToken: apiTokenFor(bpObj.id, `status-${status}`).raw,
+                trustedLoopback: false,
+            });
+
+            const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+            expect(read.kind).toBe('failed');
+            if (read.kind === 'failed') {
+                expect(read.error).toContain(`HTTP ${status}`);
+                expect(read.error).not.toContain(API_TOKEN_MARKER_READ_HINT);
+            }
+        } finally {
+            stand.closeAllConnections();
+            await new Promise<void>((resolve) => stand.close(() => resolve()));
+        }
+    });
+
+    it('reads an absent marker as missing, not as a failed read', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, null);
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read).toEqual({ kind: 'missing' });
+    });
+
+    it('classifies drift from the remote marker instead of reporting it unverified', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        const { GitOpsStore } = await import('../services/gitops/store');
+        const { blankInlineApplication } = await import('../services/gitops/blueprintProducers');
+        const appId = newGitOpsId();
+        GitOpsStore.getInstance().insertApplication(blankInlineApplication(appId, bpObj.id, Date.now()));
+        await seedAcknowledgedInlineApp(appId, bpObj.id, remoteNode.id);
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision + 5, lastApplied: 1 });
+
+        const result = await BlueprintService.getInstance().checkForDrift(bpObj, remoteNode);
+
+        expect(result.kind).toBe('drifted');
+        if (result.kind === 'drifted') {
+            expect(result.reason).toContain(`node has ${bpObj.revision + 5}`);
+        }
     });
 });
