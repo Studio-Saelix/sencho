@@ -5,11 +5,17 @@
  *   - DELETE /:id blocking only on live stateful deployments, not never-deployed reviews.
  *   - checkForDrift flagging revision drift when the on-node marker is stale.
  *   - withdrawFromNode refusing to act when the marker belongs to a different blueprint.
+ *   - the hub reading a remote node's marker through the node's own route with
+ *     the node credential, end to end over HTTP.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import axios from 'axios';
 import request from 'supertest';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import http from 'http';
+import fs from 'fs';
+import path from 'path';
+import jwt from 'jsonwebtoken';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import type { Node } from '../services/DatabaseService';
 
@@ -939,5 +945,116 @@ describe('BlueprintService developer-mode diagnostics', () => {
         await BlueprintService.getInstance().withdrawFromNode(bpObj, localNode);
 
         expect(infoSpy.mock.calls.some(([m]) => String(m).includes('[BlueprintService:diag]'))).toBe(true);
+    });
+});
+
+describe('BlueprintService reads a remote marker through the node route', () => {
+    // The hub and the node are the same app here, joined by a real HTTP hop: the
+    // node side runs its whole middleware stack and the stack file route, and
+    // the hub side presents the node credential exactly as it does in
+    // production, with no forwarded role. Only the proxy target lookup is
+    // stubbed, to point at this listener.
+    let server: http.Server;
+    let nodeUrl: string;
+    let loopbackOverride: string | undefined;
+    const stackDirs: string[] = [];
+
+    beforeAll(async () => {
+        // The node listens on loopback, which the outbound guard refuses
+        // outside this test-only allowance.
+        loopbackOverride = process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND;
+        process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND = 'true';
+        server = http.createServer(app);
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        nodeUrl = `http://127.0.0.1:${(server.address() as import('net').AddressInfo).port}`;
+    });
+
+    afterAll(async () => {
+        if (loopbackOverride === undefined) delete process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND;
+        else process.env.SENCHO_E2E_ALLOW_LOOPBACK_OUTBOUND = loopbackOverride;
+        for (const dir of stackDirs) fs.rmSync(dir, { recursive: true, force: true });
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    async function pointAtNode(node: Node): Promise<void> {
+        const { NodeRegistry } = await import('../services/NodeRegistry');
+        vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({
+            apiUrl: nodeUrl,
+            apiToken: jwt.sign({ scope: 'node_proxy', nodeId: node.id }, TEST_JWT_SECRET, { expiresIn: '5m' }),
+            trustedLoopback: false,
+        });
+    }
+
+    function writeStack(name: string, marker: Record<string, unknown> | null): void {
+        const dir = path.join(process.env.COMPOSE_DIR!, name);
+        stackDirs.push(dir);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'compose.yaml'), 'services:\n  app:\n    image: nginx\n');
+        if (marker) fs.writeFileSync(path.join(dir, '.blueprint.json'), JSON.stringify(marker));
+    }
+
+    async function seedRemoteBlueprint() {
+        const remoteNode = seedRemoteNode();
+        const bp = seedBlueprint([remoteNode.id]);
+        const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
+        await pointAtNode(remoteNode);
+        return { remoteNode, bpObj };
+    }
+
+    it('reads the marker the node holds', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read).toEqual({
+            kind: 'present',
+            marker: { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 },
+        });
+    });
+
+    it('confirms ownership of an existing stack, which an update of a deployed Blueprint needs', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        await expect(
+            BlueprintService.getInstance().hasNameConflict(bpObj.name, remoteNode, bpObj.id),
+        ).resolves.toBe(false);
+    });
+
+    it('still reports a stack this Blueprint does not own as a conflict', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, { blueprintId: bpObj.id + 1000, revision: 1, lastApplied: 1 });
+
+        await expect(
+            BlueprintService.getInstance().hasNameConflict(bpObj.name, remoteNode, bpObj.id),
+        ).resolves.toBe(true);
+    });
+
+    it('reads an absent marker as missing, not as a failed read', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        writeStack(bpObj.name, null);
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read).toEqual({ kind: 'missing' });
+    });
+
+    it('classifies drift from the remote marker instead of reporting it unverified', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        const { GitOpsStore } = await import('../services/gitops/store');
+        const { blankInlineApplication } = await import('../services/gitops/blueprintProducers');
+        const appId = newGitOpsId();
+        GitOpsStore.getInstance().insertApplication(blankInlineApplication(appId, bpObj.id, Date.now()));
+        await seedAcknowledgedInlineApp(appId, bpObj.id, remoteNode.id);
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision + 5, lastApplied: 1 });
+
+        const result = await BlueprintService.getInstance().checkForDrift(bpObj, remoteNode);
+
+        expect(result.kind).toBe('drifted');
+        if (result.kind === 'drifted') {
+            expect(result.reason).toContain(`node has ${bpObj.revision + 5}`);
+        }
     });
 });

@@ -25,6 +25,8 @@ A remote node is added with a node token or an API token. A user session token i
 
 A control instance older than 0.97.0 must be upgraded to 0.97.0 or later before it manages a node that runs this release. Those older control versions pass the caller's stack permission headers through to the node unchanged. Version 0.97.0 and later remove those headers before forwarding, so the node acts on the permission decision the control instance made itself.
 
+A node on 0.98.7 through 0.99.x refuses the control instance's read of a stack's Blueprint marker, so a Blueprint already deployed to that node cannot be updated and its drift checks stay unverified. Upgrade that node to 0.100.0 or later; the control instance's own version does not matter here.
+
 ## What you will see
 
 ### Version in the node switcher

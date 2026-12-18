@@ -28,7 +28,8 @@
  *      the audit log, a cloud archive, or the cloud target config and upload
  *      that choose and move a copy. The rows are named individually:
  *      `GET /recovery/points/:pointId/download`,
- *      `GET /stacks/:stackName/files/content`,
+ *      `GET /stacks/:stackName/files/content` (with one machine exception:
+ *      the hub's background read of a stack's `.blueprint.json` marker),
  *      `GET /stacks/:stackName/files/download`,
  *      `GET /stacks/:stackName/files/bulk-download`, `GET /audit-log/export`,
  *      `GET /cloud-backup/object/:keyB64/download` and its POST form,
@@ -251,7 +252,7 @@ export const ADMIN_ROUTE_TABLE: readonly AdminRouteEntry[] = [
   { method: 'GET', path: '/recovery/operations/:id', decision: 'existing-permission', note: 'Operation status read.' },
 
   // --- Stack files, audit export and cloud backup: person-only egress/restores -
-  { method: 'GET', path: '/stacks/:stackName/files/content', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Reads file bytes out of a stack; the response is a copy of data leaving the instance.' },
+  { method: 'GET', path: '/stacks/:stackName/files/content', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Reads file bytes out of a stack; the response is a copy of data leaving the instance. One machine exception: the hub\'s background read of the stack-source `.blueprint.json` marker, admitted only for the node credential with no forwarded role, the exact marker path and no rootId.' },
   { method: 'GET', path: '/stacks/:stackName/files/download', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Downloads file bytes out of a stack; the response is a copy of data leaving the instance.' },
   { method: 'GET', path: '/stacks/:stackName/files/bulk-download', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Packages selected stack files into an archive and sends it out of the instance.' },
   { method: 'GET', path: '/audit-log/export', decision: 'gated', guard: 'user-session', credential: 'person-only', reason: 'exports-customer-data', note: 'Exports the audit log as a file; the response is a copy of data leaving the instance.' },

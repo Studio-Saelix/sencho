@@ -132,6 +132,8 @@ import { getActiveCapabilities, STACK_DOWN_REMOVE_VOLUMES_CAPABILITY, SERVICE_SC
 import { ServiceUpdateRecoveryService } from '../services/ServiceUpdateRecoveryService';
 import { classifyStackApiPath } from '../helpers/stackRouteAuth';
 import { projectManagedStackRevision } from '../helpers/gitopsResponse';
+import { BLUEPRINT_MARKER_FILENAME } from '../helpers/blueprintMarker';
+import { PROXY_ROLE_HEADER } from '../services/license-headers';
 import type { GitOpsRevisionProjection } from '../services/gitops/types';
 
 /** The YAML library's alias-count refusal, distinct from its unresolved-alias ReferenceError. */
@@ -4561,11 +4563,35 @@ stacksRouter.get('/:stackName/files', fileOp(async (req: Request, res: Response)
   }
 }));
 
+/**
+ * The one machine read the person-only file content route admits: the hub's
+ * background read of a stack's Blueprint marker. The hub reads that file with
+ * the node credential alone to check stack ownership and drift before it
+ * updates or repairs a Blueprint on a remote node, so refusing it leaves every
+ * deployed Blueprint on a remote node impossible to update.
+ *
+ * Every condition must hold. A node credential with no forwarded role is a hub
+ * background call: an interactive proxy hop always carries the actor's role,
+ * and a verified operator assertion clears both the machine scope and the
+ * background flag. The path is compared exactly as sent, so a dot segment, a
+ * trailing slash, another case or a marker-named file in a subdirectory does
+ * not match. A rootId names another file root, so only the stack-source root
+ * qualifies. The same credential can already write this stack, so the read
+ * adds no reach beyond the marker's ids and revisions.
+ */
+function isHubBlueprintMarkerRead(req: Request, relPath: string): boolean {
+  return req.machineAuthScope === 'node_proxy'
+    && req.hubBackgroundCall === true
+    && req.headers[PROXY_ROLE_HEADER] === undefined
+    && req.query.rootId === undefined
+    && relPath === BLUEPRINT_MARKER_FILENAME;
+}
+
 stacksRouter.get('/:stackName/files/content', fileOp(async (req: Request, res: Response) => {
-  if (!requireUserSession(req, res)) return;
+  const relPath = getRelPath(req);
+  if (!isHubBlueprintMarkerRead(req, relPath) && !requireUserSession(req, res)) return;
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:read', 'stack', stackName)) return;
-  const relPath = getRelPath(req);
   if (!relPath) return res.status(400).json({ error: 'path query parameter is required', code: 'INVALID_PATH' });
   if (!isValidRelativeStackPath(relPath)) {
     return res.status(400).json({ error: 'Invalid path', code: 'INVALID_PATH' });
