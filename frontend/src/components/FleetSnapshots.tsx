@@ -21,7 +21,7 @@ import { useLicense } from '@/context/LicenseContext';
 import { toast } from '@/components/ui/toast-store';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { FleetTabActions, FleetEmptyState, FleetEmptyCard } from './fleet/FleetEmptyState';
-
+import { rowLabel, snapshotDisplayName } from '@/lib/a11yLabels';
 // --- Types ---
 
 interface FleetSnapshot {
@@ -1100,7 +1100,7 @@ export default function FleetSnapshots() {
                                                     <TooltipProvider>
                                                         <Tooltip>
                                                             <TooltipTrigger asChild>
-                                                                <Button aria-label={`Upload snapshot ${snapshot.description || snapshot.id} to cloud`}
+                                                                <Button aria-label={`${rowLabel('Upload snapshot', snapshotDisplayName(snapshot.description, snapshot.id))} to cloud`}
                                                                     variant="ghost"
                                                                     size="sm"
                                                                     className="h-7 px-2 text-xs"
@@ -1119,7 +1119,7 @@ export default function FleetSnapshots() {
                                                     </TooltipProvider>
                                                 )}
                                                 {isAdmin && (
-                                                    <Button aria-label={`Delete snapshot ${snapshot.description || snapshot.id}`}
+                                                    <Button aria-label={rowLabel('Delete snapshot', snapshotDisplayName(snapshot.description, snapshot.id))}
                                                         variant="ghost"
                                                         size="sm"
                                                         className="h-7 px-2 text-xs text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"
