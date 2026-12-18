@@ -444,7 +444,10 @@ function envInputBlockReason(body: PreflightEvidenceBody, nodeName: (nodeId: num
     case 'transport_not_confidential':
       return `${name} is reached over plain HTTP, so "${file}" is not sent. Connect it over HTTPS or a Pilot tunnel that connects over HTTPS, or mark the node as on a trusted network, then retry.`;
     case 'capability_unsupported':
-      return `${name} runs a Sencho version that cannot receive environment files from a Blueprint rollout. Upgrade it, then retry.`;
+      // Both a node that cannot receive environment files and one that cannot
+      // decrypt an encrypted one with its own key land here; the sentence is
+      // true of either.
+      return `${name} runs a Sencho version that cannot take this rollout's environment files: it cannot receive them, or cannot decrypt an encrypted one with its own key. Upgrade it, then retry.`;
     case 'unreachable':
       return `Sencho could not confirm that ${name} can receive "${file}". Check that the node is online, then retry.`;
     default:
