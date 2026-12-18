@@ -2155,9 +2155,9 @@ export class DatabaseService {
         last_fired_at INTEGER DEFAULT 0
       );
 
-      -- FK cascade is declarative only: PRAGMA foreign_keys is never enabled
-      -- on this connection, so parent deletes must remove children explicitly
-      -- (see deleteStackAlert).
+      -- The connection enforces foreign keys (better-sqlite3 opens it with
+      -- PRAGMA foreign_keys = 1), so this cascade runs; deleteStackAlert also
+      -- removes the children explicitly.
       CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
         alert_id INTEGER NOT NULL,
         service_name TEXT NOT NULL,
@@ -4351,7 +4351,7 @@ stmt.run('gitops_schema_version', '1');
 
     private migrateNodeSealingKeys(): void {
         try {
-            // FK is declarative only (foreign_keys pragma off); deleteNode removes children.
+            // The connection enforces this FK (foreign_keys is on); deleteNode also removes children explicitly.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS node_sealing_keys (
                     node_id INTEGER PRIMARY KEY,
@@ -4369,7 +4369,7 @@ stmt.run('gitops_schema_version', '1');
     private migrateStackAlertServiceScope(): void {
         this.tryAddColumn('stack_alerts', 'service_name', 'TEXT');
         try {
-            // FK is not enforced (foreign_keys pragma off); deleteStackAlert removes children.
+            // The connection enforces this FK (foreign_keys is on); deleteStackAlert also removes children explicitly.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
                     alert_id INTEGER NOT NULL,
@@ -4750,6 +4750,16 @@ stmt.run('gitops_schema_version', '1');
      * follow the health_gate_runs rebuild: drop a stale temp table, copy in
      * one transaction, then recreate indexes. Existing Inline rows stay
      * inline with a null application_id; compose_content stays NOT NULL.
+     *
+     * A future rebuild of this table must not reuse this shape as is. Foreign
+     * keys are enforced on this connection, so `DROP TABLE blueprints` deletes
+     * its rows first and cascades to every child declared ON DELETE CASCADE,
+     * blueprint_key_nodes among them; and a rebuild can reset the
+     * AUTOINCREMENT sequence, so an old Blueprint id could be reused. This
+     * one-time rebuild is safe only because it runs while those child tables
+     * are still empty. A later one must turn foreign keys off around the swap
+     * (as the recovery schema rebuild does) and carry the sqlite_sequence row
+     * over.
      */
     private migrateBlueprintContentBinding(): void {
         const tableSql = (this.db.prepare(
@@ -5963,8 +5973,9 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Delete an alert and its per-service cooldown rows.
-     * SQLite foreign_keys is not enabled here, so child rows are removed
-     * explicitly rather than relying on ON DELETE CASCADE.
+     * The connection enforces ON DELETE CASCADE (foreign_keys is on); the
+     * child rows are also removed explicitly, so the delete does not depend
+     * on it.
      */
     public deleteStackAlert(id: number): void {
         this.transaction(() => {
@@ -9960,8 +9971,8 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public deleteSnapshot(id: number): void {
-        // FKs are declarative only (foreign_keys pragma is off), so the node
-        // mapping rows are removed explicitly with the snapshot.
+        // The connection enforces the FKs (foreign_keys is on); the node
+        // mapping rows are also removed explicitly with the snapshot.
         const remove = this.db.transaction(() => {
             this.db.prepare('DELETE FROM fleet_snapshot_node_map WHERE snapshot_id = ?').run(id);
             this.db.prepare('DELETE FROM fleet_snapshots WHERE id = ?').run(id);
