@@ -779,3 +779,59 @@ describe('prepareRecoveryComposeOverlay', () => {
     }));
   });
 });
+
+describe('a Direct stack\'s rollback reads its inputs as it always has', () => {
+  // The env files a Blueprint rollout delivered are read strictly; nothing a
+  // Direct stack holds is. Each case returns as it would on a build without
+  // that rule: no refusal, no decrypt needed, so no overlay.
+  const big = (kib: number) => `A=${'x'.repeat(kib * 1024)}\n`;
+  const cases: Array<[string, (stackDir: string, stackName: string) => Promise<void>, Array<Record<string, unknown>>]> = [
+    ['a 100 KiB secret', async (dir) => {
+      const fs = await import('fs');
+      const path = await import('path');
+      fs.mkdirSync(path.join(dir, 'secrets'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'secrets/keystore.p12'), Buffer.alloc(100 * 1024, 7));
+    }, [{ role: 'secret', encryption: 'none', recipientIds: [], sourcePath: 'secrets/keystore.p12', materializedPath: 'secrets/keystore.p12' }]],
+    ['an 80 KiB env file', async (dir) => {
+      const fs = await import('fs');
+      const path = await import('path');
+      fs.writeFileSync(path.join(dir, 'app.env'), big(80));
+    }, [{ role: 'env', encryption: 'none', recipientIds: [], sourcePath: 'app.env', materializedPath: 'app.env' }]],
+    ['a secret linked to a shared host file', async (dir) => {
+      const fs = await import('fs');
+      const path = await import('path');
+      const outside = fs.mkdtempSync(path.join(tmpDir, 'host-shared-'));
+      fs.writeFileSync(path.join(outside, 'shared.pem'), 'PEM\n');
+      fs.mkdirSync(path.join(dir, 'secrets'), { recursive: true });
+      fs.symlinkSync(path.join(outside, 'shared.pem'), path.join(dir, 'secrets/shared.pem'));
+    }, [{ role: 'secret', encryption: 'none', recipientIds: [], sourcePath: 'secrets/shared.pem', materializedPath: 'secrets/shared.pem' }]],
+    ['a configured project env file that is a link', async (dir, stackName) => {
+      const fs = await import('fs');
+      const path = await import('path');
+      const outside = fs.mkdtempSync(path.join(tmpDir, 'host-env-'));
+      fs.writeFileSync(path.join(outside, 'shared.env'), 'B=2\n');
+      fs.symlinkSync(path.join(outside, 'shared.env'), path.join(dir, 'shared.env'));
+      DatabaseService.getInstance().setStackProjectEnvFiles(1, stackName, ['shared.env']);
+    }, []],
+    ['a configured project env file of 70 KiB', async (dir, stackName) => {
+      const fs = await import('fs');
+      const path = await import('path');
+      fs.writeFileSync(path.join(dir, 'big.env'), big(70));
+      DatabaseService.getInstance().setStackProjectEnvFiles(1, stackName, ['big.env']);
+    }, []],
+  ];
+
+  it.each(cases)('rolls back over %s', async (_name, arrange, extraInputs) => {
+    const stackName = `direct-lenient-${Math.random().toString(36).slice(2, 8)}`;
+    const { stackDir, genId } = await seedRecoveryGeneration({
+      stackName,
+      appId: `app-${stackName}`,
+      capability: { ...ZERO_RECIPIENT_CAPABILITY, inputs: [...ZERO_RECIPIENT_CAPABILITY.inputs, ...extraInputs] },
+      files: { 'compose.yaml': 'services:\n  web:\n    image: alpine\n', '.env': 'A=1\n' },
+    });
+    await arrange(stackDir, stackName);
+    const { prepareRecoveryComposeOverlay } = await import('../services/gitops/sops/prepareOverlay');
+
+    await expect(prepareRecoveryComposeOverlay({ stackName, nodeId: 1, gitopsGenerationId: genId })).resolves.toBeNull();
+  });
+});

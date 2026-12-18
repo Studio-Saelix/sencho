@@ -40,7 +40,7 @@ afterAll(() => cleanupTestDb(tmpDir));
 let counter = 0;
 
 /** A Git-managed Blueprint on the hub, its source stack's key, and a generation recording the encrypted .env. */
-async function seedBlueprint(opts: { withSourceKey: boolean }) {
+async function seedBlueprint(opts: { withSourceKey: boolean; extraInputs?: Array<Record<string, unknown>> }) {
   counter += 1;
   const blueprintName = `bp-sops-${counter}`;
   const sourceStack = `src-sops-${counter}`;
@@ -95,7 +95,10 @@ async function seedBlueprint(opts: { withSourceKey: boolean }) {
     compatibility_requirements_json: '{}',
     secret_capability_json: JSON.stringify({
       policy: 'allow_plaintext',
-      inputs: [{ role: 'env', encryption: 'sops-age', recipientIds: [RECIPIENT], sourcePath: '.env', materializedPath: '.env' }],
+      inputs: [
+        { role: 'env', encryption: 'sops-age', recipientIds: [RECIPIENT], sourcePath: '.env', materializedPath: '.env' },
+        ...(opts.extraInputs ?? []),
+      ],
       ready: true,
       requiredRecipients: [RECIPIENT],
     }),
@@ -115,6 +118,32 @@ function writeStack(stackName: string, files: Record<string, string>): string {
 }
 
 describe('hub-local Blueprint SOPS recovery', () => {
+  it('reads a Blueprint generation\'s inputs that are not env files as recovery always has', async () => {
+    const seeded = await seedBlueprint({
+      withSourceKey: true,
+      extraInputs: [
+        { role: 'secret', encryption: 'none', recipientIds: [], sourcePath: 'secrets/keystore.p12', materializedPath: 'secrets/keystore.p12' },
+        { role: 'config', encryption: 'none', recipientIds: [], sourcePath: 'config/ca.pem', materializedPath: 'config/ca.pem' },
+      ],
+    });
+    const dir = writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n', '.env': CIPHERTEXT });
+    fs.mkdirSync(path.join(dir, 'secrets'));
+    fs.writeFileSync(path.join(dir, 'secrets/keystore.p12'), Buffer.alloc(100 * 1024, 7));
+    const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-ca-'));
+    fs.writeFileSync(path.join(outside, 'ca.pem'), `-----BEGIN CERTIFICATE-----\n${'A'.repeat(200 * 1024)}\n`);
+    fs.mkdirSync(path.join(dir, 'config'));
+    fs.symlinkSync(path.join(outside, 'ca.pem'), path.join(dir, 'config/ca.pem'));
+
+    const prep = await prepareRecoveryComposeOverlay({
+      stackName: seeded.blueprintName,
+      nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+      gitopsGenerationId: seeded.generationId,
+    });
+
+    expect(prep && 'overlayDir' in prep).toBe(true);
+    if (prep && 'overlayDir' in prep) await destroyGitOpsOverlay(prep.binding);
+  });
+
   it('refuses a .env the generation records when it is a link out of the stack', async () => {
     const seeded = await seedBlueprint({ withSourceKey: true });
     const dir = writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n' });
@@ -313,10 +342,10 @@ describe('node-side Blueprint SOPS recovery', () => {
       if (prep && 'overlayDir' in prep) await destroyGitOpsOverlay(prep.binding);
     });
 
-    it('skips a FIFO at the stack-root .env, and treats a FIFO in the marker\'s place as no marker', async () => {
+    it('refuses a FIFO at an unlisted stack-root .env at once instead of waiting, and treats a FIFO marker as none', async () => {
       const { stackName, dir } = markedStack(35);
       execFileSync('mkfifo', [path.join(dir, '.env')]);
-      expect(await prepare(stackName, 35)).toBeNull();
+      await expect(prepare(stackName, 35)).rejects.toThrow(/could not read "\.env"/);
 
       const second = markedStack(36);
       fs.rmSync(path.join(second.dir, '.blueprint.json'));
@@ -408,14 +437,14 @@ describe('node-side Blueprint SOPS recovery', () => {
       await expect(prepareFor(stackName, 46)).resolves.toBeNull();
     });
 
-    it('holds a configured project env file to the same rule', async () => {
+    it('reads a configured project env file no rollout delivered as recovery always has, through a link and past the cap', async () => {
       const { stackName, dir } = stackListing(47, []);
       const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-db-'));
-      fs.writeFileSync(path.join(outside, 'shared.env'), CIPHERTEXT);
+      fs.writeFileSync(path.join(outside, 'shared.env'), `A=${'x'.repeat(70 * 1024)}\n`);
       fs.symlinkSync(path.join(outside, 'shared.env'), path.join(dir, 'shared.env'));
       DatabaseService.getInstance().setStackProjectEnvFiles(NodeRegistry.getInstance().getDefaultNodeId(), stackName, ['shared.env']);
 
-      await expect(prepareFor(stackName, 47)).rejects.toThrow(/"shared\.env".*no longer a regular file/);
+      await expect(prepareFor(stackName, 47)).resolves.toBeNull();
     });
   });
 });
