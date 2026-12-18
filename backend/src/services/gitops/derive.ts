@@ -1,4 +1,5 @@
 import path from 'path';
+import { envInputsDelivered, keptEnvFileMessage, parseKeptEnvFiles } from './envInputEvidence';
 
 import {
   decodeArtifactEvidenceJson,
@@ -34,7 +35,7 @@ import {
   fingerprintPreflightEvidence,
   isPreflightBlocked,
   REGISTRY_PREFLIGHT_UNEVALUATED_REASON,
-  registryPreflightBlockReason,
+  preflightBlockReason,
 } from './preflight';
 import type { BlueprintObservationStage } from './transitions';
 import type {
@@ -1607,7 +1608,7 @@ function derivePlacementAuthority(
   if (stored && isPreflightBlocked(stored)) {
     return {
       status: 'preflight_blocked',
-      reason: registryPreflightBlockReason(stored),
+      reason: preflightBlockReason(stored, (id) => DatabaseService.getInstance().getNode(id)?.name ?? `node ${id}`),
       binding,
     };
   }
@@ -1733,12 +1734,18 @@ function deriveRollout(
         return target && !target.tombstoned ? target : undefined;
       };
 
+      // A target counts once its apply is acknowledged and, when the
+      // generation declares environment files, the node confirmed it received
+      // exactly those. Without the second half a target whose services started
+      // on compose defaults would read as deployed.
+      const declaredEnvDigest = store.getGeneration(binding.acceptedGenerationId)?.env_inputs_digest ?? null;
       const allAcked = required.every((nodeId) => {
         const target = liveTarget(nodeId);
         return !!target
           && target.appliedGenerationId === binding.acceptedGenerationId
           && target.intentRevisionId === binding.intentRevisionId
-          && target.approvals.rolloutAuthorizationRef === app.rollout_authorization_ref;
+          && target.approvals.rolloutAuthorizationRef === app.rollout_authorization_ref
+          && envInputsDelivered(declaredEnvDigest, target.appliedEnvInputsDigest);
       });
       if (!allAcked) {
         return { status: 'rollout_queued', rolloutGenerationId };
@@ -1767,6 +1774,18 @@ function deriveRollout(
         return {
           status: 'partially_rolled_out',
           partial: app.partial_json ?? { reason: 'runtime_artifact_divergence' },
+        };
+      }
+      // An edited environment file the rollout left in place is still read by
+      // Compose, so the node runs on values Git does not hold. The target
+      // limitation names the file; this keeps the rollout from claiming exact
+      // convergence over it.
+      const keptFileRead = required.some((nodeId) =>
+        (liveTarget(nodeId)?.keptEnvFiles ?? []).some((file) => file.readByCompose));
+      if (keptFileRead) {
+        return {
+          status: 'partially_rolled_out',
+          partial: app.partial_json ?? { reason: 'env_file_kept' },
         };
       }
       return { status: 'exactly_converged_healthy', rolloutGenerationId };
@@ -1906,6 +1925,15 @@ function deriveTarget(
   // prove. Health reads it from here rather than from deployed_generation_id,
   // which a Blueprint target never has a writer for.
   const runningGenerationId = runningGenerationForTarget(app, target);
+  const keptEnvFiles = parseKeptEnvFiles(target.kept_env_files_json);
+  for (const file of keptEnvFiles) {
+    if (!file.readByCompose) continue;
+    limitations.push({
+      code: 'env_file_kept',
+      message: keptEnvFileMessage(file.path, file.reason),
+      evidence: { nodeId: target.node_id, path: file.path },
+    });
+  }
   return {
     nodeId: target.node_id,
     stackName: app.stack_name,
@@ -1943,6 +1971,8 @@ function deriveTarget(
     healthGate: deriveHealthGate(app, target),
     lkg: deriveLkg(target, limitations),
     tombstoned: target.target_status === 'tombstoned',
+    appliedEnvInputsDigest: target.applied_env_inputs_digest ?? null,
+    keptEnvFiles,
   };
 }
 

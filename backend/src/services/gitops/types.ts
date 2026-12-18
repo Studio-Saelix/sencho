@@ -1,3 +1,4 @@
+import type { KeptEnvFile } from './envInputEvidence';
 import type { ArtifactEvidenceJson, ObservedArtifactIdentity, ServiceArtifactEvidence } from './json';
 import type { RepoIdentity } from './repoIdentity';
 import type { RefKind } from '../git/types';
@@ -245,6 +246,12 @@ export type GitOpsGenerationRow = {
   support_requirements_json: string | null;
   compatibility_requirements_json: string | null;
   secret_capability_json: string | null;
+  /**
+   * Digest over the environment files this generation declares, `'none'` when
+   * it declares none, null until a rollout has read it. Optional so rows built
+   * before the column existed still type-check.
+   */
+  env_inputs_digest?: string | null;
   created_at: number;
 };
 
@@ -446,6 +453,10 @@ export type GitOpsTargetCurrentRow = {
   partial_json: string | null;
   /** Write-time record of what this target could not prove. See json.ts. */
   evidence_limitations_json: string | null;
+  /** Digest over the environment files the acknowledged apply delivered. See schema.ts. */
+  applied_env_inputs_digest?: string | null;
+  /** JSON list of `KeptEnvFile`: delivered files the last apply left in place because they were edited. */
+  kept_env_files_json?: string | null;
   updated_at: number;
 };
 
@@ -1047,6 +1058,13 @@ export type GitOpsTargetProjection = {
    */
   healthFailureSuperseded: boolean;
   tombstoned: boolean;
+  /**
+   * Digest over the environment files the acknowledged apply delivered. Absent
+   * from a remote on an older build, which reads as no evidence.
+   */
+  appliedEnvInputsDigest?: string | null;
+  /** Delivered files the last apply left in place because they were edited on the node. */
+  keptEnvFiles?: KeptEnvFile[];
 };
 
 export type GitOpsRevisionProjection =

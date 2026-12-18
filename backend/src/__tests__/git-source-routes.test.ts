@@ -34,6 +34,7 @@ import { withLoopbackTargetProtection } from './helpers/allowLoopbackTargets';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import { ROLE_PERMISSIONS } from '../middleware/permissions';
 import { signTestSession } from './helpers/sessionToken';
+import { captureConsole, leakedFragment, oneCharacterOffKey } from './helpers/ageKeyLeak';
 
 // ── Hoisted mocks (must come before importing the app) ─────────────────
 
@@ -3268,6 +3269,26 @@ describe('Git source SOPS identities', () => {
         expect(res.body.identities).toHaveLength(1);
         expect(JSON.stringify(res.body)).not.toMatch(/AGE-SECRET-KEY/);
         expect(res.body.encrypted_source_policy).toBe('allow_plaintext');
+    });
+
+    it('refuses a pasted key with one character wrong without echoing, logging or auditing it', async () => {
+        const identity = await oneCharacterOffKey();
+        const audit = vi.spyOn(DatabaseService.getInstance(), 'insertAuditLog');
+        const consoleOut = captureConsole();
+        try {
+            const res = await request(app)
+                .post('/api/stacks/existing-stack/git-source/sops-identities/import')
+                .set('Authorization', `Bearer ${adminToken()}`)
+                .send({ identity });
+            expect(res.status).toBe(400);
+            expect(res.body.code).toBe('invalid_age_identity');
+            expect(leakedFragment(JSON.stringify(res.body), identity)).toBeNull();
+            expect(leakedFragment(consoleOut.text(), identity)).toBeNull();
+            expect(leakedFragment(JSON.stringify(audit.mock.calls), identity)).toBeNull();
+        } finally {
+            consoleOut.restore();
+            audit.mockRestore();
+        }
     });
 
     it('denies identity mutations without stack:edit', async () => {

@@ -170,6 +170,7 @@ A repair is held when:
 - **Sencho cannot prove what the node is running.** The on-node marker names no generation, or names a different one than the target acknowledged.
 - **The target's own evidence is not usable.** It is unreachable, its connectivity evidence is stale, an earlier change to it was interrupted, or a recovery or rollback owns it.
 - **The generation and its approved image identity disagree.** The rollout froze a different pair than the target expects, so neither can be called current.
+- **An environment file a rollout delivered is missing on the node or no longer a regular file there, or the stack directory is gone.** A repair carries no environment files, so it would start the services without them. Put the file back on the node, or push a new commit to the source and roll it out, which delivers the file again. A node whose Sencho version cannot check those files holds the repair the same way until it is upgraded.
 
 Most holds are a state rather than a block. Sencho keeps checking the target, so once the cause clears, for example a node comes back, the next reconciliation repairs the drift normally. To resolve one sooner, deploy explicitly as you would for any other target.
 

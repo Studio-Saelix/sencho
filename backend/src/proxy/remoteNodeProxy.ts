@@ -1,4 +1,6 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
+import { blueprintKeyImportRefusal } from '../helpers/blueprintKeyImportGuard';
+import { BLUEPRINT_KEY_PIN_HEADER } from '../helpers/blueprintKeyPin';
 import type { ClientRequest, IncomingMessage } from 'http';
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import { trackSessionStream } from '../services/SessionConnectionRegistry';
@@ -322,6 +324,12 @@ function releaseInteractiveReadDeadline(req: Request): void {
 }
 
 /**
+ * Headers only the hub's own service calls may set on a node request. A user
+ * request the hub forwards never carries one, whatever the client sent.
+ */
+export const PROXY_STRIPPED_CLIENT_HEADERS: readonly string[] = [BLUEPRINT_KEY_PIN_HEADER];
+
+/**
  * Replace the caller's headers with the ones this hop sends.
  *
  * Runs on `req.headers` before the hop is dispatched. The proxy library copies
@@ -381,6 +389,7 @@ function prepareHopHeaders(req: Request, res: Response): boolean {
   //   401. Authentication is handled exclusively via the Bearer token below.
   delete headers['x-node-id'];
   delete headers.cookie;
+  for (const name of PROXY_STRIPPED_CLIENT_HEADERS) delete headers[name];
   // Forwarding headers must describe what THIS instance validated, not what the
   // caller sent. A remote that trusts this instance resolves the client from
   // these headers, so relaying a caller-supplied X-Forwarded-For would let the
@@ -995,6 +1004,13 @@ export function createRemoteProxyMiddleware(): RequestHandler {
           recordRefusedAdminRead(req, res, summary);
           return;
         }
+      }
+
+      // A private key never crosses a plain hop, whatever else allows plaintext.
+      const keyImportRefusal = blueprintKeyImportRefusal(req, req.nodeId, target);
+      if (keyImportRefusal) {
+        res.status(403).json({ error: keyImportRefusal, code: 'KEY_IMPORT_TLS_REQUIRED' });
+        return;
       }
 
       if (isStackDownWithRemoveVolumes(req)) {

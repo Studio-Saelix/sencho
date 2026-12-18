@@ -637,6 +637,12 @@ export interface Node {
     cordoned: boolean;
     cordoned_at: number | null;
     cordoned_reason: string | null;
+    /**
+     * Whether an admin marked this node as on a trusted network, which lets a
+     * Blueprint rollout send it plaintext environment files over a hop that is
+     * not confidential. Off by default; never widens anything else.
+     */
+    env_trusted_network?: boolean;
 }
 
 export interface OperatorKeyRetirementAckRow {
@@ -1900,6 +1906,7 @@ export class DatabaseService {
         this.migrateAddNodeLastContact();
         this.migrateAddNodeCordonFields();
         this.migrateAddBlueprintPinnedNode();
+        this.migrateBlueprintKeyNodes();
         this.migrateAddBlueprintApproval();
         this.migrateBlueprintContentBinding();
         this.migrateAutoHealNodeId();
@@ -2148,9 +2155,9 @@ export class DatabaseService {
         last_fired_at INTEGER DEFAULT 0
       );
 
-      -- FK cascade is declarative only: PRAGMA foreign_keys is never enabled
-      -- on this connection, so parent deletes must remove children explicitly
-      -- (see deleteStackAlert).
+      -- The connection enforces foreign keys (better-sqlite3 opens it with
+      -- PRAGMA foreign_keys = 1), so this cascade runs; deleteStackAlert also
+      -- removes the children explicitly.
       CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
         alert_id INTEGER NOT NULL,
         service_name TEXT NOT NULL,
@@ -3253,6 +3260,16 @@ export class DatabaseService {
         // inventing one would be worse than the absence.
         maybeAddCol('gitops_target_current', 'recovery_failure_class', 'TEXT NULL');
         maybeAddCol('gitops_target_current', 'recovery_failure_at', 'INTEGER NULL');
+        // Environment-file delivery evidence for Git-managed Blueprint
+        // rollouts. No backfill: a generation is read when a rollout next looks
+        // at it, and a target acknowledged before the evidence existed honestly
+        // has none.
+        maybeAddCol('gitops_generations', 'env_inputs_digest', 'TEXT NULL');
+        maybeAddCol('gitops_sops_identities', 'pin_hub_instance_id', 'TEXT NULL');
+        maybeAddCol('gitops_sops_identities', 'pin_blueprint_id', 'INTEGER NULL');
+        maybeAddCol('gitops_sops_identities', 'pinned_at', 'INTEGER NULL');
+        maybeAddCol('gitops_target_current', 'applied_env_inputs_digest', 'TEXT NULL');
+        maybeAddCol('gitops_target_current', 'kept_env_files_json', 'TEXT NULL');
         // Called on every boot, not only the one that created the column: a
         // process that died between the ALTER and the backfill would otherwise
         // skip it for ever, because every later boot sees a duplicate column.
@@ -4334,7 +4351,8 @@ stmt.run('gitops_schema_version', '1');
 
     private migrateNodeSealingKeys(): void {
         try {
-            // FK is declarative only (foreign_keys pragma off); deleteNode removes children.
+            // The connection enforces this FK (foreign_keys is on); deleteNode
+            // also removes children explicitly.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS node_sealing_keys (
                     node_id INTEGER PRIMARY KEY,
@@ -4352,7 +4370,8 @@ stmt.run('gitops_schema_version', '1');
     private migrateStackAlertServiceScope(): void {
         this.tryAddColumn('stack_alerts', 'service_name', 'TEXT');
         try {
-            // FK is not enforced (foreign_keys pragma off); deleteStackAlert removes children.
+            // The connection enforces this FK (foreign_keys is on);
+            // deleteStackAlert also removes children explicitly.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
                     alert_id INTEGER NOT NULL,
@@ -4673,6 +4692,33 @@ stmt.run('gitops_schema_version', '1');
         this.tryAddColumn('nodes', 'cordoned', 'INTEGER NOT NULL DEFAULT 0');
         this.tryAddColumn('nodes', 'cordoned_at', 'INTEGER');
         this.tryAddColumn('nodes', 'cordoned_reason', 'TEXT');
+        this.tryAddColumn('nodes', 'env_trusted_network', 'INTEGER NOT NULL DEFAULT 0');
+    }
+
+    /**
+     * The nodes that may hold a Blueprint's own keys: recorded when the hub
+     * creates, imports or re-pins a key there, or sends it encrypted files.
+     * It outlives placement, deployment rows and the GitOps application, so
+     * keys left behind stay listable and removable from the Blueprint sheet.
+     * Rows go with their Blueprint or node: foreign keys are enforced on this
+     * connection (better-sqlite3 turns them on by default), so ON DELETE
+     * CASCADE removes them.
+     */
+    private migrateBlueprintKeyNodes(): void {
+        try {
+            this.db.prepare(`
+                CREATE TABLE IF NOT EXISTS blueprint_key_nodes (
+                    blueprint_id INTEGER NOT NULL,
+                    node_id INTEGER NOT NULL,
+                    recorded_at INTEGER NOT NULL,
+                    PRIMARY KEY (blueprint_id, node_id),
+                    FOREIGN KEY (blueprint_id) REFERENCES blueprints(id) ON DELETE CASCADE,
+                    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+                )
+            `).run();
+        } catch (e) {
+            console.warn('[DatabaseService] Could not create blueprint_key_nodes:', (e as Error).message);
+        }
     }
 
     private migrateAddBlueprintPinnedNode(): void {
@@ -4706,6 +4752,17 @@ stmt.run('gitops_schema_version', '1');
      * follow the health_gate_runs rebuild: drop a stale temp table, copy in
      * one transaction, then recreate indexes. Existing Inline rows stay
      * inline with a null application_id; compose_content stays NOT NULL.
+     *
+     * Foreign keys are enforced on this connection, so `DROP TABLE blueprints`
+     * deletes its rows first and cascades to every child declared ON DELETE
+     * CASCADE. blueprint_deployments is one, created before this runs, so an
+     * upgrade from a database that predates the content-origin CHECK loses its
+     * deployment rows here (blueprint_key_nodes is created just before and is
+     * still empty on any database old enough to be rebuilt). A rebuild can
+     * also reset the AUTOINCREMENT sequence, so an old Blueprint id could be
+     * reused. A later rebuild of this table needs foreign
+     * keys off around the swap, as the recovery schema rebuild does, and the
+     * sqlite_sequence row carried over.
      */
     private migrateBlueprintContentBinding(): void {
         const tableSql = (this.db.prepare(
@@ -5919,8 +5976,9 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Delete an alert and its per-service cooldown rows.
-     * SQLite foreign_keys is not enabled here, so child rows are removed
-     * explicitly rather than relying on ON DELETE CASCADE.
+     * The connection enforces ON DELETE CASCADE (foreign_keys is on); the
+     * child rows are also removed explicitly, so the delete does not depend
+     * on it.
      */
     public deleteStackAlert(id: number): void {
         this.transaction(() => {
@@ -7489,6 +7547,7 @@ stmt.run('gitops_schema_version', '1');
             cordoned: row.cordoned === 1,
             cordoned_at: row.cordoned_at ?? null,
             cordoned_reason: row.cordoned_reason ?? null,
+            env_trusted_network: row.env_trusted_network === 1,
             operator_installation_id: row.operator_installation_id ?? null,
             operator_identity_bound_at: row.operator_identity_bound_at ?? null,
             operator_pending_installation_id: row.operator_pending_installation_id ?? null,
@@ -7500,7 +7559,7 @@ stmt.run('gitops_schema_version', '1');
     }
 
     private static readonly NODE_COLUMNS =
-        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, operator_installation_id, operator_identity_bound_at, operator_pending_installation_id, operator_pending_identity_at, operator_reported_key_ids, operator_reported_at, operator_reported_retired_key_ids';
+        'id, name, type, compose_dir, is_default, status, created_at, api_url, api_token, mode, pilot_last_seen, pilot_agent_version, pilot_credential_verified_at, pilot_credential_generation, pilot_reenrollment_requested_at, last_successful_contact, cordoned, cordoned_at, cordoned_reason, env_trusted_network, operator_installation_id, operator_identity_bound_at, operator_pending_installation_id, operator_pending_identity_at, operator_reported_key_ids, operator_reported_at, operator_reported_retired_key_ids';
 
     public getNodes(): Node[] {
         const stmt = this.db.prepare(`SELECT ${DatabaseService.NODE_COLUMNS} FROM nodes ORDER BY is_default DESC, name ASC`);
@@ -7739,6 +7798,12 @@ stmt.run('gitops_schema_version', '1');
             values.push(apiToken ? CryptoService.getInstance().encrypt(apiToken) : '');
         }
         if (updates.mode !== undefined) { fields.push('mode = ?'); values.push(updates.mode); }
+        // The trusted network mark vouches for the path to one address in one
+        // mode. A node that now lives elsewhere, or is reached another way,
+        // needs an admin to mark it again.
+        const movedAddress = updates.api_url !== undefined && updates.api_url !== node.api_url;
+        const changedMode = updates.mode !== undefined && updates.mode !== node.mode;
+        if ((movedAddress || changedMode) && node.env_trusted_network) fields.push('env_trusted_network = 0');
         if (updates.pilot_last_seen !== undefined) { fields.push('pilot_last_seen = ?'); values.push(updates.pilot_last_seen); }
         if (updates.pilot_agent_version !== undefined) { fields.push('pilot_agent_version = ?'); values.push(updates.pilot_agent_version); }
         if (updates.pilot_credential_verified_at !== undefined) { fields.push('pilot_credential_verified_at = ?'); values.push(updates.pilot_credential_verified_at); }
@@ -7842,6 +7907,24 @@ stmt.run('gitops_schema_version', '1');
                 'UPDATE nodes SET cordoned = 0, cordoned_at = NULL, cordoned_reason = NULL WHERE id = ?'
             ).run(id);
         }
+        return this.getNode(id);
+    }
+
+    public recordBlueprintKeyNode(blueprintId: number, nodeId: number): void {
+        this.db.prepare(
+            'INSERT OR IGNORE INTO blueprint_key_nodes (blueprint_id, node_id, recorded_at) VALUES (?, ?, ?)',
+        ).run(blueprintId, nodeId, Date.now());
+    }
+
+    public listBlueprintKeyNodeIds(blueprintId: number): number[] {
+        return (this.db.prepare(
+            'SELECT node_id FROM blueprint_key_nodes WHERE blueprint_id = ? ORDER BY node_id',
+        ).all(blueprintId) as Array<{ node_id: number }>).map((row) => row.node_id);
+    }
+
+    /** Set the trusted-network mark. Only its own audited route calls this. */
+    public setNodeEnvTrustedNetwork(id: number, trusted: boolean): Node | undefined {
+        this.db.prepare('UPDATE nodes SET env_trusted_network = ? WHERE id = ?').run(trusted ? 1 : 0, id);
         return this.getNode(id);
     }
 
@@ -9891,8 +9974,8 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public deleteSnapshot(id: number): void {
-        // FKs are declarative only (foreign_keys pragma is off), so the node
-        // mapping rows are removed explicitly with the snapshot.
+        // The connection enforces the FKs (foreign_keys is on); the node
+        // mapping rows are also removed explicitly with the snapshot.
         const remove = this.db.transaction(() => {
             this.db.prepare('DELETE FROM fleet_snapshot_node_map WHERE snapshot_id = ?').run(id);
             this.db.prepare('DELETE FROM fleet_snapshots WHERE id = ?').run(id);

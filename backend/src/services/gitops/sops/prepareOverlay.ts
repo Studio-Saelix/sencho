@@ -1,8 +1,10 @@
 import path from 'path';
 import { promises as fsPromises } from 'fs';
 import type { ComposeInputEntry, GitProjectManifest } from '../../../types/gitProjectManifest';
+import type { GitOpsApplicationRow } from '../types';
 import { GitOpsDecryptOverlay, newOverlayOperationId, scrubOverlayPaths } from './overlay';
-import { SopsIdentityStore } from './identityStore';
+import { SopsIdentityStore, type BlueprintTargetPin } from './identityStore';
+import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker } from '../../../helpers/blueprintMarker';
 import type { OverlayBinding, SecretCapability, SopsFailureClass } from './types';
 import { SopsDecryptError } from './decode';
 import { classifyInputEncryption, missingRecipientsForCapability, missingRecipientsForInputs, parseSecretCapabilityFromJson } from './capability';
@@ -11,6 +13,8 @@ import { GitOpsStore } from '../store';
 import { NodeRegistry } from '../../NodeRegistry';
 import { DatabaseService } from '../../DatabaseService';
 import { isValidRelativeStackPath } from '../../../utils/validation';
+import { readRegularFile } from '../../../utils/regularFileRead';
+import { ENV_INPUT_FILE_CAP_BYTES, deliveredCapabilityEnvPaths } from '../blueprintEnvInputs';
 
 const GIT_OVERLAY_SOURCES = new Set([
   'from_git',
@@ -21,10 +25,25 @@ const GIT_OVERLAY_SOURCES = new Set([
 export const SOPS_DIRECT_MUTATION_MESSAGE =
   'This stack has SOPS-encrypted repository secrets. Deploy or update it through Git apply so Sencho can decrypt them in a controlled overlay.';
 
+/** The refusal for an action that would pass a stack's SOPS ciphertext to its containers. */
+export function encryptedEnvFileRefusal(file: string, stackName: string): string {
+  return `"${file}" in stack "${stackName}" is SOPS-encrypted, and this action would pass its ciphertext to the containers. Deploy it through its Git source or Blueprint rollout, which decrypts it, or replace "${file}" with a plaintext file.`;
+}
+
 export function assertGitOverlaySource(source: string): void {
   if (!GIT_OVERLAY_SOURCES.has(source)) {
     throw new Error('Decrypt overlay is only allowed for Git-sourced Compose operations');
   }
+}
+
+/**
+ * The deploy arms allowed to run against a decrypt overlay. A Git-managed
+ * Blueprint apply is one, but only with the binding its dispatcher resolved
+ * from hub records; no other caller can name the `blueprint` source into one.
+ */
+export function assertOverlaySource(ctx: { source: string; overlayBinding?: OverlayBinding }): void {
+  if (ctx.source === 'blueprint' && ctx.overlayBinding) return;
+  assertGitOverlaySource(ctx.source);
 }
 
 export function manifestInputsNeedOverlay(manifest: Pick<GitProjectManifest, 'inputs'>): boolean {
@@ -84,6 +103,16 @@ export async function buildGitOpsDecryptOverlay(args: {
   operationId?: string;
   sourceRoot: string;
   manifest: Pick<GitProjectManifest, 'inputs'>;
+  /**
+   * The stack whose identities open these files, when it is not `stackName`:
+   * a Blueprint stack on the hub decrypts with its source stack's identities.
+   */
+  identityStackName?: string;
+  /**
+   * The identities to decrypt with, when the caller already resolved them from
+   * a scope other than the stack's own (a node's Blueprint keys).
+   */
+  identityByRecipient?: Map<string, string>;
 }): Promise<{ overlayDir: string; binding: OverlayBinding; operationId: string } | null> {
   const inputs = sopsInputsFromManifest(args.manifest);
   if (inputs.length === 0) return null;
@@ -98,9 +127,9 @@ export async function buildGitOpsDecryptOverlay(args: {
     nodeId: args.nodeId,
   };
 
-  const identityByRecipient = SopsIdentityStore.getInstance().getIdentityMap(
+  const identityByRecipient = args.identityByRecipient ?? SopsIdentityStore.getInstance().getIdentityMap(
     args.applicationId,
-    args.stackName,
+    args.identityStackName ?? args.stackName,
   );
 
   try {
@@ -139,14 +168,32 @@ export async function prepareRecoveryComposeOverlay(args: {
   stackName: string;
   nodeId: number;
   gitopsGenerationId: string;
+  /**
+   * From the hub-to-node rollback hop only: the hub and Blueprint this node's
+   * own keys must be pinned to. A node has no GitOps rows of its own, so this
+   * is the only way its Blueprint stack's restored ciphertext is decrypted.
+   */
+  blueprintKeyPin?: BlueprintTargetPin;
 }): Promise<{ overlayDir: string; binding: OverlayBinding } | { error: string; failureClass: SopsFailureClass } | null> {
   const store = GitOpsStore.getInstance();
-  const app = store.getLiveDirectApplication(args.stackName);
-  if (!app) return null;
   const genRow = store.getGeneration(args.gitopsGenerationId);
-  if (!genRow) return null;
+  if (!genRow) {
+    return args.blueprintKeyPin ? prepareNodeBlueprintRecoveryOverlay({ ...args, blueprintKeyPin: args.blueprintKeyPin }) : null;
+  }
+  const direct = store.getLiveDirectApplication(args.stackName);
+  // A Direct stack decrypts with its own identities. A Blueprint stack on the
+  // hub decrypts with its source stack's identities, and only when hub records
+  // tie this stack to the generation: never on the strength of the stack's
+  // marker, which any file on disk could claim.
+  const owner = direct
+    ? { app: direct, identityStackName: args.stackName }
+    : hubBlueprintRecoveryOwner(args.stackName, args.nodeId, genRow.application_id);
+  if (!owner) {
+    return args.blueprintKeyPin ? prepareNodeBlueprintRecoveryOverlay({ ...args, blueprintKeyPin: args.blueprintKeyPin }) : null;
+  }
+  const { app } = owner;
   const cap = parseSecretCapabilityFromJson(genRow.secret_capability_json);
-  const identityMap = SopsIdentityStore.getInstance().getIdentityMap(app.id, args.stackName);
+  const identityMap = SopsIdentityStore.getInstance().getIdentityMap(app.id, owner.identityStackName);
   const available = new Set(identityMap.keys());
 
   // The recorded inputs come first, and the key a generation names is the
@@ -178,9 +225,13 @@ export async function prepareRecoveryComposeOverlay(args: {
     stackName: args.stackName,
     nodeId: args.nodeId,
     capability: cap,
+    blueprintDelivered: !direct,
   });
-  const recordedPaths = new Set(recorded.map((input) => input.materializedPath ?? ''));
-  const discovered = restored.filter((input) => !recordedPaths.has(input.materializedPath ?? ''));
+  // A recorded path may keep discovery's trailing slash; the restored read
+  // names the same file without it.
+  const fileKey = (input: ComposeInputEntry): string => (input.materializedPath ?? '').replace(/\/+$/, '');
+  const recordedPaths = new Set(recorded.map(fileKey));
+  const discovered = restored.filter((input) => !recordedPaths.has(fileKey(input)));
   const missingRestored = missingRecipientsForInputs(discovered.map(capabilityInputOf), available);
   if (missingRestored.length > 0) {
     return {
@@ -201,8 +252,166 @@ export async function prepareRecoveryComposeOverlay(args: {
     operationId: newOverlayOperationId(),
     sourceRoot,
     manifest: { inputs },
+    identityStackName: owner.identityStackName,
   });
   return overlay;
+}
+
+/**
+ * Recovery of a Blueprint stack on a node, with the node's own keys.
+ *
+ * The stack's marker decides only whether the stack belongs to the Blueprint
+ * the hub named; the key pin decides what decrypts. Only keys already pinned
+ * to that hub and Blueprint are used: a key that never opened this Blueprint's
+ * files has no claim on a restore of them. The restored env files are read for
+ * ciphertext the same way as every recovery, including the files the marker
+ * records as delivered.
+ */
+async function prepareNodeBlueprintRecoveryOverlay(args: {
+  stackName: string;
+  nodeId: number;
+  gitopsGenerationId: string;
+  blueprintKeyPin: BlueprintTargetPin;
+}): Promise<{ overlayDir: string; binding: OverlayBinding } | { error: string; failureClass: SopsFailureClass } | null> {
+  const stackDir = path.resolve(NodeRegistry.getInstance().getComposeDir(args.nodeId), args.stackName);
+  // Read like the env files below: a FIFO or other special file in the
+  // marker's place is no marker, and never makes the rollback wait.
+  const markerRead = await readRegularFile(path.join(stackDir, BLUEPRINT_MARKER_FILENAME));
+  if (markerRead.status === 'not_regular' || markerRead.status === 'too_large') {
+    console.warn('[GitOps] Rollback found the Blueprint marker of a stack is not a regular file; it is treated as no marker');
+  }
+  const marker = markerRead.status === 'ok' ? parseBlueprintMarker(markerRead.bytes.toString('utf8')) : null;
+  if (!marker || marker.blueprintId !== args.blueprintKeyPin.blueprintId) return null;
+
+  const scoped = SopsIdentityStore.getInstance().blueprintTargetIdentityMap(args.stackName, args.blueprintKeyPin);
+  const unpinned = new Set(
+    SopsIdentityStore.getInstance().listBlueprintTarget(args.stackName)
+      .filter((key) => key.pin === null)
+      .map((key) => key.recipient),
+  );
+  const identities = new Map([...scoped.identities].filter(([recipient]) => !unpinned.has(recipient)));
+
+  const inputs = await restoredEncryptedEnvInputs({
+    stackName: args.stackName,
+    nodeId: args.nodeId,
+    capability: null,
+    extraPaths: (marker.envInputs ?? []).map((entry) => entry.path),
+  });
+  if (inputs.length === 0) return null;
+  const missing = missingRecipientsForInputs(inputs.map(capabilityInputOf), new Set(identities.keys()));
+  if (missing.length > 0) {
+    return {
+      error: `Rollback requires age recipient(s) that are not available on this node: ${missing.join(', ')}`,
+      failureClass: 'missing_key',
+    };
+  }
+  const overlay = await buildGitOpsDecryptOverlay({
+    stackName: args.stackName,
+    nodeId: args.nodeId,
+    applicationId: marker.applicationId ?? 'unknown',
+    generationId: args.gitopsGenerationId,
+    commitSha: 'n/a',
+    operationId: newOverlayOperationId(),
+    sourceRoot: stackDir,
+    manifest: { inputs },
+    identityByRecipient: identities,
+  });
+  if (overlay) {
+    const { recordBlueprintDecryptAudit } = await import('../hubBlueprintDecrypt');
+    recordBlueprintDecryptAudit({
+      nodeId: args.nodeId,
+      stackName: args.stackName,
+      blueprintId: args.blueprintKeyPin.blueprintId,
+      generationId: args.gitopsGenerationId,
+      paths: inputs.map((input) => input.materializedPath ?? input.sourcePath ?? ''),
+      recipients: [...new Set(inputs.flatMap((input) => (input.sopsRecipients ?? []).filter((r) => identities.has(r))))],
+      action: 'rollback',
+    });
+  }
+  return overlay;
+}
+
+/**
+ * The hub application a Blueprint stack's recovery may decrypt for, read from
+ * hub records alone: the generation's application must be a live Git-managed
+ * Blueprint application whose Blueprint is this stack, on the hub's own node.
+ * Anything else answers null, and the recovery's own refusal then stops a
+ * restore over ciphertext before Compose runs.
+ */
+function hubBlueprintRecoveryOwner(
+  stackName: string,
+  nodeId: number,
+  applicationId: string,
+): { app: GitOpsApplicationRow; identityStackName: string } | null {
+  const app = GitOpsStore.getInstance().getApplication(applicationId);
+  if (!app || app.target_mode !== 'blueprint' || app.lifecycle_status !== 'active') return null;
+  if (!app.blueprint_id || !app.configured_source_stack_name) return null;
+  if (DatabaseService.getInstance().getBlueprint(app.blueprint_id)?.name !== stackName) return null;
+  if (nodeId !== NodeRegistry.getInstance().getDefaultNodeId()) return null;
+  return { app, identityStackName: app.configured_source_stack_name };
+}
+
+/** Why a delivered env file cannot be classified, in the words a rollback refusal uses. */
+const NOT_A_DIRECTORY = 'a directory on its path is no longer a directory';
+
+function deliveredEnvRefusal(rel: string, stackName: string, why: string): Error {
+  return new Error(
+    `Rollback could not verify whether "${rel}" in stack "${stackName}" is encrypted: ${why}. Restore the file as the rollout delivered it, or remove it, then roll back again.`,
+  );
+}
+
+/**
+ * Read an env file a Blueprint rollout delivered, or null when it is absent.
+ * Read as the rollout wrote it: refuses, naming the file, one that is not a
+ * regular file, sits behind a linked directory, or is larger than a rollout
+ * delivers, because its encryption cannot be known without reading what the
+ * rollout never wrote.
+ */
+async function readDeliveredEnvFile(realStack: string, rel: string, stackName: string): Promise<Buffer | null> {
+  const expectedParent = path.resolve(realStack, path.dirname(rel));
+  let parent: string;
+  try {
+    parent = await fsPromises.realpath(expectedParent);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return null;
+    // A directory further up the path replaced by a file.
+    if (code === 'ENOTDIR') throw deliveredEnvRefusal(rel, stackName, NOT_A_DIRECTORY);
+    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
+  }
+  if (parent !== expectedParent) throw deliveredEnvRefusal(rel, stackName, 'a directory on its path is a link');
+  let read: Awaited<ReturnType<typeof readRegularFile>>;
+  try {
+    read = await readRegularFile(path.join(parent, path.basename(rel)), { noFollow: true, maxBytes: ENV_INPUT_FILE_CAP_BYTES });
+  } catch (err) {
+    // The file's own directory replaced by a file: its path resolves, but
+    // nothing can be opened beneath it.
+    if ((err as NodeJS.ErrnoException).code === 'ENOTDIR') throw deliveredEnvRefusal(rel, stackName, NOT_A_DIRECTORY);
+    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
+  }
+  if (read.status === 'absent') return null;
+  if (read.status === 'too_large') {
+    throw deliveredEnvRefusal(rel, stackName, `it is larger than the ${ENV_INPUT_FILE_CAP_BYTES / 1024} KiB a rollout delivers`);
+  }
+  if (read.status === 'not_regular') throw deliveredEnvRefusal(rel, stackName, 'it is no longer a regular file in the stack');
+  return read.bytes;
+}
+
+/**
+ * Read any other env candidate the way recovery always has: a link is
+ * followed, there is no size cap, and an absent file is skipped. A file that is
+ * not a regular file (a link to `/dev/null`, a FIFO, a directory) holds no age
+ * document a rollback could decrypt, so it is skipped as well, and the read
+ * never blocks on one while the rollback holds the stack lease.
+ */
+async function readCandidateEnvFile(target: string, rel: string, stackName: string): Promise<Buffer | null> {
+  let read: Awaited<ReturnType<typeof readRegularFile>>;
+  try {
+    read = await readRegularFile(target);
+  } catch (err) {
+    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
+  }
+  return read.status === 'ok' ? read.bytes : null;
 }
 
 /**
@@ -223,36 +432,71 @@ async function restoredEncryptedEnvInputs(args: {
   stackName: string;
   nodeId: number;
   capability: SecretCapability | null;
+  /**
+   * True for a Blueprint stack on the hub, whose generation's env inputs are
+   * the files the rollout delivered to it.
+   */
+  blueprintDelivered?: boolean;
+  /** More stack-relative env files to read: those a Blueprint marker records as delivered. */
+  extraPaths?: readonly string[];
 }): Promise<ComposeInputEntry[]> {
   const stackDir = path.resolve(
     NodeRegistry.getInstance().getComposeDir(args.nodeId),
     args.stackName,
   );
   const candidates = new Map<string, string>([['.env', 'env']]);
+  // The env files a Blueprint rollout delivered are read as the rollout wrote
+  // them: a regular file in the stack, reached through no linked directory, and
+  // no larger than a rollout delivers. That is the marker's paths on a node,
+  // and the env inputs of a Blueprint generation on the hub. Every other input
+  // (a Direct stack's files, a Blueprint's non-env inputs, the configured
+  // project env files, an unlisted stack-root `.env`) is read as recovery
+  // always read it.
+  const delivered = new Set<string>();
   for (const input of args.capability?.inputs ?? []) {
     // A compose file is refused as an encrypted input everywhere else, and it
     // is not read here either.
     if (isComposePrimaryPath(input.role)) continue;
-    const rel = input.materializedPath ?? input.sourcePath;
+    // Discovery may record a trailing slash (`app.env/`); the file is the same
+    // one, and the delivered set below names it without the slash.
+    const rel = (input.materializedPath ?? input.sourcePath)?.replace(/\/+$/, '');
     if (rel && isValidRelativeStackPath(rel) && rel !== '') candidates.set(rel, input.role);
+  }
+  if (args.blueprintDelivered) {
+    for (const rel of deliveredCapabilityEnvPaths(args.capability)) {
+      if (isValidRelativeStackPath(rel)) delivered.add(rel);
+    }
   }
   for (const name of DatabaseService.getInstance().getStackProjectEnvFiles(args.nodeId, args.stackName)) {
     if (name && isValidRelativeStackPath(name) && name !== '') candidates.set(name, 'env');
+  }
+  for (const name of args.extraPaths ?? []) {
+    if (name && isValidRelativeStackPath(name) && name !== '') {
+      if (!candidates.has(name)) candidates.set(name, 'env');
+      delivered.add(name);
+    }
+  }
+
+  let realStack: string;
+  try {
+    realStack = await fsPromises.realpath(stackDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error(`Rollback could not open stack "${args.stackName}" to verify its env files`, { cause: err });
   }
 
   const inputs: ComposeInputEntry[] = [];
   for (const [rel, role] of candidates) {
     const target = path.resolve(stackDir, rel);
     if (!target.startsWith(stackDir + path.sep)) continue;
-    let content: string;
-    try {
-      content = await fsPromises.readFile(target, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw new Error(
-        `Rollback could not read "${rel}" for stack "${args.stackName}" to verify whether it is encrypted`,
-      );
-    }
+    // Every read is non-blocking and proves the file regular through the
+    // descriptor it reads, so a FIFO cannot hold the rollback, and its stack
+    // lease, for ever.
+    const read = delivered.has(rel)
+      ? await readDeliveredEnvFile(realStack, rel, args.stackName)
+      : await readCandidateEnvFile(target, rel, args.stackName);
+    if (read === null) continue;
+    const content = read.toString('utf8');
     const classified = classifyInputEncryption(content, role);
     if (classified.encryption !== 'sops-age') continue;
     inputs.push({

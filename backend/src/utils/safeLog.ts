@@ -15,7 +15,223 @@ const CONTROL_CHARS_REGEX = /[\r\n\t\x00-\x1F\x7F]/g;
  */
 export function sanitizeForLog(value: unknown): string {
   const s = typeof value === 'string' ? value : String(value);
-  return s.replace(CONTROL_CHARS_REGEX, '');
+  return redactAgeSecretKeys(s.replace(CONTROL_CHARS_REGEX, ''));
+}
+
+/** Longest run of separator characters a key may be broken by and still be followed. */
+const KEY_GAP_MAX = 64;
+/** Letters and digits redacted after the prefix: a standard key's data, or the post-quantum form's. */
+const KEY_DATA_MAX = 58;
+const PQ_KEY_DATA_MAX = 160;
+/**
+ * What may follow a run of backslashes to make one escaped character: `\n`,
+ * `\t`, `\a`, `\e`, `\"`, `\x0B`, `\u000b`, `\u{b}`, `\U0000000b`, octal
+ * `\013`. The run itself may be any length, so an escape whose backslash was
+ * escaped again (`\\x0B`, `\\\\n`) reads as one escape too. A run with no body
+ * after it is a run of separators.
+ */
+const BACKSLASH_BODY = /x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[nrtbfvaeE"'/]/y;
+/**
+ * A percent escape (`%0B`) or an HTML entity (`&#11;`, `&#x0B;`, `&nbsp;`),
+ * each also with its leader escaped again any number of times (`%250B`,
+ * `&amp;amp;#11;`).
+ */
+const OTHER_ESCAPE = /%(?:25)*[0-9A-Fa-f]{2}|&(?:amp;)*(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/y;
+
+/**
+ * The escape at `i`: how much text it takes, and how many characters it
+ * stands for, which is what counts toward a gap. An escape written again any
+ * number of times still stands for one character; a run of backslashes with
+ * no body after it stands for as many. Null when no escape starts there.
+ * Linear in what it reads.
+ */
+function escapeAt(value: string, i: number): { length: number; stands: number } | null {
+  const code = value.charCodeAt(i);
+  if (code === 0x5c) {
+    // The run is counted here rather than in the pattern, so a long run of
+    // backslashes is read once instead of retried from every position.
+    let j = i;
+    while (j < value.length && value.charCodeAt(j) === 0x5c) j += 1;
+    BACKSLASH_BODY.lastIndex = j;
+    const body = BACKSLASH_BODY.exec(value);
+    return body ? { length: j - i + body[0].length, stands: 1 } : { length: j - i, stands: j - i };
+  }
+  if (code === 0x25 || code === 0x26) {
+    OTHER_ESCAPE.lastIndex = i;
+    const escape = OTHER_ESCAPE.exec(value);
+    return escape ? { length: escape[0].length, stands: 1 } : null;
+  }
+  return null;
+}
+
+/** One character as the key view reads it: an ASCII letter or digit, lower-cased, or null. */
+function keyViewChar(ch: string): string | null {
+  if (ch.length === 1) {
+    const code = ch.charCodeAt(0);
+    if ((code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x7a)) return ch;
+    if (code >= 0x41 && code <= 0x5a) return String.fromCharCode(code + 0x20);
+  }
+  // A fullwidth or other compatibility form of a letter or digit reads as it.
+  if (ch.charCodeAt(0) > 0x7f) {
+    const folded = ch.normalize('NFKC');
+    if (/^[0-9A-Za-z]$/.test(folded)) return folded.toLowerCase();
+  }
+  return null;
+}
+
+/** The key view of a text: its letters and digits, each with where it starts in the text. */
+interface KeyView {
+  /**
+   * Lower-cased letters and digits; `|` marks a run of more than 64
+   * separators, an escape counting as the one character it stands for.
+   */
+  flat: string;
+  /** Where each view character starts in the text; a `|` takes the next letter's start. */
+  origin: number[];
+}
+
+/**
+ * Build one reading of the text. With `escapes` set, every escape a serialized
+ * line writes for one character is a separator (reading A); without it, only
+ * the backslash and the `%` and `&` leaders are, and the characters after them
+ * are read as they stand (reading B). A character after a backslash is either
+ * an escape body or a letter of the key, and the text cannot say which: `\a`
+ * is a bell in a C string and the `a` of `C:\age-secret-key-1...` in a path.
+ */
+function keyView(value: string, escapes: boolean): KeyView {
+  const view: string[] = [];
+  const origin: number[] = [];
+  let gap = 0;
+  for (let i = 0; i < value.length;) {
+    // Only `\`, `%` and `&` open an escape.
+    const escape = escapes ? escapeAt(value, i) : null;
+    if (escape !== null) {
+      gap += escape.stands;
+      i += escape.length;
+      continue;
+    }
+    // Code points, not code units, so a character outside the BMP is one.
+    const ch = String.fromCodePoint(value.codePointAt(i)!);
+    const read = keyViewChar(ch);
+    if (read !== null) {
+      if (gap > KEY_GAP_MAX) {
+        view.push('|');
+        origin.push(i);
+      }
+      view.push(read);
+      origin.push(i);
+      gap = 0;
+    } else {
+      gap += 1;
+    }
+    i += ch.length;
+  }
+  return { flat: view.join(''), origin };
+}
+
+/** The first view position whose character starts at or after `offset` in the text. */
+function viewIndexAt(view: KeyView, offset: number): number {
+  let lo = 0;
+  let hi = view.origin.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (view.origin[mid] < offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * Where a key's window ends in the text on one reading: after `limit` letters
+ * and digits from `offset`, or earlier at a run of more than 64 separators.
+ * Never before `offset`.
+ */
+function windowEnd(value: string, view: KeyView, offset: number, limit: number): number {
+  const start = viewIndexAt(view, offset);
+  let end = start;
+  while (end < view.flat.length && end - start < limit && view.flat[end] !== '|') end += 1;
+  if (end === start) return offset;
+  const last = view.origin[end - 1];
+  return last + String.fromCodePoint(value.codePointAt(last)!).length;
+}
+
+/**
+ * Replace every age secret key in text. A parser that rejects a key quotes it
+ * in its error, and a key with typos in it is still the key, since its checksum
+ * can correct it. Both log scrubbers run this, so a message that reaches a log
+ * line through either one cannot carry a key.
+ *
+ * No leak is acceptable and over-redaction is: after every occurrence of the
+ * prefix the text is redacted as far as a key could reach, whatever it holds.
+ * The prefix and the key are read on a view of the text that keeps only
+ * letters and digits (a compatibility form such as a fullwidth letter reads as
+ * the plain one); everything else is a separator. On that view the prefix is
+ * `AGE-SECRET-KEY-1` or `AGE-SECRET-KEY-PQ-1` without its hyphens, and the
+ * redaction runs over the next 58 letters and digits (160 for the post-quantum
+ * form), stopping earlier only at a run of more than 64 separators (an escape
+ * counts as the one character it stands for).
+ *
+ * A character after a backslash is either an escape body or a letter of the
+ * key, so the text is read both ways (`keyView`): once with every escape a
+ * serialized line writes for one character as a separator, once with only the
+ * backslashes and the `%` and `&` leaders as separators. A prefix found in
+ * either reading is redacted, and the window after it is measured on both
+ * readings from where the prefix ends, taking the farther end, so an escape
+ * that hides a prefix letter in one reading and one that pads the key in the
+ * other cannot leave a tail. Every occurrence of the prefix is taken on its
+ * own and the ranges are joined, so a mention of the prefix just before a key
+ * cannot use up the window and let the key's tail through. Text that only
+ * mentions the prefix is redacted with what follows it, by design: product
+ * messages name "an age secret key" in words instead. Two passes build the
+ * readings and one scans each, so the cost is linear in the input.
+ *
+ * This is defence in depth: the error paths no longer carry a pasted key at
+ * all. Known limits, not followed: a typo inside the prefix itself; a
+ * look-alike letter that is not a compatibility form (a Cyrillic `А`); a gap
+ * of more than 64 separators inside a key; a key split across two arguments
+ * that are scrubbed separately; and other text interleaved into a key.
+ */
+export function redactAgeSecretKeys(value: string): string {
+  // No cheaper pre-check in front of the readings: a pre-check that read the
+  // text any other way (normalizing first, say) could decide there is no key
+  // where a reading would find one.
+  const readings = [keyView(value, true), keyView(value, false)];
+  const ranges: Array<{ start: number; end: number; pq: boolean }> = [];
+  for (const reading of readings) {
+    const prefix = /agesecretkey(pq)?1/g;
+    let match: RegExpExecArray | null;
+    while ((match = prefix.exec(reading.flat)) !== null) {
+      const pq = match[1] !== undefined;
+      const lastPrefixChar = reading.origin[match.index + match[0].length - 1];
+      const dataStart = lastPrefixChar + String.fromCodePoint(value.codePointAt(lastPrefixChar)!).length;
+      const limit = pq ? PQ_KEY_DATA_MAX : KEY_DATA_MAX;
+      let end = dataStart;
+      for (const other of readings) end = Math.max(end, windowEnd(value, other, dataStart, limit));
+      ranges.push({ start: reading.origin[match.index], end, pq });
+      // The next search starts just after this prefix, not after its window, so
+      // a later prefix inside the window opens a window of its own.
+      prefix.lastIndex = match.index + 1;
+    }
+  }
+  // Join the ranges of both readings that overlap or touch, in order of start.
+  ranges.sort((a, b) => a.start - b.start);
+  const joined: Array<{ start: number; end: number; pq: boolean }> = [];
+  for (const range of ranges) {
+    const last = joined[joined.length - 1];
+    if (last && range.start <= last.end) {
+      last.end = Math.max(last.end, range.end);
+      last.pq = last.pq || range.pq;
+    } else {
+      joined.push({ ...range });
+    }
+  }
+  let out = '';
+  let from = 0;
+  for (const range of joined) {
+    out += value.slice(from, range.start) + (range.pq ? 'AGE-SECRET-KEY-PQ-1[redacted]' : 'AGE-SECRET-KEY-1[redacted]');
+    from = range.end;
+  }
+  return out + value.slice(from);
 }
 
 /**
@@ -53,7 +269,7 @@ export function redactBridgeSecret(value: unknown): string {
 }
 
 export function redactSensitiveText(value: unknown): string {
-  const s = redactBridgeSecret(typeof value === 'string' ? value : String(value));
+  const s = redactAgeSecretKeys(redactBridgeSecret(typeof value === 'string' ? value : String(value)));
   return s
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/=]+/gi, 'Bearer [redacted]')
     .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic [redacted]')

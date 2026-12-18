@@ -31,6 +31,12 @@ export interface Node {
   pilot_last_seen?: number | null;
   pilot_agent_version?: string | null;
   /**
+   * Marked by an admin as on a trusted network: a Blueprint rollout may send
+   * this node unencrypted environment files over a connection that is not
+   * HTTPS or a confidential Pilot tunnel. Off unless marked.
+   */
+  env_trusted_network?: boolean;
+  /**
    * Set only for a node the bootstrap registered: the hub's readiness verdict
    * and the state of the run that registered it. Null (or absent) for every
    * other node, whose status keeps its usual meaning.

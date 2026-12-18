@@ -149,3 +149,14 @@ export function detectSopsContent(content: string): SopsDetectionResult {
 export function isComposePrimaryPath(role: string): boolean {
   return role === 'compose-primary' || role === 'compose-additional' || role === 'compose-override';
 }
+
+/**
+ * Whether content is a SOPS document by its metadata: an age store, or one whose
+ * backend Sencho cannot decrypt. A file whose only sign is the `ENC[` value text
+ * is not counted, so a plaintext file that mentions it is never refused.
+ */
+export function isSopsEncryptedDocument(content: string): boolean {
+  const detection = detectSopsContent(content);
+  if (detection.kind === 'sops-age') return true;
+  return detection.kind === 'sops-unsupported' && detection.reason !== 'encrypted_values_without_sops_metadata';
+}

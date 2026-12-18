@@ -30,6 +30,39 @@ export type PreflightRegistryTargetEvidence = {
 };
 
 /**
+ * Per-target readiness for a Git-managed Blueprint rollout's environment files.
+ * Every class but `ready` blocks: the rollout either delivers a declared file
+ * to the target or is refused before anything changes.
+ */
+export type EnvInputTargetReadiness =
+  | 'ready'
+  | 'input_missing'
+  | 'input_too_large'
+  | 'invalid_path'
+  | 'encryption_unsupported'
+  | 'identity_missing'
+  | 'identity_not_on_target'
+  | 'transport_not_confidential'
+  | 'capability_unsupported'
+  | 'unreachable';
+
+/**
+ * Redacted per-target environment-file readiness. Paths, encryption classes
+ * and public age recipient ids only; never a value or key.
+ */
+export type PreflightSecretTargetEvidence = {
+  nodeId: number;
+  readiness: EnvInputTargetReadiness;
+  inputs: ReadonlyArray<{ path: string; encryption: string }>;
+  missingRecipients: readonly string[];
+  /**
+   * Present only when a plaintext file is sent over a hop that is not
+   * confidential because an admin marked the node as on a trusted network.
+   */
+  plaintextTransport?: 'trusted_network';
+};
+
+/**
  * Redacted preflight evidence for a rollout authorization.
  *
  * Slot values plus optional per-target registry rows. Never credentials,
@@ -44,7 +77,65 @@ export type PreflightEvidenceBody = {
   artifactSetId: string | null;
   /** Sorted by nodeId. Included in the fingerprint. */
   targets: readonly PreflightRegistryTargetEvidence[];
+  /**
+   * Environment-file readiness per required target, sorted by nodeId. Empty
+   * when the generation declares no environment files, and then left out of
+   * the encoding so those applications keep their fingerprint exactly.
+   */
+  secretTargets: readonly PreflightSecretTargetEvidence[];
 };
+
+const ENV_INPUT_READINESS: ReadonlySet<EnvInputTargetReadiness> = new Set([
+  'ready',
+  'input_missing',
+  'input_too_large',
+  'invalid_path',
+  'encryption_unsupported',
+  'identity_missing',
+  'identity_not_on_target',
+  'transport_not_confidential',
+  'capability_unsupported',
+  'unreachable',
+]);
+
+function canonicalizeSecretTargets(
+  targets: readonly PreflightSecretTargetEvidence[] | undefined,
+): PreflightSecretTargetEvidence[] {
+  if (!targets || targets.length === 0) return [];
+  return [...targets]
+    .map((t) => ({
+      nodeId: t.nodeId,
+      readiness: t.readiness,
+      inputs: [...t.inputs]
+        .map((i) => ({ path: i.path, encryption: i.encryption }))
+        .sort((a, b) => a.path.localeCompare(b.path)),
+      missingRecipients: [...t.missingRecipients].sort((a, b) => a.localeCompare(b)),
+      ...(t.plaintextTransport === 'trusted_network' ? { plaintextTransport: 'trusted_network' as const } : {}),
+    }))
+    .sort((a, b) => a.nodeId - b.nodeId);
+}
+
+function coerceSecretTarget(value: unknown): PreflightSecretTargetEvidence | null {
+  if (!value || typeof value !== 'object') return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.nodeId !== 'number' || !Number.isFinite(row.nodeId)) return null;
+  if (typeof row.readiness !== 'string' || !ENV_INPUT_READINESS.has(row.readiness as EnvInputTargetReadiness)) return null;
+  if (!Array.isArray(row.inputs) || !Array.isArray(row.missingRecipients)) return null;
+  const inputs: Array<{ path: string; encryption: string }> = [];
+  for (const entry of row.inputs) {
+    const e = entry as Record<string, unknown> | null;
+    if (!e || typeof e.path !== 'string' || typeof e.encryption !== 'string') return null;
+    inputs.push({ path: e.path, encryption: e.encryption });
+  }
+  if (!row.missingRecipients.every((r) => typeof r === 'string')) return null;
+  return {
+    nodeId: row.nodeId,
+    readiness: row.readiness as EnvInputTargetReadiness,
+    inputs,
+    missingRecipients: row.missingRecipients as string[],
+    ...(row.plaintextTransport === 'trusted_network' ? { plaintextTransport: 'trusted_network' as const } : {}),
+  };
+}
 
 const SLOT_STATUSES: ReadonlySet<PreflightSlotStatus> = new Set([
   'unknown',
@@ -161,6 +252,7 @@ export function buildPreflightEvidence(
         ? null
         : null,
     targets,
+    secretTargets: canonicalizeSecretTargets(overrides?.secretTargets),
   };
 }
 
@@ -169,12 +261,27 @@ export function buildPreflightEvidence(
  * two equal slot maps always hash the same.
  */
 export function encodePreflightEvidenceJson(body: PreflightEvidenceBody): string {
+  const secretTargets = canonicalizeSecretTargets(body.secretTargets);
   return encodeGitOpsJson({
     artifactSetId: body.artifactSetId,
     capability: body.capability,
     connectivity: body.connectivity,
     registryReadiness: body.registryReadiness,
     secretReadiness: body.secretReadiness,
+    // Only when present: an application with no environment files must keep
+    // the exact encoding, and so the exact fingerprint, it had before this
+    // field existed, or every live authorization would re-mint on upgrade.
+    ...(secretTargets.length > 0
+      ? {
+        secretTargets: secretTargets.map((t) => ({
+          inputs: t.inputs,
+          missingRecipients: t.missingRecipients,
+          nodeId: t.nodeId,
+          ...(t.plaintextTransport ? { plaintextTransport: t.plaintextTransport } : {}),
+          readiness: t.readiness,
+        })),
+      }
+      : {}),
     targets: canonicalizeTargets(body.targets).map((t) => ({
       expired: t.expired,
       hosts: t.hosts,
@@ -198,7 +305,11 @@ export function decodePreflightEvidenceJson(raw: string): PreflightEvidenceBody 
   const targets = targetsRaw
     .map(coerceTarget)
     .filter((t): t is PreflightRegistryTargetEvidence => t !== null);
+  const secretTargets = (Array.isArray(obj.secretTargets) ? obj.secretTargets : [])
+    .map(coerceSecretTarget)
+    .filter((t): t is PreflightSecretTargetEvidence => t !== null);
   return buildPreflightEvidence({
+    secretTargets,
     capability: coerceSlot(obj.capability, 'unknown'),
     secretReadiness: coerceSlot(obj.secretReadiness, 'unknown'),
     registryReadiness: coerceSlot(obj.registryReadiness, 'unknown'),
@@ -265,6 +376,83 @@ export function executableArtifactRefusalReason(
 ): string | null {
   if (qualification !== 'unresolved' && qualification !== 'unavailable') return null;
   return EXECUTABLE_ARTIFACT_UNRESOLVED_REASON;
+}
+
+/**
+ * Operator-facing reason for a blocked preflight: an environment-file cause
+ * first, because it names one file and one node and the remedy is in place,
+ * then the registry cause. Never secrets.
+ */
+export function preflightBlockReason(
+  body: PreflightEvidenceBody,
+  nodeName: (nodeId: number) => string = defaultNodeName,
+): string {
+  return envInputBlockReason(body, nodeName) ?? registryPreflightBlockReason(body);
+}
+
+function defaultNodeName(nodeId: number): string {
+  return `node ${nodeId}`;
+}
+
+/**
+ * A generation-level env-file problem in one sentence with its remedy. The
+ * same for every node, so preflight and dispatch say it the same way. A path
+ * that cannot be delivered names the cause its spelling shows; one that is
+ * spelled plainly is a link, a directory, or the name of a file Sencho writes
+ * itself.
+ */
+export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large' | 'invalid_path', file: string): string {
+  const shown = file.replace(/\0/g, '\\0');
+  switch (kind) {
+    case 'input_missing':
+      if (file !== file.trim()) {
+        return `The generation declares "${shown}" but holds no file by that name: whitespace at the start or end of an env_file path is part of the name, as Compose reads it. Remove it from the entry, or commit a file by that exact name, then retry.`;
+      }
+      return `The generation declares "${shown}" but does not hold it, so the rollout cannot deliver it. Commit it to the repository, or mark the env_file entry required: false, then retry.`;
+    case 'input_too_large':
+      return `"${shown}" is larger than a rollout carries (64 KiB per file, 128 KiB in all). Make it smaller in the repository, then retry.`;
+    case 'invalid_path':
+      if (file.includes('\0')) {
+        return `"${shown}" holds a NUL character, which no file name can hold, so the rollout cannot deliver it. Remove it from the env_file entry, then retry.`;
+      }
+      if (file.includes('\\')) {
+        return `"${shown}" has a backslash, which Compose on Linux reads as part of one file name, so the rollout cannot deliver it. Write the path with forward slashes, then retry.`;
+      }
+      if (/^[./]*$/.test(file.trim())) {
+        return `"${shown}" names the stack directory, not a file. Point the env_file entry at a file, then retry.`;
+      }
+      return `"${shown}" is not a file the rollout can deliver: it is a link or a directory in the repository, or has the name of a file Sencho writes itself (compose.yaml, .blueprint.json, .candidate-complete). Replace it with a regular file, renamed if it has one of those names, then retry.`;
+  }
+}
+
+function envInputBlockReason(body: PreflightEvidenceBody, nodeName: (nodeId: number) => string): string | null {
+  const hit = body.secretTargets.find((t) => t.readiness !== 'ready');
+  if (!hit) return null;
+  const name = nodeName(hit.nodeId);
+  const file = hit.inputs[0]?.path ?? '.env';
+  switch (hit.readiness) {
+    case 'input_missing':
+    case 'input_too_large':
+    case 'invalid_path':
+      return envInputProblemSentence(hit.readiness, file);
+    case 'encryption_unsupported':
+      return `"${file}" is encrypted with a SOPS backend Sencho cannot decrypt. Encrypt it with age recipients, then retry.`;
+    case 'identity_missing':
+      return `No age key on ${name} opens "${file}" (recipients ${hit.missingRecipients.join(', ')}). Add the key in the source's Repository secrets, then retry.`;
+    case 'identity_not_on_target':
+      return `${name} holds no key that opens "${file}" (recipients ${hit.missingRecipients.join(', ')}). Create a key on ${name}, add its recipient to .sops.yaml, re-encrypt, then retry.`;
+    case 'transport_not_confidential':
+      return `${name} is reached over plain HTTP, so "${file}" is not sent. Connect it over HTTPS or a Pilot tunnel that connects over HTTPS, or mark the node as on a trusted network, then retry.`;
+    case 'capability_unsupported':
+      // Both a node that cannot receive environment files and one that cannot
+      // decrypt an encrypted one with its own key land here; the sentence is
+      // true of either.
+      return `${name} runs a Sencho version that cannot take this rollout's environment files: it cannot receive them, or cannot decrypt an encrypted one with its own key. Upgrade it, then retry.`;
+    case 'unreachable':
+      return `Sencho could not confirm that ${name} can receive "${file}". Check that the node is online, then retry.`;
+    default:
+      return null;
+  }
 }
 
 /** Operator-facing reason from the worst target class. Never secrets. */

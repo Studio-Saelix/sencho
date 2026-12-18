@@ -43,7 +43,20 @@ export type RuntimeRepairHoldReason =
    * The Blueprint's classification forbids an automatic repair, so the drift
    * policy declines it whatever the runtime evidence says.
    */
-  | 'classification_forbids_repair';
+  | 'classification_forbids_repair'
+  /**
+   * The generation the target acknowledged delivers environment files, and one
+   * of them is not on the node (or the stack directory itself is gone). A
+   * repair carries no environment files, so it would start the services on
+   * Compose defaults and still read as converged.
+   */
+  | 'env_inputs_absent'
+  /**
+   * The target received environment files and its node cannot check them for
+   * a repair (or recheck them under its stack lease), so a repair could start
+   * the services without them.
+   */
+  | 'env_inputs_unverifiable';
 
 /**
  * Whether something about this target's recovery still owns its next mutation.
@@ -210,5 +223,9 @@ export function describeRuntimeRepairHold(reason: RuntimeRepairHoldReason): stri
       return 'a recovery or rollback owns this target, so an auto-fix would race it';
     case 'classification_forbids_repair':
       return 'this Blueprint is stateful or cannot be classified, so auto-fix is declined to avoid touching data Sencho cannot prove is safe';
+    case 'env_inputs_absent':
+      return 'an environment file the rollout delivered is missing on this node or no longer a regular file in the stack, or the stack itself is gone, and auto-fix does not carry environment files, so it would start the services without them. Restore the files on the node, or push a new commit to the source and roll it out, which delivers them again';
+    case 'env_inputs_unverifiable':
+      return 'this node runs a Sencho version that cannot check the environment files the rollout delivered, and auto-fix does not carry them, so it could start the services without them. Upgrade the node';
   }
 }

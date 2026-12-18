@@ -35,7 +35,7 @@ A linked source groups the sheet into tabs:
 - **Overview.** The source's state with the commit it concerns, and the action that resolves it right there (**Review update**, **Retry**, or **Resume**, each when offered). A row beneath names each stage that applies, and **Evidence** opens the recorded authority and anything Sencho could not prove. **Open in GitOps portfolio** at the bottom jumps to the application's row. The header shows the last-applied commit (or **never applied**), the state, and the ref.
 - **Source.** The repository, ref, compose files, project directory, sibling `.env` sync, authentication, and custom CA as a summary, with the managed-project manifest summary below it. **Edit** opens the form, and **Cancel** puts it back. A live Direct source can **Adopt onto Blueprint** from here.
 - **Automation.** The apply behavior (changing it also offers **Update**), **Suspend** or **Resume**, and the provider hooks described in [Git webhooks](/features/git-webhooks).
-- **Secrets.** Age identities and the encrypted-source policy; see [Repository secrets](/features/git-secrets).
+- **Secrets.** Age identities and the encrypted-source policy; see [Repository secrets](/features/git-secrets). A source converted to a Blueprint delivers its environment files to each node; see [Environment files](/features/git-managed-blueprints#environment-files).
 - **Drift.** Only while the application has drift: each confirmed divergence, expected versus observed. See [GitOps drift](/features/gitops-drift-model).
 
 When the source belongs to a Git-managed Blueprint, the sheet withholds **Save** and **Detach** and fetches through the Blueprint instead. See [Git-managed Blueprints](/features/git-managed-blueprints#convert-a-git-source).

@@ -36,6 +36,7 @@ const LIVE_ARM_CODES = [
   'invocation_observed_invalid',
   'invocation_expected_invalid',
   'withdrawal_residue',
+  'env_file_kept',
   'recovery_unproven',
   'artifact_expectation_unresolved',
   'lkg_artifact_unprovable',
@@ -72,6 +73,18 @@ describe('gitops limitation copy', () => {
     for (const code of LIVE_ARM_CODES) {
       expect(limitationCaveat(limitation(code))).not.toBe('backend wording, not for display');
     }
+  });
+
+  it('explains a kept environment file in plain words, once for every node that has one', () => {
+    const caveats = limitationCaveats([
+      limitation('env_file_kept', { nodeId: 2, path: '.env' }),
+      limitation('env_file_kept', { nodeId: 3, path: 'config/app.env' }),
+    ]);
+    expect(caveats).toEqual([GITOPS_LIMITATION_COPY.env_file_kept]);
+    expect(caveats[0]).not.toMatch(/could not be proven|env_file_kept/);
+    expect(caveats[0]).toMatch(/Compose still reads it/);
+    // Authorizing the same commit again does not resend the files.
+    expect(caveats[0]).toMatch(/the rollout of the next commit you push to the source then clears this/);
   });
 
   it('names an unrecognised code rather than dropping it', () => {

@@ -40,6 +40,8 @@ import { ConvertBlueprintDialog } from './ConvertBlueprintDialog';
 import { DetachBlueprintDialog } from './DetachBlueprintDialog';
 import { RetireBlueprintDialog } from './RetireBlueprintDialog';
 import { ContentOriginBadge } from './ContentOriginBadge';
+import { BlueprintEnvironmentSection } from './BlueprintEnvironmentSection';
+import { keysLeftBehind, removeBlueprintKey, type BlueprintEnvDelivery } from '@/lib/blueprintEnvApi';
 import { useNodes } from '@/context/NodeContext';
 import { SENCHO_OPEN_STACK_EVENT, type SenchoOpenStackDetail } from '@/lib/events';
 import { formatTimeAgo } from '@/lib/relativeTime';
@@ -79,6 +81,9 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
     const [detachOpen, setDetachOpen] = useState(false);
     const [retireOpen, setRetireOpen] = useState(false);
     const [unpinning, setUnpinning] = useState(false);
+    const [envReload, setEnvReload] = useState(0);
+    const [envDelivery, setEnvDelivery] = useState<BlueprintEnvDelivery | null>(null);
+    const [removeKeysOnWithdraw, setRemoveKeysOnWithdraw] = useState(false);
     const { nodes } = useNodes();
 
     // Hold the latest onOpenChange without making it a refresh dependency. Parents
@@ -92,6 +97,7 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
         try {
             const result = await getBlueprint(blueprintId);
             setSummary(result);
+            setEnvReload((n) => n + 1);
         } catch (err) {
             toast.error(err instanceof Error ? err.message : 'Failed to load blueprint');
             onOpenChangeRef.current(false);
@@ -144,6 +150,9 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
         && (can ? can('stack:deploy', 'stack', blueprint.name, nodeId) : canEdit);
     const canWithdrawFromNode = (nodeId: number) => !!blueprint
         && (can ? can('stack:delete', 'stack', blueprint.name, nodeId) : canEdit);
+    const canReadEnvDelivery = can ? can('node:read') : true;
+    const canEditKeysOnNode = (nodeId: number) => !!blueprint
+        && (can ? can('stack:edit', 'stack', blueprint.name, nodeId) : canEdit);
 
     async function handleRolloutApplied() {
         await refresh();
@@ -207,11 +216,24 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
         }
     }
 
+    // Opt-in, after a successful withdrawal: a failed one keeps the node's keys.
+    async function removeKeysLeftBehind(nodeId: number) {
+        if (!blueprint) return;
+        for (const key of keysLeftBehind(envDelivery, nodeId)) {
+            try {
+                await removeBlueprintKey(blueprint.id, nodeId, key.id);
+            } catch (err) {
+                toast.error(err instanceof Error ? err.message : 'Failed to remove a key left behind');
+            }
+        }
+    }
+
     async function performWithdraw(nodeId: number, confirm: WithdrawConfirm) {
         if (!blueprint) return;
         setBusyNodeId(nodeId);
         try {
             const result = await withdrawDeployment(blueprint.id, nodeId, confirm);
+            if (!result.error && removeKeysOnWithdraw && canEditKeysOnNode(nodeId)) await removeKeysLeftBehind(nodeId);
             if (result.error) toast.error(result.error);
             else if (confirm === 'evict_and_destroy') toast.success('Evicted and data removed');
             else if (confirm === 'snapshot_then_evict' && result.snapshotId !== null) {
@@ -528,6 +550,19 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
                             />
                         </SheetSection>
 
+                        {/* Shown whatever the content origin: keys a Git-managed
+                            past left on a node stay listed after a detach. The
+                            section hides itself when there is nothing to show. */}
+                        {canReadEnvDelivery && (
+                            <BlueprintEnvironmentSection
+                                blueprintId={blueprint.id}
+                                canEditOnNode={canEditKeysOnNode}
+                                reloadKey={envReload}
+                                onLoaded={setEnvDelivery}
+                                reserveSpace={gitManaged}
+                            />
+                        )}
+
                         <SheetSection title="Compose">
                             <details>
                                 <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle hover:text-stat-value">
@@ -545,9 +580,12 @@ export function BlueprintDetail({ blueprintId, open, onOpenChange, onChanged, ca
             {evictTarget && blueprint && (
                     <EvictionDialog
                         open={!!evictTarget}
-                        onOpenChange={(o) => { if (!o) setEvictTarget(null); }}
+                        onOpenChange={(o) => { if (!o) { setEvictTarget(null); setRemoveKeysOnWithdraw(false); } }}
                         blueprintName={blueprint.name}
                         nodeName={evictTarget.nodeName}
+                        keysLeftBehind={keysLeftBehind(envDelivery, evictTarget.nodeId)}
+                        removeKeys={removeKeysOnWithdraw}
+                        onRemoveKeysChange={canEditKeysOnNode(evictTarget.nodeId) ? setRemoveKeysOnWithdraw : undefined}
                         isStateful={blueprint.classification === 'stateful' || blueprint.classification === 'unknown'}
                         busy={busyNodeId === evictTarget.nodeId}
                         onConfirm={(mode) => performWithdraw(evictTarget.nodeId, mode)}

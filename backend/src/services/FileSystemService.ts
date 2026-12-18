@@ -2,6 +2,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { promises as fsPromises, constants as fsConstants, createReadStream } from 'fs';
+import { readRegularFile, type RegularFileRead } from '../utils/regularFileRead';
 import type { Dirent } from 'fs';
 import { Readable } from 'stream';
 import { NodeRegistry } from './NodeRegistry';
@@ -3417,6 +3418,66 @@ export class FileSystemService {
         await fsPromises.unlink(tmpPath).catch(() => {});
       }
     }
+  }
+
+  /**
+   * The file at a stack-relative path, read through `readRegularFile` and
+   * never past `maxBytes` when one is given. By default the path is resolved
+   * the way `writeStackFile` resolves it (a link inside the stack is
+   * followed); with `leaf`, a link at the path is judged as the link, the way
+   * `removeDeliveredStackFile` judges it. `resolvedRel` names the file read,
+   * relative to the stack. Used to keep a copy of an environment file to put
+   * back after a failed apply.
+   */
+  async readRegularStackFile(
+    stackName: string,
+    relPath: string,
+    opts: { maxBytes?: number; leaf?: boolean } = {},
+  ): Promise<RegularFileRead & { resolvedRel: string }> {
+    const safePath = opts.leaf
+      ? await this.resolveScopedLeafPath(stackName, relPath)
+      : await this.resolveSafeStackPath(stackName, relPath);
+    const read = await readRegularFile(safePath, {
+      ...(opts.maxBytes === undefined ? {} : { maxBytes: opts.maxBytes }),
+      ...(opts.leaf ? { noFollow: true } : {}),
+    });
+    return { ...read, resolvedRel: path.relative(await this.realStackRoot(stackName), safePath) };
+  }
+
+  /** Remove the regular file `writeStackFile` would write at a stack-relative path, if one is there. */
+  async removeRegularStackFile(stackName: string, relPath: string): Promise<void> {
+    const safePath = await this.resolveSafeStackPath(stackName, relPath);
+    try {
+      if ((await fsPromises.stat(safePath)).isFile()) await fsPromises.unlink(safePath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+  }
+
+  /**
+   * Remove a file a Blueprint delivered earlier, but only while it is still the
+   * file that was delivered: a regular file (never a link, directory or device)
+   * whose bytes still hash to `expectedSha256`. Anything else is reported and
+   * left in place, because an edited file belongs to whoever edited it.
+   */
+  async removeDeliveredStackFile(
+    stackName: string,
+    relPath: string,
+    expectedSha256: string,
+  ): Promise<'removed' | 'absent' | 'modified' | 'not_regular'> {
+    // The leaf is not followed, so a link at the path is judged as the link.
+    const safePath = await this.resolveScopedLeafPath(stackName, relPath);
+    const read = await readRegularFile(safePath, { noFollow: true });
+    if (read.status === 'absent') return 'absent';
+    if (read.status !== 'ok') return 'not_regular';
+    if (sha256HexBuffer(read.bytes) !== expectedSha256) return 'modified';
+    // The hash covers the bytes read through the descriptor that proved the file
+    // regular. The unlink is by name, since Node has no unlink through a
+    // descriptor. Someone who can write the stack directory can swap the name,
+    // and someone who can write the file can change its bytes, between the hash
+    // and the unlink. Both can already alter or delete this file.
+    await fsPromises.unlink(safePath);
+    return 'removed';
   }
 
   /**

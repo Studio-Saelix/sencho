@@ -29,6 +29,8 @@ describe('gitops preflight evidence', () => {
       connectivity: 'unknown',
       artifactSetId: null,
       targets: [],
+      // Present on the body, and left out of the encoding while empty.
+      secretTargets: [],
     });
     const encoded = encodePreflightEvidenceJson(body);
     expect(encoded).not.toMatch(/credential|password|token|secretValue|apiKey/i);

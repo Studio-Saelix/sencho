@@ -89,6 +89,16 @@ export const CAPABILITIES = [
   'gitops-source-controller',
   'fleet-readiness-v1',
   'blueprint-digest-pins-v1',
+  // A node whose `/api/blueprints/apply-local` writes the environment files a
+  // Git-managed rollout sends and echoes them back. A node without it ignores
+  // the field, which is the silent drop the hub refuses to risk.
+  'blueprint-env-inputs-v1',
+  // A node that holds its own keys for a Blueprint stack, answers the key
+  // readiness probe, and decrypts a rollout's SOPS .env with them.
+  'blueprint-sops-target-v1',
+  // A node that answers a drift repair's environment file presence check and
+  // refuses, under its stack lease, a repair whose delivered files are gone.
+  'blueprint-repair-env-check-v1',
   'health-gate-observation-v1',
   'candidate-image-gate-v1',
   // Advertised only by a build whose recovery engine can create and restore
@@ -321,6 +331,30 @@ export const HOST_USAGE_UNKNOWN_HEADER_VALUE = '1';
  */
 export const BLUEPRINT_DIGEST_PINS_V1_CAPABILITY =
   'blueprint-digest-pins-v1' as const satisfies Capability;
+
+/**
+ * Leaves whose `/api/blueprints/apply-local` accepts `envInputs`, writes the
+ * delivered environment files, and echoes what it wrote, removed and kept.
+ */
+export const BLUEPRINT_ENV_INPUTS_V1_CAPABILITY =
+  'blueprint-env-inputs-v1' as const satisfies Capability;
+
+/**
+ * Leaves that hold their own age keys for a Blueprint stack
+ * (`/api/stacks/:stackName/blueprint-target-keys`), answer
+ * `/api/blueprints/sops-readiness`, and decrypt a rollout's age-encrypted
+ * environment files on `apply-local`.
+ */
+export const BLUEPRINT_SOPS_TARGET_V1_CAPABILITY =
+  'blueprint-sops-target-v1' as const satisfies Capability;
+
+/**
+ * Leaves that answer `/api/blueprints/env-inputs-presence` and honor
+ * `requireEnvInputs` on `apply-local`, refusing a repair under the stack lease
+ * when a delivered environment file is missing.
+ */
+export const BLUEPRINT_REPAIR_ENV_CHECK_V1_CAPABILITY =
+  'blueprint-repair-env-check-v1' as const satisfies Capability;
 
 /** Sealed long-lived secret delivery to one node (`/api/sealed-secrets/*`). */
 export const SEALED_SECRET_DELIVERY_V1_CAPABILITY =
