@@ -224,7 +224,7 @@ export function describeRuntimeRepairHold(reason: RuntimeRepairHoldReason): stri
     case 'classification_forbids_repair':
       return 'this Blueprint is stateful or cannot be classified, so auto-fix is declined to avoid touching data Sencho cannot prove is safe';
     case 'env_inputs_absent':
-      return 'an environment file the rollout delivered is missing on this node or no longer a regular file in the stack, or the stack itself is gone, and auto-fix does not carry environment files, so it would start the services without them. Restore the files on the node, or deliver them with a new rollout';
+      return 'an environment file the rollout delivered is missing on this node or no longer a regular file in the stack, or the stack itself is gone, and auto-fix does not carry environment files, so it would start the services without them. Restore the files on the node, or push a new commit to the source and roll it out, which delivers them again';
     case 'env_inputs_unverifiable':
       return 'this node runs a Sencho version that cannot check the environment files the rollout delivered, and auto-fix does not carry them, so it could start the services without them. Upgrade the node';
   }

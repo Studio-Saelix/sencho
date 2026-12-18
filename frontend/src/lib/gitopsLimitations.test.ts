@@ -83,6 +83,8 @@ describe('gitops limitation copy', () => {
     expect(caveats).toEqual([GITOPS_LIMITATION_COPY.env_file_kept]);
     expect(caveats[0]).not.toMatch(/could not be proven|env_file_kept/);
     expect(caveats[0]).toMatch(/Compose still reads it/);
+    // Authorizing the same commit again does not resend the files.
+    expect(caveats[0]).toMatch(/the rollout of the next commit you push to the source then clears this/);
   });
 
   it('names an unrecognised code rather than dropping it', () => {

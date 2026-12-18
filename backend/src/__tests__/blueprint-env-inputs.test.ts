@@ -617,7 +617,7 @@ describe('the kept-file message', () => {
     expect(notRegular).not.toMatch(/edited/);
     expect(keptEnvFileMessage('../x.env', 'invalid_path')).toMatch(/not a plain stack-relative path, or no longer resolves inside the stack/);
     for (const reason of ['modified', 'not_regular', 'invalid_path'] as const) {
-      expect(keptEnvFileMessage('.env', reason)).toMatch(/next rollout then clears this/);
+      expect(keptEnvFileMessage('.env', reason)).toMatch(/the rollout of the next commit you push to the source then clears this/);
     }
   });
 });
