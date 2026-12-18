@@ -413,8 +413,8 @@ export class EnvInputsMarkerMismatchError extends Error {
  */
 export class EnvInputsAbsentError extends Error {
   readonly code = 'env_inputs_absent' as const;
-  constructor(readonly path: string) {
-    super(`"${path}" is not in the stack on this node, so the repair was not applied: it carries no environment files and would start the services without it.`);
+  constructor(readonly path: string, state: EnvInputAbsence['state'] = 'absent', nodeMessage?: string) {
+    super(nodeMessage ?? `"${path}" ${state === 'absent' ? 'is not in the stack' : 'is no longer a regular file in the stack'} on this node, so the repair was not applied: it carries no environment files and would start the services without it.`);
     this.name = 'EnvInputsAbsentError';
   }
 }
@@ -441,27 +441,75 @@ export async function deliveredEnvInputPaths(
   return bundle.envInputs.map((input) => input.path);
 }
 
+/** Why a delivered file does not count as present: gone, or no longer a regular file in the stack. */
+export type EnvInputAbsence = { path: string; state: 'absent' | 'not_regular' };
+
 /**
- * The first of these files absent from a stack directory on this instance, or
- * null when every one is there. Presence only: nothing is opened or followed,
- * so a FIFO or a link does not block the check. A missing stack directory
- * makes every file absent. Any other failure to look is thrown, never read as
+ * The first of these files that is not a regular file in a stack directory on
+ * this instance, or null when every one is. A file counts only when it is a
+ * regular file itself, not a link, and every directory on its path is a real
+ * directory inside the stack: what a rollout wrote. Nothing is opened, so a
+ * FIFO or a link does not block the check. A missing stack directory makes
+ * every file absent. Any other failure to look is thrown, never read as
  * present.
+ *
+ * The local repair check, the node's answer to the hub's presence question,
+ * and the node's own check under the stack lease all use this, so the three
+ * agree on a dangling link, a directory and a FIFO.
  */
-export async function firstAbsentEnvInput(stackDir: string, paths: readonly string[]): Promise<string | null> {
+export async function envInputAbsence(stackDir: string, paths: readonly string[]): Promise<EnvInputAbsence | null> {
+  if (paths.length === 0) return null;
+  let realStack: string;
+  try {
+    realStack = await fsPromises.realpath(stackDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { path: paths[0], state: 'absent' };
+    throw err;
+  }
   for (const rel of paths) {
-    const target = path.resolve(stackDir, rel);
-    if (!target.startsWith(stackDir + path.sep)) return rel;
+    const expectedParent = path.resolve(realStack, path.dirname(rel));
+    const target = path.resolve(realStack, rel);
+    if (!target.startsWith(realStack + path.sep)) return { path: rel, state: 'not_regular' };
+    let parent: string;
     try {
-      await fsPromises.lstat(target);
+      parent = await fsPromises.realpath(expectedParent);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return rel;
+      if (code === 'ENOENT') return { path: rel, state: 'absent' };
+      if (code === 'ENOTDIR') return { path: rel, state: 'not_regular' };
+      throw err;
+    }
+    if (parent !== expectedParent) return { path: rel, state: 'not_regular' };
+    try {
+      const stat = await fsPromises.lstat(target);
+      if (!stat.isFile()) return { path: rel, state: 'not_regular' };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { path: rel, state: 'absent' };
       throw err;
     }
   }
   return null;
 }
+
+/** A presence answer from a node, or null when the body is not one. */
+export function parseEnvInputAbsenceAnswer(raw: unknown): { missing: EnvInputAbsence | null } | null {
+  const body = raw as { contractVersion?: unknown; missing?: unknown } | null;
+  if (!body || body.contractVersion !== 1) return null;
+  if (body.missing === null) return { missing: null };
+  const missing = body.missing as { path?: unknown; state?: unknown } | undefined;
+  if (!missing || typeof missing.path !== 'string' || (missing.state !== 'absent' && missing.state !== 'not_regular')) return null;
+  return { missing: { path: missing.path, state: missing.state } };
+}
+
+/** A required-files list as a node accepts it, or null when it is not one. */
+export function parseRequiredEnvInputs(raw: unknown): string[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > REQUIRED_ENV_INPUTS_CAP) return null;
+  if (!raw.every((entry) => typeof entry === 'string' && normalizeEnvInputPath(entry) === entry)) return null;
+  return raw as string[];
+}
+
+/** Most required files one repair names. */
+export const REQUIRED_ENV_INPUTS_CAP = 64;
 
 /**
  * Refuse encrypted environment files on a node that has no Blueprint decrypt

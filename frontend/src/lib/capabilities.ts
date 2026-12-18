@@ -61,6 +61,7 @@ export const CAPABILITIES = [
   'blueprint-digest-pins-v1',
   'blueprint-env-inputs-v1',
   'blueprint-sops-target-v1',
+  'blueprint-repair-env-check-v1',
   'health-gate-observation-v1',
   'candidate-image-gate-v1',
   // A node that can create and restore volume points. The hub reads the recovery

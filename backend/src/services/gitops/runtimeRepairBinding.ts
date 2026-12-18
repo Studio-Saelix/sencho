@@ -50,7 +50,13 @@ export type RuntimeRepairHoldReason =
    * repair carries no environment files, so it would start the services on
    * Compose defaults and still read as converged.
    */
-  | 'env_inputs_absent';
+  | 'env_inputs_absent'
+  /**
+   * The target received environment files and its node cannot check them for
+   * a repair (or recheck them under its stack lease), so a repair could start
+   * the services without them.
+   */
+  | 'env_inputs_unverifiable';
 
 /**
  * Whether something about this target's recovery still owns its next mutation.
@@ -218,6 +224,8 @@ export function describeRuntimeRepairHold(reason: RuntimeRepairHoldReason): stri
     case 'classification_forbids_repair':
       return 'this Blueprint is stateful or cannot be classified, so auto-fix is declined to avoid touching data Sencho cannot prove is safe';
     case 'env_inputs_absent':
-      return 'an environment file the rollout delivered is missing on this node, or the stack itself is gone, and auto-fix does not carry environment files, so it would start the services without them. Restore the files on the node, or deliver them with a new rollout';
+      return 'an environment file the rollout delivered is missing on this node or no longer a regular file in the stack, or the stack itself is gone, and auto-fix does not carry environment files, so it would start the services without them. Restore the files on the node, or deliver them with a new rollout';
+    case 'env_inputs_unverifiable':
+      return 'this node runs a Sencho version that cannot check the environment files the rollout delivered, and auto-fix does not carry them, so it could start the services without them. Upgrade the node';
   }
 }

@@ -45,8 +45,9 @@ import {
     EnvInputRestoreTooLargeError,
     EnvInputsAbsentError,
     EnvInputsMarkerMismatchError,
-    normalizeEnvInputPath,
+    envInputAbsence,
     parseEnvInputsBody,
+    parseRequiredEnvInputs,
     type ParsedEnvInputFile,
 } from '../services/gitops/blueprintEnvInputs';
 import type { TargetDecryptBinding } from '../services/gitops/hubBlueprintDecrypt';
@@ -67,6 +68,8 @@ import {
     encodeGitOpsApprovedTargetEffectJson,
 } from '../services/gitops/json';
 import { isDebugEnabled } from '../utils/debug';
+import path from 'path';
+import { NodeRegistry } from '../services/NodeRegistry';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isSqliteUniqueViolation, getErrorMessage } from '../utils/errors';
 import {
@@ -658,18 +661,12 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
     // to require.
     let requireEnvInputs: string[] | undefined;
     if (body.requireEnvInputs !== undefined) {
-        const list = body.requireEnvInputs;
-        const valid = allowGitManaged
-            && envInputs === undefined
-            && Array.isArray(list)
-            && list.length > 0
-            && list.length <= 64
-            && list.every((entry) => typeof entry === 'string' && normalizeEnvInputPath(entry) === entry);
-        if (!valid) {
+        const list = allowGitManaged && envInputs === undefined ? parseRequiredEnvInputs(body.requireEnvInputs) : null;
+        if (!list) {
             res.status(400).json({ error: 'requireEnvInputs must be a list of stack-relative environment file paths, sent only with a git-managed repair on the hub-to-node hop' });
             return;
         }
-        requireEnvInputs = list as string[];
+        requireEnvInputs = list;
     }
     // Encrypted files are decrypted here only with this node's own keys pinned
     // to the hub and Blueprint the hop names. The marker sent with this request
@@ -793,6 +790,40 @@ blueprintsRouter.post('/sops-readiness', (req: Request, res: Response): void => 
         files.push({ path: file.path, held: asked.filter((r) => held.has(r)) });
     }
     res.json({ contractVersion: 1, files });
+});
+
+// A drift repair's presence question, hub-to-node hop only: is each named
+// environment file still a regular file in the stack. Answers with the first
+// file that is not, named by path, never its content, using the same check
+// apply-local runs under the stack lease for the repair that follows.
+blueprintsRouter.post('/env-inputs-presence', async (req: Request, res: Response): Promise<void> => {
+    if (req.machineAuthScope !== 'node_proxy' && req.machineAuthScope !== 'pilot_tunnel') {
+        res.status(403).json({ error: 'The presence check is answered to the hub only' });
+        return;
+    }
+    const body = (req.body ?? {}) as { stackName?: unknown; paths?: unknown };
+    if (typeof body.stackName !== 'string' || !isValidStackName(body.stackName)) {
+        res.status(400).json({ error: 'Invalid stack name' });
+        return;
+    }
+    if (!requirePermission(req, res, 'stack:read', 'stack', body.stackName)) return;
+    const paths = parseRequiredEnvInputs(body.paths);
+    if (!paths) {
+        res.status(400).json({ error: 'paths must be a list of stack-relative environment file paths' });
+        return;
+    }
+    const baseDir = path.resolve(NodeRegistry.getInstance().getComposeDir(req.nodeId));
+    const stackDir = path.resolve(baseDir, body.stackName);
+    if (!stackDir.startsWith(baseDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid path' });
+        return;
+    }
+    try {
+        res.json({ contractVersion: 1, missing: await envInputAbsence(stackDir, paths) });
+    } catch (error) {
+        console.error('[Blueprints] env input presence check failed:', sanitizeForLog(getErrorMessage(error, 'unknown')));
+        res.status(500).json({ error: 'Could not check the environment files on this node' });
+    }
 });
 
 // Node-to-node atomic blueprint withdraw. Ownership is validated under the

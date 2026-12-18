@@ -193,6 +193,32 @@ describe('Blueprint env delivery to a remote node', () => {
     expect(postSpy).not.toHaveBeenCalled();
   });
 
+  it('sends a repair\'s required files only to a node that rechecks them under its stack lease', async () => {
+    const repair = (blueprint: import('../services/DatabaseService').Blueprint, node: import('../services/DatabaseService').Node) =>
+      BlueprintService.getInstance().deployAuthorizedMaterialization({
+        blueprint,
+        node,
+        composeContent: 'services:\n  web:\n    image: alpine\n',
+        marker: { blueprintId: blueprint.id, revision: blueprint.revision, lastApplied: Date.now(), applicationId: 'app-1' },
+        auditPath: `/api/blueprints/${blueprint.id}/enforce-reapply`,
+        requireEnvInputs: ['.env', 'conf/app.env'],
+      });
+
+    const able = await setup({ capabilities: ['blueprint-env-inputs-v1', 'blueprint-repair-env-check-v1'] });
+    const sent = await repair(able.blueprint, able.node);
+    expect(sent.status).toBe('active');
+    const body = able.postSpy.mock.calls[0][1] as { requireEnvInputs?: unknown; envInputs?: unknown };
+    expect(body.requireEnvInputs).toEqual(['.env', 'conf/app.env']);
+    expect(body.envInputs).toBeUndefined();
+    vi.restoreAllMocks();
+
+    const older = await setup({ capabilities: ['blueprint-env-inputs-v1'] });
+    const refused = await repair(older.blueprint, older.node);
+    expect(refused.status).toBe('failed');
+    expect(refused.error).toMatch(/cannot check the environment files a repair needs/);
+    expect(older.postSpy).not.toHaveBeenCalled();
+  });
+
   it('delivers over a confidential Pilot tunnel', async () => {
     const { postSpy, deploy } = await setup({
       target: { apiUrl: 'http://127.0.0.1:40001', apiToken: '', trustedLoopback: true },
