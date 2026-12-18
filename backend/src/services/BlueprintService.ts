@@ -738,6 +738,10 @@ export class BlueprintService {
         if (!augmented.ok) {
             throwRegistryDeliveryRefusal(augmented);
         }
+        // Checked again here, with no await before the send: the digest and
+        // registry checks above wait on the network, and the mark can be
+        // cleared meanwhile.
+        if (envInputs) BlueprintService.assertPlaintextTransport(node, target, envInputs);
         const res = await axios.post(
             `${baseUrl}/api/blueprints/apply-local`,
             augmented.body,
@@ -814,11 +818,19 @@ export class BlueprintService {
                 );
             }
         }
+        BlueprintService.assertPlaintextTransport(node, target, envInputs);
+    }
+
+    /**
+     * Refuse plaintext environment files over a hop the transport policy does
+     * not allow. Synchronous, so a caller can run it with no await between the
+     * check and the send. The mark is read from the node's row as it stands
+     * now, not from the node the deploy was handed: that object was read before
+     * the awaited checks, and a change of address or connection mode made
+     * since clears the mark.
+     */
+    private static assertPlaintextTransport(node: Node, target: ProxyTarget, envInputs: readonly DeliveryEnvInput[]): void {
         if (envInputs.every((input) => input.encryption !== 'none')) return;
-        // The mark is read from the node's row as it stands now, not from the
-        // node this deploy was handed: that object was read before the awaited
-        // checks above, and a change of address or connection mode made since
-        // clears the mark.
         const transport = plaintextEnvTransport({
             confidential: isResolvedTargetConfidential(node.id, target),
             trustedNetwork: DatabaseService.getInstance().getNode(node.id)?.env_trusted_network === true,
