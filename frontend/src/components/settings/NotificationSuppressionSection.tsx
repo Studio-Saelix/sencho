@@ -19,7 +19,8 @@ import type { Label as StackLabel } from '@/components/label-types';
 import { CATEGORY_LABELS } from '@/lib/notificationCategories';
 import { emitMuteRulesChanged, type MuteRuleDraft } from '@/lib/muteRules';
 import { useMuteRulesRefresh } from '@/hooks/useMuteRulesRefresh';
-import { Plus, Trash2, Pencil, RefreshCw, X, BellOff } from 'lucide-react';
+import { Plus, Trash2, Pencil, RefreshCw, BellOff } from 'lucide-react';
+import { ChipRemoveButton } from '@/components/ui/chip-remove-button';
 import { SettingsCallout } from './SettingsCallout';
 import { SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
@@ -510,7 +511,7 @@ export function NotificationSuppressionSection({
                                         return (
                                             <Badge key={id} variant="secondary" className="text-xs gap-1 pr-1">
                                                 {lbl?.name ?? `Label ${id}`}
-                                                <button aria-label="Remove label filter" type="button" onClick={() => removeLabel(id)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
+                                                <ChipRemoveButton label="Remove label filter" onClick={() => removeLabel(id)} />
                                             </Badge>
                                         );
                                     })}
@@ -526,7 +527,7 @@ export function NotificationSuppressionSection({
                                     {formCategories.map((c) => (
                                         <Badge key={c} variant="secondary" className="text-xs gap-1 pr-1">
                                             {CATEGORY_LABELS[c]}
-                                            <button aria-label="Remove category filter" type="button" onClick={() => removeCategory(c)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
+                                            <ChipRemoveButton label="Remove category filter" onClick={() => removeCategory(c)} />
                                         </Badge>
                                     ))}
                                 </div>
@@ -541,7 +542,7 @@ export function NotificationSuppressionSection({
                                     {formLevels.map((l) => (
                                         <Badge key={l} variant="outline" className="text-xs gap-1 pr-1">
                                             {LEVEL_LABELS[l]}
-                                            <button aria-label="Remove level filter" type="button" onClick={() => removeLevel(l)} className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"><X className="w-3 h-3" /></button>
+                                            <ChipRemoveButton label="Remove level filter" onClick={() => removeLevel(l)} />
                                         </Badge>
                                     ))}
                                 </div>

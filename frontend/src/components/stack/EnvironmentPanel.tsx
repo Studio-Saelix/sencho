@@ -24,8 +24,10 @@ import type { StatusTone } from '@/lib/statusTone';
 import { hitTarget } from '@/lib/hit-target';
 
 const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
-const ACTION_CLASS =
-  'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40';
+const ACTION_CLASS = hitTarget(
+  'grow',
+  'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40',
+);
 const CARD_CLASS = 'rounded-lg border px-3 py-2.5';
 
 const EXISTENCE_TONE: Record<EnvFileExistence, string> = {

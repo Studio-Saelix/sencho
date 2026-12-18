@@ -8,6 +8,7 @@ import { AccentPicker } from './AccentPicker';
 import { TypeChips } from './TypeChips';
 import { SIZE_OPTIONS, sizeIdForScale } from './typeOptions';
 import { useTheme, activeVisualStyle, THEME_MODES, THEME_MODE_OPTIONS, ACCENTS, TYPE_SIZES, type VisualStyle } from '@/hooks/use-theme';
+import { hitTarget } from '@/lib/hit-target';
 
 const VISUAL_STYLE_OPTIONS: { value: VisualStyle; label: string }[] = [
     { value: 'calm', label: 'Calm' },
@@ -144,7 +145,7 @@ export function ThemeQuickSwitch({ onOpenAppearance }: ThemeQuickSwitchProps) {
                         <button
                             type="button"
                             onClick={openAppearance}
-                            className="uppercase tracking-[0.14em] text-brand transition-colors hover:text-brand/80 focus-visible:underline focus-visible:outline-none"
+                            className={hitTarget('extend', 'uppercase tracking-[0.14em] text-brand transition-colors hover:text-brand/80 focus-visible:underline focus-visible:outline-none')}
                         >
                             Settings
                         </button>

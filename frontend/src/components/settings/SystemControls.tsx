@@ -82,7 +82,7 @@ export function NumberChip({ value, onChange, suffix, singularSuffix, min, max, 
                         if (e.key === 'Enter') commit();
                         if (e.key === 'Escape') setEditing(false);
                     }}
-                    className="w-12 bg-transparent text-right outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                    className={hitTarget('grow', 'w-12 bg-transparent text-right outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none')}
                     disabled={disabled}
                 />
                 <span className="text-stat-subtitle">{shownSuffix}</span>
