@@ -6,6 +6,7 @@
  * owns is never decrypted. Uses the repository's test-only age identity.
  */
 import fs from 'fs';
+import { execFileSync } from 'child_process';
 import path from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
@@ -238,5 +239,76 @@ describe('node-side Blueprint SOPS recovery', () => {
     });
 
     expect(prep).toBeNull();
+  });
+
+  describe('reads the env files a marker lists without following, blocking on or over-reading them', () => {
+    function markedStack(blueprintId: number, files: Record<string, string> = {}): { stackName: string; dir: string } {
+      counter += 1;
+      const stackName = `leaf-rd-${counter}`;
+      const dir = writeStack(stackName, {
+        'compose.yaml': 'services:\n  web:\n    image: alpine\n',
+        '.blueprint.json': JSON.stringify({
+          blueprintId, revision: 1, lastApplied: 1, applicationId: 'hub-app', generationId: 'gen-prev',
+          envInputs: [{ path: 'conf/app.env', sha256: 'a'.repeat(64) }],
+        }),
+        ...files,
+      });
+      fs.mkdirSync(path.join(dir, 'conf'), { recursive: true });
+      return { stackName, dir };
+    }
+
+    async function prepare(stackName: string, blueprintId: number) {
+      await SopsIdentityStore.getInstance().importBlueprintTarget({ stackName, identity: IDENTITY, pin: { hubInstanceId: HUB, blueprintId } });
+      return prepareRecoveryComposeOverlay({
+        stackName,
+        nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+        gitopsGenerationId: 'gen-prev',
+        blueprintKeyPin: { hubInstanceId: HUB, blueprintId },
+      });
+    }
+
+    it('refuses a listed path that is a link out of the stack, without reading through it', async () => {
+      const { stackName, dir } = markedStack(31);
+      const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-'));
+      fs.writeFileSync(path.join(outside, 'app.env'), CIPHERTEXT);
+      fs.symlinkSync(path.join(outside, 'app.env'), path.join(dir, 'conf/app.env'));
+
+      await expect(prepare(stackName, 31)).rejects.toThrow(/conf\/app\.env.*no longer a regular file/);
+    });
+
+    it('refuses a listed path that is a FIFO at once, instead of waiting for a writer', async () => {
+      const { stackName, dir } = markedStack(32);
+      execFileSync('mkfifo', [path.join(dir, 'conf/app.env')]);
+
+      await expect(prepare(stackName, 32)).rejects.toThrow(/no longer a regular file/);
+    }, 5_000);
+
+    it('refuses a listed file larger than a rollout delivers', async () => {
+      const { stackName, dir } = markedStack(33);
+      fs.writeFileSync(path.join(dir, 'conf/app.env'), `A=${'x'.repeat(64 * 1024)}\n`);
+
+      await expect(prepare(stackName, 33)).rejects.toThrow(/larger than a rollout delivers/);
+    });
+
+    it('still decrypts a listed file that is a regular file in the stack', async () => {
+      const { stackName, dir } = markedStack(34);
+      fs.writeFileSync(path.join(dir, 'conf/app.env'), CIPHERTEXT);
+
+      const prep = await prepare(stackName, 34);
+      expect(prep && 'overlayDir' in prep).toBe(true);
+      if (prep && 'overlayDir' in prep) await destroyGitOpsOverlay(prep.binding);
+    });
+
+    it('skips a FIFO at the stack-root .env, and treats a FIFO in the marker\'s place as no marker', async () => {
+      const { stackName, dir } = markedStack(35);
+      execFileSync('mkfifo', [path.join(dir, '.env')]);
+      expect(await prepare(stackName, 35)).toBeNull();
+
+      const second = markedStack(36);
+      fs.rmSync(path.join(second.dir, '.blueprint.json'));
+      execFileSync('mkfifo', [path.join(second.dir, '.blueprint.json')]);
+      fs.writeFileSync(path.join(second.dir, '.env'), CIPHERTEXT);
+      expect(await prepare(second.stackName, 36)).toBeNull();
+    }, 5_000);
   });
 });

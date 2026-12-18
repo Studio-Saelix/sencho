@@ -1,5 +1,4 @@
 import path from 'path';
-import { promises as fsPromises } from 'fs';
 import type { ComposeInputEntry, GitProjectManifest } from '../../../types/gitProjectManifest';
 import type { GitOpsApplicationRow } from '../types';
 import { GitOpsDecryptOverlay, newOverlayOperationId, scrubOverlayPaths } from './overlay';
@@ -13,6 +12,8 @@ import { GitOpsStore } from '../store';
 import { NodeRegistry } from '../../NodeRegistry';
 import { DatabaseService } from '../../DatabaseService';
 import { isValidRelativeStackPath } from '../../../utils/validation';
+import { readRegularFile } from '../../../utils/regularFileRead';
+import { ENV_INPUT_FILE_CAP_BYTES } from '../blueprintEnvInputs';
 
 const GIT_OVERLAY_SOURCES = new Set([
   'from_git',
@@ -268,12 +269,10 @@ async function prepareNodeBlueprintRecoveryOverlay(args: {
   blueprintKeyPin: BlueprintTargetPin;
 }): Promise<{ overlayDir: string; binding: OverlayBinding } | { error: string; failureClass: SopsFailureClass } | null> {
   const stackDir = path.resolve(NodeRegistry.getInstance().getComposeDir(args.nodeId), args.stackName);
-  let marker: ReturnType<typeof parseBlueprintMarker> = null;
-  try {
-    marker = parseBlueprintMarker(await fsPromises.readFile(path.join(stackDir, BLUEPRINT_MARKER_FILENAME), 'utf8'));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
+  // Read like the env files below: a FIFO or other special file in the
+  // marker's place is no marker, and never makes the rollback wait.
+  const markerRead = await readRegularFile(path.join(stackDir, BLUEPRINT_MARKER_FILENAME));
+  const marker = markerRead.status === 'ok' ? parseBlueprintMarker(markerRead.bytes.toString('utf8')) : null;
   if (!marker || marker.blueprintId !== args.blueprintKeyPin.blueprintId) return null;
 
   const scoped = SopsIdentityStore.getInstance().blueprintTargetIdentityMap(args.stackName, args.blueprintKeyPin);
@@ -380,23 +379,51 @@ async function restoredEncryptedEnvInputs(args: {
   for (const name of DatabaseService.getInstance().getStackProjectEnvFiles(args.nodeId, args.stackName)) {
     if (name && isValidRelativeStackPath(name) && name !== '') candidates.set(name, 'env');
   }
+  // Paths only a Blueprint marker names. The marker is a file on disk, so a
+  // path it lists is read as a delivered file is written: a regular file in
+  // the stack, not a link out of it, and no larger than a rollout delivers.
+  const markerOnly = new Set<string>();
   for (const name of args.extraPaths ?? []) {
-    if (name && isValidRelativeStackPath(name) && !candidates.has(name)) candidates.set(name, 'env');
+    if (name && isValidRelativeStackPath(name) && !candidates.has(name)) {
+      candidates.set(name, 'env');
+      markerOnly.add(name);
+    }
   }
 
   const inputs: ComposeInputEntry[] = [];
   for (const [rel, role] of candidates) {
     const target = path.resolve(stackDir, rel);
     if (!target.startsWith(stackDir + path.sep)) continue;
-    let content: string;
+    const fromMarker = markerOnly.has(rel);
+    // Every read is non-blocking and proves the file regular through the
+    // descriptor it reads, so a FIFO cannot hold the rollback, and its stack
+    // lease, for ever. A FIFO or other special file is skipped, as the
+    // direct-mutation guard skips it: Compose refuses one as an env file.
+    let read: Awaited<ReturnType<typeof readRegularFile>>;
     try {
-      content = await fsPromises.readFile(target, 'utf8');
+      read = await readRegularFile(target, fromMarker ? { noFollow: true, maxBytes: ENV_INPUT_FILE_CAP_BYTES } : {});
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw new Error(
         `Rollback could not read "${rel}" for stack "${args.stackName}" to verify whether it is encrypted`,
+        { cause: err },
       );
     }
+    if (read.status === 'absent') continue;
+    if (read.status !== 'ok') {
+      // A marker path that is a link (followed nowhere), or larger than any
+      // delivered file, cannot be classified without reading what the marker
+      // has no authority over. The rollback is refused rather than run on a
+      // file whose encryption is unknown.
+      if (fromMarker) {
+        throw new Error(
+          `Rollback could not verify whether "${rel}" in stack "${args.stackName}" is encrypted: ${
+            read.status === 'too_large' ? 'it is larger than a rollout delivers' : 'it is no longer a regular file in the stack'
+          }. Restore the file the rollout delivered, or remove it, then roll back again.`,
+        );
+      }
+      continue;
+    }
+    const content = read.bytes.toString('utf8');
     const classified = classifyInputEncryption(content, role);
     if (classified.encryption !== 'sops-age') continue;
     inputs.push({
