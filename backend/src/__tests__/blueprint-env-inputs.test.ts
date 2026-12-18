@@ -535,4 +535,17 @@ describe('envInputAbsence keeps every look inside the stack', () => {
     expect(await envInputAbsence(base, 'app', ['dangling.env'])).toEqual({ path: 'dangling.env', state: 'not_regular' });
     expect(await envInputAbsence(base, 'missing-stack', ['.env'])).toEqual({ path: '.env', state: 'absent' });
   });
+
+  it('reads a directory replaced by a file, or a link loop on the path, as not a regular file rather than failing', async () => {
+    const { envInputAbsence } = await import('../services/gitops/blueprintEnvInputs');
+    const { base, stack } = await root();
+    await fsPromises.rm(path.join(stack, 'conf'), { recursive: true });
+    await fsPromises.writeFile(path.join(stack, 'conf'), 'not a directory\n');
+    expect(await envInputAbsence(base, 'app', ['conf/app.env'])).toEqual({ path: 'conf/app.env', state: 'not_regular' });
+
+    await fsPromises.rm(path.join(stack, 'conf'));
+    await fsPromises.symlink(path.join(stack, 'loop'), path.join(stack, 'conf'));
+    await fsPromises.symlink(path.join(stack, 'conf'), path.join(stack, 'loop'));
+    expect(await envInputAbsence(base, 'app', ['conf/app.env'])).toEqual({ path: 'conf/app.env', state: 'not_regular' });
+  });
 });

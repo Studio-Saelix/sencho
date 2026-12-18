@@ -510,7 +510,7 @@ export async function envInputAbsence(
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') return { path: rel, state: 'absent' };
-      if (code === 'ENOTDIR') return { path: rel, state: 'not_regular' };
+      if (code === 'ENOTDIR' || code === 'ELOOP') return { path: rel, state: 'not_regular' };
       throw err;
     }
     if (parent !== expectedParent) return { path: rel, state: 'not_regular' };
@@ -518,7 +518,11 @@ export async function envInputAbsence(
       const stat = await fsPromises.lstat(target);
       if (!stat.isFile()) return { path: rel, state: 'not_regular' };
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { path: rel, state: 'absent' };
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return { path: rel, state: 'absent' };
+      // A directory on the path replaced by a file, or a link loop: whatever
+      // is there, it is not the file the rollout wrote.
+      if (code === 'ENOTDIR' || code === 'ELOOP') return { path: rel, state: 'not_regular' };
       throw err;
     }
   }
