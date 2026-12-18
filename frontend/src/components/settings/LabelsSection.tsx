@@ -17,6 +17,7 @@ import { SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
 import { labelMuteAllDraft, type MuteRuleDraft } from '@/lib/muteRules';
 import { useCanMuteNotifications } from '@/hooks/useMuteRuleActions';
+import { rowLabel } from '@/lib/a11yLabels';
 
 interface LabelsSectionProps {
     onLabelsChanged?: () => void;
@@ -530,6 +531,7 @@ function LabelsSectionContent({
                                             variant="ghost"
                                             size="icon"
                                             className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
+                                            aria-label={rowLabel('Mute notifications for label', label.name)}
                                             title="Mute notifications for this label"
                                             onClick={() => onOpenMuteRulesWithPrefill(labelMuteAllDraft(label.id, label.name, nodeState.nodeId))}
                                         >

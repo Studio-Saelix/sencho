@@ -13,6 +13,7 @@ import { FleetTabHeading } from '@/components/fleet/FleetEmptyState';
 import type { MisconfigAcknowledgement } from '@/types/security';
 import { useAuth } from '@/context/AuthContext';
 import { Textarea } from '@/components/ui/textarea';
+import { rowLabel } from '@/lib/a11yLabels';
 
 const RULE_RE = /^[A-Z0-9][A-Z0-9_-]{0,199}$/i;
 const PAGE_SIZE = 8;
@@ -264,6 +265,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
                       size="icon"
                       className="h-8 w-8 text-stat-subtitle hover:text-stat-value"
                       onClick={() => openEdit(row)}
+                      aria-label={rowLabel('Edit acknowledgement for', row.rule_id)}
                       title="Edit acknowledgement"
                     >
                       <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -273,6 +275,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
                       size="icon"
                       className="h-8 w-8 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"
                       onClick={() => setDeleteRow(row)}
+                      aria-label={rowLabel('Remove acknowledgement for', row.rule_id)}
                       title="Remove acknowledgement"
                     >
                       <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />

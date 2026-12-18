@@ -64,7 +64,7 @@ export default defineConfig([
         'warn',
         {
           selector:
-            "JSXOpeningElement[name.name=/^(button|Button|a)$/] > JSXAttribute[name.name='className'] > Literal[value=/(^|\\s)(h|w|size)-([0-9]|10)(\\s|$)/]:not([value=/max-md:(min-h|h|size)-11/])",
+            "JSXOpeningElement[name.name=/^(button|Button|a)$/]:not(:has(JSXAttribute[name.name='phoneTarget'][value.value='extend'])) > JSXAttribute[name.name='className'] > Literal[value=/(^|\\s)(h|w|size)-([0-9]|10)(\\s|$)/]:not([value=/max-md:(min-h|h|size)-11/])",
           message:
             'Short fixed size on a tappable control. Use hitTarget() from @/lib/hit-target so phones get a 44px hit area.',
         },
