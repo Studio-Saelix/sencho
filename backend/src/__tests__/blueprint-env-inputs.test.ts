@@ -207,11 +207,14 @@ describe('readAppliedDeliveryBundle', () => {
       ['app.env/', 'app.env'],
       ['config/app.env//', 'config/app.env'],
       ['./config/../app.env/', 'app.env'],
+      // A space at either end is part of the name, as Compose reads it.
+      [' app.env ', ' app.env '],
+      [' ./config/../app.env ', ' ./app.env '],
     ];
     for (const [spelled, clean] of cleaned) {
       expect(envInputs.normalizeEnvInputPath(spelled), spelled).toBe(clean);
     }
-    for (const none of ['config/../../x.env', '..', '.', './', '/', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml', 'compose.yaml/',
+    for (const none of ['config/../../x.env', '..', '.', './', '/', '', '   ', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml', 'compose.yaml/',
       // Host-owned as written, even though cleaning would leave a plain name.
       '${VAR}/../app.env', '$VAR/../app.env', '~/../app.env']) {
       expect(envInputs.normalizeEnvInputPath(none), none).toBeNull();
@@ -226,6 +229,37 @@ describe('readAppliedDeliveryBundle', () => {
     expect(bundle.problems).toEqual([{ path: '.\\config\\app.env', kind: 'invalid_path' }]);
     const { envInputProblemSentence } = await import('../services/gitops/preflight');
     expect(envInputProblemSentence('invalid_path', '.\\config\\app.env')).toMatch(/backslash, which Compose on Linux reads as part of one file name/);
+  });
+
+  it('reads a space at either end of an env_file path as part of the name, as Compose does', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file:\n      - " app.env "\n      - " ./config/../app.env "\n',
+      'app.env': 'A=1\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    // The repository's app.env is not the file either entry names.
+    expect(bundle.envInputs.map((input) => input.path)).not.toContain('app.env');
+    expect(bundle.problems).toEqual([
+      { path: ' ./app.env ', kind: 'input_missing' },
+      { path: ' app.env ', kind: 'input_missing' },
+    ]);
+    expect(envInputs.bundleProblemReason(bundle.problems)).toMatch(/a space at the start or end/);
+  });
+
+  it('delivers a file whose name has a space at its end when the repository holds that name', async () => {
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file: "app.env "\n',
+      'app.env ': 'A=1\n',
+    });
+
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+    expect(bundle.problems).toEqual([]);
+    expect(bundle.envInputs.map((input) => input.path)).toEqual(['app.env ']);
   });
 
   it('does not count a host path that cleans to a kept file as Compose reading that file', () => {

@@ -3802,6 +3802,18 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     expect(deployStack).not.toHaveBeenCalled();
   });
 
+  it.each([' app.env ', ' ./config/../app.env ', 'app.env '])('refuses a required env_file spelled %j, whose spaces Compose reads as part of the name, saying so', async (spelled) => {
+    const fixture = await seedFromRepo({
+      'compose.yaml': `${COMPOSE}    env_file: ${JSON.stringify(spelled)}\n`,
+      'app.env': 'APP=1\n',
+      'config/keep': '',
+    });
+    const { auth, dispatch, deployStack } = await rollOut(fixture);
+    const refused = auth.ok ? dispatch : auth;
+    expect(refused && 'reason' in refused ? refused.reason : '').toMatch(/a space at the start or end of an env_file path is part of the name/);
+    expect(deployStack).not.toHaveBeenCalled();
+  });
+
   it('(e) refuses a required env_file that is not in the repository, naming it', async () => {
     const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: app.env\n` });
     const { auth, dispatch, deployStack } = await rollOut(fixture);

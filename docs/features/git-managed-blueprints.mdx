@@ -128,7 +128,7 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 
 | A target is refused when | What to do |
 |---|---|
-| A file the compose requires is not in the repository | Commit the file, or mark it `required: false` in the compose |
+| A file the compose requires is not in the repository. A space at the start or end of an `env_file` path is part of the file's name, as Compose reads it | Commit the file, or mark it `required: false` in the compose |
 | A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
 | The node runs a Sencho version that cannot receive environment files | Upgrade the node |
 | The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |

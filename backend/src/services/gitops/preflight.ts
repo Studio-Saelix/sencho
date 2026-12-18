@@ -401,6 +401,9 @@ function defaultNodeName(nodeId: number): string {
 export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large' | 'invalid_path', file: string): string {
   switch (kind) {
     case 'input_missing':
+      if (file !== file.trim()) {
+        return `The generation declares "${file}" but holds no file by that name: a space at the start or end of an env_file path is part of the name, as Compose reads it. Remove the space from the entry, or commit a file by that exact name, then retry.`;
+      }
       return `The generation declares "${file}" but does not hold it, so the rollout cannot deliver it. Commit it to the repository, or mark the env_file entry required: false, then retry.`;
     case 'input_too_large':
       return `"${file}" is larger than a rollout carries (64 KiB per file, 128 KiB in all). Make it smaller in the repository, then retry.`;
