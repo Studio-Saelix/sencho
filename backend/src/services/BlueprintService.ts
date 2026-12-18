@@ -74,6 +74,9 @@ import {
     verifyEnvInputsEcho,
     markerEnvInputsAfterApply,
     writeDeliveredEnvInputs,
+    deliveredEnvInputPaths,
+    firstAbsentEnvInput,
+    EnvInputsAbsentError,
     type DeliveryEnvInput,
     type EnvDelivery,
     type EnvInputsEcho,
@@ -396,6 +399,7 @@ export class BlueprintService {
             return BlueprintService.heldRepair(binding.reason);
         }
         let composeContent = blueprint.compose_content;
+        let requireEnvInputs: string[] = [];
         if (app.target_mode === 'blueprint') {
             const generation = store.getGeneration(binding.acceptedGenerationId);
             if (!generation) {
@@ -403,8 +407,30 @@ export class BlueprintService {
             }
             try {
                 composeContent = await readAppliedComposeContent(app, generation);
+                requireEnvInputs = await deliveredEnvInputPaths(app, generation);
             } catch (err) {
                 return { status: 'failed', error: BlueprintService.formatError(err) };
+            }
+        }
+        // A repair carries no environment files: it re-applies compose and
+        // leaves the delivered files where they are. When the generation
+        // delivers some and one is gone (or the stack directory is, so the
+        // repair would create the stack), going ahead would start the services
+        // on Compose defaults while the target kept its delivery evidence and
+        // read as converged. Holding is the fail-closed choice over carrying the
+        // files: carrying them would make a repair a delivery, with its own
+        // transport, key and evidence checks, for a state only a rollout should
+        // produce. The hold is checked here, before the deploy starts, so it
+        // records a decision rather than a failed attempt; the node checks again
+        // under the stack lease, which closes the window between the two.
+        if (requireEnvInputs.length > 0) {
+            const presence = await this.envInputsPresence(blueprint.name, node, requireEnvInputs);
+            if (presence.kind === 'absent') return BlueprintService.heldRepair('env_inputs_absent');
+            if (presence.kind === 'failed') {
+                return {
+                    status: 'failed',
+                    error: `Could not confirm that the environment files of "${blueprint.name}" are on node "${node.name}", so the repair was not sent: ${presence.error}`,
+                };
             }
         }
         return this.deployAuthorizedMaterialization({
@@ -414,7 +440,50 @@ export class BlueprintService {
             marker: this.buildMarker(blueprint, binding),
             auditPath: `/api/blueprints/${blueprint.id}/enforce-reapply`,
             digestPins,
+            ...(requireEnvInputs.length > 0 ? { requireEnvInputs } : {}),
         });
+    }
+
+    /**
+     * Whether every listed environment file is in the Blueprint's stack on a
+     * node, read before a repair. Presence only: a remote node is asked for a
+     * file's mode, never its content, so a plaintext file does not cross the
+     * hop. A 404 for a file is read as absent, which can only hold a repair.
+     */
+    private async envInputsPresence(
+        blueprintName: string,
+        node: Node,
+        paths: readonly string[],
+    ): Promise<{ kind: 'present' } | { kind: 'absent' } | { kind: 'failed'; error: string }> {
+        if (node.type === 'local') {
+            try {
+                const stackDir = path.resolve(NodeRegistry.getInstance().getComposeDir(node.id), blueprintName);
+                return (await firstAbsentEnvInput(stackDir, paths)) === null ? { kind: 'present' } : { kind: 'absent' };
+            } catch (err) {
+                return { kind: 'failed', error: BlueprintService.formatError(err) };
+            }
+        }
+        const target = NodeRegistry.getInstance().getProxyTarget(node.id);
+        if (!target) return { kind: 'failed', error: `no proxy target is configured for node "${node.name}"` };
+        const base = `${target.apiUrl.replace(/\/$/, '')}/api/stacks/${encodeURIComponent(blueprintName)}/files/permissions`;
+        for (const rel of paths) {
+            try {
+                const res = await axios.get(`${base}?path=${encodeURIComponent(rel)}`, {
+                    ...safeAxiosTransport(target.trustedLoopback),
+                    headers: this.remoteHeaders(target.apiToken),
+                    timeout: REMOTE_HTTP_TIMEOUT_MS,
+                    validateStatus: () => true,
+                });
+                if (res.status === 404) return { kind: 'absent' };
+                if (res.status !== 200) {
+                    const detail = BlueprintService.extractApiError(res.data);
+                    return { kind: 'failed', error: `the node answered HTTP ${res.status}${detail ? `: ${detail}` : ''}` };
+                }
+            } catch (err) {
+                return { kind: 'failed', error: BlueprintService.formatError(err) };
+            }
+        }
+        return { kind: 'present' };
     }
 
     /**
@@ -454,6 +523,12 @@ export class BlueprintService {
         envInputs?: DeliveryEnvInput[];
         /** Hub records to decrypt age-encrypted env files with, for the hub's own target only. */
         hubDecrypt?: HubDecryptBinding;
+        /**
+         * A drift repair only: environment files that must already be in the
+         * stack, checked by the node under its stack lease before anything is
+         * written. The repair is refused when one is absent.
+         */
+        requireEnvInputs?: string[];
     }): Promise<DeployOutcome> {
         const manageLock = !args.lockHeld;
         if (manageLock && !this.acquireLock(args.blueprint.id, args.node.id)) {
@@ -486,6 +561,7 @@ export class BlueprintService {
                         recoveryBinding: args.recoveryBinding,
                         envInputs: args.envInputs ? toParsedEnvInputs(args.envInputs) : undefined,
                         hubDecrypt: args.hubDecrypt,
+                        requireEnvInputs: args.requireEnvInputs,
                     },
                 );
                 if (!outcome.ran) {
@@ -502,6 +578,7 @@ export class BlueprintService {
                     args.captureRecovery === true,
                     args.recoveryBinding,
                     args.envInputs,
+                    args.requireEnvInputs,
                 );
                 if (args.envInputs) envDelivery = envDeliveryFrom(args.envInputs, echo);
             }
@@ -575,6 +652,7 @@ export class BlueprintService {
         captureRecovery = false,
         recoveryBinding?: GitOpsRecoveryCapture,
         envInputs?: DeliveryEnvInput[],
+        requireEnvInputs?: string[],
     ): Promise<EnvInputsEcho | null> {
         const target = NodeRegistry.getInstance().getProxyTarget(node.id);
         if (!target) throw new Error(`Remote node "${node.name}" has no proxy target configured`);
@@ -606,6 +684,9 @@ export class BlueprintService {
                     sha256: input.sha256,
                 })),
             };
+        }
+        if (requireEnvInputs && requireEnvInputs.length > 0) {
+            applyBody.requireEnvInputs = requireEnvInputs;
         }
         if (captureRecovery) {
             applyBody.captureRecovery = true;
@@ -647,6 +728,9 @@ export class BlueprintService {
                     BlueprintService.extractApiError(res.data)
                     || `A stack named "${blueprint.name}" already exists on this node and is not managed by this blueprint.`,
                 );
+            }
+            if (BlueprintService.extractApiCode(res.data) === 'env_inputs_absent') {
+                throw new Error(BlueprintService.extractApiError(res.data) || 'An environment file is not in the stack on the node, so the repair was not applied.');
             }
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
@@ -1724,6 +1808,12 @@ export class BlueprintService {
              * keys must be pinned to. The route sets it only on that hop.
              */
             targetDecrypt?: TargetDecryptBinding;
+            /**
+             * A drift repair only: environment files that must already be in
+             * the stack. Checked under the stack lease before anything is
+             * created or written; the apply is refused when one is absent.
+             */
+            requireEnvInputs?: string[];
         } = {},
     ): Promise<{ ran: true; policyEvidence?: AllowedPolicyEvidence; envInputs?: EnvInputsEcho } | { ran: false; existingAction: StackOpAction }> {
         const expected = parseBlueprintMarker(markerContent);
@@ -1748,6 +1838,14 @@ export class BlueprintService {
                 let createdStack = false;
                 let previousMarker: BlueprintMarker | null = null;
                 let undoEnvInputs: (() => Promise<void>) | null = null;
+                const required = options.requireEnvInputs ?? [];
+                if (required.length > 0) {
+                    const absent = await firstAbsentEnvInput(
+                        path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName),
+                        required,
+                    );
+                    if (absent !== null) throw new EnvInputsAbsentError(absent);
+                }
                 if (await this.stackDirExists(nodeId, stackName)) {
                     const existing = await this.readLocalMarkerFromDisk(nodeId, stackName);
                     if (existing.kind === 'failed') {

@@ -725,3 +725,112 @@ describe('apply-local environment inputs', () => {
     expect(readMarker(blueprint.name).envInputs ?? []).toEqual([]);
   });
 });
+
+describe('a drift repair needs the delivered files already in the stack', () => {
+  function repairBody(blueprint: import('../services/DatabaseService').Blueprint, applicationId: string, requireEnvInputs: unknown) {
+    return {
+      stackName: blueprint.name,
+      composeContent: 'services:\n  web:\n    image: alpine:3.21\n',
+      markerContent: marker(blueprint, applicationId),
+      allowGitManagedContent: true,
+      requireEnvInputs,
+    };
+  }
+
+  async function delivered(): Promise<{ blueprint: import('../services/DatabaseService').Blueprint; applicationId: string; stackDir: string }> {
+    const { blueprint, applicationId } = converted();
+    stubDeploy();
+    await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n'), envFile('conf/app.env', 'B=2\n')]))
+      .expect(200);
+    vi.restoreAllMocks();
+    return { blueprint, applicationId, stackDir: path.join(composeDir(), blueprint.name) };
+  }
+
+  it('refuses, creating nothing, when the stack directory is gone', async () => {
+    const { blueprint, applicationId, stackDir } = await delivered();
+    fs.rmSync(stackDir, { recursive: true });
+    const deploy = stubDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(repairBody(blueprint, applicationId, ['.env', 'conf/app.env']));
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('env_inputs_absent');
+    expect(fs.existsSync(stackDir)).toBe(false);
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it('refuses, changing nothing, when one delivered file was removed', async () => {
+    const { blueprint, applicationId, stackDir } = await delivered();
+    fs.rmSync(path.join(stackDir, 'conf/app.env'));
+    const composeBefore = fs.readFileSync(path.join(stackDir, 'compose.yaml'), 'utf8');
+    const deploy = stubDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(repairBody(blueprint, applicationId, ['.env', 'conf/app.env']));
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('env_inputs_absent');
+    expect(res.body.error).toContain('conf/app.env');
+    expect(fs.readFileSync(path.join(stackDir, 'compose.yaml'), 'utf8')).toBe(composeBefore);
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it('repairs as before when the files are there, and leaves them as they are', async () => {
+    const { blueprint, applicationId, stackDir } = await delivered();
+    const deploy = stubDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(repairBody(blueprint, applicationId, ['.env', 'conf/app.env']));
+
+    expect(res.status).toBe(200);
+    expect(deploy).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(path.join(stackDir, 'conf/app.env'), 'utf8')).toBe('B=2\n');
+    expect(fs.readFileSync(path.join(stackDir, 'compose.yaml'), 'utf8')).toContain('alpine:3.21');
+  });
+
+  it('refuses the field off the machine hop, beside delivered files, or with a path that is not plain', async () => {
+    const { blueprint, applicationId } = await delivered();
+    const fromBrowser = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Cookie', adminCookie)
+      .send(repairBody(blueprint, applicationId, ['.env']));
+    expect(fromBrowser.status).toBe(400);
+    for (const bad of [[], ['../x.env'], ['./.env'], ['compose.yaml'], [7], '.env']) {
+      const res = await request(app)
+        .post('/api/blueprints/apply-local')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send(repairBody(blueprint, applicationId, bad));
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+    }
+    const withDelivery = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n')]), requireEnvInputs: ['.env'] });
+    expect(withDelivery.status).toBe(400);
+  });
+
+  it('answers the hub\'s presence question with a 404 for a missing file or stack, and never the content', async () => {
+    const { blueprint, stackDir } = await delivered();
+    const ask = (stackName: string, rel: string) => request(app)
+      .get(`/api/stacks/${stackName}/files/permissions?path=${encodeURIComponent(rel)}`)
+      .set('Authorization', `Bearer ${machineToken()}`);
+
+    const present = await ask(blueprint.name, 'conf/app.env');
+    expect(present.status).toBe(200);
+    expect(JSON.stringify(present.body)).not.toContain('B=2');
+    fs.rmSync(path.join(stackDir, 'conf/app.env'));
+    expect((await ask(blueprint.name, 'conf/app.env')).status).toBe(404);
+    fs.rmSync(stackDir, { recursive: true });
+    expect((await ask(blueprint.name, '.env')).status).toBe(404);
+  });
+});

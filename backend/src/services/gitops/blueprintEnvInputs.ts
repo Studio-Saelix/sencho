@@ -406,6 +406,53 @@ export class EnvInputsMarkerMismatchError extends Error {
 }
 
 /**
+ * A drift repair the node refuses because an environment file the target's
+ * generation delivers is not in the stack, or the stack directory is gone. A
+ * repair carries no environment files, so going ahead would start the
+ * services on Compose defaults.
+ */
+export class EnvInputsAbsentError extends Error {
+  readonly code = 'env_inputs_absent' as const;
+  constructor(readonly path: string) {
+    super(`"${path}" is not in the stack on this node, so the repair was not applied: it carries no environment files and would start the services without it.`);
+    this.name = 'EnvInputsAbsentError';
+  }
+}
+
+/**
+ * The stack-relative environment files a target's acknowledged generation
+ * delivers, which a drift repair needs present on the node before it may run.
+ * Empty when the generation recorded that it declares none.
+ */
+export async function deliveredEnvInputPaths(app: GitOpsApplicationRow, genRow: GitOpsGenerationRow): Promise<string[]> {
+  if (genRow.env_inputs_digest === NO_ENV_INPUTS) return [];
+  const bundle = await readAppliedDeliveryBundle(app, genRow);
+  return bundle.envInputs.map((input) => input.path);
+}
+
+/**
+ * The first of these files absent from a stack directory on this instance, or
+ * null when every one is there. Presence only: nothing is opened or followed,
+ * so a FIFO or a link does not block the check. A missing stack directory
+ * makes every file absent. Any other failure to look is thrown, never read as
+ * present.
+ */
+export async function firstAbsentEnvInput(stackDir: string, paths: readonly string[]): Promise<string | null> {
+  for (const rel of paths) {
+    const target = path.resolve(stackDir, rel);
+    if (!target.startsWith(stackDir + path.sep)) return rel;
+    try {
+      await fsPromises.lstat(target);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return rel;
+      throw err;
+    }
+  }
+  return null;
+}
+
+/**
  * Refuse encrypted environment files on a node that has no Blueprint decrypt
  * path: Compose would otherwise pass the ciphertext to the containers.
  */

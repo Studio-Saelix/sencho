@@ -43,7 +43,9 @@ import { auditActorUsername } from '../helpers/auditActor';
 import {
     EnvInputEncryptedUnsupportedError,
     EnvInputRestoreTooLargeError,
+    EnvInputsAbsentError,
     EnvInputsMarkerMismatchError,
+    normalizeEnvInputPath,
     parseEnvInputsBody,
     type ParsedEnvInputFile,
 } from '../services/gitops/blueprintEnvInputs';
@@ -568,6 +570,7 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
         captureRecovery?: unknown;
         recoveryBinding?: unknown;
         envInputs?: unknown;
+        requireEnvInputs?: unknown;
         hubInstanceId?: unknown;
     };
     if (typeof body.stackName !== 'string' || !isValidStackName(body.stackName)) {
@@ -648,6 +651,26 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
         }
         envInputs = parsed.files;
     }
+    // A drift repair names the delivered environment files that must already be
+    // in the stack; the apply is refused under the stack lease when one is not.
+    // Only with git-managed content on the machine hop, like envInputs, and
+    // never together with envInputs: an apply that delivers files has nothing
+    // to require.
+    let requireEnvInputs: string[] | undefined;
+    if (body.requireEnvInputs !== undefined) {
+        const list = body.requireEnvInputs;
+        const valid = allowGitManaged
+            && envInputs === undefined
+            && Array.isArray(list)
+            && list.length > 0
+            && list.length <= 64
+            && list.every((entry) => typeof entry === 'string' && normalizeEnvInputPath(entry) === entry);
+        if (!valid) {
+            res.status(400).json({ error: 'requireEnvInputs must be a list of stack-relative environment file paths, sent only with a git-managed repair on the hub-to-node hop' });
+            return;
+        }
+        requireEnvInputs = list as string[];
+    }
     // Encrypted files are decrypted here only with this node's own keys pinned
     // to the hub and Blueprint the hop names. The marker sent with this request
     // names the Blueprint; the hub names itself.
@@ -679,6 +702,7 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
                 recoveryBinding: recoveryBinding ?? undefined,
                 envInputs,
                 targetDecrypt,
+                requireEnvInputs,
             },
         );
         if (!outcome.ran) {
@@ -698,6 +722,10 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
     } catch (error) {
         if (error instanceof EnvInputEncryptedUnsupportedError || error instanceof EnvInputRestoreTooLargeError) {
             res.status(422).json({ error: error.message, code: error.code });
+            return;
+        }
+        if (error instanceof EnvInputsAbsentError) {
+            res.status(409).json({ error: error.message, code: error.code });
             return;
         }
         if (error instanceof EnvInputsMarkerMismatchError) {
