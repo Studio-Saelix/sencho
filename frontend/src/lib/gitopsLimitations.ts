@@ -70,6 +70,8 @@ export const GITOPS_LIMITATION_COPY: Readonly<Record<string, string | undefined>
     'The compose invocation this generation was applied with could not be compared with what is on the node, so the two are not being checked against each other.',
   withdrawal_residue:
     'A node was withdrawn while a recovery on it had failed, so Sencho can no longer say what is still running there. Look at the host directly.',
+  env_file_kept:
+    'An environment file a rollout delivered was edited on a node, or is no longer a regular file in the stack there, so the rollout left it in place. Compose still reads it, so that node runs on values that are not in Git. Delete the file on the node, or put the change in Git; the next rollout then clears this.',
 
   // --- recorded at write time, merged in later ------------------------------
   recovery_unproven:
