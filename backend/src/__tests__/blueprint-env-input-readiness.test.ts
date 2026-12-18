@@ -80,6 +80,8 @@ describe('evaluateEnvInputReadiness', () => {
     );
     expect(result?.secretReadiness).toBe('blocked');
     expect(result?.secretTargets[0].readiness).toBe('capability_unsupported');
+    const body = preflight.buildPreflightEvidence({ secretReadiness: result!.secretReadiness, secretTargets: result!.secretTargets });
+    expect(preflight.preflightBlockReason(body, readiness.nodeNameFromRecords)).toMatch(/cannot take this rollout's environment files: it cannot receive them/);
   });
 
   it('blocks a remote whose capability probe fails', async () => {
@@ -162,6 +164,9 @@ describe('evaluateEnvInputReadiness', () => {
       deps({ probeCapability: async (_node, capability) => (capability === 'blueprint-sops-target-v1' ? 'unsupported' : 'supported') }),
     );
     expect(result?.secretTargets[0].readiness).toBe('capability_unsupported');
+    const body = preflight.buildPreflightEvidence({ secretReadiness: result!.secretReadiness, secretTargets: result!.secretTargets });
+    expect(preflight.preflightBlockReason(body, readiness.nodeNameFromRecords))
+      .toMatch(/cannot receive them, or cannot decrypt an encrypted one with its own key\. Upgrade it, then retry\.$/);
   });
 
   it('blocks a remote that holds no key for an encrypted file, and passes one that does', async () => {

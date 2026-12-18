@@ -122,7 +122,7 @@ The admin and node-admin roles carry all of these. The deployer role carries sta
 
 ## Environment files
 
-A rollout carries the generation's environment files with its compose file: the stack-root `.env` the source syncs, every file a service names with `env_file`, and every environment file the source records. Each target receives the files the generation holds, written owner-only (mode 600), before Compose starts. A stack-root `.env` or an optional `env_file` the repository does not hold is not part of the rollout: nothing requires it, and a file of that name already on the node is left as the node's own. Authorization checks every target first. A target that cannot receive a file is refused before anything changes, with a reason that says what to do and names the file, the node, or both, whichever the cause concerns, so a rollout never starts services on compose defaults. A target counts as deployed only once the node confirms it received every file.
+A rollout carries the generation's environment files with its compose file: the stack-root `.env` the source syncs, every file a service names with `env_file`, and every environment file the source records. Each target receives the files the generation holds, written owner-only (mode 600), before Compose starts. A stack-root `.env` or an optional `env_file` the repository does not hold is not part of the rollout: nothing requires it, and a file of that name already on the node is left as the node's own, unless an earlier rollout delivered it (see [When a delivered file is edited on the node](#when-a-delivered-file-is-edited-on-the-node)). Authorization checks every target first. A target that cannot receive a file is refused before anything changes, with a reason that says what to do and names the file, the node, or both, whichever the cause concerns, so a rollout never starts services on compose defaults. A target counts as deployed only once the node confirms it received every file.
 
 The Blueprint sheet's **Environment files** section shows each node's state and the verbs that fix a refusal.
 
@@ -130,9 +130,9 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 |---|---|
 | A file the compose requires is not in the repository. Whitespace at the start or end of an `env_file` path is part of the file's name, as Compose reads it | Commit the file, or mark it `required: false` in the compose |
 | A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
-| The node runs a Sencho version that cannot receive environment files | Upgrade the node |
+| The node runs a Sencho version that cannot receive environment files, or that cannot decrypt an encrypted one with its own key | Upgrade the node |
 | The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |
-| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), or has the name of a file Sencho writes itself (`compose.yaml`, `.blueprint.json`, `.candidate-complete`) | Replace it with a regular file, renamed if it has one of those names |
+| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), or a required `env_file` has the name of a file Sencho writes itself (`compose.yaml`, `.blueprint.json`, `.candidate-complete`) | Replace it with a regular file, renamed if it has one of those names |
 | A required `env_file` path has a backslash, which Compose on Linux reads as part of one file name, or a NUL character | Write the path with forward slashes and no NUL |
 | A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
 | A file is encrypted and no key opens it on the node that holds the Git source | Add the key in the source's [Repository secrets](/features/git-secrets) |
@@ -146,7 +146,7 @@ Some `env_file` paths are host-owned: the rollout does not deliver them and auth
 - is absolute, such as `/etc/app/app.env`;
 - leads out of the directory that holds the compose file, such as `../shared.env` next to `apps/web/compose.yaml`, even when that file is in the repository.
 
-A required path with a backslash is refused, unless reading its backslashes as slashes leads it out of the compose file's directory: that path is host-owned. Any other path is read the way Compose cleans it, so `./config/../app.env` names `app.env` and `config/./app.env` names `config/app.env`.
+A required path with a backslash is refused, unless reading its backslashes as slashes leads it out of the compose file's directory: that path is host-owned. Any other path is read the way Compose cleans it, so `./config/../app.env` names `app.env` and `config/./app.env` names `config/app.env`. An optional `env_file` with one of the names Sencho writes itself, or with a backslash that keeps it in the compose file's directory, is not delivered and not refused.
 
 The Blueprint preview still lists a required host-owned file among the files that must exist on the target nodes.
 
