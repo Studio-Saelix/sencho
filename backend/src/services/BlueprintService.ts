@@ -65,6 +65,7 @@ import {
 } from './gitops/gitManagedMaterialization';
 import {
     assertEnvInputsDeliverableHere,
+    assertEnvInputsRestorable,
     assertMarkerRecordsEnvInputs,
     ENV_INPUTS_CONTRACT_VERSION,
     envDeliveryFrom,
@@ -1773,6 +1774,11 @@ export class BlueprintService {
                         );
                     }
                     previousMarker = existing.marker;
+                    // Under the lock and before this apply changes anything
+                    // (no recovery point, no compose write, no env write): a
+                    // delivery the apply could not undo is refused here. A new
+                    // stack has no file to keep a copy of.
+                    if (options.envInputs) await assertEnvInputsRestorable(fs, stackName, options.envInputs);
                 } else {
                     await fs.createStack(stackName);
                     createdStack = true;

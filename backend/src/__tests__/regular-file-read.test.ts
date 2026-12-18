@@ -105,9 +105,11 @@ describe('readRegularFile', () => {
 
   it('classifies by type on EPERM and ENODEV the same way as on EACCES', async () => {
     fs.mkdirSync(at('eperm-dir.env'));
+    fs.mkdirSync(at('enodev-dir.env'));
     fs.writeFileSync(at('enodev-file.env'), 'x');
     for (const [name, code, expected] of [
       ['eperm-dir.env', 'EPERM', { status: 'not_regular' }],
+      ['enodev-dir.env', 'ENODEV', { status: 'not_regular' }],
       ['enodev-file.env', 'ENODEV', null],
     ] as const) {
       const open = vi.spyOn(fs.promises, 'open').mockRejectedValue(Object.assign(new Error(code), { code }));
