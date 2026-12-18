@@ -238,12 +238,15 @@ describe('readAppliedDeliveryBundle', () => {
   it('names the true cause of a path the rollout cannot deliver', async () => {
     const { envInputProblemSentence } = await import('../services/gitops/preflight');
     expect(envInputProblemSentence('invalid_path', 'a\0.env')).toMatch(/^"a\\0\.env" holds a NUL character, which no file name can hold/);
-    expect(envInputProblemSentence('invalid_path', 'a\0.env')).not.toMatch(/link|backslash|reserve|keeps/);
+    expect(envInputProblemSentence('invalid_path', 'a\0.env')).not.toMatch(/link|backslash|reserve|writes itself/);
     expect(envInputProblemSentence('invalid_path', 'config\\app.env')).toMatch(/has a backslash/);
     expect(envInputProblemSentence('invalid_path', './')).toMatch(/names the stack directory, not a file/);
-    expect(envInputProblemSentence('invalid_path', 'compose.yaml')).toMatch(/link or a directory in the repository, or a name Sencho keeps/);
-    expect(envInputProblemSentence('input_missing', ' app.env ')).toMatch(/a space at the start or end of an env_file path is part of the name/);
-    expect(envInputProblemSentence('input_missing', 'app.env')).not.toMatch(/space/);
+    expect(envInputProblemSentence('invalid_path', 'compose.yaml')).toMatch(/link or a directory in the repository, or has the name of a file Sencho writes itself \(compose\.yaml, \.blueprint\.json, \.candidate-complete\)/);
+    expect(envInputProblemSentence('invalid_path', '.candidate-complete')).toMatch(/has the name of a file Sencho writes itself/);
+    for (const ws of ['\tapp.env', 'app.env\n', ' app.env ']) {
+      expect(envInputProblemSentence('input_missing', ws), JSON.stringify(ws)).toMatch(/whitespace at the start or end of an env_file path is part of the name/);
+    }
+    expect(envInputProblemSentence('input_missing', 'app.env')).not.toMatch(/whitespace/);
 
     const { app, gen } = appAndGeneration();
     await writeApplied(app, gen, {
@@ -269,7 +272,7 @@ describe('readAppliedDeliveryBundle', () => {
       { path: ' ./app.env ', kind: 'input_missing' },
       { path: ' app.env ', kind: 'input_missing' },
     ]);
-    expect(envInputs.bundleProblemReason(bundle.problems)).toMatch(/a space at the start or end/);
+    expect(envInputs.bundleProblemReason(bundle.problems)).toMatch(/whitespace at the start or end/);
   });
 
   it('delivers a file whose name has a space at its end when the repository holds that name', async () => {

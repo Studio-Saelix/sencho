@@ -111,6 +111,9 @@ export function sha256Hex(value: string | Buffer): string {
  */
 export function normalizeEnvInputPath(raw: string): string | null {
   if (raw.trim() === '' || isHostOwnedEnvFilePath(raw)) return null;
+  // Defensive: a trailing-slash env_file (`app.env/`) does not reach a
+  // rollout today, because the Git sync fails on it first when it copies the
+  // clone. If one ever does, it names the same file as Compose reads it.
   const rel = path.posix.normalize(raw).replace(/\/+$/, '');
   // The stack-path check refuses a backslash, a NUL, an absolute path, and a
   // `.` or `..` segment left after cleaning.

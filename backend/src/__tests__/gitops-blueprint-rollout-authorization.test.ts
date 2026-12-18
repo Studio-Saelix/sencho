@@ -3732,74 +3732,79 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, file), 'utf8')).toBe(content);
   });
 
-  // A trailing slash: Compose cleans the path and reads the file without it,
-  // and discovery manages the file with the slash kept in its recorded path.
-  const TRAILING_SLASH: Array<[string, { repo: Record<string, string>; composePath?: string; applied?: Record<string, string> }, string, string]> = [
-    ['app.env/', { repo: { 'compose.yaml': `${COMPOSE}    env_file: "app.env/"\n`, 'app.env': 'APP=1\n' } }, 'app.env', 'APP=1\n'],
-    ['config/app.env/', { repo: { 'compose.yaml': `${COMPOSE}    env_file: "config/app.env/"\n`, 'config/app.env': 'APP=2\n' } }, 'config/app.env', 'APP=2\n'],
-    ['./config/../app.env/', { repo: { 'compose.yaml': `${COMPOSE}    env_file: "./config/../app.env/"\n`, 'app.env': 'APP=3\n', 'config/keep': '' } }, 'app.env', 'APP=3\n'],
-    ['app.env/ beside a compose file under apps/web/', {
-      repo: { 'apps/web/compose.yaml': `${COMPOSE}    env_file: "app.env/"\n`, 'apps/web/app.env': 'APP=4\n' },
-      composePath: 'apps/web/compose.yaml',
-      applied: { 'compose.yaml': `${COMPOSE}    env_file: "app.env/"\n`, 'app.env': 'APP=4\n' },
-    }, 'app.env', 'APP=4\n'],
-  ];
+  describe('defensive: the normaliser drops a trailing slash, on a hand-written applied directory', () => {
+    // Defensive tests of the path normaliser, not of the end-to-end flow: a
+    // source whose env_file has a trailing slash does not reach a rollout today,
+    // because the Git sync fails on it first when it copies the clone. These
+    // tests write the applied directory by hand and check that the rollout code
+    // would still name the file Compose reads, if such a generation existed.
+    const TRAILING_SLASH: Array<[string, { repo: Record<string, string>; composePath?: string; applied?: Record<string, string> }, string, string]> = [
+      ['app.env/', { repo: { 'compose.yaml': `${COMPOSE}    env_file: "app.env/"\n`, 'app.env': 'APP=1\n' } }, 'app.env', 'APP=1\n'],
+      ['config/app.env/', { repo: { 'compose.yaml': `${COMPOSE}    env_file: "config/app.env/"\n`, 'config/app.env': 'APP=2\n' } }, 'config/app.env', 'APP=2\n'],
+      ['./config/../app.env/', { repo: { 'compose.yaml': `${COMPOSE}    env_file: "./config/../app.env/"\n`, 'app.env': 'APP=3\n', 'config/keep': '' } }, 'app.env', 'APP=3\n'],
+      ['app.env/ beside a compose file under apps/web/', {
+        repo: { 'apps/web/compose.yaml': `${COMPOSE}    env_file: "app.env/"\n`, 'apps/web/app.env': 'APP=4\n' },
+        composePath: 'apps/web/compose.yaml',
+        applied: { 'compose.yaml': `${COMPOSE}    env_file: "app.env/"\n`, 'app.env': 'APP=4\n' },
+      }, 'app.env', 'APP=4\n'],
+    ];
 
-  async function seedTrailing(layout: (typeof TRAILING_SLASH)[number][1]) {
-    return seedFromRepo(layout.repo, { composePath: layout.composePath, applied: layout.applied });
-  }
+    async function seedTrailing(layout: (typeof TRAILING_SLASH)[number][1]) {
+      return seedFromRepo(layout.repo, { composePath: layout.composePath, applied: layout.applied });
+    }
 
-  it.each(TRAILING_SLASH)('rolls out and delivers a repository env_file spelled %s, then repairs requiring it', async (_spelled, layout, file, content) => {
-    const fixture = await seedTrailing(layout);
-    expect(fixture.capability?.inputs.some((input) => input.role === 'env' && input.materializedPath?.endsWith('/'))).toBe(true);
-    const { auth, dispatch } = await rollOut(fixture);
-    expect(auth).toMatchObject({ ok: true });
-    expect(dispatch?.status).toBe('dispatched');
-    const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
-    expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, file), 'utf8')).toBe(content);
+    it.each(TRAILING_SLASH)('cleans a hand-written %s to the file Compose reads, in authorization, delivery and the repair requirement', async (_spelled, layout, file, content) => {
+      const fixture = await seedTrailing(layout);
+      expect(fixture.capability?.inputs.some((input) => input.role === 'env' && input.materializedPath?.endsWith('/'))).toBe(true);
+      const { auth, dispatch } = await rollOut(fixture);
+      expect(auth).toMatchObject({ ok: true });
+      expect(dispatch?.status).toBe('dispatched');
+      const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
+      expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, file), 'utf8')).toBe(content);
 
-    const blueprint = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!;
-    const node = DatabaseService.getInstance().getNode(fixture.nodeId)!;
-    const repair = vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization').mockResolvedValue({ status: 'active' });
-    expect(await BlueprintService.getInstance().reapplyAuthorizedMaterialization(blueprint, node)).toEqual({ status: 'active' });
-    expect(repair.mock.calls[0]?.[0]?.requireEnvInputs).toEqual([file]);
-    // The requirement names the file the rollout wrote: once it is gone, the repair holds.
-    await fsPromises.rm(path.join(fixture.composeDir, stackName, file));
-    expect(await BlueprintService.getInstance().reapplyAuthorizedMaterialization(blueprint, node)).toMatchObject({ status: 'repair_held', holdReason: 'env_inputs_absent' });
-    expect(repair).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(TRAILING_SLASH)('re-authorizes and delivers after the startup pass, for an application acknowledged before delivery with %s', async (_spelled, layout, file, content) => {
-    const fixture = await seedTrailing(layout);
-    authorize(fixture.applicationId);
-    const store = GitOpsStore.getInstance();
-    const app = store.getApplication(fixture.applicationId)!;
-    const binding = store.currentAuthorizationBinding(app)!;
-    store.upsertTarget({
-      ...emptyTarget(fixture.applicationId, fixture.nodeId),
-      intent_revision_id: binding.intentRevisionId,
-      applied_generation_id: binding.acceptedGenerationId,
-      desired_generation_id: binding.acceptedGenerationId,
-      rollout_authorization_ref: app.rollout_authorization_ref,
-      latest_stage: 'blueprint_ack_recorded',
-      applied_env_inputs_digest: null,
+      const blueprint = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!;
+      const node = DatabaseService.getInstance().getNode(fixture.nodeId)!;
+      const repair = vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization').mockResolvedValue({ status: 'active' });
+      expect(await BlueprintService.getInstance().reapplyAuthorizedMaterialization(blueprint, node)).toEqual({ status: 'active' });
+      expect(repair.mock.calls[0]?.[0]?.requireEnvInputs).toEqual([file]);
+      // The requirement names the file the rollout wrote: once it is gone, the repair holds.
+      await fsPromises.rm(path.join(fixture.composeDir, stackName, file));
+      expect(await BlueprintService.getInstance().reapplyAuthorizedMaterialization(blueprint, node)).toMatchObject({ status: 'repair_held', holdReason: 'env_inputs_absent' });
+      expect(repair).toHaveBeenCalledTimes(1);
     });
-    const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
 
-    await withdrawUndeliveredEnvInputAuthorizations();
-    const { auth, dispatch } = await rollOut(fixture);
-    expect(auth).toMatchObject({ ok: true });
-    expect(dispatch?.status).toBe('dispatched');
-    const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
-    expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, file), 'utf8')).toBe(content);
-  });
+    it.each(TRAILING_SLASH)('cleans a hand-written %s to the file Compose reads after the startup pass withdraws an earlier authorization', async (_spelled, layout, file, content) => {
+      const fixture = await seedTrailing(layout);
+      authorize(fixture.applicationId);
+      const store = GitOpsStore.getInstance();
+      const app = store.getApplication(fixture.applicationId)!;
+      const binding = store.currentAuthorizationBinding(app)!;
+      store.upsertTarget({
+        ...emptyTarget(fixture.applicationId, fixture.nodeId),
+        intent_revision_id: binding.intentRevisionId,
+        applied_generation_id: binding.acceptedGenerationId,
+        desired_generation_id: binding.acceptedGenerationId,
+        rollout_authorization_ref: app.rollout_authorization_ref,
+        latest_stage: 'blueprint_ack_recorded',
+        applied_env_inputs_digest: null,
+      });
+      const { withdrawUndeliveredEnvInputAuthorizations } = await import('../services/gitops/handoff');
 
-  it('refuses a trailing-slash env_file that names a directory in the repository, saying so', async () => {
-    const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: "conf/"\n`, 'conf/a.env': 'A=1\n' });
-    const { auth, dispatch, deployStack } = await rollOut(fixture);
-    const refused = auth.ok ? dispatch : auth;
-    expect(refused && 'reason' in refused ? refused.reason : '').toMatch(/"conf" is not a file the rollout can deliver: it is a link or a directory/);
-    expect(deployStack).not.toHaveBeenCalled();
+      await withdrawUndeliveredEnvInputAuthorizations();
+      const { auth, dispatch } = await rollOut(fixture);
+      expect(auth).toMatchObject({ ok: true });
+      expect(dispatch?.status).toBe('dispatched');
+      const stackName = DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name;
+      expect(await fsPromises.readFile(path.join(fixture.composeDir, stackName, file), 'utf8')).toBe(content);
+    });
+
+    it('refuses a hand-written trailing-slash path that names a directory, naming it without the slash', async () => {
+      const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: "conf/"\n`, 'conf/a.env': 'A=1\n' });
+      const { auth, dispatch, deployStack } = await rollOut(fixture);
+      const refused = auth.ok ? dispatch : auth;
+      expect(refused && 'reason' in refused ? refused.reason : '').toMatch(/"conf" is not a file the rollout can deliver: it is a link or a directory/);
+      expect(deployStack).not.toHaveBeenCalled();
+    });
   });
 
   it.each([' app.env ', ' ./config/../app.env ', 'app.env '])('refuses a required env_file spelled %j, whose spaces Compose reads as part of the name, saying so', async (spelled) => {
@@ -3810,7 +3815,7 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     });
     const { auth, dispatch, deployStack } = await rollOut(fixture);
     const refused = auth.ok ? dispatch : auth;
-    expect(refused && 'reason' in refused ? refused.reason : '').toMatch(/a space at the start or end of an env_file path is part of the name/);
+    expect(refused && 'reason' in refused ? refused.reason : '').toMatch(/whitespace at the start or end of an env_file path is part of the name/);
     expect(deployStack).not.toHaveBeenCalled();
   });
 

@@ -398,14 +398,15 @@ function defaultNodeName(nodeId: number): string {
  * A generation-level env-file problem in one sentence with its remedy. The
  * same for every node, so preflight and dispatch say it the same way. A path
  * that cannot be delivered names the cause its spelling shows; one that is
- * spelled plainly is a link, a directory, or a name Sencho keeps.
+ * spelled plainly is a link, a directory, or the name of a file Sencho writes
+ * itself.
  */
 export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large' | 'invalid_path', file: string): string {
   const shown = file.replace(/\0/g, '\\0');
   switch (kind) {
     case 'input_missing':
       if (file !== file.trim()) {
-        return `The generation declares "${shown}" but holds no file by that name: a space at the start or end of an env_file path is part of the name, as Compose reads it. Remove the space from the entry, or commit a file by that exact name, then retry.`;
+        return `The generation declares "${shown}" but holds no file by that name: whitespace at the start or end of an env_file path is part of the name, as Compose reads it. Remove it from the entry, or commit a file by that exact name, then retry.`;
       }
       return `The generation declares "${shown}" but does not hold it, so the rollout cannot deliver it. Commit it to the repository, or mark the env_file entry required: false, then retry.`;
     case 'input_too_large':
@@ -420,7 +421,7 @@ export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large
       if (/^[./]*$/.test(file.trim())) {
         return `"${shown}" names the stack directory, not a file. Point the env_file entry at a file, then retry.`;
       }
-      return `"${shown}" is not a file the rollout can deliver: it is a link or a directory in the repository, or a name Sencho keeps for its own files (compose.yaml, .blueprint.json). Replace it with a regular file, renamed if it has one of those names, then retry.`;
+      return `"${shown}" is not a file the rollout can deliver: it is a link or a directory in the repository, or has the name of a file Sencho writes itself (compose.yaml, .blueprint.json, .candidate-complete). Replace it with a regular file, renamed if it has one of those names, then retry.`;
   }
 }
 
