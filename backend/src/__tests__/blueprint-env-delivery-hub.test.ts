@@ -212,6 +212,15 @@ describe('Blueprint env delivery to a remote node', () => {
     expect(body.envInputs).toBeUndefined();
     vi.restoreAllMocks();
 
+    // The node's lease check refuses because a file went after the hub's check.
+    const raced = await setup({ capabilities: ['blueprint-env-inputs-v1', 'blueprint-repair-env-check-v1'] });
+    raced.postSpy.mockResolvedValue({ status: 409, data: { error: '".env" is not in the stack on this node', code: 'env_inputs_absent' } });
+    const held = await repair(raced.blueprint, raced.node);
+    expect(held.status).toBe('repair_held');
+    expect(held.holdReason).toBe('env_inputs_absent');
+    expect(raced.db.getDeployment(raced.blueprint.id, raced.node.id)?.status).toBe('drifted');
+    vi.restoreAllMocks();
+
     const older = await setup({ capabilities: ['blueprint-env-inputs-v1'] });
     const refused = await repair(older.blueprint, older.node);
     expect(refused.status).toBe('failed');
