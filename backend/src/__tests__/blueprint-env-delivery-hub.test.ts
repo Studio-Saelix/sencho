@@ -226,6 +226,14 @@ describe('Blueprint env delivery to a remote node', () => {
     expect(refused.status).toBe('failed');
     expect(refused.error).toMatch(/cannot check the environment files a repair needs/);
     expect(older.postSpy).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+
+    const unreachable = await setup({ capabilities: null });
+    const unsent = await repair(unreachable.blueprint, unreachable.node);
+    expect(unsent.status).toBe('failed');
+    expect(unsent.error).toMatch(/Could not confirm .* can check the environment files .* Check that node is online/);
+    expect(unsent.error).not.toMatch(/Upgrade/);
+    expect(unreachable.postSpy).not.toHaveBeenCalled();
   });
 
   it('checks the trusted network mark again with nothing awaited before the send', async () => {

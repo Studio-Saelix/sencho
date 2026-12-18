@@ -4351,7 +4351,8 @@ stmt.run('gitops_schema_version', '1');
 
     private migrateNodeSealingKeys(): void {
         try {
-            // The connection enforces this FK (foreign_keys is on); deleteNode also removes children explicitly.
+            // The connection enforces this FK (foreign_keys is on); deleteNode
+            // also removes children explicitly.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS node_sealing_keys (
                     node_id INTEGER PRIMARY KEY,
@@ -4369,7 +4370,8 @@ stmt.run('gitops_schema_version', '1');
     private migrateStackAlertServiceScope(): void {
         this.tryAddColumn('stack_alerts', 'service_name', 'TEXT');
         try {
-            // The connection enforces this FK (foreign_keys is on); deleteStackAlert also removes children explicitly.
+            // The connection enforces this FK (foreign_keys is on);
+            // deleteStackAlert also removes children explicitly.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
                     alert_id INTEGER NOT NULL,
@@ -4756,8 +4758,9 @@ stmt.run('gitops_schema_version', '1');
      * CASCADE. blueprint_deployments is one, created before this runs, so an
      * upgrade from a database that predates the content-origin CHECK loses its
      * deployment rows here (blueprint_key_nodes is created just before and is
-     * still empty on any database old enough to be rebuilt). A rebuild can also reset the AUTOINCREMENT sequence, so an old
-     * Blueprint id could be reused. A later rebuild of this table needs foreign
+     * still empty on any database old enough to be rebuilt). A rebuild can
+     * also reset the AUTOINCREMENT sequence, so an old Blueprint id could be
+     * reused. A later rebuild of this table needs foreign
      * keys off around the swap, as the recovery schema rebuild does, and the
      * sqlite_sequence row carried over.
      */
