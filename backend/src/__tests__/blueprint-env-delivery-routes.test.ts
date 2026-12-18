@@ -8,7 +8,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import request from 'supertest';
 import axios from 'axios';
 import bcrypt from 'bcrypt';
-import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
+import jwt from 'jsonwebtoken';
+import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { captureConsole, leakedFragment, oneCharacterOffKey } from './helpers/ageKeyLeak';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -144,6 +146,44 @@ describe('Blueprint key actions on a node', () => {
     expect(res.status).toBe(403);
     expect(res.body.code).toBe('KEY_IMPORT_TLS_REQUIRED');
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it('answers a mistyped key in its own words, whatever the node said, and never logs it', async () => {
+    const identity = await oneCharacterOffKey();
+    // A node is this same app, reached over the hub's service call.
+    const nodeToken = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const forwardToNode = async (url: string, body: unknown) => {
+      const answer = await request(app).post(new URL(url).pathname).set('Authorization', `Bearer ${nodeToken}`).send(body as object);
+      return { status: answer.status, data: answer.body };
+    };
+    // An older node quotes the parser's message, which holds the whole key.
+    const olderNode = async () => ({ status: 400, data: { error: `Invalid checksum in ${identity}` } });
+    const olderNodeConflict = async () => ({ status: 409, data: { error: `Refused ${identity} here` } });
+    for (const nodeAnswers of [forwardToNode, olderNode, olderNodeConflict]) {
+      const { nodeId, blueprint } = seed();
+      vi.spyOn(axios, 'post').mockImplementation(nodeAnswers as typeof axios.post);
+      const audit = vi.spyOn(DatabaseService.getInstance(), 'insertAuditLog');
+      const consoleOut = captureConsole();
+      try {
+        const res = await request(app)
+          .post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/import`)
+          .set('Cookie', adminCookie)
+          .send({ identity });
+        expect(res.status).toBeGreaterThanOrEqual(400);
+        expect(leakedFragment(JSON.stringify(res.body), identity)).toBeNull();
+        expect(leakedFragment(consoleOut.text(), identity)).toBeNull();
+        expect(leakedFragment(JSON.stringify(audit.mock.calls), identity)).toBeNull();
+        if (nodeAnswers !== olderNodeConflict) {
+          expect(res.status).toBe(400);
+          expect(res.body.code).toBe('invalid_age_identity');
+          expect(res.body.error).toMatch(/not a valid age key/);
+        }
+      } finally {
+        consoleOut.restore();
+        audit.mockRestore();
+        vi.restoreAllMocks();
+      }
+    }
   });
 
   it('removes a key on the node', async () => {

@@ -15,7 +15,23 @@ const CONTROL_CHARS_REGEX = /[\r\n\t\x00-\x1F\x7F]/g;
  */
 export function sanitizeForLog(value: unknown): string {
   const s = typeof value === 'string' ? value : String(value);
-  return s.replace(CONTROL_CHARS_REGEX, '');
+  return redactAgeSecretKeys(s.replace(CONTROL_CHARS_REGEX, ''));
+}
+
+// An age secret key is Bech32: the prefix, the separator `1`, then data from
+// the Bech32 alphabet. Matched without regard to case because Bech32 is, so a
+// key pasted in lower case is caught too; the data stops at the first
+// character outside the alphabet.
+const AGE_SECRET_KEY_REGEX = /AGE-SECRET-KEY-1[0-9A-Z]*/gi;
+
+/**
+ * Replace every age secret key in text. A parser that rejects a key quotes it
+ * in its error, and a key with one character wrong is still the key, since
+ * its checksum can correct it. Both log scrubbers run this, so a message that
+ * reaches a log line through either one cannot carry a key.
+ */
+export function redactAgeSecretKeys(value: string): string {
+  return value.replace(AGE_SECRET_KEY_REGEX, 'AGE-SECRET-KEY-1[redacted]');
 }
 
 /**
@@ -53,7 +69,7 @@ export function redactBridgeSecret(value: unknown): string {
 }
 
 export function redactSensitiveText(value: unknown): string {
-  const s = redactBridgeSecret(typeof value === 'string' ? value : String(value));
+  const s = redactAgeSecretKeys(redactBridgeSecret(typeof value === 'string' ? value : String(value)));
   return s
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/=]+/gi, 'Bearer [redacted]')
     .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic [redacted]')

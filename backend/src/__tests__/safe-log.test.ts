@@ -5,7 +5,9 @@ import {
   redactImageForDisplay,
   redactImageReference,
   redactSensitiveText,
+  sanitizeForLog,
 } from '../utils/safeLog';
+import { leakedFragment, oneCharacterOffKey } from './helpers/ageKeyLeak';
 import { getPilotBridgeSecret } from '../services/pilotBridgeAuth';
 
 describe('redactSensitiveText', () => {
@@ -1168,5 +1170,20 @@ describe('redactBridgeSecret', () => {
 
     expect(redactBridgeSecret(`a ${secret} b`)).toBe('a [redacted] b');
     expect(redactBridgeSecret(lookalike)).toBe(lookalike);
+  });
+});
+
+describe('age secret keys in log text', () => {
+  it('are redacted by both log scrubbers, in either case, whole or mistyped', async () => {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    const mistyped = await oneCharacterOffKey();
+    for (const secret of [key, mistyped, key.toLowerCase()]) {
+      const line = `Invalid checksum in ${secret}: rejected`;
+      for (const scrubbed of [sanitizeForLog(line), redactSensitiveText(line)]) {
+        expect(leakedFragment(scrubbed, secret.toUpperCase())).toBeNull();
+        expect(scrubbed).toBe('Invalid checksum in AGE-SECRET-KEY-1[redacted]: rejected');
+      }
+    }
   });
 });
