@@ -17,6 +17,7 @@ import { NodeRegistry, type ProxyTarget } from '../NodeRegistry';
 import { BlueprintReconciler } from '../BlueprintReconciler';
 import { safeAxiosTransport } from '../../utils/outboundTarget';
 import { redactAgeSecretKeys, sanitizeForLog } from '../../utils/safeLog';
+import { getErrorMessage } from '../../utils/errors';
 import { blueprintKeyImportRefusal } from '../../helpers/blueprintKeyImportGuard';
 import { GitOpsStore } from './store';
 import { decodePreflightEvidenceJson, preflightBlockReason, buildPreflightEvidence, type EnvInputTargetReadiness } from './preflight';
@@ -274,25 +275,69 @@ export async function importBlueprintTargetKey(
   noteKeyNode(blueprint.id, nodeId);
   // Pinned at import like a created key, so no other Blueprint can claim it by
   // decrypting first before this one's first rollout.
-  const res = await axios.post(
-    keyUrl(target, blueprint.name, '/import'),
-    { identity, label, pin: { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id } },
-    nodeRequestOptions(target),
+  const pin = { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id };
+  const res = await axios.post(keyUrl(target, blueprint.name, '/import'), { identity, label, pin }, nodeRequestOptions(target));
+  if (res.status < 200 || res.status >= 300) throw importRefusal(res, identity);
+  const imported = res.data as { id?: unknown; pin?: { hubInstanceId?: unknown; blueprintId?: unknown } | null } | null;
+  if (imported?.pin?.hubInstanceId === pin.hubInstanceId && imported.pin.blueprintId === pin.blueprintId) return res.data;
+  // A node that does not pin on import stores the key unpinned, which any
+  // Blueprint of the same stack name could claim by decrypting first. The
+  // import is undone rather than reported as done.
+  throw await undoUnpinnedImport(target, blueprint.name, imported?.id);
+}
+
+/** The words for a node's refusal of an import. Never the node's own text, which an older node fills with the key. */
+function importRefusal(res: { status: number; data: unknown }, identity: string): BlueprintKeyActionError {
+  const body = (res.data ?? {}) as { error?: unknown; code?: unknown };
+  const nodeText = typeof body.error === 'string' ? body.error : '';
+  const trimmed = identity.trim();
+  const scrubbed = redactAgeSecretKeys(trimmed ? nodeText.split(trimmed).join('[redacted]') : nodeText);
+  if (res.status !== 400) {
+    const relayed = nodeText && !nodeText.includes(trimmed) ? scrubbed : 'The node could not import the key.';
+    return new BlueprintKeyActionError(relayed, res.status === 404 ? 502 : res.status);
+  }
+  console.warn('[BlueprintEnvDelivery] The node refused a key import (HTTP 400): %s', sanitizeForLog(scrubbed));
+  // A node of this version names a bad key by code. One built before the code
+  // existed says so only in a message that quotes the key: that message is
+  // recognized, never relayed.
+  if (body.code === 'invalid_age_identity' || (body.code === undefined && LEGACY_BAD_KEY.test(nodeText))) {
+    return new BlueprintKeyActionError(new InvalidAgeIdentityError().message, 400, 'invalid_age_identity');
+  }
+  if (/pinned at creation/i.test(nodeText)) {
+    return new BlueprintKeyActionError('The node refused to pin the key to this Blueprint, so it was not imported.', 400, 'pin_refused');
+  }
+  if (/^invalid (stack name|path)$/i.test(nodeText)) {
+    return new BlueprintKeyActionError("The node refused this Blueprint's stack name, so the key was not imported.", 400, 'invalid_stack_name');
+  }
+  if (/identity is required/i.test(nodeText)) {
+    return new BlueprintKeyActionError('The node received no key, so nothing was imported.', 400, 'identity_required');
+  }
+  return new BlueprintKeyActionError('The node refused the key import.', 400, 'import_refused');
+}
+
+/** A node's own wording for an unparseable key before it answered with a code. */
+const LEGACY_BAD_KEY = /checksum|age identity|AGE-SECRET-KEY|bech32|invalid (character|string|separator)/i;
+
+/** Remove a key the node stored unpinned, and say what happened. */
+async function undoUnpinnedImport(target: ProxyTarget, stackName: string, id: unknown): Promise<BlueprintKeyActionError> {
+  const reason = 'This node runs a Sencho version that does not pin an imported key';
+  const remedy = 'Upgrade the node, or use Create key on, which pins the key it creates.';
+  if (typeof id === 'string' && id) {
+    try {
+      const removed = await axios.delete(keyUrl(target, stackName, `/${encodeURIComponent(id)}`), nodeRequestOptions(target));
+      if (removed.status >= 200 && removed.status < 300) {
+        return new BlueprintKeyActionError(`${reason}, so the import was undone. ${remedy}`, 409, 'import_pin_unsupported');
+      }
+      console.warn('[BlueprintEnvDelivery] Could not remove an unpinned imported key (HTTP %d)', removed.status);
+    } catch (err) {
+      console.warn('[BlueprintEnvDelivery] Could not remove an unpinned imported key:', sanitizeForLog(getErrorMessage(err, 'unknown')));
+    }
+  }
+  return new BlueprintKeyActionError(
+    `${reason}, and the key it stored could not be removed: it is listed unpinned on the node. Remove it there or pin it with Use for this Blueprint. ${remedy}`,
+    409,
+    'import_pin_unsupported',
   );
-  // A node's refusal of a pasted key is answered in the hub's own words. An
-  // older node quotes the whole key in its message, and a key with one
-  // character wrong is still the key, so that text is never relayed.
-  if (res.status === 400) {
-    throw new BlueprintKeyActionError(new InvalidAgeIdentityError().message, 400, 'invalid_age_identity');
-  }
-  if (res.status < 200 || res.status >= 300) {
-    const message = (res.data as { error?: unknown } | null)?.error;
-    const relayed = typeof message === 'string' && message && !message.includes(identity.trim())
-      ? redactAgeSecretKeys(message)
-      : 'The node could not import the key.';
-    throw new BlueprintKeyActionError(relayed, res.status === 404 ? 502 : res.status);
-  }
-  return res.data;
 }
 
 /** Pin a node key to this hub and Blueprint. The hub names itself; the caller chooses neither. */

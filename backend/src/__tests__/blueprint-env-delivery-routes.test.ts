@@ -209,6 +209,69 @@ describe('Blueprint key actions on a node', () => {
     expect(SopsIdentityStore.getInstance().listBlueprintTarget(blueprint.name).map((key) => key.pin)).toEqual([pin]);
   });
 
+  it('names each kind of node refusal of an import in its own fixed words, never the node\'s text', async () => {
+    const identity = await oneCharacterOffKey();
+    const cases: Array<[unknown, string, RegExp]> = [
+      [{ error: 'That is not a valid age key.', code: 'invalid_age_identity' }, 'invalid_age_identity', /not a valid age key/],
+      [{ error: 'Invalid stack name' }, 'invalid_stack_name', /stack name/],
+      [{ error: 'Invalid path' }, 'invalid_stack_name', /stack name/],
+      [{ error: 'A key is pinned at creation or import only by the hub' }, 'pin_refused', /refused to pin/],
+      [{ error: 'identity is required' }, 'identity_required', /received no key/],
+      [{ error: "the disk is full" }, "import_refused", /refused the key import/],
+    ];
+    for (const [nodeBody, code, words] of cases) {
+      const { nodeId, blueprint } = seed();
+      vi.spyOn(axios, 'post').mockResolvedValue({ status: 400, data: nodeBody });
+      const consoleOut = captureConsole();
+      try {
+        const res = await request(app)
+          .post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/import`)
+          .set('Cookie', adminCookie)
+          .send({ identity });
+        expect(res.status, code).toBe(400);
+        expect(res.body.code, code).toBe(code);
+        expect(res.body.error, code).toMatch(words);
+        expect(leakedFragment(JSON.stringify(res.body), identity)).toBeNull();
+        // The node's own text is logged for the operator, scrubbed of the key.
+        expect(consoleOut.text()).toMatch(/refused a key import/);
+        expect(leakedFragment(consoleOut.text(), identity)).toBeNull();
+      } finally {
+        consoleOut.restore();
+        vi.restoreAllMocks();
+      }
+    }
+  });
+
+  it('undoes an import a node stored unpinned, and says so', async () => {
+    const age = await import('age-encryption');
+    const identity = await age.generateIdentity();
+    const unpinned = { id: 'k-old', recipient: 'age1old', label: null, createdAt: 1, rotatedAt: null, pin: null };
+
+    const { nodeId, blueprint } = seed();
+    vi.spyOn(axios, 'post').mockResolvedValue({ status: 201, data: unpinned });
+    const del = vi.spyOn(axios, 'delete').mockResolvedValue({ status: 204, data: '' });
+    const res = await request(app)
+      .post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/import`)
+      .set('Cookie', adminCookie)
+      .send({ identity });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('import_pin_unsupported');
+    expect(res.body.error).toMatch(/import was undone/);
+    expect(del.mock.calls[0][0]).toBe(`https://remote.example.com:1852/api/stacks/${blueprint.name}/blueprint-target-keys/k-old`);
+    vi.restoreAllMocks();
+
+    const second = seed();
+    vi.spyOn(axios, 'post').mockResolvedValue({ status: 201, data: { ...unpinned, pin: { hubInstanceId: 'another-hub', blueprintId: 1 } } });
+    vi.spyOn(axios, 'delete').mockResolvedValue({ status: 500, data: { error: 'boom' } });
+    const stuck = await request(app)
+      .post(`/api/blueprints/${second.blueprint.id}/target-keys/${second.nodeId}/import`)
+      .set('Cookie', adminCookie)
+      .send({ identity });
+    expect(stuck.status).toBe(409);
+    expect(stuck.body.code).toBe('import_pin_unsupported');
+    expect(stuck.body.error).toMatch(/could not be removed/);
+  });
+
   it('removes a key on the node', async () => {
     const { nodeId, blueprint } = seed();
     const del = vi.spyOn(axios, 'delete').mockResolvedValue({ status: 204, data: '' });
