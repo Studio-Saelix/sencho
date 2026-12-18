@@ -407,6 +407,43 @@ describe('writing delivered environment files', () => {
   });
 });
 
+describe('undo after a failed write', () => {
+  it('puts back every copy it can when one restore fails, and names the one that did not', async () => {
+    const disk = new Map<string, Buffer>([['a.env', Buffer.from('A=orig\n')], ['b.env', Buffer.from('B=orig\n')]]);
+    let restoringB = false;
+    const fakeFs = {
+      readRegularStackFile: async (_stack: string, rel: string) => {
+        const bytes = disk.get(rel);
+        return bytes ? { status: 'ok' as const, bytes, resolvedRel: rel } : { status: 'absent' as const, resolvedRel: rel };
+      },
+      writeStackFile: async (_stack: string, rel: string, content: string | Buffer) => {
+        if (rel === 'c.env') { restoringB = true; throw new Error('disk full'); }
+        if (rel === 'b.env' && restoringB) throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+        disk.set(rel, Buffer.from(content));
+      },
+      removeRegularStackFile: async () => undefined,
+      removeDeliveredStackFile: async () => 'absent' as const,
+    };
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const file = (rel: string, content: string) => ({
+      path: rel, encryption: 'none' as const, content: Buffer.from(content), sha256: sha256(content),
+    });
+
+    await expect(envInputs.writeDeliveredEnvInputs(
+      fakeFs as never,
+      'stack',
+      [file('a.env', 'A=new\n'), file('b.env', 'B=new\n'), file('c.env', 'C=new\n')],
+      null,
+    )).rejects.toThrow('disk full');
+
+    expect(disk.get('a.env')?.toString()).toBe('A=orig\n');
+    const lines = logged.mock.calls.map((call) => call.map(String).join(' '));
+    expect(lines.some((line) => line.includes('Could not put back') && line.includes('b.env') && line.includes('EROFS'))).toBe(true);
+    expect(lines.some((line) => line.includes('B=orig') || line.includes('B=new'))).toBe(false);
+    logged.mockRestore();
+  });
+});
+
 describe('the kept-file message', () => {
   it('says why the file was kept, and what clears the hold', async () => {
     const { keptEnvFileMessage } = await import('../services/gitops/envInputEvidence');

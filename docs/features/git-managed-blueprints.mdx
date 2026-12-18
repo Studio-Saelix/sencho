@@ -244,7 +244,7 @@ Retire is refused while deployments are still active. Withdraw them first, then 
   </Accordion>
 
   <Accordion title="A node refuses a file because the one already there is too large">
-    Before it overwrites a file it delivers, a node keeps a copy so a failed apply can put it back, and it keeps copies only up to 64 KiB. When the file already at that path on the node is larger, the node refuses the apply before writing it and names the file. Move or shrink that file on the node, then retry the rollout.
+    Before it overwrites a file it delivers, a node keeps a copy so a failed apply can put it back, and it keeps copies only up to 64 KiB. When the file already at that path on the node is larger, the node refuses the apply before anything is written and names the file, and the file behind it when the path is a link. Move or shrink that file on the node, then retry the rollout.
   </Accordion>
 
   <Accordion title="Apply now is not offered">

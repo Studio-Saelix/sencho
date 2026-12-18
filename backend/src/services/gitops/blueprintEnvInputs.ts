@@ -368,11 +368,31 @@ export class EnvInputEncryptedUnsupportedError extends Error {
  */
 export class EnvInputRestoreTooLargeError extends Error {
   readonly code = 'env_input_restore_too_large' as const;
-  constructor(rel: string) {
+  /** `resolvedRel` is the stack-relative file `rel` leads to, when a link makes it another one. */
+  constructor(rel: string, resolvedRel?: string) {
+    const via = resolvedRel && resolvedRel !== rel ? ` (a link to "${resolvedRel}")` : '';
     super(
-      `"${rel}" on this node is larger than ${ENV_INPUT_FILE_CAP_BYTES / 1024} KiB, so the rollout cannot keep a copy to put back if the apply fails, and does not overwrite it. Move or shrink the file on the node, then retry.`,
+      `"${rel}"${via} on this node is larger than ${ENV_INPUT_FILE_CAP_BYTES / 1024} KiB, so the rollout cannot keep a copy to put back if the apply fails, and does not overwrite it. Move or shrink the file on the node, then retry.`,
     );
     this.name = 'EnvInputRestoreTooLargeError';
+  }
+}
+
+/**
+ * Refuse, before the apply changes anything, a delivery to a path whose
+ * existing file is too large to keep a copy of. Each path is read the way the
+ * apply's undo copy reads it (a link inside the stack is followed), so the
+ * write phase meets the same answer unless the file grows in between, which
+ * that phase refuses too.
+ */
+export async function assertEnvInputsRestorable(
+  fs: Pick<FileSystemService, 'readRegularStackFile'>,
+  stackName: string,
+  files: readonly ParsedEnvInputFile[],
+): Promise<void> {
+  for (const file of files) {
+    const read = await fs.readRegularStackFile(stackName, file.path, { maxBytes: ENV_INPUT_FILE_CAP_BYTES });
+    if (read.status === 'too_large') throw new EnvInputRestoreTooLargeError(file.path, read.resolvedRel);
   }
 }
 
@@ -439,22 +459,39 @@ export async function writeDeliveredEnvInputs(
   previousMarker: { envInputs?: EnvInputRecord[] } | null,
 ): Promise<{ echo: EnvInputsEcho; undo: () => Promise<void> }> {
   const before = new Map<string, Buffer | null>();
-  // A copy of what is at `rel` before this apply changes it, never read past
-  // the per-file cap: false when the file there is too large to keep.
-  const remember = async (rel: string): Promise<boolean> => {
-    if (before.has(rel)) return true;
-    const read = await fs.readRegularStackFile(stackName, rel, ENV_INPUT_FILE_CAP_BYTES);
-    if (read.status === 'too_large') return false;
+  // A copy of the file a delivery writes (through a link inside the stack,
+  // as the write goes), never read past the per-file cap. A file too large to
+  // keep refuses the delivery; the apply already refused it before changing
+  // anything, so this answer only comes from a file that grew since.
+  const rememberDelivered = async (rel: string): Promise<void> => {
+    if (before.has(rel)) return;
+    const read = await fs.readRegularStackFile(stackName, rel, { maxBytes: ENV_INPUT_FILE_CAP_BYTES });
+    if (read.status === 'too_large') throw new EnvInputRestoreTooLargeError(rel, read.resolvedRel);
     before.set(rel, read.status === 'ok' ? read.bytes : null);
-    return true;
   };
   // Two paths can be one file (a link to another delivered path). Its first
   // snapshot holds the original bytes, a later one what this apply wrote, so
-  // undo replays newest first and the first snapshot is the last write.
+  // undo replays newest first and the first snapshot is the last write. A
+  // restore that fails does not stop the others; every failure is named at
+  // the end, by path only.
   const undo = async (): Promise<void> => {
+    const failed: string[] = [];
     for (const [rel, bytes] of [...before].reverse()) {
-      if (bytes === null) await fs.removeRegularStackFile(stackName, rel);
-      else await fs.writeStackFile(stackName, rel, bytes, { mode: 0o600 });
+      try {
+        if (bytes === null) await fs.removeRegularStackFile(stackName, rel);
+        else await fs.writeStackFile(stackName, rel, bytes, { mode: 0o600 });
+      } catch (err) {
+        failed.push(rel);
+        console.error(
+          '[blueprintEnvInputs] Could not put back "%s" in "%s": %s',
+          sanitizeForLog(rel),
+          sanitizeForLog(stackName),
+          sanitizeForLog((err as NodeJS.ErrnoException).code ?? 'error'),
+        );
+      }
+    }
+    if (failed.length > 0) {
+      throw new Error(`Could not put back ${failed.length === 1 ? 'an environment file' : `${failed.length} environment files`}: ${failed.join(', ')}`);
     }
   };
 
@@ -462,7 +499,7 @@ export async function writeDeliveredEnvInputs(
   const kept: EnvInputsEcho['kept'] = [];
   try {
     for (const file of files) {
-      if (!(await remember(file.path))) throw new EnvInputRestoreTooLargeError(file.path);
+      await rememberDelivered(file.path);
       await fs.writeStackFile(stackName, file.path, file.content, { mode: 0o600 });
     }
     const delivered = new Set(files.map((file) => file.path));
@@ -474,11 +511,19 @@ export async function writeDeliveredEnvInputs(
       }
       let outcome: Awaited<ReturnType<FileSystemService['removeDeliveredStackFile']>>;
       try {
-        // A file grown past the cap cannot be what was delivered (every
+        // The copy is of the path itself, as the removal judges it: a link
+        // there is no longer a regular file and is left alone, and a regular
+        // file grown past the cap cannot be what was delivered (every
         // delivery is within it), so it is kept as edited, unread.
-        outcome = (await remember(prior.path))
-          ? await fs.removeDeliveredStackFile(stackName, prior.path, prior.sha256)
-          : 'modified';
+        const leaf = await fs.readRegularStackFile(stackName, prior.path, { maxBytes: ENV_INPUT_FILE_CAP_BYTES, leaf: true });
+        if (leaf.status === 'not_regular') {
+          outcome = 'not_regular';
+        } else if (leaf.status === 'too_large') {
+          outcome = 'modified';
+        } else {
+          before.set(prior.path, leaf.status === 'ok' ? leaf.bytes : null);
+          outcome = await fs.removeDeliveredStackFile(stackName, prior.path, prior.sha256);
+        }
       } catch (err) {
         const code = (err as { code?: unknown }).code;
         if (code !== 'INVALID_PATH' && code !== 'SYMLINK_ESCAPE') throw err;

@@ -3421,14 +3421,27 @@ export class FileSystemService {
   }
 
   /**
-   * The file `writeStackFile` would write at a stack-relative path, resolved
-   * the same way (a link inside the stack is followed), read through
-   * `readRegularFile` and never past `maxBytes` when one is given. Used to keep
-   * a copy of an environment file to put back after a failed apply.
+   * The file at a stack-relative path, read through `readRegularFile` and
+   * never past `maxBytes` when one is given. By default the path is resolved
+   * the way `writeStackFile` resolves it (a link inside the stack is
+   * followed); with `leaf`, a link at the path is judged as the link, the way
+   * `removeDeliveredStackFile` judges it. `resolvedRel` names the file read,
+   * relative to the stack. Used to keep a copy of an environment file to put
+   * back after a failed apply.
    */
-  async readRegularStackFile(stackName: string, relPath: string, maxBytes?: number): Promise<RegularFileRead> {
-    const safePath = await this.resolveSafeStackPath(stackName, relPath);
-    return readRegularFile(safePath, maxBytes === undefined ? {} : { maxBytes });
+  async readRegularStackFile(
+    stackName: string,
+    relPath: string,
+    opts: { maxBytes?: number; leaf?: boolean } = {},
+  ): Promise<RegularFileRead & { resolvedRel: string }> {
+    const safePath = opts.leaf
+      ? await this.resolveScopedLeafPath(stackName, relPath)
+      : await this.resolveSafeStackPath(stackName, relPath);
+    const read = await readRegularFile(safePath, {
+      ...(opts.maxBytes === undefined ? {} : { maxBytes: opts.maxBytes }),
+      ...(opts.leaf ? { noFollow: true } : {}),
+    });
+    return { ...read, resolvedRel: path.relative(await this.realStackRoot(stackName), safePath) };
   }
 
   /** Remove the regular file `writeStackFile` would write at a stack-relative path, if one is there. */
