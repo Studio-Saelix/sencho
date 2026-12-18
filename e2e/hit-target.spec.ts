@@ -10,7 +10,7 @@
  * The fixture tests prove the check itself: it must fail on a control whose
  * pseudo-element was sized against the wrong box.
  */
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { loginAs, waitForStacksLoaded } from './helpers';
 import { formatViolations, measureHitTargets, MIN_HIT_PX, PHONE_VIEWPORT } from './hitTarget';
 import {
@@ -234,5 +234,71 @@ test.describe('hit-target check (phone screens)', () => {
     await expect.poll(widthOf).toBe(before);
     await toggle.click();
     await expect.poll(widthOf).toBe(before);
+  });
+
+  test('notification route switch, Appearance slider and label swatch have a 44px hit area', async ({ page }) => {
+    await loginAs(page);
+    // What a finger reaches: walk outwards from the centre with elementFromPoint,
+    // so a CSS transform that shrinks the element shows up as a smaller area.
+    const hitSize = (locator: Locator) =>
+      locator.evaluate((el) => {
+        el.scrollIntoView({ block: 'center' });
+        const r = el.getBoundingClientRect();
+        const own = (n: Element | null) => !!n && (n === el || el.contains(n));
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        let x0 = Math.floor(cx);
+        let x1 = x0;
+        while (x0 > 0 && x1 - x0 < 80 && own(document.elementFromPoint(x0 - 1, cy))) x0 -= 1;
+        while (x1 < innerWidth - 1 && x1 - Math.floor(cx) < 80 && own(document.elementFromPoint(x1 + 1, cy))) x1 += 1;
+        let y0 = Math.floor(cy);
+        let y1 = y0;
+        while (y0 > 0 && y1 - y0 < 80 && own(document.elementFromPoint(cx, y0 - 1))) y0 -= 1;
+        while (y1 < innerHeight - 1 && y1 - Math.floor(cy) < 80 && own(document.elementFromPoint(cx, y1 + 1))) y1 += 1;
+        return { width: x1 - x0 + 1, height: y1 - y0 + 1 };
+      });
+
+    const routeId = await page.evaluate(async () => {
+      const res = await fetch('/api/notification-routes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          name: 'hit-target-route', channel_type: 'webhook', channel_url: 'https://example.com/hook',
+          categories: [], levels: [], label_ids: [], priority: 0, enabled: true,
+        }),
+      });
+      return ((await res.json()) as { id: number }).id;
+    });
+    try {
+      await page.getByRole('button', { name: /settings/i }).first().click();
+      const list = page.getByTestId('mobile-settings-list');
+      await list.getByRole('button', { name: /routing/i }).click();
+      const routeSwitch = page.getByRole('switch').first();
+      await expect(routeSwitch).toBeVisible();
+      const sw = await hitSize(routeSwitch);
+      expect(sw.height, `route switch hit area ${sw.width} x ${sw.height}`).toBeGreaterThanOrEqual(MIN_HIT_PX);
+      expect(sw.width).toBeGreaterThanOrEqual(MIN_HIT_PX);
+
+      await page.getByRole('button', { name: /settings/i }).first().click();
+      await list.getByRole('button', { name: /appearance/i }).click();
+      const slider = page.getByRole('slider').first();
+      await expect(slider).toBeVisible();
+      const track = await hitSize(slider.locator('xpath=ancestor::span[contains(@class, "touch-none")][1]'));
+      expect(track.height, `slider hit area ${track.width} x ${track.height}`).toBeGreaterThanOrEqual(MIN_HIT_PX);
+
+      await page.getByRole('button', { name: /settings/i }).first().click();
+      await list.getByRole('button', { name: /labels/i }).click();
+      await page.getByRole('button', { name: /new label/i }).click();
+      const swatch = page.getByRole('button', { name: /^Colour 1 of \d+, / });
+      await expect(swatch).toBeVisible();
+      const dot = await hitSize(swatch);
+      expect(dot.height, `swatch hit area ${dot.width} x ${dot.height}`).toBeGreaterThanOrEqual(MIN_HIT_PX);
+      expect(dot.width).toBeGreaterThanOrEqual(MIN_HIT_PX);
+    } finally {
+      await page.evaluate(async (id) => {
+        await fetch(`/api/notification-routes/${id}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      }, routeId);
+    }
   });
 });

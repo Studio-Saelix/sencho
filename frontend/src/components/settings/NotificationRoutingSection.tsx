@@ -774,7 +774,7 @@ export function NotificationRoutingSection() {
                                 <TogglePill
                                     checked={route.enabled}
                                     onChange={() => handleToggleEnabled(route)}
-                                    className="scale-75"
+                                    className="scale-75 max-md:scale-100"
                                 />
                                 <TooltipProvider>
                                     <Tooltip>

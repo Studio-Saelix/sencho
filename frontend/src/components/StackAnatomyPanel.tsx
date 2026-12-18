@@ -883,7 +883,7 @@ export default function StackAnatomyPanel({
                   href={sharedPortClick.href}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10px] text-stat-subtitle hover:text-foreground"
+                  className={hitTarget('grow', 'inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10px] text-stat-subtitle hover:text-foreground')}
                 >
                   <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
                   {sharedPortClick.hostLabel ? sharedPortClick.portLabel.replace(/^:/, '') : `:${primaryHostPort}`}
@@ -900,7 +900,7 @@ export default function StackAnatomyPanel({
                 href={primaryServiceUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-mono text-[10px] text-stat-subtitle hover:text-foreground"
+                className={hitTarget('grow', 'inline-flex items-center gap-1 font-mono text-[10px] text-stat-subtitle hover:text-foreground')}
               >
                 <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
                 :{primaryHostPort}

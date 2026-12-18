@@ -20,7 +20,7 @@ import { hitTarget } from '@/lib/hit-target';
 
 const linkClassName = hitTarget(
     'grow',
-    'inline-flex items-center font-mono text-[10px] leading-3 uppercase tracking-[0.18em] text-brand hover:text-brand/80 transition-colors',
+    'max-md:inline-flex max-md:items-center font-mono text-[10px] leading-3 uppercase tracking-[0.18em] text-brand hover:text-brand/80 transition-colors',
 );
 
 const mono = 'font-mono text-sm text-stat-value';
