@@ -1502,3 +1502,107 @@ describe('escapes written again, and the remaining one-letter escapes', () => {
     }
   });
 });
+
+describe('a character after a backslash, read both as an escape body and as a key letter', () => {
+  async function freshKey(): Promise<{ key: string; data: string }> {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    return { key, data: key.slice('AGE-SECRET-KEY-1'.length) };
+  }
+  const scrub = (text: string) => [sanitizeForLog(text), redactSensitiveText(text)];
+
+  /** The text as written, and as JSON, util.inspect and JSON twice write it. */
+  async function serialized(text: string): Promise<string[]> {
+    const util = await import('util');
+    return [text, JSON.stringify(text), util.inspect(text), JSON.stringify(JSON.stringify(text))];
+  }
+
+  it('redacts a key whose prefix letter follows a backslash', async () => {
+    const { key, data } = await freshKey();
+    const lower = data.toLowerCase();
+    const inputs = [
+      `open C:\\keys\\age-secret-key-1${lower} failed`,
+      `\\\\\\age-secret-key-1${lower}`,
+      `AGE-SECR\\ET-KEY-1${data}`,
+      `AG\\E-SECRET-KEY-1${data}`,
+      `ag\\e-secret-key-1${lower}`,
+      `AGE-SECRET-KEY-\\\\1${data}`,
+      `AGE-SECRET-KEY-\\1${data}`,
+      `\\AGE-SECRET-KEY-1${data}`,
+      `path\\to\\AGE-SECRET-KEY-1\\${data}`,
+    ];
+    for (const input of inputs) {
+      for (const text of await serialized(input)) {
+        for (const scrubbed of scrub(text)) expect(leakedFragment(scrubbed.toUpperCase(), key), text).toBeNull();
+      }
+    }
+  });
+
+  it('measures the key on both readings, so escapes inside a key found only one way leave no tail', async () => {
+    const { key, data } = await freshKey();
+    const lower = data.toLowerCase();
+    for (const esc of ['\\x0B', '\\u000b', '\\U0000000b', '\\013', '\\\\x0B']) {
+      // The prefix is found only where the letter after each backslash is a
+      // letter; the escapes in the key are found only the other way.
+      const padded = `${lower.slice(0, 10)}${esc}${lower.slice(10, 20)}${esc}${lower.slice(20, 30)}${esc}${lower.slice(30, 40)}${esc}${lower.slice(40, 50)}${esc}${lower.slice(50)}`;
+      for (const text of await serialized(`C:\\keys\\age-secret-key-1${padded}`)) {
+        for (const scrubbed of scrub(text)) expect(leakedFragment(scrubbed.toUpperCase(), key), `${esc}: ${text}`).toBeNull();
+      }
+    }
+  });
+
+  // Every escape body the scrubber reads, behind 1 to 16 backslashes, and the
+  // percent and HTML leaders written again up to 15 times.
+  const BODIES = ['x0B', 'x0b', 'U0000000b', 'u{b}', 'u000b', '013', '0', 'v', 'f', 'b', 'n', 'r', 't', 'a', 'e', 'E', '"', "'", '/'];
+  const MATRIX = [
+    ...BODIES.flatMap((body) => Array.from({ length: 16 }, (_, n) => `${'\\'.repeat(n + 1)}${body}`)),
+    ...Array.from({ length: 16 }, (_, n) => `%${'25'.repeat(n)}0B`),
+    ...['#11;', '#x0B;', 'nbsp;'].flatMap((entity) => Array.from({ length: 16 }, (_, n) => `&${'amp;'.repeat(n)}${entity}`)),
+  ];
+
+  it('redacts a key with each escape form inside the prefix and five times inside the key', async () => {
+    const { key, data } = await freshKey();
+    for (const form of MATRIX) {
+      const inPrefix = `AGE-SECRET-${form}KEY-1${data}`;
+      const inKey = `AGE-SECRET-KEY-1${data.slice(0, 10)}${form}${data.slice(10, 20)}${form}${data.slice(20, 30)}${form}${data.slice(30, 40)}${form}${data.slice(40, 50)}${form}${data.slice(50)}`;
+      for (const [where, text] of [['prefix', inPrefix], ['key', inKey]] as const) {
+        for (const scrubbed of scrub(`x ${text} y`)) {
+          expect(leakedFragment(scrubbed.toUpperCase(), key), `${form} in ${where}`).toBeNull();
+        }
+      }
+    }
+  });
+
+  it('still keeps the text after a key and a long gap', async () => {
+    const { data } = await freshKey();
+    const lower = data.toLowerCase();
+    for (const scrubbed of scrub(`C:\\keys\\age-secret-key-1${lower}${' '.repeat(80)}tail-survives`)) {
+      expect(scrubbed).toMatch(/^C:\\keys\\AGE-SECRET-KEY-1\[redacted\] +tail-survives$/);
+    }
+  });
+
+  it('stays linear on 1 MB and 4 MB of hostile input read both ways, and on 10,000 backslashes', () => {
+    const MB = 1_000_000;
+    const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+    const cases: Array<[string, string, number]> = [];
+    for (const [label, size] of [['1 MB', MB], ['4 MB', 4 * MB]] as const) {
+      const budget = size === MB ? 2_000 : 8_000;
+      cases.push(
+        [`${label} backslashes`, fill('\\', size), budget],
+        [`${label} backslash before each prefix letter`, fill('\\a\\g\\e\\s\\e\\c\\r\\e\\t\\k\\e\\y\\1', size), budget],
+        [`${label} %25 leaders`, `AGE-SECRET-KEY-1${fill('%25', size)}0B`, budget],
+        [`${label} &amp; leaders`, `AGE-SECRET-KEY-1${fill('&amp;', size)}#11;`, budget],
+        [`${label} mixed`, fill('AGE-SECRET-KEY-1\\\\a%250B&amp;amp;#11;C:\\age-secret-key-1', size), budget],
+        [`${label} & then letters, no ;`, fill('&abcdefghijklmnopqrstuvwxyzabcdef', size), budget],
+      );
+    }
+    cases.push(['10,000 backslashes then a prefix', `${'\\'.repeat(10_000)}age-secret-key-1`, 100]);
+    for (const [name, input, budget] of cases) {
+      const started = process.hrtime.bigint();
+      redactSensitiveText(input);
+      sanitizeForLog(input);
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      expect(ms, name).toBeLessThan(budget);
+    }
+  });
+});
