@@ -102,13 +102,15 @@ export function sha256Hex(value: string | Buffer): string {
  * A stack-relative path an environment input may be written to, in its one
  * clean spelling. The path is cleaned the way Compose cleans it (`./`, `//`,
  * `dir/..` and a trailing slash collapse lexically), so `./config/../app.env/`
- * is `app.env`. A path that still leaves the directory after cleaning, an
- * absolute path, a reserved name, and a path with a backslash (which Compose
- * on Linux reads as part of one literal file name) have no clean spelling.
+ * is `app.env`. A host-owned path (`isHostOwnedEnvFilePath`), a reserved
+ * name, and a path with a backslash (which Compose on Linux reads as part of
+ * one literal file name) have no clean spelling. The host-owned check reads
+ * the path as written, before cleaning, since cleaning drops the folder a
+ * variable or `~` points at.
  */
 export function normalizeEnvInputPath(raw: string): string | null {
   const trimmed = raw.trim();
-  if (trimmed === '') return null;
+  if (trimmed === '' || isHostOwnedEnvFilePath(raw)) return null;
   const rel = path.posix.normalize(trimmed).replace(/\/+$/, '');
   // The stack-path check refuses a backslash, an absolute path, and a `.` or
   // `..` segment left after cleaning.

@@ -211,7 +211,9 @@ describe('readAppliedDeliveryBundle', () => {
     for (const [spelled, clean] of cleaned) {
       expect(envInputs.normalizeEnvInputPath(spelled), spelled).toBe(clean);
     }
-    for (const none of ['config/../../x.env', '..', '.', './', '/', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml', 'compose.yaml/']) {
+    for (const none of ['config/../../x.env', '..', '.', './', '/', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml', 'compose.yaml/',
+      // Host-owned as written, even though cleaning would leave a plain name.
+      '${VAR}/../app.env', '$VAR/../app.env', '~/../app.env']) {
       expect(envInputs.normalizeEnvInputPath(none), none).toBeNull();
     }
     expect(envInputs.isHostOwnedEnvFilePath('config/../../x.env')).toBe(true);
@@ -224,6 +226,14 @@ describe('readAppliedDeliveryBundle', () => {
     expect(bundle.problems).toEqual([{ path: '.\\config\\app.env', kind: 'invalid_path' }]);
     const { envInputProblemSentence } = await import('../services/gitops/preflight');
     expect(envInputProblemSentence('invalid_path', '.\\config\\app.env')).toMatch(/backslash, which Compose on Linux reads as part of one file name/);
+  });
+
+  it('does not count a host path that cleans to a kept file as Compose reading that file', () => {
+    for (const hostPath of ['${APP_DIR}/../app.env', '$APP_DIR/../app.env', '~/../app.env']) {
+      const compose = `services:\n  web:\n    image: alpine:3.20\n    env_file: ${JSON.stringify(hostPath)}\n`;
+      expect(envInputs.composeReadsEnvFile(compose, 'app.env'), hostPath).toBe(false);
+    }
+    expect(envInputs.composeReadsEnvFile('services:\n  web:\n    image: alpine:3.20\n    env_file: app.env/\n', 'app.env')).toBe(true);
   });
 
   it('leaves an optional env_file outside the stack directory to the node, without refusing', async () => {

@@ -2615,6 +2615,23 @@ describe('Git-managed preview of what the rollout delivers', () => {
     }
   });
 
+  it('keeps the must-exist warning for a host path that cleans to a delivered file, beside that file', async () => {
+    // Cleaning drops the folder a variable or ~ points at, so these would read
+    // as app.env; Compose reads them from wherever the variable or home is.
+    for (const hostPath of ['${APP_DIR}/../app.env', '~/../app.env', '$APP_DIR/../app.env']) {
+      const fixture = seedAuthorizedReadyApp();
+      await writeAppliedCompose(fixture.applicationId, fixture.generationId,
+        `services:\n  web:\n    image: alpine:3.20\n    env_file:\n      - app.env\n      - ${JSON.stringify(hostPath)}\n`);
+      await writeAppliedFile(fixture.applicationId, fixture.generationId, 'app.env', 'A=1\n');
+      const { buildBlueprintPreview } = await import('../services/blueprintPreviewProjection');
+
+      const messages = ((await buildBlueprintPreview(fixture.blueprintId))?.warnings ?? []).map((item) => item.message);
+
+      expect(messages, hostPath).toContain(`Required env_file "${hostPath}" must exist on target nodes`);
+      expect(messages.some((m) => m.includes('env_file "app.env" must exist')), hostPath).toBe(false);
+    }
+  });
+
   it('drops the env_file warning for a delivered file and names each file the rollout does not deliver, per node', async () => {
     const fixture = seedAuthorizedReadyApp();
     await writeAppliedCompose(fixture.applicationId, fixture.generationId,
