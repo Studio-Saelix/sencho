@@ -898,3 +898,10 @@ describe('a repair never starts a stack without the environment files its genera
     expect(deploySpy.mock.calls[0]?.[0]?.requireEnvInputs).toBeUndefined();
   });
 });
+
+describe('the held repair reason for environment files', () => {
+  it('names a new commit as the way to deliver them again, since authorizing the same one does not resend them', async () => {
+    const { describeRuntimeRepairHold } = await import('../services/gitops/runtimeRepairBinding');
+    expect(describeRuntimeRepairHold('env_inputs_absent')).toMatch(/Restore the files on the node, or push a new commit to the source and roll it out, which delivers them again$/);
+  });
+});
