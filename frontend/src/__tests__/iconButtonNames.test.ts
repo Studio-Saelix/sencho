@@ -104,7 +104,7 @@ function scanText(file: string, text: string): string[] {
 
 describe('icon-only buttons have accessible names', () => {
   it('scans the component sources (a moved glob must not pass vacuously)', () => {
-    expect(Object.keys(SOURCES).length).toBeGreaterThan(100);
+    expect(Object.keys(SOURCES).length).toBeGreaterThan(400);
   });
 
   it('no Button or button holds only an icon without a name', () => {

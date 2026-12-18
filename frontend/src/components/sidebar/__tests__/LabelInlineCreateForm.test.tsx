@@ -55,7 +55,7 @@ describe('LabelInlineCreateForm', () => {
 
     const input = screen.getByPlaceholderText('Label name');
     fireEvent.change(input, { target: { value: '  Prod 01-us  ' } });
-    await user.click(screen.getByRole('button', { name: /colour 2 of 10, blue/i }));
+    await user.click(screen.getByRole('button', { name: /color 2 of 10, blue/i }));
 
     const createBtn = screen.getByRole('button', { name: /^create$/i });
     expect(createBtn).toBeEnabled();

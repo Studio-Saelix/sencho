@@ -236,7 +236,7 @@ test.describe('hit-target check (phone screens)', () => {
     await expect.poll(widthOf).toBe(before);
   });
 
-  test('notification route switch, Appearance slider and label swatch have a 44px hit area', async ({ page }) => {
+  test('notification route and mute rule switches, Appearance slider and label swatch have a 44px hit area', async ({ page }) => {
     await loginAs(page);
     // What a finger reaches: walk outwards from the centre with elementFromPoint,
     // so a CSS transform that shrinks the element shows up as a smaller area.
@@ -270,9 +270,29 @@ test.describe('hit-target check (phone screens)', () => {
       });
       return ((await res.json()) as { id: number }).id;
     });
+    const ruleId = await page.evaluate(async () => {
+      const res = await fetch('/api/notification-suppression-rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          name: 'hit-target-rule', enabled: true, applies_to: 'both', categories: [], levels: [],
+          label_ids: [], schedule: null, expires_at: null,
+        }),
+      });
+      return ((await res.json()) as { id: number }).id;
+    });
     try {
       await page.getByRole('button', { name: /settings/i }).first().click();
       const list = page.getByTestId('mobile-settings-list');
+      await list.getByRole('button', { name: /mute rules/i }).click();
+      const muteSwitch = page.getByRole('switch').first();
+      await expect(muteSwitch).toBeVisible();
+      const ms = await hitSize(muteSwitch);
+      expect(ms.height, `mute rule switch hit area ${ms.width} x ${ms.height}`).toBeGreaterThanOrEqual(MIN_HIT_PX);
+      expect(ms.width).toBeGreaterThanOrEqual(MIN_HIT_PX);
+
+      await page.getByRole('button', { name: /settings/i }).first().click();
       await list.getByRole('button', { name: /routing/i }).click();
       const routeSwitch = page.getByRole('switch').first();
       await expect(routeSwitch).toBeVisible();
@@ -290,7 +310,7 @@ test.describe('hit-target check (phone screens)', () => {
       await page.getByRole('button', { name: /settings/i }).first().click();
       await list.getByRole('button', { name: /labels/i }).click();
       await page.getByRole('button', { name: /new label/i }).click();
-      const swatch = page.getByRole('button', { name: /^Colour 1 of \d+, / });
+      const swatch = page.getByRole('button', { name: /^Color 1 of \d+, / });
       await expect(swatch).toBeVisible();
       const dot = await hitSize(swatch);
       expect(dot.height, `swatch hit area ${dot.width} x ${dot.height}`).toBeGreaterThanOrEqual(MIN_HIT_PX);
@@ -299,6 +319,9 @@ test.describe('hit-target check (phone screens)', () => {
       await page.evaluate(async (id) => {
         await fetch(`/api/notification-routes/${id}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
       }, routeId);
+      await page.evaluate(async (id) => {
+        await fetch(`/api/notification-suppression-rules/${id}`, { method: 'DELETE', credentials: 'include' }).catch(() => {});
+      }, ruleId);
     }
   });
 });

@@ -752,8 +752,8 @@ export function NotificationRoutingSection() {
                         key={route.id}
                         className="rounded-lg border border-card-border border-t-card-border-top bg-card text-card-foreground shadow-card-bevel transition-colors hover:border-t-card-border-hover p-4 space-y-3"
                     >
-                        <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center justify-between max-md:flex-wrap max-md:gap-y-1">
+                            <div className="flex items-center gap-2 min-w-0 max-md:basis-full">
                                 <Route className="w-4 h-4 text-muted-foreground shrink-0" strokeWidth={1.5} />
                                 <span className="font-medium text-sm truncate">{route.name}</span>
                                 <Badge variant="outline" className="text-[10px] shrink-0">
@@ -770,7 +770,7 @@ export function NotificationRoutingSection() {
                                     </Badge>
                                 )}
                             </div>
-                            <div className="flex items-center gap-1 shrink-0">
+                            <div className="flex items-center gap-1 shrink-0 max-md:ml-auto">
                                 <TogglePill
                                     checked={route.enabled}
                                     onChange={() => handleToggleEnabled(route)}
