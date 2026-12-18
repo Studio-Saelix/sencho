@@ -473,8 +473,20 @@ export type EnvInputAbsence = { path: string; state: 'absent' | 'not_regular' };
  * and the node's own check under the stack lease all use this, so the three
  * agree on a dangling link, a directory and a FIFO.
  */
-export async function envInputAbsence(stackDir: string, paths: readonly string[]): Promise<EnvInputAbsence | null> {
+export async function envInputAbsence(
+  baseDir: string,
+  stackName: string,
+  paths: readonly string[],
+): Promise<EnvInputAbsence | null> {
   if (paths.length === 0) return null;
+  // The stack directory must sit inside the compose root, checked here at the
+  // sink rather than trusted from the caller: a name such as `..` or an
+  // absolute path is refused, never looked at.
+  const base = path.resolve(baseDir);
+  const stackDir = path.resolve(base, stackName);
+  if (!stackDir.startsWith(base + path.sep)) {
+    throw Object.assign(new Error('Invalid stack path'), { code: 'INVALID_PATH' });
+  }
   let realStack: string;
   try {
     realStack = await fsPromises.realpath(stackDir);
@@ -483,9 +495,15 @@ export async function envInputAbsence(stackDir: string, paths: readonly string[]
     throw err;
   }
   for (const rel of paths) {
+    // Each file and its directory must resolve inside the real stack
+    // directory before either is looked at; a path that leaves it, or whose
+    // directory is a link that leaves it, is not a file the rollout wrote.
     const expectedParent = path.resolve(realStack, path.dirname(rel));
     const target = path.resolve(realStack, rel);
     if (!target.startsWith(realStack + path.sep)) return { path: rel, state: 'not_regular' };
+    if (expectedParent !== realStack && !expectedParent.startsWith(realStack + path.sep)) {
+      return { path: rel, state: 'not_regular' };
+    }
     let parent: string;
     try {
       parent = await fsPromises.realpath(expectedParent);

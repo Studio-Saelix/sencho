@@ -1229,3 +1229,27 @@ describe('age secret keys broken up in text', () => {
     }
   });
 });
+
+describe('an age secret key split by each separator the redaction allows', () => {
+  it('is redacted whatever the separator, inside the key and inside the prefix', async () => {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    const data = key.slice('AGE-SECRET-KEY-1'.length);
+    const half = Math.floor(data.length / 2);
+    const separators = [' ', '\t', '\r', '\n', '\r\n', '\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF', "'", '"', '`', '-', '_'];
+    for (const sep of separators) {
+      const inKey = `AGE-SECRET-KEY-1${data.slice(0, half)}${sep}${data.slice(half)}`;
+      for (const scrubbed of [sanitizeForLog(`x ${inKey}`), redactSensitiveText(`x ${inKey}`)]) {
+        expect(leakedFragment(scrubbed, key), JSON.stringify(sep)).toBeNull();
+      }
+    }
+    const gaps = [' ', '\t', '\r\n', '\u200B', '\uFEFF'];
+    for (const gap of gaps) {
+      const inPrefix = `AGE${gap}-SECRET-${gap}KEY-${gap}1${data}`;
+      for (const scrubbed of [sanitizeForLog(`x ${inPrefix}`), redactSensitiveText(`x ${inPrefix}`)]) {
+        expect(leakedFragment(scrubbed, key), JSON.stringify(gap)).toBeNull();
+        expect(scrubbed, JSON.stringify(gap)).toContain('AGE-SECRET-KEY-1[redacted]');
+      }
+    }
+  });
+});
