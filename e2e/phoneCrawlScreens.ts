@@ -6,7 +6,7 @@
  * stacks, one webhook, one notification route and one mute rule, all removed by
  * the cleanup function seedCrawlData returns.
  */
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import type { CrawlScreen } from './phoneCrawl';
 
 export const CRAWL_STACKS = ['crawl-web', 'crawl-db', 'crawl-cache'] as const;
@@ -82,13 +82,38 @@ export async function seedCrawlData(page: Page): Promise<() => Promise<void>> {
   };
 }
 
+/** What proves a screen rendered, as a locator: its own content, not the app shell around it. */
+export type Ready = (page: Page) => Locator;
+
+const READY_TIMEOUT_MS = 15_000;
+
+const pathOf = (url: string): string => new URL(url, 'http://crawl.invalid').pathname;
+
+/**
+ * Opens a route and waits for its ready element, then checks the page landed where it
+ * was sent. A navigation the app redirected (a tab or route that does not exist on
+ * phones) or a screen that never rendered throws here, naming the route; the crawl
+ * records that as a failure instead of measuring whatever page is left.
+ */
+export async function openRoute(page: Page, path: string, ready: Ready, expectPath = pathOf(path)): Promise<void> {
+  await page.goto(path);
+  try {
+    await ready(page).first().waitFor({ state: 'visible', timeout: READY_TIMEOUT_MS });
+  } catch {
+    throw new Error(`${path}: the ready element was not visible within ${READY_TIMEOUT_MS / 1000}s (page is at ${pathOf(page.url())})`);
+  }
+  const landed = pathOf(page.url());
+  if (landed !== expectPath) throw new Error(`${path}: landed on ${landed}, expected ${expectPath}`);
+}
+
 const go =
-  (path: string) =>
-  async (page: Page): Promise<void> => {
-    await page.goto(path);
-    await page.waitForLoadState('networkidle').catch(() => undefined);
-    await page.waitForTimeout(500);
-  };
+  (path: string, ready: Ready, expectPath?: string) =>
+  (page: Page): Promise<void> =>
+    openRoute(page, path, ready, expectPath);
+
+const byTestId = (id: string): Ready => (page) => page.getByTestId(id);
+const byText = (text: RegExp): Ready => (page) => page.getByText(text);
+const byTab = (name: string): Ready => (page) => page.getByRole('tab', { name, exact: true, selected: true });
 
 const NODE = '/nodes/local';
 
@@ -98,10 +123,10 @@ const SETTINGS_SECTIONS = [
   'notification-routing', 'notification-suppression', 'image-updates', 'webhooks', 'labels', 'data-retention',
   'developer', 'recovery', 'support', 'about',
 ] as const;
-const SECURITY_TABS = ['overview', 'images', 'compose', 'secrets', 'policies', 'suppressions', 'history', 'scanner'] as const;
-const FLEET_TABS = [
-  'overview', 'snapshots', 'readiness', 'dependencies', 'container-labels', 'deployments', 'routing',
-  'federation', 'actions', 'secrets',
+// The tab as the selected tab shows it on a phone.
+const SECURITY_TABS = [
+  ['overview', 'Overview'], ['images', 'Images'], ['compose', 'Compose risks'], ['secrets', 'Secrets'],
+  ['policies', 'Policies'], ['suppressions', 'Suppressions'], ['history', 'History'], ['scanner', 'Scanner setup'],
 ] as const;
 
 /** A fixed subset that is quick and deterministic enough for CI. */
@@ -113,26 +138,32 @@ export const CI_SCREEN_IDS = [
 export function crawlScreens(): CrawlScreen[] {
   const stack = CRAWL_STACKS[0];
   const screens: CrawlScreen[] = [
-    { id: 'home', open: go(`${NODE}/dashboard`) },
-    { id: 'stacks-list', open: go(`${NODE}/stacks`) },
-    ...FLEET_TABS.map((t) => ({ id: `fleet-${t}`, open: go(`${NODE}/fleet/${t}`) })),
-    { id: 'gitops', open: go(`${NODE}/gitops`) },
-    { id: 'resources', open: go(`${NODE}/resources`) },
-    { id: 'networking', open: go(`${NODE}/networking`) },
-    ...SECURITY_TABS.map((t) => ({ id: `security-${t}`, open: go(`${NODE}/security/${t}`) })),
-    { id: 'app-store', open: go(`${NODE}/templates`) },
-    { id: 'logs', open: go(`${NODE}/logs`) },
-    { id: 'updates', open: go(`${NODE}/updates`) },
-    { id: 'schedules', open: go(`${NODE}/schedules`) },
-    { id: 'console', open: go(`${NODE}/host-console`), explore: false },
-    { id: 'audit', open: go(`${NODE}/audit`) },
-    { id: 'settings-list', open: go(`${NODE}/settings`) },
-    ...SETTINGS_SECTIONS.map((s) => ({ id: `settings-${s}`, open: go(`${NODE}/settings/${s}`) })),
-    { id: 'stack-detail', open: go(`${NODE}/stacks/${stack}`) },
+    { id: 'home', open: go(`${NODE}/dashboard`, byText(/\d+ stacks? · \d+ up/i)) },
+    { id: 'stacks-list', open: go(`${NODE}/stacks`, byTestId('stack-row')) },
+    // The phone Fleet is one overview: a deep link to a Fleet tab lands on it, so there is
+    // one screen here, not one per desktop tab.
+    { id: 'fleet', open: go(`${NODE}/fleet`, byText(/fleet · overview/i)) },
+    { id: 'gitops', open: go(`${NODE}/gitops`, byText(/gitops · portfolio/i)) },
+    { id: 'resources', open: go(`${NODE}/resources`, (page) => page.getByRole('tab', { name: /^images/i })) },
+    { id: 'networking', open: go(`${NODE}/networking`, (page) => page.getByRole('tab', { name: 'Topology', exact: true })) },
+    ...SECURITY_TABS.map(([t, label]) => ({
+      id: `security-${t}`,
+      open: go(`${NODE}/security${t === 'overview' ? '' : `/${t}`}`, byTab(label)),
+    })),
+    { id: 'app-store', open: go(`${NODE}/templates`, byText(/app store/i)) },
+    { id: 'logs', open: go(`${NODE}/logs`, byText(/logs · local/i)) },
+    { id: 'updates', open: go(`${NODE}/updates`, byText(/fleet · updates/i)) },
+    { id: 'schedules', open: go(`${NODE}/schedules`, byText(/schedules · \d+ active/i)) },
+    { id: 'console', open: go(`${NODE}/host-console`, byText(/host console · local/i)), explore: false },
+    { id: 'audit', open: go(`${NODE}/audit`, (page) => page.getByRole('tab', { name: 'Stream', exact: true })) },
+    { id: 'settings-list', open: go(`${NODE}/settings`, byTestId('mobile-settings-list')) },
+    ...SETTINGS_SECTIONS.map((s) => ({ id: `settings-${s}`, open: go(`${NODE}/settings/${s}`, byTestId('mobile-settings-section')) })),
+    { id: 'stack-detail', open: go(`${NODE}/stacks/${stack}`, byTestId('stack-deploy-button')) },
     { id: 'stack-compose', open: composeSegment(stack) },
-    { id: 'stack-compose-editor', open: go(`${NODE}/stacks/${stack}/compose`) },
-    { id: 'stack-env-editor', open: go(`${NODE}/stacks/${stack}/env`) },
-    { id: 'stack-files', open: go(`${NODE}/stacks/${stack}/files`) },
+    { id: 'stack-compose-editor', open: go(`${NODE}/stacks/${stack}/compose`, byTestId('mobile-compose-editor')) },
+    { id: 'stack-env-editor', open: go(`${NODE}/stacks/${stack}/env`, byTestId('mobile-compose-editor')) },
+    // The stack Files browser is desktop only: on a phone /files falls back to the editor
+    // or the list, so there is no phone screen to crawl for it.
     { id: 'toast', open: openToast, explore: false },
   ];
   return screens;
@@ -140,16 +171,24 @@ export function crawlScreens(): CrawlScreen[] {
 
 function composeSegment(stack: string) {
   return async (page: Page): Promise<void> => {
-    await go(`${NODE}/stacks/${stack}`)(page);
+    await go(`${NODE}/stacks/${stack}`, byTestId('stack-deploy-button'))(page);
     const seg = page.getByRole('tab', { name: /^compose$/i }).or(page.getByRole('button', { name: /^compose$/i }));
-    await seg.first().click({ timeout: 4000 }).catch(() => undefined);
-    await page.waitForTimeout(400);
+    try {
+      await seg.first().click({ timeout: 4000 });
+      await page.getByTestId('doctor-tab').waitFor({ state: 'visible', timeout: READY_TIMEOUT_MS });
+    } catch {
+      throw new Error('opening the Compose segment: its sub-tabs did not appear');
+    }
   };
 }
 
 /** Copying a webhook URL raises a toast, which carries the dismiss control. */
 async function openToast(page: Page): Promise<void> {
-  await go(`${NODE}/settings/webhooks`)(page);
-  await page.getByRole('button', { name: /copy url/i }).first().click({ timeout: 4000 }).catch(() => undefined);
-  await page.waitForTimeout(500);
+  await go(`${NODE}/settings/webhooks`, byTestId('mobile-settings-section'))(page);
+  try {
+    await page.getByRole('button', { name: /copy url/i }).first().click({ timeout: 4000 });
+    await page.getByRole('button', { name: 'Dismiss notification' }).first().waitFor({ state: 'visible', timeout: 5000 });
+  } catch {
+    throw new Error('copying a webhook URL did not raise a toast with a Dismiss control');
+  }
 }
