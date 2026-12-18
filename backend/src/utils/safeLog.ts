@@ -18,11 +18,27 @@ export function sanitizeForLog(value: unknown): string {
   return redactAgeSecretKeys(s.replace(CONTROL_CHARS_REGEX, ''));
 }
 
-// An age secret key is Bech32: the prefix, the separator `1`, then data from
-// the Bech32 alphabet. Matched without regard to case because Bech32 is, so a
-// key pasted in lower case is caught too; the data stops at the first
-// character outside the alphabet.
-const AGE_SECRET_KEY_REGEX = /AGE-SECRET-KEY-1[0-9A-Z]*/gi;
+// Invisible characters a key can be split by when it is pasted or wrapped:
+// whitespace (CR and LF included) and the zero-width ones.
+const KEY_GAP = '[\\s\\u200B-\\u200D\\u2060\\uFEFF]{0,4}';
+/** A literal spelled so that up to four gap characters may sit between any two of its characters. */
+function spelledWithGaps(literal: string): string {
+  return literal.split('').map((ch) => ch.replace(/[-]/g, '\\-')).join(KEY_GAP);
+}
+// An age secret key is Bech32: `AGE-SECRET-KEY-1` (or the post-quantum
+// `AGE-SECRET-KEY-PQ-1`), then data from the Bech32 alphabet. Matched without
+// regard to case because Bech32 is, with gaps tolerated inside the prefix, and
+// the data run is followed through up to four separators at a time (gaps,
+// quotes, hyphens, underscores), so a key broken by a space, a line break, a
+// zero-width character or a quote is still caught. The run is bounded and its
+// separators and characters are disjoint classes, so the match is linear in
+// the input. It can take words that follow a key with it; an over-redacted
+// line costs a word, an under-redacted one leaks a key.
+const AGE_SECRET_KEY_REGEX = new RegExp(
+  `${spelledWithGaps('AGE-SECRET-KEY-')}${KEY_GAP}(?:(${spelledWithGaps('PQ-')})${KEY_GAP})?1`
+    + `(?:[\\s\\u200B-\\u200D\\u2060\\uFEFF'"\`_\\-]{0,4}[0-9A-Z]){0,240}`,
+  'gi',
+);
 
 /**
  * Replace every age secret key in text. A parser that rejects a key quotes it
@@ -31,7 +47,8 @@ const AGE_SECRET_KEY_REGEX = /AGE-SECRET-KEY-1[0-9A-Z]*/gi;
  * reaches a log line through either one cannot carry a key.
  */
 export function redactAgeSecretKeys(value: string): string {
-  return value.replace(AGE_SECRET_KEY_REGEX, 'AGE-SECRET-KEY-1[redacted]');
+  return value.replace(AGE_SECRET_KEY_REGEX, (_match, pq: string | undefined) =>
+    (pq ? 'AGE-SECRET-KEY-PQ-1[redacted]' : 'AGE-SECRET-KEY-1[redacted]'));
 }
 
 /**

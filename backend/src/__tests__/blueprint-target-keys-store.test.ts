@@ -167,3 +167,20 @@ describe('the hub\'s record of nodes holding a Blueprint\'s keys', () => {
     expect(left.n).toBe(0);
   });
 });
+
+describe('a pasted key that does not parse', () => {
+  it('logs one fixed line naming only the error class, never the key', async () => {
+    const { oneCharacterOffKey, captureConsole, leakedFragment } = await import('./helpers/ageKeyLeak');
+    const { InvalidAgeIdentityError } = await import('../services/gitops/sops/identityStore');
+    const identity = await oneCharacterOffKey();
+    const consoleOut = captureConsole();
+    try {
+      await expect(store.importBlueprintTarget({ stackName: stack(), identity })).rejects.toBeInstanceOf(InvalidAgeIdentityError);
+      // The capture joins the format string and its one argument, the class name.
+      expect(consoleOut.text()).toMatch(/^\[SopsIdentityStore\] A pasted age key did not parse \(%s\) \w+$/m);
+      expect(leakedFragment(consoleOut.text(), identity)).toBeNull();
+    } finally {
+      consoleOut.restore();
+    }
+  });
+});
