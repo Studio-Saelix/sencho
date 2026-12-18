@@ -8,7 +8,7 @@
 import fs from 'fs';
 import { execFileSync } from 'child_process';
 import path from 'path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import type { GitOpsApplicationRow, GitOpsGenerationRow } from '../services/gitops/types';
@@ -322,7 +322,15 @@ describe('node-side Blueprint SOPS recovery', () => {
       fs.rmSync(path.join(second.dir, '.blueprint.json'));
       execFileSync('mkfifo', [path.join(second.dir, '.blueprint.json')]);
       fs.writeFileSync(path.join(second.dir, '.env'), CIPHERTEXT);
-      expect(await prepare(second.stackName, 36)).toBeNull();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        expect(await prepare(second.stackName, 36)).toBeNull();
+        expect(warn.mock.calls.map((call) => String(call[0]))).toContain(
+          '[GitOps] Rollback found the Blueprint marker of a stack is not a regular file; it is treated as no marker',
+        );
+      } finally {
+        warn.mockRestore();
+      }
     }, 5_000);
   });
   describe('reads every env file a record lists the same strict way, the stack-root .env included', () => {

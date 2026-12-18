@@ -96,6 +96,9 @@ export const CAPABILITIES = [
   // A node that holds its own keys for a Blueprint stack, answers the key
   // readiness probe, and decrypts a rollout's SOPS .env with them.
   'blueprint-sops-target-v1',
+  // A node that answers a drift repair's environment file presence check and
+  // refuses, under its stack lease, a repair whose delivered files are gone.
+  'blueprint-repair-env-check-v1',
   'health-gate-observation-v1',
   'candidate-image-gate-v1',
   // Advertised only by a build whose recovery engine can create and restore
@@ -344,6 +347,14 @@ export const BLUEPRINT_ENV_INPUTS_V1_CAPABILITY =
  */
 export const BLUEPRINT_SOPS_TARGET_V1_CAPABILITY =
   'blueprint-sops-target-v1' as const satisfies Capability;
+
+/**
+ * Leaves that answer `/api/blueprints/env-inputs-presence` and honor
+ * `requireEnvInputs` on `apply-local`, refusing a repair under the stack lease
+ * when a delivered environment file is missing.
+ */
+export const BLUEPRINT_REPAIR_ENV_CHECK_V1_CAPABILITY =
+  'blueprint-repair-env-check-v1' as const satisfies Capability;
 
 /** Sealed long-lived secret delivery to one node (`/api/sealed-secrets/*`). */
 export const SEALED_SECRET_DELIVERY_V1_CAPABILITY =

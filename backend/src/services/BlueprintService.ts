@@ -33,6 +33,7 @@ import {
     BLUEPRINT_DIGEST_PINS_V1_CAPABILITY,
     BLUEPRINT_ENV_INPUTS_V1_CAPABILITY,
     BLUEPRINT_SOPS_TARGET_V1_CAPABILITY,
+    BLUEPRINT_REPAIR_ENV_CHECK_V1_CAPABILITY,
 } from './CapabilityRegistry';
 import { hubInstanceIdForBlueprintKeys } from './gitops/hubIdentity';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
@@ -75,7 +76,8 @@ import {
     markerEnvInputsAfterApply,
     writeDeliveredEnvInputs,
     deliveredEnvInputPaths,
-    firstAbsentEnvInput,
+    envInputAbsence,
+    parseEnvInputAbsenceAnswer,
     EnvInputsAbsentError,
     type DeliveryEnvInput,
     type EnvDelivery,
@@ -426,6 +428,7 @@ export class BlueprintService {
         if (requireEnvInputs.length > 0) {
             const presence = await this.envInputsPresence(blueprint.name, node, requireEnvInputs);
             if (presence.kind === 'absent') return BlueprintService.heldRepair('env_inputs_absent');
+            if (presence.kind === 'unverifiable') return BlueprintService.heldRepair('env_inputs_unverifiable');
             if (presence.kind === 'failed') {
                 return {
                     status: 'failed',
@@ -445,45 +448,52 @@ export class BlueprintService {
     }
 
     /**
-     * Whether every listed environment file is in the Blueprint's stack on a
-     * node, read before a repair. Presence only: a remote node is asked for a
-     * file's mode, never its content, so a plaintext file does not cross the
-     * hop. A 404 for a file is read as absent, which can only hold a repair.
+     * Whether every listed environment file is a regular file in the
+     * Blueprint's stack on a node, read before a repair. A remote node answers
+     * with the same check it runs under its stack lease, and names files only:
+     * no content crosses the hop. A node that cannot answer that question, or
+     * enforce it under the lease, is `unverifiable`, which holds the repair. A
+     * node that should answer and does not is `failed`: a 404 or any other
+     * answer that is not the check's own is never read as a missing file.
      */
     private async envInputsPresence(
         blueprintName: string,
         node: Node,
         paths: readonly string[],
-    ): Promise<{ kind: 'present' } | { kind: 'absent' } | { kind: 'failed'; error: string }> {
+    ): Promise<{ kind: 'present' } | { kind: 'absent' } | { kind: 'unverifiable' } | { kind: 'failed'; error: string }> {
         if (node.type === 'local') {
             try {
                 const stackDir = path.resolve(NodeRegistry.getInstance().getComposeDir(node.id), blueprintName);
-                return (await firstAbsentEnvInput(stackDir, paths)) === null ? { kind: 'present' } : { kind: 'absent' };
+                return (await envInputAbsence(stackDir, paths)) === null ? { kind: 'present' } : { kind: 'absent' };
             } catch (err) {
                 return { kind: 'failed', error: BlueprintService.formatError(err) };
             }
         }
+        const probe = await probeRemoteCapability(node.id, BLUEPRINT_REPAIR_ENV_CHECK_V1_CAPABILITY);
+        if (probe.kind === 'unsupported') return { kind: 'unverifiable' };
+        if (probe.kind !== 'supported') return { kind: 'failed', error: `its version could not be checked (${probe.detail})` };
         const target = NodeRegistry.getInstance().getProxyTarget(node.id);
         if (!target) return { kind: 'failed', error: `no proxy target is configured for node "${node.name}"` };
-        const base = `${target.apiUrl.replace(/\/$/, '')}/api/stacks/${encodeURIComponent(blueprintName)}/files/permissions`;
-        for (const rel of paths) {
-            try {
-                const res = await axios.get(`${base}?path=${encodeURIComponent(rel)}`, {
+        try {
+            const res = await axios.post(
+                `${target.apiUrl.replace(/\/$/, '')}/api/blueprints/env-inputs-presence`,
+                { stackName: blueprintName, paths },
+                {
                     ...safeAxiosTransport(target.trustedLoopback),
                     headers: this.remoteHeaders(target.apiToken),
                     timeout: REMOTE_HTTP_TIMEOUT_MS,
                     validateStatus: () => true,
-                });
-                if (res.status === 404) return { kind: 'absent' };
-                if (res.status !== 200) {
-                    const detail = BlueprintService.extractApiError(res.data);
-                    return { kind: 'failed', error: `the node answered HTTP ${res.status}${detail ? `: ${detail}` : ''}` };
-                }
-            } catch (err) {
-                return { kind: 'failed', error: BlueprintService.formatError(err) };
+                },
+            );
+            const answer = res.status === 200 ? parseEnvInputAbsenceAnswer(res.data) : null;
+            if (!answer) {
+                const detail = BlueprintService.extractApiError(res.data);
+                return { kind: 'failed', error: `the node answered HTTP ${res.status}${detail ? `: ${detail}` : ''}` };
             }
+            return answer.missing === null ? { kind: 'present' } : { kind: 'absent' };
+        } catch (err) {
+            return { kind: 'failed', error: BlueprintService.formatError(err) };
         }
-        return { kind: 'present' };
     }
 
     /**
@@ -686,6 +696,14 @@ export class BlueprintService {
             };
         }
         if (requireEnvInputs && requireEnvInputs.length > 0) {
+            // A node that does not know the field ignores it, and the recheck
+            // under its stack lease would silently not happen.
+            const recheck = await probeRemoteCapability(node.id, BLUEPRINT_REPAIR_ENV_CHECK_V1_CAPABILITY);
+            if (recheck.kind !== 'supported') {
+                throw new BlueprintRemoteUpgradeRequiredError(
+                    `Remote node "${node.name}" cannot check the environment files a repair needs, so the repair was not sent. Upgrade that Sencho instance, then retry.`,
+                );
+            }
             applyBody.requireEnvInputs = requireEnvInputs;
         }
         if (captureRecovery) {
@@ -1842,15 +1860,8 @@ export class BlueprintService {
                 let createdStack = false;
                 let previousMarker: BlueprintMarker | null = null;
                 let undoEnvInputs: (() => Promise<void>) | null = null;
-                const required = options.requireEnvInputs ?? [];
-                if (required.length > 0) {
-                    const absent = await firstAbsentEnvInput(
-                        path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName),
-                        required,
-                    );
-                    if (absent !== null) throw new EnvInputsAbsentError(absent);
-                }
-                if (await this.stackDirExists(nodeId, stackName)) {
+                const stackExists = await this.stackDirExists(nodeId, stackName);
+                if (stackExists) {
                     const existing = await this.readLocalMarkerFromDisk(nodeId, stackName);
                     if (existing.kind === 'failed') {
                         throw new BlueprintOwnershipProbeError(
@@ -1863,6 +1874,19 @@ export class BlueprintService {
                         );
                     }
                     previousMarker = existing.marker;
+                }
+                // A repair's required files are checked after ownership, so a
+                // stack another owner holds reads as the name conflict it is,
+                // and before anything is created or written.
+                const required = options.requireEnvInputs ?? [];
+                if (required.length > 0) {
+                    const absent = await envInputAbsence(
+                        path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName),
+                        required,
+                    );
+                    if (absent !== null) throw new EnvInputsAbsentError(absent.path, absent.state);
+                }
+                if (stackExists) {
                     // Under the lock and before this apply changes anything
                     // (no recovery point, no compose write, no env write): a
                     // delivery the apply could not undo is refused here. A new

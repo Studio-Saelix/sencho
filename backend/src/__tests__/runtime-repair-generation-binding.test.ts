@@ -735,38 +735,102 @@ describe('a repair never starts a stack without the environment files its genera
     expect(deploySpy.mock.calls[0]?.[0]?.envInputs).toBeUndefined();
   });
 
-  it('asks a remote node for each file by mode only, and holds on a missing one', async () => {
+  async function remoteDelivering(capabilities: string[] | null) {
     const { bp, node } = seedBlueprint('/app/compose', 'remote');
     const remoteFixture = await seedGitManagedMidRollout(bp, node, ENV_FILES, ENV_COMPOSE);
     await markDelivered(remoteFixture.appId, remoteFixture.old.generationId, node.id);
     const { NodeRegistry } = await import('../services/NodeRegistry');
+    const { OFFLINE_META } = await import('../services/CapabilityRegistry');
     vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget')
       .mockReturnValue({ apiUrl: 'https://remote.example.com:1852', apiToken: 'tok', trustedLoopback: false });
+    vi.spyOn(NodeRegistry.getInstance(), 'probeRemoteMeta').mockResolvedValue(capabilities === null
+      ? { kind: 'transport_failure', detail: 'timeout' }
+      : { kind: 'ok', meta: { ...OFFLINE_META, online: true, capabilities } });
     const axios = (await import('axios')).default;
     const deploySpy = vi
       .spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization')
       .mockResolvedValue({ status: 'active' });
+    return { bp, node, axios, deploySpy };
+  }
 
-    const asked: string[] = [];
-    const get = vi.spyOn(axios, 'get').mockImplementation(async (url: string) => {
-      asked.push(url);
-      return { status: url.includes('config%2Fapp.env') ? 404 : 200, data: {} };
+  it('asks a remote node which delivered file is not a regular file, by path only, and holds on one', async () => {
+    const { bp, node, axios, deploySpy } = await remoteDelivering(['blueprint-repair-env-check-v1']);
+    const asked: Array<[string, unknown]> = [];
+    const post = vi.spyOn(axios, 'post').mockImplementation(async (url: string, body: unknown) => {
+      asked.push([url, body]);
+      return { status: 200, data: { contractVersion: 1, missing: { path: 'config/app.env', state: 'not_regular' } } };
     });
     const held = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
     expect(held.status).toBe('repair_held');
     expect(held.holdReason).toBe('env_inputs_absent');
-    expect(asked.every((url) => url.includes(`/api/stacks/${bp.name}/files/permissions?path=`))).toBe(true);
+    expect(asked).toEqual([[
+      'https://remote.example.com:1852/api/blueprints/env-inputs-presence',
+      { stackName: bp.name, paths: ['.env', 'config/app.env'] },
+    ]]);
     expect(deploySpy).not.toHaveBeenCalled();
 
-    get.mockImplementation(async () => ({ status: 503, data: { error: 'busy' } }));
-    const unknown = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
-    expect(unknown.status).toBe('failed');
-    expect(deploySpy).not.toHaveBeenCalled();
-
-    get.mockImplementation(async () => ({ status: 200, data: {} }));
+    post.mockImplementation(async () => ({ status: 200, data: { contractVersion: 1, missing: null } }));
     const repaired = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
     expect(repaired).toEqual({ status: 'active' });
     expect(deploySpy.mock.calls[0]?.[0]?.requireEnvInputs).toEqual(['.env', 'config/app.env']);
+  });
+
+  it('never reads a 404 or an answer that is not the check\'s own as a missing file', async () => {
+    const { bp, node, axios, deploySpy } = await remoteDelivering(['blueprint-repair-env-check-v1']);
+    const post = vi.spyOn(axios, 'post');
+    for (const answer of [
+      { status: 404, data: { error: 'File not found', code: 'NOT_FOUND' } },
+      { status: 404, data: '<html>gateway</html>' },
+      { status: 503, data: { error: 'busy' } },
+      { status: 200, data: { files: [] } },
+    ]) {
+      post.mockResolvedValue(answer);
+      const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+      expect(outcome.status, JSON.stringify(answer)).toBe('failed');
+      expect(outcome.error).toMatch(/Could not confirm/);
+    }
+    expect(deploySpy).not.toHaveBeenCalled();
+  });
+
+  it('holds when the node cannot check or recheck the files, and fails when its version cannot be read', async () => {
+    const older = await remoteDelivering(['blueprint-env-inputs-v1']);
+    const post = vi.spyOn(older.axios, 'post');
+    const held = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(older.bp, older.node);
+    expect(held.status).toBe('repair_held');
+    expect(held.holdReason).toBe('env_inputs_unverifiable');
+    expect(held.error).toMatch(/Upgrade the node/);
+    expect(post).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+
+    const unreachable = await remoteDelivering(null);
+    // Were the version not checked first, this answer would let the repair through.
+    vi.spyOn(unreachable.axios, 'post').mockResolvedValue({ status: 200, data: { contractVersion: 1, missing: null } });
+    const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(unreachable.bp, unreachable.node);
+    expect(outcome.status).toBe('failed');
+    expect(unreachable.deploySpy).not.toHaveBeenCalled();
+  });
+
+  it('holds on a delivered file that became a directory or a link, as a node would', async () => {
+    for (const replace of ['directory', 'link'] as const) {
+      const dir = await composeRoot();
+      const { bp, node } = await delivering(dir);
+      await writeStack(dir, bp.name, { '.env': 'TAG=one\n' });
+      const target = path.join(dir, bp.name, 'config/app.env');
+      if (replace === 'directory') await fs.mkdir(target, { recursive: true });
+      else {
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        await fs.writeFile(path.join(dir, bp.name, 'config/real.env'), 'MODE=prod\n');
+        await fs.symlink(path.join(dir, bp.name, 'config/real.env'), target);
+      }
+      const deploySpy = vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization');
+
+      const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+
+      expect(outcome.status, replace).toBe('repair_held');
+      expect(outcome.holdReason, replace).toBe('env_inputs_absent');
+      expect(deploySpy, replace).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+    }
   });
 
   it('checks nothing for a generation that recorded it delivers no environment files', async () => {

@@ -273,6 +273,9 @@ async function prepareNodeBlueprintRecoveryOverlay(args: {
   // Read like the env files below: a FIFO or other special file in the
   // marker's place is no marker, and never makes the rollback wait.
   const markerRead = await readRegularFile(path.join(stackDir, BLUEPRINT_MARKER_FILENAME));
+  if (markerRead.status === 'not_regular' || markerRead.status === 'too_large') {
+    console.warn('[GitOps] Rollback found the Blueprint marker of a stack is not a regular file; it is treated as no marker');
+  }
   const marker = markerRead.status === 'ok' ? parseBlueprintMarker(markerRead.bytes.toString('utf8')) : null;
   if (!marker || marker.blueprintId !== args.blueprintKeyPin.blueprintId) return null;
 

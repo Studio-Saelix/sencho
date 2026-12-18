@@ -13,6 +13,7 @@ import jwt from 'jsonwebtoken';
 import { createHash } from 'crypto';
 import fs, { promises as fsPromises } from 'fs';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 
@@ -819,18 +820,82 @@ describe('a drift repair needs the delivered files already in the stack', () => 
     expect(withDelivery.status).toBe(400);
   });
 
-  it('answers the hub\'s presence question with a 404 for a missing file or stack, and never the content', async () => {
+  it('answers the hub\'s presence question by path only, with the check the lease applies', async () => {
     const { blueprint, stackDir } = await delivered();
-    const ask = (stackName: string, rel: string) => request(app)
-      .get(`/api/stacks/${stackName}/files/permissions?path=${encodeURIComponent(rel)}`)
-      .set('Authorization', `Bearer ${machineToken()}`);
+    const ask = (paths: unknown) => request(app)
+      .post('/api/blueprints/env-inputs-presence')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ stackName: blueprint.name, paths });
 
-    const present = await ask(blueprint.name, 'conf/app.env');
+    const present = await ask(['.env', 'conf/app.env']);
     expect(present.status).toBe(200);
-    expect(JSON.stringify(present.body)).not.toContain('B=2');
-    fs.rmSync(path.join(stackDir, 'conf/app.env'));
-    expect((await ask(blueprint.name, 'conf/app.env')).status).toBe(404);
-    fs.rmSync(stackDir, { recursive: true });
-    expect((await ask(blueprint.name, '.env')).status).toBe(404);
+    expect(present.body).toEqual({ contractVersion: 1, missing: null });
+
+    const shapes: Array<[string, () => void, 'absent' | 'not_regular']> = [
+      ['removed', () => undefined, 'absent'],
+      ['a directory', () => fs.mkdirSync(path.join(stackDir, 'conf/app.env')), 'not_regular'],
+      ['a dangling link', () => fs.symlinkSync(path.join(stackDir, 'gone.env'), path.join(stackDir, 'conf/app.env')), 'not_regular'],
+      ['a FIFO', () => execFileSync('mkfifo', [path.join(stackDir, 'conf/app.env')]), 'not_regular'],
+      ['under a linked directory', () => {
+        const outside = fs.mkdtempSync(path.join(tmpDir, 'conf-out-'));
+        fs.writeFileSync(path.join(outside, 'app.env'), 'B=2\n');
+        fs.rmSync(path.join(stackDir, 'conf'), { recursive: true });
+        fs.symlinkSync(outside, path.join(stackDir, 'conf'));
+      }, 'not_regular'],
+    ];
+    for (const [name, make, state] of shapes) {
+      fs.rmSync(path.join(stackDir, 'conf'), { recursive: true, force: true });
+      fs.mkdirSync(path.join(stackDir, 'conf'), { recursive: true });
+      make();
+      const res = await ask(['.env', 'conf/app.env']);
+      expect(res.status, name).toBe(200);
+      expect(res.body.missing, name).toEqual({ path: 'conf/app.env', state });
+      expect(JSON.stringify(res.body), name).not.toContain('B=2');
+
+      // The lease check on the apply refuses the same shape.
+      const deploy = stubDeploy();
+      const repair = await request(app)
+        .post('/api/blueprints/apply-local')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send(repairBody(blueprint, (JSON.parse(fs.readFileSync(path.join(stackDir, '.blueprint.json'), 'utf8')) as { applicationId: string }).applicationId, ['.env', 'conf/app.env']));
+      expect(repair.status, name).toBe(409);
+      expect(repair.body.code, name).toBe('env_inputs_absent');
+      expect(deploy, name).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+    }
+
+    fs.rmSync(stackDir, { recursive: true, force: true });
+    expect((await ask(['.env'])).body.missing).toEqual({ path: '.env', state: 'absent' });
   });
+
+  it('reads a same-named stack no Blueprint owns as a name conflict before it checks the files', async () => {
+    const { blueprint, applicationId } = converted();
+    const stackDir = path.join(composeDir(), blueprint.name);
+    fs.mkdirSync(stackDir, { recursive: true });
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services: {}\n');
+    const deploy = stubDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(repairBody(blueprint, applicationId, ['.env']));
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('name_conflict');
+    expect(deploy).not.toHaveBeenCalled();
+  });
+
+  it('answers the presence question to the hub only, and only for plain paths', async () => {
+    const { blueprint } = await delivered();
+    const fromBrowser = await request(app).post('/api/blueprints/env-inputs-presence').set('Cookie', adminCookie)
+      .send({ stackName: blueprint.name, paths: ['.env'] });
+    expect(fromBrowser.status).toBe(403);
+    for (const bad of [[], ['../x.env'], ['compose.yaml'], '.env']) {
+      const res = await request(app).post('/api/blueprints/env-inputs-presence')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send({ stackName: blueprint.name, paths: bad });
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+    }
+  });
+
 });
