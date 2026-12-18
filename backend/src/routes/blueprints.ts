@@ -45,6 +45,8 @@ import {
     EnvInputRestoreTooLargeError,
     EnvInputsAbsentError,
     EnvInputsMarkerMismatchError,
+    ENV_INPUT_PRESENCE_BATCH,
+    KEY_PROBE_BATCH,
     envInputAbsence,
     parseEnvInputsBody,
     parseRequiredEnvInputs,
@@ -771,7 +773,7 @@ blueprintsRouter.post('/sops-readiness', (req: Request, res: Response): void => 
     if (!requirePermission(req, res, 'stack:read', 'stack', body.stackName)) return;
     if (typeof body.blueprintId !== 'number' || !Number.isInteger(body.blueprintId) || body.blueprintId <= 0
         || typeof body.hubInstanceId !== 'string' || body.hubInstanceId.trim() === '' || !Array.isArray(body.files)
-        || body.files.length > 64) {
+        || body.files.length > KEY_PROBE_BATCH) {
         res.status(400).json({ error: 'blueprintId, hubInstanceId and files are required' });
         return;
     }
@@ -807,7 +809,7 @@ blueprintsRouter.post('/env-inputs-presence', async (req: Request, res: Response
         return;
     }
     if (!requirePermission(req, res, 'stack:read', 'stack', body.stackName)) return;
-    const paths = parseRequiredEnvInputs(body.paths);
+    const paths = parseRequiredEnvInputs(body.paths, ENV_INPUT_PRESENCE_BATCH);
     if (!paths) {
         res.status(400).json({ error: 'paths must be a list of stack-relative environment file paths' });
         return;

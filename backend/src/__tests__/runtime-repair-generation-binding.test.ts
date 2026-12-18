@@ -775,6 +775,24 @@ describe('a repair never starts a stack without the environment files its genera
     expect(deploySpy.mock.calls[0]?.[0]?.requireEnvInputs).toEqual(['.env', 'config/app.env']);
   });
 
+  it('asks about a long list in batches the node accepts', async () => {
+    const { bp, node, axios, deploySpy } = await remoteDelivering(['blueprint-repair-env-check-v1']);
+    const { ENV_INPUT_PRESENCE_BATCH } = await import('../services/gitops/blueprintEnvInputs');
+    const all = Array.from({ length: ENV_INPUT_PRESENCE_BATCH + 44 }, (_, i) => `conf/f${i}.env`);
+    vi.spyOn(await import('../services/gitops/blueprintEnvInputs'), 'deliveredEnvInputPaths').mockResolvedValue(all);
+    const sizes: number[] = [];
+    vi.spyOn(axios, 'post').mockImplementation(async (_url: string, body: unknown) => {
+      sizes.push((body as { paths: string[] }).paths.length);
+      return { status: 200, data: { contractVersion: 1, missing: null } };
+    });
+
+    const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+
+    expect(outcome).toEqual({ status: 'active' });
+    expect(sizes).toEqual([ENV_INPUT_PRESENCE_BATCH, 44]);
+    expect(deploySpy.mock.calls[0]?.[0]?.requireEnvInputs).toHaveLength(ENV_INPUT_PRESENCE_BATCH + 44);
+  });
+
   it('never reads a 404 or an answer that is not the check\'s own as a missing file', async () => {
     const { bp, node, axios, deploySpy } = await remoteDelivering(['blueprint-repair-env-check-v1']);
     const post = vi.spyOn(axios, 'post');

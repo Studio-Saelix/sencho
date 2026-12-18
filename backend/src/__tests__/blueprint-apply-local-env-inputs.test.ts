@@ -885,6 +885,39 @@ describe('a drift repair needs the delivered files already in the stack', () => 
     expect(deploy).not.toHaveBeenCalled();
   });
 
+  it('takes as many required files as a rollout can deliver, and one cap for both', async () => {
+    const { blueprint, applicationId } = await delivered();
+    const { ENV_INPUT_FILE_COUNT_CAP, ENV_INPUT_PRESENCE_BATCH, parseEnvInputsBody } = await import('../services/gitops/blueprintEnvInputs');
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `conf/f${i}.env`);
+
+    // Past 64 files the repair still reaches the lease check (and is refused there for the missing files).
+    const sixtyFive = await request(app).post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(repairBody(blueprint, applicationId, many(65)));
+    expect(sixtyFive.status).toBe(409);
+    expect(sixtyFive.body.code).toBe('env_inputs_absent');
+    const atCap = await request(app).post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(repairBody(blueprint, applicationId, many(ENV_INPUT_FILE_COUNT_CAP)));
+    expect(atCap.body.code).toBe('env_inputs_absent');
+    const overCap = await request(app).post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(repairBody(blueprint, applicationId, many(ENV_INPUT_FILE_COUNT_CAP + 1)));
+    expect(overCap.status).toBe(400);
+
+    // A delivery is capped at the same count.
+    const files = many(ENV_INPUT_FILE_COUNT_CAP + 1).map((rel) => envFile(rel, ''));
+    expect(parseEnvInputsBody({ contractVersion: 1, files })).toEqual({ ok: false, error: 'envInputs names too many files' });
+    expect(parseEnvInputsBody({ contractVersion: 1, files: files.slice(1) }).ok).toBe(true);
+
+    // The presence question takes one batch; the hub splits a longer list.
+    const ask = (n: number) => request(app).post('/api/blueprints/env-inputs-presence')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ stackName: blueprint.name, paths: many(n) });
+    expect((await ask(ENV_INPUT_PRESENCE_BATCH)).status).toBe(200);
+    expect((await ask(ENV_INPUT_PRESENCE_BATCH + 1)).status).toBe(400);
+  });
+
   it('answers the presence question to the hub only, and only for plain paths', async () => {
     const { blueprint } = await delivered();
     const fromBrowser = await request(app).post('/api/blueprints/env-inputs-presence').set('Cookie', adminCookie)
