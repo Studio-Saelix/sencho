@@ -214,10 +214,14 @@ describe('readAppliedDeliveryBundle', () => {
     for (const [spelled, clean] of cleaned) {
       expect(envInputs.normalizeEnvInputPath(spelled), spelled).toBe(clean);
     }
-    for (const none of ['config/../../x.env', '..', '.', './', '/', '', '   ', '/etc/x.env', '.\\config\\app.env', 'compose.yaml', './compose.yaml', 'compose.yaml/',
+    const none = [
+      'config/../../x.env', '..', '.', './', '/', '', '   ', '/etc/x.env', '.\\config\\app.env', 'a\0.env',
+      'compose.yaml', './compose.yaml', 'compose.yaml/',
       // Host-owned as written, even though cleaning would leave a plain name.
-      '${VAR}/../app.env', '$VAR/../app.env', '~/../app.env']) {
-      expect(envInputs.normalizeEnvInputPath(none), none).toBeNull();
+      '${VAR}/../app.env', '$VAR/../app.env', '~/../app.env', 'config\\..\\..\\x.env',
+    ];
+    for (const spelled of none) {
+      expect(envInputs.normalizeEnvInputPath(spelled), spelled).toBeNull();
     }
     expect(envInputs.isHostOwnedEnvFilePath('config/../../x.env')).toBe(true);
 
@@ -229,6 +233,25 @@ describe('readAppliedDeliveryBundle', () => {
     expect(bundle.problems).toEqual([{ path: '.\\config\\app.env', kind: 'invalid_path' }]);
     const { envInputProblemSentence } = await import('../services/gitops/preflight');
     expect(envInputProblemSentence('invalid_path', '.\\config\\app.env')).toMatch(/backslash, which Compose on Linux reads as part of one file name/);
+  });
+
+  it('names the true cause of a path the rollout cannot deliver', async () => {
+    const { envInputProblemSentence } = await import('../services/gitops/preflight');
+    expect(envInputProblemSentence('invalid_path', 'a\0.env')).toMatch(/^"a\\0\.env" holds a NUL character, which no file name can hold/);
+    expect(envInputProblemSentence('invalid_path', 'a\0.env')).not.toMatch(/link|backslash|reserve|keeps/);
+    expect(envInputProblemSentence('invalid_path', 'config\\app.env')).toMatch(/has a backslash/);
+    expect(envInputProblemSentence('invalid_path', './')).toMatch(/names the stack directory, not a file/);
+    expect(envInputProblemSentence('invalid_path', 'compose.yaml')).toMatch(/link or a directory in the repository, or a name Sencho keeps/);
+    expect(envInputProblemSentence('input_missing', ' app.env ')).toMatch(/a space at the start or end of an env_file path is part of the name/);
+    expect(envInputProblemSentence('input_missing', 'app.env')).not.toMatch(/space/);
+
+    const { app, gen } = appAndGeneration();
+    await writeApplied(app, gen, {
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file: "a\\0.env"\n',
+    });
+    const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+    expect(bundle.problems).toEqual([{ path: 'a\0.env', kind: 'invalid_path' }]);
+    expect(envInputs.bundleProblemReason(bundle.problems)).toMatch(/holds a NUL character/);
   });
 
   it('reads a space at either end of an env_file path as part of the name, as Compose does', async () => {
@@ -260,6 +283,18 @@ describe('readAppliedDeliveryBundle', () => {
 
     expect(bundle.problems).toEqual([]);
     expect(bundle.envInputs.map((input) => input.path)).toEqual(['app.env ']);
+  });
+
+  it('leaves a backslash path that leads out of the directory to the node, as discovery does, and refuses any other', async () => {
+    for (const [spelled, hostOwned] of [['config\\..\\..\\x.env', true], ['..\\x.env', true], ['config\\..\\x.env', false], ['config\\x.env', false]] as const) {
+      expect(envInputs.isHostOwnedEnvFilePath(spelled), spelled).toBe(hostOwned);
+      const { app, gen } = appAndGeneration();
+      await writeApplied(app, gen, {
+        'compose.yaml': `services:\n  web:\n    image: alpine:3.20\n    env_file: ${JSON.stringify(spelled)}\n`,
+      });
+      const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+      expect(bundle.problems, spelled).toEqual(hostOwned ? [] : [{ path: spelled, kind: 'invalid_path' }]);
+    }
   });
 
   it('does not count a host path that cleans to a kept file as Compose reading that file', () => {
