@@ -451,7 +451,7 @@ export function GitProviderHooksCard({ stackName, canEdit, nodeId }: GitProvider
                           'Rotate'
                         )}
                       </Button>
-                      <Button aria-label="Delete endpoint"
+                      <Button aria-label={`Delete ${endpoint.provider} endpoint`}
                         variant="ghost"
                         size="sm"
                         className="h-8 w-8 p-0"

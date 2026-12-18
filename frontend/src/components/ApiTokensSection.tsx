@@ -425,7 +425,7 @@ export function ApiTokensSection() {
                                     <Badge variant="warning" size="compact">NODE ADMIN</Badge>
                                 )}
                             </div>
-                            <Button aria-label="Revoke token"
+                            <Button aria-label={`Revoke token ${token.name}`}
                                 variant="ghost"
                                 size="sm"
                                 className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground shrink-0"

@@ -581,7 +581,14 @@ describe('preference sync layer', () => {
     await vi.waitFor(() => expect(putCount).toBe(1));
     notifyPreferenceWrite('appearance', ['glow']);
 
-    releaseFirst(jsonResponse(200, { domain: 'appearance', revision: 5, updatedAt: 1 }));
+    // A real body read takes longer than a microtask: the revision is only
+    // known after a macrotask, so the follow-up must wait for it.
+    const slowFirst = jsonResponse(200, { domain: 'appearance', revision: 5, updatedAt: 1 });
+    slowFirst.json = () => new Promise((resolve) => {
+      setTimeout(() => resolve({ domain: 'appearance', revision: 5, updatedAt: 1 }), 0);
+    });
+    slowFirst.clone = () => slowFirst;
+    releaseFirst(slowFirst);
     await vi.waitFor(() => expect(inspectQueue('appearance').settling).toBe(true));
     await flushPendingWrites();
     await vi.waitFor(() => expect(putCount).toBe(2));

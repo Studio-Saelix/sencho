@@ -278,7 +278,7 @@ export function WebhooksSection() {
                                                 {canManageWebhooks ? (
                                                     <>
                                                         <TogglePill checked={wh.enabled} onChange={(c) => handleToggle(wh.id!, c)} />
-                                                        <Button aria-label="Delete webhook" variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => handleDelete(wh.id!)}>
+                                                        <Button aria-label={`Delete webhook ${wh.name}`} variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => handleDelete(wh.id!)}>
                                                             <Trash2 className="w-4 h-4 text-stat-subtitle" />
                                                         </Button>
                                                     </>

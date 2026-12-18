@@ -779,7 +779,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button aria-label="Send test notification"
+                                            <Button aria-label={`Send test notification to ${route.name}`}
                                                 variant="ghost"
                                                 size="sm"
                                                 onClick={() => handleTest(route.id)}
@@ -798,7 +798,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button aria-label="Edit route" variant="ghost" size="sm" onClick={() => startEdit(route)}>
+                                            <Button aria-label={`Edit route ${route.name}`} variant="ghost" size="sm" onClick={() => startEdit(route)}>
                                                 <Pencil className="w-4 h-4" strokeWidth={1.5} />
                                             </Button>
                                         </TooltipTrigger>
@@ -808,7 +808,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button aria-label="Delete route"
+                                            <Button aria-label={`Delete route ${route.name}`}
                                                 variant="ghost"
                                                 size="sm"
                                                 className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

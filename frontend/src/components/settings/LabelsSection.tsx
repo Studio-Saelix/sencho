@@ -526,7 +526,7 @@ function LabelsSectionContent({
                                             : 'Count unavailable'}
                                     </span>
                                     {canMute && onOpenMuteRulesWithPrefill && isAdmin && (
-                                        <Button aria-label="Mute notifications for this label"
+                                        <Button
                                             variant="ghost"
                                             size="icon"
                                             className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
