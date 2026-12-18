@@ -13,7 +13,9 @@ import { cn } from '@/lib/utils';
  *   with `inset: calc(50% - 22px)`, so it is exactly 44px whatever the border
  *   or padding of the control is (offsets resolve against the padding box, so
  *   a hand-written `-inset-[n]` is easy to get 2px short). It also makes the
- *   control `relative`, so do not combine it with another positioning class.
+ *   control `relative` on phones only, so do not combine it with another
+ *   positioning class; a control that is already `relative` on desktop says so
+ *   itself, which keeps its desktop position unchanged.
  *
  * Nothing applies at md and above: the desktop size is whatever the control
  * declares itself. There is deliberately no switch to opt a control out of the
@@ -31,7 +33,7 @@ export type HitTargetMode = 'grow' | 'extend';
 // --touch-target in index.css) for controls that spell the step out by hand.
 const GROW = 'max-md:min-h-[44px] max-md:min-w-[44px]';
 const EXTEND =
-  "relative max-md:after:absolute max-md:after:inset-[calc(50%_-_22px)] max-md:after:content-['']";
+  "max-md:relative max-md:after:absolute max-md:after:inset-[calc(50%_-_22px)] max-md:after:content-['']";
 
 export function hitTarget(mode: HitTargetMode = 'grow', className?: string): string {
   return cn(mode === 'extend' ? EXTEND : GROW, className);

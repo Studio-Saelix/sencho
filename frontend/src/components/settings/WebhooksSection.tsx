@@ -19,7 +19,7 @@ import { SettingsCallout } from './SettingsCallout';
 import { SettingsActions, SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
 import { hitTarget } from '@/lib/hit-target';
-import { rowLabel } from '@/lib/a11yLabels';
+import { rowLabelFor } from '@/lib/a11yLabels';
 
 interface WebhookItem {
     id: number;
@@ -296,7 +296,7 @@ export function WebhooksSection() {
                                             <div className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">Trigger URL</div>
                                             <div className="flex items-center gap-2">
                                                 <code className="flex-1 text-[11px] font-mono bg-muted px-2.5 py-1.5 rounded-md truncate">{triggerUrl}</code>
-                                                <Button aria-label={rowLabel('Copy URL for', wh.name)} variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
+                                                <Button aria-label={rowLabelFor('Copy URL', wh.name)} variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
                                                     <Copy className="w-3 h-3" />
                                                 </Button>
                                             </div>
@@ -308,7 +308,7 @@ export function WebhooksSection() {
                                         </div>
 
                                         <button
-                                            aria-label={rowLabel('Recent executions for', wh.name)}
+                                            aria-label={rowLabelFor('Recent executions', wh.name)}
                                             onClick={() => fetchHistory(wh.id!)}
                                             className={hitTarget('grow', 'flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors')}
                                         >

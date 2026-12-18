@@ -152,6 +152,34 @@ test.describe('phone hit-area crawl (measurement)', () => {
     expect(short.bad.map((b) => b.name)).toEqual(['Level']);
   });
 
+  test('a control that passed earlier is skipped only when it is the same size: a short control with the same name is still flagged', async ({ page }) => {
+    const first = await measure(page, '<button style="display:block;margin:40px;width:120px;height:44px">Edit</button>');
+    expect(first.bad).toEqual([]);
+    expect(first.passed.length).toBe(1);
+
+    await page.setContent('<body style="margin:0"><button style="display:block;margin:40px;width:120px;height:20px">Edit</button></body>');
+    const later = await measureNow(page, { allowlist: loadAllowlist(), skip: first.passed });
+    expect(later.bad.map((b) => b.name)).toEqual(['Edit']);
+    expect(later.bad[0].height).toBeLessThan(44);
+
+    // The identical full-size control is not walked a second time, but still counts as measured.
+    await page.setContent('<body style="margin:0"><button style="display:block;margin:40px;width:120px;height:44px">Edit</button></body>');
+    const same = await measureNow(page, { allowlist: loadAllowlist(), skip: first.passed });
+    expect(same.bad).toEqual([]);
+    expect(same.keys.length).toBe(1);
+    expect(same.passed).toEqual([]);
+  });
+
+  test('a passed control is measured again when a clipping ancestor cuts it in a later state', async ({ page }) => {
+    const first = await measure(page, '<button style="display:block;margin:40px;width:120px;height:44px">Update</button>');
+    expect(first.bad).toEqual([]);
+    await page.setContent(
+      '<body style="margin:0"><div style="margin:40px;height:30px;overflow:hidden"><button style="display:block;width:120px;height:44px">Update</button></div></body>',
+    );
+    const later = await measureNow(page, { allowlist: loadAllowlist(), skip: first.passed });
+    expect(later.bad.map((b) => b.name)).toEqual(['Update']);
+  });
+
   test('the allowlist documents a reason for every exception', () => {
     const list = loadAllowlist();
     expect(list.length).toBeGreaterThan(0);
