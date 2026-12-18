@@ -225,6 +225,7 @@ export async function prepareRecoveryComposeOverlay(args: {
     stackName: args.stackName,
     nodeId: args.nodeId,
     capability: cap,
+    blueprintDelivered: !direct,
   });
   const recordedPaths = new Set(recorded.map((input) => input.materializedPath ?? ''));
   const discovered = restored.filter((input) => !recordedPaths.has(input.materializedPath ?? ''));
@@ -347,6 +348,67 @@ function hubBlueprintRecoveryOwner(
   return { app, identityStackName: app.configured_source_stack_name };
 }
 
+/** Why a delivered env file cannot be classified, in the words a rollback refusal uses. */
+function deliveredEnvRefusal(rel: string, stackName: string, why: string): Error {
+  return new Error(
+    `Rollback could not verify whether "${rel}" in stack "${stackName}" is encrypted: ${why}. Restore the file as the rollout delivered it, or remove it, then roll back again.`,
+  );
+}
+
+/**
+ * Read an env file a Blueprint rollout delivered, or null when it is absent.
+ * Read as the rollout wrote it: refuses, naming the file, one that is not a
+ * regular file, sits behind a linked directory, or is larger than a rollout
+ * delivers, because its encryption cannot be known without reading what the
+ * rollout never wrote.
+ */
+async function readDeliveredEnvFile(realStack: string, rel: string, stackName: string): Promise<Buffer | null> {
+  const expectedParent = path.resolve(realStack, path.dirname(rel));
+  let parent: string;
+  try {
+    parent = await fsPromises.realpath(expectedParent);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ENOTDIR') throw deliveredEnvRefusal(rel, stackName, 'it is no longer a regular file in the stack');
+    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
+  }
+  if (parent !== expectedParent) throw deliveredEnvRefusal(rel, stackName, 'a directory on its path is a link');
+  let read: Awaited<ReturnType<typeof readRegularFile>>;
+  try {
+    read = await readRegularFile(path.join(parent, path.basename(rel)), { noFollow: true, maxBytes: ENV_INPUT_FILE_CAP_BYTES });
+  } catch (err) {
+    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
+  }
+  if (read.status === 'absent') return null;
+  if (read.status === 'too_large') {
+    throw deliveredEnvRefusal(rel, stackName, `it is larger than the ${ENV_INPUT_FILE_CAP_BYTES / 1024} KiB a rollout delivers`);
+  }
+  if (read.status === 'not_regular') throw deliveredEnvRefusal(rel, stackName, 'it is no longer a regular file in the stack');
+  return read.bytes;
+}
+
+/**
+ * Read any other env candidate the way recovery always has: a link is
+ * followed, there is no size cap, and an absent file is skipped. The one
+ * difference is that the read never blocks: a FIFO or other file that is not
+ * a regular file is refused at once (as a directory always was), instead of
+ * holding the rollback, and its stack lease, while it waits.
+ */
+async function readCandidateEnvFile(target: string, rel: string, stackName: string): Promise<Buffer | null> {
+  let read: Awaited<ReturnType<typeof readRegularFile>>;
+  try {
+    read = await readRegularFile(target);
+  } catch (err) {
+    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
+  }
+  if (read.status === 'absent') return null;
+  if (read.status !== 'ok') {
+    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`);
+  }
+  return read.bytes;
+}
+
 /**
  * Env inputs at the stack root whose restored bytes are still age ciphertext.
  *
@@ -361,66 +423,16 @@ function hubBlueprintRecoveryOwner(
  * not an age document is skipped, which is what keeps a genuinely plaintext
  * generation on the plain path. The recipients come from the file itself.
  */
-/** Why a listed env file cannot be classified, in the words a rollback refusal uses. */
-function listedEnvRefusal(rel: string, stackName: string, why: string): Error {
-  return new Error(
-    `Rollback could not verify whether "${rel}" in stack "${stackName}" is encrypted: ${why}. Restore the file as it was delivered or configured, or remove it, then roll back again.`,
-  );
-}
-
-/**
- * Read an env file a record of the stack lists, or null when it is absent.
- * Refuses, naming the file, one that is not a regular file, sits behind a
- * linked directory, or is larger than a rollout delivers: its encryption
- * cannot be known without reading what no record vouches for.
- */
-async function readListedEnvFile(realStack: string, rel: string, stackName: string): Promise<Buffer | null> {
-  const expectedParent = path.resolve(realStack, path.dirname(rel));
-  let parent: string;
-  try {
-    parent = await fsPromises.realpath(expectedParent);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return null;
-    if (code === 'ENOTDIR') throw listedEnvRefusal(rel, stackName, 'it is no longer a regular file in the stack');
-    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
-  }
-  if (parent !== expectedParent) throw listedEnvRefusal(rel, stackName, 'a directory on its path is a link');
-  let read: Awaited<ReturnType<typeof readRegularFile>>;
-  try {
-    read = await readRegularFile(path.join(parent, path.basename(rel)), { noFollow: true, maxBytes: ENV_INPUT_FILE_CAP_BYTES });
-  } catch (err) {
-    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
-  }
-  if (read.status === 'absent') return null;
-  if (read.status === 'too_large') {
-    throw listedEnvRefusal(rel, stackName, `it is larger than the ${ENV_INPUT_FILE_CAP_BYTES / 1024} KiB a rollout delivers`);
-  }
-  if (read.status === 'not_regular') throw listedEnvRefusal(rel, stackName, 'it is no longer a regular file in the stack');
-  return read.bytes;
-}
-
-/**
- * Read the stack-root `.env` when no record lists it. Compose reads it for
- * interpolation whenever it exists, so it is checked, leniently: a link is
- * followed and a special file is skipped, as the direct-mutation guard does,
- * because Compose refuses one as an env file.
- */
-async function readSeededEnvFile(target: string, rel: string, stackName: string): Promise<Buffer | null> {
-  let read: Awaited<ReturnType<typeof readRegularFile>>;
-  try {
-    read = await readRegularFile(target);
-  } catch (err) {
-    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
-  }
-  return read.status === 'ok' ? read.bytes : null;
-}
-
 async function restoredEncryptedEnvInputs(args: {
   stackName: string;
   nodeId: number;
   capability: SecretCapability | null;
-  /** More stack-relative env files to read, such as those a Blueprint marker records as delivered. */
+  /**
+   * True for a Blueprint stack on the hub, whose generation's env inputs are
+   * the files the rollout delivered to it.
+   */
+  blueprintDelivered?: boolean;
+  /** More stack-relative env files to read: those a Blueprint marker records as delivered. */
   extraPaths?: readonly string[];
 }): Promise<ComposeInputEntry[]> {
   const stackDir = path.resolve(
@@ -428,13 +440,14 @@ async function restoredEncryptedEnvInputs(args: {
     args.stackName,
   );
   const candidates = new Map<string, string>([['.env', 'env']]);
-  // Paths a record of this stack lists: the generation's capability, the
-  // configured project env files, and the files a Blueprint marker records as
-  // delivered. Each is read as a delivered file is written: a regular file in
-  // the stack, reached through no linked directory, and no larger than a
-  // rollout delivers. Only the stack-root `.env` seeded below, when no record
-  // lists it, keeps the lenient read.
-  const listed = new Set<string>();
+  // The env files a Blueprint rollout delivered are read as the rollout wrote
+  // them: a regular file in the stack, reached through no linked directory, and
+  // no larger than a rollout delivers. That is the marker's paths on a node,
+  // and the env inputs of a Blueprint generation on the hub. Every other input
+  // (a Direct stack's files, a Blueprint's non-env inputs, the configured
+  // project env files, an unlisted stack-root `.env`) is read as recovery
+  // always read it.
+  const delivered = new Set<string>();
   for (const input of args.capability?.inputs ?? []) {
     // A compose file is refused as an encrypted input everywhere else, and it
     // is not read here either.
@@ -442,19 +455,16 @@ async function restoredEncryptedEnvInputs(args: {
     const rel = input.materializedPath ?? input.sourcePath;
     if (rel && isValidRelativeStackPath(rel) && rel !== '') {
       candidates.set(rel, input.role);
-      listed.add(rel);
+      if (args.blueprintDelivered && input.role === 'env') delivered.add(rel);
     }
   }
   for (const name of DatabaseService.getInstance().getStackProjectEnvFiles(args.nodeId, args.stackName)) {
-    if (name && isValidRelativeStackPath(name) && name !== '') {
-      candidates.set(name, 'env');
-      listed.add(name);
-    }
+    if (name && isValidRelativeStackPath(name) && name !== '') candidates.set(name, 'env');
   }
   for (const name of args.extraPaths ?? []) {
     if (name && isValidRelativeStackPath(name) && name !== '') {
       if (!candidates.has(name)) candidates.set(name, 'env');
-      listed.add(name);
+      delivered.add(name);
     }
   }
 
@@ -473,9 +483,9 @@ async function restoredEncryptedEnvInputs(args: {
     // Every read is non-blocking and proves the file regular through the
     // descriptor it reads, so a FIFO cannot hold the rollback, and its stack
     // lease, for ever.
-    const read = listed.has(rel)
-      ? await readListedEnvFile(realStack, rel, args.stackName)
-      : await readSeededEnvFile(target, rel, args.stackName);
+    const read = delivered.has(rel)
+      ? await readDeliveredEnvFile(realStack, rel, args.stackName)
+      : await readCandidateEnvFile(target, rel, args.stackName);
     if (read === null) continue;
     const content = read.toString('utf8');
     const classified = classifyInputEncryption(content, role);
