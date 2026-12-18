@@ -1074,6 +1074,60 @@ describe('BlueprintService reads a remote marker through the node route', () => 
         }
     });
 
+    function apiTokenFor(bpId: number, suffix: string): { raw: string; id: number } {
+        const db = DatabaseService.getInstance();
+        const adminId = db.getUserByUsername(TEST_USERNAME)!.id;
+        const name = `marker-node-${bpId}-${suffix}`;
+        const raw = createTestApiToken({ db: DatabaseService, scope: 'full-admin', userId: adminId, name });
+        return { raw, id: db.getActiveApiTokenByNameAndUser(name, adminId)!.id };
+    }
+
+    it('adds no reconnect hint when a revoked API token is refused with 401', async () => {
+        const { remoteNode, bpObj } = await seedRemoteBlueprint();
+        const token = apiTokenFor(bpObj.id, 'revoked');
+        DatabaseService.getInstance().revokeApiToken(token.id);
+        await pointAtNode(remoteNode, token.raw);
+        writeStack(bpObj.name, { blueprintId: bpObj.id, revision: bpObj.revision, lastApplied: 1 });
+
+        const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+        expect(read.kind).toBe('failed');
+        if (read.kind === 'failed') {
+            expect(read.error).toContain('HTTP 401');
+            expect(read.error).not.toContain(API_TOKEN_MARKER_READ_HINT);
+        }
+    });
+
+    it.each([401, 404, 500, 503])('adds no reconnect hint to an API-token node answering %i', async (status) => {
+        // Only a 403 is the node refusing the token this read; any other answer
+        // says nothing about the credential kind.
+        const stand = http.createServer((_req, res) => {
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: `stand-in ${status}` }));
+        });
+        await new Promise<void>((resolve) => stand.listen(0, '127.0.0.1', resolve));
+        try {
+            const { remoteNode, bpObj } = await seedRemoteBlueprint();
+            const { NodeRegistry } = await import('../services/NodeRegistry');
+            vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({
+                apiUrl: `http://127.0.0.1:${(stand.address() as import('net').AddressInfo).port}`,
+                apiToken: apiTokenFor(bpObj.id, `status-${status}`).raw,
+                trustedLoopback: false,
+            });
+
+            const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+            expect(read.kind).toBe('failed');
+            if (read.kind === 'failed') {
+                expect(read.error).toContain(`HTTP ${status}`);
+                expect(read.error).not.toContain(API_TOKEN_MARKER_READ_HINT);
+            }
+        } finally {
+            stand.closeAllConnections();
+            await new Promise<void>((resolve) => stand.close(() => resolve()));
+        }
+    });
+
     it('reads an absent marker as missing, not as a failed read', async () => {
         const { remoteNode, bpObj } = await seedRemoteBlueprint();
         writeStack(bpObj.name, null);

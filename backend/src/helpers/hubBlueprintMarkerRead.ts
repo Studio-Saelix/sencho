@@ -39,11 +39,14 @@ export function isHubBlueprintMarkerRequest(req: MarkerRequest, relPath: string)
 
 /**
  * Whether the request is the hub's marker read and the marker is a plain file
- * or absent. A marker that is a link is not followed on this path: the stack
- * file read follows a link that stays inside the stack, so without this check
- * the exception would return whatever file the link names. A dangling link is
- * a link too, so the hub reports the marker as unreadable rather than absent
- * until someone removes it. An absent marker is admitted, so the hub hears the
+ * or absent. A marker that is a link or a directory when this check runs is
+ * refused: the stack file read follows a link that stays inside the stack, so
+ * without the check the exception would return whatever file the link names.
+ * The check and the later open are separate steps, so a marker swapped for an
+ * in-stack link between them is still followed. That adds no reach: the same
+ * credential deploys this stack and reads its environment files through the
+ * env route. A dangling link is a link too, so the hub reports the marker as
+ * unreadable rather than absent until someone removes it. An absent marker is admitted, so the hub hears the
  * node's own not-found answer. Any other lstat failure refuses the exception,
  * and the person-session guard then answers; the cause is logged in debug mode
  * because that refusal does not name it.
@@ -60,7 +63,9 @@ export async function admitsHubBlueprintMarkerRead(
   if (!stackDir.startsWith(base + path.sep)) return false;
   try {
     const stat = await fsp.lstat(path.join(stackDir, BLUEPRINT_MARKER_FILENAME));
-    return stat.isFile();
+    if (stat.isFile()) return true;
+    if (isDebugEnabled()) console.warn('[Blueprint marker read] marker is not a plain file:', stat.isSymbolicLink() ? 'link' : stat.isDirectory() ? 'directory' : 'other');
+    return false;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return true;
