@@ -190,6 +190,60 @@ describe('a private key never crosses a plain hop', () => {
   });
 });
 
+// Spellings of the import path, each with what this instance's own router does
+// with it: 'import' reaches the import handler, 'name' reaches it with a stack
+// name the handler then refuses (the router takes any characters there), and
+// 'none' is not routed to it here. The guard must refuse every one: the last
+// group because a hop that collapsed the slashes or decoded the path would
+// route them.
+const IMPORT_PATH_SPELLINGS: Array<[string, 'import' | 'name' | 'none']> = [
+  ['/stacks/app/blueprint-target-keys/import', 'import'],
+  ['/STACKS/app/blueprint-target-keys/import', 'import'],
+  ['/Stacks/app/Blueprint-Target-Keys/IMPORT', 'import'],
+  ['/stacks/app/blueprint-target-keys/import/', 'import'],
+  ['/stacks/app/BLUEPRINT-TARGET-KEYS/Import/', 'import'],
+  ['/stacks/app.v2/blueprint-target-keys/import', 'name'],
+  ['/stacks/app;x=1/blueprint-target-keys/import', 'name'],
+  ['/stacks/a%2Fb/blueprint-target-keys/import', 'name'],
+  ['/stacks/%2e%2e/blueprint-target-keys/import', 'name'],
+  ['//stacks/app/blueprint-target-keys/import', 'none'],
+  ['/stacks//app/blueprint-target-keys/import', 'none'],
+  ['/stacks/app/blueprint-target-keys//import', 'none'],
+  ['/%73tacks/app/blueprint-target-keys/import', 'none'],
+  ['/stacks/app/blueprint-target-keys/%49MPORT', 'none'],
+];
+
+describe('the key import guard reads the path as the node routes it', () => {
+  it('matches every spelling the node routes to the import handler, and the wider hop forms', async () => {
+    const { isBlueprintKeyImportPath } = await import('../helpers/blueprintKeyImportGuard');
+    for (const [spelling] of IMPORT_PATH_SPELLINGS) {
+      expect(isBlueprintKeyImportPath(spelling), spelling).toBe(true);
+    }
+    for (const other of [
+      '/stacks/app/blueprint-target-keys',
+      '/stacks/app/blueprint-target-keys/k1/pin',
+      '/stacks/app/blueprint-target-keys/importx',
+      '/stacks/app/blueprint-target-keys/import/pin',
+      '/stacks/app/git-source/sops-identities/import',
+    ]) {
+      expect(isBlueprintKeyImportPath(other), other).toBe(false);
+    }
+  });
+
+  it('agrees with this instance\'s router on which spellings reach the import handler', async () => {
+    const { isBlueprintKeyImportPath } = await import('../helpers/blueprintKeyImportGuard');
+    for (const [spelling, routed] of IMPORT_PATH_SPELLINGS) {
+      // With no identity the import handler, and only it, answers this.
+      const res = await request(app).post(`/api${spelling}`).set('Cookie', adminCookie).send({});
+      let answer: 'import' | 'name' | 'none' = 'none';
+      if (res.status === 400 && res.body?.error === 'identity is required') answer = 'import';
+      else if (res.status === 400 && res.body?.error === 'Invalid stack name') answer = 'name';
+      expect(answer, spelling).toBe(routed);
+      expect(isBlueprintKeyImportPath(spelling), spelling).toBe(true);
+    }
+  });
+});
+
 describe('the hub proxy never forwards a key import over a plain hop', () => {
   it('refuses a user import to a plain HTTP node before anything is sent', async () => {
     const db = DatabaseService.getInstance();
@@ -210,5 +264,36 @@ describe('the hub proxy never forwards a key import over a plain hop', () => {
     expect(res.body.code).toBe('KEY_IMPORT_TLS_REQUIRED');
     expect(outbound).not.toHaveBeenCalled();
     vi.restoreAllMocks();
+  });
+
+  it('refuses every spelling of the import path, so none reaches a plain HTTP node', async () => {
+    const http = await import('http');
+    let received = 0;
+    const node = http.createServer((_req, res) => {
+      received += 1;
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve));
+    const port = (node.address() as import('net').AddressInfo).port;
+    const db = DatabaseService.getInstance();
+    const nodeId = db.getDb().prepare(
+      `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+       VALUES (?, 'remote', 'proxy', '/app/compose', 0, 'online', ?, 'tok', ?)`,
+    ).run(`plain-spellings-${Date.now()}`, `http://127.0.0.1:${port}`, Date.now()).lastInsertRowid as number;
+    try {
+      for (const [spelling] of IMPORT_PATH_SPELLINGS) {
+        const res = await request(app)
+          .post(`/api${spelling}`)
+          .set('Cookie', adminCookie)
+          .set('x-node-id', String(nodeId))
+          .send({ identity: 'AGE-SECRET-KEY-1SYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYN' });
+        expect(res.status, spelling).toBe(403);
+        expect(res.body.code, spelling).toBe('KEY_IMPORT_TLS_REQUIRED');
+      }
+      expect(received).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => node.close(() => resolve()));
+    }
   });
 });
