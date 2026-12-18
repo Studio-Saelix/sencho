@@ -14,7 +14,7 @@ import { NodeRegistry } from '../../NodeRegistry';
 import { DatabaseService } from '../../DatabaseService';
 import { isValidRelativeStackPath } from '../../../utils/validation';
 import { readRegularFile } from '../../../utils/regularFileRead';
-import { ENV_INPUT_FILE_CAP_BYTES } from '../blueprintEnvInputs';
+import { ENV_INPUT_FILE_CAP_BYTES, deliveredCapabilityEnvPaths } from '../blueprintEnvInputs';
 
 const GIT_OVERLAY_SOURCES = new Set([
   'from_git',
@@ -453,9 +453,11 @@ async function restoredEncryptedEnvInputs(args: {
     // is not read here either.
     if (isComposePrimaryPath(input.role)) continue;
     const rel = input.materializedPath ?? input.sourcePath;
-    if (rel && isValidRelativeStackPath(rel) && rel !== '') {
-      candidates.set(rel, input.role);
-      if (args.blueprintDelivered && input.role === 'env') delivered.add(rel);
+    if (rel && isValidRelativeStackPath(rel) && rel !== '') candidates.set(rel, input.role);
+  }
+  if (args.blueprintDelivered) {
+    for (const rel of deliveredCapabilityEnvPaths(args.capability)) {
+      if (isValidRelativeStackPath(rel)) delivered.add(rel);
     }
   }
   for (const name of DatabaseService.getInstance().getStackProjectEnvFiles(args.nodeId, args.stackName)) {
