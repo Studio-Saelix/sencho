@@ -76,12 +76,12 @@ function registryService(platformDigest: string, serviceName = 'web'): ServiceAr
   };
 }
 
-function seedBlueprint(): { bp: Blueprint; node: Node } {
+function seedBlueprint(composeDir = '/tmp/compose', type: 'local' | 'remote' = 'local'): { bp: Blueprint; node: Node } {
   counter += 1;
   const nodeId = DatabaseService.getInstance().getDb().prepare(
-    `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, created_at)
-     VALUES (?, 'local', 'proxy', '/tmp/compose', 0, 'online', ?)`,
-  ).run(`gen-bind-${counter}`, Date.now()).lastInsertRowid as number;
+    `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+     VALUES (?, ?, 'proxy', ?, 0, 'online', ?, 'tok', ?)`,
+  ).run(`gen-bind-${counter}`, type, composeDir, type === 'remote' ? 'https://remote.example.com:1852' : null, Date.now()).lastInsertRowid as number;
   const bp = DatabaseService.getInstance().createBlueprint({
     name: `gen-bind-bp-${counter}`,
     description: null,
@@ -108,6 +108,7 @@ async function seedGeneration(
   stackName: string,
   platformDigest: string,
   compose: string,
+  files: Record<string, string> = {},
 ): Promise<SeededGeneration> {
   const store = GitOpsStore.getInstance();
   const generationId = newGitOpsId();
@@ -122,6 +123,10 @@ async function seedGeneration(
   const appliedAbs = path.resolve(managedRoot, appliedDir);
   await fs.mkdir(appliedAbs, { recursive: true });
   await fs.writeFile(path.join(appliedAbs, 'compose.yaml'), compose, 'utf8');
+  for (const [rel, content] of Object.entries(files)) {
+    await fs.mkdir(path.dirname(path.join(appliedAbs, rel)), { recursive: true });
+    await fs.writeFile(path.join(appliedAbs, rel), content, 'utf8');
+  }
 
   const row: GitOpsGenerationRow = {
     id: generationId,
@@ -226,7 +231,12 @@ const NEW_COMPOSE = 'services:\n  web:\n    image: nginx@sha256:new\n';
  * That is the ordinary window between source acceptance and the rollout that
  * will advance the target, and it is the state a repair must not confuse.
  */
-async function seedGitManagedMidRollout(bp: Blueprint, node: Node): Promise<GitManagedFixture> {
+async function seedGitManagedMidRollout(
+  bp: Blueprint,
+  node: Node,
+  oldFiles: Record<string, string> = {},
+  oldCompose = OLD_COMPOSE,
+): Promise<GitManagedFixture> {
   const store = GitOpsStore.getInstance();
   const appId = newGitOpsId();
   const stackName = `src-${appId}`;
@@ -240,7 +250,7 @@ async function seedGitManagedMidRollout(bp: Blueprint, node: Node): Promise<GitM
   });
   DatabaseService.getInstance().updateBlueprintContentOrigin(bp.id, 'git', appId);
 
-  const old = await seedGeneration(appId, stackName, OLD_DIGEST, OLD_COMPOSE);
+  const old = await seedGeneration(appId, stackName, OLD_DIGEST, oldCompose, oldFiles);
   const oldRolloutGenerationId = seedRolloutGeneration({
     appId, nodeId: node.id, generation: old, superseded: false,
   });
@@ -584,5 +594,120 @@ describe('runtime repair reads the target\'s acknowledged generation', () => {
     expect(outcome.status).toBe('repair_held');
     expect(outcome.holdReason).toBe('recovery_bound');
     expect(deploySpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('a repair never starts a stack without the environment files its generation delivers', () => {
+  const ENV_COMPOSE = 'services:\n  web:\n    image: nginx@sha256:old\n    env_file: config/app.env\n';
+  const ENV_FILES = { '.env': 'TAG=one\n', 'config/app.env': 'MODE=prod\n' };
+
+  async function composeRoot(): Promise<string> {
+    const dir = path.join(tmpDir, `env-repair-${counter}`);
+    await fs.mkdir(dir, { recursive: true });
+    return dir;
+  }
+
+  async function writeStack(dir: string, stackName: string, files: Record<string, string>): Promise<void> {
+    await fs.mkdir(path.join(dir, stackName), { recursive: true });
+    await fs.writeFile(path.join(dir, stackName, 'compose.yaml'), ENV_COMPOSE, 'utf8');
+    for (const [rel, content] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(dir, stackName, rel)), { recursive: true });
+      await fs.writeFile(path.join(dir, stackName, rel), content, 'utf8');
+    }
+  }
+
+  it('holds, without deploying, when the stack directory is gone and the repair would create it', async () => {
+    const dir = await composeRoot();
+    const { bp, node } = seedBlueprint(dir);
+    await seedGitManagedMidRollout(bp, node, ENV_FILES, ENV_COMPOSE);
+    const deploySpy = vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization');
+
+    const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+
+    expect(outcome.status).toBe('repair_held');
+    expect(outcome.holdReason).toBe('env_inputs_absent');
+    expect(outcome.error).toMatch(/environment file/);
+    expect(deploySpy).not.toHaveBeenCalled();
+  });
+
+  it('holds, without deploying, when a delivered file was removed from the stack', async () => {
+    const dir = await composeRoot();
+    const { bp, node } = seedBlueprint(dir);
+    await seedGitManagedMidRollout(bp, node, ENV_FILES, ENV_COMPOSE);
+    await writeStack(dir, bp.name, { '.env': 'TAG=one\n' });
+    const deploySpy = vi.spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization');
+
+    const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+
+    expect(outcome.status).toBe('repair_held');
+    expect(outcome.holdReason).toBe('env_inputs_absent');
+    expect(deploySpy).not.toHaveBeenCalled();
+  });
+
+  it('repairs as before when the stack and its delivered files are there, and asks the apply to check them again', async () => {
+    const dir = await composeRoot();
+    const { bp, node } = seedBlueprint(dir);
+    await seedGitManagedMidRollout(bp, node, ENV_FILES, ENV_COMPOSE);
+    await writeStack(dir, bp.name, ENV_FILES);
+    const deploySpy = vi
+      .spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization')
+      .mockResolvedValue({ status: 'active' });
+
+    const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+
+    expect(outcome).toEqual({ status: 'active' });
+    expect(deploySpy).toHaveBeenCalledTimes(1);
+    expect(deploySpy.mock.calls[0]?.[0]?.composeContent).toBe(ENV_COMPOSE);
+    expect(deploySpy.mock.calls[0]?.[0]?.requireEnvInputs).toEqual(['.env', 'config/app.env']);
+    expect(deploySpy.mock.calls[0]?.[0]?.envInputs).toBeUndefined();
+  });
+
+  it('asks a remote node for each file by mode only, and holds on a missing one', async () => {
+    const { bp, node } = seedBlueprint('/app/compose', 'remote');
+    await seedGitManagedMidRollout(bp, node, ENV_FILES, ENV_COMPOSE);
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget')
+      .mockReturnValue({ apiUrl: 'https://remote.example.com:1852', apiToken: 'tok', trustedLoopback: false });
+    const axios = (await import('axios')).default;
+    const deploySpy = vi
+      .spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization')
+      .mockResolvedValue({ status: 'active' });
+
+    const asked: string[] = [];
+    const get = vi.spyOn(axios, 'get').mockImplementation(async (url: string) => {
+      asked.push(url);
+      return { status: url.includes('config%2Fapp.env') ? 404 : 200, data: {} };
+    });
+    const held = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+    expect(held.status).toBe('repair_held');
+    expect(held.holdReason).toBe('env_inputs_absent');
+    expect(asked.every((url) => url.includes(`/api/stacks/${bp.name}/files/permissions?path=`))).toBe(true);
+    expect(deploySpy).not.toHaveBeenCalled();
+
+    get.mockImplementation(async () => ({ status: 503, data: { error: 'busy' } }));
+    const unknown = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+    expect(unknown.status).toBe('failed');
+    expect(deploySpy).not.toHaveBeenCalled();
+
+    get.mockImplementation(async () => ({ status: 200, data: {} }));
+    const repaired = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+    expect(repaired).toEqual({ status: 'active' });
+    expect(deploySpy.mock.calls[0]?.[0]?.requireEnvInputs).toEqual(['.env', 'config/app.env']);
+  });
+
+  it('checks nothing for a generation that recorded it delivers no environment files', async () => {
+    const dir = await composeRoot();
+    const { bp, node } = seedBlueprint(dir);
+    const fixture = await seedGitManagedMidRollout(bp, node, ENV_FILES, ENV_COMPOSE);
+    const { NO_ENV_INPUTS } = await import('../services/gitops/envInputEvidence');
+    GitOpsStore.getInstance().setGenerationEnvInputsDigest(fixture.old.generationId, NO_ENV_INPUTS);
+    const deploySpy = vi
+      .spyOn(BlueprintService.getInstance(), 'deployAuthorizedMaterialization')
+      .mockResolvedValue({ status: 'active' });
+
+    const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+
+    expect(outcome).toEqual({ status: 'active' });
+    expect(deploySpy.mock.calls[0]?.[0]?.requireEnvInputs).toBeUndefined();
   });
 });
