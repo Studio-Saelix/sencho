@@ -1323,6 +1323,7 @@ describe('age secret key redaction, escapes and mentions', () => {
       ['spaces inside the prefix', `AGE-SECRET-KEY-${' '.repeat(20)}1${data}`],
       ['a unicode escape inside the prefix', `AGE-SECRET-\\u000bKEY-1${data}`],
       ['a typo outside the key alphabet early in the key', `AGE-SECRET-KEY-1${data.slice(0, 10)}b${data.slice(11)}`],
+      ['several typos outside the key alphabet', `AGE-SECRET-KEY-1${data.slice(0, 5)}i${data.slice(6, 15)}o${data.slice(16, 30)}b${data.slice(31, 45)}1${data.slice(46)}`],
     ];
     for (const [name, form] of forms) {
       for (const scrubbed of [sanitizeForLog(`x ${form} y`), redactSensitiveText(`x ${form} y`)]) {

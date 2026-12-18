@@ -29,6 +29,8 @@ const PQ_KEY_DATA_MAX = 160;
  * AGE-SECRET-KEY-1, got ...") is left as written.
  */
 const KEY_DATA_MIN = 20;
+/** Characters outside the key alphabet those first data characters may hold, for a mistyped key. */
+const KEY_STRAYS_ALLOWED = 2;
 /** The Bech32 alphabet a key's data is written in. `b`, `i`, `o` and `1` are not in it. */
 const BECH32 = new Set('qpzry9x8gf2tvdw0s3jn54khce6mua7l');
 /** An escape a serialized log writes: `\n`, `\t`, `\"`, `\\`, `\u000b` and the like. */
@@ -45,10 +47,12 @@ const ESCAPE = /\\(?:u[0-9A-Fa-f]{4}|[nrtbfv"/\\])/y;
  * commas, dots, zero-width and other invisible characters, control
  * characters) and every escape of a serialized line (`\n`, `\t`, `\"`, `\\`,
  * `\u000b`) are separators. On that view the key is `AGE-SECRET-KEY-1` or
- * `AGE-SECRET-KEY-PQ-1` without its hyphens, then data from the key alphabet,
- * with one stray character allowed for a mistyped key, up to a key's length;
- * a run of more than 64 separators ends it. Fewer than 20 data characters is
- * a mention of the prefix, not a key, and is left alone. The matched span is
+ * `AGE-SECRET-KEY-PQ-1` without its hyphens, then its data up to a key's
+ * length; a run of more than 64 separators ends it. The prefix is a key when
+ * at least 18 of the next 20 data characters are in the key alphabet (two
+ * strays allowed for a mistyped key); then the whole data window is redacted,
+ * whatever it holds. Otherwise it is a mention of the prefix, left alone. The
+ * matched span is
  * mapped back and replaced in the text as written. One pass builds the view
  * and one scans it, so the cost is linear in the input.
  */
@@ -88,21 +92,17 @@ export function redactAgeSecretKeys(value: string): string {
     const pq = match[1] !== undefined;
     const dataStart = match.index + match[0].length;
     const limit = dataStart + (pq ? PQ_KEY_DATA_MAX : KEY_DATA_MAX);
+    // The data window runs to a long gap or a key's length. Whether it is a
+    // key is decided on its first characters only; once it is, the whole
+    // window is redacted, so a key with typos in it never keeps its tail.
     let end = dataStart;
+    while (end < flat.length && end < limit && flat[end] !== '|') end += 1;
+    if (end - dataStart < KEY_DATA_MIN) continue;
     let keyChars = 0;
-    let strays = 0;
-    // The data run ends at a long gap, at a key's length, or at a second
-    // character outside the key alphabet; it is taken through its last key
-    // character.
-    for (let j = dataStart; j < flat.length && j < limit && flat[j] !== '|'; j += 1) {
-      if (BECH32.has(flat[j])) {
-        keyChars += 1;
-        end = j + 1;
-      } else if (++strays > 1) {
-        break;
-      }
+    for (let j = dataStart; j < dataStart + KEY_DATA_MIN; j += 1) {
+      if (BECH32.has(flat[j])) keyChars += 1;
     }
-    if (keyChars < KEY_DATA_MIN) continue;
+    if (keyChars < KEY_DATA_MIN - KEY_STRAYS_ALLOWED) continue;
     spans.push({ start: origin[match.index], end: origin[end - 1] + 1, pq });
     prefix.lastIndex = end;
   }
