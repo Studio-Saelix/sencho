@@ -407,14 +407,14 @@ export class BlueprintService {
             }
             try {
                 composeContent = await readAppliedComposeContent(app, generation);
-                requireEnvInputs = await deliveredEnvInputPaths(app, generation);
+                requireEnvInputs = await deliveredEnvInputPaths(app, generation, store.getTarget(app.id, node.id));
             } catch (err) {
                 return { status: 'failed', error: BlueprintService.formatError(err) };
             }
         }
         // A repair carries no environment files: it re-applies compose and
-        // leaves the delivered files where they are. When the generation
-        // delivers some and one is gone (or the stack directory is, so the
+        // leaves the delivered files where they are. When the target received
+        // some with this generation and one is gone (or the stack directory is, so the
         // repair would create the stack), going ahead would start the services
         // on Compose defaults while the target kept its delivery evidence and
         // read as converged. Holding is the fail-closed choice over carrying the
