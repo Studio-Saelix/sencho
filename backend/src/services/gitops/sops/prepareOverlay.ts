@@ -349,6 +349,8 @@ function hubBlueprintRecoveryOwner(
 }
 
 /** Why a delivered env file cannot be classified, in the words a rollback refusal uses. */
+const NOT_A_DIRECTORY = 'a directory on its path is no longer a directory';
+
 function deliveredEnvRefusal(rel: string, stackName: string, why: string): Error {
   return new Error(
     `Rollback could not verify whether "${rel}" in stack "${stackName}" is encrypted: ${why}. Restore the file as the rollout delivered it, or remove it, then roll back again.`,
@@ -370,7 +372,8 @@ async function readDeliveredEnvFile(realStack: string, rel: string, stackName: s
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return null;
-    if (code === 'ENOTDIR') throw deliveredEnvRefusal(rel, stackName, 'it is no longer a regular file in the stack');
+    // A directory further up the path replaced by a file.
+    if (code === 'ENOTDIR') throw deliveredEnvRefusal(rel, stackName, NOT_A_DIRECTORY);
     throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
   }
   if (parent !== expectedParent) throw deliveredEnvRefusal(rel, stackName, 'a directory on its path is a link');
@@ -378,6 +381,9 @@ async function readDeliveredEnvFile(realStack: string, rel: string, stackName: s
   try {
     read = await readRegularFile(path.join(parent, path.basename(rel)), { noFollow: true, maxBytes: ENV_INPUT_FILE_CAP_BYTES });
   } catch (err) {
+    // The file's own directory replaced by a file: its path resolves, but
+    // nothing can be opened beneath it.
+    if ((err as NodeJS.ErrnoException).code === 'ENOTDIR') throw deliveredEnvRefusal(rel, stackName, NOT_A_DIRECTORY);
     throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
   }
   if (read.status === 'absent') return null;
@@ -390,10 +396,10 @@ async function readDeliveredEnvFile(realStack: string, rel: string, stackName: s
 
 /**
  * Read any other env candidate the way recovery always has: a link is
- * followed, there is no size cap, and an absent file is skipped. The one
- * difference is that the read never blocks: a FIFO or other file that is not
- * a regular file is refused at once (as a directory always was), instead of
- * holding the rollback, and its stack lease, while it waits.
+ * followed, there is no size cap, and an absent file is skipped. A file that is
+ * not a regular file (a link to `/dev/null`, a FIFO, a directory) holds no age
+ * document a rollback could decrypt, so it is skipped as well, and the read
+ * never blocks on one while the rollback holds the stack lease.
  */
 async function readCandidateEnvFile(target: string, rel: string, stackName: string): Promise<Buffer | null> {
   let read: Awaited<ReturnType<typeof readRegularFile>>;
@@ -402,11 +408,7 @@ async function readCandidateEnvFile(target: string, rel: string, stackName: stri
   } catch (err) {
     throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`, { cause: err });
   }
-  if (read.status === 'absent') return null;
-  if (read.status !== 'ok') {
-    throw new Error(`Rollback could not read "${rel}" for stack "${stackName}" to verify whether it is encrypted`);
-  }
-  return read.bytes;
+  return read.status === 'ok' ? read.bytes : null;
 }
 
 /**
