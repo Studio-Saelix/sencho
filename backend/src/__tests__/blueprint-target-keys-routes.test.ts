@@ -272,6 +272,13 @@ const IMPORT_PATH_SPELLINGS: Array<[string, 'import' | 'name' | 'none']> = [
   ['/stacks/app/blueprint-target-keys%5Cimport', 'none'],
   ['/%2573tacks/app/blueprint-target-keys/import', 'none'],
   ['/stacks/app/blueprint-target-keys/%2549mport', 'none'],
+  ['//stacks/app/blueprint-target-keys/import%3F', 'none'],
+  ['/stacks/app/blueprint-target-keys/import.', 'none'],
+  ['/stacks/app/blueprint-target-keys/import%00', 'none'],
+  ['/stacks/app/blueprint-target-keys/%%369mport', 'none'],
+  ['/stacks/app/blueprint-target-keys/import%EF%BC%8F', 'none'],
+  ['/stacks/app/blueprint-target-keys/%EF%BD%89mport', 'none'],
+  ['/stacks/app/blueprint-target-keys%EF%BC%8Fimport', 'none'],
 ];
 
 describe('the key import guard reads the path as the node routes it', () => {
@@ -280,16 +287,26 @@ describe('the key import guard reads the path as the node routes it', () => {
     for (const [spelling] of IMPORT_PATH_SPELLINGS) {
       expect(isBlueprintKeyImportPath(spelling), spelling).toBe(true);
     }
+    // The POSTs that carry no key, spelled exactly, pass whatever their names.
     for (const other of [
       '/stacks/app/blueprint-target-keys',
+      '/stacks/app/blueprint-target-keys/',
+      '/stacks/import/blueprint-target-keys',
+      '/stacks/import-svc/blueprint-target-keys',
       '/stacks/app/blueprint-target-keys/k1/pin',
-      '/stacks/app/blueprint-target-keys/importx',
       '/stacks/app/blueprint-target-keys/import/pin',
+      '/stacks/import/blueprint-target-keys/3f2a9c1e-import/pin',
       '/stacks/app/git-source/sops-identities/import',
-      '/stacks/app/files/blueprint-target-keys.import.txt',
-      '/stacks/app/blueprint-target-keys/k1',
+      '/stacks/import/deploy',
+      '/stacks/app/update',
+      '/blueprints/4/target-keys/2/import',
+      '/fleet-snapshots/import',
     ]) {
       expect(isBlueprintKeyImportPath(other), other).toBe(false);
+    }
+    // Wider than any router on purpose: anything else naming both is refused.
+    for (const wider of ['/stacks/app/blueprint-target-keys/importx', '/stacks/app/files/blueprint-target-keys.import.txt']) {
+      expect(isBlueprintKeyImportPath(wider), wider).toBe(true);
     }
   });
 
@@ -303,6 +320,63 @@ describe('the key import guard reads the path as the node routes it', () => {
       else if (res.status === 400 && res.body?.error === 'Invalid stack name') answer = 'name';
       expect(answer, spelling).toBe(routed);
       expect(isBlueprintKeyImportPath(spelling), spelling).toBe(true);
+    }
+  });
+});
+
+describe('raw spellings a client would normalize away', () => {
+  it('refuses backslash spellings sent byte for byte through the hub to a plain node', async () => {
+    const http = await import('http');
+    const net = await import('net');
+    let received = 0;
+    const node = http.createServer((_req, res) => { received += 1; res.writeHead(201); res.end('{}'); });
+    await new Promise<void>((resolve) => node.listen(0, '127.0.0.1', resolve));
+    const nodePort = (node.address() as import('net').AddressInfo).port;
+    const hub = http.createServer(app);
+    await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', resolve));
+    const hubPort = (hub.address() as import('net').AddressInfo).port;
+    const nodeId = DatabaseService.getInstance().getDb().prepare(
+      `INSERT INTO nodes (name, type, mode, compose_dir, is_default, status, api_url, api_token, created_at)
+       VALUES (?, 'remote', 'proxy', '/app/compose', 0, 'online', ?, 'tok', ?)`,
+    ).run(`plain-raw-${Date.now()}`, `http://127.0.0.1:${nodePort}`, Date.now()).lastInsertRowid as number;
+    const send = (rawPath: string) => new Promise<string>((resolve) => {
+      const body = JSON.stringify({ identity: 'AGE-SECRET-KEY-1SYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYNTHETICSYN' });
+      const sock = net.connect(hubPort, '127.0.0.1', () => sock.write(
+        `POST ${rawPath} HTTP/1.1\r\nHost: x\r\nCookie: ${adminCookie.split(';')[0]}\r\nx-node-id: ${nodeId}\r\n`
+        + `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+      ));
+      let out = '';
+      sock.on('data', (chunk) => { out += chunk; });
+      sock.on('end', () => resolve(out));
+      sock.on('error', () => resolve(out));
+    });
+    try {
+      for (const rawPath of [
+        '/api/stacks\\app\\blueprint-target-keys\\import',
+        '/API/STACKS\\app\\Blueprint-Target-Keys\\IMPORT',
+        '/api/stacks/app\\blueprint-target-keys\\import',
+      ]) {
+        const answer = await send(rawPath);
+        expect(answer.split('\r\n')[0], rawPath).not.toMatch(/ 2\d\d /);
+        if (/ 403 /.test(answer.split('\r\n')[0])) expect(answer, rawPath).toContain('KEY_IMPORT_TLS_REQUIRED');
+      }
+      expect(received).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => hub.close(() => resolve()));
+      await new Promise<void>((resolve) => node.close(() => resolve()));
+    }
+  });
+});
+
+describe('a confidential hop forwards every key route', () => {
+  it('lets each spelling through to an HTTPS node, and refuses only POST imports to a plain one', async () => {
+    const { blueprintKeyImportRefusal } = await import('../helpers/blueprintKeyImportGuard');
+    const https = { apiUrl: 'https://node.example:1852', apiToken: 't', trustedLoopback: false as const };
+    const plain = { apiUrl: 'http://node.example:1852', apiToken: 't', trustedLoopback: false as const };
+    for (const [spelling] of IMPORT_PATH_SPELLINGS) {
+      expect(blueprintKeyImportRefusal({ method: 'POST', path: spelling }, 5, https), spelling).toBeNull();
+      expect(blueprintKeyImportRefusal({ method: 'POST', path: spelling }, 5, plain), spelling).toMatch(/HTTPS/);
+      expect(blueprintKeyImportRefusal({ method: 'GET', path: spelling }, 5, plain), spelling).toBeNull();
     }
   });
 });
