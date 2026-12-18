@@ -8,8 +8,9 @@ const DEFAULT_MAX = 60;
 
 /** Shorten long free text for use inside an accessible name. */
 export function truncateForLabel(text: string, max = DEFAULT_MAX): string {
-  const trimmed = text.trim();
-  return trimmed.length > max ? `${trimmed.slice(0, max).trimEnd()}...` : trimmed;
+  // Count code points, not UTF-16 units, so a surrogate pair is never split.
+  const chars = Array.from(text.trim());
+  return chars.length > max ? `${chars.slice(0, max).join('').trimEnd()}...` : chars.join('');
 }
 
 /** "Delete user alice", or just "Delete user" when the row has no readable name. */
@@ -28,7 +29,7 @@ export function snapshotDisplayName(description: string | null | undefined, id: 
   return truncateForLabel(description ?? '') || String(id);
 }
 
-/** "Remove editor role on stack web @ node-1", written from the visible row text. */
+/** "Remove editor role on stack web at node-1", written from the visible row text. */
 export function roleAssignmentRemoveLabel(
   role: string,
   resourceType: string,
@@ -39,4 +40,19 @@ export function roleAssignmentRemoveLabel(
   const base = on ? `Remove ${role} role on ${on}` : `Remove ${role} role`;
   const node = (nodeLabel ?? '').trim();
   return node ? `${base} at ${node}` : base;
+}
+
+/** The rule id with the stack pattern it is scoped to, when the row has one. */
+export function ackScopeName(ruleId: string, stackPattern?: string | null): string {
+  const pattern = (stackPattern ?? '').trim();
+  return pattern ? `${ruleId} on ${pattern}` : ruleId;
+}
+
+/** "Details for web-1 on node-2"; the node is left out when it has no name. */
+export function containerDetailsLabel(
+  name: string | null | undefined,
+  id: string,
+  nodeName?: string | null,
+): string {
+  return rowLabel('Details for', ackScopeName(containerDisplayName(name, id), nodeName));
 }
