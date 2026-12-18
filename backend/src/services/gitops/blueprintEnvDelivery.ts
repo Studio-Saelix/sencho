@@ -254,7 +254,10 @@ export async function createBlueprintTargetKey(blueprintId: number, nodeId: numb
   return nodeAnswer(res, 'create the key');
 }
 
-/** Send an existing key to a node. Only over a confidential hop; the trusted-network mark never applies to a key. */
+/**
+ * Send an existing key to a node, pinned to this hub and Blueprint. Only over a
+ * confidential hop; the trusted-network mark never applies to a key.
+ */
 export async function importBlueprintTargetKey(
   blueprintId: number,
   nodeId: number,
@@ -269,9 +272,11 @@ export async function importBlueprintTargetKey(
   );
   if (refusal) throw new BlueprintKeyActionError(refusal, 403, 'KEY_IMPORT_TLS_REQUIRED');
   noteKeyNode(blueprint.id, nodeId);
+  // Pinned at import like a created key, so no other Blueprint can claim it by
+  // decrypting first before this one's first rollout.
   const res = await axios.post(
     keyUrl(target, blueprint.name, '/import'),
-    { identity, label },
+    { identity, label, pin: { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id } },
     nodeRequestOptions(target),
   );
   // A node's refusal of a pasted key is answered in the hub's own words. An
