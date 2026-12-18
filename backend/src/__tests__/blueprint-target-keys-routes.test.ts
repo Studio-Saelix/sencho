@@ -111,6 +111,27 @@ describe('Blueprint target key routes', () => {
     expect(listed.body.identities).toEqual([]);
   });
 
+  it('pins an import only on the hub service call, never from a browser or a request the hub forwarded', async () => {
+    const pin = { hubInstanceId: 'hub-x', blueprintId: 4 };
+    const fromBrowser = await request(app).post(`${base(stack())}/import`).set('Cookie', adminCookie)
+      .send({ identity: await throwawayIdentity(), pin });
+    expect(fromBrowser.status).toBe(400);
+    const forwarded = await request(app).post(`${base(stack())}/import`)
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .set('x-sencho-actor-role', 'admin')
+      .send({ identity: await throwawayIdentity(), pin });
+    expect(forwarded.status).toBe(400);
+
+    const stackName = stack();
+    const fromHub = await request(app).post(`${base(stackName)}/import`)
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ identity: await throwawayIdentity(), pin });
+    expect(fromHub.status).toBe(201);
+    expect(fromHub.body.pin).toEqual(pin);
+    const listed = await request(app).get(base(stackName)).set('Cookie', adminCookie);
+    expect(listed.body.identities.map((key: { pin: unknown }) => key.pin)).toEqual([pin]);
+  });
+
   it('refuses a viewer who tries to create a key', async () => {
     const res = await request(app).post(base(stack())).set('Cookie', viewerCookie).send({});
     expect(res.status).toBe(403);

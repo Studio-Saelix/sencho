@@ -186,6 +186,29 @@ describe('Blueprint key actions on a node', () => {
     }
   });
 
+  it('pins an imported key to this hub and Blueprint at import, on the node', async () => {
+    const { nodeId, blueprint } = seed();
+    const age = await import('age-encryption');
+    const identity = await age.generateIdentity();
+    // The node is this same app, reached over the hub's service call.
+    const nodeToken = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    vi.spyOn(axios, 'post').mockImplementation((async (url: string, body: unknown) => {
+      const answer = await request(app).post(new URL(url).pathname).set('Authorization', `Bearer ${nodeToken}`).send(body as object);
+      return { status: answer.status, data: answer.body };
+    }) as typeof axios.post);
+
+    const res = await request(app)
+      .post(`/api/blueprints/${blueprint.id}/target-keys/${nodeId}/import`)
+      .set('Cookie', adminCookie)
+      .send({ identity });
+
+    expect(res.status).toBe(201);
+    const pin = { hubInstanceId: hubInstanceIdForBlueprintKeys(), blueprintId: blueprint.id };
+    expect(res.body.pin).toEqual(pin);
+    const { SopsIdentityStore } = await import('../services/gitops/sops/identityStore');
+    expect(SopsIdentityStore.getInstance().listBlueprintTarget(blueprint.name).map((key) => key.pin)).toEqual([pin]);
+  });
+
   it('removes a key on the node', async () => {
     const { nodeId, blueprint } = seed();
     const del = vi.spyOn(axios, 'delete').mockResolvedValue({ status: 204, data: '' });

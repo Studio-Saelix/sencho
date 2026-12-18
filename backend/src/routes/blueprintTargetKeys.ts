@@ -80,6 +80,25 @@ async function refuseNonBlueprintStack(req: Request, res: Response, stackName: s
  * message, and anything else a fixed one too: an error raised while handling a
  * pasted key may quote it, so no error text reaches the response.
  */
+/**
+ * The pin a key is created or imported with. Only the hub, acting from its
+ * Blueprint, knows which hub and Blueprint the key is for, so only a role-free
+ * hub service call may name one: a user request the hub forwards is a machine
+ * hop too, and must not choose a pin. Anyone else attaches an unpinned key,
+ * pinned on its first successful decrypt. Undefined when no pin was asked for;
+ * null when the request was refused here.
+ */
+function pinFromHub(req: Request, res: Response): BlueprintTargetPin | undefined | null {
+  const body = (req.body ?? {}) as { pin?: unknown };
+  if (body.pin === undefined) return undefined;
+  const parsed = parseBlueprintKeyPin(body.pin);
+  if (!parsed || !isHubLeafMachineHop(req) || req.hubBackgroundCall !== true) {
+    res.status(400).json({ error: 'A key is pinned at creation or import only by the hub' });
+    return null;
+  }
+  return parsed;
+}
+
 function writeFailure(res: Response, error: unknown, action: string): void {
   if (error instanceof InvalidAgeIdentityError) {
     res.status(400).json({ error: error.message, code: 'invalid_age_identity' });
@@ -100,24 +119,11 @@ blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}`, async (req: Request, res
   const stackName = stackNameOf(req, res);
   if (!stackName) return;
   if (!requirePermission(req, res, 'stack:edit', 'stack', stackName)) return;
-  const body = (req.body ?? {}) as { label?: unknown; pin?: unknown };
-  let pin: BlueprintTargetPin | undefined;
-  if (body.pin !== undefined) {
-    // Only the hub, creating the key from its Blueprint, knows which hub and
-    // Blueprint the key is for. Anyone else creates an unpinned key, pinned on
-    // its first successful decrypt.
-    // A role-free hub service call only: a user request the hub forwards is a
-    // machine hop too, and must not choose a pin.
-    const parsed = parseBlueprintKeyPin(body.pin);
-    if (!parsed || !isHubLeafMachineHop(req) || req.hubBackgroundCall !== true) {
-      res.status(400).json({ error: 'A key is pinned at creation only by the hub' });
-      return;
-    }
-    pin = parsed;
-  }
+  const pin = pinFromHub(req, res);
+  if (pin === null) return;
   try {
     if (await refuseNonBlueprintStack(req, res, stackName)) return;
-    const label = typeof body.label === 'string' ? body.label.slice(0, 120) : null;
+    const label = typeof req.body?.label === 'string' ? req.body.label.slice(0, 120) : null;
     const created = await SopsIdentityStore.getInstance().generateBlueprintTarget({ stackName, label, pin });
     res.locals.auditSummary = `Created a Blueprint key for stack "${stackName}" (recipient ${created.recipient})`;
     res.status(201).json(created);
@@ -135,10 +141,12 @@ blueprintTargetKeysRouter.post(`/:stackName/${SUFFIX}/import`, async (req: Reque
     res.status(400).json({ error: 'identity is required' });
     return;
   }
+  const pin = pinFromHub(req, res);
+  if (pin === null) return;
   try {
     if (await refuseNonBlueprintStack(req, res, stackName)) return;
     const label = typeof req.body?.label === 'string' ? req.body.label.slice(0, 120) : null;
-    const imported = await SopsIdentityStore.getInstance().importBlueprintTarget({ stackName, identity, label });
+    const imported = await SopsIdentityStore.getInstance().importBlueprintTarget({ stackName, identity, label, pin });
     res.locals.auditSummary = `Imported a Blueprint key for stack "${stackName}" (recipient ${imported.recipient})`;
     res.status(201).json(imported);
   } catch (error) {
