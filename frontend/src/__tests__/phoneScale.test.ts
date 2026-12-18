@@ -31,7 +31,7 @@ describe('no transform scale on phone controls', () => {
 
   it('no interactive element keeps a scale below md', () => {
     const hits = Object.entries(SOURCES).flatMap(([file, text]) =>
-      scaledInteractiveLines(text).map((line) => `${file.replace('../', '')}:${line}`),
+      scaledInteractiveLines(text).map((line) => `${file.slice('../'.length)}:${line}`),
     );
     expect(hits).toEqual([]);
   });
