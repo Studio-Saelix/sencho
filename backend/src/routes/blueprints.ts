@@ -70,7 +70,6 @@ import {
     encodeGitOpsApprovedTargetEffectJson,
 } from '../services/gitops/json';
 import { isDebugEnabled } from '../utils/debug';
-import path from 'path';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isSqliteUniqueViolation, getErrorMessage } from '../utils/errors';
@@ -814,15 +813,16 @@ blueprintsRouter.post('/env-inputs-presence', async (req: Request, res: Response
         res.status(400).json({ error: 'paths must be a list of stack-relative environment file paths' });
         return;
     }
-    const baseDir = path.resolve(NodeRegistry.getInstance().getComposeDir(req.nodeId));
-    const stackDir = path.resolve(baseDir, body.stackName);
-    if (!stackDir.startsWith(baseDir + path.sep)) {
-        res.status(400).json({ error: 'Invalid path' });
-        return;
-    }
     try {
-        res.json({ contractVersion: 1, missing: await envInputAbsence(stackDir, paths) });
+        res.json({
+            contractVersion: 1,
+            missing: await envInputAbsence(NodeRegistry.getInstance().getComposeDir(req.nodeId), body.stackName, paths),
+        });
     } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === 'INVALID_PATH') {
+            res.status(400).json({ error: 'Invalid path' });
+            return;
+        }
         console.error('[Blueprints] env input presence check failed:', sanitizeForLog(getErrorMessage(error, 'unknown')));
         res.status(500).json({ error: 'Could not check the environment files on this node' });
     }

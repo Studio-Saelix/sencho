@@ -23,7 +23,7 @@ export function sanitizeForLog(value: unknown): string {
 const KEY_GAP = '[\\s\\u200B-\\u200D\\u2060\\uFEFF]{0,4}';
 /** A literal spelled so that up to four gap characters may sit between any two of its characters. */
 function spelledWithGaps(literal: string): string {
-  return literal.split('').map((ch) => ch.replace(/[-]/g, '\\-')).join(KEY_GAP);
+  return literal.split('').map((ch) => ch.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&')).join(KEY_GAP);
 }
 // An age secret key is Bech32: `AGE-SECRET-KEY-1` (or the post-quantum
 // `AGE-SECRET-KEY-PQ-1`), then data from the Bech32 alphabet. Matched without

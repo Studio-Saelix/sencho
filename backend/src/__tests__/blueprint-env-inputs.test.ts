@@ -492,3 +492,47 @@ describe('the kept-file message', () => {
     }
   });
 });
+
+describe('envInputAbsence keeps every look inside the stack', () => {
+  async function root(): Promise<{ base: string; stack: string }> {
+    const base = await fsPromises.mkdtemp(path.join(tmpDir, 'absence-root-'));
+    await fsPromises.mkdir(path.join(base, 'app', 'conf'), { recursive: true });
+    await fsPromises.writeFile(path.join(base, 'app', '.env'), 'A=1\n');
+    await fsPromises.writeFile(path.join(base, 'app', 'conf', 'app.env'), 'B=2\n');
+    return { base, stack: path.join(base, 'app') };
+  }
+
+  it('refuses a stack name that leaves the compose root, without looking', async () => {
+    const { envInputAbsence } = await import('../services/gitops/blueprintEnvInputs');
+    const { base } = await root();
+    const realpath = vi.spyOn(fsPromises, 'realpath');
+    try {
+      for (const name of ['..', '../app', '.', '', '/etc', path.join(path.dirname(base), 'elsewhere')]) {
+        await expect(envInputAbsence(base, name, ['.env']), JSON.stringify(name)).rejects.toMatchObject({ code: 'INVALID_PATH' });
+      }
+      expect(realpath).not.toHaveBeenCalled();
+    } finally {
+      realpath.mockRestore();
+    }
+  });
+
+  it('reads a file that leaves the stack, or sits under a link out of it, as not a regular file', async () => {
+    const { envInputAbsence } = await import('../services/gitops/blueprintEnvInputs');
+    const { base, stack } = await root();
+    const outside = await fsPromises.mkdtemp(path.join(tmpDir, 'absence-outside-'));
+    await fsPromises.writeFile(path.join(outside, 'x.env'), 'X=1\n');
+    expect(await envInputAbsence(base, 'app', ['.env', 'conf/app.env'])).toBeNull();
+    expect(await envInputAbsence(base, 'app', ['../x.env'])).toEqual({ path: '../x.env', state: 'not_regular' });
+    expect(await envInputAbsence(base, 'app', ['conf/../../x.env'])).toEqual({ path: 'conf/../../x.env', state: 'not_regular' });
+    // Its directory is inside the stack, but the name is the stack itself.
+    expect(await envInputAbsence(base, 'app', ['conf/..'])).toEqual({ path: 'conf/..', state: 'not_regular' });
+
+    await fsPromises.rm(path.join(stack, 'conf'), { recursive: true });
+    await fsPromises.symlink(outside, path.join(stack, 'conf'));
+    expect(await envInputAbsence(base, 'app', ['conf/x.env'])).toEqual({ path: 'conf/x.env', state: 'not_regular' });
+
+    await fsPromises.symlink(path.join(stack, 'gone.env'), path.join(stack, 'dangling.env'));
+    expect(await envInputAbsence(base, 'app', ['dangling.env'])).toEqual({ path: 'dangling.env', state: 'not_regular' });
+    expect(await envInputAbsence(base, 'missing-stack', ['.env'])).toEqual({ path: '.env', state: 'absent' });
+  });
+});

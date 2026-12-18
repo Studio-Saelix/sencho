@@ -467,8 +467,8 @@ export class BlueprintService {
     ): Promise<{ kind: 'present' } | { kind: 'absent' } | { kind: 'unverifiable' } | { kind: 'failed'; error: string }> {
         if (node.type === 'local') {
             try {
-                const stackDir = path.resolve(NodeRegistry.getInstance().getComposeDir(node.id), blueprintName);
-                return (await envInputAbsence(stackDir, paths)) === null ? { kind: 'present' } : { kind: 'absent' };
+                const absence = await envInputAbsence(NodeRegistry.getInstance().getComposeDir(node.id), blueprintName, paths);
+                return absence === null ? { kind: 'present' } : { kind: 'absent' };
             } catch (err) {
                 return { kind: 'failed', error: BlueprintService.formatError(err) };
             }
@@ -1918,10 +1918,7 @@ export class BlueprintService {
                 // and before anything is created or written.
                 const required = options.requireEnvInputs ?? [];
                 if (required.length > 0) {
-                    const absent = await envInputAbsence(
-                        path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId), stackName),
-                        required,
-                    );
+                    const absent = await envInputAbsence(NodeRegistry.getInstance().getComposeDir(nodeId), stackName, required);
                     if (absent !== null) throw new EnvInputsAbsentError(absent.path, absent.state);
                 }
                 if (stackExists) {
