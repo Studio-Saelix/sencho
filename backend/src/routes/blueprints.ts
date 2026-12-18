@@ -9,6 +9,7 @@ import {
     type DriftMode,
 } from '../services/DatabaseService';
 import { BlueprintService, BlueprintNameConflictError, BlueprintOwnershipProbeError } from '../services/BlueprintService';
+import { ComposeProjectClaimError } from '../services/ComposeService';
 import { DeployedStackDeletionService } from '../services/DeployedStackDeletionService';
 import { refuseIfSelfStack } from '../helpers/selfStackGuard';
 import { markCommunitySupportMilestone } from '../helpers/communitySupportMilestone';
@@ -643,6 +644,12 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
         }
         if (error instanceof BlueprintNameConflictError) {
             res.status(409).json({ error: error.message, code: 'name_conflict' });
+            return;
+        }
+        // The project-claim guard refused before Compose started anything, so
+        // the hub is told why, as the stack deploy route answers it.
+        if (error instanceof ComposeProjectClaimError) {
+            res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
             return;
         }
         if (error instanceof BlueprintOwnershipProbeError) {

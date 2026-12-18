@@ -8,7 +8,7 @@ import {
     type BlueprintDeploymentStatus,
     type Node,
 } from './DatabaseService';
-import { ComposeService } from './ComposeService';
+import { ComposeProjectClaimError, ComposeService } from './ComposeService';
 import { StackOpLockService, stackOpSkipMessage, type StackOpAction } from './StackOpLockService';
 import { DeployedStackDeletionService } from './DeployedStackDeletionService';
 import { FileSystemService } from './FileSystemService';
@@ -564,6 +564,12 @@ export class BlueprintService {
                     || `A stack named "${blueprint.name}" already exists on this node and is not managed by this blueprint.`,
                 );
             }
+            // The node refused on its project-claim guard: the reason is the
+            // deploy failure, not a skipped apply.
+            const claimRefusal = BlueprintService.extractApiCode(res.data) === 'project_claim_conflict'
+                ? BlueprintService.extractApiError(res.data)
+                : null;
+            if (claimRefusal) throw new ComposeProjectClaimError(claimRefusal);
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {
@@ -1852,6 +1858,12 @@ export class BlueprintService {
                     || `A stack named "${blueprint.name}" already exists on this node and is not managed by this blueprint.`,
                 );
             }
+            // The node refused on its project-claim guard: the reason is the
+            // deploy failure, not a skipped apply.
+            const claimRefusal = BlueprintService.extractApiCode(res.data) === 'project_claim_conflict'
+                ? BlueprintService.extractApiError(res.data)
+                : null;
+            if (claimRefusal) throw new ComposeProjectClaimError(claimRefusal);
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {

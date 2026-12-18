@@ -36,6 +36,7 @@ import {
 } from './prunePlan';
 import type { NetworkingNetworkBase } from './network/networkingTypes';
 import { isValidStackName } from '../utils/validation';
+import { isStackDecryptOverlayPath } from './gitops/sops/overlay';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, sanitizeForLog } from '../utils/safeLog';
@@ -1628,6 +1629,7 @@ class DockerController {
         labels,
         ownStackDir,
         container.State === 'running',
+        { nodeId: this.nodeId, stackName },
       )) {
         return { safe: false, reason: 'container-outside-stack' };
       }
@@ -1996,6 +1998,7 @@ class DockerController {
       const foreignWorkingDir = await DockerController.existingForeignWorkingDir(
         labels,
         path.join(baseDirForProject, stackName),
+        { nodeId: this.nodeId, stackName },
       );
       if (foreignWorkingDir !== null) {
         return {
@@ -2012,6 +2015,7 @@ class DockerController {
         labels,
         path.join(baseDirForProject, stackName),
         container.State === 'running',
+        { nodeId: this.nodeId, stackName },
       );
       if (removedFolder !== null) {
         return {
@@ -2137,7 +2141,11 @@ class DockerController {
       // from such a removed folder is still a live claim: its stack folder is
       // gone, so the ownership index cannot see it, and an `up` here would
       // replace that container.
-      const foreignWorkingDir = await DockerController.existingForeignWorkingDir(labels, ownDir);
+      const foreignWorkingDir = await DockerController.existingForeignWorkingDir(
+        labels,
+        ownDir,
+        { nodeId: this.nodeId, stackName },
+      );
       if (foreignWorkingDir !== null) {
         return {
           safe: false,
@@ -2149,6 +2157,7 @@ class DockerController {
         labels,
         ownDir,
         container.State === 'running',
+        { nodeId: this.nodeId, stackName },
       );
       if (removedFolder !== null) {
         return {
@@ -5129,14 +5138,17 @@ class DockerController {
    * outside the compose root). A path that no longer exists names a moved or
    * renamed folder, which is not a competitor for the project name. When a
    * config file inside the stack folder establishes the stack's own project,
-   * an outside project directory is not a competitor either.
+   * an outside project directory is not a competitor either, and neither is
+   * the stack's own decrypt overlay (see `isStackDecryptOverlayPath`).
    */
   private static async existingForeignWorkingDir(
     labels: Record<string, string>,
     stackDir: string,
+    own: { nodeId: number; stackName: string },
   ): Promise<string | null> {
     const workingDir = labels['com.docker.compose.project.working_dir'];
     if (!workingDir || !path.isAbsolute(workingDir)) return null;
+    if (isStackDecryptOverlayPath(workingDir, own.nodeId, own.stackName)) return null;
     const lexical = path.resolve(workingDir);
     if (DockerController.pathIsWithin(lexical, stackDir)) return null;
     const real = DockerController.realPathOrNull(lexical);
@@ -5162,11 +5174,17 @@ class DockerController {
    * though no stack folder is left for the teardown roster to list. A stopped
    * container, and a container whose folder still exists, are handled by the
    * existing ownership rules instead.
+   *
+   * A Git deploy with encrypted inputs runs Compose in a per-deploy decrypt
+   * overlay that is destroyed when the deploy ends, so the stack's own running
+   * containers record a folder that no longer exists. That overlay is this
+   * stack's previous working folder, not a removed copy of the project.
    */
   private static async runningContainerFromRemovedFolder(
     labels: Record<string, string> | undefined,
     stackDir: string,
     running: boolean,
+    own: { nodeId: number; stackName: string },
   ): Promise<string | null> {
     if (!running || !labels) return null;
     // `--project-directory` may point elsewhere while the stack's own config
@@ -5174,6 +5192,7 @@ class DockerController {
     if (DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
     const workingDir = labels['com.docker.compose.project.working_dir'];
     if (!workingDir || !path.isAbsolute(workingDir)) return null;
+    if (isStackDecryptOverlayPath(workingDir, own.nodeId, own.stackName)) return null;
     const lexical = path.resolve(workingDir);
     if (DockerController.pathIsWithin(lexical, stackDir)) return null;
     const real = DockerController.realPathOrNull(lexical);

@@ -279,6 +279,40 @@ describe('BlueprintService remote deploy', () => {
         expect(dep?.last_error).toContain('HTTP 500');
     });
 
+    it('records the node\'s project-claim refusal as the deploy failure, on both remote apply paths', async () => {
+        const node = seedRemoteNode();
+        const bp = seedBlueprint([node.id]);
+        const nodeObj = DatabaseService.getInstance().getNode(node.id)!;
+        const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
+        const reason = `Sencho cannot run this operation on "${bpObj.name}" because the Compose project has a running container from a folder that no longer exists (gone). Nothing was started or replaced; stop or remove that container, then try again.`;
+
+        vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: [] });
+        vi.spyOn(axios, 'put').mockResolvedValue({ status: 200, data: {} });
+        vi.spyOn(axios, 'post').mockResolvedValue({
+            status: 409,
+            data: { error: reason, code: 'project_claim_conflict', failureClass: 'pre_mutation' },
+        });
+
+        const direct = await BlueprintService.getInstance().deployToNode(bpObj, nodeObj);
+        expect(direct).toMatchObject({ status: 'failed', error: reason });
+        expect(DatabaseService.getInstance().getDeployment(bp.id, node.id)?.last_error).toBe(reason);
+
+        const rollout = await BlueprintService.getInstance().deployAuthorizedMaterialization({
+            blueprint: bpObj,
+            node: nodeObj,
+            composeContent: bpObj.compose_content,
+            marker: {
+                blueprintId: bpObj.id,
+                revision: bpObj.revision,
+                lastApplied: Date.now(),
+                applicationId: 'app-1',
+                bindingRevision: 'intent-1',
+            },
+            auditPath: `/api/blueprints/${bpObj.id}/rollout/app-1`,
+        });
+        expect(rollout).toMatchObject({ status: 'failed', error: reason });
+    });
+
     it('refuses to deploy when an unmanaged stack of the same name exists on the remote', async () => {
         const node = seedRemoteNode();
         const bp = seedBlueprint([node.id]);
