@@ -23,7 +23,7 @@ import { isValidRelativeStackPath } from '../../utils/validation';
 import { sanitizeForLog } from '../../utils/safeLog';
 import { readRegularFile } from '../../utils/regularFileRead';
 import { classifyInputEncryption, parseSecretCapabilityFromJson } from './sops/capability';
-import type { InputEncryptionKind } from './sops/types';
+import type { InputEncryptionKind, SecretCapability } from './sops/types';
 import type { GitOpsApplicationRow, GitOpsGenerationRow } from './types';
 import { stackManagedRoot } from './directApplication';
 import { CANDIDATE_COMPLETE_MARKER } from '../GitProjectManifestService';
@@ -132,6 +132,25 @@ export class MaterializationMissingError extends Error {
     super(message, options);
     this.name = 'MaterializationMissingError';
   }
+}
+
+/**
+ * The environment files a generation's capability says the rollout carries:
+ * its `env`-role inputs that the generation materialized. An input with no
+ * materialized path is one discovery found unmanaged (a `.env` or an optional
+ * `env_file` the repository does not hold): it belongs to the node's operator,
+ * the rollout neither delivers nor requires it, and a rollback leaves it to the
+ * ordinary read. Every reader of the delivered set takes it from here, so the
+ * bundle, the preflight, the dispatch, a repair's requirement and a rollback
+ * cannot disagree about it.
+ */
+export function deliveredCapabilityEnvPaths(capability: Pick<SecretCapability, 'inputs'> | null): string[] {
+  const paths: string[] = [];
+  for (const input of capability?.inputs ?? []) {
+    if (input.role !== 'env' || !input.materializedPath) continue;
+    paths.push(input.materializedPath);
+  }
+  return paths;
 }
 
 /** The applied directory of a generation, validated against the managed root. */
@@ -252,11 +271,7 @@ export async function readAppliedDeliveryBundle(
   declared.set('.env', false);
   for (const entry of declaredEnvFiles(composeContent)) addDeclared(entry.rawPath, entry.required);
   const capability = parseSecretCapabilityFromJson(genRow.secret_capability_json ?? null);
-  for (const input of capability?.inputs ?? []) {
-    if (input.role !== 'env') continue;
-    const rel = input.materializedPath ?? input.sourcePath;
-    if (rel) addDeclared(rel, true);
-  }
+  for (const rel of deliveredCapabilityEnvPaths(capability)) addDeclared(rel, true);
 
   const envInputs: DeliveryEnvInput[] = [];
   let total = 0;
