@@ -787,9 +787,13 @@ export class BlueprintService {
             }
         }
         if (envInputs.every((input) => input.encryption !== 'none')) return;
+        // The mark is read from the node's row as it stands now, not from the
+        // node this deploy was handed: that object was read before the awaited
+        // checks above, and a change of address or connection mode made since
+        // clears the mark.
         const transport = plaintextEnvTransport({
             confidential: isResolvedTargetConfidential(node.id, target),
-            trustedNetwork: node.env_trusted_network === true,
+            trustedNetwork: DatabaseService.getInstance().getNode(node.id)?.env_trusted_network === true,
         });
         if (transport === null) {
             throw new Error(

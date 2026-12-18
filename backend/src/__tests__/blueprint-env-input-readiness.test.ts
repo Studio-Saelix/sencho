@@ -98,6 +98,27 @@ describe('evaluateEnvInputReadiness', () => {
     expect(result?.secretTargets[0].readiness).toBe('transport_not_confidential');
   });
 
+  it('reads the trusted network mark after the awaited probes, so a mark cleared meanwhile is not reported', async () => {
+    const db = DatabaseService.getInstance();
+    db.setNodeEnvTrustedNetwork(remoteNodeId, true);
+    try {
+      const result = await readiness.evaluateEnvInputReadiness(
+        { bundle: bundle([input()]), requiredNodeIds: [remoteNodeId] },
+        deps({
+          transportConfidential: () => false,
+          // The node's address changes while the capability probe is awaited.
+          probeCapability: async () => {
+            db.setNodeEnvTrustedNetwork(remoteNodeId, false);
+            return 'supported';
+          },
+        }),
+      );
+      expect(result?.secretTargets[0].readiness).toBe('transport_not_confidential');
+    } finally {
+      db.setNodeEnvTrustedNetwork(remoteNodeId, false);
+    }
+  });
+
   it('decrypts on the hub only when a hub identity opens the file', async () => {
     const encrypted = input({ encryption: 'sops-age', recipients: [RECIPIENT] });
     const missing = await readiness.evaluateEnvInputReadiness(
