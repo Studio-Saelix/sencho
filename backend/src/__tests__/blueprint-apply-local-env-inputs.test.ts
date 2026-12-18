@@ -918,6 +918,18 @@ describe('a drift repair needs the delivered files already in the stack', () => 
     expect((await ask(ENV_INPUT_PRESENCE_BATCH + 1)).status).toBe(400);
   });
 
+  it('answers the hub\'s role-free presence call as a read, with no default admin', async () => {
+    const { isHubBackgroundRoute } = await import('../helpers/hubBackgroundRoutes');
+    expect(isHubBackgroundRoute({ method: 'POST', originalUrl: '/api/blueprints/env-inputs-presence' })).toBe(false);
+    const { blueprint } = await delivered();
+    const res = await request(app)
+      .post('/api/blueprints/env-inputs-presence')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ stackName: blueprint.name, paths: ['.env'] });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ contractVersion: 1, missing: null });
+  });
+
   it('answers the presence question to the hub only, and only for plain paths', async () => {
     const { blueprint } = await delivered();
     const fromBrowser = await request(app).post('/api/blueprints/env-inputs-presence').set('Cookie', adminCookie)

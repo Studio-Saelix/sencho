@@ -29,7 +29,7 @@ const WRITE_ROUTES = [
   ['POST', /^\/api\/stacks\/[^/]+\/blueprint-target-keys(?:\/import)?$/],
   ['DELETE', /^\/api\/stacks\/[^/]+\/blueprint-target-keys\/[^/]+$/],
   ['POST', /^\/api\/stacks\/[^/]+\/blueprint-target-keys\/[^/]+\/pin$/],
-  ['POST', /^\/api\/blueprints\/(?:sops-readiness|env-inputs-presence)$/],
+  ['POST', /^\/api\/blueprints\/sops-readiness$/],
   ['POST', /^\/api\/(?:auto-update\/execute-checked|image-updates\/(?:inspect-facts|refresh)|registry-delivery\/discover)$/],
   ['GET', /^\/api\/sealed-secrets(?:\/[^/]+){0,2}$/],
   ['POST', /^\/api\/sealed-secrets\/[^/]+$/],
