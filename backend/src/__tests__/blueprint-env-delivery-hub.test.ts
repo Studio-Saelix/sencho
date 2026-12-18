@@ -228,6 +228,26 @@ describe('Blueprint env delivery to a remote node', () => {
     expect(older.postSpy).not.toHaveBeenCalled();
   });
 
+  it('checks the trusted network mark again with nothing awaited before the send', async () => {
+    const { postSpy, deploy, node, db } = await setup({
+      target: { apiUrl: 'http://remote.example.com:1852', apiToken: 'tok', trustedLoopback: false },
+    });
+    db.setNodeEnvTrustedNetwork(node.id, true);
+    // The mark is cleared while the registry delivery step is awaited, after
+    // every earlier transport check has passed.
+    const outbound = await import('../helpers/registryDeliveryOutbound');
+    const real = outbound.prepareOutboundRegistryDeliveryBody;
+    vi.spyOn(outbound, 'prepareOutboundRegistryDeliveryBody').mockImplementation(async (args) => {
+      db.setNodeEnvTrustedNetwork(node.id, false);
+      return real(args);
+    });
+    const result = await deploy([{ path: '.env', encryption: 'none', content: 'A=1\n' }]);
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/plain HTTP/i);
+    expect(postSpy).not.toHaveBeenCalled();
+  });
+
   it('delivers over a confidential Pilot tunnel', async () => {
     const { postSpy, deploy } = await setup({
       target: { apiUrl: 'http://127.0.0.1:40001', apiToken: '', trustedLoopback: true },
