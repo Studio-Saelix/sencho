@@ -1187,3 +1187,45 @@ describe('age secret keys in log text', () => {
     }
   });
 });
+
+describe('age secret keys broken up in text', () => {
+  it('are redacted through spaces, hyphens, quotes, line breaks and zero-width characters, and in the post-quantum form', async () => {
+    const age = await import('age-encryption');
+    const key = await age.generateIdentity();
+    const data = key.slice('AGE-SECRET-KEY-1'.length);
+    const half = Math.floor(data.length / 2);
+    const forms = [
+      `AGE-SECRET-KEY-1${data.slice(0, half)} ${data.slice(half)}`,
+      `AGE-SECRET-KEY-1${data.slice(0, half)}-${data.slice(half)}`,
+      `AGE-SECRET-KEY-1${data.slice(0, half)}"${data.slice(half)}`,
+      `AGE-SECRET-KEY-1${data.slice(0, half)}\r\n${data.slice(half)}`,
+      `AGE-SECRET-KEY-1${data.slice(0, half)}\u200B${data.slice(half)}`,
+      `AGE-SECRET-\u200BKEY-1${data}`,
+      `AGE-SECRET-\r\nKEY-1${data}`,
+      `age-secret-key-1${data.toLowerCase()}`,
+    ];
+    for (const form of forms) {
+      for (const scrubbed of [sanitizeForLog(`bad key ${form}`), redactSensitiveText(`bad key ${form}`)]) {
+        expect(leakedFragment(scrubbed.toUpperCase(), key), JSON.stringify(form)).toBeNull();
+        expect(scrubbed, JSON.stringify(form)).toContain('AGE-SECRET-KEY-1[redacted]');
+      }
+    }
+    const pq = `AGE-SECRET-KEY-PQ-1${data}${data}`;
+    expect(redactSensitiveText(`bad ${pq}`)).toBe('bad AGE-SECRET-KEY-PQ-1[redacted]');
+  });
+
+  it('stays linear on long hostile input', () => {
+    const inputs = [
+      'AGE-SECRET-KEY-1' + 'Q '.repeat(200_000),
+      'AGE-SECRET-KEY-'.repeat(60_000),
+      'A'.repeat(1_000_000),
+      ('AGE-SECRET-KEY-1' + '- '.repeat(3)).repeat(40_000),
+    ];
+    for (const input of inputs) {
+      const started = Date.now();
+      redactSensitiveText(input);
+      sanitizeForLog(input);
+      expect(Date.now() - started).toBeLessThan(1_500);
+    }
+  });
+});

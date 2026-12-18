@@ -124,11 +124,13 @@ export class SopsIdentityStore {
     let recipient: string;
     try {
       recipient = await age.identityToRecipient(trimmed);
-    } catch {
+    } catch (err) {
       // The parser's message quotes the whole input, which for a key with one
       // character wrong is a key that its checksum can correct back to the
       // real one. It is dropped, not wrapped as a cause, so no log or response
-      // can carry it.
+      // can carry it. The error's class alone is logged, so a fault that is not
+      // a bad key (a missing module, say) still shows up.
+      console.warn('[SopsIdentityStore] A pasted age key did not parse (%s)', err instanceof Error ? err.name : typeof err);
       throw new InvalidAgeIdentityError();
     }
     return this.insertIdentity({
