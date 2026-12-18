@@ -122,7 +122,7 @@ The admin and node-admin roles carry all of these. The deployer role carries sta
 
 ## Environment files
 
-A rollout carries the generation's environment files with its compose file: the stack-root `.env` the source syncs, every file a service names with `env_file`, and every environment file the source records. Each target receives the files the generation holds, written owner-only (mode 600), before Compose starts. Authorization checks every target first. A target that cannot receive a file is refused before anything changes, with a reason that names the node, the file, and what to do, so a rollout never starts services on compose defaults. A target counts as deployed only once the node confirms it received every file.
+A rollout carries the generation's environment files with its compose file: the stack-root `.env` the source syncs, every file a service names with `env_file`, and every environment file the source records. Each target receives the files the generation holds, written owner-only (mode 600), before Compose starts. Authorization checks every target first. A target that cannot receive a file is refused before anything changes, with a reason that says what to do and names the file, the node, or both, whichever the cause concerns, so a rollout never starts services on compose defaults. A target counts as deployed only once the node confirms it received every file.
 
 The Blueprint sheet's **Environment files** section shows each node's state and the verbs that fix a refusal.
 
@@ -132,23 +132,26 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
 | The node runs a Sencho version that cannot receive environment files | Upgrade the node |
 | The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |
-| A file the compose requires is a link, a directory, or outside the stack directory | Make it a regular file inside the stack directory in the repository |
+| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), or a file the compose requires is outside the stack directory | Make it a regular file inside the stack directory in the repository |
 | A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
-| A file is encrypted and no key on the node opens it | Create a key on the node and add its recipient to the file (see below) |
+| A file is encrypted and no key opens it on the node that holds the Git source | Add the key in the source's [Repository secrets](/features/git-secrets) |
+| A file is encrypted and no key on another node opens it | Create a key on the node and add its recipient to the file (see [Encrypted environment files](#encrypted-environment-files)) |
+| Sencho cannot confirm that the node can receive the files | Check that the node is online, then retry |
 
 Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists them per node as "not delivered by the rollout and must exist on the node", up to 200 per node, and says so when there are more.
 
 ### Encrypted environment files
 
-A SOPS-encrypted environment file is decrypted on the node that runs it, with an age key that node holds, only in a short-lived overlay while Compose starts the services. Ciphertext is what travels and what stays on disk; keys never leave the node they are on.
+A SOPS-encrypted environment file is decrypted on the node that runs it, with an age key that node holds, only in a short-lived overlay while Compose starts the services. Ciphertext is what travels and what stays on disk; keys never leave the node they are on. A manual deploy, update, or image pull of the stack on a node is refused while one of its environment files holds ciphertext, because Compose would pass the ciphertext to the containers. Roll the Blueprint out instead, which decrypts it.
 
-- **This node** (the one that holds the Git source) decrypts with the keys in the source's [Repository secrets](/features/git-secrets).
-- **Every other node** holds its own keys for this Blueprint. **Create key on** a node in the Environment files section, then add the recipient it shows to the file. A key is tied to this Blueprint and to the Sencho instance that created it or first used it, so it never opens files for another Blueprint, even one with the same stack name. A key pinned elsewhere shows **Use for this Blueprint**, which moves it here after a confirmation and is recorded in the audit log; it then stops opening the other Blueprint's files.
+- The node that holds the Git source decrypts with the keys in the source's [Repository secrets](/features/git-secrets). Its row in the Environment files section reads "uses the source's keys".
+- Every other node holds its own keys for this Blueprint. In the Environment files section, choose **Create key on** followed by the node's name, then add the recipient it shows to the file. A key is tied to this Blueprint and to the Sencho instance that created it or first used it, so it never opens files for another Blueprint, even one with the same stack name. A key pinned elsewhere shows **Use for this Blueprint**, which moves it here after a confirmation and is recorded in the audit log; it then stops opening the other Blueprint's files.
 
-To deliver one file to several nodes, encrypt it to every node's recipient:
+To deliver one file to several nodes, encrypt it to every node's recipient. **Create key on** and **Import key** appear only once the accepted generation holds an age-encrypted file, so the order is:
 
-1. Create a key on each node that runs the Blueprint, and copy each recipient.
-2. List every recipient in `.sops.yaml`:
+1. Encrypt the file to the source's recipient, commit, and push, then **Pull source** and **Accept source**.
+2. In the Environment files section, create a key on each other node that runs the Blueprint, and copy each recipient. The buttons sit on each node's row, including the row of a node a rollout refused for lack of a key.
+3. List every recipient in `.sops.yaml`:
 
    ```yaml
    creation_rules:
@@ -159,22 +162,24 @@ To deliver one file to several nodes, encrypt it to every node's recipient:
          age1...node-b
    ```
 
-   The source node's recipient is needed only for this node's own target and for validating the source.
-3. Run `sops updatekeys .env`, commit, and push. Authorize the rollout again.
+   The source's recipient stays in the list: Sencho opens the file with it on the node that holds the Git source, both to validate the source and for a rollout to that node.
+4. Run `sops updatekeys .env`, commit, and push. Pull and accept the new commit, then authorize the rollout again.
 
 To add a node, repeat the steps for its recipient. To retire a node, remove its recipient, run `sops updatekeys`, and remove the key on that node. Removing a recipient does not revoke values the node already decrypted. If a key is stolen, rotate the secret values themselves, not only the recipients.
 
-**Import key** sends an existing age key to the node. Sencho sends it only when the node is reached over HTTPS or a Pilot tunnel that connects over HTTPS, whatever else is configured. Prefer **Create key**, which sends nothing secret.
+**Import key** sends an existing age key to the node. Sencho sends it only when the node is reached over HTTPS or a Pilot tunnel that connects over HTTPS, whatever else is configured. Prefer **Create key on**, which sends nothing secret.
 
-A key stays on its node when the Blueprint is withdrawn from it. The withdrawal confirmation lists the keys left behind and offers to remove them to anyone who may manage keys on that node, and the Environment files section lists such keys under **Left behind** with **Remove**. The section stays on the Blueprint sheet after **Detach Git** or **Retire to Direct**, so keys from its Git-managed time can still be removed.
+A key stays on its node when the Blueprint is withdrawn from it. The withdrawal confirmation lists the keys left behind and, to anyone who holds `stack:edit` on that node, offers to remove them too. The Environment files section lists such keys under **Left behind**, each with a trash button whose confirmation reads **Remove key**. The section stays on the Blueprint sheet after **Detach Git** or **Retire to Direct**, so keys from its Git-managed time can still be removed. Remove them before deleting the Blueprint: deleting it leaves the keys on their nodes, and Sencho no longer lists them.
+
+The Environment files section is shown to a session that holds `node:read`, and a node's row appears only to someone who can read the stack on that node. **Create key on**, **Import key**, **Use for this Blueprint**, and the trash button need `stack:edit` on that node, and the phone layout does not offer them.
 
 ### Trusted network
 
-A plaintext environment file reaches a node over plain HTTP only when an admin marks that node as on a trusted network, from the node's details in the Fleet view. Marking is confirmed first, every change is recorded in the audit log, and the mark is cleared when the node's address or connection mode changes. While a file travels that way, the node's row in the Environment files section says "Sent unencrypted: node marked as trusted network". The mark never applies to a key import, and encrypted files need no mark.
+A plaintext environment file reaches a node over plain HTTP only when someone who holds `node:manage` on that node marks it as on a trusted network, from the node's details in the Fleet view. Marking is confirmed first, every change is recorded in the audit log, and the mark is cleared when the node's address or connection mode changes. While a file travels that way, the node's row in the Environment files section says "Sent unencrypted: node marked as trusted network". The mark never applies to a key import, and encrypted files need no mark.
 
 ### When a delivered file is edited on the node
 
-A later rollout replaces each file it delivers. A file an earlier rollout delivered and the generation no longer declares is removed, unless it was edited on the node since: an edited file is left in place and reported on the node's row. When Compose still reads that file (the stack-root `.env`, or a file a service names with `env_file`), the target is held short of exact convergence. Delete the file on the node, or put it back in Git; the next rollout then clears the hold. Drift repair never deletes or rewrites it. An edit to a delivered file between rollouts takes effect only when the next rollout writes the file.
+A later rollout replaces each file it delivers, so a change made to one on the node lasts only until then: a Compose command run on the node reads the edited file in the meantime, and the next rollout writes the delivered content over it. A file an earlier rollout delivered and the generation no longer declares is removed, unless it was edited on the node since or is no longer a regular file there; such a file is left in place. When Compose still reads that file (the stack-root `.env`, or a file a service names with `env_file`), the target is held short of exact convergence, and the GitOps section lists the hold among the things Sencho could not prove, not in the Environment files section. A kept file that Compose no longer reads is left in place and not reported. Delete the file on the node, or put it back in Git; the next rollout then clears the hold. Drift repair never deletes or rewrites it.
 
 A rollback restores the previous files from the node's recovery generation, which stores environment files encrypted with the node's instance key and readable only by its owner. An encrypted file is decrypted for the restore with the same keys a rollout uses, and a restore that finds ciphertext it cannot decrypt is refused before Compose starts.
 
@@ -240,7 +245,7 @@ Retire is refused while deployments are still active. Withdraw them first, then 
   </Accordion>
 
   <Accordion title="A node is refused because no key opens an encrypted file">
-    Open the Blueprint's **Environment files** section, choose **Create key on** that node, add the recipient to `.sops.yaml`, run `sops updatekeys` on the file, commit, and authorize the rollout again. See [Encrypted environment files](#encrypted-environment-files).
+    Open the Blueprint's **Environment files** section, choose **Create key on** followed by that node's name, add the recipient to `.sops.yaml`, run `sops updatekeys` on the file, commit, and push. Pull and accept the new commit, then authorize the rollout again. On the node that holds the Git source, add the key in the source's [Repository secrets](/features/git-secrets) instead. See [Encrypted environment files](#encrypted-environment-files).
   </Accordion>
 
   <Accordion title="A node refuses a file because the one already there is too large">
