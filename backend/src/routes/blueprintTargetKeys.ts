@@ -14,7 +14,7 @@ import path from 'path';
 import { requirePermission } from '../middleware/permissions';
 import { FileSystemService } from '../services/FileSystemService';
 import { BLUEPRINT_MARKER_FILENAME } from '../helpers/blueprintMarker';
-import { SopsIdentityStore, type BlueprintTargetPin } from '../services/gitops/sops/identityStore';
+import { InvalidAgeIdentityError, SopsIdentityStore, type BlueprintTargetPin } from '../services/gitops/sops/identityStore';
 import { isHubLeafMachineHop, parseBlueprintKeyPin } from '../helpers/blueprintKeyPin';
 import { isValidStackName } from '../utils/validation';
 import { getErrorMessage } from '../utils/errors';
@@ -75,9 +75,18 @@ async function refuseNonBlueprintStack(req: Request, res: Response, stackName: s
   return false;
 }
 
+/**
+ * Answer a failed key write. A pasted key that is not valid gets its own fixed
+ * message, and anything else a fixed one too: an error raised while handling a
+ * pasted key may quote it, so no error text reaches the response.
+ */
 function writeFailure(res: Response, error: unknown, action: string): void {
+  if (error instanceof InvalidAgeIdentityError) {
+    res.status(400).json({ error: error.message, code: 'invalid_age_identity' });
+    return;
+  }
   console.error(`[BlueprintTargetKeys] ${action} failed:`, sanitizeForLog(getErrorMessage(error, 'unknown')));
-  res.status(400).json({ error: getErrorMessage(error, `Could not ${action}`) });
+  res.status(500).json({ error: `Could not ${action} on this node.` });
 }
 
 blueprintTargetKeysRouter.get(`/:stackName/${SUFFIX}`, (req: Request, res: Response): void => {

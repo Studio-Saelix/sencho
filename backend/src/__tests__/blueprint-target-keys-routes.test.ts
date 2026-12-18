@@ -11,6 +11,7 @@ import bcrypt from 'bcrypt';
 import fs from 'fs';
 import path from 'path';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_JWT_SECRET } from './helpers/setupTestDb';
+import { captureConsole, leakedFragment, oneCharacterOffKey } from './helpers/ageKeyLeak';
 
 let tmpDir: string;
 let app: import('express').Express;
@@ -84,6 +85,30 @@ describe('Blueprint target key routes', () => {
     const res = await request(app).post(`${base(stackName)}/import`).set('Cookie', adminCookie).send({ identity });
     expect(res.status).toBe(201);
     expect(JSON.stringify(res.body)).not.toContain(identity);
+  });
+
+  it('refuses a key with one character wrong without echoing, logging or auditing it', async () => {
+    const stackName = stack();
+    const identity = await oneCharacterOffKey();
+    // The parser this guards against quotes its input whole.
+    const age = await import('age-encryption');
+    await expect(age.identityToRecipient(identity)).rejects.toThrow(identity);
+    const audit = vi.spyOn(DatabaseService.getInstance(), 'insertAuditLog');
+    const consoleOut = captureConsole();
+    try {
+      const res = await request(app).post(`${base(stackName)}/import`).set('Cookie', adminCookie).send({ identity });
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('invalid_age_identity');
+      expect(res.body.error).toMatch(/not a valid age key/);
+      expect(leakedFragment(JSON.stringify(res.body), identity)).toBeNull();
+      expect(leakedFragment(consoleOut.text(), identity)).toBeNull();
+      expect(leakedFragment(JSON.stringify(audit.mock.calls), identity)).toBeNull();
+    } finally {
+      consoleOut.restore();
+      audit.mockRestore();
+    }
+    const listed = await request(app).get(base(stackName)).set('Cookie', adminCookie);
+    expect(listed.body.identities).toEqual([]);
   });
 
   it('refuses a viewer who tries to create a key', async () => {

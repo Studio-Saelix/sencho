@@ -16,13 +16,14 @@ import { DatabaseService, type Blueprint, type Node } from '../DatabaseService';
 import { NodeRegistry, type ProxyTarget } from '../NodeRegistry';
 import { BlueprintReconciler } from '../BlueprintReconciler';
 import { safeAxiosTransport } from '../../utils/outboundTarget';
-import { sanitizeForLog } from '../../utils/safeLog';
+import { redactAgeSecretKeys, sanitizeForLog } from '../../utils/safeLog';
 import { blueprintKeyImportRefusal } from '../../helpers/blueprintKeyImportGuard';
 import { GitOpsStore } from './store';
 import { decodePreflightEvidenceJson, preflightBlockReason, buildPreflightEvidence, type EnvInputTargetReadiness } from './preflight';
 import { nodeNameFromRecords } from './envInputReadiness';
 import { hubInstanceIdForBlueprintKeys } from './hubIdentity';
 import { readAppliedDeliveryBundle } from './blueprintEnvInputs';
+import { InvalidAgeIdentityError } from './sops/identityStore';
 
 const KEY_CALL_TIMEOUT_MS = 15_000;
 
@@ -273,7 +274,20 @@ export async function importBlueprintTargetKey(
     { identity, label },
     nodeRequestOptions(target),
   );
-  return nodeAnswer(res, 'import the key');
+  // A node's refusal of a pasted key is answered in the hub's own words. An
+  // older node quotes the whole key in its message, and a key with one
+  // character wrong is still the key, so that text is never relayed.
+  if (res.status === 400) {
+    throw new BlueprintKeyActionError(new InvalidAgeIdentityError().message, 400, 'invalid_age_identity');
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const message = (res.data as { error?: unknown } | null)?.error;
+    const relayed = typeof message === 'string' && message && !message.includes(identity.trim())
+      ? redactAgeSecretKeys(message)
+      : 'The node could not import the key.';
+    throw new BlueprintKeyActionError(relayed, res.status === 404 ? 502 : res.status);
+  }
+  return res.data;
 }
 
 /** Pin a node key to this hub and Blueprint. The hub names itself; the caller chooses neither. */

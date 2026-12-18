@@ -34,6 +34,17 @@ export type PublicBlueprintTargetIdentity = PublicSopsIdentity & { pin: Blueprin
 
 const NOT_BLUEPRINT_TARGET = `application_id != '${BLUEPRINT_TARGET_SCOPE}'`;
 
+/**
+ * A pasted key that is not a valid age secret key. Its message is fixed and
+ * never quotes the input: a key with one character wrong is still the key.
+ */
+export class InvalidAgeIdentityError extends Error {
+  constructor() {
+    super('That is not a valid age key. Paste the whole key: the line that starts with AGE-SECRET-KEY-1.');
+    this.name = 'InvalidAgeIdentityError';
+  }
+}
+
 export class SopsIdentityStore {
   private static instance: SopsIdentityStore | null = null;
 
@@ -98,7 +109,7 @@ export class SopsIdentityStore {
     });
   }
 
-  importIdentity(args: {
+  async importIdentity(args: {
     applicationId: string;
     stackName: string;
     identity: string;
@@ -107,18 +118,26 @@ export class SopsIdentityStore {
   }): Promise<PublicSopsIdentity> {
     const trimmed = args.identity.trim();
     if (!trimmed.startsWith('AGE-SECRET-KEY-1')) {
-      throw new Error('Invalid age identity format');
+      throw new InvalidAgeIdentityError();
     }
-    return import('age-encryption').then(async (age) => {
-      const recipient = await age.identityToRecipient(trimmed);
-      return this.insertIdentity({
-        applicationId: args.applicationId,
-        stackName: args.stackName,
-        identity: trimmed,
-        recipient,
-        label: args.label ?? null,
-        pin: args.pin,
-      });
+    const age = await import('age-encryption');
+    let recipient: string;
+    try {
+      recipient = await age.identityToRecipient(trimmed);
+    } catch {
+      // The parser's message quotes the whole input, which for a key with one
+      // character wrong is a key that its checksum can correct back to the
+      // real one. It is dropped, not wrapped as a cause, so no log or response
+      // can carry it.
+      throw new InvalidAgeIdentityError();
+    }
+    return this.insertIdentity({
+      applicationId: args.applicationId,
+      stackName: args.stackName,
+      identity: trimmed,
+      recipient,
+      label: args.label ?? null,
+      pin: args.pin,
     });
   }
 
