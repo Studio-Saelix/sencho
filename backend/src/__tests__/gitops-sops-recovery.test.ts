@@ -813,6 +813,17 @@ describe('a Direct stack\'s rollback reads its inputs as it always has', () => {
       fs.symlinkSync(path.join(outside, 'shared.env'), path.join(dir, 'shared.env'));
       DatabaseService.getInstance().setStackProjectEnvFiles(1, stackName, ['shared.env']);
     }, []],
+    ['a .env that is a link to /dev/null', async (dir) => {
+      const fs = await import('fs');
+      const path = await import('path');
+      fs.rmSync(path.join(dir, '.env'));
+      fs.symlinkSync('/dev/null', path.join(dir, '.env'));
+    }, []],
+    ['a secret that is a link to /dev/null', async (dir) => {
+      const fs = await import('fs');
+      const path = await import('path');
+      fs.symlinkSync('/dev/null', path.join(dir, 'empty.secret'));
+    }, [{ role: 'secret', encryption: 'none', recipientIds: [], sourcePath: 'empty.secret', materializedPath: 'empty.secret' }]],
     ['a configured project env file of 70 KiB', async (dir, stackName) => {
       const fs = await import('fs');
       const path = await import('path');

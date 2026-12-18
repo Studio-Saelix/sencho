@@ -370,10 +370,10 @@ describe('node-side Blueprint SOPS recovery', () => {
       if (prep && 'overlayDir' in prep) await destroyGitOpsOverlay(prep.binding);
     });
 
-    it('refuses a FIFO at an unlisted stack-root .env at once instead of waiting, and treats a FIFO marker as none', async () => {
+    it('skips a FIFO at an unlisted stack-root .env at once instead of waiting, and treats a FIFO marker as none', async () => {
       const { stackName, dir } = markedStack(35);
       execFileSync('mkfifo', [path.join(dir, '.env')]);
-      await expect(prepare(stackName, 35)).rejects.toThrow(/could not read "\.env"/);
+      expect(await prepare(stackName, 35)).toBeNull();
 
       const second = markedStack(36);
       fs.rmSync(path.join(second.dir, '.blueprint.json'));
@@ -457,6 +457,23 @@ describe('node-side Blueprint SOPS recovery', () => {
         expect(fs.readFileSync(path.join(prep.overlayDir, '.env'), 'utf8')).toContain('DB_PASSWORD=hunter2');
         await destroyGitOpsOverlay(prep.binding);
       }
+    });
+
+    it('refuses a delivered .env that is a link to /dev/null, naming why', async () => {
+      const { stackName, dir } = stackListing(48, ['.env']);
+      fs.symlinkSync('/dev/null', path.join(dir, '.env'));
+
+      await expect(prepareFor(stackName, 48)).rejects.toThrow(/"\.env".*no longer a regular file/);
+    });
+
+    it('refuses a delivered file whose directory, near or far, became a file, naming why', async () => {
+      const near = stackListing(49, ['conf/app.env']);
+      fs.writeFileSync(path.join(near.dir, 'conf'), 'not a directory\n');
+      await expect(prepareFor(near.stackName, 49)).rejects.toThrow(/"conf\/app\.env".*no longer a directory/);
+
+      const far = stackListing(50, ['conf/deep/app.env']);
+      fs.writeFileSync(path.join(far.dir, 'conf'), 'not a directory\n');
+      await expect(prepareFor(far.stackName, 50)).rejects.toThrow(/"conf\/deep\/app\.env".*no longer a directory/);
     });
 
     it('reads a large but valid plaintext .env under the cap and proceeds', async () => {
