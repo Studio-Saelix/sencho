@@ -132,7 +132,7 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
 | The node runs a Sencho version that cannot receive environment files | Upgrade the node |
 | The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |
-| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included) | Make it a regular file in the repository |
+| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), has a name Sencho reserves, or has a backslash in its path (Compose on Linux reads it as part of one file name) | Make it a regular file in the repository under a plain relative path |
 | A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
 | A file is encrypted and no key opens it on the node that holds the Git source | Add the key in the source's [Repository secrets](/features/git-secrets) |
 | A file is encrypted and no key on another node opens it | Create a key on the node and add its recipient to the file (see [Encrypted environment files](#encrypted-environment-files)) |
