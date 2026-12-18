@@ -257,6 +257,21 @@ const IMPORT_PATH_SPELLINGS: Array<[string, 'import' | 'name' | 'none']> = [
   ['/stacks/app/blueprint-target-keys//import', 'none'],
   ['/%73tacks/app/blueprint-target-keys/import', 'none'],
   ['/stacks/app/blueprint-target-keys/%49MPORT', 'none'],
+  ['/./stacks/app/blueprint-target-keys/import', 'none'],
+  ['/stacks;v=1/app/blueprint-target-keys/import', 'none'],
+  ['/stacks/app/blueprint-target-keys;v=1/import', 'none'],
+  ['/stacks/app/blueprint-target-keys/import;v=1', 'none'],
+  ['/stacks/app%2Fblueprint-target-keys/import', 'none'],
+  ['/stacks/app/blueprint-target-keys%2Fimport', 'none'],
+  ['/stacks/app/blueprint-target-keys%252Fimport', 'none'],
+  ['/stacks/x/%2e%2e/app/blueprint-target-keys/import', 'none'],
+  ['/stacks/x/../app/blueprint-target-keys/import', 'none'],
+  ['/stacks/app/./blueprint-target-keys/import', 'none'],
+  ['/stacks/app/blueprint-target-keys/%2e/import', 'none'],
+  ['/stacks/app/x/%2E%2E/blueprint-target-keys/import', 'none'],
+  ['/stacks/app/blueprint-target-keys%5Cimport', 'none'],
+  ['/%2573tacks/app/blueprint-target-keys/import', 'none'],
+  ['/stacks/app/blueprint-target-keys/%2549mport', 'none'],
 ];
 
 describe('the key import guard reads the path as the node routes it', () => {
@@ -271,6 +286,8 @@ describe('the key import guard reads the path as the node routes it', () => {
       '/stacks/app/blueprint-target-keys/importx',
       '/stacks/app/blueprint-target-keys/import/pin',
       '/stacks/app/git-source/sops-identities/import',
+      '/stacks/app/files/blueprint-target-keys.import.txt',
+      '/stacks/app/blueprint-target-keys/k1',
     ]) {
       expect(isBlueprintKeyImportPath(other), other).toBe(false);
     }
