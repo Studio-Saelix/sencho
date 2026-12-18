@@ -19,12 +19,20 @@ export function sanitizeForLog(value: unknown): string {
 }
 
 /** Longest run of separator characters a key may be broken by and still be followed. */
-const KEY_GAP_MAX = 16;
+const KEY_GAP_MAX = 64;
 /** Data characters after the separator `1`: exact for a standard key, generous for the post-quantum form. */
 const KEY_DATA_MAX = 58;
 const PQ_KEY_DATA_MAX = 160;
-/** A literal two-character escape as a serialized log writes a line break or tab. */
-const ESCAPED_BREAK = /\\[nrt]/y;
+/**
+ * Data characters, from the key alphabet, that must follow the prefix before
+ * anything is redacted. Text that only names the prefix ("expected
+ * AGE-SECRET-KEY-1, got ...") is left as written.
+ */
+const KEY_DATA_MIN = 20;
+/** The Bech32 alphabet a key's data is written in. `b`, `i`, `o` and `1` are not in it. */
+const BECH32 = new Set('qpzry9x8gf2tvdw0s3jn54khce6mua7l');
+/** An escape a serialized log writes: `\n`, `\t`, `\"`, `\\`, `\u000b` and the like. */
+const ESCAPE = /\\(?:u[0-9A-Fa-f]{4}|[nrtbfv"/\\])/y;
 
 /**
  * Replace every age secret key in text. A parser that rejects a key quotes it
@@ -35,24 +43,27 @@ const ESCAPED_BREAK = /\\[nrt]/y;
  * A key is found on a view of the text that keeps only letters and digits:
  * everything else (spaces, line breaks, quotes and `+` from a split string,
  * commas, dots, zero-width and other invisible characters, control
- * characters) and the escaped `\n`, `\r` and `\t` of a serialized line are
- * separators. On that view the key is `AGE-SECRET-KEY-1` or
- * `AGE-SECRET-KEY-PQ-1` without its hyphens, then its data, up to a key's
- * length; a run of more than sixteen separators ends it. The matched span is
+ * characters) and every escape of a serialized line (`\n`, `\t`, `\"`, `\\`,
+ * `\u000b`) are separators. On that view the key is `AGE-SECRET-KEY-1` or
+ * `AGE-SECRET-KEY-PQ-1` without its hyphens, then data from the key alphabet,
+ * with one stray character allowed for a mistyped key, up to a key's length;
+ * a run of more than 64 separators ends it. Fewer than 20 data characters is
+ * a mention of the prefix, not a key, and is left alone. The matched span is
  * mapped back and replaced in the text as written. One pass builds the view
  * and one scans it, so the cost is linear in the input.
  */
 export function redactAgeSecretKeys(value: string): string {
   // Most text holds no key; the native scans below decide that cheaply.
-  if (!/agesecretkey/i.test(value.replace(/\\[nrt]|[^0-9A-Za-z\\]+|\\/g, ''))) return value;
+  if (!/agesecretkey/i.test(value.replace(/\\(?:u[0-9A-Fa-f]{4}|[nrtbfv"/\\])|[^0-9A-Za-z\\]+|\\/g, ''))) return value;
   const view: string[] = [];
   const origin: number[] = [];
   let gap = 0;
   for (let i = 0; i < value.length;) {
-    ESCAPED_BREAK.lastIndex = i;
-    if (ESCAPED_BREAK.test(value)) {
-      gap += 2;
-      i += 2;
+    ESCAPE.lastIndex = i;
+    const escape = ESCAPE.exec(value);
+    if (escape) {
+      gap += escape[0].length;
+      i += escape[0].length;
       continue;
     }
     const ch = value[i];
@@ -75,9 +86,23 @@ export function redactAgeSecretKeys(value: string): string {
   let match: RegExpExecArray | null;
   while ((match = prefix.exec(flat)) !== null) {
     const pq = match[1] !== undefined;
-    let end = match.index + match[0].length;
-    const limit = end + (pq ? PQ_KEY_DATA_MAX : KEY_DATA_MAX);
-    while (end < flat.length && end < limit && flat[end] !== '|') end += 1;
+    const dataStart = match.index + match[0].length;
+    const limit = dataStart + (pq ? PQ_KEY_DATA_MAX : KEY_DATA_MAX);
+    let end = dataStart;
+    let keyChars = 0;
+    let strays = 0;
+    // The data run ends at a long gap, at a key's length, or at a second
+    // character outside the key alphabet; it is taken through its last key
+    // character.
+    for (let j = dataStart; j < flat.length && j < limit && flat[j] !== '|'; j += 1) {
+      if (BECH32.has(flat[j])) {
+        keyChars += 1;
+        end = j + 1;
+      } else if (++strays > 1) {
+        break;
+      }
+    }
+    if (keyChars < KEY_DATA_MIN) continue;
     spans.push({ start: origin[match.index], end: origin[end - 1] + 1, pq });
     prefix.lastIndex = end;
   }
