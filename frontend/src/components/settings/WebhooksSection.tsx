@@ -18,6 +18,8 @@ import { SettingsField } from './SettingsField';
 import { SettingsCallout } from './SettingsCallout';
 import { SettingsActions, SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
+import { hitTarget } from '@/lib/hit-target';
+import { rowLabelFor } from '@/lib/a11yLabels';
 
 interface WebhookItem {
     id: number;
@@ -221,7 +223,7 @@ export function WebhooksSection() {
                             <span>This secret will not be shown again. Store it securely.</span>
                             <div className="flex items-center gap-2">
                                 <code className="flex-1 text-xs font-mono bg-muted px-3 py-2 rounded-md break-all">{newSecret.secret}</code>
-                                <Button variant="outline" size="sm" onClick={() => handleCopy(newSecret.secret, 'Secret')}>
+                                <Button aria-label="Copy secret" variant="outline" size="sm" onClick={() => handleCopy(newSecret.secret, 'Secret')}>
                                     <Copy className="w-4 h-4" />
                                 </Button>
                             </div>
@@ -260,10 +262,10 @@ export function WebhooksSection() {
                             return (
                                 <div key={wh.id} className="border border-card-border rounded-md overflow-hidden bg-card">
                                     <div className="p-4 space-y-3">
-                                        <div className="flex items-center justify-between gap-3">
-                                            <div className="flex items-center gap-2 min-w-0">
+                                        <div className="flex items-center justify-between gap-3 max-md:flex-wrap">
+                                            <div className="flex items-center gap-2 min-w-0 max-md:w-full max-md:flex-wrap">
                                                 <Webhook className="w-4 h-4 text-stat-subtitle shrink-0" />
-                                                <span className="font-medium text-sm truncate text-stat-value">{wh.name}</span>
+                                                <span className="font-medium text-sm truncate text-stat-value max-md:basis-[calc(100%_-_1.5rem)]">{wh.name}</span>
                                                 <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle border border-card-border rounded px-1.5 py-0.5 shrink-0">
                                                     {wh.action}
                                                 </span>
@@ -278,7 +280,7 @@ export function WebhooksSection() {
                                                 {canManageWebhooks ? (
                                                     <>
                                                         <TogglePill checked={wh.enabled} onChange={(c) => handleToggle(wh.id!, c)} />
-                                                        <Button variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => handleDelete(wh.id!)}>
+                                                        <Button aria-label={`Delete webhook ${wh.name}`} variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={() => handleDelete(wh.id!)}>
                                                             <Trash2 className="w-4 h-4 text-stat-subtitle" />
                                                         </Button>
                                                     </>
@@ -294,7 +296,7 @@ export function WebhooksSection() {
                                             <div className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">Trigger URL</div>
                                             <div className="flex items-center gap-2">
                                                 <code className="flex-1 text-[11px] font-mono bg-muted px-2.5 py-1.5 rounded-md truncate">{triggerUrl}</code>
-                                                <Button variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
+                                                <Button aria-label={rowLabelFor('Copy URL', wh.name)} variant="outline" size="sm" className="h-7 px-2" onClick={() => handleCopy(triggerUrl, 'URL')}>
                                                     <Copy className="w-3 h-3" />
                                                 </Button>
                                             </div>
@@ -306,8 +308,9 @@ export function WebhooksSection() {
                                         </div>
 
                                         <button
+                                            aria-label={rowLabelFor('Recent executions', wh.name)}
                                             onClick={() => fetchHistory(wh.id!)}
-                                            className="flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors"
+                                            className={hitTarget('grow', 'flex items-center gap-1.5 text-xs text-stat-subtitle hover:text-stat-value transition-colors')}
                                         >
                                             {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                                             <History className="w-3 h-3" />

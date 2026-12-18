@@ -5,6 +5,7 @@ import { Sheet, SheetContent, SheetTitle, SheetDescription } from '@/components/
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
 import { useVisualBusy } from '@/hooks/useVisualBusy';
+import { hitTarget } from '@/lib/hit-target';
 
 const KICKER_CLASS = 'font-mono text-[10px] uppercase tracking-[0.22em]';
 const CRUMB_CLASS = `${KICKER_CLASS} text-stat-subtitle`;
@@ -227,7 +228,7 @@ function SheetHeaderBand({ crumb, name, meta, onDismiss }: SheetHeaderBandProps)
                 <button
                   type="button"
                   onClick={onDismiss}
-                  className="hover:text-stat-value transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50 rounded-sm"
+                  className={hitTarget('grow', 'hover:text-stat-value transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50 rounded-sm')}
                 >
                   {segment}
                 </button>
@@ -410,7 +411,7 @@ function TabsBand({ idBase, label, tabs, activeTab, onTabChange }: TabsBandProps
             onKeyDown={(event) => handleKeyDown(event, index)}
             onClick={() => onTabChange?.(tab.id)}
             className={cn(
-              'relative inline-flex items-center gap-1.5 px-3 py-2.5',
+              hitTarget('grow', 'relative inline-flex items-center gap-1.5 px-3 py-2.5'),
               'font-mono text-[10px] uppercase tracking-[0.18em] transition-colors',
               'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50',
               isActive ? 'text-stat-value' : 'text-stat-subtitle hover:text-stat-value',

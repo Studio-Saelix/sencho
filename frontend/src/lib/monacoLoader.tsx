@@ -23,14 +23,38 @@ let setupPromise: Promise<void> | null = null;
 function setupMonaco(): Promise<void> {
   if (!setupPromise) {
     setupPromise = (async () => {
-      const [monacoMod, reactMonaco, editorWorkerMod] = await Promise.all([
+      const [monacoMod, reactMonaco, editorWorkerMod, jsonWorkerMod, cssWorkerMod, htmlWorkerMod, tsWorkerMod] = await Promise.all([
         import('monaco-editor'),
         import('@monaco-editor/react'),
         import('monaco-editor/editor/editor.worker?worker'),
+        import('monaco-editor/language/json/json.worker?worker'),
+        import('monaco-editor/language/css/css.worker?worker'),
+        import('monaco-editor/language/html/html.worker?worker'),
+        import('monaco-editor/language/typescript/ts.worker?worker'),
       ]);
       window.MonacoEnvironment = {
-        getWorker(): Worker {
-          return new editorWorkerMod.default();
+        // Each bundled language service asks for its own worker by label.
+        // Handing one the generic editor worker makes every file in that
+        // language log "Missing requestHandler" errors; the languages with no
+        // service (yaml, ini, shell, ...) only need the editor worker.
+        getWorker(_workerId: string, label: string): Worker {
+          switch (label) {
+            case 'json':
+              return new jsonWorkerMod.default();
+            case 'css':
+            case 'scss':
+            case 'less':
+              return new cssWorkerMod.default();
+            case 'html':
+            case 'handlebars':
+            case 'razor':
+              return new htmlWorkerMod.default();
+            case 'typescript':
+            case 'javascript':
+              return new tsWorkerMod.default();
+            default:
+              return new editorWorkerMod.default();
+          }
         },
       };
       reactMonaco.loader.config({ monaco: monacoMod });

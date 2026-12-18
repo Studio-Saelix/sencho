@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import type { StackAction } from './EditorView';
 import { ENV_READ_FAILED_NOTICE } from './envNotice';
+import { hitTarget } from '@/lib/hit-target';
 
 interface MobileComposeEditorProps {
     content: string;
@@ -141,7 +142,7 @@ export function MobileComposeEditor(props: MobileComposeEditorProps) {
                                     aria-selected={on}
                                     onClick={() => setActiveTab(id)}
                                     className={cn(
-                                        'rounded-md px-3 py-1.5 font-mono text-[11px] lowercase tracking-[0.08em] transition-colors',
+                                        hitTarget('grow', 'rounded-md px-3 py-1.5 font-mono text-[11px] lowercase tracking-[0.08em] transition-colors'),
                                         on
                                             ? 'bg-card text-stat-value shadow-card-bevel'
                                             : 'text-stat-subtitle hover:text-foreground',

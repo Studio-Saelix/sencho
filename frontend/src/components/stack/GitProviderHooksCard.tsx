@@ -316,7 +316,7 @@ export function GitProviderHooksCard({ stackName, canEdit, nodeId }: GitProvider
                 <code className="flex-1 text-xs font-mono bg-muted px-3 py-2 rounded-md break-all">
                   {revealedSecret.secret}
                 </code>
-                <Button
+                <Button aria-label="Copy secret"
                   variant="outline"
                   size="sm"
                   className="max-md:w-full"
@@ -451,7 +451,7 @@ export function GitProviderHooksCard({ stackName, canEdit, nodeId }: GitProvider
                           'Rotate'
                         )}
                       </Button>
-                      <Button
+                      <Button aria-label={`Delete ${endpoint.provider} endpoint`}
                         variant="ghost"
                         size="sm"
                         className="h-8 w-8 p-0"
@@ -494,7 +494,7 @@ export function GitProviderHooksCard({ stackName, canEdit, nodeId }: GitProvider
                     <code className="flex-1 text-[11px] font-mono bg-muted px-2.5 py-1.5 rounded-md break-all">
                       {url}
                     </code>
-                    <Button
+                    <Button aria-label="Copy URL"
                       variant="outline"
                       size="sm"
                       className="h-7 px-2 max-md:w-full"

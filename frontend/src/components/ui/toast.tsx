@@ -11,6 +11,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 import {
   useToasts,
   removeToast,
@@ -164,7 +165,7 @@ const ToastItem = memo(function ToastItem({
           <button
             type="button"
             onClick={handleAction}
-            className="flex-shrink-0 self-start rounded-sm px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-brand transition-colors hover:bg-brand/10 focus-visible:bg-brand/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+            className={hitTarget('grow', 'flex-shrink-0 self-start rounded-sm px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-brand transition-colors hover:bg-brand/10 focus-visible:bg-brand/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60')}
           >
             {action.label}
           </button>
@@ -173,7 +174,7 @@ const ToastItem = memo(function ToastItem({
           type="button"
           onClick={dismiss}
           aria-label="Dismiss notification"
-          className="flex-shrink-0 self-start rounded-sm p-1 text-stat-icon transition-colors hover:bg-accent hover:text-stat-value focus-visible:bg-accent focus-visible:outline-none"
+          className={hitTarget('extend', 'flex-shrink-0 self-start rounded-sm p-1 text-stat-icon transition-colors hover:bg-accent hover:text-stat-value focus-visible:bg-accent focus-visible:outline-none')}
         >
           <X className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />
         </button>

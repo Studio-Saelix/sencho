@@ -1525,7 +1525,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                               <TooltipProvider>
                                 <Tooltip>
                                   <TooltipTrigger asChild>
-                                    <Button
+                                    <Button aria-label="Copy details"
                                       variant="ghost"
                                       size="icon"
                                       className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
@@ -1558,10 +1558,10 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                     Page {runsPage} of {Math.ceil(runsTotal / runsLimit)}
                   </p>
                   <div className="flex items-center gap-2">
-                    <Button variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage - 1)} disabled={runsPage <= 1}>
+                    <Button aria-label="Previous page" variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage - 1)} disabled={runsPage <= 1}>
                       <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
                     </Button>
-                    <Button variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage + 1)} disabled={runsPage >= Math.ceil(runsTotal / runsLimit)}>
+                    <Button aria-label="Next page" variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage + 1)} disabled={runsPage >= Math.ceil(runsTotal / runsLimit)}>
                       <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
                     </Button>
                   </div>

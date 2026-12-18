@@ -76,3 +76,14 @@ it('toasts the server error when the scan request fails and still refreshes', as
   await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Already scanning this node'));
   await waitFor(() => expect(onComplete).toHaveBeenCalled());
 });
+
+it('makes the whole checkbox row the 44px phone target, not just the box', async () => {
+  render(<ScanNodeLauncher canScan />);
+  await userEvent.click(screen.getByRole('button', { name: /Scan this node/i }));
+  for (const name of ['Image vulnerabilities', 'Image secrets', 'Compose misconfigurations']) {
+    const row = screen.getByLabelText(name).closest('label');
+    expect(row?.className).toContain('max-md:min-h-[44px]');
+    // The row text is inside the label, so a tap on the words toggles the box.
+    expect(row).toHaveTextContent(name);
+  }
+});

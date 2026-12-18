@@ -19,7 +19,8 @@ import { CapabilityGate } from '@/components/CapabilityGate';
 import type { NotificationCategory } from '@/components/dashboard/types';
 import type { Label as StackLabel } from '@/components/label-types';
 import { CATEGORY_LABELS } from '@/lib/notificationCategories';
-import { Plus, Trash2, Pencil, RefreshCw, Zap, X, Route } from 'lucide-react';
+import { Plus, Trash2, Pencil, RefreshCw, Zap, Route } from 'lucide-react';
+import { ChipRemoveButton } from '@/components/ui/chip-remove-button';
 import { SettingsCallout } from './SettingsCallout';
 import { SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
@@ -495,14 +496,7 @@ export function NotificationRoutingSection() {
                                         {formRouteKeys.map(key => (
                                             <Badge key={key} variant="secondary" className="font-mono text-xs gap-1 pr-1">
                                                 {key}
-                                                <button
-                                                    type="button"
-                                                    aria-label={`Remove routing key ${key}`}
-                                                    onClick={() => setFormRouteKeys(prev => prev.filter(k => k !== key))}
-                                                    className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
-                                                >
-                                                    <X className="w-3 h-3" />
-                                                </button>
+                                                <ChipRemoveButton label={`Remove routing key ${key}`} onClick={() => setFormRouteKeys(prev => prev.filter(k => k !== key))} />
                                             </Badge>
                                         ))}
                                     </div>
@@ -566,13 +560,7 @@ export function NotificationRoutingSection() {
                                             return (
                                                 <Badge key={id} variant="secondary" className="text-xs gap-1 pr-1">
                                                     {lbl?.name ?? `Label ${id}`}
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => removeLabel(id)}
-                                                        className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
-                                                    >
-                                                        <X className="w-3 h-3" />
-                                                    </button>
+                                                    <ChipRemoveButton label="Remove label filter" onClick={() => removeLabel(id)} />
                                                 </Badge>
                                             );
                                         })}
@@ -595,13 +583,7 @@ export function NotificationRoutingSection() {
                                         {formCategories.map(c => (
                                             <Badge key={c} variant="secondary" className="text-xs gap-1 pr-1">
                                                 {CATEGORY_LABELS[c]}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => removeCategory(c)}
-                                                    className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
-                                                >
-                                                    <X className="w-3 h-3" />
-                                                </button>
+                                                <ChipRemoveButton label="Remove category filter" onClick={() => removeCategory(c)} />
                                             </Badge>
                                         ))}
                                     </div>
@@ -624,13 +606,7 @@ export function NotificationRoutingSection() {
                                         {formLevels.map((l) => (
                                             <Badge key={l} variant="outline" className="text-xs gap-1 pr-1">
                                                 {LEVEL_LABELS[l]}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => removeLevel(l)}
-                                                    className="ml-0.5 rounded-full hover:bg-foreground/10 p-0.5"
-                                                >
-                                                    <X className="w-3 h-3" />
-                                                </button>
+                                                <ChipRemoveButton label="Remove level filter" onClick={() => removeLevel(l)} />
                                             </Badge>
                                         ))}
                                     </div>
@@ -752,8 +728,8 @@ export function NotificationRoutingSection() {
                         key={route.id}
                         className="rounded-lg border border-card-border border-t-card-border-top bg-card text-card-foreground shadow-card-bevel transition-colors hover:border-t-card-border-hover p-4 space-y-3"
                     >
-                        <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center justify-between max-md:flex-wrap max-md:gap-y-1">
+                            <div className="flex items-center gap-2 min-w-0 max-md:basis-full">
                                 <Route className="w-4 h-4 text-muted-foreground shrink-0" strokeWidth={1.5} />
                                 <span className="font-medium text-sm truncate">{route.name}</span>
                                 <Badge variant="outline" className="text-[10px] shrink-0">
@@ -770,16 +746,16 @@ export function NotificationRoutingSection() {
                                     </Badge>
                                 )}
                             </div>
-                            <div className="flex items-center gap-1 shrink-0">
+                            <div className="flex items-center gap-1 shrink-0 max-md:ml-auto">
                                 <TogglePill
                                     checked={route.enabled}
                                     onChange={() => handleToggleEnabled(route)}
-                                    className="scale-75"
+                                    className="scale-75 max-md:scale-100"
                                 />
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button
+                                            <Button aria-label={`Send test notification to ${route.name}`}
                                                 variant="ghost"
                                                 size="sm"
                                                 onClick={() => handleTest(route.id)}
@@ -798,7 +774,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button variant="ghost" size="sm" onClick={() => startEdit(route)}>
+                                            <Button aria-label={`Edit route ${route.name}`} variant="ghost" size="sm" onClick={() => startEdit(route)}>
                                                 <Pencil className="w-4 h-4" strokeWidth={1.5} />
                                             </Button>
                                         </TooltipTrigger>
@@ -808,7 +784,7 @@ export function NotificationRoutingSection() {
                                 <TooltipProvider>
                                     <Tooltip>
                                         <TooltipTrigger asChild>
-                                            <Button
+                                            <Button aria-label={`Delete route ${route.name}`}
                                                 variant="ghost"
                                                 size="sm"
                                                 className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

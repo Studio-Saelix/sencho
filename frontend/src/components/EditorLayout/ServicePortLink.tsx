@@ -10,6 +10,7 @@ import {
 } from '@/lib/serviceUrlResolve';
 import type { Node } from '@/context/NodeContext';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 const OTHER_FILE = 'This service is not in the open compose file.';
 const LIST_UNAVAILABLE = 'Service URL unavailable';
@@ -142,7 +143,7 @@ export function ServicePortLink({
         target="_blank"
         rel="noopener noreferrer"
         title={click.href}
-        className="inline-flex min-w-0 max-w-full items-center gap-1 text-brand hover:underline"
+        className={hitTarget('grow', 'inline-flex min-w-0 max-w-full items-center gap-1 text-brand hover:underline')}
       >
         <span className="shrink-0">{click.portLabel}</span>
         {click.hostLabel ? <span className="min-w-0 truncate">{click.hostLabel}</span> : null}

@@ -339,6 +339,14 @@ async function send(op: QueuedOperation): Promise<void> {
     // the row must be created), a reset sends `absent: true` (tombstoning an
     // absent row is still the user's intent). Any other shape is a failure:
     // the operation parks in `failed` and the toast owns the retry.
+    // A PUT queued while an earlier write was still in flight was stamped
+    // with the revision known at that moment; the earlier write has since
+    // advanced it, so follow the latest known revision or the server would
+    // answer 409 to every rapid edit after the first.
+    const knownRevision = domains[op.domain].knownRevision;
+    if (op.kind === 'put' && op.expectedRevision !== null && knownRevision !== null) {
+      op.expectedRevision = knownRevision;
+    }
     if (op.expectedRevision === null && !(op.kind === 'migrate')) {
       const baseline = await fetchBaseline(op.domain, userId);
       if (baseline === null) {
@@ -390,7 +398,7 @@ async function send(op: QueuedOperation): Promise<void> {
     }
 
     if (response.ok) {
-      onSuccess(op, response);
+      await onSuccess(op, response);
       return;
     }
 
@@ -454,9 +462,11 @@ async function onConflict(op: QueuedOperation, response: Response): Promise<void
   onFailure(op, new Error('conflict'));
 }
 
-function onSuccess(op: QueuedOperation, response: Response): void {
+async function onSuccess(op: QueuedOperation, response: Response): Promise<void> {
   const state = domains[op.domain];
-  void response.clone().json().then((payload: {
+  // Awaited so the adopted revision is in place before the pump starts the
+  // next queued write.
+  await response.clone().json().then((payload: {
     revision?: number;
     migrated?: boolean;
     row?: { revision?: number; data?: unknown; schemaVersion?: number; corrupt?: boolean };

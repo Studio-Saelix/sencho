@@ -337,7 +337,7 @@ export function SuppressionsPanel({ isReplica }: SuppressionsPanelProps) {
                       <TooltipProvider>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button
+                            <Button aria-label={`Edit suppression for ${row.cve_id}`}
                               variant="ghost"
                               size="icon"
                               className="h-8 w-8 text-stat-subtitle hover:text-stat-value"
@@ -352,7 +352,7 @@ export function SuppressionsPanel({ isReplica }: SuppressionsPanelProps) {
                       <TooltipProvider>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button
+                            <Button aria-label={`Remove suppression for ${row.cve_id}`}
                               variant="ghost"
                               size="icon"
                               className="h-8 w-8 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

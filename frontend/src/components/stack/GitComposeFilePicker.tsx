@@ -7,6 +7,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-is-mobile';
+import { hitTarget } from '@/lib/hit-target';
 
 export interface GitBrowseResult {
   files: string[];
@@ -111,11 +112,11 @@ export function GitComposeFilePicker({
               {isMobile ? (
                 <div className="flex flex-col -my-1">
                   <button type="button" disabled={disabled || index === 0} onClick={() => move(index, index - 1)}
-                    className="text-stat-subtitle hover:text-foreground disabled:opacity-30" aria-label="Move up">
+                    className={hitTarget('grow', 'text-stat-subtitle hover:text-foreground disabled:opacity-30')} aria-label="Move up">
                     <ArrowUp className="w-3.5 h-3.5" />
                   </button>
                   <button type="button" disabled={disabled || index === composePaths.length - 1} onClick={() => move(index, index + 1)}
-                    className="text-stat-subtitle hover:text-foreground disabled:opacity-30" aria-label="Move down">
+                    className={hitTarget('grow', 'text-stat-subtitle hover:text-foreground disabled:opacity-30')} aria-label="Move down">
                     <ArrowDown className="w-3.5 h-3.5" />
                   </button>
                 </div>
@@ -125,7 +126,7 @@ export function GitComposeFilePicker({
               <span className="font-mono text-xs truncate flex-1" title={p}>{p}</span>
               {index === 0 && <span className="text-[10px] text-stat-subtitle shrink-0">primary</span>}
               <button type="button" disabled={disabled} onClick={() => removeAt(index)}
-                className="text-stat-subtitle hover:text-danger disabled:opacity-30 shrink-0" aria-label={`Remove ${p}`}>
+                className={hitTarget('grow', 'text-stat-subtitle hover:text-danger disabled:opacity-30 shrink-0')} aria-label={`Remove ${p}`}>
                 <X className="w-3.5 h-3.5" />
               </button>
             </li>
@@ -144,7 +145,7 @@ export function GitComposeFilePicker({
           disabled={disabled}
           className="font-mono text-xs"
         />
-        <Button type="button" variant="outline" size="sm" disabled={disabled || !manualPath.trim()}
+        <Button aria-label="Add path" type="button" variant="outline" size="sm" disabled={disabled || !manualPath.trim()}
           onClick={() => { addPath(manualPath); setManualPath(''); }}>
           <Plus className="w-3.5 h-3.5" />
         </Button>
