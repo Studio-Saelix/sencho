@@ -1413,6 +1413,10 @@ describe('no fragment of an age secret key survives, whatever surrounds it', () 
         for (const scrubbed of bothScrubbers(form)) expect(leakedFragment(scrubbed.toUpperCase(), key), `gap ${width}`).toBeNull();
       }
     }
+    // A fullwidth backslash folds to a backslash, but it opens no escape: the
+    // text is read once, one way, so it stays a separator and the t a letter.
+    const fullwidthBackslash = `AGE-SECRE\uFF3CtKEY-1${data}`;
+    for (const scrubbed of bothScrubbers(fullwidthBackslash)) expect(leakedFragment(scrubbed.toUpperCase(), key)).toBeNull();
     const fullwidth = `ＡＧＥ-SECRET-KEY-1${data}`;
     for (const scrubbed of bothScrubbers(fullwidth)) expect(leakedFragment(scrubbed.toUpperCase(), key)).toBeNull();
   });
