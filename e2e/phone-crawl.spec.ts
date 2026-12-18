@@ -10,6 +10,12 @@
  * exclusions are the documented ones in phone-crawl.allowlist.json, each with a
  * reason. A control a popover or sheet lies over is counted as covered, not short.
  *
+ * A clean report must mean every screen was really reached, so the run also fails when a
+ * screen does not open (its ready element never shows, or the app sends it to another
+ * route) or when a screen measures no control at all. The failure names the screen and
+ * the step. A screen that legitimately has nothing to measure needs an entry in the
+ * "emptyScreens" list of phone-crawl.allowlist.json, with a reason.
+ *
  * Two modes:
  *   - Default (runs in CI): a fixed subset of screens (CI_SCREEN_IDS) at the
  *     default Text size, and a smaller one at the smallest Text size (0.88).
@@ -28,8 +34,8 @@
 import { test, expect, type Page } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { loginAs } from './helpers';
-import { crawl, formatCrawl, loadAllowlist, measureNow } from './phoneCrawl';
-import { CI_SCREEN_IDS, crawlScreens, seedCrawlData } from './phoneCrawlScreens';
+import { crawl, formatCrawl, loadAllowlist, loadEmptyScreens, measureNow, type CrawlScreen } from './phoneCrawl';
+import { CI_SCREEN_IDS, crawlScreens, openRoute, seedCrawlData } from './phoneCrawlScreens';
 
 const FULL = process.env.PHONE_CRAWL === 'full';
 /** Screens the smallest-Text-size test covers: the shell, a list row, a sheet and a settings form. */
@@ -58,12 +64,15 @@ async function crawlAndExpectClean(page: Page, ids: readonly string[] | null, sc
     expect(screens.length).toBeGreaterThan(0);
     const result = await crawl(page, screens, {
       allowlist: loadAllowlist(),
+      emptyScreens: loadEmptyScreens(),
       onScreen: (s) => process.stdout.write(`crawled ${s.screen}: ${s.measured} measured, ${s.clicks} clicks, ${s.findings} under 44\n`),
     });
     const report = formatCrawl(result);
     if (process.env.PHONE_CRAWL_REPORT) writeFileSync(process.env.PHONE_CRAWL_REPORT, `${report}\n`);
     const measured = result.screens.reduce((n, s) => n + s.measured, 0);
     expect(measured, 'the crawl measured too few controls to be the covered surface').toBeGreaterThan(screens.length * 3);
+    // A screen that did not open, or measured nothing, fails the run even when no control is short.
+    expect(result.failures, report).toEqual([]);
     expect(result.findings, report).toEqual([]);
   } finally {
     await cleanup();
@@ -187,5 +196,84 @@ test.describe('phone hit-area crawl (measurement)', () => {
       expect(entry.reason.length, entry.id).toBeGreaterThan(20);
       expect(['exclude', 'through']).toContain(entry.kind);
     }
+    for (const entry of loadEmptyScreens()) {
+      expect(entry.reason.length, entry.id).toBeGreaterThan(20);
+    }
+  });
+});
+
+/**
+ * The run must not be green because a screen never opened. These drive crawl() and
+ * openRoute() with a fake page, so they need no browser or server.
+ */
+test.describe('phone hit-area crawl (guard against unopened screens)', () => {
+  const measurePage = (keys: string[], route = '/nodes/local/x') => ({ keys, passed: keys, bad: [], obscured: 0, route });
+
+  /** The calls crawl() makes on a screen that does not explore: the settle wait and the measurement. */
+  const fakePage = (measure: () => ReturnType<typeof measurePage>): Page =>
+    ({
+      waitForTimeout: async () => undefined,
+      evaluate: async (_fn: unknown, arg: unknown) => (arg && typeof arg === 'object' && 'flagBelow' in arg ? measure() : undefined),
+    }) as unknown as Page;
+
+  const screen = (id: string, open: CrawlScreen['open'] = async () => undefined): CrawlScreen => ({ id, open, explore: false });
+  const run = (screens: CrawlScreen[], measure: () => ReturnType<typeof measurePage>, emptyScreens: { id: string; reason: string }[] = []) =>
+    crawl(fakePage(measure), screens, { allowlist: [], emptyScreens, settleMs: 0 });
+
+  test('a screen whose open step throws fails the run, naming the screen and the step', async () => {
+    const result = await run(
+      [screen('settings-webhooks', async () => { throw new Error('/nodes/local/settings/webhooks: the ready element was not visible within 15s'); })],
+      () => measurePage(['a']),
+    );
+    expect(result.screens[0].opened).toBe(false);
+    expect(result.failures).toEqual([
+      { screen: 'settings-webhooks', step: 'open', message: '/nodes/local/settings/webhooks: the ready element was not visible within 15s' },
+    ]);
+    const report = formatCrawl(result);
+    expect(report).toContain('settings-webhooks :: step "open" :: /nodes/local/settings/webhooks');
+    expect(report).toContain('settings-webhooks | NO |');
+  });
+
+  test('a screen that opens but measures 0 controls fails the run', async () => {
+    const result = await run([screen('networking')], () => measurePage([]));
+    expect(result.screens[0].opened).toBe(true);
+    expect(result.failures.map((f) => [f.screen, f.step])).toEqual([['networking', 'open']]);
+    expect(result.failures[0].message).toContain('measured 0 controls');
+  });
+
+  test('an allowlisted empty screen passes, and a different empty screen still fails', async () => {
+    const reason = 'The screen is intentionally blank on this synthetic profile, so there is no control to measure.';
+    const result = await run([screen('blank-ok'), screen('blank-bad')], () => measurePage([]), [{ id: 'blank-ok', reason }]);
+    expect(result.failures.map((f) => f.screen)).toEqual(['blank-bad']);
+  });
+
+  test('a screen that measures controls has no failure', async () => {
+    const result = await run([screen('home')], () => measurePage(['button|Edit']));
+    expect(result.failures).toEqual([]);
+    expect(result.screens[0].opened).toBe(true);
+  });
+
+  const fakeRoutePage = (url: string, _ready: "shows" | "never"): Page =>
+    ({
+      goto: async () => undefined,
+      url: () => url,
+    }) as unknown as Page;
+  const readyLocator = (kind: 'shows' | 'never') => () =>
+    ({ first: () => ({ waitFor: async () => { if (kind === 'never') throw new Error('Timeout 15000ms exceeded'); } }) }) as never;
+
+  test('openRoute throws when the ready element never shows, naming the route', async () => {
+    await expect(openRoute(fakeRoutePage('http://x/nodes/local/fleet', 'never'), '/nodes/local/fleet/snapshots', readyLocator('never'))).rejects.toThrow(
+      '/nodes/local/fleet/snapshots: the ready element was not visible within 15s (page is at /nodes/local/fleet)',
+    );
+  });
+
+  test('openRoute throws when the app sends the screen to another route', async () => {
+    await expect(openRoute(fakeRoutePage('http://x/nodes/local/fleet', 'shows'), '/nodes/local/fleet/snapshots', readyLocator('shows'))).rejects.toThrow(
+      '/nodes/local/fleet/snapshots: landed on /nodes/local/fleet, expected /nodes/local/fleet/snapshots',
+    );
+  });
+
+  test('openRoute passes when the ready element shows on the requested route', async () => {
+    await openRoute(fakeRoutePage('http://x/nodes/local/settings/webhooks', 'shows'), '/nodes/local/settings/webhooks', readyLocator('shows'));
   });
 });

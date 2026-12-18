@@ -36,9 +36,36 @@ export interface AllowlistEntry {
   reason: string;
 }
 
+/** A screen that legitimately has no control to measure; without an entry, measuring none fails the run. */
+export interface EmptyScreenEntry {
+  /** The screen id the entry covers. */
+  id: string;
+  reason: string;
+}
+
+interface AllowlistFile {
+  exceptions: AllowlistEntry[];
+  emptyScreens?: EmptyScreenEntry[];
+}
+
+function readAllowlistFile(): AllowlistFile {
+  return JSON.parse(readFileSync(join(__dirname, 'phone-crawl.allowlist.json'), 'utf8')) as AllowlistFile;
+}
+
 export function loadAllowlist(): AllowlistEntry[] {
-  const raw = readFileSync(join(__dirname, 'phone-crawl.allowlist.json'), 'utf8');
-  return (JSON.parse(raw) as { exceptions: AllowlistEntry[] }).exceptions;
+  return readAllowlistFile().exceptions;
+}
+
+export function loadEmptyScreens(): EmptyScreenEntry[] {
+  return readAllowlistFile().emptyScreens ?? [];
+}
+
+/** Something that makes the run fail even when no control is short: an unopened or empty screen. */
+export interface CrawlFailure {
+  screen: string;
+  /** Where it happened: "open", the clicks that led to the state, or the step that threw. */
+  step: string;
+  message: string;
 }
 
 export interface CrawlFinding {
@@ -54,6 +81,8 @@ export interface CrawlFinding {
 
 export interface ScreenSummary {
   screen: string;
+  /** False when the screen could not be brought up (see the failures). */
+  opened: boolean;
   measured: number;
   clicks: number;
   obscured: number;
@@ -379,6 +408,8 @@ async function closeOverlays(page: Page): Promise<void> {
 
 export interface CrawlOptions {
   allowlist: AllowlistEntry[];
+  /** Screens allowed to measure nothing, each with a reason. */
+  emptyScreens?: EmptyScreenEntry[];
   /** Pause after a click before measuring, so entrance animations are done. */
   settleMs?: number;
   /** Called after each screen, for progress output. */
@@ -387,6 +418,8 @@ export interface CrawlOptions {
 
 export interface CrawlResult {
   findings: CrawlFinding[];
+  /** Screens that did not open, or measured no control. Any entry fails the run. */
+  failures: CrawlFailure[];
   screens: ScreenSummary[];
 }
 
@@ -413,10 +446,15 @@ export async function measureNow(
 export async function crawl(page: Page, screens: CrawlScreen[], options: CrawlOptions): Promise<CrawlResult> {
   const settleMs = options.settleMs ?? 280;
   const findings = new Map<string, CrawlFinding>();
+  const failures: CrawlFailure[] = [];
   const summaries: ScreenSummary[] = [];
+  const emptyAllowed = new Set((options.emptyScreens ?? []).map((e) => e.id));
 
   for (const screen of screens) {
-    const summary: ScreenSummary = { screen: screen.id, measured: 0, clicks: 0, obscured: 0, findings: 0, notes: [] };
+    const summary: ScreenSummary = { screen: screen.id, opened: true, measured: 0, clicks: 0, obscured: 0, findings: 0, notes: [] };
+    const fail = (step: string, message: string): void => {
+      if (!failures.some((f) => f.screen === screen.id && f.step === step)) failures.push({ screen: screen.id, step, message });
+    };
     const measuredKeys = new Set<string>();
     const passedKeys = new Set<string>();
 
@@ -424,6 +462,10 @@ export async function crawl(page: Page, screens: CrawlScreen[], options: CrawlOp
       await settle(page, settleMs);
       const m = await measureNow(page, { allowlist: options.allowlist, skip: Array.from(passedKeys) });
       m.keys.forEach((k) => measuredKeys.add(k));
+      // A page with nothing measurable is an unopened or blank screen, not a clean one.
+      if (m.keys.length === 0 && m.obscured === 0 && !emptyAllowed.has(screen.id)) {
+        fail(state, `measured 0 controls at ${m.route}; the screen rendered nothing the crawl could measure`);
+      }
       m.passed.forEach((sig) => passedKeys.add(sig));
       summary.obscured = Math.max(summary.obscured, m.obscured);
       for (const row of m.bad) {
@@ -446,7 +488,10 @@ export async function crawl(page: Page, screens: CrawlScreen[], options: CrawlOp
       await screen.open(page);
       await measureHere('open');
     } catch (err) {
-      summary.notes.push(`open failed: ${(err as Error).message.split('\n')[0]}`);
+      const message = (err as Error).message.split('\n')[0];
+      summary.opened = false;
+      summary.notes.push(`open failed: ${message}`);
+      fail('open', message);
       summaries.push(summary);
       options.onScreen?.(summary);
       continue;
@@ -557,7 +602,14 @@ export async function crawl(page: Page, screens: CrawlScreen[], options: CrawlOp
         await closeOverlays(page);
         const here = await page.evaluate(() => location.pathname + location.search);
         if (here !== startRoute) {
-          await screen.open(page);
+          try {
+            await screen.open(page);
+          } catch (err) {
+            const message = (err as Error).message.split('\n')[0];
+            summary.notes.push(`re-open failed: ${message}`);
+            fail(`re-open after "${next.name}"`, message);
+            break;
+          }
           await settle(page, settleMs);
         }
       }
@@ -568,7 +620,7 @@ export async function crawl(page: Page, screens: CrawlScreen[], options: CrawlOp
     options.onScreen?.(summary);
   }
 
-  return { findings: Array.from(findings.values()), screens: summaries };
+  return { findings: Array.from(findings.values()), failures, screens: summaries };
 }
 
 /** A side that reached the threshold is only known to be at least that; print it as 44+. */
@@ -579,11 +631,16 @@ function fmtSize(px: number): string {
 /** Plain-text report: a per-screen table and the findings, smallest first. */
 export function formatCrawl(result: CrawlResult): string {
   const lines: string[] = [];
-  lines.push('screen | measured | clicks | obscured | under 44');
+  lines.push('screen | opened | measured | clicks | obscured | under 44');
   for (const s of result.screens) {
-    lines.push(`${s.screen} | ${s.measured} | ${s.clicks} | ${s.obscured} | ${s.findings}${s.notes.length ? `  (${s.notes.join('; ')})` : ''}`);
+    lines.push(`${s.screen} | ${s.opened ? 'yes' : 'NO'} | ${s.measured} | ${s.clicks} | ${s.obscured} | ${s.findings}${s.notes.length ? `  (${s.notes.join('; ')})` : ''}`);
   }
   lines.push('');
+  if (result.failures.length) {
+    lines.push('FAILURES (a screen that did not open or measured nothing):');
+    for (const f of result.failures) lines.push(`${f.screen} :: step "${f.step}" :: ${f.message}`);
+    lines.push('');
+  }
   const sorted = [...result.findings].sort((a, b) => Math.min(a.width, a.height) - Math.min(b.width, b.height));
   for (const f of sorted) {
     lines.push(`${f.screen} :: ${f.route} :: ${f.name} :: ${f.selector} :: ${fmtSize(f.width)} x ${fmtSize(f.height)} :: via ${f.state}`);
