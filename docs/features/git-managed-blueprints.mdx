@@ -132,11 +132,13 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | A file is larger than 64 KiB, or all of them together exceed 128 KiB | Split or trim the files |
 | The node runs a Sencho version that cannot receive environment files | Upgrade the node |
 | The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |
-| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), or a file the compose requires is outside the stack directory | Make it a regular file inside the stack directory in the repository |
+| A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included) | Make it a regular file in the repository |
 | A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
 | A file is encrypted and no key opens it on the node that holds the Git source | Add the key in the source's [Repository secrets](/features/git-secrets) |
 | A file is encrypted and no key on another node opens it | Create a key on the node and add its recipient to the file (see [Encrypted environment files](#encrypted-environment-files)) |
 | Sencho cannot confirm that the node can receive the files | Check that the node is online, then retry |
+
+An `env_file` whose path is dynamic (`${VAR}` or `$VAR`, with or without a default), home-relative (`~/...`), absolute, or outside the repository (`../...`) is host-owned: the rollout does not deliver it and authorization does not require it. Compose on the node resolves it there, and does not start a service whose required env file is missing.
 
 Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists them per node as "not delivered by the rollout and must exist on the node", up to 200 per node, and says so when there are more.
 

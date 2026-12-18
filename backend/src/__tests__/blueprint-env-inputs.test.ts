@@ -168,15 +168,33 @@ describe('readAppliedDeliveryBundle', () => {
     expect(bundle.problems).toEqual([]);
   });
 
-  it('refuses an env_file outside the stack directory', async () => {
+  it('leaves a required env_file the repository cannot hold to the node, neither delivered nor required', async () => {
+    for (const hostPath of ['../shared.env', '/etc/app/app.env', '~/app.env', '${APP_ENV_FILE}', '${APP_ENV_FILE:-/etc/app.env}', '$APP_ENV']) {
+      const { app, gen } = appAndGeneration();
+      await writeApplied(app, gen, {
+        'compose.yaml': `services:\n  web:\n    image: alpine:3.20\n    env_file: ${JSON.stringify(hostPath)}\n`,
+      });
+
+      const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
+
+      expect(bundle.problems, hostPath).toEqual([]);
+      expect(bundle.envInputs, hostPath).toEqual([]);
+      expect(envInputs.isHostOwnedEnvFilePath(hostPath), hostPath).toBe(true);
+    }
+  });
+
+  it('still refuses a required env_file inside the repository that the rollout cannot write', async () => {
     const { app, gen } = appAndGeneration();
     await writeApplied(app, gen, {
-      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file: ../shared.env\n',
+      'compose.yaml': 'services:\n  web:\n    image: alpine:3.20\n    env_file: compose.yaml\n',
     });
 
     const bundle = await envInputs.readAppliedDeliveryBundle(app, gen);
 
-    expect(bundle.problems).toEqual([{ path: '../shared.env', kind: 'invalid_path' }]);
+    expect(bundle.problems).toEqual([{ path: 'compose.yaml', kind: 'invalid_path' }]);
+    for (const repoPath of ['app.env', './conf/app.env', 'conf/../app.env']) {
+      expect(envInputs.isHostOwnedEnvFilePath(repoPath), repoPath).toBe(false);
+    }
   });
 
   it('leaves an optional env_file outside the stack directory to the node, without refusing', async () => {
