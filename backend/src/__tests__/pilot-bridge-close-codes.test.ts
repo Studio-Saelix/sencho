@@ -9,7 +9,7 @@
  * tests drive the bridge with a mock tunnel and assert the browser sees a
  * legal failure close, while legal codes and normal reasons pass through.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import { WebSocket } from 'ws';
 import { decodeJsonFrame, encodeJsonFrame } from '../pilot/protocol';
@@ -89,6 +89,15 @@ describe('PilotTunnelBridge browser close codes', () => {
             client.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
         });
     }
+
+    it('sends one usable close to the agent when the browser disappears', async () => {
+        const { client, streamId } = await openBrowserStream();
+        client.terminate();
+        await vi.waitFor(() => {
+            const closes = jsonFramesSent().filter(f => f.t === 'ws_close' && f.s === streamId);
+            expect(closes).toEqual([expect.objectContaining({ code: 1001 })]);
+        });
+    });
 
     it('maps an abnormal 1006 upstream close to a legal failure close', async () => {
         const { client, streamId } = await openBrowserStream();
