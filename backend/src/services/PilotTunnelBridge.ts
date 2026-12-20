@@ -542,6 +542,10 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
             this.closeClientStream(streamId);
             socket.destroy();
         });
+        // A viewer that leaves before the agent accepts half-closes the socket:
+        // `end` fires and `close` may not, so close the stream here too.
+        // closeClientStream is idempotent, so a following `close` is a no-op.
+        socket.on('end', () => this.closeClientStream(streamId));
         socket.on('close', () => this.closeClientStream(streamId));
     }
 

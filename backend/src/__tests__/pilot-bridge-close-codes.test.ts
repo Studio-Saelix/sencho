@@ -11,6 +11,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import net from 'net';
 import { WebSocket } from 'ws';
 import { decodeJsonFrame, encodeJsonFrame } from '../pilot/protocol';
 import { PilotTunnelBridge } from '../services/PilotTunnelBridge';
@@ -97,6 +98,31 @@ describe('PilotTunnelBridge browser close codes', () => {
             const closes = jsonFramesSent().filter(f => f.t === 'ws_close' && f.s === streamId);
             expect(closes).toEqual([expect.objectContaining({ code: 1001 })]);
         });
+    });
+
+    it('sends exactly one close to the agent when the browser leaves before the agent accepts', async () => {
+        mockWs.sent.length = 0;
+        const url = new URL(loopbackUrl);
+        const socket = net.connect(Number(url.port), url.hostname);
+        socket.on('error', () => { /* the bridge may reset the socket */ });
+        await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
+        socket.write(
+            `GET ${url.pathname.replace(/\/$/, '')}/ws/test${url.search} HTTP/1.1\r\n` +
+            `Host: ${url.host}\r\n` +
+            'Connection: Upgrade\r\nUpgrade: websocket\r\n' +
+            'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+        );
+        const streamId = await waitForWsOpen();
+        // Half-close without accepting: the bridge sees `end`, not `close`.
+        socket.end();
+        await vi.waitFor(() => {
+            const closes = jsonFramesSent().filter(f => f.t === 'ws_close' && f.s === streamId);
+            expect(closes).toHaveLength(1);
+        });
+        // Let any trailing `close` event land, then confirm it did not double up.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(jsonFramesSent().filter(f => f.t === 'ws_close' && f.s === streamId)).toHaveLength(1);
+        socket.destroy();
     });
 
     it('maps an abnormal 1006 upstream close to a legal failure close', async () => {
