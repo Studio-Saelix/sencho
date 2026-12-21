@@ -1,4 +1,4 @@
-# Docs impact map v1
+# Docs impact map v2
 #
 # Maps each code area to the documentation that describes it, so a change to
 # the code can be checked against the pages, tutorials and screenshots it can
@@ -11,12 +11,17 @@
 #   pages     docs/**/*.mdx pages that describe the area
 #   tutorials docs/tutorials/*.mdx walkthroughs that depend on the area
 #   images    globs under docs/images that hold screenshots of the area
-#   catalog   id in docs/feature-catalog.yaml, or null when the catalog has no
+#   catalog   id in docs/feature-catalog.yaml, a list of such ids when the area
+#             spans several catalog capabilities, or null when the catalog has no
 #             matching capability
 #   boundary  true when the area is a security or trust boundary (authentication,
 #             authorization, tokens, secrets, fleet trust, Docker socket access,
 #             upgrade and recovery paths), so a change should always be reviewed
-#             against its pages even when the diff looks small
+#             against its pages even when the diff looks small. The two broad
+#             shared-surface entries, instance-setup-and-configuration and
+#             app-wiring, also carry true, with the opposite effect: a match on
+#             them alone does not flag their pages. Flag a page they list only
+#             when another entry matches the same page.
 #   blog      reserved for related blog posts; empty in v1
 #
 # Matching rules for consumers:
@@ -27,7 +32,7 @@
 #   * Several entries list the same page. That is intended: a page can
 #     describe more than one area.
 
-version: 1
+version: 2
 
 ignore:
   - "**/__tests__/**"
@@ -82,7 +87,7 @@ entries:
     images:
       - docs/images/quickstart/**
     catalog: null
-    boundary: false
+    boundary: true
     blog: []
 
   - id: app-wiring
@@ -98,7 +103,7 @@ entries:
     tutorials: []
     images: []
     catalog: null
-    boundary: false
+    boundary: true
     blog: []
 
   - id: reverse-proxy-and-tls
@@ -206,9 +211,7 @@ entries:
 
   - id: api-reference
     paths:
-      - docs/openapi.yaml
       - backend/src/middleware/apiTokenScope.ts
-      - backend/src/routes/meta.ts
       - backend/src/routes/buildInfo.ts
     pages:
       - docs/api-reference/overview.mdx
@@ -274,17 +277,13 @@ entries:
       - frontend/src/lib/composeInputsRefusal.ts
       - frontend/src/lib/composeSourceConflict.ts
       - frontend/src/lib/anatomy*.ts
-      - backend/src/routes/stacks.ts
       - backend/src/routes/convert.ts
-      - backend/src/services/ComposeService.ts
-      - backend/src/services/DockerController.ts
       - backend/src/helpers/dockerComposeRunner.ts
       - backend/src/services/ComposeDiscoveryService.ts
       - backend/src/services/ComposeInputDiscoveryService.ts
       - backend/src/services/composeSource/**
       - backend/src/services/composeIdentity.ts
       - backend/src/services/composeProjectContext.ts
-      - backend/src/services/DeployedStackDeletionService.ts
       - backend/src/services/StackOpLockService.ts
       - backend/src/helpers/compose*.ts
       - backend/src/helpers/stackComposeLock.ts
@@ -1221,12 +1220,20 @@ entries:
       - backend/src/services/FleetUpdateTrackerService.ts
       - backend/src/services/hubPostUpdateVerification.ts
       - backend/src/helpers/selfUpdate*.ts
-      - backend/src/helpers/fleet*.ts
       - backend/src/helpers/localFleet*.ts
       - frontend/src/components/FleetView.tsx
-      - frontend/src/components/FleetView/**
       - frontend/src/components/fleet/**
       - frontend/src/components/mobile/MobileFleet.tsx
+      - frontend/src/components/FleetView/Node*.ts*
+      - frontend/src/components/FleetView/node*.ts
+      - frontend/src/components/FleetView/Overview*.tsx
+      - frontend/src/components/FleetView/*Update*.tsx
+      - frontend/src/components/FleetView/PinnedUpdateBadge.tsx
+      - frontend/src/components/FleetView/Reconnecting*.tsx
+      - frontend/src/components/FleetView/RemoteAdministrationSheet.tsx
+      - frontend/src/components/FleetView/reapplyUnavailableCopy.ts
+      - frontend/src/components/FleetView/types.ts
+      - frontend/src/components/FleetView/hooks/**
       - frontend/src/hooks/use-fleet-tab-layout.ts
       - frontend/src/lib/fleet*.ts
       - frontend/src/lib/nodeDiagnostics.ts
@@ -1364,7 +1371,6 @@ entries:
 
   - id: upgrade-and-data-migration
     paths:
-      - backend/src/services/DatabaseService.ts
       - backend/src/services/LicenseService.ts
       - backend/src/services/HardenedEntitlementService.ts
       - backend/src/routes/imageChannel.ts
