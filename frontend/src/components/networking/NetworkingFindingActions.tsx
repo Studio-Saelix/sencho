@@ -1,4 +1,5 @@
 import { Button } from '@/components/ui/button';
+import { rowLabelFor } from '@/lib/a11yLabels';
 import { FindingRowActions } from '@/components/ui/finding-row-actions';
 import type { DismissalMode } from '@/types/findingDismissal';
 import type { NetworkingFinding, NetworkingRecommendedAction } from '@/types/networking';
@@ -57,6 +58,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
           service={primary.action.service}
           nodeId={nodeId}
           label={primary.label}
+          ariaLabel={rowLabelFor(primary.label, finding.title)}
           finding={finding}
           onSaved={onResolved}
         />

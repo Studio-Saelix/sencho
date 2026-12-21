@@ -9,6 +9,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
+import { rowLabelFor } from '@/lib/a11yLabels';
 import type { DismissalMode, DismissPolicy } from '@/types/findingDismissal';
 
 /** A secondary verb that lives in the trailing `⋯` menu. */
@@ -114,7 +115,7 @@ export function FindingRowActions({ children, more, dismissPolicy, canDismiss, p
                 size="icon"
                 className="h-9 w-9 max-md:min-h-11 max-md:min-w-11"
                 disabled={pending && !hasMore}
-                aria-label={hasMore ? (subject ? `Actions: ${subject}` : 'Actions') : 'Dismiss options'}
+                aria-label={hasMore ? (subject ? `Actions: ${subject}` : 'Actions') : rowLabelFor('Dismiss options', subject)}
               >
                 <MoreHorizontal className="h-4 w-4" strokeWidth={1.5} />
               </Button>

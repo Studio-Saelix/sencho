@@ -361,7 +361,7 @@ describe('OverviewTab remediation affordances', () => {
       return within(card)
         .getAllByRole('button')
         .map(button => button.getAttribute('aria-label') ?? button.textContent ?? '')
-        .filter(name => !name.startsWith('Actions:') && name !== 'Dismiss options');
+        .filter(name => !name.startsWith('Actions:') && !name.startsWith('Dismiss options'));
     }
 
     it('orders an in-place verb, then Dismiss, then the overflow menu', () => {

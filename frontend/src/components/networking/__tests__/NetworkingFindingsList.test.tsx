@@ -77,7 +77,39 @@ describe('NetworkingFindingsList', () => {
 
   it('hides the primary action when the node scope does not match', () => {
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={[exposureFinding()]} loading={false} controls={controls({ isAdmin: false, nodeId: 7, canEditStack: () => false })} />);
-    expect(screen.queryByRole('button', { name: 'Set exposure intent' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Set exposure intent/ })).not.toBeInTheDocument();
+  });
+
+  it('gives two rows with the same verb and the same dismiss menu different accessible names', () => {
+    const rows = [
+      { ...exposureFinding(), id: 'exposure-web', title: 'Unclassified exposure in web', stack: 'web' },
+      { ...exposureFinding(), id: 'exposure-db', title: 'Unclassified exposure in db', stack: 'db' },
+    ];
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls({ isAdmin: true })} />);
+    // The attribute strings, not the computed names, so a stray space or dangling "for" would fail here.
+    const labels = (prefix: string): (string | null)[] =>
+      screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith(prefix));
+    for (const prefix of ['Set exposure intent', 'Dismiss options']) {
+      const names = labels(prefix);
+      expect(names.length, prefix).toBe(2);
+      expect(new Set(names).size, prefix).toBe(2);
+    }
+    expect(labels('Set exposure intent')).toEqual([
+      'Set exposure intent for Unclassified exposure in web',
+      'Set exposure intent for Unclassified exposure in db',
+    ]);
+    // The shorter label never ends in a dangling "for" or a space.
+    for (const label of labels('Set exposure intent')) expect(label).not.toMatch(/\sfor$|\s$/);
+  });
+
+  it('names the dismiss-only phone menu per row when a row has no secondary verbs', () => {
+    const rows = [
+      finding({ id: 'a', title: 'First finding', recommendedActions: [] }),
+      finding({ id: 'b', title: 'Second finding', recommendedActions: [] }),
+    ];
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls()} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith('Dismiss options'));
+    expect(names).toEqual(['Dismiss options for First finding', 'Dismiss options for Second finding']);
   });
 
   it('shows the merged source label for a card found by both engines', () => {
