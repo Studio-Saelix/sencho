@@ -85,6 +85,7 @@ describe('gitops limitation copy', () => {
     expect(caveats[0]).toMatch(/Compose still reads it/);
     // Authorizing the same commit again does not resend the files.
     expect(caveats[0]).toMatch(/the rollout of the next commit you push to the source then clears this/);
+    expect(caveats[0]).toMatch(/Delete the file on the node, or, when it was edited, put the change in Git;/);
   });
 
   it('names an unrecognised code rather than dropping it', () => {

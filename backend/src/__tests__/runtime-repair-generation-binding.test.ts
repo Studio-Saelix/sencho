@@ -900,8 +900,10 @@ describe('a repair never starts a stack without the environment files its genera
 });
 
 describe('the held repair reason for environment files', () => {
-  it('names a new commit as the way to deliver them again, since authorizing the same one does not resend them', async () => {
+  it('names the two ways back: the file on the node, or a new commit once the stack folder is gone', async () => {
+    // A new commit alone does not redeliver while the folder is there: its
+    // rollout cannot record the stack's current state without the file.
     const { describeRuntimeRepairHold } = await import('../services/gitops/runtimeRepairBinding');
-    expect(describeRuntimeRepairHold('env_inputs_absent')).toMatch(/Restore the files on the node, or push a new commit to the source and roll it out, which delivers them again$/);
+    expect(describeRuntimeRepairHold('env_inputs_absent')).toMatch(/Restore the files on the node; or remove the stack folder there, with anything else in it, and push a new commit to the source, whose rollout writes the folder and its files again$/);
   });
 });

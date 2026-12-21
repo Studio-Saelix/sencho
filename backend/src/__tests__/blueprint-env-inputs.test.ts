@@ -619,6 +619,11 @@ describe('the kept-file message', () => {
     for (const reason of ['modified', 'not_regular', 'invalid_path'] as const) {
       expect(keptEnvFileMessage('.env', reason)).toMatch(/the rollout of the next commit you push to the source then clears this/);
     }
+    // A change in Git can replace an edited file, not a link or a directory
+    // at its path: that stops the next rollout before it writes anything.
+    expect(keptEnvFileMessage('.env', 'modified')).toMatch(/Delete it on the node, or put the change in Git;/);
+    expect(keptEnvFileMessage('.env', 'not_regular')).toMatch(/Delete it on the node; the rollout/);
+    expect(keptEnvFileMessage('.env', 'not_regular')).not.toMatch(/Git;/);
   });
 });
 

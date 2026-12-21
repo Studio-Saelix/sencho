@@ -2240,7 +2240,7 @@ describe('a rollout is not deployed until its environment files are', () => {
     expect(projection.facets?.rollout.status).not.toBe('exactly_converged_healthy');
     const kept = projection.limitations.find((item) => item.code === 'env_file_kept');
     expect(kept?.message).toMatch(/"\.env"/);
-    expect(kept?.message).toMatch(/delete it on the node, or put it back in Git/i);
+    expect(kept?.message).toMatch(/delete it on the node, or put the change in Git/i);
     expect(kept?.message).toMatch(/the rollout of the next commit you push to the source/i);
     expect(kept?.evidence).toEqual({ nodeId: fixture.nodeId, path: '.env' });
   });

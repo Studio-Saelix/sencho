@@ -584,6 +584,71 @@ describe('apply-local environment inputs', () => {
     expect(fs.lstatSync(path.join(stackDir, 'old.env')).isSymbolicLink()).toBe(true);
   });
 
+  describe('a recovery point that cannot be recorded because a delivered file is gone', () => {
+    const RENDER_ERROR = 'Sencho could not render the effective Compose model. Check the compose and env files for a YAML syntax error, an unresolved include or merge, or a required variable with no value.';
+
+    const READS_APP_ENV = 'services:\n  web:\n    image: alpine:3.20\n    env_file: app.env\n';
+
+    async function applyAfterCaptureFails(prepare: (stackDir: string) => void, firstCompose = READS_APP_ENV) {
+      const { blueprint, applicationId } = converted();
+      stubDeploy();
+      await request(app)
+        .post('/api/blueprints/apply-local')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n'), envFile('app.env', 'B=1\n')]), composeContent: firstCompose })
+        .expect(200);
+      vi.restoreAllMocks();
+      const stackDir = path.join(composeDir(), blueprint.name);
+      prepare(stackDir);
+      const composeBefore = fs.readFileSync(path.join(stackDir, 'compose.yaml'));
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      // The capture renders the stack as it stands, which Compose cannot do
+      // while a file the compose needs is gone; its render error is all it says.
+      const capture = vi.spyOn(StackUpdateRecoveryService.getInstance(), 'captureCandidate').mockRejectedValue(new Error(RENDER_ERROR));
+      const deploy = stubDeploy();
+      const res = await request(app)
+        .post('/api/blueprints/apply-local')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=2\n'), envFile('app.env', 'B=2\n')]), captureRecovery: true });
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(deploy).not.toHaveBeenCalled();
+      // Nothing was written: the compose is the one before, and no file came back.
+      expect(fs.readFileSync(path.join(stackDir, 'compose.yaml'))).toEqual(composeBefore);
+      return { res, stackDir };
+    }
+
+    it('names the file and how to recover, instead of the render error, and changes nothing', async () => {
+      const { res, stackDir } = await applyAfterCaptureFails((dir) => fs.rmSync(path.join(dir, '.env')));
+      expect(res.status).toBe(500);
+      expect(res.body.error).toMatch(/^"\.env", which an earlier rollout delivered, is not in the stack on this node, and the recovery point taken before replacing the stack could not be recorded/);
+      expect(res.body.error).toMatch(/The rollout changed nothing\. Put the file back on the node and resume the rollout, or remove the stack folder on the node \(with anything else in it\) and push a new commit to the source\.$/);
+      expect(fs.existsSync(path.join(stackDir, '.env'))).toBe(false);
+      expect(fs.readFileSync(path.join(stackDir, 'app.env'), 'utf8')).toBe('B=1\n');
+    });
+
+    it('says the file is no longer a regular file when a directory took its place', async () => {
+      const { res } = await applyAfterCaptureFails((dir) => {
+        fs.rmSync(path.join(dir, 'app.env'));
+        fs.mkdirSync(path.join(dir, 'app.env'));
+      });
+      expect(res.body.error).toMatch(/^"app\.env", which an earlier rollout delivered, is no longer a regular file in the stack on this node/);
+    });
+
+    it('keeps the capture\'s own error when the gone file is one the stack\'s compose no longer reads', async () => {
+      const { res } = await applyAfterCaptureFails(
+        (dir) => fs.rmSync(path.join(dir, 'app.env')),
+        'services:\n  web:\n    image: alpine:3.20\n',
+      );
+      expect(res.body.error).toBe(RENDER_ERROR);
+    });
+
+    it('keeps the capture\'s own error when every delivered file is still there', async () => {
+      const { res } = await applyAfterCaptureFails(() => undefined);
+      expect(res.status).toBe(500);
+      expect(res.body.error).toBe(RENDER_ERROR);
+    });
+  });
+
   it('puts the files back when the recovery point cannot restore them', async () => {
     const { blueprint, applicationId } = converted();
     stubDeploy();

@@ -77,6 +77,9 @@ import {
     writeDeliveredEnvInputs,
     deliveredEnvInputPaths,
     envInputAbsence,
+    deliveredFileGoneMessage,
+    composeReadsEnvFile,
+    normalizeEnvInputPath,
     parseEnvInputAbsenceAnswer,
     ENV_INPUT_PRESENCE_BATCH,
     EnvInputsAbsentError,
@@ -1954,13 +1957,44 @@ export class BlueprintService {
                 if (options.captureRecovery === true && !createdStack) {
                     const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                     const recoverySvc = StackUpdateRecoveryService.getInstance();
-                    const candidate = await recoverySvc.captureCandidate({
-                        nodeId,
-                        stackName,
-                        createdBy: 'blueprint-rollout',
-                        operationKind: 'deployment',
-                        gitopsBinding: options.recoveryBinding,
-                    });
+                    let candidate: Awaited<ReturnType<typeof recoverySvc.captureCandidate>>;
+                    try {
+                        candidate = await recoverySvc.captureCandidate({
+                            nodeId,
+                            stackName,
+                            createdBy: 'blueprint-rollout',
+                            operationKind: 'deployment',
+                            gitopsBinding: options.recoveryBinding,
+                        });
+                    } catch (captureErr) {
+                        // The capture renders the stack as it stands. When a
+                        // file an earlier rollout delivered is gone, that is
+                        // why it failed: say so by name, instead of the render
+                        // error that only points at the compose and env files.
+                        // This apply writes nothing before the capture.
+                        const delivered = (previousMarker?.envInputs ?? [])
+                            .map((entry) => entry.path)
+                            .filter((rel) => normalizeEnvInputPath(rel) === rel)
+                            // Only a file the stack's compose reads can stop
+                            // Compose from reading the stack.
+                            .filter((rel) => previousComposeContent === null || composeReadsEnvFile(previousComposeContent, rel));
+                        let gone: Awaited<ReturnType<typeof envInputAbsence>> = null;
+                        try {
+                            if (delivered.length > 0) {
+                                gone = await envInputAbsence(NodeRegistry.getInstance().getComposeDir(nodeId), stackName, delivered);
+                            }
+                        } catch (lookupErr) {
+                            // The capture's own failure is what the operator
+                            // needs; a failed look for the cause must not hide it.
+                            console.warn(
+                                '[BlueprintService] Could not check the delivered environment files of "%s": %s',
+                                sanitizeForLog(stackName),
+                                sanitizeForLog(BlueprintService.formatError(lookupErr)),
+                            );
+                        }
+                        if (gone !== null) throw new Error(deliveredFileGoneMessage(gone), { cause: captureErr });
+                        throw captureErr;
+                    }
                     if (!recoverySvc.markAcquired(candidate.id)) {
                         await recoverySvc.abandon(candidate.id);
                         throw new Error('Failed to acquire the recovery generation for this Blueprint apply');

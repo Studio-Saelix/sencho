@@ -516,6 +516,18 @@ export async function deliveredEnvInputPaths(
 export type EnvInputAbsence = { path: string; state: 'absent' | 'not_regular' };
 
 /**
+ * A rollout onto an existing stack stopped before changing it: the recovery
+ * point it records first could not be made, and a file an earlier rollout
+ * delivered, which the stack's compose reads, is gone. The capture reads the
+ * stack as it stands, so that file is the likely cause, and the only one the
+ * operator can act on without reading Compose output.
+ */
+export function deliveredFileGoneMessage(absence: EnvInputAbsence): string {
+  const where = absence.state === 'absent' ? 'is not in the stack' : 'is no longer a regular file in the stack';
+  return `"${absence.path}", which an earlier rollout delivered, ${where} on this node, and the recovery point taken before replacing the stack could not be recorded: it reads the stack as it stands, files included. The rollout changed nothing. Put the file back on the node and resume the rollout, or remove the stack folder on the node (with anything else in it) and push a new commit to the source.`;
+}
+
+/**
  * The first of these files that is not a regular file in a stack directory on
  * this instance, or null when every one is. A file counts only when it is a
  * regular file itself, not a link, and every directory on its path is a real
