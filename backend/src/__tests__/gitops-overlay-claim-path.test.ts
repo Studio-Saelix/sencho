@@ -70,6 +70,33 @@ describe('isStackDecryptOverlayPath', () => {
     }
   });
 
+  it('keeps matching the configured area, and logs why, when its resolved form cannot be read', () => {
+    const realpath = fs.realpathSync;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const spy = vi.spyOn(fs, 'realpathSync').mockImplementation(((target: fs.PathLike) => {
+      if (String(target) === secrets) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return realpath(target);
+    }) as typeof fs.realpathSync);
+    try {
+      expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(true);
+      expect(warn.mock.calls.some(([first]) => String(first).includes('Could not resolve the git-secrets area'))).toBe(true);
+    } finally {
+      spy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('says nothing when the git-secrets area does not exist yet', () => {
+    fs.rmSync(secrets, { recursive: true });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('accepts the resolved overlay path when the data folder is reached through a link', () => {
     const linkedData = path.join(root, 'linked-data');
     fs.symlinkSync(dataDir, linkedData);

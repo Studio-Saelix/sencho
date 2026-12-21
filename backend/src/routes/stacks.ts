@@ -3751,20 +3751,20 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // gate. And once the restore lands it arms its own recovery
           // observation, so ending the gates after it would end that one too and
           // the rollback could never be verified healthy.
-          (overridePath, invocation, overlay) => {
-            HealthGateService.getInstance().supersedeForContainerOp(
+          // The supersede runs inside the up, after its own guards, so a restore
+          // they refuse (another folder's project claim included) keeps the gates.
+          (overridePath, invocation, overlay) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
+            stackName,
+            overridePath,
+            getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
+            invocation,
+            overlay,
+            () => HealthGateService.getInstance().supersedeForContainerOp(
               req.nodeId,
               stackName,
               'the stack was rolled back during the observation',
-            );
-            return ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
-              stackName,
-              overridePath,
-              getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
-              invocation,
-              overlay,
-            );
-          },
+            ),
+          ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
         );
         if (!compensation.rolledBack) {

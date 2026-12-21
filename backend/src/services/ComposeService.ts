@@ -862,7 +862,49 @@ export class ComposeService {
       return;
     }
     if (identity.unknown || !identity.project) return;
-    const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, identity.project);
+    await this.assertProjectClaimForUp(stackName, identity.project);
+  }
+
+  /**
+   * The same refusal for a recovery up. It runs a captured invocation, so the
+   * project it acts on is the one its own render names (read through the
+   * decrypt overlay when there is one, so an encrypted name counts), not the one
+   * the live files name. When that render cannot be read, the live files decide,
+   * as they do for a deploy.
+   */
+  private async assertRecoveryUpProjectClaimSafe(stackName: string, render: SharedRender): Promise<void> {
+    const project = await this.renderedProjectName(stackName, render);
+    if (project) {
+      await this.assertProjectClaimForUp(stackName, project);
+      return;
+    }
+    await this.assertUpProjectClaimSafe(stackName);
+  }
+
+  /** The normalized project name a render of the invocation pins, or null when it cannot be read. */
+  private async renderedProjectName(stackName: string, render: SharedRender): Promise<string | null> {
+    let result: RenderOutcome;
+    try {
+      result = await render();
+    } catch {
+      // The caller falls back to the live files. The render may run against a
+      // decrypt overlay, so its error text is not logged.
+      console.warn('[ComposeService] Could not render "%s" to read its Compose project; the live files decide', sanitizeForLog(stackName));
+      return null;
+    }
+    if (result.rendered === null) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.rendered);
+    } catch {
+      return null;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return normalizeComposeProjectName(parseEffectiveModel(parsed, stackName).projectName) || null;
+  }
+
+  private async assertProjectClaimForUp(stackName: string, project: string): Promise<void> {
+    const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, project);
     if (!claim.safe) {
       throw new ComposeProjectClaimError(
         `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
@@ -3130,13 +3172,14 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
+    beforeUp?: () => void,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
     if (overlay?.overlayDir && !decryptedComposeOutputWithheld()) {
       return runWithDecryptedComposeOutput(
         { stackName, nodeId: this.nodeId },
-        () => this.composeUpWithRecoveryOverride(stackName, overridePath, ws, invocation, overlay),
+        () => this.composeUpWithRecoveryOverride(stackName, overridePath, ws, invocation, overlay, beforeUp),
       );
     }
     // A recovery up pins every service to its rollback tag, so it recreates a
@@ -3188,12 +3231,14 @@ export class ComposeService {
       // the invocation names that file, so check it at the last moment before
       // the spawn.
       await this.assertProcessEnvFilesRegular(stackDir, args);
-      // The up runs with --remove-orphans on the stack's project name, so a
-      // project another folder also claims would lose its containers here.
-      // Refuse before Compose is handed anything, as a deploy and an update
-      // do. It reads the project's files, so it runs after the checks that
-      // refuse a file that is not a regular one.
-      await this.assertUpProjectClaimSafe(stackName);
+      // The up runs with --remove-orphans on the project, so a project another
+      // folder also claims would lose its containers here. Refuse before the up
+      // is spawned, as a deploy and an update do. Its fallback reads the live
+      // files, so it comes after the env-file check above.
+      await this.assertRecoveryUpProjectClaimSafe(stackName, render);
+      // Every check above can refuse; the caller's step for a restore that is
+      // going ahead runs only once none did.
+      beforeUp?.();
       await this.execute(
         'docker',
         args,

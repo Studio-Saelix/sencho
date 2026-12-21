@@ -1263,9 +1263,6 @@ describe('ComposeService - same-named Compose project', () => {
   it.each([
     ['deployStack', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
     ['updateStack', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true)],
-    // The recovery up runs with --remove-orphans, so it would remove the other
-    // folder's containers if it ran.
-    ['the recovery up', (svc: ComposeService) => svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml')],
   ])('refuses %s before Compose runs when the project is running from another folder', async (_label, run) => {
     mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
     mockUpProjectClaim.mockResolvedValue({
@@ -1301,6 +1298,48 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
     expect(mockSpawn).not.toHaveBeenCalled();
     expect(mockRemoveContainers).not.toHaveBeenCalled();
+  });
+
+  // The recovery up runs with --remove-orphans, so it would remove the other
+  // folder's containers if it ran. It checks the project its own invocation
+  // renders, and the live files only when that render cannot be read.
+  it.each([
+    ['the project its render names', { rendered: JSON.stringify({ name: 'restored', services: {} }), stderr: '', code: 0, timedOut: false }, 'restored'],
+    ['the live project when its render cannot be read', { rendered: null, stderr: 'boom', code: 1, timedOut: false }, 'shop'],
+  ])('refuses a recovery up before Compose runs, checking %s', async (_label, outcome, project) => {
+    const svc = ComposeService.getInstance(1);
+    vi.spyOn(svc, 'renderConfig').mockResolvedValue(outcome as Awaited<ReturnType<ComposeService['renderConfig']>>);
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      reason: 'the Compose project has a container running from another folder (/opt/stacks/shop-copy)',
+    });
+    const beforeUp = vi.fn();
+
+    await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
+      .rejects.toMatchObject({ name: 'ComposeProjectClaimError', code: 'project_claim_conflict' });
+
+    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', project);
+    expect(beforeUp).not.toHaveBeenCalled();
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('runs the caller\'s step once a recovery up passes its guards, before Compose is spawned', async () => {
+    const svc = ComposeService.getInstance(1);
+    vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+      { rendered: JSON.stringify({ name: 'shop', services: {} }), stderr: '', code: 0, timedOut: false } as Awaited<ReturnType<ComposeService['renderConfig']>>,
+    );
+    const order: string[] = [];
+    const execute = vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute')
+      .mockImplementation(async () => { order.push('compose up'); });
+    const beforeUp = vi.fn(() => { order.push('before up'); });
+
+    await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
+      .resolves.toEqual({ mutatedByCompose: true });
+
+    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['before up', 'compose up']);
   });
 
   it('runs deploy when only this folder uses the project', async () => {
