@@ -72,8 +72,9 @@ export function keptEnvFileMessage(path: string, reason: KeptEnvReason): string 
     not_regular: 'is no longer a regular file on this node',
     invalid_path: 'has a recorded path that is not a plain stack-relative path, or no longer resolves inside the stack directory on this node',
   }[reason];
-  // Putting the change in Git helps only a file that is still a regular file:
-  // anything else at its path stops the next rollout before it can write it.
+  // Putting the change in Git clears only an edited regular file. A directory
+  // or a link to nothing at its path stops the next rollout on this node, and
+  // a link to a file is written through and stays a link, so still kept.
   const remedy = reason === 'modified' ? 'Delete it on the node, or put the change in Git' : 'Delete it on the node';
   return `"${path}" ${why}, so the rollout left it in place and Compose still reads it. ${remedy}; the rollout of the next commit you push to the source then clears this.`;
 }

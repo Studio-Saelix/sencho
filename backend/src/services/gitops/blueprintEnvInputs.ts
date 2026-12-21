@@ -462,9 +462,22 @@ export async function assertEnvInputsRestorable(
   files: readonly ParsedEnvInputFile[],
 ): Promise<void> {
   for (const file of files) {
-    const read = await fs.readRegularStackFile(stackName, file.path, { maxBytes: ENV_INPUT_FILE_CAP_BYTES });
+    let read: Awaited<ReturnType<typeof fs.readRegularStackFile>>;
+    try {
+      read = await fs.readRegularStackFile(stackName, file.path, { maxBytes: ENV_INPUT_FILE_CAP_BYTES });
+    } catch (err) {
+      // A link that leads out of the stack, or to nothing, has no copy the
+      // apply could put back: name it and say how to clear it.
+      if ((err as { code?: unknown }).code === 'SYMLINK_ESCAPE') throw new Error(linkedEnvFileMessage(file.path), { cause: err });
+      throw err;
+    }
     if (read.status === 'too_large') throw new EnvInputRestoreTooLargeError(file.path, read.resolvedRel);
   }
+}
+
+/** A file the rollout delivers sits behind a link out of the stack, or a link to nothing, on the node. */
+export function linkedEnvFileMessage(rel: string): string {
+  return `"${rel}", which this rollout delivers, is a link on this node that leads out of the stack or to nothing, so the rollout cannot keep a copy of it to put back if the apply fails. Nothing was changed on this node. Replace the link with a regular file, then resume the rollout.`;
 }
 
 /** The marker the hub sent does not record the files the same request carries. */
@@ -515,16 +528,62 @@ export async function deliveredEnvInputPaths(
 /** Why a delivered file does not count as present: gone, or no longer a regular file in the stack. */
 export type EnvInputAbsence = { path: string; state: 'absent' | 'not_regular' };
 
+/** A required env_file Compose cannot read on the node: gone, a link to nothing, or not a file. */
+export type UnreadableEnvFile = { path: string; state: 'absent' | 'dangling_link' | 'not_regular' };
+
 /**
- * A rollout onto an existing stack stopped before changing it: the recovery
- * point it records first could not be made, and a file an earlier rollout
- * delivered, which the stack's compose reads, is gone. The capture reads the
- * stack as it stands, so that file is the likely cause, and the only one the
- * operator can act on without reading Compose output.
+ * The first file an earlier rollout delivered that the compose requires as an
+ * `env_file` and that Compose cannot read in the stack directory, or null.
+ * Such a file makes `docker compose config` fail, so it is a cause of a failed
+ * render, and naming it is true. A file read only for interpolation (a `.env`
+ * no `env_file` names) is not one: Compose renders without it. Links are
+ * followed, as Compose follows them, so a link to a readable file is not one.
  */
-export function deliveredFileGoneMessage(absence: EnvInputAbsence): string {
-  const where = absence.state === 'absent' ? 'is not in the stack' : 'is no longer a regular file in the stack';
-  return `"${absence.path}", which an earlier rollout delivered, ${where} on this node, and the recovery point taken before replacing the stack could not be recorded: it reads the stack as it stands, files included. The rollout changed nothing. Put the file back on the node and resume the rollout, or remove the stack folder on the node (with anything else in it) and push a new commit to the source.`;
+export async function unreadableRequiredEnvFile(
+  stackDir: string,
+  composeContent: string,
+  delivered: readonly string[],
+): Promise<UnreadableEnvFile | null> {
+  const required = new Set<string>();
+  for (const entry of declaredEnvFiles(composeContent)) {
+    if (!entry.required) continue;
+    const rel = normalizeEnvInputPath(entry.rawPath);
+    if (rel !== null) required.add(rel);
+  }
+  for (const rel of delivered) {
+    if (normalizeEnvInputPath(rel) !== rel || !required.has(rel)) continue;
+    const abs = path.join(stackDir, rel);
+    try {
+      if (!(await fsPromises.stat(abs)).isFile()) return { path: rel, state: 'not_regular' };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ELOOP') throw err;
+      let isLink = false;
+      try {
+        isLink = (await fsPromises.lstat(abs)).isSymbolicLink();
+      } catch (lstatErr) {
+        const lstatCode = (lstatErr as NodeJS.ErrnoException).code;
+        if (lstatCode !== 'ENOENT' && lstatCode !== 'ENOTDIR') throw lstatErr;
+      }
+      return { path: rel, state: isLink ? 'dangling_link' : 'absent' };
+    }
+  }
+  return null;
+}
+
+/**
+ * A rollout onto an existing stack stopped on this node before changing it:
+ * the recovery point it records first renders the stack as it stands, and a
+ * required env_file an earlier rollout delivered cannot be read there. Other
+ * nodes of the same rollout are not held back by it.
+ */
+export function deliveredFileGoneMessage(unreadable: UnreadableEnvFile): string {
+  const where = {
+    absent: 'is not in the stack',
+    dangling_link: 'is a link to nothing in the stack',
+    not_regular: 'is no longer a regular file in the stack',
+  }[unreadable.state];
+  return `"${unreadable.path}", which an earlier rollout delivered and the compose requires as an env_file, ${where} on this node, so Compose cannot read the stack and the recovery point taken before replacing it could not be recorded. Nothing was changed on this node. Put the file back on the node and resume the rollout, or remove the stack folder on the node (with anything else in it) and push a new commit to the source.`;
 }
 
 /**

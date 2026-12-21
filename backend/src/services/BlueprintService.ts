@@ -78,8 +78,7 @@ import {
     deliveredEnvInputPaths,
     envInputAbsence,
     deliveredFileGoneMessage,
-    composeReadsEnvFile,
-    normalizeEnvInputPath,
+    unreadableRequiredEnvFile,
     parseEnvInputAbsenceAnswer,
     ENV_INPUT_PRESENCE_BATCH,
     EnvInputsAbsentError,
@@ -1967,21 +1966,26 @@ export class BlueprintService {
                             gitopsBinding: options.recoveryBinding,
                         });
                     } catch (captureErr) {
-                        // The capture renders the stack as it stands. When a
-                        // file an earlier rollout delivered is gone, that is
-                        // why it failed: say so by name, instead of the render
-                        // error that only points at the compose and env files.
+                        // The capture's own error, whatever is shown below.
+                        console.warn(
+                            '[BlueprintService] Could not record the recovery point of "%s" before a rollout: %s',
+                            sanitizeForLog(stackName),
+                            sanitizeForLog(BlueprintService.formatError(captureErr)),
+                        );
+                        // The capture renders the stack as it stands. A required
+                        // env_file an earlier rollout delivered that Compose
+                        // cannot read is a cause of that failure: name it,
+                        // instead of the render error that only points at the
+                        // compose and env files. Nothing is named otherwise.
                         // This apply writes nothing before the capture.
-                        const delivered = (previousMarker?.envInputs ?? [])
-                            .map((entry) => entry.path)
-                            .filter((rel) => normalizeEnvInputPath(rel) === rel)
-                            // Only a file the stack's compose reads can stop
-                            // Compose from reading the stack.
-                            .filter((rel) => previousComposeContent === null || composeReadsEnvFile(previousComposeContent, rel));
-                        let gone: Awaited<ReturnType<typeof envInputAbsence>> = null;
+                        let unreadable: Awaited<ReturnType<typeof unreadableRequiredEnvFile>> = null;
                         try {
-                            if (delivered.length > 0) {
-                                gone = await envInputAbsence(NodeRegistry.getInstance().getComposeDir(nodeId), stackName, delivered);
+                            if (previousComposeContent !== null && (previousMarker?.envInputs?.length ?? 0) > 0) {
+                                unreadable = await unreadableRequiredEnvFile(
+                                    path.join(fs.getBaseDir(), stackName),
+                                    previousComposeContent,
+                                    (previousMarker?.envInputs ?? []).map((entry) => entry.path),
+                                );
                             }
                         } catch (lookupErr) {
                             // The capture's own failure is what the operator
@@ -1992,7 +1996,7 @@ export class BlueprintService {
                                 sanitizeForLog(BlueprintService.formatError(lookupErr)),
                             );
                         }
-                        if (gone !== null) throw new Error(deliveredFileGoneMessage(gone), { cause: captureErr });
+                        if (unreadable !== null) throw new Error(deliveredFileGoneMessage(unreadable), { cause: captureErr });
                         throw captureErr;
                     }
                     if (!recoverySvc.markAcquired(candidate.id)) {

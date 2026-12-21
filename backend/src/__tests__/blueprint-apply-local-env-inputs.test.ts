@@ -586,44 +586,52 @@ describe('apply-local environment inputs', () => {
 
   describe('a recovery point that cannot be recorded because a delivered file is gone', () => {
     const RENDER_ERROR = 'Sencho could not render the effective Compose model. Check the compose and env files for a YAML syntax error, an unresolved include or merge, or a required variable with no value.';
+    // `.env` is read only for interpolation; `app.env` is a required env_file.
+    const READS_APP_ENV = 'services:\n  web:\n    image: alpine:3.20\n    environment:\n      V: ${V:-default}\n    env_file: app.env\n';
+    const REMEDY = /Nothing was changed on this node\. Put the file back on the node and resume the rollout, or remove the stack folder on the node \(with anything else in it\) and push a new commit to the source\.$/;
 
-    const READS_APP_ENV = 'services:\n  web:\n    image: alpine:3.20\n    env_file: app.env\n';
-
-    async function applyAfterCaptureFails(prepare: (stackDir: string) => void, firstCompose = READS_APP_ENV) {
+    async function applyAfterCaptureFails(
+      prepare: (stackDir: string) => void,
+      opts: { firstCompose?: string; secondFiles?: Array<[string, string]> } = {},
+    ) {
       const { blueprint, applicationId } = converted();
       stubDeploy();
       await request(app)
         .post('/api/blueprints/apply-local')
         .set('Authorization', `Bearer ${machineToken()}`)
-        .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n'), envFile('app.env', 'B=1\n')]), composeContent: firstCompose })
+        .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=1\n'), envFile('app.env', 'B=1\n')]), composeContent: opts.firstCompose ?? READS_APP_ENV })
         .expect(200);
       vi.restoreAllMocks();
       const stackDir = path.join(composeDir(), blueprint.name);
       prepare(stackDir);
       const composeBefore = fs.readFileSync(path.join(stackDir, 'compose.yaml'));
       const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
-      // The capture renders the stack as it stands, which Compose cannot do
-      // while a file the compose needs is gone; its render error is all it says.
+      // The capture renders the stack as it stands; its render error is all it
+      // says. (Which shapes make Compose fail is pinned by the unit tests of
+      // the check below, against what `docker compose config` does.)
       const capture = vi.spyOn(StackUpdateRecoveryService.getInstance(), 'captureCandidate').mockRejectedValue(new Error(RENDER_ERROR));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const deploy = stubDeploy();
+      const second = (opts.secondFiles ?? [['.env', 'A=2\n'], ['app.env', 'B=2\n']]).map(([rel, content]) => envFile(rel, content));
       const res = await request(app)
         .post('/api/blueprints/apply-local')
         .set('Authorization', `Bearer ${machineToken()}`)
-        .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=2\n'), envFile('app.env', 'B=2\n')]), captureRecovery: true });
+        .send({ ...applyBody(blueprint, applicationId, second), captureRecovery: true });
       expect(capture).toHaveBeenCalledTimes(1);
       expect(deploy).not.toHaveBeenCalled();
-      // Nothing was written: the compose is the one before, and no file came back.
-      expect(fs.readFileSync(path.join(stackDir, 'compose.yaml'))).toEqual(composeBefore);
+      // Nothing was written: the compose is the one before.
+      expect(fs.readFileSync(path.join(composeDir(), blueprint.name, 'compose.yaml'))).toEqual(composeBefore);
+      // The capture's own error is logged, whatever the answer says.
+      expect(warn.mock.calls.some((call) => call.join(' ').includes(RENDER_ERROR))).toBe(true);
       return { res, stackDir };
     }
 
-    it('names the file and how to recover, instead of the render error, and changes nothing', async () => {
-      const { res, stackDir } = await applyAfterCaptureFails((dir) => fs.rmSync(path.join(dir, '.env')));
+    it('names a required env_file that is gone, and how to recover, instead of the render error', async () => {
+      const { res, stackDir } = await applyAfterCaptureFails((dir) => fs.rmSync(path.join(dir, 'app.env')));
       expect(res.status).toBe(500);
-      expect(res.body.error).toMatch(/^"\.env", which an earlier rollout delivered, is not in the stack on this node, and the recovery point taken before replacing the stack could not be recorded/);
-      expect(res.body.error).toMatch(/The rollout changed nothing\. Put the file back on the node and resume the rollout, or remove the stack folder on the node \(with anything else in it\) and push a new commit to the source\.$/);
-      expect(fs.existsSync(path.join(stackDir, '.env'))).toBe(false);
-      expect(fs.readFileSync(path.join(stackDir, 'app.env'), 'utf8')).toBe('B=1\n');
+      expect(res.body.error).toMatch(/^"app\.env", which an earlier rollout delivered and the compose requires as an env_file, is not in the stack on this node, so Compose cannot read the stack/);
+      expect(res.body.error).toMatch(REMEDY);
+      expect(fs.existsSync(path.join(stackDir, 'app.env'))).toBe(false);
     });
 
     it('says the file is no longer a regular file when a directory took its place', async () => {
@@ -631,13 +639,45 @@ describe('apply-local environment inputs', () => {
         fs.rmSync(path.join(dir, 'app.env'));
         fs.mkdirSync(path.join(dir, 'app.env'));
       });
-      expect(res.body.error).toMatch(/^"app\.env", which an earlier rollout delivered, is no longer a regular file in the stack on this node/);
+      expect(res.body.error).toMatch(/^"app\.env", which an earlier rollout delivered and the compose requires as an env_file, is no longer a regular file in the stack on this node/);
+    });
+
+    it('says the file is a link to nothing when a dangling link took its place', async () => {
+      // This apply no longer delivers app.env, so only the capture reads it.
+      const { res } = await applyAfterCaptureFails((dir) => {
+        fs.rmSync(path.join(dir, 'app.env'));
+        fs.symlinkSync('nowhere.env', path.join(dir, 'app.env'));
+      }, { secondFiles: [['.env', 'A=2\n']] });
+      expect(res.body.error).toMatch(/^"app\.env", which an earlier rollout delivered and the compose requires as an env_file, is a link to nothing in the stack on this node/);
+      expect(res.body.error).toMatch(REMEDY);
+    });
+
+    it('keeps the capture\'s own error when the gone file is read only for interpolation', async () => {
+      // Compose renders without a .env no env_file names, so it is not the cause.
+      const { res } = await applyAfterCaptureFails((dir) => fs.rmSync(path.join(dir, '.env')));
+      expect(res.body.error).toBe(RENDER_ERROR);
+    });
+
+    it('keeps the capture\'s own error when the gone file is an optional env_file', async () => {
+      const { res } = await applyAfterCaptureFails(
+        (dir) => fs.rmSync(path.join(dir, 'app.env')),
+        { firstCompose: 'services:\n  web:\n    image: alpine:3.20\n    env_file:\n      - path: app.env\n        required: false\n' },
+      );
+      expect(res.body.error).toBe(RENDER_ERROR);
+    });
+
+    it('keeps the capture\'s own error when the required env_file is a link to a readable file', async () => {
+      const { res } = await applyAfterCaptureFails((dir) => {
+        fs.renameSync(path.join(dir, 'app.env'), path.join(dir, 'real.env'));
+        fs.symlinkSync('real.env', path.join(dir, 'app.env'));
+      }, { secondFiles: [['.env', 'A=2\n']] });
+      expect(res.body.error).toBe(RENDER_ERROR);
     });
 
     it('keeps the capture\'s own error when the gone file is one the stack\'s compose no longer reads', async () => {
       const { res } = await applyAfterCaptureFails(
         (dir) => fs.rmSync(path.join(dir, 'app.env')),
-        'services:\n  web:\n    image: alpine:3.20\n',
+        { firstCompose: 'services:\n  web:\n    image: alpine:3.20\n' },
       );
       expect(res.body.error).toBe(RENDER_ERROR);
     });
@@ -646,6 +686,69 @@ describe('apply-local environment inputs', () => {
       const { res } = await applyAfterCaptureFails(() => undefined);
       expect(res.status).toBe(500);
       expect(res.body.error).toBe(RENDER_ERROR);
+    });
+
+    it('keeps the capture\'s own error, and logs why, when the files cannot be looked at', async () => {
+      const compose = 'services:\n  web:\n    image: alpine:3.20\n    env_file: conf/app.env\n';
+      const { blueprint, applicationId } = converted();
+      stubDeploy();
+      await request(app)
+        .post('/api/blueprints/apply-local')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send({ ...applyBody(blueprint, applicationId, [envFile('conf/app.env', 'B=1\n')]), composeContent: compose })
+        .expect(200);
+      vi.restoreAllMocks();
+      const confDir = path.join(composeDir(), blueprint.name, 'conf');
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      vi.spyOn(StackUpdateRecoveryService.getInstance(), 'captureCandidate').mockRejectedValue(new Error(RENDER_ERROR));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      stubDeploy();
+      // A folder nobody may search: looking for the file fails with EACCES.
+      fs.chmodSync(confDir, 0o000);
+      try {
+        const res = await request(app)
+          .post('/api/blueprints/apply-local')
+          .set('Authorization', `Bearer ${machineToken()}`)
+          .send({ ...applyBody(blueprint, applicationId, []), captureRecovery: true });
+        expect(res.body.error).toBe(RENDER_ERROR);
+        expect(warn.mock.calls.some((call) => call.join(' ').includes('Could not check the delivered environment files'))).toBe(true);
+      } finally {
+        fs.chmodSync(confDir, 0o755);
+      }
+    });
+  });
+
+  describe('a delivered path that is a link out of the stack or to nothing', () => {
+    it.each([
+      ['a link to nothing', (dir: string) => fs.symlinkSync('nowhere.env', path.join(dir, 'app.env'))],
+      ['a link out of the stack', (dir: string) => {
+        const outside = fs.mkdtempSync(path.join(tmpDir, 'outside-link-'));
+        fs.writeFileSync(path.join(outside, 'app.env'), 'OUT=1\n');
+        fs.symlinkSync(path.join(outside, 'app.env'), path.join(dir, 'app.env'));
+      }],
+    ])('names the file and how to clear %s, before the apply changes anything', async (_name, place) => {
+      const { blueprint, applicationId } = converted();
+      stubDeploy();
+      await applyWith(blueprint, applicationId, [envFile('.env', 'A=1\n')]).expect(200);
+      vi.restoreAllMocks();
+      const stackDir = path.join(composeDir(), blueprint.name);
+      place(stackDir);
+      const composeBefore = fs.readFileSync(path.join(stackDir, 'compose.yaml'));
+      const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+      const capture = vi.spyOn(StackUpdateRecoveryService.getInstance(), 'captureCandidate');
+      const deploy = stubDeploy();
+
+      const res = await request(app)
+        .post('/api/blueprints/apply-local')
+        .set('Authorization', `Bearer ${machineToken()}`)
+        .send({ ...applyBody(blueprint, applicationId, [envFile('.env', 'A=2\n'), envFile('app.env', 'B=2\n')]), captureRecovery: true });
+
+      expect(res.status).toBe(500);
+      expect(res.body.error).toBe('"app.env", which this rollout delivers, is a link on this node that leads out of the stack or to nothing, so the rollout cannot keep a copy of it to put back if the apply fails. Nothing was changed on this node. Replace the link with a regular file, then resume the rollout.');
+      expect(capture).not.toHaveBeenCalled();
+      expect(deploy).not.toHaveBeenCalled();
+      expect(fs.readFileSync(path.join(stackDir, 'compose.yaml'))).toEqual(composeBefore);
+      expect(fs.readFileSync(path.join(stackDir, '.env'), 'utf8')).toBe('A=1\n');
     });
   });
 
