@@ -545,7 +545,14 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
         // A viewer that leaves before the agent accepts half-closes the socket:
         // `end` fires and `close` may not, so close the stream here too.
         // closeClientStream is idempotent, so a following `close` is a no-op.
-        socket.on('end', () => this.closeClientStream(streamId));
+        // The upgrade socket allows half-open, so release it as well: once the
+        // stream is gone nothing else would. rawSocket is cleared on accept,
+        // so an upgraded socket is left to the ws close handshake.
+        socket.on('end', () => {
+            const state = this.streams.get(streamId);
+            this.closeClientStream(streamId);
+            if (state?.kind === 'ws' && state.rawSocket) socket.destroy();
+        });
         socket.on('close', () => this.closeClientStream(streamId));
     }
 

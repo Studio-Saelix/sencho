@@ -113,6 +113,8 @@ describe('PilotTunnelBridge browser close codes', () => {
             'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
         );
         const streamId = await waitForWsOpen();
+        let released = false;
+        socket.once('close', () => { released = true; });
         // Half-close without accepting: the bridge sees `end`, not `close`.
         socket.end();
         await vi.waitFor(() => {
@@ -121,6 +123,11 @@ describe('PilotTunnelBridge browser close codes', () => {
         });
         // Let any trailing `close` event land, then confirm it did not double up.
         await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(jsonFramesSent().filter(f => f.t === 'ws_close' && f.s === streamId)).toHaveLength(1);
+        // A late accept finds no stream, so the bridge must already have
+        // released the half-open upgrade socket by itself.
+        mockWs.emit('message', encodeJsonFrame({ t: 'ws_accept', s: streamId, headers: {} }), false);
+        await vi.waitFor(() => expect(released).toBe(true));
         expect(jsonFramesSent().filter(f => f.t === 'ws_close' && f.s === streamId)).toHaveLength(1);
         socket.destroy();
     });
