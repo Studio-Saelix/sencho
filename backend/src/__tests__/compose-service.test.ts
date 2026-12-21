@@ -1263,6 +1263,9 @@ describe('ComposeService - same-named Compose project', () => {
   it.each([
     ['deployStack', (svc: ComposeService) => svc.deployStack('my-stack', undefined, true)],
     ['updateStack', (svc: ComposeService) => svc.updateStack('my-stack', undefined, true)],
+    // The recovery up runs with --remove-orphans, so it would remove the other
+    // folder's containers if it ran.
+    ['the recovery up', (svc: ComposeService) => svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml')],
   ])('refuses %s before Compose runs when the project is running from another folder', async (_label, run) => {
     mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
     mockUpProjectClaim.mockResolvedValue({

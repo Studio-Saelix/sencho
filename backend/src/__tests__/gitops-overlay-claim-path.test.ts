@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -42,6 +42,32 @@ describe('isStackDecryptOverlayPath', () => {
     const dir = path.join(secrets, '1', 'shop', OP);
     fs.mkdirSync(dir);
     expect(isStackDecryptOverlayPath(dir, 1, 'shop')).toBe(true);
+  });
+
+  it('refuses when the node folder is a file', () => {
+    fs.rmSync(path.join(secrets, '1'), { recursive: true });
+    fs.writeFileSync(path.join(secrets, '1'), 'not a folder');
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(false);
+  });
+
+  it('refuses when the node folder is a link', () => {
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.renameSync(path.join(secrets, '1'), elsewhere);
+    fs.symlinkSync(elsewhere, path.join(secrets, '1'));
+    expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(false);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('fails closed, and logs the cause, when a part cannot be inspected', () => {
+    const stackDir = path.join(secrets, '1', 'shop');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    fs.chmodSync(stackDir, 0o000);
+    try {
+      expect(isStackDecryptOverlayPath(path.join(stackDir, OP), 1, 'shop')).toBe(false);
+      expect(warn.mock.calls.some(([first]) => String(first).includes('Could not inspect a decrypt folder'))).toBe(true);
+    } finally {
+      fs.chmodSync(stackDir, 0o700);
+      warn.mockRestore();
+    }
   });
 
   it('accepts the resolved overlay path when the data folder is reached through a link', () => {

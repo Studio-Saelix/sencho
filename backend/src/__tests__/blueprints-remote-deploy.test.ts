@@ -313,6 +313,27 @@ describe('BlueprintService remote deploy', () => {
         expect(rollout).toMatchObject({ status: 'failed', error: reason });
     });
 
+    it.each([
+        // A node that sent the code without its reason still records a claim refusal.
+        ['a claim refusal with no reason', { code: 'project_claim_conflict' }, /another folder claims this stack's Compose project/],
+        // A node that answers 409 without the claim code (an older node, or a busy stack)
+        // still records a failure with its reason.
+        ['a 409 with no claim code', { error: 'stack is busy' }, /blueprint apply skipped: stack is busy/],
+    ])('records %s as a failed deploy with a visible reason', async (_label, data, expected) => {
+        const node = seedRemoteNode();
+        const bp = seedBlueprint([node.id]);
+        const nodeObj = DatabaseService.getInstance().getNode(node.id)!;
+        const bpObj = DatabaseService.getInstance().getBlueprint(bp.id)!;
+
+        vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, data: [] });
+        vi.spyOn(axios, 'put').mockResolvedValue({ status: 200, data: {} });
+        vi.spyOn(axios, 'post').mockResolvedValue({ status: 409, data });
+
+        const outcome = await BlueprintService.getInstance().deployToNode(bpObj, nodeObj);
+        expect(outcome).toMatchObject({ status: 'failed' });
+        expect(DatabaseService.getInstance().getDeployment(bp.id, node.id)?.last_error).toMatch(expected);
+    });
+
     it('refuses to deploy when an unmanaged stack of the same name exists on the remote', async () => {
         const node = seedRemoteNode();
         const bp = seedBlueprint([node.id]);

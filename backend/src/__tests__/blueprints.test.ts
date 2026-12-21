@@ -592,6 +592,25 @@ describe('BlueprintService per-stack lock', () => {
         }
     });
 
+    it('reports a compensation the project claim guard refuses as a refusal, keeping the claim refusal as the failure', async () => {
+        const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
+        const { ComposeProjectClaimError } = await import('../services/ComposeService');
+        const reason = 'Sencho cannot run this operation on "x" because the Compose project has a container running from another folder (/srv/other).';
+        deploySpy.mockRejectedValue(new ComposeProjectClaimError(reason));
+        compensateSpy.mockRejectedValue(new ComposeProjectClaimError(reason));
+        const errors = vi.spyOn(console, 'error');
+        const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+            await expect(apply()).rejects.toMatchObject({ code: 'project_claim_conflict' });
+            const said = (spy: typeof errors) => spy.mock.calls.map(([first]) => String(first));
+            expect(said(errors).filter((line) => line.includes('Recovery compensation failed'))).toEqual([]);
+            expect(said(warns).some((line) => line.includes('was refused by the project claim guard'))).toBe(true);
+        } finally {
+            errors.mockRestore();
+            warns.mockRestore();
+        }
+    });
+
     it('still logs a compensation that fails for another reason as failed', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
         deploySpy.mockRejectedValue(new Error('compose up failed'));

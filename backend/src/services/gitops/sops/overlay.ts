@@ -8,6 +8,7 @@ import { decryptSopsAgeDocument, SopsDecryptError } from './decode';
 import { isValidRelativeStackPath, isValidStackName } from '../../../utils/validation';
 import { NodeRegistry } from '../../NodeRegistry';
 import { GIT_SECRETS_ROOT_NAME, gitSecretsAreaBase } from '../managedPaths';
+import { sanitizeForLog } from '../../../utils/safeLog';
 
 const OVERLAY_OPERATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -326,8 +327,13 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
   try {
     const real = fs.realpathSync(configured);
     if (real !== configured) bases.push(real);
-  } catch {
-    // An absent git-secrets area has no resolved form; the configured one stands.
+  } catch (err) {
+    // An absent git-secrets area has no resolved form; the configured one
+    // stands. Any other failure leaves only the configured form to match, so
+    // an own overlay recorded under the resolved form is refused; say why.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.warn('[GitOpsDecryptOverlay] Could not resolve the git-secrets area: %s', sanitizeForLog((err as Error).message));
+    }
   }
   const expected = [String(nodeId), stackName];
   const base = bases.find((root) => {
@@ -346,7 +352,15 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
       stat = fs.lstatSync(part);
     } catch (err) {
       // The overlay is gone after its deploy; that is the case this answers.
+      // A missing part means nothing below it exists, so the walk stops here.
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      // Anything else fails closed, so the guard refuses the claim; the log
+      // names the real cause the refusal message cannot.
+      console.warn(
+        '[GitOpsDecryptOverlay] Could not inspect a decrypt folder for "%s", so it is not treated as this stack\'s own: %s',
+        sanitizeForLog(stackName),
+        sanitizeForLog((err as Error).message),
+      );
       return false;
     }
     if (stat.isSymbolicLink() || !stat.isDirectory()) return false;

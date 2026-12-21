@@ -229,11 +229,15 @@ async function compensateOrSwallow(
   try {
     return await compensate();
   } catch (compError) {
-    // The Docker endpoint guard, or a data restore's fence on a compose file
-    // the recovery up names, refused that up before Compose ran: the failed
-    // operation's own error is what the caller must see, with the reason the
-    // rollback did not happen.
-    if (compError instanceof DockerEndpointProtectedError || isDataRestoreFenceError(compError)) {
+    // The Docker endpoint guard, the project claim guard, or a data restore's
+    // fence on a compose file the recovery up names, refused that up before
+    // Compose ran: the failed operation's own error is what the caller must
+    // see, with the reason the rollback did not happen.
+    if (
+      compError instanceof DockerEndpointProtectedError
+      || compError instanceof ComposeProjectClaimError
+      || isDataRestoreFenceError(compError)
+    ) {
       onRefused?.(compError.message);
       return false;
     }
@@ -3184,6 +3188,12 @@ export class ComposeService {
       // the invocation names that file, so check it at the last moment before
       // the spawn.
       await this.assertProcessEnvFilesRegular(stackDir, args);
+      // The up runs with --remove-orphans on the stack's project name, so a
+      // project another folder also claims would lose its containers here.
+      // Refuse before Compose is handed anything, as a deploy and an update
+      // do. It reads the project's files, so it runs after the checks that
+      // refuse a file that is not a regular one.
+      await this.assertUpProjectClaimSafe(stackName);
       await this.execute(
         'docker',
         args,

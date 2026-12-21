@@ -6429,16 +6429,33 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
 
   it('accepts the stack\'s own overlay that still exists, and refuses another stack\'s', async () => {
     // A crash can leave an overlay behind; it is still this stack's folder.
-    vi.spyOn(fs, 'stat').mockResolvedValue({ isDirectory: () => true } as Awaited<ReturnType<typeof fs.stat>>);
-    mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop'))]);
-    expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual({ safe: true });
-    expect(await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop')).toEqual({ safe: true });
-
-    mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'copy'))]);
-    expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toMatchObject({
-      safe: false,
-      reason: `the Compose project has a container running from another folder (${overlay('1', 'copy')})`,
+    // Both overlays are real folders here, so the guard and the overlay match
+    // both see them as present.
+    const realFs = await import('fs');
+    const dataDir = realFs.realpathSync(realFs.mkdtempSync(path.join(os.tmpdir(), 'claim-overlay-')));
+    process.env.DATA_DIR = dataDir;
+    const own = `${dataDir}/git-secrets/1/shop/${OP}`;
+    const other = `${dataDir}/git-secrets/1/copy/${OP}`;
+    realFs.mkdirSync(own, { recursive: true });
+    realFs.mkdirSync(other, { recursive: true });
+    vi.spyOn(fs, 'stat').mockImplementation(async (target) => {
+      const file = String(target);
+      if (file.startsWith(dataDir)) return realFs.statSync(file) as Awaited<ReturnType<typeof fs.stat>>;
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     });
+    try {
+      mockDocker.listContainers.mockResolvedValue([runningFrom(own)]);
+      expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual({ safe: true });
+      expect(await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop')).toEqual({ safe: true });
+
+      mockDocker.listContainers.mockResolvedValue([runningFrom(other)]);
+      expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toMatchObject({
+        safe: false,
+        reason: `the Compose project has a container running from another folder (${other})`,
+      });
+    } finally {
+      realFs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it.each([
