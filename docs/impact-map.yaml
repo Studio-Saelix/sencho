@@ -17,11 +17,11 @@
 #   boundary  true when the area is a security or trust boundary (authentication,
 #             authorization, tokens, secrets, fleet trust, Docker socket access,
 #             upgrade and recovery paths), so a change should always be reviewed
-#             against its pages even when the diff looks small. The two broad
-#             shared-surface entries, instance-setup-and-configuration and
-#             app-wiring, also carry true, with the opposite effect: a match on
-#             them alone does not flag their pages. Flag a page they list only
-#             when another entry matches the same page.
+#             against its pages even when the diff looks small
+#   shared    true for a broad shared-surface entry: a match on it alone does not
+#             flag its pages; flag a page it lists only when another entry also
+#             matches the same page. Optional; a missing field means false, so
+#             `shared: false` is never needed
 #   blog      reserved for related blog posts; empty in v1
 #
 # Matching rules for consumers:
@@ -87,7 +87,8 @@ entries:
     images:
       - docs/images/quickstart/**
     catalog: null
-    boundary: true
+    boundary: false
+    shared: true
     blog: []
 
   - id: app-wiring
@@ -103,7 +104,8 @@ entries:
     tutorials: []
     images: []
     catalog: null
-    boundary: true
+    boundary: false
+    shared: true
     blog: []
 
   - id: reverse-proxy-and-tls
