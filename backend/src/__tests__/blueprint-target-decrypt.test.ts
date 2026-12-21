@@ -204,6 +204,34 @@ describe('node-side decrypt of a Blueprint .env', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
+  it('refuses, naming the file, when the entry for this node\'s recipient wraps a different file key', async () => {
+    // What readiness cannot see: the file lists this node's recipient, so the
+    // recipient check passes, but the entry was made for another file.
+    const age = await import('age-encryption');
+    const encrypter = new age.Encrypter();
+    encrypter.addRecipient(RECIPIENT);
+    const otherKey = await encrypter.encrypt(crypto.getRandomValues(new Uint8Array(32)));
+    const armored = age.armor.encode(otherKey).trim().replace(/\r?\n/g, '\\n');
+    const corrupt = CIPHERTEXT.replace(/^sops_age__list_0__map_enc=.*$/m, () => `sops_age__list_0__map_enc=${armored}\\n`);
+    expect(corrupt).not.toBe(CIPHERTEXT);
+    const stackName = nextStack();
+    await importKey(stackName);
+    const { spy } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 43, { content: corrupt }));
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toMatch(/^"\.env" names a recipient this node holds a key for, but that key does not decrypt it/);
+    expect(res.body.error).toMatch(/Re-encrypt the file for every node that receives it/);
+    expect(res.body.error).not.toMatch(/authentication failed/i);
+    expect(spy).not.toHaveBeenCalled();
+    // The key never opened this Blueprint's files, so it is not pinned to it.
+    expect(SopsIdentityStore.getInstance().listBlueprintTarget(stackName).every((k) => k.pin === null)).toBe(true);
+  });
+
   it('does not decrypt for another hub', async () => {
     const stackName = nextStack();
     await importKey(stackName, { hubInstanceId: HUB, blueprintId: 7 });

@@ -14,6 +14,7 @@ import { promises as fsPromises } from 'fs';
 import { createHash } from 'crypto';
 import type { ComposeInputEntry } from '../../types/gitProjectManifest';
 import { buildGitOpsDecryptOverlay } from './sops/prepareOverlay';
+import { SopsDecryptError } from './sops/decode';
 import { SopsIdentityStore } from './sops/identityStore';
 import { classifyInputEncryption, missingRecipientsForInputs } from './sops/capability';
 import type { OverlayBinding } from './sops/types';
@@ -175,16 +176,27 @@ async function openDeliveredOverlay(args: {
     );
   }
 
-  const overlay = await buildGitOpsDecryptOverlay({
-    stackName: args.stackName,
-    nodeId: args.nodeId,
-    applicationId: args.applicationId,
-    generationId: args.generationId,
-    commitSha: args.commitSha,
-    sourceRoot: args.stackDir,
-    manifest: { inputs },
-    identityByRecipient: args.identities,
-  });
+  let overlay: Awaited<ReturnType<typeof buildGitOpsDecryptOverlay>>;
+  try {
+    overlay = await buildGitOpsDecryptOverlay({
+      stackName: args.stackName,
+      nodeId: args.nodeId,
+      applicationId: args.applicationId,
+      generationId: args.generationId,
+      commitSha: args.commitSha,
+      sourceRoot: args.stackDir,
+      manifest: { inputs },
+      identityByRecipient: args.identities,
+    });
+  } catch (err) {
+    // The recipient check above compares recipient names only: it cannot tell
+    // whether what a file holds for this node's recipient opens that file.
+    // When it does not, say that, not the cipher's own wording.
+    if (err instanceof SopsDecryptError && (err.code === 'decrypt_failed' || err.code === 'wrong_identity')) {
+      throw new Error(keyDoesNotDecryptMessage(encrypted.map((file) => file.path)), { cause: err });
+    }
+    throw err;
+  }
   if (!overlay) return null;
   return {
     overlayDir: overlay.overlayDir,
@@ -193,6 +205,12 @@ async function openDeliveredOverlay(args: {
     recipients: [...new Set(inputs.flatMap((input) => (input.sopsRecipients ?? []).filter((r) => held.has(r))))],
     unpinnedIds: [],
   };
+}
+
+/** A node holds a key for a file's recipient, and that key does not decrypt the file. */
+export function keyDoesNotDecryptMessage(paths: readonly string[]): string {
+  const which = paths.length === 1 ? `"${paths[0]}"` : `One of ${paths.map((p) => `"${p}"`).join(', ')}`;
+  return `${which} names a recipient this node holds a key for, but that key does not decrypt it, for example because what the file holds for this node was made for another file, or the file was changed after it was encrypted. Re-encrypt the file for every node that receives it (for example with sops updatekeys), push the commit, then roll it out.`;
 }
 
 /**

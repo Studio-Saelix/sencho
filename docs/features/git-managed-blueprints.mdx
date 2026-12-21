@@ -177,6 +177,8 @@ To deliver one file to several nodes, encrypt it to every node's recipient. **Cr
    The source's recipient stays in the list: Sencho opens the file with it on the node that holds the Git source, both to validate the source and for a rollout to that node.
 4. Run `sops updatekeys .env`, commit, and push. Pull and accept the new commit, then authorize the rollout again.
 
+Authorization checks that each node holds a key for one of the file's recipients. It cannot check that what the file holds for that recipient opens the file, for example when a node's entry was copied from another file: such a file passes authorization and is refused on that node when it deploys, naming the file, while other nodes of the same rollout may already run it. Change recipients with `sops updatekeys`, not by editing a file's recipient entries.
+
 To add a node, repeat the steps for its recipient. To retire a node, remove its recipient, run `sops updatekeys`, and remove the key on that node. Removing a recipient does not revoke values the node already decrypted. If a key is stolen, rotate the secret values themselves, not only the recipients.
 
 **Import key** sends an existing age key to the node. Sencho sends it only when the node is reached over HTTPS or a Pilot tunnel that connects over HTTPS, whatever else is configured. A pasted key that is not a valid age key is refused, and neither the refusal nor the logs repeat what was pasted. An imported key is tied to this Blueprint as it arrives; if the node runs a Sencho version that cannot do that, Sencho removes the key again and says the node needs an upgrade. Prefer **Create key on**, which sends nothing secret.
@@ -260,6 +262,10 @@ Retire is refused while deployments are still active. Withdraw them first, then 
 
   <Accordion title="A node is refused because no key opens an encrypted file">
     Open the Blueprint's **Environment files** section, choose **Create key on** followed by that node's name, add the recipient to `.sops.yaml`, run `sops updatekeys` on the file, commit, and push. Pull and accept the new commit, then authorize the rollout again. On the node that holds the Git source, add the key in the source's [Repository secrets](/features/git-secrets) instead. See [Encrypted environment files](#encrypted-environment-files).
+  </Accordion>
+
+  <Accordion title="A node holds a key for the file, but the key does not decrypt it">
+    The refusal names the file and says to re-encrypt it for every node that receives it. The file lists that node's recipient, so authorization passed, but what it holds for that recipient does not open it, for example because the entry was copied from another file or the file was changed after it was encrypted. Other nodes of the same rollout may already run it. Run `sops updatekeys` on the file with every node's recipient in `.sops.yaml`, commit, and push, then pull, accept, and authorize the new commit.
   </Accordion>
 
   <Accordion title="A rollout stops because a file an earlier rollout delivered is gone">
