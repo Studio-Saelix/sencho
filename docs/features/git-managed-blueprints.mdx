@@ -177,7 +177,7 @@ To deliver one file to several nodes, encrypt it to every node's recipient. **Cr
    The source's recipient stays in the list: Sencho opens the file with it on the node that holds the Git source, both to validate the source and for a rollout to that node.
 4. Run `sops updatekeys .env`, commit, and push. Pull and accept the new commit, then authorize the rollout again.
 
-Authorization checks that each node holds a key for one of the file's recipients. It cannot check that what the file holds for that recipient opens the file, for example when a node's entry was copied from another file: such a file passes authorization and is refused on that node when it deploys, naming the file, while other nodes of the same rollout may already run it. Change recipients with `sops updatekeys`, not by editing a file's recipient entries.
+Authorization checks that each node holds a key for one of the file's recipients. It cannot check that what the file holds for that recipient opens the file, for example when a node's entry was copied from another file: such a file passes authorization and is refused on that node when it deploys, naming the file, while other nodes of the same rollout may already run it. Change recipients with `sops updatekeys`, not by editing a file's recipient entries; to repair such a file, run `sops rotate -i` on it with a key that still opens it.
 
 To add a node, repeat the steps for its recipient. To retire a node, remove its recipient, run `sops updatekeys`, and remove the key on that node. Removing a recipient does not revoke values the node already decrypted. If a key is stolen, rotate the secret values themselves, not only the recipients.
 
@@ -265,7 +265,7 @@ Retire is refused while deployments are still active. Withdraw them first, then 
   </Accordion>
 
   <Accordion title="A node holds a key for the file, but the key does not decrypt it">
-    The refusal names the file and says to re-encrypt it for every node that receives it. The file lists that node's recipient, so authorization passed, but what it holds for that recipient does not open it, for example because the entry was copied from another file or the file was changed after it was encrypted. Other nodes of the same rollout may already run it. Run `sops updatekeys` on the file with every node's recipient in `.sops.yaml`, commit, and push, then pull, accept, and authorize the new commit.
+    The refusal names the file. The file lists that node's recipient, so authorization passed, but what it holds for that recipient does not open it. Other nodes of the same rollout may already run it. When the node's entry was made for another file, run `sops rotate -i` on the file with a key that still opens it: that encrypts the file again for every recipient it lists. `sops updatekeys` does not help here, because the recipients already match. When no key opens the file, for example because it was changed after it was encrypted, encrypt it again from its plaintext values. Commit and push, then pull, accept, and authorize the new commit.
   </Accordion>
 
   <Accordion title="A rollout stops because a file an earlier rollout delivered is gone">

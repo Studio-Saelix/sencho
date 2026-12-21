@@ -210,7 +210,7 @@ async function openDeliveredOverlay(args: {
 /** A node holds a key for a file's recipient, and that key does not decrypt the file. */
 export function keyDoesNotDecryptMessage(paths: readonly string[]): string {
   const which = paths.length === 1 ? `"${paths[0]}"` : `One of ${paths.map((p) => `"${p}"`).join(', ')}`;
-  return `${which} names a recipient this node holds a key for, but that key does not decrypt it, for example because what the file holds for this node was made for another file, or the file was changed after it was encrypted. Re-encrypt the file for every node that receives it (for example with sops updatekeys), push the commit, then roll it out.`;
+  return `${which} names a recipient this node holds a key for, but that key does not decrypt it. When what the file holds for this node was made for another file, run sops rotate -i on the file with a key that still opens it, which encrypts it again for every recipient it lists (sops updatekeys does not, because the recipients already match). When no key opens it, for example because it was changed after it was encrypted, encrypt it again from its plaintext values. Push the commit, then roll it out.`;
 }
 
 /**

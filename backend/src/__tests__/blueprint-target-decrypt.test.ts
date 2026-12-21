@@ -225,11 +225,33 @@ describe('node-side decrypt of a Blueprint .env', () => {
 
     expect(res.status).toBe(500);
     expect(res.body.error).toMatch(/^"\.env" names a recipient this node holds a key for, but that key does not decrypt it/);
-    expect(res.body.error).toMatch(/Re-encrypt the file for every node that receives it/);
+    // The advice that fixes this case, checked with sops 3.13.3: `sops rotate -i`
+    // with a key that still opens the file; `sops updatekeys` finds nothing
+    // to change because the recipients already match.
+    expect(res.body.error).toMatch(/When what the file holds for this node was made for another file, run sops rotate -i on the file with a key that still opens it/);
+    expect(res.body.error).toMatch(/sops updatekeys does not, because the recipients already match/);
+    expect(res.body.error).toMatch(/When no key opens it, for example because it was changed after it was encrypted, encrypt it again from its plaintext values\./);
     expect(res.body.error).not.toMatch(/authentication failed/i);
     expect(spy).not.toHaveBeenCalled();
     // The key never opened this Blueprint's files, so it is not pinned to it.
     expect(SopsIdentityStore.getInstance().listBlueprintTarget(stackName).every((k) => k.pin === null)).toBe(true);
+  });
+
+  it('refuses with the same advice when the entry for this node\'s recipient is not an age file at all', async () => {
+    const corrupt = CIPHERTEXT.replace(/^sops_age__list_0__map_enc=.*$/m, () => 'sops_age__list_0__map_enc=-----BEGIN AGE ENCRYPTED FILE-----\\nbm90IGFuIGFnZSBmaWxl\\n-----END AGE ENCRYPTED FILE-----\\n');
+    expect(corrupt).not.toBe(CIPHERTEXT);
+    const stackName = nextStack();
+    await importKey(stackName);
+    const { spy } = captureDeploy();
+
+    const res = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send(applyBody(stackName, 44, { content: corrupt }));
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toMatch(/^"\.env" names a recipient this node holds a key for, but that key does not decrypt it\./);
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it('does not decrypt for another hub', async () => {
