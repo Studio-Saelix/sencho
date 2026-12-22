@@ -2,6 +2,7 @@ import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
 import { WebSocketServer } from 'ws';
 import { NotificationService } from '../services/NotificationService';
+import { acceptUpgrade } from './accept';
 
 /**
  * Accept a `/ws/notifications` upgrade, register the resulting socket as a
@@ -16,7 +17,7 @@ export function handleNotificationsWs(
   head: Buffer,
 ): void {
   const notifWss = new WebSocketServer({ noServer: true });
-  notifWss.handleUpgrade(req, socket, head, (ws) => {
+  acceptUpgrade(notifWss, req, socket, head, (ws) => {
     notifWss.close();
     const unsubscribe = NotificationService.getInstance().subscribe(ws);
     ws.on('close', unsubscribe);

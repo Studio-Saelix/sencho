@@ -10,6 +10,7 @@ import { PilotEnrollmentAttempts, type PilotRefusal } from '../services/PilotEnr
 import { encodeJsonFrame as encodePilotJsonFrame, PROTOCOL_VERSION as PILOT_PROTOCOL_VERSION, PilotCloseCode } from '../pilot/protocol';
 import { getErrorMessage } from '../utils/errors';
 import { rejectUpgrade as rejectSocket } from './reject';
+import { acceptUpgrade } from './accept';
 import { RegistryDeliveryService } from '../services/RegistryDeliveryService';
 import {
   claimLegacyHandshake,
@@ -278,7 +279,7 @@ export async function handlePilotTunnel(
     console.warn('[Pilot] Could not check the reported operator key ids:', getErrorMessage(error, 'unknown'));
   }
 
-  pilotTunnelWss.handleUpgrade(req, socket, head, async (ws) => {
+  acceptUpgrade(pilotTunnelWss, req, socket, head, async (ws) => {
     try {
       ws.send(encodePilotJsonFrame({
         t: 'hello',
