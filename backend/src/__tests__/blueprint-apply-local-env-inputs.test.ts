@@ -1002,6 +1002,14 @@ describe('a drift repair needs the delivered files already in the stack', () => 
         .send(repairBody(blueprint, applicationId, bad));
       expect(res.status, JSON.stringify(bad)).toBe(400);
     }
+    // A marker that names no application is not a Git-managed repair.
+    const unbound = JSON.parse(marker(blueprint, applicationId)) as { applicationId?: string };
+    delete unbound.applicationId;
+    const withoutApplication = await request(app)
+      .post('/api/blueprints/apply-local')
+      .set('Authorization', `Bearer ${machineToken()}`)
+      .send({ ...repairBody(blueprint, applicationId, ['.env']), markerContent: JSON.stringify(unbound) });
+    expect(withoutApplication.status).toBe(400);
     const withDelivery = await request(app)
       .post('/api/blueprints/apply-local')
       .set('Authorization', `Bearer ${machineToken()}`)

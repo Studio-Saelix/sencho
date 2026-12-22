@@ -442,11 +442,16 @@ export class BlueprintService {
                 };
             }
         }
+        const marker = this.buildMarker(blueprint, binding);
+        // Named as a rollout names it: a node takes a request as Git-managed,
+        // and so checks the required files, only when its marker says which
+        // application it belongs to.
+        if (app.target_mode === 'blueprint') marker.applicationId = app.id;
         return this.deployAuthorizedMaterialization({
             blueprint,
             node,
             composeContent,
-            marker: this.buildMarker(blueprint, binding),
+            marker,
             auditPath: `/api/blueprints/${blueprint.id}/enforce-reapply`,
             digestPins,
             ...(requireEnvInputs.length > 0 ? { requireEnvInputs } : {}),

@@ -9,7 +9,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
-import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { setupTestDb, cleanupTestDb, TEST_JWT_SECRET } from './helpers/setupTestDb';
 import { directApplicationFixture } from './helpers/gitopsFixtures';
 import { newGitOpsId } from '../services/gitops/directApplication';
 import { emptyTargetRow, GitOpsStore } from '../services/gitops/store';
@@ -752,6 +754,61 @@ describe('a repair never starts a stack without the environment files its genera
       .mockResolvedValue({ status: 'active' });
     return { bp, node, axios, deploySpy };
   }
+
+  it('repairs a remote target through the node\'s own apply route, over a proxy and a Pilot hop, once its files are there', async () => {
+    // The hub's requests are answered by the real routes, so the marker the hub
+    // builds is judged by the guard the node applies to it. Only the Compose
+    // run is stubbed.
+    const { app } = await import('../index');
+    const { ComposeService } = await import('../services/ComposeService');
+    const { getActiveCapabilities, OFFLINE_META } = await import('../services/CapabilityRegistry');
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    const axios = (await import('axios')).default;
+    const composeDir = process.env.COMPOSE_DIR as string;
+    // A Pilot target has no token on the hub: the agent signs the request with
+    // its own node credential when it hands it to the node over loopback.
+    const token = jwt.sign({ scope: 'node_proxy' }, TEST_JWT_SECRET, { expiresIn: '1m' });
+    const hops: Record<string, import('../services/NodeRegistry').ProxyTarget> = {
+      proxy: { apiUrl: 'https://remote.example.com:1852', apiToken: token, trustedLoopback: false },
+      pilot: { apiUrl: 'http://127.0.0.1:45999', apiToken: '', trustedLoopback: true },
+    };
+    for (const [hop, target] of Object.entries(hops)) {
+      const { bp, node } = seedBlueprint(composeDir, 'remote');
+      const fixture = await seedGitManagedMidRollout(bp, node, ENV_FILES, ENV_COMPOSE);
+      await markDelivered(fixture.appId, fixture.old.generationId, node.id);
+      await writeStack(composeDir, bp.name, {
+        '.env': ENV_FILES['.env'],
+        '.blueprint.json': JSON.stringify({ blueprintId: bp.id, revision: bp.revision, lastApplied: 1, applicationId: fixture.appId }),
+      });
+      const local = (url: string): string => url.replace(target.apiUrl, '');
+      vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue(target);
+      vi.spyOn(NodeRegistry.getInstance(), 'probeRemoteMeta')
+        .mockResolvedValue({ kind: 'ok', meta: { ...OFFLINE_META, online: true, capabilities: [...getActiveCapabilities()] } });
+      vi.spyOn(axios, 'get').mockImplementation(async (url: string) => {
+        const res = await request(app).get(local(url)).set('Authorization', `Bearer ${token}`);
+        return { status: res.status, data: res.body };
+      });
+      vi.spyOn(axios, 'post').mockImplementation(async (url: string, body: unknown) => {
+        const res = await request(app).post(local(url)).set('Authorization', `Bearer ${token}`).send(body as object);
+        return { status: res.status, data: res.body };
+      });
+      const composeRun = vi.spyOn(ComposeService.prototype, 'deployStack')
+        .mockResolvedValue({ recoveryId: null, deployedGenerationId: null, gitopsOperationId: null });
+
+      const held = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+      expect(held.holdReason, hop).toBe('env_inputs_absent');
+      expect(composeRun, hop).not.toHaveBeenCalled();
+
+      // Putting the file back is the way out the hold names.
+      await writeStack(composeDir, bp.name, ENV_FILES);
+      const outcome = await BlueprintService.getInstance().reapplyAuthorizedMaterialization(bp, node);
+      expect(outcome, hop).toEqual({ status: 'active' });
+      expect(composeRun, hop).toHaveBeenCalledTimes(1);
+      const marker = JSON.parse(await fs.readFile(path.join(composeDir, bp.name, '.blueprint.json'), 'utf8'));
+      expect(marker, hop).toMatchObject({ applicationId: fixture.appId, generationId: fixture.old.generationId });
+      vi.restoreAllMocks();
+    }
+  });
 
   it('asks a remote node which delivered file is not a regular file, by path only, and holds on one', async () => {
     const { bp, node, axios, deploySpy } = await remoteDelivering(['blueprint-repair-env-check-v1']);
