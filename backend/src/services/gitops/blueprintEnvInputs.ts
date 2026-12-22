@@ -550,9 +550,12 @@ export async function unreadableRequiredEnvFile(
     const rel = normalizeEnvInputPath(entry.rawPath);
     if (rel !== null) required.add(rel);
   }
+  const root = path.resolve(stackDir);
   for (const rel of delivered) {
     if (normalizeEnvInputPath(rel) !== rel || !required.has(rel)) continue;
-    const abs = path.join(stackDir, rel);
+    // Only a path inside the stack is looked at, whatever the marker says.
+    const abs = path.resolve(root, rel);
+    if (!abs.startsWith(root + path.sep)) continue;
     try {
       if (!(await fsPromises.stat(abs)).isFile()) return { path: rel, state: 'not_regular' };
     } catch (err) {

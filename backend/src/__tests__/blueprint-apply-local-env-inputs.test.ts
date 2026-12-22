@@ -682,6 +682,27 @@ describe('apply-local environment inputs', () => {
       expect(res.body.error).toBe(RENDER_ERROR);
     });
 
+    it('never looks at a path the marker records outside the stack', async () => {
+      let statTargets: () => string[] = () => [];
+      let outside = '';
+      const { res } = await applyAfterCaptureFails((dir) => {
+        // A marker edited on the node names a file beside the stack folder.
+        outside = path.join(path.dirname(dir), 'outside.env');
+        fs.writeFileSync(outside, 'OUT=1\n');
+        const markerPath = path.join(dir, '.blueprint.json');
+        const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+        // First, so it is reached before the file that is gone.
+        marker.envInputs = [{ path: '../outside.env', sha256: sha256('OUT=1\n') }, ...marker.envInputs];
+        fs.writeFileSync(markerPath, JSON.stringify(marker));
+        fs.rmSync(path.join(dir, 'app.env'));
+        const stat = vi.spyOn(fs.promises, 'stat');
+        statTargets = () => stat.mock.calls.map((call) => path.resolve(String(call[0])));
+      });
+      // The file inside the stack is still named; the one outside is never statted.
+      expect(res.body.error).toMatch(/^"app\.env", which an earlier rollout delivered/);
+      expect(statTargets()).not.toContain(outside);
+    });
+
     it('keeps the capture\'s own error when every delivered file is still there', async () => {
       const { res } = await applyAfterCaptureFails(() => undefined);
       expect(res.status).toBe(500);
