@@ -945,9 +945,35 @@ describe('overwriting a host directory', () => {
     const { RestoreFenceStore } = await import('../services/recovery/restoreFence');
     RestoreFenceStore.getInstance().setFenceState(id, 'held');
     const { StackOpLockService } = await import('../services/StackOpLockService');
+    // The operation has released its own locks, so only the stored restore answers, as after a restart.
     expect(StackOpLockService.getInstance().tryAcquire(nodeId, 'media', 'deploy', 'admin').acquired).toBe(false);
     // The stack does not use the directory as far as Sencho knows, so the storage keeps no record of it.
     expect(recoveryDbModule.recoveryDb().prepare('SELECT DISTINCT stack_name AS name FROM recovery_storage_dependents').all()).toEqual([{ name: 'web' }]);
+  });
+
+  it('reads a settled overwrite under the rule of its storage once only a stack it closed is left', async () => {
+    const { pointId, storageId, data } = await capturedPoint();
+    stackDir('media');
+    models.volumeDeviceByStack.media = 'relative/data';
+    const before = await preview(pointId);
+    const admitted = await request(app).post(`/api/recovery/points/${pointId}/overwrite`).set('Cookie', adminCookie)
+      .send({ idempotencyKey: randomUUID(), confirmationToken: before.body.confirmation.token, confirmHostPath: data });
+    expect(admitted.status).toBe(202);
+    await service().whenIdleForTests();
+    const { cookie: viewer } = await loginNewUser(`viewer-${randomUUID().slice(0, 8)}`);
+    const read = async (cookie: string) => {
+      StackFileRoots.StackFileRootsService.invalidateNode(nodeId);
+      return {
+        operation: (await request(app).get(`/api/recovery/operations/${admitted.body.operation.id}`).set('Cookie', cookie)).status,
+        points: (await request(app).get(`/api/recovery/storage/${storageId}/points`).set('Cookie', cookie)).status,
+      };
+    };
+    expect(await read(viewer)).toEqual({ operation: 200, points: 200 });
+
+    fs.rmSync(path.join(process.env.COMPOSE_DIR as string, 'web'), { recursive: true });
+    models.volumeDeviceByStack.media = path.join(shared, 'elsewhere');
+    expect(await read(viewer)).toEqual({ operation: 403, points: 403 });
+    expect(await read(adminCookie)).toEqual({ operation: 200, points: 200 });
   });
 
   /**
@@ -996,6 +1022,23 @@ describe('overwriting a host directory', () => {
     stackDir('media');
     // The volumes are listed before the stacks are read, so this check already sees it.
     expect(await endAfterProven(pointId, data, () => { models.volumeDeviceByStack.media = 'relative/data'; }))
+      .toEqual({ reached: 1, operation: { state: 'failed', errorClass: 'dependents_changed' }, phase: 'rolled_back', held: false });
+  });
+
+  it('goes on past a stack it closed at admission', async () => {
+    const { pointId, data } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    stackDir('media');
+    models.volumeDeviceByStack.media = 'relative/data';
+    expect(await endAfterProven(pointId, data, () => undefined)).toMatchObject({ reached: 1, held: true });
+  });
+
+  it('ends an admitted overwrite when a stack it closed starts using the directory', async () => {
+    const { pointId, data } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    stackDir('media');
+    models.volumeDeviceByStack.media = 'relative/data';
+    expect(await endAfterProven(pointId, data, () => { models.volumeDeviceByStack.media = data; }))
       .toEqual({ reached: 1, operation: { state: 'failed', errorClass: 'dependents_changed' }, phase: 'rolled_back', held: false });
   });
 

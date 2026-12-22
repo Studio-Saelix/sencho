@@ -240,6 +240,8 @@ interface TargetObservation {
   generationChanged: boolean;
   containers: OverwriteContainerFact[];
   stacks: string[];
+  /** The members of `stacks` that are only closed to a deploy: nothing ties them to the target. */
+  lockOnlyStacks: string[];
   /** Free bytes on the volume's filesystem, or null when the probe could not say. */
   freeBytes: number | null;
   /** False when the volume root could not be listed for a leftover work directory. */
@@ -651,6 +653,7 @@ async function observeTarget(deps: OverwriteDeps, pointId: string): Promise<Targ
     observers: [],
     nestedMounts: [],
     liveGenerationToken: null,
+    lockOnlyStacks: [],
     eligible,
     ineligibleReason,
     generationToken: storage.generationToken,
@@ -723,8 +726,10 @@ async function observeFsTarget(
     stacks.add(dependent.stackName);
   }
   for (const container of containers) if (container.stack) stacks.add(container.stack);
-  // A deploy of one of these could reach the directory, so it is closed too.
-  for (const stackName of resolution?.uncomparedStacks ?? []) stacks.add(stackName);
+  // A deploy of one of these could reach the directory, so it is closed too. It
+  // is kept apart, because it does not count as using the directory.
+  const lockOnlyStacks = (resolution?.uncomparedStacks ?? []).filter((stackName) => !stacks.has(stackName));
+  for (const stackName of lockOnlyStacks) stacks.add(stackName);
   const unknownSet = location === null
     || declared.unrenderable !== null
     || resolution?.kind === 'unrenderable'
@@ -850,6 +855,7 @@ async function observeFsTarget(
     observers: resolution?.observers ?? [],
     nestedMounts,
     liveGenerationToken,
+    lockOnlyStacks,
     eligible,
     ineligibleReason: eligible ? null : (ineligibleReason ?? FS_UNPROVEN_REASON),
     refusalReason: eligible ? undefined : refusalReason,
@@ -1000,6 +1006,8 @@ export interface AdmittedOverwrite {
   fenceMembers: FenceMemberInput[];
   /** Every stack whose model declares the volume, with or without containers. */
   stacks: string[];
+  /** The members of `stacks` that are only closed to a deploy. */
+  lockOnlyStacks: string[];
   storageKey: string;
   liveGenerationToken: string;
   /** What the intent records as its target: the volume name, or the directory's `fs:` key. */
@@ -1096,6 +1104,7 @@ export async function prepareOverwriteAdmission(deps: OverwriteDeps, input: {
     point: observed.point,
     repository: observed.repository,
     stacks: observed.stacks,
+    lockOnlyStacks: observed.lockOnlyStacks,
     fenceMembers: observed.containers.map((container) => ({
       containerId: container.id,
       containerName: container.name,
@@ -1129,6 +1138,8 @@ export function recordOverwriteIntent(
     fenceMembers: readonly FenceMemberInput[];
     /** Every stack whose model declares the volume, with or without containers. */
     dependentStacks?: readonly string[];
+    /** The members of `dependentStacks` that are only closed to a deploy. */
+    lockOnlyStacks?: readonly string[];
     /** A host directory's paths; required when `targetVolume` is an `fs:` key. */
     targetPaths?: FsTargetPaths | null;
   },
@@ -1143,6 +1154,7 @@ export function recordOverwriteIntent(
     stagingVolume: stagingVolumeFor(input.intentId),
     expectedGenerationToken: input.expectedGenerationToken,
     dependentStacks: input.dependentStacks ? [...input.dependentStacks] : undefined,
+    lockOnlyStacks: input.lockOnlyStacks ? [...input.lockOnlyStacks] : undefined,
     targetPaths: input.targetPaths ?? undefined,
   });
   deps.points.addHold({ pointId: input.pointId, holderKind: 'restore_intent', holderRef: intent.id });
@@ -2036,14 +2048,15 @@ async function recheckDependents(
   // taken down still does. It has no fence member, so the set to compare with is
   // the one admission recorded (every declaring stack), plus the stacks of the
   // containers the fence owns. A stack that appeared after admission is in
-  // neither, and that is what aborts here.
-  const recordedStacks = new Set<string>(state.intent.dependentStacks);
+  // neither, and that is what aborts here. A stack recorded as only closed to a
+  // deploy may stay as it was; one that now declares the target counts as new.
+  const lockOnlyStacks = new Set<string>(state.intent.lockOnlyStacks);
+  const recordedStacks = new Set<string>(state.intent.dependentStacks.filter((stackName) => !lockOnlyStacks.has(stackName)));
   for (const member of state.members) {
     if (member.stackName !== null) recordedStacks.add(member.stackName);
   }
-  for (const stackName of [...resolution.dependents.map((dependent) => dependent.stackName), ...resolution.uncomparedStacks ?? []]) {
-    if (!recordedStacks.has(stackName)) return 'changed';
-  }
+  if (resolution.dependents.some((dependent) => !recordedStacks.has(dependent.stackName))) return 'changed';
+  if (resolution.uncomparedStacks?.some((stackName) => !recordedStacks.has(stackName) && !lockOnlyStacks.has(stackName))) return 'changed';
   try {
     const live = target.kind === 'named_volume'
       ? await probeGenerationToken({
@@ -2604,7 +2617,8 @@ export async function resolveOverwriteIntent(
  * stack claims. The live dependents of the volume are not this set, because a
  * stack can drop the volume or be renamed after the fence stopped its containers,
  * and the decisions that start those containers again (resolve, cancel) must be
- * held to the stacks that were actually stopped.
+ * held to the stacks that were actually stopped. A stack that was only closed to
+ * a deploy is left out: the storage keeps no record of it, so it decides no access.
  */
 export interface OverwriteIntentScope {
   stacks: string[];
@@ -2612,10 +2626,10 @@ export interface OverwriteIntentScope {
 }
 
 export function overwriteIntentScope(
-  intent: Pick<RestoreIntentRecord, 'id' | 'dependentStacks'>,
+  intent: Pick<RestoreIntentRecord, 'id' | 'dependentStacks' | 'lockOnlyStacks'>,
   fence: Pick<RestoreFenceStore, 'listMembers'>,
 ): OverwriteIntentScope {
-  const stacks = new Set<string>(intent.dependentStacks);
+  const stacks = new Set<string>(intent.dependentStacks.filter((stackName) => !intent.lockOnlyStacks.includes(stackName)));
   let unowned = false;
   for (const member of fence.listMembers(intent.id)) {
     if (member.stackName) stacks.add(member.stackName);

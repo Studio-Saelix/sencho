@@ -1572,6 +1572,7 @@ export class RecoveryEngineService {
             expectedGenerationToken: admitted.liveGenerationToken,
             fenceMembers: admitted.fenceMembers,
             dependentStacks: admitted.stacks,
+            lockOnlyStacks: admitted.lockOnlyStacks,
           });
         },
       );

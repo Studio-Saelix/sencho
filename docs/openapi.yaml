@@ -9088,7 +9088,8 @@ paths:
         stops every container that mounts the volume, captures a stopped pre-restore point of the
         current data, swaps the contents, removes the originals, and restarts what was running.
         A container that appeared or was removed, a fenced container found running again, or a stack
-        that started declaring the volume before the point aborts with `dependents_changed`; a
+        that started declaring the volume (or, when a directory is restored, a named volume that
+        Sencho cannot compare with it) before the point aborts with `dependents_changed`; a
         volume generation that moved, a fenced container whose Docker start time cannot be read, or
         a check that cannot answer ends the operation with `identity_unknown` or its own class. A
         point read while a container was observed running at either capture check, with a container
@@ -9120,8 +9121,9 @@ paths:
         start was still unanswered, with nothing stopped, or a container could not be fenced and
         the rollback restarted what had stopped), `dependents_changed` (a container set that
         changed after admission, including a container that appeared, was removed, or was running
-        again, a stack that started declaring the volume, or a dependent whose Compose model could
-        not be rendered), `cleanup_failed`, and the rest of the class list.
+        again, a stack that started declaring the volume or, when a directory is restored, a named
+        volume that Sencho cannot compare with it, or a dependent whose Compose model could not be
+        rendered), `cleanup_failed`, and the rest of the class list.
         A request to the new-volume route naming `staged_overwrite` is refused with
         `reason: wrong_route`.
         Requires a signed-in person session; a Full Admin API token is refused with `403 SESSION_REQUIRED`.
