@@ -1312,42 +1312,50 @@ describe('ComposeService - same-named Compose project', () => {
   ])('refuses a recovery up before Compose runs, checking %s', async (_label, outcome, project) => {
     const svc = ComposeService.getInstance(1);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    if (outcome instanceof Error) vi.spyOn(svc, 'renderConfig').mockRejectedValue(outcome);
-    else vi.spyOn(svc, 'renderConfig').mockResolvedValue(outcome as Awaited<ReturnType<ComposeService['renderConfig']>>);
+    const render = vi.spyOn(svc, 'renderConfig');
+    if (outcome instanceof Error) render.mockRejectedValue(outcome);
+    else render.mockResolvedValue(outcome as Awaited<ReturnType<ComposeService['renderConfig']>>);
     mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
     mockUpProjectClaim.mockResolvedValue({
       safe: false,
       reason: 'the Compose project has a container running from another folder (/opt/stacks/shop-copy)',
     });
     const beforeUp = vi.fn();
+    try {
+      await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
+        .rejects.toMatchObject({ name: 'ComposeProjectClaimError', code: 'project_claim_conflict' });
 
-    await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
-      .rejects.toMatchObject({ name: 'ComposeProjectClaimError', code: 'project_claim_conflict' });
-
-    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', project);
-    expect(beforeUp).not.toHaveBeenCalled();
-    expect(mockSpawn).not.toHaveBeenCalled();
-    // The render can run on a decrypt overlay, so its error text never reaches the log.
-    expect(JSON.stringify(warn.mock.calls)).not.toContain('decrypted-value-in-error');
-    warn.mockRestore();
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', project);
+      expect(beforeUp).not.toHaveBeenCalled();
+      expect(mockSpawn).not.toHaveBeenCalled();
+      // The render can run on a decrypt overlay, so its error text never reaches the log.
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('decrypted-value-in-error');
+    } finally {
+      render.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it('runs the caller\'s step once a recovery up passes its guards, before Compose is spawned', async () => {
     const svc = ComposeService.getInstance(1);
-    vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+    const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
       { rendered: JSON.stringify({ name: 'shop', services: {} }), stderr: '', code: 0, timedOut: false } as Awaited<ReturnType<ComposeService['renderConfig']>>,
     );
     const order: string[] = [];
     const execute = vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute')
       .mockImplementation(async () => { order.push('compose up'); });
     const beforeUp = vi.fn(() => { order.push('before up'); });
+    try {
+      await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
+        .resolves.toEqual({ mutatedByCompose: true });
 
-    await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
-      .resolves.toEqual({ mutatedByCompose: true });
-
-    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(order).toEqual(['before up', 'compose up']);
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['before up', 'compose up']);
+    } finally {
+      render.mockRestore();
+      execute.mockRestore();
+    }
   });
 
   it('runs deploy when only this folder uses the project', async () => {
