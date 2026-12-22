@@ -18,6 +18,7 @@ import {
   type DependentResolution,
   type InUseObservation,
 } from './volumeSources';
+import { existingDependents, type StorageAccessTarget } from './authorization';
 import { RecoveryError } from './redaction';
 import type { ResticHostRootDeps } from './restic/ResticEngine';
 import type { RecoveryHelperRunner } from './restic/helperRunner';
@@ -58,6 +59,36 @@ export interface StorageAdapter {
 export function requiresNodeWideCheck(resolution: DependentResolution): boolean {
   if (resolution.kind === 'unrenderable') return true;
   return resolution.unownedContainer === true;
+}
+
+/**
+ * What an access to a stored storage is decided on, or null for the node-wide
+ * check. Every route that acts on a storage or reads its record asks this.
+ *
+ * A storage with points that no stack is found using now is detached, and that
+ * is asked before the node-wide check: a container no stack owns, a directory
+ * Sencho cannot place and a model that would not render do not name a stack that
+ * uses it. The current dependents decide, as they do for reading a point's
+ * contents, so both give one answer. A stack found using it keeps the node-wide
+ * check when the full set is unknown.
+ */
+export function storageAccessTargetFor(input: {
+  storageKey: string;
+  resolution: DependentResolution;
+  knownStackNames: readonly string[];
+  hasHistoricalPoints: boolean;
+}): StorageAccessTarget | null {
+  const { storageKey, resolution, knownStackNames, hasHistoricalPoints } = input;
+  const nodeWide = requiresNodeWideCheck(resolution);
+  const detached = nodeWide && hasHistoricalPoints && resolution.current.length === 0;
+  if (nodeWide && !detached) return null;
+  return {
+    storageKey,
+    liveDependents: existingDependents(resolution.dependents, knownStackNames),
+    hasHistoricalPoints,
+    knownStackNames,
+    detached,
+  };
 }
 
 class NamedVolumeAdapter implements StorageAdapter {

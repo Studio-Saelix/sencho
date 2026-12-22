@@ -22,6 +22,7 @@ import {
   RECOVERY_ACCESS_ACTION,
   type PointContentReadTarget,
   type RecoveryAccess,
+  type StorageAccessTarget,
 } from '../services/recovery/authorization';
 import { RECOVERY_RESERVED_PREFIX } from '../services/recovery/reservedNames';
 import { isReservedSecretVolumeName, SECRET_VOLUME_RESTORE_REFUSAL } from '../helpers/secretVolume';
@@ -58,7 +59,7 @@ import {
   type FsRootCandidate,
   type FsRootEnvironment,
 } from '../services/recovery/fsRoots';
-import { requiresNodeWideCheck, storageAdapterFor } from '../services/recovery/storageAdapters';
+import { storageAccessTargetFor, storageAdapterFor } from '../services/recovery/storageAdapters';
 import {
   describeIneligible,
   generationTokenMatchesVolume,
@@ -352,6 +353,7 @@ function authorizeWith(req: Request, access: RecoveryAccess) {
     dependents: readonly StorageDependent[];
     hasHistoricalPoints: boolean;
     knownStackNames: readonly string[];
+    detached?: boolean;
   }): boolean =>
     authorizeStorageAccess(
       req,
@@ -361,6 +363,7 @@ function authorizeWith(req: Request, access: RecoveryAccess) {
         liveDependents: context.dependents,
         hasHistoricalPoints: context.hasHistoricalPoints,
         knownStackNames: context.knownStackNames,
+        detached: context.detached,
       },
     ).allowed;
 }
@@ -801,22 +804,29 @@ async function listFsRootEntries(req: Request, input: {
         environment,
       })
       : null;
-    const dependents = resolution?.dependents
-      ?? (entry.candidate ? [{ stackName: entry.candidate.stackName, serviceName: null }] : []);
     const hasHistoricalPoints = entry.storageKey !== null
       && RecoveryPointStore.getInstance().listForStorageKey(entry.storageKey).length > 0;
-    const authorized = authorizeStorageAccess(
-      req,
-      'read',
-      entry.dependentsUnknown || (resolution && requiresNodeWideCheck(resolution))
-        ? null
-        : {
-            storageKey: entry.storageKey ?? `unmapped:${entry.candidate?.senchoPath ?? ''}`,
-            liveDependents: existingDependents(dependents, input.knownStackNames),
-            hasHistoricalPoints,
-            knownStackNames: input.knownStackNames,
-          },
-    ).allowed;
+    const storageKey = entry.storageKey ?? `unmapped:${entry.candidate?.senchoPath ?? ''}`;
+    // A stack whose roots are only missing from the cache may be the one that
+    // uses the directory, so an incomplete listing keeps the node-wide check.
+    let target: StorageAccessTarget | null = null;
+    if (!resolution) {
+      const declaring = entry.candidate ? [{ stackName: entry.candidate.stackName, serviceName: null }] : [];
+      target = {
+        storageKey,
+        liveDependents: existingDependents(declaring, input.knownStackNames),
+        hasHistoricalPoints,
+        knownStackNames: input.knownStackNames,
+      };
+    } else if (resolution.kind === 'resolved' || entry.dependentsUnknown) {
+      target = storageAccessTargetFor({
+        storageKey,
+        resolution: entry.dependentsUnknown ? { ...resolution, kind: 'unrenderable', stackName: '' } : resolution,
+        knownStackNames: input.knownStackNames,
+        hasHistoricalPoints,
+      });
+    }
+    const authorized = authorizeStorageAccess(req, 'read', target).allowed;
     if (!authorized) {
       roots.push({ ...base, rootId: null, role: null, stackName: null, access: 'inaccessible' });
       coverageInputs.push({ storage: null, access: 'inaccessible', points: [], verifications: new Map() });
@@ -980,14 +990,12 @@ recoveryRouter.get('/storage/:storageId/points', handle(async (req, res) => {
   // and the read of history does not pay for a render of every stack.
   const knownStackNames = await knownStacksFor(req.nodeId);
   const resolution = await (await adapterForRequest(req, storage)).dependents(storage, { render: false });
-  const target = requiresNodeWideCheck(resolution)
-    ? null
-    : {
-        storageKey: storage.storageKey,
-        liveDependents: existingDependents(resolution.dependents, knownStackNames),
-        hasHistoricalPoints: RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey).length > 0,
-        knownStackNames,
-      };
+  const target = storageAccessTargetFor({
+    storageKey: storage.storageKey,
+    resolution,
+    knownStackNames,
+    hasHistoricalPoints: RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey).length > 0,
+  });
   if (!authorizeStorageAccess(req, 'read', target).allowed) {
     sendRecoveryError(res, 'permission_denied');
     return;
@@ -1637,11 +1645,14 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
   // a directory several stacks share has no project label to fall back on.
   // Recorded rows are added (and stale names filtered) by the authorization.
   const dependents: StorageDependent[] = [];
+  const hasHistoricalPoints = RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey).length > 0;
   let nodeWide = false;
   if (storage.kind === 'bind_root') {
     const resolution = await (await adapterForRequest(req, storage)).dependents(storage, { render: false });
-    if (requiresNodeWideCheck(resolution)) nodeWide = true;
-    else dependents.push(...existingDependents(resolution.dependents, knownStackNames));
+    const target = storageAccessTargetFor({ storageKey: storage.storageKey, resolution, knownStackNames, hasHistoricalPoints });
+    if (target?.detached) return authorizeStorageAccess(req, access, target).allowed;
+    if (target === null) nodeWide = true;
+    else dependents.push(...target.liveDependents);
   }
   // An overwrite is also held to the stacks its fence stopped: cancelling it
   // rolls back and starts those containers, and a stack that has since dropped
@@ -1657,7 +1668,7 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
   return authorizeStorageAccess(req, access, {
     storageKey: storage.storageKey,
     liveDependents: dependents,
-    hasHistoricalPoints: RecoveryPointStore.getInstance().listForStorageKey(storage.storageKey).length > 0,
+    hasHistoricalPoints,
     knownStackNames,
   }).allowed;
 }
@@ -1695,14 +1706,12 @@ recoveryRouter.post('/locks/release', handle(async (req, res) => {
     const knownStackNames = await knownStacksFor(req.nodeId);
     const resolution = await (await adapterForRequest(req, current))
       .dependents(current, { render: current.kind === 'named_volume' });
-    const target = requiresNodeWideCheck(resolution)
-      ? null
-      : {
-          storageKey: current.storageKey,
-          liveDependents: existingDependents(resolution.dependents, knownStackNames),
-          hasHistoricalPoints: RecoveryPointStore.getInstance().listForStorageKey(current.storageKey).length > 0,
-          knownStackNames,
-        };
+    const target = storageAccessTargetFor({
+      storageKey: current.storageKey,
+      resolution,
+      knownStackNames,
+      hasHistoricalPoints: RecoveryPointStore.getInstance().listForStorageKey(current.storageKey).length > 0,
+    });
     if (!authorizeStorageAccess(req, 'restore', target).allowed) {
       sendRecoveryError(res, 'permission_denied');
       return;

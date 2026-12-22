@@ -47,7 +47,7 @@ import {
   readFsRootEnvironment,
   resolveFsRootDependents,
 } from './fsRoots';
-import { hostRootEngineDeps, requiresNodeWideCheck, storageAdapterFor } from './storageAdapters';
+import { hostRootEngineDeps, requiresNodeWideCheck, storageAccessTargetFor, storageAdapterFor } from './storageAdapters';
 import { StackOpLockService } from '../StackOpLockService';
 import {
   describeVolumeLocator,
@@ -1850,6 +1850,7 @@ export class RecoveryEngineService {
     const point = this.points.get(pointId);
     const storage = point ? StorageIdentityStore.getInstance().getById(point.storageId) : null;
     await this.requireStorageAccess(storage, (context) => {
+      if (context.detached) return authorize.authorizeDetached?.() ?? false;
       if (context.storageKey === null) return authorize.authorizeGlobal();
       // A storage identity that once held points and has no current dependent is
       // detached: every access needs global `system:settings`, exactly as its
@@ -1936,15 +1937,17 @@ export class RecoveryEngineService {
     }
     const knownStackNames = await knownStacksFor(this.nodeId);
     const resolution = await this.resolveStorageDependents(storage, knownStackNames);
+    const hasHistoricalPoints = this.hasHistoricalPoints(storage.storageKey);
+    const target = storageAccessTargetFor({ storageKey: storage.storageKey, resolution, knownStackNames, hasHistoricalPoints });
     // An unrenderable model makes the full dependent set unknown, and so does a
     // container no stack owns that depends on a host directory; the check then
     // runs without a stack, which the caller does for a null storage key.
-    const storageKeyForCheck = requiresNodeWideCheck(resolution) ? null : storage.storageKey;
     const context: StorageAuthorizationContext = {
-      storageKey: storageKeyForCheck,
+      storageKey: target ? storage.storageKey : null,
       dependents: this.currentDependents(storage, resolution.dependents, knownStackNames),
-      hasHistoricalPoints: this.hasHistoricalPoints(storage.storageKey),
+      hasHistoricalPoints,
       knownStackNames,
+      detached: target?.detached,
     };
     if (!authorize(context)) throw new RecoveryError('permission_denied');
   }

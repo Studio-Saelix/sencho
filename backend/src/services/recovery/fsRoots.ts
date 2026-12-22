@@ -934,12 +934,17 @@ export async function resolveFsRootDependents(input: {
       return null;
     }
   });
+  let unread: string | null = null;
   for (let index = 0; index < stacks.length; index += 1) {
     const stackName = stacks[index];
     const listed = listings[index];
     // Nothing cached, a failed read, or a model that would not render: the
-    // set is unknown.
-    if (!listed || listed.outcome === 'unrenderable') return unrenderable(stackName);
+    // set is unknown. The other stacks are still read, so what is known does
+    // not depend on the order of the stacks.
+    if (!listed || listed.outcome === 'unrenderable') {
+      unread ??= stackName;
+      continue;
+    }
     for (const candidate of listed.candidates) {
       const relation = await relateWithIdentity(candidate.senchoPath, input.root.senchoPath, rootIdentity);
       // A declaration that cannot be proven clear of the root joins the access
@@ -953,26 +958,14 @@ export async function resolveFsRootDependents(input: {
     }
   }
 
-  return {
-    kind: 'resolved',
+  const known = {
     dependents: [...found.values()],
     current: [...current.values()],
     mountedByContainer,
     observers: observers.sort(),
     unownedContainer,
   };
-
-  function unrenderable(stackName: string): FsDependentResolution {
-    return {
-      kind: 'unrenderable',
-      stackName,
-      dependents: [...found.values()],
-      current: [...current.values()],
-      mountedByContainer,
-      observers: observers.sort(),
-      unownedContainer,
-    };
-  }
+  return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }
 
 /**
