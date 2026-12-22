@@ -127,6 +127,13 @@ func assertRolledBack(t *testing.T, request swapRequest, originals map[string]st
 }
 
 func TestARollbackStoppedAtAnyStepIsFinishedByTheNext(t *testing.T) {
+	killRollbackAtEveryStep(t)
+}
+
+// killRollbackAtEveryStep stops a rollback, and its repeat, before every rename and
+// deletion, from every state a commit can be stopped in, then lets it finish.
+func killRollbackAtEveryStep(t *testing.T) {
+	t.Helper()
 	skipSyncs(t)
 	realRemoveAll := removeAll
 	t.Cleanup(func() { removeAll, moveBudgetForTests, writeCommitMarkerForTests = realRemoveAll, -1, true })
