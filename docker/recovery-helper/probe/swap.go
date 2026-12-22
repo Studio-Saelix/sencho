@@ -148,6 +148,13 @@ func runSwap(args []string) {
 		report swapReport
 		err    error
 	)
+	// Taken before the step reads anything. The process ends with the step, and the
+	// kernel drops the lock with it, however it ends.
+	if action != "status" {
+		if err := lockVolumeRoot(request.Root); err != nil {
+			fail(err.Error())
+		}
+	}
 	switch action {
 	case "prepare":
 		report, err = swapPrepare(request)
@@ -178,6 +185,32 @@ func paths(request swapRequest) (workDir, incomingRoot, originalDir, planPath st
 	originalDir = filepath.Join(workDir, originalDirName)
 	planPath = filepath.Join(workDir, planFileName)
 	return
+}
+
+// flock is a seam: no local filesystem refuses the lock on demand.
+var flock = syscall.Flock
+
+// lockVolumeRoot lets one step at a time change a volume. Each step reads the
+// directories, decides and then moves entries, so what it read has to stay true until
+// it ends. The lock is on the volume's root directory, so it holds between containers
+// of one host and leaves nothing in the volume. It is not waited for: the caller asks
+// again.
+//
+// A filesystem that cannot take the lock is not a reason to leave a restore
+// unsettled, so the step then runs without it.
+func lockVolumeRoot(root string) error {
+	// A plain descriptor: an os.File would release the lock when it is collected.
+	fd, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err == nil {
+		err = flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	if err == syscall.EWOULDBLOCK {
+		return errors.New("another restore step is running on this volume")
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: the volume could not be locked, so another step is not kept out: %v\n", err)
+	}
+	return nil
 }
 
 // removeAll is a seam: a test replaces it to stop a removal part way, which is
