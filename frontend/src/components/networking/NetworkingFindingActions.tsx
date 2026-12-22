@@ -79,6 +79,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
           size="sm"
           className="h-7 px-2 text-xs max-md:min-h-11"
           data-testid={`finding-verb-${finding.id}`}
+          aria-label={`${primary.label} for ${subject}`}
           onClick={() => run(primary)}
         >
           {primary.label}

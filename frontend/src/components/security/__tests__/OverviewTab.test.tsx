@@ -378,7 +378,7 @@ describe('OverviewTab remediation affordances', () => {
       expect(queueControlNames()).toEqual([
         'Check again',
         'Dismiss: Update availability unknown',
-        'More ways to dismiss',
+        'More ways to dismiss: Update availability unknown',
         'More actions: Update availability unknown',
       ]);
     });
@@ -388,7 +388,7 @@ describe('OverviewTab remediation affordances', () => {
       expect(queueControlNames()).toEqual([
         'Triage →',
         'Dismiss: Findings needing review',
-        'More ways to dismiss',
+        'More ways to dismiss: Findings needing review',
       ]);
       expect(screen.queryByRole('button', { name: /more actions/i })).not.toBeInTheDocument();
       const card = screen.getByRole('heading', { name: /why monitoring/i }).closest<HTMLElement>('.shadow-card-bevel');

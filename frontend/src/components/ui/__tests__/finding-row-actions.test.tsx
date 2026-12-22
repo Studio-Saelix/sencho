@@ -35,12 +35,12 @@ const MORE: FindingRowMoreItem[] = [
 describe('FindingRowActions', () => {
   it('orders the verb, then Dismiss, then the overflow menu at the trailing edge', () => {
     renderRow({ more: MORE });
-    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, 'More ways to dismiss', `More actions: ${SUBJECT}`]);
+    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, `More ways to dismiss: ${SUBJECT}`, `More actions: ${SUBJECT}`]);
   });
 
   it('keeps the overflow menu last when the verb is absent', () => {
     renderRow({ verb: false, more: MORE });
-    expect(desktopOrder()).toEqual([`Dismiss: ${SUBJECT}`, 'More ways to dismiss', `More actions: ${SUBJECT}`]);
+    expect(desktopOrder()).toEqual([`Dismiss: ${SUBJECT}`, `More ways to dismiss: ${SUBJECT}`, `More actions: ${SUBJECT}`]);
   });
 
   it('keeps the overflow menu last when Dismiss is not offered', () => {
@@ -50,7 +50,7 @@ describe('FindingRowActions', () => {
 
   it('keeps the trailing slot empty on a row with no secondary verbs, so Dismiss stays aligned', () => {
     renderRow({ more: [] });
-    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, 'More ways to dismiss']);
+    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, `More ways to dismiss: ${SUBJECT}`]);
     expect(screen.queryByRole('button', { name: /More actions/ })).not.toBeInTheDocument();
     const slot = screen.getByTestId('finding-row-more-slot');
     expect(slot.previousElementSibling).toBe(screen.getByRole('button', { name: `Dismiss: ${SUBJECT}` }).parentElement);

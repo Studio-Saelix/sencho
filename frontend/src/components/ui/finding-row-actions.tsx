@@ -80,7 +80,7 @@ export function FindingRowActions({ children, more, dismissPolicy, canDismiss, p
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="sm" className={cn(TRIGGER, 'w-6 rounded-l-none px-0')} disabled={pending} aria-label="More ways to dismiss">
+              <Button variant="ghost" size="sm" className={cn(TRIGGER, 'w-6 rounded-l-none px-0')} disabled={pending} aria-label={subject ? `More ways to dismiss: ${subject}` : 'More ways to dismiss'}>
                 <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.5} />
               </Button>
             </DropdownMenuTrigger>

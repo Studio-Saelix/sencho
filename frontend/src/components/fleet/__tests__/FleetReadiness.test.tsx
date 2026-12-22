@@ -708,7 +708,7 @@ describe('FleetReadiness dismissals', () => {
     renderReadiness();
 
     await screen.findByText('Node did not answer in time');
-    await user.click(screen.getByRole('button', { name: 'More ways to dismiss' }));
+    await user.click(screen.getByRole('button', { name: /^More ways to dismiss/ }));
     expect(await screen.findByRole('menuitem', { name: 'Dismiss for 30 days' })).toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: 'Dismiss permanently' })).toBeNull();
     expect(screen.queryByRole('menuitem', { name: 'Dismiss until it changes' })).toBeNull();
@@ -725,7 +725,7 @@ describe('FleetReadiness dismissals', () => {
     renderReadiness();
 
     await screen.findByText('Stack is stopped');
-    await user.click(screen.getByRole('button', { name: 'More ways to dismiss' }));
+    await user.click(screen.getByRole('button', { name: /^More ways to dismiss/ }));
     expect(await screen.findByRole('menuitem', { name: 'Dismiss permanently' })).toBeInTheDocument();
   });
 
@@ -837,11 +837,10 @@ describe('FleetReadiness finding names', () => {
     const rows = findingRows().map(row => within(row).getAllByRole('button').map(b => b.getAttribute('aria-label') ?? ''));
     expect(rows).toHaveLength(2);
     rows.forEach((names, index) => {
-      // The row's verb or destination, Dismiss, and the dismiss-only phone menu.
-      const named = names.filter(name => name !== 'More ways to dismiss');
-      expect(named).toHaveLength(3);
-      for (const name of named) expect(name).toContain(identities[index]);
-      expect(named.filter(name => name.startsWith(`Dismiss options for ${identities[index]}, `))).toHaveLength(1);
+      // The row's verb or destination, Dismiss, its other holds, and the dismiss-only phone menu.
+      expect(names).toHaveLength(4);
+      for (const name of names) expect(name).toContain(identities[index]);
+      expect(names.filter(name => name.startsWith(`Dismiss options for ${identities[index]}, `))).toHaveLength(1);
     });
   });
 });
