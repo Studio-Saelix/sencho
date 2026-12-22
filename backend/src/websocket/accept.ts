@@ -1,17 +1,15 @@
 import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
 import type { WebSocket, WebSocketServer } from 'ws';
-import { isDebugEnabled } from '../utils/debug';
-import { getErrorMessage } from '../utils/errors';
-import { sanitizeForLog } from '../utils/safeLog';
+import { logWsError } from '../utils/wsErrorLog';
 
 /**
  * Complete a WebSocket handshake and hand the accepted socket to `onOpen`.
  *
- * Every upgrade this server accepts goes through here, so the WebSocket has an
- * `error` listener from the start whichever handler owns it. The listener has
- * nothing to clean up: ws closes the connection itself, and the `close` event
- * that follows is what releases whatever the handler attached to it.
+ * The upgrade handlers in this folder accept through here, so the WebSocket has
+ * an `error` listener from the start whichever handler owns it. The listener
+ * only logs: ws closes the connection itself, and each handler releases what it
+ * holds on `close`.
  */
 export function acceptUpgrade(
   wss: WebSocketServer,
@@ -21,9 +19,7 @@ export function acceptUpgrade(
   onOpen: (ws: WebSocket) => void,
 ): void {
   wss.handleUpgrade(req, socket, head, (ws) => {
-    ws.on('error', (err) => {
-      if (isDebugEnabled()) console.debug('[WS:diag] WebSocket error:', sanitizeForLog(getErrorMessage(err, 'unknown')));
-    });
+    ws.on('error', (err) => logWsError('WS', err));
     onOpen(ws);
   });
 }

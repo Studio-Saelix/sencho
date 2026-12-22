@@ -356,7 +356,13 @@ export async function handlePilotTunnel(
         }
       }
     } catch {
-      if (migrationDelivery) noteMigrationDeliveryFailed(decoded.nodeId!);
+      if (migrationDelivery) {
+        try {
+          noteMigrationDeliveryFailed(decoded.nodeId!);
+        } catch (error) {
+          console.error('[Pilot] Failed to record the credential delivery failure:', getErrorMessage(error, 'unknown'));
+        }
+      }
       try { ws.close(1011, 'hello failed'); } catch { /* ignore */ }
       return;
     }

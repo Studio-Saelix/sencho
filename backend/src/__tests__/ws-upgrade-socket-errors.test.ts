@@ -292,3 +292,43 @@ describe('a protocol error on an accepted WebSocket', () => {
     expect(unhandled).toEqual([]);
   });
 });
+
+describe('a protocol error on a mesh tunnel this server dialed', () => {
+  it('is handled when it arrives together with the handshake answer', async () => {
+    const { DatabaseService } = await import('../services/DatabaseService');
+    const { MeshProxyTunnelDialer } = await import('../services/MeshProxyTunnelDialer');
+    // Answers the upgrade and sends a frame with reserved bits set in one write.
+    const node = http.createServer();
+    const nodeSockets: net.Socket[] = [];
+    node.on('upgrade', (req, socket: net.Socket) => {
+      socket.on('error', () => undefined);
+      socket.resume();
+      socket.on('end', () => socket.destroy());
+      nodeSockets.push(socket);
+      const accept = crypto.createHash('sha1')
+        .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write(Buffer.concat([
+        Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`),
+        Buffer.from([0xff, 0x01, 0x61]),
+      ]));
+    });
+    const nodePort = await listen(node);
+    const nodeId = DatabaseService.getInstance().addNode({
+      name: 'socket-errors-dialed', type: 'remote', compose_dir: '/tmp', is_default: false,
+      api_url: `http://127.0.0.1:${nodePort}`, api_token: 'node-token',
+    });
+
+    const dialer = MeshProxyTunnelDialer.getInstance();
+    try {
+      await dialer.ensureBridge(nodeId);
+      await until(() => nodeSockets[0]?.destroyed === true, 'the dialed connection to close');
+      await settle();
+      expect(unhandled).toEqual([]);
+    } finally {
+      MeshProxyTunnelDialer.resetForTest();
+      for (const socket of nodeSockets) socket.destroy();
+      node.closeAllConnections();
+      await new Promise<void>((resolve) => node.close(() => resolve()));
+    }
+  });
+});
