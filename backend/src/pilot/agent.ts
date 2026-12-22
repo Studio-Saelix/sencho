@@ -424,10 +424,7 @@ export class PilotAgent {
         }
         this.httpStreams.clear();
         this.stopResponseDrainTimer();
-        for (const [, ws] of this.wsStreams) {
-            try { ws.close(1006, 'tunnel closed'); } catch { /* ignore */ }
-        }
-        this.wsStreams.clear();
+        for (const id of this.wsStreams.keys()) this.onWsClose(id, 1011, 'tunnel closed');
         if (this.switchboard) {
             this.switchboard.cleanup('pilot tunnel closed');
             this.switchboard = null;
@@ -775,13 +772,19 @@ export class PilotAgent {
             headers,
             maxPayload: MAX_FRAME_SIZE_BYTES,
         });
+        // A disconnect can arrive before the loopback handshake completes.
+        this.wsStreams.set(frame.s, client);
+        const isCurrent = () => this.wsStreams.get(frame.s) === client;
+        let accepted = false;
 
         client.on('open', () => {
+            if (!isCurrent()) return;
+            accepted = true;
             try { ws.send(encodeJsonFrame({ t: 'ws_accept', s: frame.s, headers: {} })); } catch { /* ignore */ }
-            this.wsStreams.set(frame.s, client);
             this.refreshIdleTimer(frame.s);
         });
         client.on('message', (data, isBinary) => {
+            if (!isCurrent()) return;
             if (isBinary) {
                 try { ws.send(encodeBinaryFrame(BinaryFrameType.WsMessageBinary, frame.s, wsDataToBuffer(data) ?? Buffer.alloc(0)), { binary: true }); } catch { /* ignore */ }
             } else {
@@ -790,11 +793,14 @@ export class PilotAgent {
             this.refreshIdleTimer(frame.s);
         });
         client.on('close', (code, reason) => {
+            if (!isCurrent()) return;
             try { ws.send(encodeJsonFrame({ t: 'ws_close', s: frame.s, code, reason: reason?.toString?.() })); } catch { /* ignore */ }
             this.wsStreams.delete(frame.s);
             this.clearIdleTimer(frame.s);
         });
         client.on('error', () => {
+            // After acceptance the close event reports the failure to the hub.
+            if (accepted || !isCurrent()) return;
             try { ws.send(encodeJsonFrame({ t: 'ws_reject', s: frame.s, status: 502, message: 'agent websocket failed' })); } catch { /* ignore */ }
             this.wsStreams.delete(frame.s);
             this.clearIdleTimer(frame.s);
@@ -811,9 +817,15 @@ export class PilotAgent {
     private onWsClose(streamId: number, code: number, reason?: string): void {
         const ws = this.wsStreams.get(streamId);
         if (!ws) return;
-        try { ws.close(code, reason); } catch { /* ignore */ }
         this.wsStreams.delete(streamId);
         this.clearIdleTimer(streamId);
+        try {
+            ws.close(code, reason);
+        } catch {
+            // Older hubs report reserved codes such as 1006. No close frame
+            // can carry them, so release the loopback socket directly.
+            ws.terminate();
+        }
     }
 
     // --- Sencho Mesh TCP dispatch ---
