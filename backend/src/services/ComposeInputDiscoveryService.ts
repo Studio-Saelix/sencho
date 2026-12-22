@@ -610,7 +610,7 @@ export class ComposeInputDiscoveryService {
                 if (!abs.startsWith(base + path.sep)) return null;
                 let fd: number | undefined;
                 try {
-                    fd = fs.openSync(abs, 'r');
+                    fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); // never waits on a pipe
                     const st = fs.fstatSync(fd);
                     if (!st.isFile() || st.size > MAX_REPO_READ_BYTES) return null;
                     if (undecodedBytes > MAX_UNDECODED_BYTES) return null;
