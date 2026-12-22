@@ -1375,9 +1375,10 @@ describe('ComposeService - same-named Compose project', () => {
 
   // The live files cannot stand in: an encrypted name is ciphertext in them.
   it.each([
-    ['fails', { rendered: null, stderr: 'boom', code: 1, timedOut: false }],
-    ['times out', { rendered: null, stderr: '', code: null, timedOut: true }],
+    ['fails', { rendered: null, stderr: '', code: 1, timedOut: false, withheld: true }],
+    ['times out', { rendered: null, stderr: '', code: null, timedOut: true, withheld: true }],
   ])('refuses an overlay deploy before Compose runs when the render of its up %s', async (_label, outcome) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(outcome);
     const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
     try {
@@ -1385,6 +1386,73 @@ describe('ComposeService - same-named Compose project', () => {
         .rejects.toMatchObject({ code: 'project_claim_conflict', message: expect.stringContaining('could not read') });
       expect(mockSpawn).not.toHaveBeenCalled();
       expect(mockRemoveContainers).not.toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).toContain(outcome.timedOut ? 'timed out' : 'diagnostics are withheld');
+    } finally {
+      render.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  // The live files cannot stand in for a restore from an overlay either. The
+  // refusal is a project claim one, which leaves the recovery point for a retry.
+  it.each([
+    ['fails', { rendered: null, stderr: '', code: 1, timedOut: false, withheld: true }, 'diagnostics are withheld'],
+    ['times out', { rendered: null, stderr: '', code: null, timedOut: true, withheld: true }, 'timed out'],
+    ['is not a model', { rendered: '[]', stderr: '', code: 0, timedOut: false }, null],
+    ['is not JSON', { rendered: 'name: x', stderr: '', code: 0, timedOut: false }, null],
+    ['throws', new Error('decrypted-value-in-error'), 'Could not render'],
+  ])('refuses an overlay recovery up whose render %s, and runs it on a retry', async (_label, outcome, logged) => {
+    const svc = ComposeService.getInstance(1);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const render = vi.spyOn(svc, 'renderConfig');
+    if (outcome instanceof Error) render.mockRejectedValue(outcome);
+    else render.mockResolvedValue(outcome);
+    const execute = vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute')
+      .mockResolvedValue(undefined);
+    const beforeUp = vi.fn();
+    const overlay = { overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1') };
+    const recover = () => svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, overlay, beforeUp);
+    try {
+      await expect(recover())
+        .rejects.toMatchObject({ code: 'project_claim_conflict', message: expect.stringContaining('could not read') });
+      expect(beforeUp).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      if (logged) expect(JSON.stringify(warn.mock.calls)).toContain(logged);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('decrypted-value-in-error');
+
+      render.mockResolvedValue({ rendered: JSON.stringify({ name: 'my-stack', services: {} }), stderr: '', code: 0, timedOut: false });
+      await recover();
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      render.mockRestore();
+      execute.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('names neither the decrypted project nor the other folder when it refuses an overlay recovery up', async () => {
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+      { rendered: JSON.stringify({ name: 'sealed-name', services: {} }), stderr: '', code: 0, timedOut: false },
+    );
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      reason: 'the Compose project "sealed-name" has a container running from another folder (/opt/stacks/neighbour)',
+      remedy: 'stop the containers in /opt/stacks/neighbour',
+    });
+    try {
+      const error = await svc
+        .composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, {
+          overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1'),
+        })
+        .then(() => null, (e: Error) => e);
+
+      expect(error).toMatchObject({ code: 'project_claim_conflict' });
+      expect(error?.message).not.toContain('sealed-name');
+      expect(error?.message).not.toContain('neighbour');
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'sealed-name');
+      expect(mockSpawn).not.toHaveBeenCalled();
     } finally {
       render.mockRestore();
     }
@@ -2561,6 +2629,9 @@ describe('ComposeService - deployStack', () => {
     }
   });
 
+  /** An overlay deploy goes no further unless the render of its up names a project. */
+  const READABLE_RENDER = { rendered: JSON.stringify({ name: 'my-stack', services: {} }), stderr: '', code: 0, timedOut: false };
+
   // A deploy against a GitOps decrypt overlay runs Compose over decrypted
   // secret files, and Compose echoes interpolated values back in its
   // diagnostics (`unable to get image 'audit-...?': invalid reference
@@ -2568,8 +2639,6 @@ describe('ComposeService - deployStack', () => {
   // whole subprocess output is withheld for the life of the operation rather
   // than filtered. The control below pins the other side of the same
   // boundary: a deploy without an overlay still reports Compose's words.
-  /** An overlay deploy goes no further unless the render of its up names a project. */
-  const READABLE_RENDER = { rendered: JSON.stringify({ name: 'my-stack', services: {} }), stderr: '', code: 0, timedOut: false };
   const leakingDiagnostic = 'unable to get image \'audit-decrypted-value-marker:?\': invalid reference format';
 
   async function runFailingDeploy(

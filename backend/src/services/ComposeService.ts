@@ -868,8 +868,10 @@ export class ComposeService {
   /**
    * The same refusal for the project an exact invocation renders: a recovery up
    * runs a captured one, and a deploy from a decrypt overlay reads decrypted
-   * values, so an encrypted name counts. When that render cannot be read, the
-   * live files decide. `overlayDir` marks a render of decrypted files.
+   * values, so an encrypted name counts. `overlayDir` marks a render of
+   * decrypted files: when that one cannot be read the up is refused, because
+   * the live files cannot stand in for decrypted ones. Without an overlay the
+   * live files decide then.
    */
   private async assertRenderedUpProjectClaimSafe(
     stackName: string,
@@ -878,6 +880,12 @@ export class ComposeService {
   ): Promise<void> {
     const project = await this.renderedProjectName(stackName, render);
     if (!project) {
+      if (overlayDir !== undefined) {
+        throw new ComposeProjectClaimError(
+          `Sencho cannot run this operation on "${stackName}" because it could not read which Compose project these files select. `
+          + 'Nothing was started or replaced; check that the files render, then try again.',
+        );
+      }
       await this.assertUpProjectClaimSafe(stackName);
       return;
     }
@@ -887,9 +895,9 @@ export class ComposeService {
 
   /**
    * The check an overlay deploy adds to the live-file one. It renders the argv
-   * the `up` will run (every layer and the same `-p` pin), because a render of
-   * a different file set can name a different project. It refuses when that
-   * render cannot be read: the live files cannot stand in for decrypted ones.
+   * the `up` will run (every layer that can set the project name, and the same
+   * `-p` pin), because a render of a different file set can name a different
+   * project.
    */
   private async assertOverlayUpProjectClaimSafe(
     stackName: string,
@@ -900,12 +908,6 @@ export class ComposeService {
     // A digest-pinned up also names the root file and override.
     if (pinsComposeFiles) await this.ensureExplicitComposeFiles(stackName, prefix, true);
     const render = this.sharedRender(stackName, overlayDir, prefix);
-    if (!(await this.renderedProjectName(stackName, render))) {
-      throw new ComposeProjectClaimError(
-        `Sencho cannot run this operation on "${stackName}" because it could not read which Compose project these files select. `
-        + 'Nothing was started or replaced; check that the files render, then try again.',
-      );
-    }
     await this.assertRenderedUpProjectClaimSafe(stackName, render, overlayDir);
   }
 
@@ -926,12 +928,15 @@ export class ComposeService {
     try {
       result = await render();
     } catch {
-      // The caller falls back to the live files. The render may run against a
-      // decrypt overlay, so its error text is not logged.
-      console.warn('[ComposeService] Could not render "%s" to read its Compose project; the live files decide', sanitizeForLog(stackName));
+      // The render may run against a decrypt overlay, so its error text is not
+      // logged.
+      console.warn('[ComposeService] Could not render "%s" to read its Compose project', sanitizeForLog(stackName));
       return null;
     }
-    if (result.rendered === null) return null;
+    if (result.rendered === null) {
+      console.warn('[ComposeService] Could not render "%s" to read its Compose project: %s', sanitizeForLog(stackName), sanitizeForLog(renderFailureReason(result)));
+      return null;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(result.rendered);
