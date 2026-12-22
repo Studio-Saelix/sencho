@@ -44,7 +44,7 @@
  * refusals at classification time.
  */
 import path from 'path';
-import YAML, { isAlias, isMap, isScalar, isSeq, Scalar } from 'yaml';
+import YAML, { isAlias, isMap, isScalar, isSeq, Scalar, visit } from 'yaml';
 import type { Document, Node, YAMLMap } from 'yaml';
 import type {
     DeclaredInput,
@@ -82,7 +82,7 @@ export const MAX_COMPOSE_ALIAS_COUNT = 10_000;
 type MergeWalkRole = 'root' | 'service' | 'build' | 'include' | 'resource' | 'extends' | 'env-file' | 'volume';
 
 const MERGE_HIDDEN_DECLARATION_KEYS: Record<MergeWalkRole, ReadonlySet<string>> = {
-    root: new Set(['services', 'include', 'configs', 'secrets']),
+    root: new Set(['services', 'jobs', 'include', 'configs', 'secrets']),
     service: new Set(['env_file', 'label_file', 'build', 'volumes', 'extends']),
     build: new Set(['context', 'dockerfile', 'additional_contexts', 'secrets']),
     include: new Set(['path', 'env_file', 'project_directory']),
@@ -116,6 +116,12 @@ const MAX_PARSE_ERRORS = 100;
 // Include/extends recursion bound; deeper graphs are refused as unsupported.
 const MAX_INCLUDE_DEPTH = 16;
 
+// Compose files and Compose text walked per project, a file counted again for
+// each project directory it is read under. The same bounds as the expansion
+// guard, which refuses a larger project before Compose runs.
+const MAX_WALKED_FILES = 512;
+const MAX_WALKED_CHARS = 8 * 1024 * 1024;
+
 export interface ParseOptions {
     /** Repo-relative project root (today's context_dir); null = repo root. */
     projectRoot: string | null;
@@ -143,6 +149,9 @@ interface ComposeRefs {
     dynamic: DynamicInput[];
     parseErrors: string[];
     capReached: boolean;
+    walkedChars: number;
+    /** Set once the project reaches a read limit; no further file is read. */
+    walkStopped: boolean;
 }
 
 /**
@@ -155,6 +164,57 @@ interface FileContext {
     runtimePath: string;
     projectBase: string | null;
     runtimeProjectBase: string | null;
+}
+
+// `ignoreBOM` keeps a leading byte order mark in the text, so the text hashes
+// and measures the same as the file. The YAML parser skips it.
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** A Compose file's bytes as text, or null when they are not UTF-8. */
+export function decodeComposeText(bytes: Uint8Array): string | null {
+    try {
+        return strictUtf8.decode(bytes);
+    } catch {
+        return null; // the decoder throws only on bytes that are not UTF-8
+    }
+}
+
+/**
+ * Turn every YAML 1.1 line break (CR, CRLF, U+0085, U+2028 and U+2029) into
+ * LF. Compose files are YAML 1.1; the `yaml` package splits lines on LF only.
+ */
+function foldLineBreaks(text: string): string {
+    return text.replace(/\r\n?|[\u0085\u2028\u2029]/g, '\n');
+}
+
+/**
+ * Why a compose file's special characters are not accepted, or null. A byte
+ * order mark belongs at the start of a file only, and a line or paragraph
+ * separator is a line break in YAML 1.1, so neither may be part of a value.
+ */
+function specialCharacterError(document: Document.Parsed, content: string): string | null {
+    if (content.indexOf('\ufeff', 1) !== -1) return 'has a byte order mark after its start';
+    if (!/[\u2028\u2029]/.test(content)) return null;
+    // Same length as the parsed text, so the node ranges apply to it.
+    const source = content.replace(/\r\n?/g, '\n');
+    let found = false;
+    visit(document, {
+        Scalar(_position, node) {
+            found = node.range ? /[\u2028\u2029]/.test(source.slice(node.range[0], node.range[1])) : false;
+            return found ? visit.BREAK : undefined;
+        },
+    });
+    return found ? 'has a line separator inside a key or value' : null;
+}
+
+/** True for text that holds only blank lines and comments (line breaks already folded). */
+function isBlankYaml(text: string): boolean {
+    return text.split('\n').every((line) => /^\s*(?:#|$)/.test(line));
+}
+
+/** True for a YAML mapping, and not for a list or a tagged value such as binary data or a date. */
+function isMapping(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype;
 }
 
 /** True when the path contains a Compose `$VAR` / `${VAR}` interpolation form. */
@@ -252,6 +312,30 @@ function hasTaggedMergeKey(node: unknown): boolean {
         if (record.value !== undefined) stack.push(record.value);
     }
     return false;
+}
+
+const BINARY_TAG = 'tag:yaml.org,2002:binary';
+
+/**
+ * True when a mapping key is a `!!binary` value, written in place or through an
+ * alias. Section and option names of a Compose file are plain text.
+ */
+function hasBinaryKey(document: Document.Parsed): boolean {
+    const binaryAnchors = new Set<string>();
+    let found = false;
+    visit(document, {
+        Scalar(position, node) {
+            if (node.tag !== BINARY_TAG) return undefined;
+            if (node.anchor) binaryAnchors.add(node.anchor);
+            found = position === 'key';
+            return found ? visit.BREAK : undefined;
+        },
+        Alias(position, node) {
+            found = position === 'key' && binaryAnchors.has(node.source);
+            return found ? visit.BREAK : undefined;
+        },
+    });
+    return found;
 }
 
 /** Raised when a Compose document uses a merge form this parser will not expand. */
@@ -532,6 +616,7 @@ function findMergeHiddenDeclaration(node: unknown, rootRole: MergeWalkRole): str
             }
             if (record.include !== undefined) stack.push({ node: record.include, role: 'include' });
             for (const [key, childRole] of [
+                ['jobs', 'service'],
                 ['configs', 'resource'],
                 ['secrets', 'resource'],
             ] as const) {
@@ -651,14 +736,24 @@ function asString(value: unknown): string | undefined {
     return undefined;
 }
 
-/** Normalize a string-or-list-of-strings value into its string items. */
-function asStringList(value: unknown): string[] {
-    if (typeof value === 'string') return [value];
-    if (typeof value === 'number') return [String(value)];
-    if (Array.isArray(value)) {
-        return value.map(asString).filter((p): p is string => p !== undefined);
+/**
+ * The text of a declared path, or undefined when the key is absent or null.
+ * Any other value is recorded as a parse error, so the inventory is complete
+ * or refused.
+ */
+function pathText(refs: ComposeRefs, value: unknown, what: string, fromFile: string): string | undefined {
+    const text = asString(value);
+    if (text === undefined && value !== undefined && value !== null) {
+        pushParseError(refs, `${what} in ${fromFile} must be text`);
     }
-    return [];
+    return text;
+}
+
+/** The paths of a string-or-list-of-strings value, each read by `pathText`. */
+function pathTextList(refs: ComposeRefs, value: unknown, what: string, fromFile: string): string[] {
+    return (Array.isArray(value) ? value : [value])
+        .map((item) => pathText(refs, item, what, fromFile))
+        .filter((item): item is string => item !== undefined);
 }
 
 /** Normalize an env_file entry (string, list item, or map {path, required}) to its path and optionality. */
@@ -676,14 +771,13 @@ function envFilePath(value: unknown): { path: string; required: boolean } | unde
 
 
 /** Normalize a configs/secrets entry to a file path, or null for external/env forms. */
-function resourceFilePath(value: unknown): string | null {
+function resourceFilePath(refs: ComposeRefs, value: unknown, what: string, fromFile: string): string | null {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
         const record = value as Record<string, unknown>;
         if (record.external === true) return null; // docker supplies it; only an explicit true applies
         if ('env' in record || 'environment' in record) return null; // env-injected
-        const f = record.file;
-        if (f !== undefined) return asString(f) ?? null;
-        return null; // plain {} or name-only reference
+        // Undefined for a plain {} or a name-only reference.
+        return pathText(refs, record.file, what, fromFile) ?? null;
     }
     return null;
 }
@@ -718,37 +812,35 @@ function collectBindMounts(volumes: unknown, fromFile: string, refs: ComposeRefs
             if (src !== null) emitBindSource(src);
             continue;
         }
-        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-            const record = entry as Record<string, unknown>;
-            if (record.type === 'bind' && typeof record.source === 'string') {
-                emitBindSource(record.source);
-            }
+        if (!isMapping(entry)) {
+            pathText(refs, entry, 'volumes entry', fromFile);
+            continue;
         }
+        const type = pathText(refs, entry.type, 'volume type', fromFile);
+        const source = pathText(refs, entry.source, 'volume source', fromFile);
+        if (type === 'bind' && source !== undefined) emitBindSource(source);
     }
 }
 
 /** Collect build declarations (context, dockerfile, secrets, additional contexts). */
 function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: FileContext, service: string | null): void {
-    if (typeof build === 'string') {
-        emitProjectRelative(refs, build, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
+    if (!isMapping(build)) {
+        const shortContext = pathText(refs, build, 'build', fromFile);
+        if (shortContext !== undefined) {
+            emitProjectRelative(refs, shortContext, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
+        }
         return;
     }
-    if (!build || typeof build !== 'object' || Array.isArray(build)) return;
-    const record = build as Record<string, unknown>;
-    if (typeof record.context === 'string') {
-        emitProjectRelative(refs, record.context, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
-    } else {
-        // An omitted context defaults to the declaring file's project
-        // directory (compose spec); resolved by emitProjectRelative.
-        emitProjectRelative(refs, '.', 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
-    }
-    if (typeof record.dockerfile === 'string') {
-        if (isHostAbsolutePath(record.dockerfile)) {
-            emitInput(refs, record.dockerfile, record.dockerfile, null, 'dockerfile', 'dockerfile', fromFile, 'host', service);
-        } else {
-            // Dockerfile is relative to the context; the classifier rebases it.
-            emitInput(refs, record.dockerfile, record.dockerfile, null, 'dockerfile', 'dockerfile', fromFile, 'compose-file-dir', service);
-        }
+    const record = build;
+    // An omitted context defaults to the declaring file's project directory
+    // (compose spec); resolved by emitProjectRelative.
+    const context = pathText(refs, record.context, 'build.context', fromFile) ?? '.';
+    emitProjectRelative(refs, context, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
+    const dockerfile = pathText(refs, record.dockerfile, 'build.dockerfile', fromFile);
+    if (dockerfile !== undefined) {
+        // A relative Dockerfile is relative to the context; the classifier rebases it.
+        const baseDir = isHostAbsolutePath(dockerfile) ? 'host' : 'compose-file-dir';
+        emitInput(refs, dockerfile, dockerfile, null, 'dockerfile', 'dockerfile', fromFile, baseDir, service);
     }
     if (record.secrets && Array.isArray(record.secrets)) {
         // Long syntax carries only source/target/uid/gid/mode; `source` names
@@ -770,7 +862,7 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
         additional = Object.entries(record.additional_contexts as Record<string, unknown>);
     } else if (Array.isArray(record.additional_contexts)) {
         for (const item of record.additional_contexts) {
-            const text = asString(item);
+            const text = pathText(refs, item, 'build.additional_contexts', fromFile);
             if (text !== undefined) {
                 const eq = text.indexOf('=');
                 if (eq > 0) additional.push([text.slice(0, eq), text.slice(eq + 1)]);
@@ -778,7 +870,7 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
         }
     }
     for (const [, value] of additional) {
-        const p = asString(value);
+        const p = pathText(refs, value, 'build.additional_contexts', fromFile);
         if (p === undefined) continue;
         if (isUrl(p) || p.startsWith('service:')) {
             emitInput(refs, p, p, null, 'build-additional-context', 'build-additional-context', fromFile, 'host', service);
@@ -810,7 +902,7 @@ function walkService(serviceName: string, service: unknown, fromFile: string, re
         }
     }
 
-    for (const labelFile of asStringList(record.label_file)) {
+    for (const labelFile of pathTextList(refs, record.label_file, 'label_file', fromFile)) {
         emitProjectRelative(refs, labelFile, 'label_file', 'label-file', fromFile, ctx, 'compose-file-dir');
     }
 
@@ -877,16 +969,34 @@ function parseFile(
         pushParseError(refs, `Include/extends cycle detected at ${normalized}`);
         return;
     }
-    if (visited.has(normalized)) {
+    const visitKey = visitKeyOf(ctx);
+    if (visited.has(visitKey)) {
         return; // shared base file, not a cycle
+    }
+    refs.walkedChars += content.length;
+    if (visited.size + stack.size >= MAX_WALKED_FILES || refs.walkedChars > MAX_WALKED_CHARS) {
+        refs.walkStopped = true;
+        pushParseError(
+            refs,
+            `Cannot enumerate compose file ${normalized}: the project reads more than ${MAX_WALKED_FILES} compose files or ${MAX_WALKED_CHARS / (1024 * 1024)} MiB of compose text`,
+        );
+        return;
     }
     stack.add(normalized);
     try {
         parseFileInner(ctx, content, opts, refs, visited, stack, depth);
     } finally {
         stack.delete(normalized);
-        visited.add(normalized);
+        visited.add(visitKey);
     }
+}
+
+/**
+ * Identity of one read of a file. The project directory decides what the file's
+ * relative paths mean, so a file read under another one declares other inputs.
+ */
+function visitKeyOf(ctx: FileContext): string {
+    return [normalizeRepoPath(ctx.repoPath), ctx.projectBase ?? '', ctx.runtimeProjectBase ?? ''].join('\0');
 }
 
 function normalizeRepoPath(p: string): string {
@@ -912,16 +1022,31 @@ function parseFileInner(
         return;
     }
 
-    let doc: unknown;
+    const text = foldLineBreaks(content);
+    let root: unknown;
     try {
-        doc = parseComposeYaml(content);
+        const document = parseComposeDocument(text);
+        const characterError = specialCharacterError(document, content);
+        if (characterError !== null) {
+            pushParseError(refs, `Compose file ${normalized} ${characterError}`);
+            return;
+        }
+        if (hasBinaryKey(document)) {
+            pushParseError(refs, `Compose file ${normalized} has a mapping key that is not text`);
+            return;
+        }
+        root = document.toJS({ maxAliasCount: MAX_COMPOSE_ALIAS_COUNT });
     } catch (e) {
         pushParseError(refs, `Cannot parse compose file ${normalized}: ${e instanceof Error ? e.message : String(e)}`);
         return;
     }
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return;
-
-    const root = doc as Record<string, unknown>;
+    // Compose accepts an override or included file that is empty or holds only
+    // comments, and reports a project that declares nothing itself.
+    if (isBlankYaml(text)) return;
+    if (!isMapping(root)) {
+        pushParseError(refs, `Compose file ${normalized} must contain a YAML mapping at its top level`);
+        return;
+    }
     const hiddenMerge = findMergeHiddenDeclaration(root, 'root');
     if (hiddenMerge === MERGE_KEY_SCAN_EXCEEDED) {
         pushParseError(
@@ -945,35 +1070,34 @@ function parseFileInner(
         for (const item of items) {
             if (typeof item === 'string') {
                 processIncludeEntry(refs, [item], undefined, normalized, ctx, opts, visited, stack, depth);
-            } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-                const map = item as Record<string, unknown>;
+            } else if (isMapping(item)) {
                 // path accepts a string or a list of strings (merged in order).
-                const paths = asStringList(map.path);
+                const paths = pathTextList(refs, item.path, 'include path', normalized);
                 if (paths.length === 0) {
                     pushParseError(refs, `Include entry in ${normalized} has no resolvable path`);
                     continue;
                 }
-                processIncludeEntry(refs, paths, map, normalized, ctx, opts, visited, stack, depth);
+                processIncludeEntry(refs, paths, item, normalized, ctx, opts, visited, stack, depth);
+            } else if (item !== null && item !== undefined) {
+                pushParseError(refs, `Include entry in ${normalized} must be text or a mapping`);
             }
         }
     }
 
     // Per-file service walk (keeps declaring-file provenance for relative refs).
-    if (root.services && typeof root.services === 'object' && !Array.isArray(root.services)) {
-        for (const [serviceName, service] of Object.entries(root.services as Record<string, unknown>)) {
-            walkService(serviceName, service, normalized, refs, ctx);
+    // Compose loads a job definition the way it loads a service.
+    for (const section of ['services', 'jobs'] as const) {
+        const definitions = root[section];
+        if (!isMapping(definitions)) continue;
+        for (const [name, service] of Object.entries(definitions)) {
+            walkService(section === 'jobs' ? `job ${name}` : name, service, normalized, refs, ctx);
             // extends.file recursion after recording the declaration.
-            if (service && typeof service === 'object' && !Array.isArray(service)) {
-                const ext = (service as Record<string, unknown>).extends;
-                if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
-                    const fileTarget = asString((ext as Record<string, unknown>).file);
-                    if (fileTarget !== undefined) {
-                        const resolved = emitFileRelative(refs, fileTarget, 'extends', 'compose-additional', normalized, ctx);
-                        const followed = opts.reportUnenumerable && isDynamicPath(fileTarget) ? NOT_FOLLOWED : resolved;
-                        readAndRecurse(followed, ctx, opts, refs, visited, stack, depth, 'extends.file target');
-                    }
-                }
-            }
+            if (!isMapping(service) || !isMapping(service.extends)) continue;
+            const fileTarget = pathText(refs, service.extends.file, 'extends.file', normalized);
+            if (fileTarget === undefined) continue;
+            const resolved = emitFileRelative(refs, fileTarget, 'extends', 'compose-additional', normalized, ctx);
+            const followed = opts.reportUnenumerable && isDynamicPath(fileTarget) ? NOT_FOLLOWED : resolved;
+            readAndRecurse(followed, ctx, opts, refs, visited, stack, depth, 'extends.file target');
         }
     }
 
@@ -985,7 +1109,7 @@ function parseFileInner(
         const resources = root[key];
         if (!resources || typeof resources !== 'object' || Array.isArray(resources)) continue;
         for (const def of Object.values(resources as Record<string, unknown>)) {
-            const file = resourceFilePath(def);
+            const file = resourceFilePath(refs, def, `${kind} file`, normalized);
             if (file !== null) {
                 emitProjectRelative(refs, file, kind, role, normalized, ctx, 'compose-file-dir');
             } else if (def !== null && def !== undefined) {
@@ -1024,26 +1148,32 @@ function processIncludeEntry(
     // against the current level's project base (compose-go include env), so it
     // does not depend on where the included project lives.
     const emitIncludeEnvFiles = (): void => {
-        for (const env of asStringList(map?.env_file)) {
+        for (const env of pathTextList(refs, map?.env_file, 'include env_file', fromFile)) {
             emitFileRelative(refs, env, 'include-env', 'env', fromFile, ctx);
         }
     };
     // interpolation: false disables interpolation for the included project,
     // so its default .env is never probed.
     const interpolate = map?.interpolation !== false;
-    const projectDir = asString(map?.project_directory);
+    // Compose reads an empty project_directory as one that is not set.
+    const projectDir = pathText(refs, map?.project_directory, 'include project_directory', fromFile) || undefined;
     let childProjectBase: string | null;
     let childRuntimeProjectBase: string | null;
     if (projectDir !== undefined) {
-        if (opts.reportUnenumerable && isDynamicPath(projectDir)) {
+        if (isDynamicPath(projectDir)) {
+            if (!opts.reportUnenumerable) {
+                pushParseError(refs, `Include project_directory ${projectDir} in ${fromFile} holds a variable; write the directory out`);
+                return;
+            }
             if (!atDeclaredInputCap(refs, fromFile)) {
                 refs.dynamic.push({ sourcePath: projectDir, kind: 'include', note: DYNAMIC_PATH_NOTE });
             }
             emitIncludeEnvFiles();
             return;
         }
-        childProjectBase = resolveWithinBase(ctx.projectBase, projectDir);
-        childRuntimeProjectBase = resolveWithinBase(ctx.runtimeProjectBase, projectDir);
+        const isHostPath = isHostAbsolutePath(projectDir);
+        childProjectBase = isHostPath ? null : resolveWithinBase(ctx.projectBase, projectDir);
+        childRuntimeProjectBase = isHostPath ? null : resolveWithinBase(ctx.runtimeProjectBase, projectDir);
         if (childProjectBase === null || childRuntimeProjectBase === null) {
             if (!opts.reportUnenumerable) {
                 pushParseError(refs, `Include project_directory ${projectDir} in ${fromFile} escapes its base`);
@@ -1101,18 +1231,23 @@ function readAndRecurse(
 ): void {
     // Host/URL/escape paths emit with both sides null; the classifier decides.
     if (resolved.source === null || resolved.materialized === null) return;
+    const childCtx: FileContext = {
+        repoPath: resolved.source,
+        runtimePath: resolved.materialized,
+        // A null base in the override is the project root, not a missing value.
+        projectBase: childOverride ? childOverride.projectBase : dirOf(resolved.source),
+        runtimeProjectBase: childOverride ? childOverride.runtimeProjectBase : dirOf(resolved.materialized),
+    };
+    if (refs.walkStopped) return;
+    // Already read and not part of a cycle: nothing new to declare.
+    if (visited.has(visitKeyOf(childCtx)) && !stack.has(normalizeRepoPath(resolved.source))) return;
     const nested = opts.read(resolved.source);
     if (nested === null) {
         pushParseError(refs, `${errorLabel} ${resolved.source} is unreadable`);
         return;
     }
     parseFile(
-        {
-            repoPath: resolved.source,
-            runtimePath: resolved.materialized,
-            projectBase: childOverride?.projectBase ?? dirOf(resolved.source),
-            runtimeProjectBase: childOverride?.runtimeProjectBase ?? dirOf(resolved.materialized),
-        },
+        childCtx,
         nested,
         opts,
         refs,
@@ -1126,7 +1261,7 @@ export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
 ): ParsedDeclaredInputs {
-    const refs: ComposeRefs = { inputs: [], dynamic: [], parseErrors: [], capReached: false };
+    const refs: ComposeRefs = { inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false };
     const visited = new Set<string>();
     const stack = new Set<string>();
     // Merged (-f) files share the TOP project's bases: the context dir, or

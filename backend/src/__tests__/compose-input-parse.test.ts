@@ -1223,3 +1223,138 @@ describe('parseComposeYaml', () => {
         expect(Object.keys(parsed.services)).toEqual(['1e999', '0x10']);
     });
 });
+
+describe('parseDeclaredInputs value shapes', () => {
+    const WEB = 'services:\n  web:\n    image: nginx\n';
+    const BIN = '!!binary eA==';
+    const errorsOf = (compose: string, extra: Record<string, string> = {}, projectRoot: string | null = null) =>
+        parse({ 'compose.yaml': compose, ...extra }, projectRoot).result.parseErrors;
+    const service = (fields: string) => `services:\n  web: { image: nginx, ${fields} }\n`;
+
+    it.each([
+        ['include entry', `include: [[a.yaml]]\n${WEB}`, 'Include entry in compose.yaml must be text or a mapping'],
+        ['include path in a list', `include: [{ path: [a.yaml, ${BIN}] }]\n${WEB}`, 'include path in compose.yaml must be text'],
+        ['include env_file', `include: [{ path: a.yaml, env_file: [${BIN}] }]\n${WEB}`, 'include env_file in compose.yaml must be text'],
+        ['include project_directory', `include: [{ path: a.yaml, project_directory: ${BIN} }]\n${WEB}`, 'include project_directory in compose.yaml must be text'],
+        ['extends.file', service(`extends: { file: ${BIN}, service: a }`), 'extends.file in compose.yaml must be text'],
+        ['extends.file of a job', `${WEB}jobs:\n  nightly: { extends: { file: ${BIN}, service: a } }\n`, 'extends.file in compose.yaml must be text'],
+        ['env_file', service(`env_file: [${BIN}]`), 'env_file entry in compose.yaml has no resolvable path'],
+        ['label_file', service(`label_file: [${BIN}]`), 'label_file in compose.yaml must be text'],
+        ['build', service(`build: ${BIN}`), 'build in compose.yaml must be text'],
+        ['build.context', service(`build: { context: ${BIN} }`), 'build.context in compose.yaml must be text'],
+        ['build.dockerfile', service(`build: { dockerfile: ${BIN} }`), 'build.dockerfile in compose.yaml must be text'],
+        ['build.additional_contexts', service(`build: { additional_contexts: { a: ${BIN} } }`), 'build.additional_contexts in compose.yaml must be text'],
+        ['build.additional_contexts list', service(`build: { additional_contexts: [${BIN}] }`), 'build.additional_contexts in compose.yaml must be text'],
+        ['short volume', service(`volumes: [${BIN}]`), 'volumes entry in compose.yaml must be text'],
+        ['volume source', service(`volumes: [{ type: bind, source: ${BIN}, target: /x }]`), 'volume source in compose.yaml must be text'],
+        ['volume type', service(`volumes: [{ type: ${BIN}, source: ./x, target: /x }]`), 'volume type in compose.yaml must be text'],
+        ['config file', `configs: { c: { file: ${BIN} } }\n${WEB}`, 'config file in compose.yaml must be text'],
+        ['secret file', `secrets: { s: { file: ${BIN} } }\n${WEB}`, 'secret file in compose.yaml must be text'],
+    ])('refuses a value that is not text: %s', (_name, compose, message) => {
+        expect(errorsOf(compose, { 'a.yaml': 'services: {}\n' })).toContain(message);
+    });
+
+    it.each([
+        ['a binary key', `!!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`],
+        ['a binary key through an alias', `x-k: &k !!binary aW5jbHVkZQ==\n*k : [a.yaml]\n${WEB}`],
+        ['a binary key under a tag handle', `%TAG !e! tag:yaml.org,2002:\n---\n!e!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`],
+        ['a nested binary key', 'services:\n  web:\n    image: nginx\n    !!binary ZXh0ZW5kcw==: { file: a.yaml, service: a }\n'],
+    ])('refuses a mapping key that is not text: %s', (_name, compose) => {
+        expect(errorsOf(compose, { 'a.yaml': 'services: {}\n' })).toEqual(['Compose file compose.yaml has a mapping key that is not text']);
+    });
+
+    it.each([
+        ['include', `include:\n${WEB}`],
+        ['include entry', `include: [null]\n${WEB}`],
+        ['include options', `include: [{ path: a.yaml, project_directory: null, env_file: null }]\n${WEB}`],
+        ['extends.file', 'services:\n  a: { image: x }\n  web: { extends: { file: null, service: a } }\n'],
+        ['additional context', service('build: { additional_contexts: { a: null } }')],
+        ['binary data that is not a path', service(`environment: { A: ${BIN} }`)],
+    ])('accepts what names no path: %s', (_name, compose) => {
+        expect(errorsOf(compose, { 'a.yaml': 'services: {}\n' })).toEqual([]);
+    });
+
+    it.each([['CR', '\r'], ['NEL', '\u0085'], ['LS', '\u2028'], ['PS', '\u2029']])('ends a comment at %s', (_name, lineBreak) => {
+        const { result } = parse({ 'compose.yaml': `# note${lineBreak}include: [a.yaml]\n${WEB}`, 'a.yaml': 'services: {}\n' });
+        expect(result.parseErrors).toEqual([]);
+        expect(byKind(result, 'include').map((i) => i.sourcePath)).toEqual(['a.yaml']);
+    });
+
+    it.each(['', '\n  \n', '# only\n', '\ufeff# only\r\n'])('accepts a file that holds only blank lines and comments: %j', (compose) => {
+        expect(errorsOf(compose)).toEqual([]);
+    });
+
+    it.each(['---\n', 'null\n', 'web\n', '- web\n', '!!omap [services: {}]\n'])('refuses a file that is not a mapping: %j', (compose) => {
+        expect(errorsOf(compose)).toEqual(['Compose file compose.yaml must contain a YAML mapping at its top level']);
+    });
+
+    it('reads the declarations of jobs like those of services', () => {
+        const { result } = parse({
+            'compose.yaml': `${WEB}jobs:\n  nightly:\n    env_file: job.env\n    extends: { file: base.yaml, service: a }\n`,
+            'base.yaml': 'services: {}\n',
+        });
+        expect(result.parseErrors).toEqual([]);
+        expect(byKind(result, 'extends').map((i) => i.sourcePath)).toEqual(['base.yaml']);
+        expect(byKind(result, 'env_file').map((i) => i.sourcePath)).toEqual(['job.env']);
+        expect(errorsOf(`x-j: &j { nightly: { env_file: job.env } }\n${WEB}jobs:\n  <<: *j\n`))
+            .toEqual(['Cannot enumerate compose file compose.yaml: YAML merge key hides declaration "jobs"']);
+    });
+
+    it.each(['/srv/shared', '~/shared', '${SHARED:-x}'])('refuses an include project_directory it cannot resolve: %s', (dir) => {
+        const compose = `include: [{ path: a.yaml, project_directory: "${dir}" }]\n${WEB}`;
+        expect(parse({ 'dep/compose.yaml': compose, 'dep/a.yaml': 'services: {}\n' }, 'dep').result.parseErrors).toHaveLength(1);
+    });
+
+    it('resolves every file of an include list from the project directory of the first', () => {
+        const { result } = parse({
+            'compose.yaml': `include: [{ path: [a.yaml, sub/b.yaml] }]\n${WEB}`,
+            'a.yaml': 'services: {}\n',
+            'sub/b.yaml': 'services:\n  b: { image: nginx, env_file: b.env }\n',
+        });
+        expect(byKind(result, 'env_file').map((i) => i.sourcePath)).toEqual(['b.env']);
+    });
+
+    it('reads a file again for each project directory it is included under', () => {
+        const { result } = parse({
+            'compose.yaml': `include:\n  - { path: s/a.yaml, project_directory: one }\n  - { path: s/a.yaml, project_directory: two }\n${WEB}`,
+            's/a.yaml': 'services:\n  a: { image: nginx, env_file: a.env }\n',
+        });
+        expect(result.parseErrors).toEqual([]);
+        expect(byKind(result, 'env_file').map((i) => i.sourcePath)).toEqual(['one/a.env', 'two/a.env']);
+    });
+
+    it('treats an empty include project_directory as not set', () => {
+        const { result } = parse({
+            'compose.yaml': `include: [{ path: sub/a.yaml, project_directory: "" }]\n${WEB}`,
+            'sub/a.yaml': 'services:\n  a: { image: nginx, env_file: a.env }\n',
+        });
+        expect(result.parseErrors).toEqual([]);
+        expect(byKind(result, 'env_file').map((i) => i.sourcePath)).toEqual(['sub/a.env']);
+    });
+
+    it.each([
+        ['a line separator in a path', 'include:\n  - "a\u2028    b.yaml"\n'],
+        ['a paragraph separator in a key', '? "x-\u2029  note"\n: 1\n'],
+        ['a second byte order mark', '\ufeff\ufeffx-note: 1\n'],
+        ['a byte order mark on a later line', '# note\n\ufeffx-note: 1\n'],
+    ])('refuses %s', (_name, head) => {
+        expect(errorsOf(`${head}${WEB}`)).toEqual([expect.stringMatching(/^Compose file compose\.yaml has a (line separator|byte order mark)/)]);
+    });
+
+    it('stops reading files once a project reaches the read limit', () => {
+        const big = `# ${'x'.repeat(1024 * 1024 - 100)}\nservices: {}\n`;
+        const names = Array.from({ length: 12 }, (_, i) => `f${i}.yaml`);
+        let reads = 0;
+        const { parseErrors } = parseDeclaredInputs(
+            [{ path: 'compose.yaml', content: `include: [${names.join(', ')}]\n${WEB}` }],
+            { projectRoot: null, read: () => { reads += 1; return big; } },
+        );
+        expect(parseErrors).toHaveLength(1);
+        expect(reads).toBe(9);
+    });
+
+    it('bounds how many files one project can read', () => {
+        const entries = Array.from({ length: 600 }, (_, i) => `  - { path: s/a.yaml, project_directory: d${i} }\n`).join('');
+        expect(errorsOf(`include:\n${entries}${WEB}`, { 's/a.yaml': 'services: {}\n' })[0]).toContain('reads more than 512 compose files');
+    });
+});

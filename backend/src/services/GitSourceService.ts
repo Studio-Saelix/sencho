@@ -2137,6 +2137,8 @@ export class GitSourceService {
             }
             throw err;
         }
+        const refusal = await ComposeInputDiscoveryService.getInstance().stagedProjectRefusal(candidateAbs, localFiles, contextDir);
+        if (refusal !== null) return { ok: false, error: refusal };
         const result = await this.runDockerCompose(args, candidateAbs, 30_000);
         if (result.code === 0) return { ok: true };
         const timeoutHint = result.stderr.includes('Validation timed out') ? ' (docker compose config timed out after 30s)' : '';

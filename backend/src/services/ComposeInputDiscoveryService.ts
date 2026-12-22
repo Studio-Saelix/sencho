@@ -19,7 +19,7 @@
 import path from 'path';
 import fs from 'fs';
 import { createHash } from 'crypto';
-import { isHostAbsolutePath, isUrl, parseDeclaredInputs } from '../helpers/composeInputParse';
+import { decodeComposeText, isHostAbsolutePath, isUrl, parseDeclaredInputs } from '../helpers/composeInputParse';
 import { isPathWithinBase } from '../utils/validation';
 import { COMPOSE_OVERRIDE_FILENAMES } from '../utils/composeFilenames';
 import { isLfsPointer } from './GitSourceService';
@@ -35,6 +35,7 @@ import type {
     InputSensitivity,
     InventoryResult,
     ManifestBounds,
+    ParsedDeclaredInputs,
     RefusalInfo,
 } from '../types/gitProjectManifest';
 
@@ -575,6 +576,74 @@ export class ComposeInputDiscoveryService {
         return { plans: mergedPlans, entries };
     }
 
+    /** The text of a compose file, or null after recording a refusal when it is not UTF-8. */
+    private composeText(relPath: string, bytes: Buffer, refusals: RefusalInfo[]): string | null {
+        const text = decodeComposeText(bytes);
+        if (text === null) {
+            refusals.push(this.refusal(relPath, 'unsupported-encoding', `Compose file ${relPath} is not UTF-8 text; save it as UTF-8`, true));
+        }
+        return text;
+    }
+
+    /** Parse the declarations of a project's compose files, recording what the parser refuses. */
+    private parseProject(
+        rootDir: string,
+        ordered: Array<{ path: string; content: string }>,
+        projectRoot: string | null,
+        refusals: RefusalInfo[],
+    ): ParsedDeclaredInputs {
+        const parsed = parseDeclaredInputs(ordered, {
+            projectRoot,
+            read: (repoPath) => {
+                // Containment + size bound at the read boundary: include/extends
+                // targets can carry `..` segments, and every read stays inside
+                // the project and under the per-file limit.
+                if (hasGitMetaSegment(repoPath)) return null;
+                const abs = path.resolve(rootDir, repoPath);
+                if (!isPathWithinBase(abs, path.resolve(rootDir))) return null;
+                try {
+                    const st = fs.statSync(abs);
+                    if (!st.isFile() || st.size > MAX_REPO_READ_BYTES) return null;
+                    return this.composeText(repoPath, fs.readFileSync(abs), refusals);
+                } catch {
+                    return null;
+                }
+            },
+        });
+        for (const err of parsed.parseErrors) refusals.push(this.refusal(null, 'parse-error', err, true));
+        return parsed;
+    }
+
+    /**
+     * Check the compose files of a staged project in the layout Compose runs
+     * them from. Returns why it is refused, or null. A staged project can be
+     * applied long after it was fetched, so the shape checks run on it too.
+     */
+    async stagedProjectRefusal(rootDir: string, composeFiles: string[], contextDir: string | null): Promise<string | null> {
+        const refusals: RefusalInfo[] = [];
+        const ordered: Array<{ path: string; content: string }> = [];
+        const candidates = composeFiles.length === 1 && !contextDir
+            ? [...composeFiles, ...COMPOSE_OVERRIDE_FILENAMES]
+            : composeFiles;
+        const base = path.resolve(rootDir);
+        for (const file of candidates) {
+            const abs = path.resolve(base, file);
+            // Inline barrier at the read sink (CodeQL path-injection).
+            if (!abs.startsWith(base + path.sep)) return `Compose path ${file} is outside the project`;
+            // A missing file is reported by the Compose validation that follows.
+            if (!fs.existsSync(abs)) continue;
+            const content = this.composeText(file, await fs.promises.readFile(abs), refusals);
+            if (content !== null) ordered.push({ path: file, content });
+        }
+        const parsed = this.parseProject(rootDir, ordered, contextDir, refusals);
+        if (refusals.length > 0) return refusals[0].reason;
+        const isDependency = (input: { kind: InputDependencyKind }) => input.kind === 'include' || input.kind === 'extends';
+        const outside = parsed.inputs.some((i) => isDependency(i) && (i.sourcePath === null || i.baseDir === 'host' || isUrl(i.sourcePath)));
+        return outside || parsed.dynamic.some(isDependency)
+            ? 'An include or extends path is not a file of the repository'
+            : null;
+    }
+
     /**
      * Run full discovery against the clone. Returns the classified inventory
      * plus the copy plans (dockerignore matchers) the candidate builder needs;
@@ -599,7 +668,8 @@ export class ComposeInputDiscoveryService {
                 continue;
             }
             try {
-                ordered.push({ path: p, content: await fs.promises.readFile(path.join(cloneDir, p), 'utf8') });
+                const content = this.composeText(p, await fs.promises.readFile(path.join(cloneDir, p)), refusals);
+                if (content !== null) ordered.push({ path: p, content });
             } catch (e) {
                 refusals.push(this.refusal(p, 'unreadable', `Cannot read ${p}: ${(e as Error).message}`, true));
             }
@@ -626,32 +696,14 @@ export class ComposeInputDiscoveryService {
                 const result = await this.classifyPath(cloneDir, rel, bounds);
                 if (result.ok) {
                     implicitOverridePath = rel;
-                    ordered.push({ path: rel, content: await fs.promises.readFile(path.join(cloneDir, rel), 'utf8') });
+                    const content = this.composeText(rel, await fs.promises.readFile(path.join(cloneDir, rel)), refusals);
+                    if (content !== null) ordered.push({ path: rel, content });
                     break;
                 }
             }
         }
 
-        const parsed = parseDeclaredInputs(ordered, {
-            projectRoot,
-            read: (repoPath) => {
-                // Containment + size bound at the read boundary: include/extends
-                // targets can carry `..` segments, and an attacker-controlled
-                // repo must never make the parser read outside the clone or pull
-                // an unbounded file into memory.
-                if (hasGitMetaSegment(repoPath)) return null;
-                const abs = path.resolve(cloneDir, repoPath);
-                if (!isPathWithinBase(abs, path.resolve(cloneDir))) return null;
-                try {
-                    const st = fs.statSync(abs);
-                    if (!st.isFile() || st.size > MAX_REPO_READ_BYTES) return null;
-                    return fs.readFileSync(abs, 'utf8');
-                } catch {
-                    return null;
-                }
-            },
-        });
-        for (const err of parsed.parseErrors) refusals.push(this.refusal(null, 'parse-error', err, true));
+        const parsed = this.parseProject(cloneDir, ordered, projectRoot, refusals);
         dynamic.push(...parsed.dynamic);
 
         // Track running aggregate counts against the bounds (explicit compose
