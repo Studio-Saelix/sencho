@@ -7,6 +7,7 @@ import { ROLE_PERMISSIONS } from '../middleware/permissions';
 import type { UserRole } from '../services/DatabaseService';
 import { getErrorMessage } from '../utils/errors';
 import { rejectUpgrade as reject } from './reject';
+import { acceptUpgrade } from './accept';
 import { isConsoleSessionScope } from '../helpers/consoleSession';
 import { resolveUpgradeClientIp } from '../helpers/clientIp';
 
@@ -76,7 +77,7 @@ export function handleHostConsoleWs(
   const ipAddress = resolveUpgradeClientIp(req);
 
   const hostConsoleWss = new WebSocketServer({ noServer: true });
-  hostConsoleWss.handleUpgrade(req, socket, head, (ws) => {
+  acceptUpgrade(hostConsoleWss, req, socket, head, (ws) => {
     hostConsoleWss.close();
     let targetDirectory: string;
     try {

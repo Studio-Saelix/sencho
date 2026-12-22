@@ -11,6 +11,7 @@ import {
 import { sanitizeForLog } from '../utils/safeLog';
 import { isDebugEnabled } from '../utils/debug';
 import { rejectUpgrade as reject } from './reject';
+import { acceptUpgrade } from './accept';
 import { startWsHeartbeat } from '../utils/wsHeartbeat';
 
 /**
@@ -77,7 +78,7 @@ export async function handleMeshProxyTunnel(req: IncomingMessage, socket: Duplex
     }
 
     await new Promise<void>((resolve) => {
-        wss.handleUpgrade(req, socket as Parameters<typeof wss.handleUpgrade>[1], head, (ws) => {
+        acceptUpgrade(wss, req, socket, head, (ws) => {
             void attachSwitchboard(ws, peerNodeId).finally(resolve);
         });
     });

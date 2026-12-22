@@ -128,7 +128,7 @@ describe('hub record of refused Pilot attempts', () => {
   });
 
   describe('accepting a connection', () => {
-    const accepting = { handleUpgrade: (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done({ send: () => undefined, close: () => undefined }) };
+    const accepting = { handleUpgrade: (_req: unknown, _socket: unknown, _head: unknown, done: (ws: unknown) => void) => done({ on: () => undefined, send: () => undefined, close: () => undefined }) };
     const upgrade = () => {
       const db = DatabaseService.getInstance();
       const hash = crypto.randomBytes(32).toString('hex');
