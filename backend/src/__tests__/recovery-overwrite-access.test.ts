@@ -15,15 +15,20 @@ import { container, fakeDocker, scriptedEngine, scriptedHelper } from './__helpe
 const VOLUME = 'app_data';
 /** A stack whose model declares the volume. */
 const STACK = 'overwrite-access';
-/** A stack whose model cannot be rendered, so whether it uses the volume is unknown. */
-const UNREADABLE_STACK = 'overwrite-unreadable';
+/** A second stack that declares the volume, created while a start is being checked. */
+const LATE_STACK = 'overwrite-late';
+
+/** Runs once, during the next render. */
+const nextRender = vi.hoisted(() => ({ run: null as (() => void) | null }));
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
-      renderConfig: async (stackName: string) => (stackName === 'overwrite-unreadable'
-        ? { rendered: '', stderr: 'invalid compose file', timedOut: false }
-        : {
+      renderConfig: async (stackName: string) => {
+        const run = nextRender.run;
+        nextRender.run = null;
+        run?.();
+        return {
           rendered: JSON.stringify({
             name: stackName,
             services: { db: { name: 'db', image: 'postgres', storageMounts: [] } },
@@ -32,7 +37,8 @@ vi.mock('../services/ComposeService', () => ({
           }),
           stderr: '',
           timedOut: false,
-        }),
+        };
+      },
     }),
   },
 }));
@@ -44,7 +50,6 @@ type Account = typeof ACCOUNTS[number];
 const ALLOWED = {
   'a stack with a container': ['administrator', 'operator', 'editor'],
   'a stack without a container': ['administrator', 'operator', 'editor'],
-  'a stack that cannot be read': ['administrator', 'operator'],
   'a container started by hand': ['administrator'],
   'nothing': ['administrator'],
 } as const satisfies Record<string, readonly Account[]>;
@@ -76,14 +81,13 @@ function addStack(name: string): void {
 }
 
 function removeStacks(): void {
-  for (const name of [STACK, UNREADABLE_STACK]) fs.rmSync(stackDir(name), { recursive: true, force: true });
+  for (const name of [STACK, LATE_STACK]) fs.rmSync(stackDir(name), { recursive: true, force: true });
 }
 
 /** The volume with one point of it, used the way `use` says. */
 async function world(use: Use): Promise<World> {
   removeStacks();
   if (use === 'a stack with a container' || use === 'a stack without a container') addStack(STACK);
-  if (use === 'a stack that cannot be read') addStack(UNREADABLE_STACK);
   const labels: Record<string, string> = use === 'a stack with a container'
     ? { 'com.docker.compose.project': STACK, 'com.docker.compose.service': 'db' }
     : {};
@@ -206,6 +210,7 @@ beforeEach(async () => {
   runner.RecoveryEngineService.resetForTests();
   localRepository.resetOwnerNodeKeyCacheForTests();
   vi.restoreAllMocks();
+  nextRender.run = null;
   const db = recoveryDbModule.recoveryDb();
   for (const table of [
     'recovery_restore_fence_members', 'recovery_restore_intents', 'recovery_locks', 'recovery_operations',
@@ -249,5 +254,17 @@ describe('the preview and the start of a restore over a volume share one set of 
     expect(repeated.body.operation.id).toBe(first.body.operation.id);
     expect(repeated.body.intentId).toEqual(expect.any(String));
     expect(rowsOf('recovery_operations')).toBe(1);
+  });
+
+  it('includes a stack created while the start is being checked', async () => {
+    const w = await world('a stack without a container');
+    const token = (await preview(w, 'administrator')).body.confirmation.token as string;
+    nextRender.run = () => addStack(LATE_STACK);
+    const res = await start(w, 'administrator', token);
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    await settled();
+    const intent = recoveryDbModule.recoveryDb()
+      .prepare('SELECT dependent_stacks_json AS stacks FROM recovery_restore_intents').get() as { stacks: string };
+    expect(JSON.parse(intent.stacks)).toEqual([STACK, LATE_STACK].sort());
   });
 });

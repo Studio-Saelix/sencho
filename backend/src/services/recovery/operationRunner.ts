@@ -1508,7 +1508,6 @@ export class RecoveryEngineService {
   }): Promise<AdmissionResult> {
     this.requireReady();
     const repository = this.requireActiveRepository();
-    const deps = await this.overwriteDeps(input);
 
     // A replay is answered before the observation: by then the first attempt has
     // fenced the workloads and recorded an intent, and re-observing would refuse
@@ -1525,6 +1524,9 @@ export class RecoveryEngineService {
 
     // The preview and the start share one set of admission checks.
     await this.requireStorageAccessForIntent(input.pointId, input);
+    // Built after the check, whose render takes time: the stacks it lists are the
+    // ones this restore locks and checks again before the swap.
+    const deps = await this.overwriteDeps(input);
     const admitted = await prepareOverwriteAdmission(deps, {
       pointId: input.pointId,
       confirmationToken: input.confirmationToken,
