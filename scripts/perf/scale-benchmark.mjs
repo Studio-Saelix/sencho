@@ -445,20 +445,21 @@ export async function enrollRemoteNodes({ call, count, host, targetUrl, token })
 /**
  * Creates the admin account and, when `nodes` is above zero, issues a
  * full-admin API token (what a real remote node is given) and registers the
- * remote nodes. Returns the session cookie.
+ * remote nodes. Returns the session cookie. `request` makes the API calls, so
+ * tests can stand in for the backend.
  */
-async function setUp(nodes, remoteHost) {
+export async function setUp(nodes, remoteHost, request = api) {
   const password = randomBytes(18).toString('base64url')
-  const res = await api('POST', '/api/auth/setup', {
+  const res = await request('POST', '/api/auth/setup', {
     body: { username: 'bench', password, confirmPassword: password },
   })
   const cookie = res.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ')
   if (!cookie) throw new Error('Setup returned no session cookie')
   if (nodes === 0) return cookie
-  const token = await (await api('POST', '/api/api-tokens', {
+  const token = await (await request('POST', '/api/api-tokens', {
     cookie, body: { name: 'bench-fleet', scope: 'full-admin', expires_in: 30 },
   })).json()
-  const call = async (method, path, body) => (await api(method, path, { cookie, body })).json()
+  const call = async (method, path, body) => (await request(method, path, { cookie, body })).json()
   await enrollRemoteNodes({ call, count: nodes, host: remoteHost, targetUrl: `http://${remoteHost}:${PORT}`, token: token.token })
   return cookie
 }
