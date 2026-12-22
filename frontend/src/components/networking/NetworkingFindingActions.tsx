@@ -1,5 +1,4 @@
 import { Button } from '@/components/ui/button';
-import { rowLabelFor } from '@/lib/a11yLabels';
 import { FindingRowActions } from '@/components/ui/finding-row-actions';
 import type { DismissalMode } from '@/types/findingDismissal';
 import type { NetworkingFinding, NetworkingRecommendedAction } from '@/types/networking';
@@ -29,6 +28,17 @@ interface NetworkingFindingActionsProps {
 }
 
 /**
+ * What a row is about, for its buttons' accessible names. Backend titles are
+ * fixed text per rule, so the row's identity comes first. The last part of a
+ * live finding's id (a duplicated DNS name, a container) separates rows that
+ * share service, stack and network; a Doctor-only card's holds rule ids.
+ */
+function rowSubject(finding: NetworkingFinding): string {
+  const detail = finding.sources.includes('live') ? finding.id.split('|')[4] : undefined;
+  return [finding.service, finding.stack, finding.network, detail, finding.title].filter(Boolean).join(', ');
+}
+
+/**
  * The action cluster for one networking finding, shared by the Findings list
  * and the Overview "Operator attention" block: its resolving verb, then Dismiss,
  * then the rest in the trailing overflow menu. Exposure intent is set in a
@@ -42,6 +52,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
     else void onAction(verb.action);
   };
   const primary = verbs.primary;
+  const subject = rowSubject(finding);
 
   return (
     <FindingRowActions
@@ -49,7 +60,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
       dismissPolicy={finding.dismissPolicy}
       canDismiss={controls.canDismiss(finding)}
       pending={controls.isDismissing(finding)}
-      subject={finding.title}
+      subject={subject}
       onDismiss={(mode, days) => controls.onDismiss(finding, mode, days)}
     >
       {primary !== null && (primary.action.kind === 'set-exposure-intent' && finding.stack !== undefined ? (
@@ -58,7 +69,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
           service={primary.action.service}
           nodeId={nodeId}
           label={primary.label}
-          ariaLabel={rowLabelFor(primary.label, finding.title)}
+          ariaLabel={`${primary.label} for ${subject}`}
           finding={finding}
           onSaved={onResolved}
         />

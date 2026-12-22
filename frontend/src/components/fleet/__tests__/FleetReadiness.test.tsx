@@ -636,7 +636,7 @@ describe('FleetReadiness dismissals', () => {
 
     await screen.findByText('Stack is stopped');
     const row = findingRows().find(candidate => within(candidate).queryByText('Stack is stopped'))!;
-    fireEvent.click(within(row).getByRole('button', { name: 'Dismiss: Stack is stopped' }));
+    fireEvent.click(within(row).getByRole('button', { name: 'Dismiss: api, Edge, Workloads, Stack is stopped' }));
 
     await waitFor(() => expect(screen.queryByText('Stack is stopped')).toBeNull());
     const post = vi.mocked(apiFetch).mock.calls.find(([url]) => url === '/fleet/dismissals/readiness')!;
@@ -656,7 +656,7 @@ describe('FleetReadiness dismissals', () => {
     renderReadiness();
 
     await screen.findByText('Stack is stopped');
-    fireEvent.click(within(findingRows().find(candidate => within(candidate).queryByText('Stack is stopped'))!).getByRole('button', { name: 'Dismiss: Stack is stopped' }));
+    fireEvent.click(within(findingRows().find(candidate => within(candidate).queryByText('Stack is stopped'))!).getByRole('button', { name: 'Dismiss: api, Edge, Workloads, Stack is stopped' }));
     await waitFor(() => expect(screen.queryByText('Stack is stopped')).toBeNull());
 
     const undo = (success.mock.calls[0][1] as { action: { onClick: () => void } }).action.onClick;
@@ -714,7 +714,7 @@ describe('FleetReadiness dismissals', () => {
     expect(screen.queryByRole('menuitem', { name: 'Dismiss until it changes' })).toBeNull();
     await user.keyboard('{Escape}');
 
-    await user.click(screen.getByRole('button', { name: 'Dismiss: Node did not answer in time' }));
+    await user.click(screen.getByRole('button', { name: 'Dismiss: Edge, Connectivity, Node did not answer in time' }));
     const post = vi.mocked(apiFetch).mock.calls.find(([url]) => url === '/fleet/dismissals/readiness')!;
     expect(JSON.parse(post[1]!.body as string)).toEqual({ findingId: SLOW.id, fingerprint: 'fp', count: 1, mode: 'days', days: 7 });
   });
@@ -735,7 +735,7 @@ describe('FleetReadiness dismissals', () => {
     renderReadiness();
 
     await screen.findByText('Stack is stopped');
-    fireEvent.click(within(findingRows().find(candidate => within(candidate).queryByText('Stack is stopped'))!).getByRole('button', { name: 'Dismiss: Stack is stopped' }));
+    fireEvent.click(within(findingRows().find(candidate => within(candidate).queryByText('Stack is stopped'))!).getByRole('button', { name: 'Dismiss: api, Edge, Workloads, Stack is stopped' }));
 
     await waitFor(() => expect(info).toHaveBeenCalledWith('That finding is already resolved.'));
     await waitFor(() => expect(vi.mocked(apiFetch).mock.calls.filter(([url]) => url === '/fleet/readiness').length).toBeGreaterThan(1));
@@ -747,7 +747,7 @@ describe('FleetReadiness dismissals', () => {
     renderReadiness();
 
     await screen.findByText('Stack is stopped');
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss: Stack is stopped' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss: api, Edge, Workloads, Stack is stopped' }));
 
     await waitFor(() => expect(info).toHaveBeenCalledWith('That finding just changed, so it was not dismissed.'));
     expect(screen.getByText('Stack is stopped')).toBeInTheDocument();
@@ -760,7 +760,7 @@ describe('FleetReadiness dismissals', () => {
     renderReadiness();
 
     await screen.findByText('Stack is stopped');
-    fireEvent.click(within(findingRows().find(candidate => within(candidate).queryByText('Stack is stopped'))!).getByRole('button', { name: 'Dismiss: Stack is stopped' }));
+    fireEvent.click(within(findingRows().find(candidate => within(candidate).queryByText('Stack is stopped'))!).getByRole('button', { name: 'Dismiss: api, Edge, Workloads, Stack is stopped' }));
 
     await waitFor(() => expect(error).toHaveBeenCalledWith('Permission denied.'));
     expect(screen.getByText('Stack is stopped')).toBeInTheDocument();
@@ -801,7 +801,7 @@ describe('FleetReadiness dismissals', () => {
     renderReadiness();
 
     await screen.findByText('Stack is stopped');
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss: Stack is stopped' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss: api, Edge, Workloads, Stack is stopped' }));
 
     await waitFor(() => expect(info).toHaveBeenCalledWith('Dismissed. Refreshing the list.'));
     expect(error).not.toHaveBeenCalled();
@@ -809,6 +809,42 @@ describe('FleetReadiness dismissals', () => {
   });
 });
 
+
+describe('FleetReadiness finding names', () => {
+  beforeEach(() => {
+    vi.mocked(apiFetch).mockReset();
+  });
+
+  const stopped = (nodeId: number, stack: string) => finding({
+    id: `workloads:${nodeId}:${stack}:workloads_exited`,
+    domain: 'workloads',
+    code: 'workloads_exited',
+    nodeId,
+    stack,
+    target: { surface: 'stack', nodeId, stackName: stack },
+  });
+  const failed = (domain: ReadinessDomainKey) => finding({ id: `${domain}:2:domain_error`, domain, code: 'domain_error' });
+
+  it.each([
+    ['stack', [stopped(2, 'api'), stopped(2, 'web')], ['api, Edge, Workloads', 'web, Edge, Workloads']],
+    ['node', [stopped(2, 'api'), stopped(3, 'api')], ['api, Edge, Workloads', 'api, Nas, Workloads']],
+    ['domain', [failed('updates'), failed('security')], ['Edge, Updates', 'Edge, Security']],
+  ])('names every button apart for two rows of one code that differ by %s', async (_part, findings, identities) => {
+    mockResponse(response({ findings, nodes: [node({ id: 2, name: 'Edge' }), node({ id: 3, name: 'Nas' })] }));
+    renderReadiness();
+    await screen.findByRole('region', { name: 'Readiness findings' });
+
+    const rows = findingRows().map(row => within(row).getAllByRole('button').map(b => b.getAttribute('aria-label') ?? ''));
+    expect(rows).toHaveLength(2);
+    rows.forEach((names, index) => {
+      // The row's verb or destination, Dismiss, and the dismiss-only phone menu.
+      const named = names.filter(name => name !== 'More ways to dismiss');
+      expect(named).toHaveLength(3);
+      for (const name of named) expect(name).toContain(identities[index]);
+      expect(named.filter(name => name.startsWith(`Dismiss options for ${identities[index]}, `))).toHaveLength(1);
+    });
+  });
+});
 
 describe('FleetReadiness resolving verbs', () => {
   const verbFinding = (over: Partial<ReadinessFinding> & { id: string; code: ReadinessReasonCode }) => finding({

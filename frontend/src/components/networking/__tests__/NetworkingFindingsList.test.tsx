@@ -80,26 +80,47 @@ describe('NetworkingFindingsList', () => {
     expect(screen.queryByRole('button', { name: /^Set exposure intent/ })).not.toBeInTheDocument();
   });
 
-  it('gives two rows with the same verb and the same dismiss menu different accessible names', () => {
-    const rows = [
-      { ...exposureFinding(), id: 'exposure-web', title: 'Unclassified exposure in web', stack: 'web' },
-      { ...exposureFinding(), id: 'exposure-db', title: 'Unclassified exposure in db', stack: 'db' },
-    ];
+  // The backend's titles are fixed text per rule, so two rows of one rule share theirs.
+  it.each([
+    ['stack', { stack: 'shop', service: 'web' }, { stack: 'blog', service: 'web' }, ['web, shop', 'web, blog']],
+    ['service', { stack: 'shop', service: 'web' }, { stack: 'shop', service: 'api' }, ['web, shop', 'api, shop']],
+  ])('names both buttons apart for two rows of one rule that differ by %s', (_part, first, second, identities) => {
+    const title = 'Publishing without exposure intent';
+    const rows = [first, second].map((identity, index) => ({ ...exposureFinding(), ...identity, id: `row-${index}`, title }));
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls({ isAdmin: true })} />);
-    // The attribute strings, not the computed names, so a stray space or dangling "for" would fail here.
-    const labels = (prefix: string): (string | null)[] =>
-      screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith(prefix));
-    for (const prefix of ['Set exposure intent', 'Dismiss options']) {
-      const names = labels(prefix);
-      expect(names.length, prefix).toBe(2);
-      expect(new Set(names).size, prefix).toBe(2);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label'));
+    for (const action of ['Set exposure intent', 'Dismiss options']) {
+      expect(names.filter(name => name?.startsWith(action))).toEqual(identities.map(identity => `${action} for ${identity}, ${title}`));
     }
-    expect(labels('Set exposure intent')).toEqual([
-      'Set exposure intent for Unclassified exposure in web',
-      'Set exposure intent for Unclassified exposure in db',
+  });
+
+  it('tells two duplicated names on one network apart by the name in the finding id', () => {
+    const rows = ['db', 'redis'].map(name => finding({
+      id: `service-name-collision|||backend|${name}`,
+      kind: 'service-name-collision',
+      title: 'Duplicate service name on shared network',
+      network: 'backend',
+      recommendedActions: [],
+    }));
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls()} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith('Dismiss options'));
+    expect(names).toEqual([
+      'Dismiss options for backend, db, Duplicate service name on shared network',
+      'Dismiss options for backend, redis, Duplicate service name on shared network',
     ]);
-    // The shorter label never ends in a dangling "for" or a space.
-    for (const label of labels('Set exposure intent')) expect(label).not.toMatch(/\sfor$|\s$/);
+  });
+
+  it('keeps the whole identity in a long name, so rows that differ late stay apart', () => {
+    const rows = ['one', 'two'].map(suffix => finding({
+      id: suffix,
+      title: 'Undeclared network attachment',
+      service: 'document-management-webserver',
+      stack: `document-management-system-production-${suffix}`,
+      recommendedActions: [],
+    }));
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls()} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith('Dismiss options'));
+    expect(new Set(names).size).toBe(2);
   });
 
   it('names the dismiss-only phone menu per row when a row has no secondary verbs', () => {
