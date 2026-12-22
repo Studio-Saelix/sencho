@@ -8772,11 +8772,14 @@ paths:
         the repository and never rewrites an older one. A check that finds damage ends the
         operation `failed` with `integrity_mismatch`. The source volume need not exist any more.
         When no stack is found using the storage now, this needs global `system:settings` if
-        no existing stack is on record for it or the full set of stacks cannot be known (a
-        Compose model does not render, or, for a directory, a container no stack owns binds it
-        or Sencho cannot place it); node-scoped `stack:edit` does not satisfy it. Otherwise it
-        needs `stack:edit` on every stack that uses the storage or is still on record for it,
-        or across the node when the full set of stacks cannot be known.
+        no existing stack is on record for it or reaches it through a named volume that mounts
+        a directory, or if the full set of stacks cannot be known (a Compose model does not
+        render, or, for a directory, a container no stack owns binds it or reaches it through
+        such a volume, Sencho cannot place it, or a container or a stack uses a named volume
+        that Sencho cannot compare with it); node-scoped `stack:edit` does not satisfy it.
+        Otherwise it needs `stack:edit` on every stack that uses the storage, reaches it
+        through such a volume or is still on record for it, or across the node when the full
+        set of stacks cannot be known.
         Requires a signed-in person session; a Full Admin API token is refused with `403 SESSION_REQUIRED`.
       parameters:
         - name: pointId
@@ -8853,11 +8856,14 @@ paths:
         `xattrWarnings` count, and the volume is kept. A point in a replaced repository
         answers `503 repository_unavailable` with reason `repository_replaced`.
         When no stack is found using the storage now, this needs global `system:settings` if
-        no existing stack is on record for it or the full set of stacks cannot be known (a
-        Compose model does not render, or, for a directory, a container no stack owns binds it
-        or Sencho cannot place it); node-scoped `stack:edit` does not satisfy it. Otherwise it
-        needs `stack:edit` on every stack that uses the storage or is still on record for it,
-        or across the node when the full set of stacks cannot be known.
+        no existing stack is on record for it or reaches it through a named volume that mounts
+        a directory, or if the full set of stacks cannot be known (a Compose model does not
+        render, or, for a directory, a container no stack owns binds it or reaches it through
+        such a volume, Sencho cannot place it, or a container or a stack uses a named volume
+        that Sencho cannot compare with it); node-scoped `stack:edit` does not satisfy it.
+        Otherwise it needs `stack:edit` on every stack that uses the storage, reaches it
+        through such a volume or is still on record for it, or across the node when the full
+        set of stacks cannot be known.
         Requires a signed-in person session; a Full Admin API token is refused with `403 SESSION_REQUIRED`.
       parameters:
         - name: pointId

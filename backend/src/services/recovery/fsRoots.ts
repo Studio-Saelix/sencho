@@ -905,6 +905,12 @@ export type FsDependentResolution = DependentResolution & {
   unownedContainer: boolean;
   /** Docker did not list the volumes, so any of them could reach the root. */
   volumesUnlisted: boolean;
+  /**
+   * Stacks that declare a named volume that cannot be compared with the root.
+   * They are no dependents, so none is recorded for the storage; an overwrite
+   * closes them with the dependents, because a deploy could reach the root.
+   */
+  uncomparedStacks: string[];
 };
 
 /** Each stack's candidates by name; null when reading them failed. */
@@ -1033,6 +1039,7 @@ export async function resolveFsRootDependents(input: {
     environment: input.environment,
   });
   let unread: string | null = null;
+  const uncomparedStacks = new Set<string>();
   for (const stackName of stacks) {
     const listed = listings.get(stackName);
     // Nothing cached, a failed read, or a model that would not render: the
@@ -1060,8 +1067,10 @@ export async function resolveFsRootDependents(input: {
       for (const binds of [new Map([[mount.name, mount.bindDevice]]), ...existing]) {
         const mounts = [{ Type: 'volume', Name: mount.name, RW: !mount.readOnly }];
         const match = await matchContainerToRoot({ Mounts: mounts }, input.root, ownMounts, binds);
-        if (match.unknownVolume) unownedContainer = true;
-        else if (match.unproven) record(stackName, null, found);
+        if (match.unknownVolume) {
+          unownedContainer = true;
+          uncomparedStacks.add(stackName);
+        } else if (match.unproven) record(stackName, null, found);
       }
     }
   }
@@ -1073,6 +1082,7 @@ export async function resolveFsRootDependents(input: {
     observers: observers.sort(),
     unownedContainer,
     volumesUnlisted,
+    uncomparedStacks: [...uncomparedStacks],
   };
   return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }

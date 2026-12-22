@@ -32,6 +32,7 @@ import {
   probeGenerationToken,
   probeVolumeReport,
   resolveVolumeDependents,
+  type DependentResolution,
 } from './volumeSources';
 import { runSwapStep, swapIncomingDir, swapWorkDir, type SwapRunResult, type SwapStatus } from './volumeSwap';
 import {
@@ -49,6 +50,7 @@ import {
   readOwnMounts,
   readVolumeBindSources,
   resolveFsRootDependents,
+  type FsDependentResolution,
   type FsRootLocation,
   type VolumeBindSources,
   type FsTargetPaths,
@@ -721,6 +723,8 @@ async function observeFsTarget(
     stacks.add(dependent.stackName);
   }
   for (const container of containers) if (container.stack) stacks.add(container.stack);
+  // A deploy of one of these could reach the directory, so it is closed too.
+  for (const stackName of resolution?.uncomparedStacks ?? []) stacks.add(stackName);
   const unknownSet = location === null
     || declared.unrenderable !== null
     || resolution?.kind === 'unrenderable'
@@ -1998,7 +2002,7 @@ async function recheckDependents(
   const volumeName = state.intent.targetVolume ?? '';
   const target = targetOfIntent(state.intent);
   const source = target.kind === 'named_volume' ? await inspectVolumeSource(deps.docker, volumeName) : null;
-  const resolution = target.kind === 'named_volume'
+  const resolution: DependentResolution & Partial<FsDependentResolution> = target.kind === 'named_volume'
     ? await resolveVolumeDependents({
       nodeId: deps.nodeId,
       ownerNodeKey: deps.ownerNodeKey,
@@ -2017,7 +2021,7 @@ async function recheckDependents(
       docker: deps.docker,
       environment: await readFsRootEnvironment(deps.nodeId, deps.docker),
     });
-  if ('volumesUnlisted' in resolution && resolution.volumesUnlisted) return 'unknown';
+  if (resolution.volumesUnlisted) return 'unknown';
   if (resolution.kind === 'unrenderable') return 'changed';
   // An unowned container the admission accepted is already a fence member: the
   // set comparison below is what proves it is still the same one. A container
@@ -2037,8 +2041,8 @@ async function recheckDependents(
   for (const member of state.members) {
     if (member.stackName !== null) recordedStacks.add(member.stackName);
   }
-  for (const dependent of resolution.dependents) {
-    if (!recordedStacks.has(dependent.stackName)) return 'changed';
+  for (const stackName of [...resolution.dependents.map((dependent) => dependent.stackName), ...resolution.uncomparedStacks ?? []]) {
+    if (!recordedStacks.has(stackName)) return 'changed';
   }
   try {
     const live = target.kind === 'named_volume'

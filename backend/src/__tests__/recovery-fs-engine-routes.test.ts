@@ -930,6 +930,26 @@ describe('overwriting a host directory', () => {
     expect(await access(path.join(shared, 'elsewhere'))).toBe('inaccessible');
   });
 
+  it('closes a stack that declares a volume Sencho cannot compare to a deploy while the directory is held', async () => {
+    const { pointId, data } = await capturedPoint();
+    stackDir('media');
+    models.volumeDeviceByStack.media = `${data}/../${path.basename(data)}`;
+    const before = await preview(pointId);
+    expect(before.body.target.eligible).toBe(true);
+    expect(before.body.dependents.stacks).toEqual(['media', 'web']);
+    const admitted = await request(app).post(`/api/recovery/points/${pointId}/overwrite`).set('Cookie', adminCookie)
+      .send({ idempotencyKey: randomUUID(), confirmationToken: before.body.confirmation.token, confirmHostPath: data });
+    expect(admitted.status).toBe(202);
+    await service().whenIdleForTests();
+    const { id } = recoveryDbModule.recoveryDb().prepare('SELECT id FROM recovery_restore_intents').get() as { id: string };
+    const { RestoreFenceStore } = await import('../services/recovery/restoreFence');
+    RestoreFenceStore.getInstance().setFenceState(id, 'held');
+    const { StackOpLockService } = await import('../services/StackOpLockService');
+    expect(StackOpLockService.getInstance().tryAcquire(nodeId, 'media', 'deploy', 'admin').acquired).toBe(false);
+    // The stack does not use the directory as far as Sencho knows, so the storage keeps no record of it.
+    expect(recoveryDbModule.recoveryDb().prepare('SELECT DISTINCT stack_name AS name FROM recovery_storage_dependents').all()).toEqual([{ name: 'web' }]);
+  });
+
   /**
    * Admit an overwrite whose point restores into its staging volume, run
    * `onProven` at the first volume listing after that, and return how it ended.
@@ -968,6 +988,15 @@ describe('overwriting a host directory', () => {
     // Only this answer fails: the containers of the directory are read with a list that worked.
     expect(await endAfterProven(pointId, data, () => { throw new Error('forbidden'); }))
       .toEqual({ reached: 1, operation: { state: 'failed', errorClass: 'identity_unknown' }, phase: 'rolled_back', held: false });
+  });
+
+  it('ends an admitted overwrite when a stack starts declaring a volume Sencho cannot compare', async () => {
+    const { pointId, data } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    stackDir('media');
+    // The volumes are listed before the stacks are read, so this check already sees it.
+    expect(await endAfterProven(pointId, data, () => { models.volumeDeviceByStack.media = 'relative/data'; }))
+      .toEqual({ reached: 1, operation: { state: 'failed', errorClass: 'dependents_changed' }, phase: 'rolled_back', held: false });
   });
 
   it('refuses as unknown, not as undeclared, when the only declaration of the directory cannot be placed', async () => {
