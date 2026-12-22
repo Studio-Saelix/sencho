@@ -9,8 +9,7 @@ import { detectSopsContent, isComposePrimaryPath } from './detect';
 import { SopsIdentityStore } from './identityStore';
 import { GitOpsStore } from '../store';
 import { createHash } from 'crypto';
-import { promises as fsPromises } from 'fs';
-import path from 'path';
+import { RepoTree } from '../../../helpers/repoTree';
 
 export function parseSecretCapabilityFromJson(raw: string | null): SecretCapability | null {
   if (raw === null) return null;
@@ -169,6 +168,7 @@ export async function classifyInventoryEncryption(
 ): Promise<{ inputs: ComposeInputEntry[]; composeRefusals: Array<{ reason: string }> }> {
   const composeRefusals: Array<{ reason: string }> = [];
   const classified: ComposeInputEntry[] = [];
+  const tree = new RepoTree(cloneDir);
 
   for (const input of inputs) {
     const base = {
@@ -186,10 +186,14 @@ export async function classifyInventoryEncryption(
       classified.push(base);
       continue;
     }
-    const abs = path.join(cloneDir, input.sourcePath.replace(/\\/g, '/'));
+    const found = tree.lookup(input.sourcePath.replace(/\\/g, '/'), { followLast: false });
+    if (found.kind !== 'found') {
+      classified.push(base);
+      continue;
+    }
     let content: string;
     try {
-      content = await fsPromises.readFile(abs, 'utf8');
+      content = (await tree.read(found)).toString('utf8');
     } catch {
       classified.push(base);
       continue;

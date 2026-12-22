@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -181,26 +182,10 @@ services:
         expect(result.refusals.some((r) => r.kind === 'unsafe-symlink')).toBe(true);
     });
 
-    it('refuses special files as special-file', async () => {
+    // FIFOs cannot be created on Windows.
+    it.runIf(process.platform !== 'win32')('refuses special files as special-file', async () => {
         const clone = makeClone({ 'compose.yaml': 'services:\n  web:\n    image: nginx\n    env_file: fifo.env\n' });
-        // FIFOs cannot be created on Windows; mock the lstat result instead.
-        fs.writeFileSync(path.join(clone, 'fifo.env'), 'X=1\n');
-        const originalLstat = fs.promises.lstat.bind(fs.promises);
-        vi.spyOn(fs.promises, 'lstat').mockImplementation(async (p) => {
-            if (String(p).endsWith('fifo.env')) {
-                return {
-                    isSymbolicLink: () => false,
-                    isDirectory: () => false,
-                    isFile: () => true,
-                    isCharacterDevice: () => true,
-                    isBlockDevice: () => false,
-                    isSocket: () => false,
-                    isFIFO: () => false,
-                    size: 4,
-                } as unknown as fs.Stats;
-            }
-            return originalLstat(p);
-        });
+        execFileSync('mkfifo', [path.join(clone, 'fifo.env')]);
         const result = await discovery().discoverFromClone({ cloneDir: clone, composePaths: ['compose.yaml'], contextDir: null, bounds: BOUNDS });
         expect(result.refusals.some((r) => r.kind === 'special-file')).toBe(true);
     });
@@ -433,6 +418,19 @@ configs:
 });
 
 describe('walkAndCopy', () => {
+    it.runIf(process.platform !== 'win32')('keeps the committed file mode', async () => {
+        const clone = makeClone({ 'web/run.sh': '#!/bin/sh\n', 'web/plain.txt': 'x\n' });
+        fs.chmodSync(path.join(clone, 'web/run.sh'), 0o755);
+        fs.chmodSync(path.join(clone, 'web/plain.txt'), 0o644);
+        const dest = makeClone({});
+        await discovery().walkAndCopy(clone, dest, [
+            { srcRel: 'web/run.sh', destRel: 'web/run.sh' },
+            { srcRel: 'web/plain.txt', destRel: 'web/plain.txt' },
+        ], [], BOUNDS);
+        expect(fs.statSync(path.join(dest, 'web/run.sh')).mode & 0o777).toBe(0o755);
+        expect(fs.statSync(path.join(dest, 'web/plain.txt')).mode & 0o777).toBe(0o644);
+    });
+
     it('copies managed files preserving the nested layout, skipping .git', async () => {
         const clone = makeClone({
             'compose.yaml': 'services: {}\n',

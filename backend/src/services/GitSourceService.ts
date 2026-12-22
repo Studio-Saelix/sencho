@@ -93,6 +93,7 @@ import { cleanupUnclaimedManagedRoot, removeOperationOwnedPaths } from './gitops
 import { managedAreaBase } from './gitops/managedPaths';
 import { getRegistryDeliveryContext, getRegistryDeliveryLockContext } from '../helpers/registryDeliveryContext';
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
+import { RepoTree } from '../helpers/repoTree';
 import { runDockerCompose as spawnDockerCompose } from '../helpers/dockerComposeRunner';
 import { prepareComposeAdmission, type FsWorkLeaseLike } from '../helpers/composeArgvFence';
 import {
@@ -764,57 +765,46 @@ export function isLfsPointer(content: string): boolean {
  */
 async function hasSubmodules(dir: string): Promise<boolean> {
     try {
-        const stat = await fsPromises.stat(path.join(dir, '.gitmodules'));
-        return stat.isFile() && stat.size > 0;
+        const found = new RepoTree(dir).lookup('.gitmodules', { followLast: true });
+        return found.kind === 'found' && found.stat.isFile() && found.stat.size > 0;
     } catch {
         return false;
     }
 }
 
 async function readRepoFile(rootDir: string, relPath: string, label: string): Promise<string> {
-    const root = path.resolve(rootDir);
     const safeRel = relPath.split('/').map(s => path.basename(s)).join('/');
-    const abs = path.resolve(root, safeRel);
-    if (!isPathWithinBase(abs, root)) {
-        throw new GitSourceError('FILE_NOT_FOUND', `${label} resolves outside the repository.`);
+    const tree = new RepoTree(rootDir);
+    if (!tree.contains(safeRel)) {
+        throw new GitSourceError('FILE_NOT_FOUND', `${label} ${relPath} resolves outside the repository.`);
     }
-
-    let stat;
-    try {
-        stat = await fsPromises.lstat(abs);
-    } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+    const found = tree.lookup(safeRel, { followLast: false });
+    switch (found.kind) {
+        case 'missing':
             throw new GitSourceError('FILE_NOT_FOUND', `File not found in repository: ${relPath}`);
-        }
-        throw new GitSourceError('GIT_ERROR', scrubCredentials((e as Error).message));
+        case 'link':
+            throw new GitSourceError('FILE_NOT_FOUND', `${label} cannot be a symbolic link.`);
+        case 'outside':
+            throw new GitSourceError('FILE_NOT_FOUND', `${label} ${relPath} goes through a symbolic link that leaves the repository.`);
+        case 'git-meta':
+            throw new GitSourceError('FILE_NOT_FOUND', `${label} ${relPath} cannot target the .git metadata directory.`);
+        case 'unreadable':
+            throw new GitSourceError('GIT_ERROR', `${label} ${relPath} could not be read.`);
     }
-    if (stat.isSymbolicLink()) {
-        throw new GitSourceError('FILE_NOT_FOUND', `${label} cannot be a symbolic link.`);
+    if (!found.stat.isFile()) {
+        throw new GitSourceError('GIT_ERROR', `${label} ${relPath} is not a regular file.`);
     }
     // Bound the in-memory read. The clone byte cap only limits the total
     // on-disk workspace, not any single file within it, so reject an
     // oversized compose/env file before reading it into a string.
-    if (stat.size > MAX_REPO_FILE_BYTES) {
-        throw new GitSourceError('GIT_ERROR', `${label} is too large (${formatBytes(stat.size)}); the maximum is ${formatBytes(MAX_REPO_FILE_BYTES)}.`);
+    if (found.stat.size > MAX_REPO_FILE_BYTES) {
+        throw new GitSourceError('GIT_ERROR', `${label} is too large (${formatBytes(found.stat.size)}); the maximum is ${formatBytes(MAX_REPO_FILE_BYTES)}.`);
     }
-
-    let real;
     try {
-        real = await fsPromises.realpath(abs);
+        return (await tree.read(found)).toString('utf-8');
     } catch (e) {
-        throw new GitSourceError('GIT_ERROR', scrubCredentials((e as Error).message));
-    }
-    if (!isPathWithinBase(real, root)) {
-        throw new GitSourceError('FILE_NOT_FOUND', `${label} resolves outside the repository.`);
-    }
-
-    try {
-        return await fsPromises.readFile(real, 'utf-8');
-    } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-            throw new GitSourceError('FILE_NOT_FOUND', `File not found in repository: ${relPath}`);
-        }
-        throw new GitSourceError('GIT_ERROR', scrubCredentials((e as Error).message));
+        console.error(`[GitSource] Could not read ${sanitizeForLog(relPath)} from the clone:`, sanitizeForLog((e as Error).message));
+        throw new GitSourceError('GIT_ERROR', `${label} ${relPath} could not be read.`);
     }
 }
 
