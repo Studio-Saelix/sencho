@@ -35,6 +35,11 @@ beforeEach(() => {
 });
 
 describe('ImageSourceMenu', () => {
+  it('names the trigger with its card when it has one, keeping the tooltip text', () => {
+    render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1.2" subject="web" />);
+    expect(screen.getByRole('button', { name: 'Image source links: web' })).toBeInTheDocument();
+  });
+
   it('renders nothing when the image ref is absent', () => {
     const { container } = render(<ImageSourceMenu imageRef={null} />);
     expect(container).toBeEmptyDOMElement();

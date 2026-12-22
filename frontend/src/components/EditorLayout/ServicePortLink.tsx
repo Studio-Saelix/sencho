@@ -11,19 +11,20 @@ import {
 import type { Node } from '@/context/NodeContext';
 import { cn } from '@/lib/utils';
 import { hitTarget } from '@/lib/hit-target';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 const OTHER_FILE = 'This service is not in the open compose file.';
 const LIST_UNAVAILABLE = 'Service URL unavailable';
 const REFRESH_FAILED = 'Could not refresh';
 const EDIT_SERVICE_URL = 'Edit service URL';
 
-function PortPencil({ label, disabled, onClick }: { label: string; disabled?: boolean; onClick?: () => void }) {
+function PortPencil({ label, cardName, disabled, onClick }: { label: string; cardName?: string; disabled?: boolean; onClick?: () => void }) {
   const button = (
     <button
       type="button"
       disabled={disabled}
       title={disabled ? label : undefined}
-      aria-label={label}
+      aria-label={cardActionLabel(label, cardName)}
       onClick={onClick}
       className={cn(
         'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-stat-subtitle max-md:h-11 max-md:w-11',
@@ -51,6 +52,8 @@ interface ServicePortLinkProps {
   publicPort: number;
   privatePort?: number;
   serviceName?: string;
+  /** The card the icon buttons act on, for their accessible names. */
+  cardName?: string;
   entry: ServiceUrlEntry | null;
   node: Node | null;
   canEdit: boolean;
@@ -67,6 +70,7 @@ export function ServicePortLink({
   publicPort,
   privatePort,
   serviceName,
+  cardName,
   entry,
   node,
   canEdit,
@@ -102,11 +106,11 @@ export function ServicePortLink({
   // An unavailable list has no edit authority. The disabled pencil says so
   // unless a lock message already labels it.
   const edit = canEdit && serviceName && onEdit && urlsReady && !unavailable ? (
-    <PortPencil label={EDIT_SERVICE_URL} onClick={() => onEdit(serviceName)} />
+    <PortPencil label={EDIT_SERVICE_URL} cardName={cardName} onClick={() => onEdit(serviceName)} />
   ) : canEdit && serviceName && (urlsReady || listUnavailable) && unavailable ? (
-    <PortPencil label={unavailable} disabled />
+    <PortPencil label={unavailable} cardName={cardName} disabled />
   ) : canEdit && serviceName && listUnavailable ? (
-    <PortPencil label={LIST_UNAVAILABLE} disabled />
+    <PortPencil label={LIST_UNAVAILABLE} cardName={cardName} disabled />
   ) : null;
   const retry = (listUnavailable || entry?.refreshFailed) && onRetry ? (
     <button type="button" onClick={onRetry} className="text-brand hover:underline max-md:min-h-11">
@@ -154,7 +158,7 @@ export function ServicePortLink({
           <TooltipTrigger asChild>
             <button
               type="button"
-              aria-label={copied ? 'Copied' : 'Copy service URL'}
+              aria-label={copied ? 'Copied' : cardActionLabel('Copy service URL', cardName)}
               onClick={() => {
                 void copyToClipboard(click.href).then(() => setCopied(true)).catch(() => { /* clipboard unavailable */ });
               }}

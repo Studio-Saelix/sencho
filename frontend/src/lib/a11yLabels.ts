@@ -28,6 +28,43 @@ export function rowLabelFor(action: string, identity?: string | null): string {
   return name ? `${action} for ${name}` : action;
 }
 
+/**
+ * "View logs: web" for a button that repeats on every card, or the bare action
+ * without a card name. Never shortened: replica names differ at the end.
+ */
+export function cardActionLabel(action: string, card?: string | null): string {
+  const name = (card ?? '').trim();
+  return name ? `${action.replace(/\.$/, '')}: ${name}` : action;
+}
+
+/**
+ * Numbers the names that would still repeat, "x (1 of 2)", for rows the shown
+ * data cannot tell apart. Pass every row, not one page, so a name stays put.
+ */
+export function numberRepeats(names: readonly string[]): string[] {
+  const totals = new Map<string, number>();
+  for (const name of names) totals.set(name, (totals.get(name) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  return names.map((name) => {
+    const total = totals.get(name) ?? 1;
+    if (total === 1) return name;
+    const position = (seen.get(name) ?? 0) + 1;
+    seen.set(name, position);
+    return `${name} (${position} of ${total})`;
+  });
+}
+
+/** The CVE with the package and image pattern it is scoped to; together they are unique. */
+export function suppressionScopeName(
+  cveId: string,
+  pkgName?: string | null,
+  imagePattern?: string | null,
+): string {
+  const pkg = (pkgName ?? '').trim();
+  const pattern = (imagePattern ?? '').trim();
+  return [cveId, pkg && `in ${pkg}`, pattern && `on ${pattern}`].filter(Boolean).join(' ');
+}
+
 /** The container name, or the short id the visible cell falls back to. */
 export function containerDisplayName(name: string | null | undefined, id: string): string {
   return (name ?? '').trim() || id.slice(0, 12);

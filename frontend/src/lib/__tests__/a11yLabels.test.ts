@@ -3,10 +3,12 @@ import {
   ackScopeName,
   containerDetailsLabel,
   containerDisplayName,
+  numberRepeats,
   roleAssignmentRemoveLabel,
   rowLabel,
   rowLabelFor,
   snapshotDisplayName,
+  suppressionScopeName,
   truncateForLabel,
 } from '../a11yLabels';
 
@@ -72,6 +74,18 @@ describe('repeated-row accessible names', () => {
     expect(containerDetailsLabel('web-1', 'abcdef0123456789', '')).toBe('Details for web-1');
     expect(containerDetailsLabel('web-1', 'abcdef0123456789', undefined)).toBe('Details for web-1');
     expect(containerDetailsLabel('', 'abcdef0123456789', 'node-2')).toBe('Details for abcdef012345 on node-2');
+  });
+
+  it('numbers only the names that still repeat', () => {
+    expect(numberRepeats(['a', 'b', 'a', 'c', 'a'])).toEqual(['a (1 of 3)', 'b', 'a (2 of 3)', 'c', 'a (3 of 3)']);
+    expect(numberRepeats([])).toEqual([]);
+  });
+
+  it('names a suppression with every part of its scope', () => {
+    expect(suppressionScopeName('CVE-1', 'openssl', 'nginx:*')).toBe('CVE-1 in openssl on nginx:*');
+    expect(suppressionScopeName('CVE-1', 'openssl', null)).toBe('CVE-1 in openssl');
+    expect(suppressionScopeName('CVE-1', null, 'nginx:*')).toBe('CVE-1 on nginx:*');
+    expect(suppressionScopeName('CVE-1', '', undefined)).toBe('CVE-1');
   });
 
   it('never splits a surrogate pair when shortening', () => {

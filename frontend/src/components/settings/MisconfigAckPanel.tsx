@@ -200,7 +200,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
             className="h-6 w-6"
             onClick={() => setPage(Math.max(0, safePage - 1))}
             disabled={safePage === 0}
-            aria-label="Previous page"
+            aria-label="Previous page of acknowledgements"
           >
             <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
           </Button>
@@ -213,7 +213,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
             className="h-6 w-6"
             onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
             disabled={safePage >= totalPages - 1}
-            aria-label="Next page"
+            aria-label="Next page of acknowledgements"
           >
             <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
           </Button>

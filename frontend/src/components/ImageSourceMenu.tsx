@@ -14,6 +14,7 @@ import { copyToClipboard } from '@/lib/clipboard';
 import { toast } from '@/components/ui/toast-store';
 import { cn } from '@/lib/utils';
 import { buildImageLinks, extractImageSourceMeta } from '@/lib/imageLinks';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface ImageSourceMenuProps {
   /** Full image reference, e.g. 'ghcr.io/owner/app:1.2'. Absent/empty renders nothing. */
@@ -22,6 +23,8 @@ interface ImageSourceMenuProps {
   imageId?: string;
   /** Sizing classes for the trigger button so each surface matches its row. */
   className?: string;
+  /** The card or row the menu belongs to, so repeated triggers have their own names. */
+  subject?: string;
 }
 
 type LabelState = 'idle' | 'loading' | 'loaded' | 'error';
@@ -30,7 +33,7 @@ type LabelState = 'idle' | 'loading' | 'loaded' | 'error';
 // action, and (when an image id is available) the image's OCI source/docs/revision
 // links read lazily from a local inspect. It complements the Resources image
 // deep-dive sheet rather than duplicating it.
-export function ImageSourceMenu({ imageRef, imageId, className = 'h-4 w-4' }: ImageSourceMenuProps) {
+export function ImageSourceMenu({ imageRef, imageId, className = 'h-4 w-4', subject }: ImageSourceMenuProps) {
   const [open, setOpen] = useState(false);
   const [labels, setLabels] = useState<Record<string, string> | null>(null);
   const [labelState, setLabelState] = useState<LabelState>('idle');
@@ -105,7 +108,7 @@ export function ImageSourceMenu({ imageRef, imageId, className = 'h-4 w-4' }: Im
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
-                aria-label="Image source links"
+                aria-label={cardActionLabel('Image source links', subject)}
                 className={cn(
                   'inline-flex items-center justify-center rounded text-stat-subtitle hover:text-foreground hover:bg-muted/60 transition-colors',
                   className,
