@@ -7,6 +7,8 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { once } from 'events';
+import { Worker } from 'worker_threads';
 import Database from 'better-sqlite3';
 import { DatabaseService } from '../services/DatabaseService';
 
@@ -125,8 +127,17 @@ function withRawDb<T>(dbPath: string, fn: (db: Database.Database) => T): T {
 function seedMoreDeployments(dbPath: string, now: number): void {
     withRawDb(dbPath, raw => raw.exec(`
         INSERT INTO nodes (id, name, created_at) VALUES (2, 'legacy-second', ${now});
-        INSERT INTO blueprints (id, name, compose_content, selector_json, created_at, updated_at)
-            VALUES (7, 'legacy-other', 'services: {}', '{"type":"nodes","ids":[1,2]}', ${now}, ${now});
+        INSERT INTO blueprints (
+            id, name, description, compose_content, selector_json, drift_mode,
+            classification, classification_reasons, enabled, revision,
+            created_at, updated_at, created_by, pinned_node_id, approval_status,
+            approved_intent_fingerprint, approved_blast_json, approved_at, approved_by
+        ) VALUES (
+            7, 'legacy-other', 'Second stack', 'services: {}', '{"type":"nodes","ids":[1,2]}', 'enforce',
+            'stateful', '["named volume"]', 0, 3,
+            ${now - 20}, ${now - 10}, 'editor', 2, 'approved',
+            'fingerprint-7', '{"nodes":[2]}', ${now - 9}, 'approver'
+        );
         INSERT INTO blueprint_deployments (
             blueprint_id, node_id, status, applied_revision, last_deployed_at,
             last_checked_at, last_drift_at, drift_summary, last_error
@@ -151,6 +162,28 @@ function readBlueprintState(db: Database.Database): unknown {
         deployments: readDeployments(db),
     };
 }
+
+/** The columns a Blueprint had before the upgrade. */
+function readLegacyBlueprintColumns(db: Database.Database, columns: string[]): unknown[] {
+    return db.prepare(`SELECT ${columns.join(', ')} FROM blueprints ORDER BY id`).all();
+}
+
+/** Overwrite the root page of a table, so any read of its rows fails. */
+function damageTable(dbPath: string, table: string): void {
+    const { offset, pageSize } = withRawDb(dbPath, raw => {
+        const { rootpage } = raw.prepare('SELECT rootpage FROM sqlite_master WHERE name = ?').get(table) as { rootpage: number };
+        const size = raw.pragma('page_size', { simple: true }) as number;
+        return { offset: (rootpage - 1) * size, pageSize: size };
+    });
+    const fd = fs.openSync(dbPath, 'r+');
+    try {
+        fs.writeSync(fd, Buffer.alloc(pageSize, 0xff), 0, pageSize, offset);
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+type RebuildHelper = { rebuildReferencedTable(table: string, rebuild: () => void): void };
 
 function bootDatabaseService(scratchDir: string): DatabaseService {
     process.env.DATA_DIR = scratchDir;
@@ -235,13 +268,22 @@ describe('blueprint content binding column migration', () => {
         return dbPath;
     }
 
-    it('keeps every deployment row unchanged through the upgrade', () => {
+    it('keeps every deployment row and Blueprint value unchanged through the upgrade', () => {
         const dbPath = seedLegacyDatabase();
-        const before = withRawDb(dbPath, readDeployments);
+        const { before, columns, blueprints } = withRawDb(dbPath, raw => {
+            const legacyColumns = blueprintColumnNames(raw);
+            return {
+                before: readDeployments(raw),
+                columns: legacyColumns,
+                blueprints: readLegacyBlueprintColumns(raw, legacyColumns),
+            };
+        });
         expect(before).toHaveLength(4);
+        expect(blueprints[1]).toMatchObject({ enabled: 0, revision: 3, pinned_node_id: 2, approval_status: 'approved' });
 
         const db = bootDatabaseService(scratchDir!).getDb();
         expect(readDeployments(db)).toEqual(before);
+        expect(readLegacyBlueprintColumns(db, columns)).toEqual(blueprints);
 
         // The upgraded database still enforces the relationship.
         expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
@@ -272,7 +314,13 @@ describe('blueprint content binding column migration', () => {
             raw.exec('CREATE TABLE idx_blueprints_active_application (x)');
             return readBlueprintState(raw);
         });
+        const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         expect(() => bootDatabaseService(scratchDir!)).toThrow(/idx_blueprints_active_application/);
+        expect(logged).toHaveBeenCalledWith(
+            expect.stringMatching(/Upgrading the %s table failed.*next start will try again/),
+            'blueprints',
+            expect.objectContaining({ message: expect.stringContaining('idx_blueprints_active_application') }),
+        );
         withRawDb(dbPath, raw => {
             expect(readBlueprintState(raw)).toEqual(before);
             raw.exec('DROP TABLE idx_blueprints_active_application');
@@ -285,7 +333,14 @@ describe('blueprint content binding column migration', () => {
 
     it('rolls back when the rebuild would leave a deployment without its blueprint', () => {
         const dbPath = seedLegacyDatabase();
-        const before = withRawDb(dbPath, readBlueprintState);
+        // A child table this version does not know about must be checked too.
+        const before = withRawDb(dbPath, raw => {
+            raw.exec(`
+                CREATE TABLE later_child (blueprint_id INTEGER REFERENCES Blueprints(id) ON DELETE CASCADE);
+                INSERT INTO later_child VALUES (7);
+            `);
+            return readBlueprintState(raw);
+        });
         const proto = DatabaseService.prototype as unknown as {
             db: Database.Database;
             ensureBlueprintsApplicationIndex(): void;
@@ -294,11 +349,85 @@ describe('blueprint content binding column migration', () => {
             .mockImplementation(function (this: typeof proto) {
                 if (this.db.inTransaction) this.db.exec('DELETE FROM blueprints WHERE id = 7');
             });
-        expect(() => bootDatabaseService(scratchDir!)).toThrow(/without its parent/);
+        expect(() => bootDatabaseService(scratchDir!)).toThrow(
+            /Rebuilding blueprints would leave rows without their parent in: (blueprint_deployments, later_child|later_child, blueprint_deployments)$/,
+        );
         expect(withRawDb(dbPath, readBlueprintState)).toEqual(before);
 
         loseBlueprint.mockRestore();
         const db = bootDatabaseService(scratchDir!).getDb();
         expect(readDeployments(db)).toHaveLength(4);
+    });
+
+    it('starts and upgrades when an unrelated table is damaged', () => {
+        const dbPath = seedLegacyDatabase();
+        withRawDb(dbPath, raw => raw.exec(`
+            CREATE TABLE fleet_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                description TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL,
+                node_count INTEGER NOT NULL,
+                stack_count INTEGER NOT NULL,
+                skipped_nodes TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE fleet_snapshot_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_id INTEGER NOT NULL,
+                node_id INTEGER NOT NULL,
+                node_name TEXT NOT NULL,
+                stack_name TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                content TEXT NOT NULL,
+                FOREIGN KEY(snapshot_id) REFERENCES fleet_snapshots(id) ON DELETE CASCADE
+            );
+            CREATE INDEX idx_snapshot_files_snapshot ON fleet_snapshot_files(snapshot_id);
+            CREATE INDEX idx_snapshot_files_node_stack ON fleet_snapshot_files(node_id, stack_name);
+        `));
+        const before = withRawDb(dbPath, readDeployments);
+        damageTable(dbPath, 'fleet_snapshot_files');
+        // The recovery tables have their own check, which reports the damage and carries on.
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+        const db = bootDatabaseService(scratchDir!).getDb();
+        expect(() => db.pragma('foreign_key_check')).toThrow(/malformed/);
+        expect(blueprintColumnNames(db)).toContain('content_origin');
+        expect(readDeployments(db)).toEqual(before);
+    });
+
+    it('refuses to rebuild inside an open transaction, where foreign keys cannot be switched off', () => {
+        seedLegacyDatabase();
+        const service = bootDatabaseService(scratchDir!);
+        const helper = service as unknown as RebuildHelper;
+        const rebuild = vi.fn();
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+        expect(() => service.getDb().transaction(() => helper.rebuildReferencedTable('blueprints', rebuild))())
+            .toThrow(/could not be switched off/);
+        expect(rebuild).not.toHaveBeenCalled();
+        expect(readDeployments(service.getDb())).toHaveLength(4);
+    });
+
+    it('waits for another writer instead of failing', async () => {
+        const dbPath = seedLegacyDatabase();
+        const service = bootDatabaseService(scratchDir!);
+        const helper = service as unknown as RebuildHelper;
+        const writer = new Worker(`
+            const { parentPort, workerData } = require('worker_threads');
+            const db = new (require(workerData.driver))(workerData.dbPath);
+            db.exec('BEGIN IMMEDIATE');
+            parentPort.postMessage('locked');
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+            db.exec('COMMIT');
+            db.close();
+        `, { eval: true, workerData: { driver: require.resolve('better-sqlite3'), dbPath } });
+        const exited = once(writer, 'exit');
+        await once(writer, 'message');
+
+        helper.rebuildReferencedTable('blueprints', () => {
+            service.getDb().exec("UPDATE blueprints SET description = 'after the wait' WHERE id = 7");
+        });
+        expect(service.getBlueprintByName('legacy-other')?.description).toBe('after the wait');
+        await exited;
     });
 });

@@ -4730,7 +4730,7 @@ stmt.run('gitops_schema_version', '1');
         const originExpr = colNames.has('content_origin') ? 'content_origin' : "'inline'";
         const applicationExpr = colNames.has('application_id') ? 'application_id' : 'NULL';
 
-        this.rebuildReferencedTable(() => {
+        this.rebuildReferencedTable('blueprints', () => {
             this.db.exec(`
                 DROP TABLE IF EXISTS blueprints_new;
                 CREATE TABLE blueprints_new (${this.blueprintsTableBodySql()});
@@ -4756,28 +4756,65 @@ stmt.run('gitops_schema_version', '1');
     }
 
     /**
-     * Run a drop-and-rename rebuild of a table that other tables reference.
+     * Rebuild a table that other tables reference. The callback must create the
+     * new table, drop the old one, then rename the new one into its place, so
+     * the children's REFERENCES clauses keep naming `table`.
+     *
      * The connection enforces foreign keys (the driver turns them on), and with
      * them on, DROP TABLE deletes the parent rows first and cascades into the
-     * children. The pragma is ignored inside a transaction, so it is switched
-     * around one. Any failure rolls the whole rebuild back and stops startup;
-     * the next start runs it again. Rows that were already orphaned are left
-     * alone: only an orphan the rebuild adds is a failure.
+     * children. SQLite silently ignores the pragma inside a transaction, so it
+     * is switched before one opens and read back: if a caller already holds a
+     * transaction, this throws before the DROP can cascade.
+     *
+     * Before the commit, every table with a foreign key to `table` is checked
+     * for orphans. Only those tables and the ones they reference are read, so
+     * damage elsewhere in the database does not stop the upgrade. The check compares counts, not rows:
+     * orphans that were already there are left alone, and more of them than
+     * before is a failure. It cannot see child rows that a cascade removed.
+     *
+     * Any failure rolls the rebuild back, is logged here (it stops startup
+     * before the startup error handler is in place) and is rethrown. The next
+     * start runs the rebuild again.
      */
-    private rebuildReferencedTable(rebuild: () => void): void {
-        const countOrphans = () => (this.db.pragma('foreign_key_check') as unknown[]).length;
-        this.db.pragma('foreign_keys = OFF');
+    private rebuildReferencedTable(table: string, rebuild: () => void): void {
         try {
+            this.db.pragma('foreign_keys = OFF');
+            if (this.db.pragma('foreign_keys', { simple: true }) !== 0) {
+                throw new Error('Foreign keys could not be switched off; a transaction is already open');
+            }
+            // Immediate: wait for another writer up front. A transaction that
+            // has already read fails at once when it then needs the write lock.
             this.db.transaction(() => {
-                const orphansBefore = countOrphans();
+                const orphansBefore = this.countOrphansByChildTable(table);
                 rebuild();
-                if (countOrphans() > orphansBefore) {
-                    throw new Error('Table rebuild would leave a row without its parent');
+                const orphansAfter = this.countOrphansByChildTable(table);
+                const orphaned = [...orphansAfter.keys()]
+                    .filter(child => (orphansAfter.get(child) ?? 0) > (orphansBefore.get(child) ?? 0));
+                if (orphaned.length > 0) {
+                    throw new Error(`Rebuilding ${table} would leave rows without their parent in: ${orphaned.join(', ')}`);
                 }
-            })();
+            }).immediate();
+        } catch (error) {
+            console.error(
+                '[DatabaseService] Upgrading the %s table failed. No change was kept, and the next start will try again:',
+                table,
+                error,
+            );
+            throw error;
         } finally {
             this.db.pragma('foreign_keys = ON');
         }
+    }
+
+    /** Orphaned rows in each table that has a foreign key to `parent`, read from the schema. */
+    private countOrphansByChildTable(parent: string): Map<string, number> {
+        const children = this.db.prepare(`
+            SELECT DISTINCT m.name
+            FROM sqlite_master m, pragma_foreign_key_list(m.name) fk
+            WHERE m.type = 'table' AND fk."table" = ? COLLATE NOCASE
+        `).all(parent) as Array<{ name: string }>;
+        const count = this.db.prepare('SELECT COUNT(*) AS n FROM pragma_foreign_key_check(?)');
+        return new Map(children.map(({ name }) => [name, (count.get(name) as { n: number }).n]));
     }
 
     private migrateFleetSyncStickyError(): void {
@@ -5945,8 +5982,8 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Delete an alert and its per-service cooldown rows.
-     * SQLite foreign_keys is not enabled here, so child rows are removed
-     * explicitly rather than relying on ON DELETE CASCADE.
+     * The cooldown rows also cascade from stack_alerts; they are removed
+     * explicitly as well, so the cleanup does not depend on that.
      */
     public deleteStackAlert(id: number): void {
         this.transaction(() => {
@@ -8307,7 +8344,7 @@ stmt.run('gitops_schema_version', '1');
                         SELECT id FROM node_bootstrap_operations WHERE active = 0 ORDER BY created_at DESC, id DESC LIMIT ?
                     ) RETURNING id`
                 ).all(DatabaseService.BOOTSTRAP_OPERATION_HISTORY) as Array<{ id: string }>;
-                // The foreign key is declarative only, so the events of the runs just pruned go here, by the operation index.
+                // The events of the runs just pruned also cascade; they are removed here as well, by the operation index.
                 const dropEvents = this.db.prepare('DELETE FROM node_bootstrap_events WHERE operation_id = ?');
                 for (const { id } of pruned) dropEvents.run(id);
             })();
@@ -9690,7 +9727,12 @@ stmt.run('gitops_schema_version', '1');
         ).run(nodeId, stackName);
     }
 
-    /** Clear all stack-scoped grants for a node (explicit cleanup; FK CASCADE is not enforced). */
+    /**
+     * Clear all stack-scoped grants for a node. These rows also cascade from
+     * nodes through node_id. Node-scoped grants have a NULL node_id, so
+     * deleting the node does not cascade to them: they need
+     * deleteRoleAssignmentsByResource.
+     */
     public deleteRoleAssignmentsByStackNode(nodeId: number): void {
         this.db.prepare(
             "DELETE FROM role_assignments WHERE resource_type = 'stack' AND node_id = ?"
@@ -9917,8 +9959,9 @@ stmt.run('gitops_schema_version', '1');
     }
 
     public deleteSnapshot(id: number): void {
-        // FKs are declarative only (foreign_keys pragma is off), so the node
-        // mapping rows are removed explicitly with the snapshot.
+        // fleet_snapshot_files cascades from fleet_snapshots.
+        // fleet_snapshot_node_map has no foreign key, so its rows must be
+        // removed explicitly.
         const remove = this.db.transaction(() => {
             this.db.prepare('DELETE FROM fleet_snapshot_node_map WHERE snapshot_id = ?').run(id);
             this.db.prepare('DELETE FROM fleet_snapshots WHERE id = ?').run(id);
@@ -10996,9 +11039,10 @@ stmt.run('gitops_schema_version', '1');
     /**
      * Per-identity scan history pruner. For each (node_id, digest-or-ref
      * identity), keep the newest N scans and delete older rows plus child
-     * findings. SQLite FK cascade is not enabled here, so children are deleted
-     * explicitly. The subquery is self-contained to stay under
-     * SQLITE_MAX_VARIABLE_NUMBER on large first-run backlogs.
+     * findings. The three finding tables also cascade from vulnerability_scans
+     * (deleteOldScans relies on that); here they are deleted explicitly as well.
+     * The subquery is self-contained to stay under SQLITE_MAX_VARIABLE_NUMBER
+     * on large first-run backlogs.
      */
     public pruneScanHistoryPerImage(perImageLimit: number): number {
         const limit = Math.max(1, Math.floor(perImageLimit));
@@ -11043,10 +11087,9 @@ stmt.run('gitops_schema_version', '1');
 
     /**
      * Delete every scan (and its findings) for one (node_id, image_ref). Used
-     * to purge scans whose artifact is gone. Children are deleted explicitly
-     * because SQLite foreign-key cascade is not enabled at the connection
-     * level (see pruneScanHistoryPerImage). Returns the parent rows removed;
-     * idempotent (0 when nothing matches).
+     * to purge scans whose artifact is gone. The findings are deleted
+     * explicitly, although they also cascade (see pruneScanHistoryPerImage).
+     * Returns the parent rows removed; idempotent (0 when nothing matches).
      */
     public deleteScansByImageRef(nodeId: number, imageRef: string): number {
         const idSubquery =
