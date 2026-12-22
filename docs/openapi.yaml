@@ -8386,11 +8386,13 @@ paths:
         not read appears as `{"access": "inaccessible"}` with its name withheld, and it
         still counts against the verdict. A volume recreated since its last capture reads
         `older_generation` at once, from Docker's creation time, without waiting for a new capture.
-        A volume that has recovery points but no stack depending on it now is detached
-        storage: reading, protecting, restoring, verifying or releasing its lock needs
-        global `system:settings`, exactly as browsing its point contents does. A live
-        volume no stack owns that never held a point keeps the node-wide
-        `stack:read`/`stack:edit` rule.
+        When a volume has recovery points and no stack is found using it now, browsing its
+        point contents always needs global `system:settings`. Reading its coverage and
+        history, protecting, restoring, verifying or releasing its lock needs it when no
+        existing stack is on record for the volume either, and all of these except reading
+        also need it when a Compose model on the node does not render. Otherwise they need
+        access to every existing stack on record. A live volume no stack owns that never
+        held a point keeps the node-wide `stack:read`/`stack:edit` rule.
       parameters:
         - $ref: "#/components/parameters/nodeId"
         - name: stack
@@ -8769,8 +8771,12 @@ paths:
         every pack file back. The result is appended as a verification on every point in
         the repository and never rewrites an older one. A check that finds damage ends the
         operation `failed` with `integrity_mismatch`. The source volume need not exist any more.
-        A storage identity with historical points and no current dependent stack is detached
-        storage and needs global `system:settings`; node-scoped `stack:edit` does not satisfy it.
+        When no stack is found using the storage now, this needs global `system:settings` if
+        no existing stack is on record for it or the full set of stacks cannot be known (a
+        Compose model does not render, or, for a directory, a container no stack owns binds it
+        or Sencho cannot place it); node-scoped `stack:edit` does not satisfy it. Otherwise it
+        needs `stack:edit` on every stack that uses the storage or is still on record for it,
+        or across the node when the full set of stacks cannot be known.
         Requires a signed-in person session; a Full Admin API token is refused with `403 SESSION_REQUIRED`.
       parameters:
         - name: pointId
@@ -8846,10 +8852,12 @@ paths:
         failures end `partial` with `errorClass: attributes_not_restored` and an
         `xattrWarnings` count, and the volume is kept. A point in a replaced repository
         answers `503 repository_unavailable` with reason `repository_replaced`.
-        A storage identity that has historical points and no current dependent stack is
-        detached storage: reading, protecting and restoring it needs global
-        `system:settings`. A live unowned volume that never held a point keeps the
-        node-wide `stack:edit` rule.
+        When no stack is found using the storage now, this needs global `system:settings` if
+        no existing stack is on record for it or the full set of stacks cannot be known (a
+        Compose model does not render, or, for a directory, a container no stack owns binds it
+        or Sencho cannot place it); node-scoped `stack:edit` does not satisfy it. Otherwise it
+        needs `stack:edit` on every stack that uses the storage or is still on record for it,
+        or across the node when the full set of stacks cannot be known.
         Requires a signed-in person session; a Full Admin API token is refused with `403 SESSION_REQUIRED`.
       parameters:
         - name: pointId
