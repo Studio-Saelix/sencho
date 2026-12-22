@@ -5,7 +5,9 @@ import userEvent from '@testing-library/user-event';
 vi.mock('@/lib/clipboard', () => ({ copyToClipboard: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('../../Terminal', () => ({ default: () => null }));
 vi.mock('../../StructuredLogViewer', () => ({ default: () => null }));
-vi.mock('../../ImageSourceMenu', () => ({ ImageSourceMenu: () => <button type="button" aria-label="Image source links" /> }));
+vi.mock('../../ImageSourceMenu', () => ({
+  ImageSourceMenu: ({ subject }: { subject?: string }) => <button type="button" aria-label={`Image source links: ${subject}`} />,
+}));
 
 import { ContainersHealth, type ContainersHealthProps } from '../editor-view-blocks';
 import { copyToClipboard } from '@/lib/clipboard';
@@ -80,14 +82,14 @@ describe('ContainersHealth published port link', () => {
 
   it('copies the service URL from the row', async () => {
     renderHealth(container([{ PrivatePort: 80, PublicPort: 8080 }]));
-    fireEvent.click(screen.getByRole('button', { name: 'Copy service URL' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Copy service URL/ }));
     await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith('http://localhost:8080'));
   });
 
   it('does not render a link for a UDP-only published port', () => {
     renderHealth(container([{ PrivatePort: 53, PublicPort: 5353, Type: 'udp' }]));
     expect(screen.queryByRole('link', { name: /5353/ })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Copy service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Copy service URL/ })).toBeNull();
   });
 
   it('shows the port as plain text (no link) for a remote node with no reachable host', () => {
@@ -213,7 +215,7 @@ describe('density toggle and summary strip', () => {
     ]);
     fireEvent.click(screen.getByRole('button', { name: 'Compact view' }));
     // View logs button still present
-    expect(screen.getAllByRole('button', { name: 'View logs' })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: /^View logs/ })).toHaveLength(2);
   });
 
   it('renders empty state for zero containers without summary strip', () => {
@@ -315,8 +317,8 @@ describe('declared-service headers (multi-service only)', () => {
     // No grouped "X/Y running" service header; the flat per-container card
     // layout (with its own pre-existing "Service actions" menu) is unchanged.
     expect(screen.queryByText(/running$/)).toBeNull();
-    expect(screen.getByLabelText('Service actions')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'View logs' })).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Service actions/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^View logs/ })).toBeInTheDocument();
   });
 
   it('flattens single-container multi-service rows without a declared-service header', () => {
@@ -341,8 +343,8 @@ describe('declared-service headers (multi-service only)', () => {
     expect(screen.getByText('web')).toBeInTheDocument();
     expect(screen.getByText('db')).toBeInTheDocument();
     // Flattened rows restore the per-container Service actions kebab.
-    expect(screen.getAllByLabelText('Service actions')).toHaveLength(2);
-    expect(screen.getAllByLabelText('Open bash shell')).toHaveLength(2);
+    expect(screen.getAllByLabelText(/^Service actions/)).toHaveLength(2);
+    expect(screen.getAllByLabelText(/^Open bash shell/)).toHaveLength(2);
     // Registry services without a confirmed update hide the Update button.
     expect(screen.queryByRole('button', { name: /^Update$/ })).toBeNull();
   });
@@ -397,7 +399,7 @@ describe('declared-service headers (multi-service only)', () => {
     expect(screen.getByText('Update', { selector: 'span' })).toBeInTheDocument();
     const updateBtn = screen.getByRole('button', { name: /^Update$/ });
     expect(updateBtn).toBeInTheDocument();
-    const imageSource = screen.getAllByLabelText('Image source links')[0];
+    const imageSource = screen.getAllByLabelText(/^Image source links/)[0];
     // Update sits left of ImageSourceMenu in the action row.
     expect(
       updateBtn.compareDocumentPosition(imageSource) & globalThis.Node.DOCUMENT_POSITION_FOLLOWING,
@@ -458,8 +460,8 @@ describe('declared-service headers (multi-service only)', () => {
     // web keeps a header (2 containers); db is flattened (1 container).
     expect(screen.getByText(/2\/2 running/i)).toBeInTheDocument();
     // Only the web header kebab + the flattened db card kebab.
-    expect(screen.getAllByLabelText('Service actions')).toHaveLength(2);
-    await user.click(screen.getAllByLabelText('Service actions')[0]);
+    expect(screen.getAllByLabelText(/^Service actions/)).toHaveLength(2);
+    await user.click(screen.getAllByLabelText(/^Service actions/)[0]);
     await user.click(await screen.findByRole('menuitem', { name: 'Restart service' }));
     expect(serviceAction).toHaveBeenCalledWith('restart', 'web');
   });
@@ -490,7 +492,7 @@ describe('declared-service headers (multi-service only)', () => {
       />,
     );
 
-    await user.click(screen.getByLabelText('Service actions'));
+    await user.click(screen.getByLabelText(/^Service actions/));
     expect(screen.queryByRole('menuitem', { name: 'Start service' })).toBeNull();
     await user.click(await screen.findByRole('menuitem', { name: 'Stop service' }));
     expect(serviceAction).toHaveBeenCalledWith('stop', 'looper');
@@ -518,7 +520,7 @@ describe('declared-service headers (multi-service only)', () => {
     );
 
     // The declared-service header owns the menu; nested replica cards hide it.
-    await user.click(screen.getAllByLabelText('Service actions')[0]);
+    await user.click(screen.getAllByLabelText(/^Service actions/)[0]);
     expect(screen.getByRole('menuitem', { name: 'Restart service' })).toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: 'Start service' })).toBeNull();
   });
@@ -550,7 +552,7 @@ describe('declared-service headers (multi-service only)', () => {
     );
 
     expect(screen.getByText(/1\/2 running/i)).toBeInTheDocument();
-    expect(screen.queryByLabelText('Service actions')).toBeNull();
+    expect(screen.queryByLabelText(/^Service actions/)).toBeNull();
     expect(screen.queryByRole('menuitem', { name: /service$/ })).toBeNull();
   });
 
@@ -579,7 +581,7 @@ describe('declared-service headers (multi-service only)', () => {
     );
 
     // The newly exposed restarting controls must not reach a read-only user.
-    expect(screen.queryByLabelText('Service actions')).toBeNull();
+    expect(screen.queryByLabelText(/^Service actions/)).toBeNull();
   });
 
   it('retains multi-replica header Update without leaking onto nested children', () => {
@@ -611,8 +613,8 @@ describe('declared-service headers (multi-service only)', () => {
     expect(screen.getAllByRole('button', { name: /^Update$/ })).toHaveLength(1);
     // Nested web children hide the Service actions kebab (header owns it).
     // web header kebab + db flattened kebab = 2.
-    expect(screen.getAllByLabelText('Service actions')).toHaveLength(2);
-    expect(screen.getAllByLabelText('Open bash shell')).toHaveLength(3);
+    expect(screen.getAllByLabelText(/^Service actions/)).toHaveLength(2);
+    expect(screen.getAllByLabelText(/^Open bash shell/)).toHaveLength(3);
   });
 
   it('renders a compact Update row for a declared service with zero containers', () => {
@@ -640,7 +642,7 @@ describe('declared-service headers (multi-service only)', () => {
     expect(screen.getByText('web')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^Update$/ })).toBeInTheDocument();
     // Compact empty row + flattened db card each have a Service actions kebab.
-    expect(screen.getAllByLabelText('Service actions')).toHaveLength(2);
+    expect(screen.getAllByLabelText(/^Service actions/)).toHaveLength(2);
   });
 
   it('still surfaces summary strip and density toggle on multi-service stacks', () => {
@@ -853,8 +855,8 @@ describe('ContainersHealth inspect image icon', () => {
 
   it('places Inspect image between View logs and Monitor', () => {
     renderInspect([inspectable()], { onOpenServiceMonitor: vi.fn() });
-    const logs = screen.getByRole('button', { name: 'View logs' });
-    const inspect = screen.getByRole('button', { name: 'Inspect image' });
+    const logs = screen.getByRole('button', { name: /^View logs/ });
+    const inspect = screen.getByRole('button', { name: /^Inspect image/ });
     const monitor = screen.getByRole('button', { name: 'Monitor web' });
     expect(
       logs.compareDocumentPosition(inspect) & globalThis.Node.DOCUMENT_POSITION_FOLLOWING,
@@ -868,25 +870,25 @@ describe('ContainersHealth inspect image icon', () => {
     const onInspectImage = vi.fn();
     const user = userEvent.setup();
     renderInspect([inspectable()], { onInspectImage });
-    await user.click(screen.getByRole('button', { name: 'Inspect image' }));
+    await user.click(screen.getByRole('button', { name: /^Inspect image/ }));
     expect(onInspectImage).toHaveBeenCalledWith('sha256:abc123', 'nginx:latest');
   });
 
   it('hides Inspect image when onInspectImage is omitted', () => {
     renderInspect([inspectable()], { onInspectImage: undefined });
-    expect(screen.queryByRole('button', { name: 'Inspect image' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Inspect image/ })).toBeNull();
   });
 
   it('disables Inspect image when ImageID is missing', () => {
     renderInspect([inspectable({ ImageID: undefined })]);
-    expect(screen.getByRole('button', { name: 'Inspect image' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Inspect image/ })).toBeDisabled();
   });
 
   it('keeps Inspect image enabled for a stopped container', async () => {
     const onInspectImage = vi.fn();
     const user = userEvent.setup();
     renderInspect([inspectable({ State: 'exited', Status: 'Exited (0)' })], { onInspectImage });
-    const button = screen.getByRole('button', { name: 'Inspect image' });
+    const button = screen.getByRole('button', { name: /^Inspect image/ });
     expect(button).toBeEnabled();
     await user.click(button);
     expect(onInspectImage).toHaveBeenCalledWith('sha256:abc123', 'nginx:latest');
@@ -898,7 +900,7 @@ describe('ContainersHealth inspect image icon', () => {
       inspectable({ Id: 'b', Names: ['/db'], Service: 'db', ImageID: 'sha256:def' }),
     ]);
     fireEvent.click(screen.getByRole('button', { name: 'Compact view' }));
-    expect(screen.getAllByRole('button', { name: 'Inspect image' })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: /^Inspect image/ })).toHaveLength(2);
   });
 });
 
@@ -1540,5 +1542,67 @@ describe('stats failure warning', () => {
     const tooltip = await screen.findByRole('tooltip');
     expect(tooltip).toHaveTextContent('Affected: beta.');
     expect(tooltip).not.toHaveTextContent('alpha');
+  });
+});
+
+describe('ContainersHealth icon button names', () => {
+  const card = (service: string, name: string, port: number): ContainerInfo => ({
+    Id: `id-${name}`,
+    Names: [`/${name}`],
+    Service: service,
+    State: 'running',
+    Status: 'Up 2 hours',
+    Image: 'nginx',
+    ImageID: `sha256:${name}`,
+    Ports: [{ PrivatePort: 80, PublicPort: port }],
+  } as unknown as ContainerInfo);
+
+  const iconButtonNames = () => screen.getAllByRole('button')
+    .filter(button => button.textContent === '')
+    .map(button => button.getAttribute('aria-label'));
+
+  function renderCards(sourceServices: string[]) {
+    render(
+      <ContainersHealth
+        safeContainers={[card('web', 'shop-web-1', 8081), card('web', 'shop-web-2', 8082), card('db', 'shop-db-1', 8083), card('cache', 'shop-cache-1', 8084)]}
+        containerStats={{}}
+        containerStatsError={null}
+        isAdmin
+        canDeploy
+        activeNode={LOCAL_NODE}
+        openLogViewer={vi.fn()}
+        openBashModal={vi.fn()}
+        serviceAction={vi.fn()}
+        onInspectImage={vi.fn()}
+        onOpenServiceMonitor={vi.fn()}
+        effectiveServices={['web', 'db', 'cache'].map(name => ({ name, expectedReplicas: name === 'web' ? 2 : 1, declaredImage: 'nginx', hasBuild: false } as EffectiveServiceSpec))}
+        serviceUrlEntry={parseServiceUrlResponse(1, 'shop', true, {
+          renderable: true, services: [], ports: {}, volumes: {}, networks: [], restart: null,
+          serviceUrls: {}, serviceUrlEdit: {}, serviceUrlClear: {}, senchoLabels: { renderable: true, services: {}, entries: [] },
+        })}
+        canEditServiceUrl
+        sourceServices={sourceServices}
+        onEditServiceUrl={vi.fn()}
+      />,
+    );
+  }
+
+  it('gives every icon button its own name, by service and by container for replicas', () => {
+    renderCards(['web', 'db', 'cache']);
+    const names = iconButtonNames();
+    expect(new Set(names).size).toBe(names.length);
+    for (const action of ['Copy service URL', 'Edit service URL', 'Image source links', 'View logs', 'Inspect image', 'Open bash shell']) {
+      expect(names).toEqual(expect.arrayContaining([`${action}: db`, `${action}: cache`, `${action}: shop-web-1`, `${action}: shop-web-2`]));
+    }
+    // The replica header owns web's menu; single-card services carry their own.
+    expect(names).toEqual(expect.arrayContaining(['Service actions: web', 'Service actions: db', 'Service actions: cache']));
+    expect(names).toEqual(expect.arrayContaining(['Monitor web: shop-web-1', 'Monitor web: shop-web-2', 'Monitor db', 'Monitor cache']));
+  });
+
+  it('names a disabled URL pencil with its card too', () => {
+    renderCards([]);
+    const names = iconButtonNames();
+    expect(new Set(names).size).toBe(names.length);
+    expect(names).toContain('This service is not in the open compose file: db');
   });
 });

@@ -6,6 +6,7 @@ import { listSecrets, deleteSecret, type SecretSummary } from '@/lib/secretsApi'
 import { SecretBundleSheet } from './SecretBundleSheet';
 import { SecretPushSheet } from './SecretPushSheet';
 import { FleetTabActions, FleetEmptyState, FleetEmptyCard } from '../FleetEmptyState';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 export function SecretsTab() {
     const [items, setItems] = useState<SecretSummary[]>([]);
@@ -114,10 +115,10 @@ export function SecretsTab() {
                                     <td className="px-4 py-2 font-mono text-xs text-stat-subtitle tabular-nums">{new Date(s.updatedAt).toLocaleString()}</td>
                                     <td className="px-4 py-2">
                                         <div className="flex items-center justify-end gap-1">
-                                            <Button type="button" variant="ghost" size="icon" onClick={() => setEditing(s)} aria-label="Edit">
+                                            <Button type="button" variant="ghost" size="icon" onClick={() => setEditing(s)} aria-label={cardActionLabel('Edit', s.name)}>
                                                 <Pencil className="w-4 h-4" />
                                             </Button>
-                                            <Button type="button" variant="ghost" size="icon" onClick={() => setPushing(s)} aria-label="Send">
+                                            <Button type="button" variant="ghost" size="icon" onClick={() => setPushing(s)} aria-label={cardActionLabel('Send', s.name)}>
                                                 <Send className="w-4 h-4" />
                                             </Button>
                                             <Button
@@ -126,7 +127,7 @@ export function SecretsTab() {
                                                 size="icon"
                                                 onClick={() => void handleDelete(s)}
                                                 disabled={deletingId === s.id}
-                                                aria-label="Delete"
+                                                aria-label={cardActionLabel('Delete', s.name)}
                                             >
                                                 <Trash2 className="w-4 h-4 text-destructive/70" />
                                             </Button>

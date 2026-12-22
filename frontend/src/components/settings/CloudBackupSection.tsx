@@ -17,6 +17,7 @@ import { Cloud, CloudOff, RefreshCw, CheckCircle2, Loader2, Trash2, Download, Fo
 import { SETTINGS_PRIMARY_CLASS } from './settingsActionStyles';
 import { SettingsField } from './SettingsField';
 import { useMastheadStats } from './MastheadStatsContext';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 type Provider = 'disabled' | 'sencho' | 'custom';
 
@@ -1063,7 +1064,7 @@ export function CloudBackupSection() {
                                                         size="icon"
                                                         variant="ghost"
                                                         className="h-7 w-7"
-                                                        aria-label="Import snapshot"
+                                                        aria-label={cardActionLabel('Import snapshot', s.objectKey.split('/').pop())}
                                                         disabled={archiveBusy || !destinationReady}
                                                         onClick={() => requestArchive(s.objectKey, 'import', null)}
                                                     >
@@ -1080,7 +1081,7 @@ export function CloudBackupSection() {
                                                         size="icon"
                                                         variant="ghost"
                                                         className="h-7 w-7"
-                                                        aria-label="Download snapshot"
+                                                        aria-label={cardActionLabel('Download snapshot', s.objectKey.split('/').pop())}
                                                         disabled={archiveBusy || !destinationReady}
                                                         onClick={() => requestArchive(s.objectKey, 'download', null)}
                                                     >
@@ -1097,7 +1098,7 @@ export function CloudBackupSection() {
                                                         size="icon"
                                                         variant="ghost"
                                                         className="h-7 w-7"
-                                                        aria-label="Delete snapshot"
+                                                        aria-label={cardActionLabel('Delete snapshot', s.objectKey.split('/').pop())}
                                                         disabled={archiveBusy || deleteBusy || !destinationReady}
                                                         onClick={() => setDeleteKey(s.objectKey)}
                                                     >

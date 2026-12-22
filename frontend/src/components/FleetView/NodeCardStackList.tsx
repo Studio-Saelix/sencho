@@ -53,7 +53,7 @@ function ContainerRow({ container, onNavigate }: {
                     </div>
                 )}
             </div>
-            <Button
+            <Button aria-label={`Open ${name} in editor`}
                 variant="ghost"
                 size="sm"
                 className="h-6 w-6 p-0 opacity-0 group-hover:opacity-100 transition-opacity"

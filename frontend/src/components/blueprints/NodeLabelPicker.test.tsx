@@ -29,8 +29,8 @@ beforeEach(() => {
 
 async function addLabel(gitopsRevisions: ReturnType<typeof absentRevision>[]) {
     vi.mocked(addNodeLabel).mockResolvedValue({ nodeId: 1, label: 'prod', gitopsRevisions });
-    render(<NodeLabelPicker nodeId={1} />);
-    fireEvent.click(await screen.findByLabelText('Add label'));
+    render(<NodeLabelPicker nodeId={1} nodeName="edge" />);
+    fireEvent.click(await screen.findByLabelText('Add label: edge'));
     fireEvent.change(await screen.findByPlaceholderText('prod'), { target: { value: 'prod' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     await waitFor(() => expect(addNodeLabel).toHaveBeenCalledWith(1, 'prod'));

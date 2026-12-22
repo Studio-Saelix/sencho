@@ -23,6 +23,7 @@ import {
   triageJustificationLabel,
 } from '@/lib/triage';
 import { useAuth } from '@/context/AuthContext';
+import { suppressionScopeName } from '@/lib/a11yLabels';
 import { Textarea } from '@/components/ui/textarea';
 
 const CVE_ID_RE = /^(CVE-\d{4}-\d{4,}|GHSA-[\w-]{14,})$/;
@@ -259,7 +260,7 @@ export function SuppressionsPanel({ isReplica }: SuppressionsPanelProps) {
             className="h-6 w-6"
             onClick={() => setPage(Math.max(0, safePage - 1))}
             disabled={safePage === 0}
-            aria-label="Previous page"
+            aria-label="Previous page of suppressions"
           >
             <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
           </Button>
@@ -272,7 +273,7 @@ export function SuppressionsPanel({ isReplica }: SuppressionsPanelProps) {
             className="h-6 w-6"
             onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
             disabled={safePage >= totalPages - 1}
-            aria-label="Next page"
+            aria-label="Next page of suppressions"
           >
             <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
           </Button>
@@ -337,7 +338,7 @@ export function SuppressionsPanel({ isReplica }: SuppressionsPanelProps) {
                       <TooltipProvider>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button
+                            <Button aria-label={`Edit suppression for ${suppressionScopeName(row.cve_id, row.pkg_name, row.image_pattern)}`}
                               variant="ghost"
                               size="icon"
                               className="h-8 w-8 text-stat-subtitle hover:text-stat-value"
@@ -352,7 +353,7 @@ export function SuppressionsPanel({ isReplica }: SuppressionsPanelProps) {
                       <TooltipProvider>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button
+                            <Button aria-label={`Remove suppression for ${suppressionScopeName(row.cve_id, row.pkg_name, row.image_pattern)}`}
                               variant="ghost"
                               size="icon"
                               className="h-8 w-8 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

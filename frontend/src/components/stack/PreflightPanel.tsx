@@ -25,6 +25,7 @@ import { coverageGapLine, type AssuranceCoverage } from '@/lib/coverageGaps';
 import { SourceLocationLink } from '@/components/ui/source-location-link';
 import type { AuthoredLocation } from '@/lib/authoredLocation';
 import { Textarea } from '@/components/ui/textarea';
+import { hitTarget } from '@/lib/hit-target';
 
 type PreflightSeverity = 'blocker' | 'high' | 'warning' | 'info';
 type PreflightStatus = 'never-run' | 'pass' | 'unrenderable' | PreflightSeverity;
@@ -101,8 +102,10 @@ function freshFinding(report: PreflightReport, finding: PreflightFinding): Fresh
 
 const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
 const MODAL_FIELD_LABEL = LABEL_CLASS;
-const ACTION_CLASS =
-  'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40';
+const ACTION_CLASS = hitTarget(
+  'grow',
+  'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40',
+);
 const ACTION_BUTTON_CLASS = cn(ACTION_CLASS, 'h-auto rounded-none p-0 font-normal hover:bg-transparent [&_svg]:size-3');
 
 const SEVERITY_META: Record<PreflightSeverity, { label: string; icon: LucideIcon; tone: StatusTone }> = {

@@ -80,7 +80,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can });
     render(<NodeCard {...baseProps(onlineNode())} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     expect(await screen.findByText('Cordon node')).toBeInTheDocument();
     expect(can).toHaveBeenCalledWith('node:manage', 'node', '2');
   });
@@ -94,7 +94,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can: vi.fn((action: string) => action === 'node:manage') });
     render(<NodeCard {...baseProps(node)} onEdit={onEdit} onDelete={onDelete} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     expect(await screen.findByText('Edit node')).toBeInTheDocument();
     expect(screen.getByText('Delete node')).toBeInTheDocument();
   });
@@ -103,7 +103,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can: vi.fn(() => false) });
     render(<NodeCard {...baseProps(onlineNode())} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     expect(await screen.findByText('Node details')).toBeInTheDocument();
     expect(screen.queryByText('Cordon node')).not.toBeInTheDocument();
     expect(screen.queryByText('Edit node')).not.toBeInTheDocument();
@@ -115,7 +115,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can: vi.fn(() => false) });
     render(<NodeCard {...baseProps(onlineNode())} onOpenDetails={onOpenDetails} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     await userEvent.click(await screen.findByText('Node details'));
     expect(onOpenDetails).toHaveBeenCalledWith(2);
   });
@@ -126,7 +126,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can });
     render(<NodeCard {...baseProps(onlineNode())} onOpenRemoteAdministration={onOpenRemoteAdministration} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     await userEvent.click(await screen.findByText('Remote administration'));
     expect(onOpenRemoteAdministration).toHaveBeenCalledWith(2);
   });
@@ -135,7 +135,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can: vi.fn(() => false) });
     render(<NodeCard {...baseProps(onlineNode())} onOpenRemoteAdministration={vi.fn()} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     expect(await screen.findByText('Node details')).toBeInTheDocument();
     expect(screen.queryByText('Remote administration')).not.toBeInTheDocument();
   });
@@ -145,7 +145,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can });
     render(<NodeCard {...baseProps(onlineNode())} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     const menuItems = await screen.findAllByRole('menuitem');
     const labels = menuItems.map(item => item.textContent);
     expect(labels[0]).toBe('Node details');
@@ -157,7 +157,7 @@ describe('NodeCard', () => {
     useAuthMock.mockReturnValue({ isAdmin: false, can });
     render(<NodeCard {...baseProps({ ...onlineNode(), cordoned: true, cordoned_reason: 'patching' })} />);
 
-    await userEvent.click(screen.getByRole('button', { name: 'Node actions' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     expect(await screen.findByText('Uncordon node')).toBeInTheDocument();
   });
 
@@ -377,5 +377,27 @@ describe('NodeCard host usage unknown', () => {
   it('still reports the disk bar, which is measured locally', () => {
     render(<NodeCard {...baseProps(unknownNode())} />);
     expect(screen.getByText('30 B / 100 B')).toBeInTheDocument();
+  });
+});
+
+describe('NodeCard button names in a list', () => {
+  it('names each card\'s menu and update Dismiss with its node', () => {
+    const failed = { updateStatus: 'failed' as const };
+    render(
+      <>
+        {['Edge', 'Core'].map((name, i) => (
+          <NodeCard
+            key={name}
+            {...baseProps({ ...onlineNode(), id: i + 2, name })}
+            updateStatus={{ ...failed, nodeId: i + 2, name } as never}
+            onDismissUpdate={vi.fn()}
+          />
+        ))}
+      </>,
+    );
+    for (const name of ['Edge', 'Core']) {
+      expect(screen.getByRole('button', { name: `Node actions: ${name}` })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: `Dismiss: ${name}` })).toBeInTheDocument();
+    }
   });
 });

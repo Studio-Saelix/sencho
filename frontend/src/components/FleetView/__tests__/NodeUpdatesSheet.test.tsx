@@ -557,7 +557,7 @@ describe('NodeUpdatesSheet', () => {
     expect(screen.queryByRole('button', { name: /Update all/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Update$/ })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Retry update')).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('Dismiss')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Dismiss: /)).not.toBeInTheDocument();
   });
 
   it('shows an icon-only Reapply control on an up-to-date Compose-managed node', () => {
@@ -577,7 +577,7 @@ describe('NodeUpdatesSheet', () => {
     ];
     render(<NodeUpdatesSheet {...baseProps({ updateStatuses: statuses, triggerNodeReapply })} />);
     expect(screen.queryByRole('button', { name: /Update$/ })).not.toBeInTheDocument();
-    const reapply = screen.getByRole('button', { name: 'Reapply configuration' });
+    const reapply = screen.getByRole('button', { name: /^Reapply configuration: / });
     expect(reapply).not.toHaveTextContent(/Reapply configuration/);
     fireEvent.click(reapply);
     expect(triggerNodeReapply).toHaveBeenCalledWith(1);

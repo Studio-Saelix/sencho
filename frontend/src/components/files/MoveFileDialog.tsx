@@ -12,6 +12,7 @@ import {
   relPathParentDir,
   type FileEntry,
 } from '@/lib/stackFilesApi';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface MoveFileDialogProps {
   open: boolean;
@@ -205,7 +206,7 @@ export function MoveFileDialog({
               type="button"
               onClick={() => toggleDir(childRel)}
               className="shrink-0 text-muted-foreground hover:text-foreground"
-              aria-label={isOpen ? 'Collapse folder' : 'Expand folder'}
+              aria-label={cardActionLabel(isOpen ? 'Collapse folder' : 'Expand folder', childRel)}
             >
               {isLoading
                 ? <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />

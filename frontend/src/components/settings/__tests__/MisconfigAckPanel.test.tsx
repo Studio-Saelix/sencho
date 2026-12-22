@@ -72,4 +72,14 @@ describe('MisconfigAckPanel', () => {
     await waitFor(() => expect(screen.getByText('DS026')).toBeInTheDocument());
     expect(mockedToast.error).not.toHaveBeenCalled();
   });
+
+  it('names its pager apart from the suppressions pager on the same tab', async () => {
+    const rows = Array.from({ length: 9 }, (_, i) => ack({ id: i + 1, rule_id: `DS10${i}` }));
+    mockedFetch.mockResolvedValue({ ok: true, json: async () => rows });
+
+    render(<MisconfigAckPanel isReplica={false} />);
+
+    expect(await screen.findByRole('button', { name: 'Previous page of acknowledgements' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next page of acknowledgements' })).toBeInTheDocument();
+  });
 });

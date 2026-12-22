@@ -20,14 +20,14 @@ function notif(overrides: Partial<NotificationItem> = {}): NotificationItem {
 }
 
 async function openMenu() {
-  await userEvent.click(screen.getByRole('button', { name: 'Mute options' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Mute options: row' }));
 }
 
 describe('NotificationMuteMenu', () => {
   beforeEach(() => vi.mocked(createMuteFromNotification).mockReset());
 
   it('offers only the similar preset for a row with no category or stack', async () => {
-    render(<NotificationMuteMenu notif={notif()} />);
+    render(<NotificationMuteMenu name="row" notif={notif()} />);
     await openMenu();
     expect(screen.getAllByRole('menuitem')).toHaveLength(1);
     await userEvent.click(screen.getByRole('menuitem'));
@@ -36,7 +36,7 @@ describe('NotificationMuteMenu', () => {
 
   it('adds the category and stack presets when the row carries them', async () => {
     const row = notif({ category: 'monitor_alert', stack_name: 'web' });
-    render(<NotificationMuteMenu notif={row} />);
+    render(<NotificationMuteMenu name="row" notif={row} />);
     await openMenu();
     expect(screen.getAllByRole('menuitem')).toHaveLength(3);
     await userEvent.click(screen.getByRole('menuitem', { name: /stack/i }));

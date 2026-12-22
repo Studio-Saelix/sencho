@@ -18,6 +18,7 @@ import {
 import type { StackHealthScopeMode } from './stackHealthTypes';
 import type { NotificationItem } from './types';
 import type { Node } from '@/context/NodeContext';
+import { cardActionLabel, distinctNames, truncateForLabel } from '@/lib/a11yLabels';
 
 /** How alert rows leave Home. Owned by the shell so every hop reuses its node-switch path. */
 export interface AlertNavigation {
@@ -103,6 +104,7 @@ export function RecentAlerts({ notifications, nodes, activeNodeId, unreportedNod
     [notifications, nodeScoped, activeNodeId],
   );
   const preview = useMemo(() => alerts.slice(0, RECENT_ALERTS_PREVIEW_SIZE), [alerts]);
+  const rowNames = useMemo(() => distinctNames(preview, (n) => truncateForLabel(n.message)), [preview]);
 
   const scopeNodes = nodes.filter(n => isInNodeScope(n.id, nodeScoped, activeNodeId));
   const silentNodes = scopeNodes.filter(n => unreportedNodeIds?.has(n.id) ?? false);
@@ -196,7 +198,7 @@ export function RecentAlerts({ notifications, nodes, activeNodeId, unreportedNod
                     <div className="flex items-center justify-end gap-0.5">
                       {/* Hover- or focus-revealed like the bell's row actions; always visible below `md`. */}
                       <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 max-md:opacity-100">
-                        {canMute ? <NotificationMuteMenu notif={n} /> : null}
+                        {canMute ? <NotificationMuteMenu notif={n} name={rowNames.get(n) ?? n.message} /> : null}
                         {n.is_read ? null : (
                           <Button
                             type="button"
@@ -204,7 +206,7 @@ export function RecentAlerts({ notifications, nodes, activeNodeId, unreportedNod
                             size="icon"
                             className="h-6 w-6"
                             title="Mark read"
-                            aria-label="Mark read"
+                            aria-label={cardActionLabel('Mark read', rowNames.get(n))}
                             onClick={(e) => { e.stopPropagation(); onMarkRead(n); }}
                           >
                             <Check className="h-3 w-3" strokeWidth={1.5} />

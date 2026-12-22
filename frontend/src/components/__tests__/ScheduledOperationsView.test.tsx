@@ -151,7 +151,7 @@ describe('ScheduledOperationsView', () => {
     render(<ScheduledOperationsView />);
 
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
     await waitFor(() => expect(screen.getAllByRole('combobox')[2]).toHaveTextContent('web'));
   });
 
@@ -294,7 +294,7 @@ describe('ScheduledOperationsView', () => {
 
     render(<ScheduledOperationsView />);
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('The saved service selection (web) is not in this stack');
     const update = screen.getByRole('button', { name: 'Update' });
@@ -330,7 +330,7 @@ describe('ScheduledOperationsView', () => {
 
     render(<ScheduledOperationsView />);
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('The saved service selection (cache) is not in this stack');
     await userEvent.click(screen.getByRole('checkbox', { name: /Target all services in this stack/ }));
@@ -364,7 +364,7 @@ describe('ScheduledOperationsView', () => {
 
     render(<ScheduledOperationsView />);
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
     expect(await screen.findByRole('alert')).toHaveTextContent('The saved service selection (cache) is not in this stack');
 
     const api = await screen.findByRole('checkbox', { name: 'api' });
@@ -406,12 +406,12 @@ describe('ScheduledOperationsView', () => {
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
 
     const rowA = screen.getByText('edit-a').closest('tr');
-    await userEvent.click(within(rowA!).getByRole('button', { name: 'Edit' }));
+    await userEvent.click(within(rowA!).getByRole('button', { name: /^Edit: / }));
     expect(await screen.findByRole('checkbox', { name: 'api' })).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
     const rowB = screen.getByText('edit-b').closest('tr');
-    await userEvent.click(within(rowB!).getByRole('button', { name: 'Edit' }));
+    await userEvent.click(within(rowB!).getByRole('button', { name: /^Edit: / }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('The saved service selection (cache) is not in this stack');
     expect(screen.getByRole('button', { name: 'Update' })).toBeDisabled();
@@ -430,7 +430,7 @@ describe('ScheduledOperationsView', () => {
 
     render(<ScheduledOperationsView />);
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
 
     const update = screen.getByRole('button', { name: 'Update' });
     expect(update).toBeEnabled();
@@ -458,7 +458,7 @@ describe('ScheduledOperationsView', () => {
 
     render(<ScheduledOperationsView />);
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
 
     const mariadb = await screen.findByRole('checkbox', { name: 'mariadb' });
     expect(mariadb).toBeChecked();
@@ -1013,7 +1013,7 @@ describe('ScheduledOperationsView', () => {
     render(<ScheduledOperationsView />);
 
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
     await userEvent.click(screen.getAllByRole('combobox')[0]);
     await userEvent.click(await screen.findByRole('button', { name: 'Create Fleet Snapshot' }));
     await userEvent.click(screen.getByRole('button', { name: 'Update' }));
@@ -1149,7 +1149,7 @@ describe('ScheduledOperationsView', () => {
       render(<ScheduledOperationsView />);
 
       await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-      await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+      await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
 
       expect(screen.getByRole('radio', { name: 'Simple' })).toHaveAttribute('aria-checked', 'true');
       expect(screen.getByRole('radio', { name: 'Daily' })).toHaveAttribute('aria-checked', 'true');
@@ -1167,7 +1167,7 @@ describe('ScheduledOperationsView', () => {
       render(<ScheduledOperationsView />);
 
       await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-      await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+      await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
       await userEvent.click(screen.getByRole('button', { name: 'Update' }));
 
       await waitFor(() => {
@@ -1184,7 +1184,7 @@ describe('ScheduledOperationsView', () => {
       render(<ScheduledOperationsView />);
 
       await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-      await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+      await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
 
       expect(screen.getByRole('radio', { name: 'Advanced' })).toHaveAttribute('aria-checked', 'true');
       expect(screen.getByDisplayValue('*/15 * * * *')).toBeInTheDocument();
@@ -1255,7 +1255,7 @@ describe('ScheduledOperationsView', () => {
       });
       render(<ScheduledOperationsView />);
       await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-      await userEvent.click(await screen.findByRole('button', { name: 'Execution history' }));
+      await userEvent.click(await screen.findByRole('button', { name: /^Execution history: / }));
       const output = await screen.findByTitle('pruned 3 images');
       return output.parentElement as HTMLElement;
     }

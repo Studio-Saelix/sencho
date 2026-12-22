@@ -8,6 +8,7 @@ import { useDensity } from '@/hooks/use-density';
 import { formatAgeShort } from '@/lib/relativeTime';
 import { cn } from '@/lib/utils';
 import { copyToClipboard } from '@/lib/clipboard';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 export type RoutingNodeState = 'meshed' | 'idle' | 'connecting' | 'degraded' | 'offline';
 
@@ -290,7 +291,7 @@ function CompactBody(props: BodyChrome) {
                         onClick={onShowDiagnostics}
                         disabled={diagnosticsDisabled}
                         className="h-7 w-7 p-0"
-                        aria-label="Diagnostics"
+                        aria-label={cardActionLabel('Diagnostics', name)}
                     >
                         <ServerCog className="w-3 h-3" />
                     </Button>

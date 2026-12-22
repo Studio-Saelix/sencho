@@ -50,6 +50,7 @@ import {
 } from '@/lib/scheduledActions';
 import { useAuth } from '@/context/AuthContext';
 import { LabelNameAutocomplete, type LabelNameSuggestion } from '@/components/labels/LabelNameAutocomplete';
+import { cardActionLabel, distinctNames } from '@/lib/a11yLabels';
 
 const DEFAULT_PRUNE_TARGETS = ['containers', 'images', 'networks', 'volumes'];
 
@@ -170,6 +171,9 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
   const filteredTasks = filterNodeId != null
     ? tasks.filter(t => t.node_id === filterNodeId)
     : tasks;
+  // Task names are free text and runs have only a start time, so both can repeat.
+  const taskNames = distinctNames(filteredTasks, t => t.name);
+  const runNames = distinctNames(runs, r => new Date(r.started_at).toLocaleString());
   const filterNodeName = filterNodeId != null
     ? nodes.find(n => n.id === filterNodeId)?.name
     : null;
@@ -1006,7 +1010,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <Button variant="ghost" size="sm" onClick={() => handleRunNow(task)} disabled={runningTaskId === task.id} aria-label="Run now">
+                              <Button variant="ghost" size="sm" onClick={() => handleRunNow(task)} disabled={runningTaskId === task.id} aria-label={cardActionLabel('Run now', taskNames.get(task))}>
                                 <Play className={`w-4 h-4 ${runningTaskId === task.id ? 'animate-pulse' : ''}`} strokeWidth={1.5} />
                               </Button>
                             </TooltipTrigger>
@@ -1016,7 +1020,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <Button variant="ghost" size="sm" onClick={() => openRuns(task)} aria-label="Execution history">
+                              <Button variant="ghost" size="sm" onClick={() => openRuns(task)} aria-label={cardActionLabel('Execution history', taskNames.get(task))}>
                                 <History className="w-4 h-4" strokeWidth={1.5} />
                               </Button>
                             </TooltipTrigger>
@@ -1026,7 +1030,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <Button variant="ghost" size="sm" onClick={() => openEdit(task)} aria-label="Edit">
+                              <Button variant="ghost" size="sm" onClick={() => openEdit(task)} aria-label={cardActionLabel('Edit', taskNames.get(task))}>
                                 <Pencil className="w-4 h-4" strokeWidth={1.5} />
                               </Button>
                             </TooltipTrigger>
@@ -1036,7 +1040,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(task)} className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground" aria-label="Delete">
+                              <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(task)} className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground" aria-label={cardActionLabel('Delete', taskNames.get(task))}>
                                 <Trash2 className="w-4 h-4" strokeWidth={1.5} />
                               </Button>
                             </TooltipTrigger>
@@ -1525,7 +1529,7 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                               <TooltipProvider>
                                 <Tooltip>
                                   <TooltipTrigger asChild>
-                                    <Button
+                                    <Button aria-label={cardActionLabel('Copy details', runNames.get(run))}
                                       variant="ghost"
                                       size="icon"
                                       className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
@@ -1558,10 +1562,10 @@ export default function ScheduledOperationsView({ filterNodeId, onClearFilter, p
                     Page {runsPage} of {Math.ceil(runsTotal / runsLimit)}
                   </p>
                   <div className="flex items-center gap-2">
-                    <Button variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage - 1)} disabled={runsPage <= 1}>
+                    <Button aria-label="Previous page" variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage - 1)} disabled={runsPage <= 1}>
                       <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
                     </Button>
-                    <Button variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage + 1)} disabled={runsPage >= Math.ceil(runsTotal / runsLimit)}>
+                    <Button aria-label="Next page" variant="outline" size="sm" onClick={() => openRuns(runsTask, runsPage + 1)} disabled={runsPage >= Math.ceil(runsTotal / runsLimit)}>
                       <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
                     </Button>
                   </div>

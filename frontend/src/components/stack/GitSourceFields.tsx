@@ -10,6 +10,7 @@ import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
 import { Textarea } from '@/components/ui/textarea';
 import { GitComposeFilePicker, type GitBrowseResult } from './GitComposeFilePicker';
+import { hitTarget } from '@/lib/hit-target';
 
 interface HostKeyRotationWarning {
   previous: string;
@@ -303,7 +304,7 @@ export function GitSourceFields({
                 onClick={() => !disabled && onAuthTypeChange('none')}
                 disabled={disabled}
                 className={cn(
-                  'flex-1 rounded-md border px-3 py-1.5 text-xs transition-colors',
+                  hitTarget('grow', 'flex-1 rounded-md border px-3 py-1.5 text-xs transition-colors'),
                   authType === 'none'
                     ? 'border-brand/60 bg-brand/5'
                     : 'border-glass-border hover:border-card-border-hover',
@@ -316,7 +317,7 @@ export function GitSourceFields({
                 onClick={() => !disabled && onAuthTypeChange('token')}
                 disabled={disabled}
                 className={cn(
-                  'flex-1 rounded-md border px-3 py-1.5 text-xs transition-colors',
+                  hitTarget('grow', 'flex-1 rounded-md border px-3 py-1.5 text-xs transition-colors'),
                   authType === 'token'
                     ? 'border-brand/60 bg-brand/5'
                     : 'border-glass-border hover:border-card-border-hover',
@@ -329,7 +330,7 @@ export function GitSourceFields({
                 onClick={() => !disabled && onAuthTypeChange('deploy_key')}
                 disabled={disabled}
                 className={cn(
-                  'flex-1 rounded-md border px-3 py-1.5 text-xs transition-colors',
+                  hitTarget('grow', 'flex-1 rounded-md border px-3 py-1.5 text-xs transition-colors'),
                   authType === 'deploy_key'
                     ? 'border-brand/60 bg-brand/5'
                     : 'border-glass-border hover:border-card-border-hover',

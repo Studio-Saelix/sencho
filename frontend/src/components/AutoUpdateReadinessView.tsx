@@ -373,11 +373,14 @@ function OpenEditorButton({ stack, nodeId, title, className }: { stack: string; 
 
 function StackReadinessCard({
   card,
+  nodeName,
   canServiceUpdate = false,
   onApply,
   onApplyService,
 }: {
   card: StackCard;
+  /** The same stack name can sit on several nodes, so names carry the node. */
+  nodeName: string;
   canServiceUpdate?: boolean;
   onApply: (stack: string, nodeId: number) => void;
   onApplyService?: (stack: string, nodeId: number, serviceName: string) => void;
@@ -501,7 +504,7 @@ function StackReadinessCard({
                     · {updatingImageCount} services
                   </span>
                 )}
-                <ImageSourceMenu imageRef={p.summary.primary_image} />
+                <ImageSourceMenu imageRef={p.summary.primary_image} subject={`${stack} on ${nodeName}`} />
               </div>
 
               <UpdateServiceNotes
@@ -799,6 +802,7 @@ function NodeGroupSection({
           <StackReadinessCard
             key={`${card.nodeId}::${card.stack}`}
             card={card}
+            nodeName={group.nodeName}
             canServiceUpdate={canServiceUpdate}
             onApply={onApply}
             onApplyService={onApplyService}
@@ -932,7 +936,7 @@ function ReadinessTableRow({
               type="button"
               onClick={onToggle}
               aria-expanded={expanded}
-              aria-label={`${expanded ? 'Hide' : 'Show'} details for ${stack}`}
+              aria-label={`${expanded ? 'Hide' : 'Show'} details for ${stack} on ${nodeName}`}
               className="flex h-6 w-6 items-center justify-center rounded text-stat-subtitle hover:text-stat-value focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <ChevronRight
@@ -956,7 +960,7 @@ function ReadinessTableRow({
               {updatingImages.length > 1 && (
                 <span className="text-stat-subtitle/60">· {updatingImages.length} services</span>
               )}
-              <ImageSourceMenu imageRef={preview.summary.primary_image} />
+              <ImageSourceMenu imageRef={preview.summary.primary_image} subject={`${stack} on ${nodeName}`} />
             </span>
           )}
         </TableCell>
@@ -999,7 +1003,7 @@ function ReadinessTableRow({
           <TableCell colSpan={COLUMN_COUNT - 1} className="space-y-3">
             <div className="inline-flex items-center gap-1.5 font-mono text-[11px] text-stat-subtitle/80 2xl:hidden">
               <span>{preview.summary.primary_image ?? '-'}</span>
-              <ImageSourceMenu imageRef={preview.summary.primary_image} />
+              <ImageSourceMenu imageRef={preview.summary.primary_image} subject={`${stack} on ${nodeName}`} />
             </div>
             {preview.summary.verification_failed && preview.summary.has_update && (
               <div className="font-mono text-[11px] text-warning" data-testid="readiness-verification-warning">

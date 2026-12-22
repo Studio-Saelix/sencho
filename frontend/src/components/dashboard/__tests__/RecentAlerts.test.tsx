@@ -237,7 +237,7 @@ describe('RecentAlerts row actions', () => {
     // The row stays a table row; its primary cell carries the button.
     expect(row).not.toHaveAttribute('role');
     fireEvent.click(within(row).getAllByRole('cell')[2]);
-    within(row).getByRole('button', { name: /web crashed/ }).focus();
+    within(row).getByRole('button', { name: /^web crashed/ }).focus();
     await user.keyboard('{Enter}');
     expect(navigation.open).toHaveBeenCalledTimes(2);
     expect(navigation.open).toHaveBeenCalledWith(expect.objectContaining({ kind: 'stack', nodeId: 1, stackName: 'web' }));
@@ -335,7 +335,7 @@ describe('RecentAlerts read and mute', () => {
     const target = notif({ id: 5, message: 'disk is full', stack_name: 'web' });
     const { navigation } = renderAlerts({ notifications: [target], onMarkRead });
 
-    await user.click(screen.getByRole('button', { name: 'Mark read' }));
+    await user.click(screen.getByRole('button', { name: /^Mark read: / }));
 
     expect(onMarkRead).toHaveBeenCalledTimes(1);
     expect(onMarkRead).toHaveBeenCalledWith(expect.objectContaining({ id: 5, nodeId: 1 }));
@@ -344,7 +344,7 @@ describe('RecentAlerts read and mute', () => {
 
   it('offers no Mark read on a row that is already read', () => {
     renderAlerts({ notifications: [notif({ is_read: 1, stack_name: 'web' })] });
-    expect(screen.queryByRole('button', { name: 'Mark read' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Mark read: / })).not.toBeInTheDocument();
   });
 
   it('hands the row to its own node when two nodes share an id', async () => {
@@ -362,7 +362,7 @@ describe('RecentAlerts read and mute', () => {
     });
 
     const row = screen.getByText('on node two').closest('[data-testid="recent-alert-row"]') as HTMLElement;
-    await user.click(within(row).getByRole('button', { name: 'Mark read' }));
+    await user.click(within(row).getByRole('button', { name: /^Mark read: / }));
 
     expect(onMarkRead).toHaveBeenCalledWith(expect.objectContaining({ id: 7, nodeId: 2 }));
   });
@@ -370,11 +370,11 @@ describe('RecentAlerts read and mute', () => {
   it('shows Mute only when the account can create mute rules', () => {
     const rows = [notif({ stack_name: 'web' })];
     const first = renderAlerts({ notifications: rows, canMute: false });
-    expect(screen.queryByRole('button', { name: 'Mute options' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Mute options: / })).not.toBeInTheDocument();
     first.unmount();
 
     renderAlerts({ notifications: rows, canMute: true });
-    expect(screen.getByRole('button', { name: 'Mute options' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Mute options: / })).toBeInTheDocument();
   });
 
   it('mutes from the menu without navigating', async () => {
@@ -383,7 +383,7 @@ describe('RecentAlerts read and mute', () => {
     const target = notif({ id: 9, stack_name: 'web', category: 'monitor_alert' });
     const { navigation } = renderAlerts({ notifications: [target], canMute: true });
 
-    await user.click(screen.getByRole('button', { name: 'Mute options' }));
+    await user.click(screen.getByRole('button', { name: /^Mute options: / }));
     await user.click(await screen.findByRole('menuitem', { name: 'Mute this stack' }));
 
     expect(createMuteFromNotification).toHaveBeenCalledWith(expect.objectContaining({ id: 9 }), 'stack');

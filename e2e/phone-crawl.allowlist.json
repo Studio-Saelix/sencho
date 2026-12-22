@@ -1,0 +1,18 @@
+{
+  "exceptions": [
+    {
+      "id": "console-terminal-input",
+      "selector": "textarea.xterm-helper-textarea",
+      "kind": "exclude",
+      "reason": "The terminal's hidden keyboard-capture textarea is invisible and never a tap target; the visible terminal surface is what a finger meets."
+    },
+    {
+      "id": "slider-thumb",
+      "selector": "[role=\"slider\"]",
+      "kind": "through",
+      "through": "[data-slot=\"slider\"], span.touch-none",
+      "reason": "A slider thumb is dragged inside its track; the whole slider root is the touch target, so the root's hit area must be 44px or more."
+    }
+  ],
+  "emptyScreens": []
+}

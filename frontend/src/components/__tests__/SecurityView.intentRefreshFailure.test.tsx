@@ -422,7 +422,7 @@ describe('SecurityView after a save whose summary reread fails', () => {
     render(<SecurityView activeTab="images" onTabChange={vi.fn()} />);
     expect(await screen.findByText('Intent: not classified (+20)')).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Network exposed: choose a service for / }));
     await userEvent.click(await screen.findByRole('button', { name: 'Change intent for web/svc0' }));
     await userEvent.click(await screen.findByRole('button', { name: 'lan' }));
     await waitFor(() => expect(toasts.error).toHaveBeenCalledWith('Could not refresh security data'));
@@ -501,7 +501,7 @@ describe('SecurityView after a save whose summary reread fails', () => {
 
       // Every service is classified now, so the warning the hidden one could hold is gone.
       expect(screen.queryByText(/not classified/)).not.toBeInTheDocument();
-      await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service' }));
+      await userEvent.click(screen.getByRole('button', { name: /^Network exposed: choose a service for / }));
       expect(await screen.findByRole('button', { name: 'Change intent for web/hidden' })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Change intent for web/svc0' })).toBeInTheDocument();
     });
@@ -526,7 +526,7 @@ describe('SecurityView after a save whose summary reread fails', () => {
       await waitFor(() => expect(toasts.error).toHaveBeenCalledWith('Could not refresh security data'));
 
       expect(screen.queryByText('Exposure conflicts with declared intent')).not.toBeInTheDocument();
-      await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service' }));
+      await userEvent.click(screen.getByRole('button', { name: /^Network exposed: choose a service for / }));
       expect(await screen.findByRole('button', { name: 'Change intent for web/hidden' })).toBeInTheDocument();
     });
 
@@ -534,7 +534,7 @@ describe('SecurityView after a save whose summary reread fails', () => {
       await saveHidden('internal');
 
       expect(screen.getByText('Intent mismatch: internal (+20)')).toBeInTheDocument();
-      await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service' }));
+      await userEvent.click(screen.getByRole('button', { name: /^Network exposed: choose a service for / }));
       expect(await screen.findByRole('button', { name: 'Change intent for web/hidden' })).toBeInTheDocument();
     });
   });

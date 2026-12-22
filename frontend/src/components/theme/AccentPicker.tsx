@@ -1,4 +1,5 @@
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 import { ACCENTS, type AccentId } from '@/hooks/use-theme';
 import { useRovingRadio } from './useRovingRadio';
 
@@ -34,7 +35,7 @@ export function AccentPicker({ value, onChange, className }: AccentPickerProps) 
                         onClick={() => onChange(a.id)}
                         {...itemProps(i)}
                         className={cn(
-                            'flex h-8 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50',
+                            hitTarget('grow', 'flex h-8 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50'),
                             active ? 'border-card-border-hover bg-card' : 'border-card-border hover:bg-accent',
                         )}
                     >

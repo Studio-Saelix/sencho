@@ -56,6 +56,8 @@ import type { StackServiceUpdateStatus } from '@/types/imageUpdates';
 import { isConfirmedServiceUpdate } from '@/types/imageUpdates';
 import { serviceUpdateButtonState } from './serviceUpdatePolicy';
 import { isServiceStoppable, type StackRuntimeMode } from './stackRuntimeMode';
+import { hitTarget } from '@/lib/hit-target';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 const extractUptime = (status: string | undefined): string | null => {
     if (!status) return null;
@@ -662,7 +664,7 @@ export function ContainersHealth({
 
     // Read-only users get no lifecycle kebab at all: it holds only Start/Stop/
     // Restart, and the backend refuses those without `stack:deploy`.
-    const renderServiceLifecycleMenu = (serviceName: string, serviceIsActive: boolean) => {
+    const renderServiceLifecycleMenu = (serviceName: string, serviceIsActive: boolean, cardName = serviceName) => {
         if (!canDeploy) return null;
         return (
             <DropdownMenu>
@@ -671,7 +673,7 @@ export function ContainersHealth({
                         size="icon"
                         variant="ghost"
                         className="h-7 w-7 rounded-md max-md:h-11 max-md:w-11"
-                        aria-label="Service actions"
+                        aria-label={cardActionLabel('Service actions', cardName)}
                     >
                         <MoreVertical className="h-3.5 w-3.5" strokeWidth={1.5} />
                     </Button>
@@ -714,6 +716,11 @@ export function ContainersHealth({
 
                         const containerName = displayContainerName(container);
                         const composeService = container.Service;
+                        // Icon buttons repeat on every card, so each name carries the card's
+                        // service, or the container when the service has more than one card.
+                        const cardName = composeService && safeContainers.filter(c => c.Service === composeService).length === 1
+                            ? composeService
+                            : containerName;
                         const isActive = container.State === 'running' || container.State === 'paused';
                         const health = container.healthStatus;
                         const uptime = isActive ? extractUptime(container.Status) : null;
@@ -772,6 +779,7 @@ export function ContainersHealth({
                                                             publicPort={mainPort}
                                                             privatePort={mainPortPrivate}
                                                             serviceName={composeService}
+                                                            cardName={cardName}
                                                             entry={serviceUrlEntry}
                                                             node={activeNode}
                                                             canEdit={canEditServiceUrl}
@@ -800,6 +808,7 @@ export function ContainersHealth({
                                         <ImageSourceMenu
                                             imageRef={container.Image}
                                             imageId={container.ImageID}
+                                            subject={cardName}
                                             className="h-7 w-7 rounded-md max-md:h-11 max-md:w-11"
                                         />
                                         <TooltipProvider>
@@ -811,7 +820,7 @@ export function ContainersHealth({
                                                 className="h-7 w-7 rounded-md max-md:h-11 max-md:w-11"
                                                 onClick={() => openLogViewer(container?.Id, containerName)}
                                                 disabled={!isActive}
-                                                aria-label="View logs"
+                                                aria-label={cardActionLabel('View logs', cardName)}
                                               >
                                                 <ScrollText className="h-3.5 w-3.5" strokeWidth={1.5} />
                                               </Button>
@@ -832,7 +841,7 @@ export function ContainersHealth({
                                                     onInspectImage(container.ImageID, container.Image ?? '');
                                                   }}
                                                   disabled={!container.ImageID}
-                                                  aria-label="Inspect image"
+                                                  aria-label={cardActionLabel('Inspect image', cardName)}
                                                 >
                                                   <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
                                                 </Button>
@@ -850,7 +859,7 @@ export function ContainersHealth({
                                                   variant="ghost"
                                                   className="h-7 w-7 rounded-md max-md:h-11 max-md:w-11"
                                                   onClick={() => onOpenServiceMonitor(composeService)}
-                                                  aria-label={`Monitor ${composeService}`}
+                                                  aria-label={cardName === composeService ? `Monitor ${composeService}` : cardActionLabel(`Monitor ${composeService}`, cardName)}
                                                 >
                                                   <HeartPulse className="h-3.5 w-3.5" strokeWidth={1.5} />
                                                 </Button>
@@ -869,7 +878,7 @@ export function ContainersHealth({
                                                   className="h-7 w-7 rounded-md max-md:h-11 max-md:w-11"
                                                   onClick={() => openBashModal(container?.Id, containerName)}
                                                   disabled={!isActive}
-                                                  aria-label="Open bash shell"
+                                                  aria-label={cardActionLabel('Open bash shell', cardName)}
                                                 >
                                                   <Terminal className="h-3.5 w-3.5" strokeWidth={1.5} />
                                                 </Button>
@@ -882,6 +891,7 @@ export function ContainersHealth({
                                             renderServiceLifecycleMenu(
                                                 container.Service,
                                                 isServiceStoppable([container]),
+                                                cardName,
                                             )
                                         )}
                                     </div>
@@ -1159,7 +1169,7 @@ export function StackLogsSection({ stackName, logsMode, setLogsMode, showService
                         type="button"
                         onClick={() => setLogsMode('structured')}
                         className={cn(
-                            'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors',
+                            hitTarget('grow', 'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors'),
                             logsMode === 'structured' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground',
                         )}
                     >
@@ -1169,7 +1179,7 @@ export function StackLogsSection({ stackName, logsMode, setLogsMode, showService
                         type="button"
                         onClick={() => setLogsMode('raw')}
                         className={cn(
-                            'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors',
+                            hitTarget('grow', 'rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors'),
                             logsMode === 'raw' ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground',
                         )}
                     >
