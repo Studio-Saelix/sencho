@@ -126,7 +126,7 @@ const {
   mockCompensateWithCandidate: vi.fn().mockResolvedValue(true),
   mockBuildUnifiedHeldImagePredicate: vi.fn().mockReturnValue(() => false),
   mockGetRecovery: vi.fn().mockReturnValue(undefined),
-  mockFsStat: vi.fn().mockResolvedValue({ isDirectory: () => true }),
+  mockFsStat: vi.fn().mockResolvedValue({ isDirectory: () => true, isFile: () => false }),
   mockPromisesMkdtemp: vi.fn<(prefix: string) => Promise<string>>().mockResolvedValue('/tmp/sencho-digest-pins-XXXX'),
   mockPromisesWriteFile: vi.fn<(path: string, data: string | Buffer, opts?: unknown) => Promise<void>>().mockResolvedValue(undefined),
   mockPromisesRm: vi.fn<(path: string, opts?: unknown) => Promise<void>>().mockResolvedValue(undefined),
@@ -163,8 +163,14 @@ vi.mock('../services/preparedSourceStore', () => ({
 
 vi.mock('child_process', () => ({ spawn: mockSpawn, execFile: vi.fn() }));
 
-vi.mock('fs', () => ({
+vi.mock('fs', async () => {
+  const { constants } = await vi.importActual<typeof import('fs')>('fs');
+  // Every deploy reads the stack's env files for SOPS ciphertext; none exist here.
+  const absent = () => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+  return {
+  constants,
   default: {
+    constants,
     existsSync: () => false,
     mkdtempSync: (...args: unknown[]) => mockMkdtempSync(...args),
     writeFileSync: (...args: unknown[]) => mockWriteFileSync(...args),
@@ -175,6 +181,8 @@ vi.mock('fs', () => ({
       mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
       writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
       rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
+      readFile: absent,
+      open: absent,
     },
   },
   existsSync: () => false,
@@ -187,8 +195,11 @@ vi.mock('fs', () => ({
     mkdtemp: (prefix: string) => mockPromisesMkdtemp(prefix),
     writeFile: (path: string, data: string | Buffer, opts?: unknown) => mockPromisesWriteFile(path, data, opts),
     rm: (path: string, opts?: unknown) => mockPromisesRm(path, opts),
+    readFile: absent,
+    open: absent,
   },
-}));
+};
+});
 
 const { mockEvaluateDockerEndpointGuard } = vi.hoisted(() => ({
   mockEvaluateDockerEndpointGuard: vi.fn(),
@@ -468,7 +479,7 @@ beforeEach(() => {
   mockIsMeshStackEnabled.mockReturnValue(false);
   mockCompensateWithCandidate.mockResolvedValue(true);
   mockBuildUnifiedHeldImagePredicate.mockReturnValue(() => false);
-  mockFsStat.mockResolvedValue({ isDirectory: () => true });
+  mockFsStat.mockResolvedValue({ isDirectory: () => true, isFile: () => false });
   mockPromisesMkdtemp.mockResolvedValue('/tmp/sencho-digest-pins-XXXX');
   mockPromisesWriteFile.mockResolvedValue(undefined);
   mockPromisesRm.mockResolvedValue(undefined);

@@ -14,6 +14,7 @@ import { ShowUsageLink } from '@/components/ui/show-usage-link';
 import { parseHostUsage } from '@/lib/hostUsage';
 import { fleetSecondsToMs } from './nodeUtils';
 import { NodeCordonModal } from './NodeCordonModal';
+import { NodeTrustedNetworkField } from './NodeTrustedNetworkField';
 import type { FleetNode, NodeUpdateStatus } from './types';
 import { hitTarget } from '@/lib/hit-target';
 
@@ -75,7 +76,7 @@ export function NodeDetailsSheet({
     canManageNode, onOpenNetworking, onEdit, onDelete, onCordonChange,
     onOpenRemoteAdministration, onOpenNodeDiagnostics,
 }: NodeDetailsSheetProps) {
-    const { nodes: registryNodes, nodeMeta, refreshNodeMeta } = useNodes();
+    const { nodes: registryNodes, nodeMeta, refreshNodeMeta, refreshNodes } = useNodes();
     const [capabilitiesExpanded, setCapabilitiesExpanded] = useState(false);
     const [cordonOpen, setCordonOpen] = useState(false);
     const nodeId = node?.id ?? null;
@@ -410,6 +411,15 @@ export function NodeDetailsSheet({
                             <p className="text-xs mt-0.5">{registryNode?.created_at ? formatTimestamp(registryNode.created_at) : 'Unknown'}</p>
                         </Field>
                     </div>
+                    {!isLocal && registryNode && (
+                        <NodeTrustedNetworkField
+                            nodeId={registryNode.id}
+                            nodeName={registryNode.name}
+                            trusted={registryNode.env_trusted_network === true}
+                            canManage={canManageNode}
+                            onChanged={refreshNodes}
+                        />
+                    )}
                 </div>
             </SheetSection>
         </SystemSheet>

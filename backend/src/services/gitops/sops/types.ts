@@ -1,3 +1,5 @@
+import type { MissedOnNode } from '../../../types/gitProjectManifest';
+
 /** How a managed input's on-disk bytes are encrypted. */
 export type InputEncryptionKind = 'none' | 'sops-age' | 'sops-unsupported';
 
@@ -20,6 +22,8 @@ export type SecretCapabilityInput = {
   sourcePath: string | null;
   /** Stack-relative ciphertext path at this generation. Recovery overlay fails closed when this is missing. */
   materializedPath: string | null;
+  /** Set when the repository holds this env file and Compose on a rollout's nodes would not find it. */
+  missedOnNode?: MissedOnNode;
 };
 
 /** Redacted capability metadata stored on generations; never contains secret values. */

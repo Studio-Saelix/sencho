@@ -13,6 +13,8 @@ import {
 } from './DatabaseService';
 import { BlueprintReconciler, type ReconcileDecision } from './BlueprintReconciler';
 import { GitOpsStore } from './gitops/store';
+import { bundleProblemReason, isHostOwnedEnvFilePath, normalizeEnvInputPath, readAppliedDeliveryBundle } from './gitops/blueprintEnvInputs';
+import { sanitizeForLog } from '../utils/safeLog';
 import { GitOpsTransitions } from './gitops/transitions';
 import { projectBlueprintRevision } from '../helpers/gitopsResponse';
 import type {
@@ -734,10 +736,55 @@ async function applyCreateNameConflictBlockers(
     }
 }
 
+/**
+ * What a Git-managed Blueprint's rollout sends, for the preview: the accepted
+ * generation's compose, the env_file warnings the delivered files answer, and
+ * the materialized files the rollout does not deliver. Null for an Inline
+ * Blueprint or one whose generation cannot be read, which keeps the snapshot
+ * reading.
+ */
+async function gitManagedDeliveryPreview(blueprintId: number): Promise<{
+    composeContent: string;
+    deliveredEnvWarningIds: Set<string>;
+    notDelivered: string[];
+    /** True when the generation holds more such files than `notDelivered` names. */
+    notDeliveredTruncated: boolean;
+    /** Refusals for env files the repository holds and a node would not find, which no other warning names. */
+    leftBehind: string[];
+} | null> {
+    const store = GitOpsStore.getInstance();
+    const app = store.getLiveBlueprintApplication(blueprintId);
+    if (!app || app.target_mode !== 'blueprint' || !app.accepted_generation_id) return null;
+    const generation = store.getGeneration(app.accepted_generation_id);
+    if (!generation) return null;
+    try {
+        const bundle = await readAppliedDeliveryBundle(app, generation);
+        const delivered = new Set(bundle.envInputs.map((input) => input.path));
+        const deliveredEnvWarningIds = new Set<string>();
+        for (const entry of extractRequirements(bundle.composeContent).requirements.envFiles) {
+            const rel = normalizeEnvInputPath(entry.path);
+            if (rel && delivered.has(rel)) deliveredEnvWarningIds.add(`req:envfile:${entry.path}`);
+        }
+        const missed = bundle.problems.filter((problem) => problem.kind === 'project_directory' || isHostOwnedEnvFilePath(problem.path));
+        // The refusal says what to do about the file, so the general warning is not repeated.
+        for (const problem of missed) deliveredEnvWarningIds.add(`req:envfile:${problem.path}`);
+        const leftBehind = missed.map((problem) => bundleProblemReason([problem]));
+        return { composeContent: bundle.composeContent, deliveredEnvWarningIds, notDelivered: bundle.otherInputs, notDeliveredTruncated: bundle.otherInputsTruncated, leftBehind };
+    } catch (err) {
+        console.warn(
+            '[BlueprintPreview] Could not read the accepted generation of Blueprint %d: %s',
+            blueprintId,
+            sanitizeForLog(err instanceof Error ? err.message : String(err)),
+        );
+        return null;
+    }
+}
+
 export function buildBlueprintPreview(
     blueprintId: number,
     options: { gitOps: true },
 ): Promise<BlueprintPreviewResult | null>;
+
 export function buildBlueprintPreview(
     blueprintId: number,
     options?: BlueprintPreviewOptions,
@@ -792,7 +839,14 @@ export async function buildBlueprintPreview(
     const { effectiveApproval, unauthorizedActions, approvalAuthority, approvalHoldReason } =
         composeEffectiveApproval(blueprint, executorActions);
 
-    const { requirements, compat, reqWarnings } = extractRequirements(blueprint.compose_content);
+    // A Git-managed Blueprint deploys its accepted generation, not the frozen
+    // snapshot, so its requirements are read from what the rollout sends.
+    const delivery = await gitManagedDeliveryPreview(blueprint.id);
+    const extracted = extractRequirements(delivery?.composeContent ?? blueprint.compose_content);
+    const { requirements, compat } = extracted;
+    const reqWarnings = delivery
+        ? extracted.reqWarnings.filter((item) => !delivery.deliveredEnvWarningIds.has(item.id))
+        : extracted.reqWarnings;
     const compatibilityWarnings = [...blueprint.classification_reasons, ...compat];
 
     const blockers: PreviewWarningItem[] = [];
@@ -817,6 +871,31 @@ export async function buildBlueprintPreview(
         else warnings.push(item);
     }
     warnings.push(...reqWarnings);
+    for (const message of delivery?.leftBehind ?? []) {
+        warnings.push({ id: `left-behind:${createHashId(message)}`, source: 'requirement', severity: 'warning', message });
+    }
+    if (delivery && delivery.notDelivered.length > 0) {
+        // Not a block: the rollout delivers environment files only, and each
+        // other file the generation holds has to be on the node already.
+        for (const node of BlueprintReconciler.getInstance().listDesiredNodes(blueprint, allNodes)) {
+            for (const rel of delivery.notDelivered) {
+                warnings.push({
+                    id: `undelivered:${node.id}:${rel}`,
+                    source: 'requirement',
+                    severity: 'warning',
+                    message: `${node.name}: ${rel} is not delivered by the rollout and must exist on the node`,
+                });
+            }
+            if (delivery.notDeliveredTruncated) {
+                warnings.push({
+                    id: `undelivered:${node.id}:more`,
+                    source: 'requirement',
+                    severity: 'warning',
+                    message: `${node.name}: more files than listed here are not delivered by the rollout; each must exist on the node`,
+                });
+            }
+        }
+    }
     for (const msg of compatibilityWarnings) {
         warnings.push({ id: `compat:${createHashId(msg)}`, source: 'compat', severity: 'warning', message: msg });
     }

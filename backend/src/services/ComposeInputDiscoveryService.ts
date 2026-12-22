@@ -176,6 +176,45 @@ async function readSubmodulePaths(cloneDir: string): Promise<string[]> {
     }
 }
 
+/** Most links one path may lead through, as Linux allows. */
+const MAX_LINKS_FOLLOWED = 40;
+
+/**
+ * Whether the repository has something other than a directory at this path. A
+ * link on the way is followed only while it stays in the clone: what lies
+ * behind one that leads out is not the repository's, so the answer is no. A
+ * link at the path itself is still something the repository means to provide,
+ * and so is a path that cannot be looked at: the rollout then says so by name.
+ */
+async function repositoryHolds(cloneDir: string, repoPath: string): Promise<boolean> {
+    const root = path.resolve(cloneDir);
+    let at = root;
+    let pending = posixRel(repoPath).split('/').filter(Boolean);
+    let linksFollowed = 0;
+    let isFile = false;
+    while (pending.length > 0) {
+        const next = path.join(at, pending[0]);
+        pending = pending.slice(1);
+        if (!isPathWithinBase(next, root)) return false;
+        try {
+            const stat = await fs.promises.lstat(next);
+            if (stat.isSymbolicLink() && pending.length > 0) {
+                const target = await fs.promises.readlink(next);
+                linksFollowed += 1;
+                if (path.isAbsolute(target) || linksFollowed > MAX_LINKS_FOLLOWED) return false;
+                pending = [...target.split('/').filter(Boolean), ...pending];
+                continue;
+            }
+            isFile = !stat.isDirectory();
+        } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            return code !== 'ENOENT' && code !== 'ENOTDIR';
+        }
+        at = next;
+    }
+    return isFile;
+}
+
 export class ComposeInputDiscoveryService {
     private constructor() {
         // Stateless service; instantiate via getInstance().
@@ -707,6 +746,8 @@ export class ComposeInputDiscoveryService {
             managedBytes += Buffer.byteLength(content, 'utf8');
         }
 
+        const siblingEnvPath = path.posix.join(posixDir(composePaths[0]), '.env');
+
         // Classify the parser's declarations. The parser resolved every path
         // in both coordinate systems (source = repo, materialized = runtime);
         // this loop only classifies against the clone and records entries.
@@ -727,6 +768,9 @@ export class ComposeInputDiscoveryService {
                     sourcePath: null,
                     materializedPath: null,
                     ...(input.sourcePath !== null ? { hostSourcePath: input.sourcePath } : {}),
+                    ...(input.missedOnNode && await repositoryHolds(cloneDir, input.missedOnNode.repoPath)
+                        ? { missedOnNode: input.missedOnNode.missed }
+                        : {}),
                     role: input.role,
                     dependencyKind: kind,
                     ownership: 'unmanaged',
@@ -840,9 +884,15 @@ export class ComposeInputDiscoveryService {
             managedCount += 1;
             managedBytes += classified.sizeBytes;
             const sensitivity: InputSensitivity = isSensitiveKind(kind) ? 'high' : 'medium';
+            let missed = input.missedOnNode?.missed;
+            if (missed && params.syncEnv === true && sourcePath === siblingEnvPath) {
+                // A node reads the synced .env at the stack root, where `.env` leads.
+                missed = { ...missed, declaredPaths: missed.declaredPaths.filter((declared) => path.posix.normalize(declared) !== '.env') };
+            }
             inputs.push({
                 sourcePath,
                 materializedPath,
+                ...(missed ? { missedOnNode: missed } : {}),
                 role: input.role,
                 dependencyKind: kind,
                 ownership: 'managed',
@@ -945,6 +995,13 @@ export class ComposeInputDiscoveryService {
                                 true,
                             ),
                         );
+                    }
+                    if (entry.missedOnNode) {
+                        prior.missedOnNode = {
+                            ...prior.missedOnNode,
+                            ...entry.missedOnNode,
+                            declaredPaths: [...new Set([...(prior.missedOnNode?.declaredPaths ?? []), ...entry.missedOnNode.declaredPaths])],
+                        };
                     }
                     continue;
                 }

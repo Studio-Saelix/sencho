@@ -29,6 +29,12 @@ export type BlueprintDeploymentCause =
   | 'deploy_start'
   | 'deploy_ack'
   | 'deploy_fail'
+  /**
+   * A repair the node refused under its stack lease before it changed
+   * anything, because a delivered environment file was gone. The started
+   * operation ends as a failure that left the workload intact.
+   */
+  | 'deploy_refused'
   | 'name_conflict'
   | 'name_conflict_cleared'
   | 'withdraw_start'
@@ -212,6 +218,9 @@ function record(
         failureClass: cause === 'name_conflict' ? 'name_conflict' : 'post_mutation',
         envelope,
       });
+      return;
+    case 'deploy_refused':
+      tx.blueprintDeployFailed({ applicationId: app.id, nodeId, failureClass: 'env_inputs_absent', envelope });
       return;
     case 'withdraw_start':
       if (!target.intent_revision_id) return;

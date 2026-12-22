@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { GitSourceService, type PublicGitSource, type SourcePolicy } from '../services/GitSourceService';
 import type { EncryptedSourcePolicy } from '../services/gitops/sops/types';
-import { SopsIdentityStore, getEncryptedSourcePolicy, setEncryptedSourcePolicy } from '../services/gitops/sops/identityStore';
+import { InvalidAgeIdentityError, SopsIdentityStore, getEncryptedSourcePolicy, setEncryptedSourcePolicy } from '../services/gitops/sops/identityStore';
 import { GitOpsStore } from '../services/gitops/store';
 import { GitOpsBindingError, GitOpsBindingService } from '../services/gitops/binding';
 import { SourceController } from '../services/gitops/SourceController';
@@ -20,6 +20,7 @@ import { parseComposeSelection, defaultEnvPath } from '../helpers/gitSourceSelec
 import { isValidGitSourcePath, isValidStackName } from '../utils/validation';
 import { sendGitSourceError, webhookPullStatus } from '../utils/gitSourceHttp';
 import { sanitizeForLog } from '../utils/safeLog';
+import { getErrorMessage } from '../utils/errors';
 import { parseStorableRepoUrl, repoUrlRejectionMessage } from '../services/gitops/repoIdentity';
 import { REF_MAX_LEN } from '../services/git/nativeGitTransport';
 import { validateCaBundlePem } from '../services/git/caBundle';
@@ -1236,7 +1237,15 @@ stackGitSourceRouter.post('/:stackName/git-source/sops-identities/import', async
     });
     res.status(201).json(imported);
   } catch (error) {
-    res.status(400).json({ error: (error as Error).message || 'Could not import identity' });
+    // A pasted key that does not parse gets a fixed message; nothing else that
+    // failed while handling it reaches the response, since its text may quote
+    // the key.
+    if (error instanceof InvalidAgeIdentityError) {
+      res.status(400).json({ error: error.message, code: 'invalid_age_identity' });
+      return;
+    }
+    console.error('[GitSources] SOPS identity import failed:', sanitizeForLog(getErrorMessage(error, 'unknown')));
+    res.status(500).json({ error: 'Could not import identity' });
   }
 });
 

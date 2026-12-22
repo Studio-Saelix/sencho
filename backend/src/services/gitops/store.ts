@@ -271,6 +271,17 @@ export class GitOpsStore {
   }
 
   /**
+   * Every application that has belonged to a Blueprint, live or not: where its
+   * nodes were placed outlives the application, and a node may still hold that
+   * Blueprint's keys.
+   */
+  listApplicationIdsForBlueprint(blueprintId: number): string[] {
+    return (this.db().prepare(
+      'SELECT id FROM gitops_applications WHERE blueprint_id = ?',
+    ).all(blueprintId) as Array<{ id: string }>).map((row) => row.id);
+  }
+
+  /**
    * The live application for a Blueprint, in either Blueprint mode.
    *
    * One query across both modes because a Blueprint owns at most one live
@@ -1122,6 +1133,15 @@ export class GitOpsStore {
     );
   }
 
+  /**
+   * Record the digest over the environment files a generation declares. Written
+   * by a rollout when it reads the generation; the files themselves never
+   * change, so a second write records the same value.
+   */
+  setGenerationEnvInputsDigest(generationId: string, digest: string): void {
+    this.db().prepare('UPDATE gitops_generations SET env_inputs_digest = ? WHERE id = ?').run(digest, generationId);
+  }
+
   insertArtifactSet(row: GitOpsArtifactSetRow): void {
     const evidence = decodeArtifactEvidenceJson(row.evidence_json);
     if (evidence.kind !== row.qualification) {
@@ -1264,8 +1284,9 @@ export class GitOpsStore {
         failure_stage, failure_class, failure_at, recovery_ref, recovery_generation_id,
         recovery_phase, recovery_failure_class, recovery_failure_at, interruption_stage, interruption_at, interruption_operation_id,
         interruption_generation_id, interruption_intent_revision_id, interruption_rollout_candidate_id,
-        pause_at, pause_reason, retry_at, suspended_at, partial_json, evidence_limitations_json, updated_at
-      ) VALUES (${Array(59).fill('?').join(', ')})
+        pause_at, pause_reason, retry_at, suspended_at, partial_json, evidence_limitations_json,
+        applied_env_inputs_digest, kept_env_files_json, updated_at
+      ) VALUES (${Array(61).fill('?').join(', ')})
       ON CONFLICT(application_id, node_id) DO UPDATE SET
         target_status=excluded.target_status,
         desired_generation_id=excluded.desired_generation_id,
@@ -1323,6 +1344,8 @@ export class GitOpsStore {
         suspended_at=excluded.suspended_at,
         partial_json=excluded.partial_json,
         evidence_limitations_json=excluded.evidence_limitations_json,
+        applied_env_inputs_digest=excluded.applied_env_inputs_digest,
+        kept_env_files_json=excluded.kept_env_files_json,
         updated_at=excluded.updated_at`,
     ).run(
       row.application_id, row.node_id, row.target_status, row.desired_generation_id, row.candidate_generation_id,
@@ -1340,7 +1363,8 @@ export class GitOpsStore {
       row.recovery_phase, row.recovery_failure_class, row.recovery_failure_at, row.interruption_stage, row.interruption_at, row.interruption_operation_id,
       row.interruption_generation_id, row.interruption_intent_revision_id, row.interruption_rollout_candidate_id,
       row.pause_at, row.pause_reason, row.retry_at, row.suspended_at, row.partial_json,
-      row.evidence_limitations_json, row.updated_at,
+      row.evidence_limitations_json, row.applied_env_inputs_digest ?? null, row.kept_env_files_json ?? null,
+      row.updated_at,
     );
   }
   /**
@@ -1855,6 +1879,8 @@ export function emptyTargetRow(
     suspended_at: null,
     partial_json: null,
     evidence_limitations_json: null,
+    applied_env_inputs_digest: null,
+    kept_env_files_json: null,
     updated_at: now,
   };
 }

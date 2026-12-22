@@ -59,6 +59,24 @@ export type InputDependencyKind =
   | 'sync-env'
   | 'bind-mount';
 
+/**
+ * An env file that a node of a Blueprint rollout would look for somewhere else
+ * than where the source stack holds it. A rollout sends only the primary
+ * compose file, and Compose on the node runs in the stack folder with no
+ * Project directory. So it misses a file that leads out of that folder, and
+ * with a Project directory set, the files that resolve from it.
+ */
+export interface MissedOnNode {
+  /**
+   * Every `env_file` path, as written, that names it and misses it. Without
+   * `.env` when the source syncs that same file to the stack root: a node then
+   * reads it there.
+   */
+  declaredPaths: string[];
+  /** Set on the `.env` of the Project directory, which Compose reads unnamed for variables. */
+  projectEnv?: true;
+}
+
 /** One materialized or referenced input. Exactly one authoritative entry per input. */
 export interface ComposeInputEntry {
   /** Repo-relative source path; null for host/unmanaged references. */
@@ -74,6 +92,8 @@ export interface ComposeInputEntry {
    * ordinary and dynamic inputs.
    */
   hostSourcePath?: string | null;
+  /** An env file the repository holds that Compose on a rollout's nodes would not find. Absent on every other input. */
+  missedOnNode?: MissedOnNode;
   role: InputRole;
   dependencyKind: InputDependencyKind;
   ownership: InputOwnership;
@@ -232,6 +252,8 @@ export interface DeclaredInput {
    */
   materializedPath: string | null;
   baseDir: 'repo-root' | 'project-root' | 'compose-file-dir' | 'host';
+  /** Set when a node of a rollout would miss this env file, with its path in the repository (which may not hold it). */
+  missedOnNode?: { repoPath: string; missed: MissedOnNode };
   kind: InputDependencyKind;
   role: InputRole;
   /**

@@ -50,6 +50,7 @@ import {
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
+import { readRegularFile } from '../utils/regularFileRead';
 import { randomUUID } from 'crypto';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
@@ -70,8 +71,10 @@ import {
 } from '../helpers/composeArgvFence';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { DIGEST_PIN_TEMP_PREFIX } from '../helpers/digestPinTempDir';
-import { assertGitOverlaySource, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
-import { classifyInputEncryption, resolveActiveRequiredRecipients } from './gitops/sops/capability';
+import { assertOverlaySource, encryptedEnvFileRefusal, SOPS_DIRECT_MUTATION_MESSAGE } from './gitops/sops/prepareOverlay';
+import { resolveActiveRequiredRecipients } from './gitops/sops/capability';
+import { isSopsEncryptedDocument } from './gitops/sops/detect';
+import { BLUEPRINT_MARKER_FILENAME, parseBlueprintMarker } from '../helpers/blueprintMarker';
 import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
 import { gitSecretsAreaBase } from './gitops/managedPaths';
 import {
@@ -1320,7 +1323,7 @@ export class ComposeService {
 
   private resolveStackDir(stackName: string, ctx?: DeployInvocationContext): string {
     if (ctx?.overlayDir) {
-      assertGitOverlaySource(ctx.source);
+      assertOverlaySource(ctx);
       if (ctx.overlayBinding) {
         GitOpsDecryptOverlay.getInstance().assertBinding(ctx.overlayDir, ctx.overlayBinding);
       }
@@ -1341,36 +1344,73 @@ export class ComposeService {
   }
 
   /**
-   * Refuse a direct mutation on a git-linked stack when the live `.env`
-   * or a configured project env file is still age-encrypted. The caller
-   * uses this when the applied generation recorded no required recipients.
+   * Refuse a direct mutation when one of the stack's environment files holds
+   * SOPS ciphertext, on any stack: Compose would pass the ciphertext to the
+   * containers. Reads the stack-root `.env`, the configured project env files,
+   * and the files a Blueprint marker records as delivered. Only a document with
+   * SOPS metadata counts; a plaintext file that merely contains the marker text
+   * is left alone. The refusal names the file and the remedy.
    */
   private async assertLiveEnvNotEncrypted(stackName: string): Promise<void> {
-    if (!DatabaseService.getInstance().getGitSource(stackName)) return;
+    const stackDir = path.resolve(this.baseDir, stackName);
+    if (!stackDir.startsWith(path.resolve(this.baseDir) + path.sep)) {
+      throw new Error(`Invalid stack name "${stackName}".`);
+    }
     const names = new Set<string>(['.env']);
     for (const file of DatabaseService.getInstance().getStackProjectEnvFiles(this.nodeId, stackName)) {
       if (file && !file.includes('/') && !file.includes('\\') && !file.includes('..')) names.add(file);
     }
-    const stackDir = path.resolve(this.baseDir, stackName);
+    for (const rel of await this.markerEnvInputPaths(stackDir)) names.add(rel);
     for (const name of names) {
       const target = path.resolve(stackDir, name);
       if (!target.startsWith(stackDir + path.sep)) continue;
       let content: string;
       try {
-        content = await fs.promises.readFile(target, 'utf8');
+        // Only a regular file is read, through the descriptor that proved it
+        // regular. A FIFO would block a plain read for ever, and every special
+        // file is refused by the env-file regularity check before Compose
+        // opens it anyway.
+        const read = await readRegularFile(target);
+        if (read.status !== 'ok') continue;
+        content = read.bytes.toString('utf8');
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
         console.error(
           '[ComposeService] could not read %s while checking encrypted env:',
           sanitizeForLog(name),
           err instanceof Error ? err.message : String(err),
         );
-        throw new Error(`Could not read project env file "${name}" for stack "${stackName}".`);
+        throw new Error(`Could not read project env file "${name}" for stack "${stackName}".`, { cause: err });
       }
-      if (classifyInputEncryption(content, 'env').encryption === 'sops-age') {
-        throw new Error(SOPS_DIRECT_MUTATION_MESSAGE);
+      if (isSopsEncryptedDocument(content)) {
+        throw new Error(encryptedEnvFileRefusal(name, stackName));
       }
     }
+  }
+
+  /**
+   * The env file paths a Blueprint marker records as delivered. They only widen
+   * what the guard reads; a marker never selects a key or authorizes a decrypt.
+   */
+  private async markerEnvInputPaths(stackDir: string): Promise<string[]> {
+    const markerPath = path.join(stackDir, BLUEPRINT_MARKER_FILENAME);
+    // Read like the env files: a FIFO or other special file in its place is
+    // no marker, and never makes the guard wait. A marker that cannot be read
+    // refuses the guard by name.
+    let read: Awaited<ReturnType<typeof readRegularFile>>;
+    try {
+      read = await readRegularFile(markerPath);
+    } catch (err) {
+      console.error(
+        '[ComposeService] could not read the Blueprint marker while checking encrypted env:',
+        err instanceof Error ? err.message : String(err),
+      );
+      throw new Error(`Could not read the Blueprint marker of stack "${path.basename(stackDir)}".`, { cause: err });
+    }
+    if (read.status !== 'ok') return [];
+    const marker = parseBlueprintMarker(read.bytes.toString('utf8'));
+    return (marker?.envInputs ?? [])
+      .map((entry) => entry.path)
+      .filter((rel) => isValidRelativeStackPath(rel) && rel !== '');
   }
 
   private async authoredComposeArgs(
@@ -2551,7 +2591,7 @@ export class ComposeService {
     verification?: DeployCandidateVerification,
   ): Promise<{ recoveryId: string | null; deployedGenerationId: string | null; gitopsOperationId: string | null }> {
     if (ctx?.overlayDir) {
-      assertGitOverlaySource(ctx.source);
+      assertOverlaySource(ctx);
       // The whole deploy reads the overlay, so every Compose run it starts,
       // including the compensation compose up in the catch below, runs inside
       // this scope and withholds its output.
@@ -3126,6 +3166,10 @@ export class ComposeService {
         () => this.composeUpWithRecoveryOverride(stackName, overridePath, ws, invocation, overlay),
       );
     }
+    // Restored files are what this up reads. Without a decrypt overlay, a
+    // restored env file that is SOPS ciphertext would reach the containers as
+    // ciphertext, so the recovery refuses before Compose runs, on any stack.
+    if (!overlay?.overlayDir) await this.assertLiveEnvNotEncrypted(stackName);
     // A recovery up pins every service to its rollback tag, so it recreates a
     // protected service whether or not the operation it compensates did.
     await this.assertDockerEndpointSafe(stackName, { kind: 'update' }, overlay?.overlayDir);

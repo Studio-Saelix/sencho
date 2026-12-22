@@ -28,6 +28,7 @@ import { gitProviderHooksRouter } from './routes/gitProviderHooks';
 import { gitopsApplicationsRouter } from './routes/gitopsApplications';
 import { usersRouter } from './routes/users';
 import { gitSourcesRouter, stackGitSourceRouter } from './routes/gitSources';
+import { blueprintTargetKeysRouter } from './routes/blueprintTargetKeys';
 import { fleetRouter } from './routes/fleet';
 import { fleetObservationRouter } from './routes/fleetObservation';
 import { findingDismissalsRouter } from './routes/findingDismissals';
@@ -173,6 +174,7 @@ app.use('/api/gitops', gitProviderHooksRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/git-sources', gitSourcesRouter);
 app.use('/api/stacks', stackGitSourceRouter);
+app.use('/api/stacks', blueprintTargetKeysRouter);
 app.use('/api/settings', settingsRouter);
 app.use('/api/user-preferences', userPreferencesRouter);
 // Per-user campaign state lives in the hub's SQLite database, keyed by hub user
