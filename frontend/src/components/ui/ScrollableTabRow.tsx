@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 // Horizontal scroller for a row of tabs/chips that overflows its width. When the
 // row overflows, a fade + a clickable chevron appears on the overflowing edge
@@ -85,7 +86,7 @@ export function ScrollableTabRow({ children, surface = 'card', className, wrappe
           aria-label="Scroll tabs left"
           data-testid="tab-scroll-left"
           onClick={() => scrollBy(-1)}
-          className={cn('absolute inset-y-0 left-0 flex w-7 items-center justify-start bg-gradient-to-r text-stat-subtitle transition-colors hover:text-brand', fade.left)}
+          className={cn(hitTarget('grow', 'absolute inset-y-0 left-0 flex w-7 items-center justify-start bg-gradient-to-r text-stat-subtitle transition-colors hover:text-brand'), fade.left)}
         >
           <ChevronLeft className="h-4 w-4" strokeWidth={1.5} />
         </button>
@@ -96,7 +97,7 @@ export function ScrollableTabRow({ children, surface = 'card', className, wrappe
           aria-label="Scroll tabs right"
           data-testid="tab-scroll-right"
           onClick={() => scrollBy(1)}
-          className={cn('absolute inset-y-0 right-0 flex w-7 items-center justify-end bg-gradient-to-l text-stat-subtitle transition-colors hover:text-brand', fade.right)}
+          className={cn(hitTarget('grow', 'absolute inset-y-0 right-0 flex w-7 items-center justify-end bg-gradient-to-l text-stat-subtitle transition-colors hover:text-brand'), fade.right)}
         >
           <ChevronRight className="h-4 w-4 animate-pulse" strokeWidth={1.5} />
         </button>

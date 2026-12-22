@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useNodeScan } from '@/hooks/useNodeScan';
+import { hitTarget } from '@/lib/hit-target';
 
 interface ScanNodeLauncherProps {
   /** Admin on a node with a ready scanner; the launcher hides otherwise. */
@@ -57,7 +58,7 @@ export function ScanNodeLauncher({ canScan, onComplete, fullWidth = false }: Sca
         <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle">Scan types</p>
         <div className="space-y-2">
           {TYPES.map((t) => (
-            <label key={t.key} className="flex items-center gap-2 cursor-pointer">
+            <label key={t.key} className={hitTarget('grow', 'flex items-center gap-2 cursor-pointer')}>
               <Checkbox
                 checked={selected[t.key]}
                 onCheckedChange={(c) => setSelected((s) => ({ ...s, [t.key]: c === true }))}

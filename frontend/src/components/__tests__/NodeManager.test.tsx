@@ -81,8 +81,8 @@ describe('NodeManager write-affordance gating', () => {
 
     expect(screen.queryByRole('button', { name: /Add node/i })).not.toBeInTheDocument();
     expect(screen.queryByText('Generate Node Token')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Edit node' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Delete node' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Edit node: / })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Delete node: / })).not.toBeInTheDocument();
   });
 
   it('shows every affordance to an admin', () => {
@@ -91,8 +91,8 @@ describe('NodeManager write-affordance gating', () => {
 
     expect(screen.getByRole('button', { name: /Add node/i })).toBeInTheDocument();
     expect(screen.getByText('Generate Node Token')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Edit node' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete node' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Edit node: / })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Delete node: / })).toBeInTheDocument();
     // Bootstrap is experimental, so an admin sees it only when the flag is on.
     expect(screen.queryByRole('button', { name: 'Bootstrap new Linux server' })).not.toBeInTheDocument();
   });
@@ -128,8 +128,8 @@ describe('NodeManager write-affordance gating', () => {
     render(<NodeManager />);
 
     expect(screen.getByRole('button', { name: /Add node/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Edit node' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete node' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Edit node: / })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Delete node: / })).toBeInTheDocument();
     // Generate Node Token mirrors requireAdmin, so a node-admin must not see it.
     expect(screen.queryByText('Generate Node Token')).not.toBeInTheDocument();
   });

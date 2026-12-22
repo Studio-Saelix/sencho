@@ -9,6 +9,7 @@ import {
   isCommunitySupportCardVisible,
   shouldShowCommunitySupportCard,
 } from '@/lib/communitySupport';
+import { hitTarget } from '@/lib/hit-target';
 
 /**
  * One global, dismissible Community Support card. It is browser-only: the
@@ -129,6 +130,7 @@ export function CommunitySupportCard() {
             variant="ghost"
             size="icon"
             aria-label="Dismiss support card"
+            phoneTarget="extend"
             className="-mr-2 -mt-2 h-8 w-8 shrink-0"
             onClick={handleDismiss}
             disabled={pending}
@@ -143,7 +145,7 @@ export function CommunitySupportCard() {
         </p>
 
         <div className="mt-4">
-          <Button asChild size="sm">
+          <Button asChild size="sm" phoneTarget="extend">
             <a
               href={repositoryUrl}
               target="_blank"
@@ -163,7 +165,7 @@ export function CommunitySupportCard() {
         <div className="mt-3 flex flex-wrap items-center gap-4">
           <button
             type="button"
-            className="text-xs text-stat-subtitle underline-offset-4 hover:text-stat-value hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={hitTarget('extend', 'inline-flex items-center text-xs text-stat-subtitle underline-offset-4 hover:text-stat-value hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring')}
             onClick={handleLater}
             disabled={pending}
           >
@@ -171,7 +173,7 @@ export function CommunitySupportCard() {
           </button>
           <button
             type="button"
-            className="text-xs text-stat-subtitle underline-offset-4 hover:text-stat-value hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={hitTarget('extend', 'inline-flex items-center text-xs text-stat-subtitle underline-offset-4 hover:text-stat-value hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring')}
             onClick={handleOptOut}
             disabled={pending}
           >

@@ -529,7 +529,7 @@ describe('preference sync layer', () => {
     expect(puts[0].path).toBe('/user-preferences/appearance');
     expect(puts[0].body).toMatchObject({ expectedRevision: 4, sidebarMode: 'fixed', sidebarWidth: 256 });
     expect(recordedCalls().filter((c) => c.method === 'DELETE')).toHaveLength(0);
-    expect(inspectQueue('appearance').settling).toBe(false);
+    await vi.waitFor(() => expect(inspectQueue('appearance').settling).toBe(false));
   });
 
   it('the targeted Anatomy reset writes only its layout defaults', async () => {
@@ -554,5 +554,49 @@ describe('preference sync layer', () => {
     const puts = recordedCalls().filter((c) => c.method === 'PUT');
     expect(puts).toHaveLength(1);
     expect(puts[0].body).toMatchObject({ expectedRevision: 4, anatomyMode: 'fixed', anatomyWidth: 640 });
+  });
+
+  it('an edit landing while a PUT is in flight follows it on the revision that PUT returned, so no 409 occurs', async () => {
+    // Rapid slider changes: the second edit arrives while the first PUT is
+    // unresolved. The follow-up must target the revision the first PUT
+    // produced (5), not the one it was queued against (4).
+    let releaseFirst!: (r: MockResponse) => void;
+    const firstPut = new Promise<MockResponse>((resolve) => { releaseFirst = resolve; });
+    let putCount = 0;
+    apiFetch.mockImplementation(async (_path: string, opts?: RequestInit) => {
+      if (opts?.method !== 'PUT') return jsonResponse(200, { preferences: {} });
+      putCount += 1;
+      if (putCount === 1) return firstPut;
+      const body = JSON.parse(opts.body as string) as { expectedRevision: number };
+      return body.expectedRevision === 5
+        ? jsonResponse(200, { domain: 'appearance', revision: 6, updatedAt: 2 })
+        : jsonResponse(409, { error: 'CONFLICT', current: { schemaVersion: 1, revision: 5, updatedAt: 1, data: APPEARANCE_DOC } });
+    });
+    const reconcile = vi.fn();
+    setReconcileHook(reconcile);
+    adoptKnownRevision('appearance', 4);
+
+    notifyPreferenceWrite('appearance', ['glow']);
+    await flushPendingWrites();
+    await vi.waitFor(() => expect(putCount).toBe(1));
+    notifyPreferenceWrite('appearance', ['glow']);
+
+    // A real body read takes longer than a microtask: the revision is only
+    // known after a macrotask, so the follow-up must wait for it.
+    const slowFirst = jsonResponse(200, { domain: 'appearance', revision: 5, updatedAt: 1 });
+    slowFirst.json = () => new Promise((resolve) => {
+      setTimeout(() => resolve({ domain: 'appearance', revision: 5, updatedAt: 1 }), 0);
+    });
+    slowFirst.clone = () => slowFirst;
+    releaseFirst(slowFirst);
+    await vi.waitFor(() => expect(inspectQueue('appearance').settling).toBe(true));
+    await flushPendingWrites();
+    await vi.waitFor(() => expect(putCount).toBe(2));
+    await vi.waitFor(() => expect(inspectQueue('appearance').settling).toBe(false));
+
+    const puts = recordedCalls().filter((c) => c.method === 'PUT');
+    expect(puts[1].body).toMatchObject({ expectedRevision: 5 });
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(inspectQueue('appearance').failed).toBeNull();
   });
 });

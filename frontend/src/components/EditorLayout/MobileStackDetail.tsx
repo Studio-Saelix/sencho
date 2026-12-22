@@ -12,6 +12,7 @@ import { retryHandlerFor } from './recovery-retry';
 import { composeServiceNames } from '@/lib/composeServiceUrl';
 import { lockedServiceUrlReasons } from '@/lib/serviceUrlResolve';
 import type { EditorViewProps } from './EditorView';
+import { hitTarget } from '@/lib/hit-target';
 
 const SEGMENTS = [
     { id: 'health', label: 'Health' },
@@ -231,7 +232,7 @@ export function MobileStackDetail(props: EditorViewProps) {
                                     aria-selected={on}
                                     onClick={() => setSegment(seg.id)}
                                     className={cn(
-                                        'flex-1 rounded-md py-2 font-mono text-[11px] uppercase tracking-[0.14em] transition-colors',
+                                        hitTarget('grow', 'flex-1 rounded-md py-2 font-mono text-[11px] uppercase tracking-[0.14em] transition-colors'),
                                         on
                                             ? 'bg-card text-stat-value shadow-card-bevel'
                                             : 'text-stat-subtitle hover:text-foreground',

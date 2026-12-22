@@ -1936,7 +1936,7 @@ describe('AutoUpdateReadinessView check-failed advisory', () => {
       expect(verb).toBeEnabled();
       expect(verb).toHaveAttribute('title', BLOCKED_REASON);
       expect(screen.queryByRole('button', { name: /Apply now/i })).toBeNull();
-      if (view === 'table') fireEvent.click(screen.getByRole('button', { name: 'Show details for nginx' }));
+      if (view === 'table') fireEvent.click(screen.getByRole('button', { name: 'Show details for nginx on Local' }));
       expect(await screen.findByText(BLOCKED_REASON)).toBeInTheDocument();
     });
 

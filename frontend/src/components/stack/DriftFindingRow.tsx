@@ -21,7 +21,7 @@ export interface DriftRowControls {
 
 const VERB_CLASS = 'h-7 px-2 text-xs max-md:min-h-11';
 
-function VerbButton({ verb, busy, onClick }: { verb: DriftVerb; busy: boolean; onClick: () => void }) {
+function VerbButton({ verb, subject, busy, onClick }: { verb: DriftVerb; subject: string; busy: boolean; onClick: () => void }) {
   return (
     <Button
       variant="ghost"
@@ -29,6 +29,8 @@ function VerbButton({ verb, busy, onClick }: { verb: DriftVerb; busy: boolean; o
       className={VERB_CLASS}
       disabled={busy}
       data-testid={`drift-verb-${verb.kind}`}
+      // Rows share their verbs, so the name carries the row. While busy the visible text is the name.
+      aria-label={verb.kind !== 'open-git-source' && !busy ? `${verb.label}: ${subject}` : undefined}
       onClick={onClick}
     >
       {busy ? 'Working…' : verb.label}
@@ -45,10 +47,12 @@ export function DriftFindingRow({ finding, resolution, controls }: {
   const gitPath = finding.kind === 'managed-path-conflict';
   const { primary, secondary } = resolution;
   const dismissable = isDismissableDriftFinding(finding);
+  // What this row's buttons are about: one service can have a finding of each kind.
+  const subject = `${finding.service || DRIFT_FINDING_LABEL[finding.kind]} ${DRIFT_FINDING_LABEL[finding.kind]}`;
 
   const verbs = (
     <>
-      {primary && <VerbButton verb={primary} busy={controls.isBusy(finding, primary)} onClick={() => controls.run(finding, primary)} />}
+      {primary && <VerbButton verb={primary} subject={subject} busy={controls.isBusy(finding, primary)} onClick={() => controls.run(finding, primary)} />}
       {secondary.length > 0 && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -56,7 +60,7 @@ export function DriftFindingRow({ finding, resolution, controls }: {
               variant="ghost"
               size="icon"
               className="h-7 w-7 max-md:min-h-11 max-md:min-w-11"
-              aria-label={`More actions: ${finding.service || DRIFT_FINDING_LABEL[finding.kind]}`}
+              aria-label={`More actions: ${subject}`}
             >
               <MoreHorizontal className="h-4 w-4" strokeWidth={1.5} />
             </Button>
@@ -87,7 +91,7 @@ export function DriftFindingRow({ finding, resolution, controls }: {
             dismissPolicy={finding.dismissPolicy}
             canDismiss={controls.canDismiss}
             pending={controls.isDismissing(finding)}
-            subject={`${finding.service || DRIFT_FINDING_LABEL[finding.kind]} ${DRIFT_FINDING_LABEL[finding.kind]}`}
+            subject={subject}
             onDismiss={(mode, days) => controls.onDismiss(finding, mode, days)}
           >
             {verbs}

@@ -11,9 +11,12 @@ import {
     listDistinctLabels,
 } from '@/lib/blueprintsApi';
 import { NodeLabelPill } from './NodeLabelPill';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface NodeLabelPickerProps {
     nodeId: number;
+    /** Names the add and remove buttons, which repeat for every node in a list. */
+    nodeName: string;
     /** Whether the current operator is allowed to add/remove labels (admin + paid). */
     canEdit?: boolean;
     /** Called whenever the label set for this node changes; parents may use this
@@ -21,7 +24,7 @@ interface NodeLabelPickerProps {
     onChange?: (labels: string[]) => void;
 }
 
-export function NodeLabelPicker({ nodeId, canEdit = true, onChange }: NodeLabelPickerProps) {
+export function NodeLabelPicker({ nodeId, nodeName, canEdit = true, onChange }: NodeLabelPickerProps) {
     const [labels, setLabels] = useState<string[]>([]);
     const [allLabels, setAllLabels] = useState<string[]>([]);
     const [open, setOpen] = useState(false);
@@ -93,6 +96,7 @@ export function NodeLabelPicker({ nodeId, canEdit = true, onChange }: NodeLabelP
                 <NodeLabelPill
                     key={label}
                     label={label}
+                    from={nodeName}
                     size="sm"
                     onRemove={canEdit ? () => handleRemove(label) : undefined}
                 />
@@ -103,7 +107,7 @@ export function NodeLabelPicker({ nodeId, canEdit = true, onChange }: NodeLabelP
             {canEdit && (
                 <Popover open={open} onOpenChange={setOpen}>
                     <PopoverTrigger asChild>
-                        <Button variant="ghost" size="icon" className="h-5 w-5" aria-label="Add label">
+                        <Button variant="ghost" size="icon" className="h-5 w-5" aria-label={cardActionLabel('Add label', nodeName)}>
                             <Plus className="w-3 h-3" strokeWidth={1.5} />
                         </Button>
                     </PopoverTrigger>

@@ -524,10 +524,10 @@ export function AuditLogView({ headerActions }: AuditLogViewProps = {}) {
                                         Page {page} of {totalPages}
                                     </p>
                                     <div className="flex items-center gap-2">
-                                        <Button variant="outline" size="sm" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page <= 1}>
+                                        <Button aria-label="Previous page" variant="outline" size="sm" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page <= 1}>
                                             <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
                                         </Button>
-                                        <Button variant="outline" size="sm" onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page >= totalPages}>
+                                        <Button aria-label="Next page" variant="outline" size="sm" onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page >= totalPages}>
                                             <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
                                         </Button>
                                     </div>
@@ -641,10 +641,10 @@ function StreamView({ stats, showStats, loading, groups, now, page, totalPages, 
                         Page {page} of {totalPages}
                     </p>
                     <div className="flex items-center gap-2">
-                        <Button variant="outline" size="sm" onClick={() => onPage(Math.max(1, page - 1))} disabled={page <= 1}>
+                        <Button aria-label="Previous page" variant="outline" size="sm" onClick={() => onPage(Math.max(1, page - 1))} disabled={page <= 1}>
                             <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
                         </Button>
-                        <Button variant="outline" size="sm" onClick={() => onPage(Math.min(totalPages, page + 1))} disabled={page >= totalPages}>
+                        <Button aria-label="Next page" variant="outline" size="sm" onClick={() => onPage(Math.min(totalPages, page + 1))} disabled={page >= totalPages}>
                             <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
                         </Button>
                     </div>

@@ -24,6 +24,8 @@ import { useNodeActions, type NodeTestInfo } from './nodes/useNodeActions';
 import { useFleetSyncStatus } from '@/hooks/useFleetSyncStatus';
 import { resetFleetSyncAnchor, STICKY_CONTROL_IDENTITY_MISMATCH } from '@/lib/fleetSyncApi';
 import { SENCHO_NAVIGATE_EVENT, type SenchoNavigateDetail } from '@/lib/events';
+import { hitTarget } from '@/lib/hit-target';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface NodeSchedulingSummary {
   active_tasks: number;
@@ -271,7 +273,7 @@ export function NodeManager() {
         {generatedToken && (
           <div className="flex items-center gap-2 rounded-md bg-muted p-2">
             <code className="flex-1 text-xs font-mono truncate text-muted-foreground">{generatedToken}</code>
-            <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" onClick={copyToken}>
+            <Button aria-label="Copy token" size="icon" variant="ghost" className="h-7 w-7 shrink-0" onClick={copyToken}>
               {tokenCopied ? <Check className="w-3.5 h-3.5 text-success" /> : <Copy className="w-3.5 h-3.5" />}
             </Button>
           </div>
@@ -353,7 +355,7 @@ export function NodeManager() {
                   {node.is_default && (
                     <TooltipProvider>
                       <Tooltip>
-                        <TooltipTrigger>
+                        <TooltipTrigger aria-label="Default node" className={hitTarget('grow', 'inline-flex items-center justify-center')}>
                           <Star className="w-4 h-4 text-yellow-500 fill-yellow-500" />
                         </TooltipTrigger>
                         <TooltipContent>Default Node</TooltipContent>
@@ -430,7 +432,7 @@ export function NodeManager() {
                 </TableCell>
                 <TableCell>{getStatusBadge(node.status)}</TableCell>
                 <TableCell>
-                  <NodeLabelPicker nodeId={node.id} canEdit={can('node:manage', 'node', String(node.id))} />
+                  <NodeLabelPicker nodeId={node.id} nodeName={node.name} canEdit={can('node:manage', 'node', String(node.id))} />
                 </TableCell>
                 <TableCell>
                   {(() => {
@@ -494,7 +496,7 @@ export function NodeManager() {
                     <TooltipProvider>
                       <Tooltip>
                         <TooltipTrigger asChild>
-                          <Button
+                          <Button aria-label={`View schedules for ${node.name}`}
                             variant="ghost"
                             size="icon"
                             className="h-8 w-8"
@@ -521,7 +523,7 @@ export function NodeManager() {
                               className="h-8 w-8"
                               onClick={() => testConnection(node)}
                               disabled={testing === node.id}
-                              aria-label="Test connection"
+                              aria-label={cardActionLabel('Test connection', node.name)}
                             >
                               <Wifi className={`w-4 h-4 ${testing === node.id ? 'animate-pulse' : ''}`} />
                             </Button>
@@ -540,7 +542,7 @@ export function NodeManager() {
                               size="icon"
                               className="h-8 w-8"
                               onClick={() => openEdit(node)}
-                              aria-label="Edit node"
+                              aria-label={cardActionLabel('Edit node', node.name)}
                             >
                               <Pencil className="w-4 h-4" />
                             </Button>
@@ -559,7 +561,7 @@ export function NodeManager() {
                               size="icon"
                               className="h-8 w-8 text-destructive hover:text-destructive"
                               onClick={() => openDelete(node)}
-                              aria-label="Delete node"
+                              aria-label={cardActionLabel('Delete node', node.name)}
                             >
                               <Trash2 className="w-4 h-4" />
                             </Button>

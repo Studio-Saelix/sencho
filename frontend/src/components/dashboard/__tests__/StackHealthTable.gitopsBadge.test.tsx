@@ -174,11 +174,21 @@ describe('StackHealthTable GitOps badge', () => {
       const rows = rowsFromStatuses(stackStatuses, { app: 'candidate_ready' });
       render(<StackHealthTable {...tableProps({ rows, coverage: { k: 1, m: 1, n: rows.length }, onNavigateToStack: open })} />);
 
-      fireEvent.click(screen.getByRole('button', { name: 'Open this stack in the GitOps portfolio' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Open this stack in the GitOps portfolio: app' }));
 
       expect(seen).toEqual([{ view: 'gitops' }]);
       expect(open).not.toHaveBeenCalled();
       window.removeEventListener('sencho-navigate', onNavigate);
+    });
+
+    it('names each badge with its stack, and with its node on All nodes', () => {
+      const [first] = rowsFromStatuses(stackStatuses, { app: 'candidate_ready' }).filter((r) => r.name === 'app');
+      const rows = [first!, { ...first!, node: { ...first!.node, id: first!.node.id + 1, name: 'edge' } }];
+      render(<StackHealthTable {...tableProps({ rows, scope: 'all-nodes', coverage: { k: 2, m: 2, n: 2 } })} />);
+
+      for (const node of [first!.node.name, 'edge']) {
+        expect(screen.getByRole('button', { name: `Open this stack in the GitOps portfolio: app on ${node}` })).toBeInTheDocument();
+      }
     });
 
     it('still opens the stack from a click on the row itself', () => {

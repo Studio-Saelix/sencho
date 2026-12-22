@@ -56,6 +56,8 @@ export function FindingRowActions({ children, more, dismissPolicy, canDismiss, p
   const timedOnly = dismissPolicy === 'timed';
   const primary = (): void => (timedOnly ? onDismiss('days', 7) : onDismiss('until_change'));
   const label = subject ? `Dismiss: ${subject}` : 'Dismiss';
+  // Never shortened: the part that tells two rows apart can come late.
+  const dismissOptions = subject?.trim() ? `Dismiss options for ${subject.trim()}` : 'Dismiss options';
   const moreItems = more?.map((item, index) => (
     <DropdownMenuItem key={`${index}:${item.label}`} onSelect={item.onSelect}>{item.label}</DropdownMenuItem>
   ));
@@ -78,7 +80,7 @@ export function FindingRowActions({ children, more, dismissPolicy, canDismiss, p
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="sm" className={cn(TRIGGER, 'w-6 rounded-l-none px-0')} disabled={pending} aria-label="More ways to dismiss">
+              <Button variant="ghost" size="sm" className={cn(TRIGGER, 'w-6 rounded-l-none px-0')} disabled={pending} aria-label={subject ? `More ways to dismiss: ${subject}` : 'More ways to dismiss'}>
                 <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.5} />
               </Button>
             </DropdownMenuTrigger>
@@ -114,7 +116,7 @@ export function FindingRowActions({ children, more, dismissPolicy, canDismiss, p
                 size="icon"
                 className="h-9 w-9 max-md:min-h-11 max-md:min-w-11"
                 disabled={pending && !hasMore}
-                aria-label={hasMore ? (subject ? `Actions: ${subject}` : 'Actions') : 'Dismiss options'}
+                aria-label={hasMore ? (subject ? `Actions: ${subject}` : 'Actions') : dismissOptions}
               >
                 <MoreHorizontal className="h-4 w-4" strokeWidth={1.5} />
               </Button>
