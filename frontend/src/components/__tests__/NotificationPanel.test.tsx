@@ -61,7 +61,7 @@ describe('NotificationPanel row actions', () => {
     const target = notif({ id: 4 });
     const h = setup({ notifications: [target] });
 
-    await user.click(screen.getByRole('button', { name: 'Mark read' }));
+    await user.click(screen.getByRole('button', { name: /^Mark read: / }));
 
     expect(h.onMarkRead).toHaveBeenCalledWith(expect.objectContaining({ id: 4, nodeId: 1 }));
     expect(h.onNavigate).not.toHaveBeenCalled();
@@ -81,7 +81,7 @@ describe('NotificationPanel row actions', () => {
 
   it('offers Mark read only on unread rows', () => {
     setup({ notifications: [notif({ id: 1, is_read: 1 }), notif({ id: 2, is_read: 0 })] });
-    expect(screen.getAllByRole('button', { name: 'Mark read' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /^Mark read: / })).toHaveLength(1);
   });
 
   it('shows Mute to an admin and keeps the panel open while muting', async () => {
@@ -89,7 +89,7 @@ describe('NotificationPanel row actions', () => {
     const user = userEvent.setup();
     const h = setup({ isAdmin: true });
 
-    await user.click(screen.getByRole('button', { name: 'Mute options' }));
+    await user.click(screen.getByRole('button', { name: /^Mute options: / }));
     await user.click(await screen.findByRole('menuitem', { name: 'Mute this stack' }));
 
     expect(createMuteFromNotification).toHaveBeenCalledWith(expect.objectContaining({ stack_name: 'web' }), 'stack');
@@ -99,7 +99,7 @@ describe('NotificationPanel row actions', () => {
 
   it('hides Mute from an account that cannot create mute rules', () => {
     setup({ isAdmin: false });
-    expect(screen.queryByRole('button', { name: 'Mute options' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Mute options: / })).not.toBeInTheDocument();
   });
 
   it('still navigates and closes the panel when the row itself is clicked', async () => {
@@ -111,5 +111,24 @@ describe('NotificationPanel row actions', () => {
 
     expect(h.onNavigate).toHaveBeenCalledTimes(1);
     expect(h.onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('NotificationPanel row button names', () => {
+  it('names each entry\'s buttons with its message, numbering messages that repeat', () => {
+    setup({
+      isAdmin: true,
+      notifications: [
+        notif({ id: 1 }),
+        notif({ id: 2 }),
+        notif({ id: 3, message: 'db exited', stack_name: 'db' }),
+      ],
+    });
+
+    for (const row of ['web is unhealthy (1 of 2)', 'web is unhealthy (2 of 2)', 'db exited']) {
+      for (const action of ['Mark read', 'Dismiss', 'Mute options']) {
+        expect(screen.getByRole('button', { name: `${action}: ${row}` })).toBeInTheDocument();
+      }
+    }
   });
 });

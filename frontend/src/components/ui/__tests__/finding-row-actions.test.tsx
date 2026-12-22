@@ -24,7 +24,7 @@ function desktopOrder(): string[] {
   return screen
     .getAllByRole('button')
     .map(button => button.getAttribute('aria-label') ?? button.textContent ?? '')
-    .filter(name => name !== `Actions: ${SUBJECT}` && name !== 'Dismiss options');
+    .filter(name => name !== `Actions: ${SUBJECT}` && !name.startsWith('Dismiss options'));
 }
 
 const MORE: FindingRowMoreItem[] = [
@@ -35,12 +35,12 @@ const MORE: FindingRowMoreItem[] = [
 describe('FindingRowActions', () => {
   it('orders the verb, then Dismiss, then the overflow menu at the trailing edge', () => {
     renderRow({ more: MORE });
-    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, 'More ways to dismiss', `More actions: ${SUBJECT}`]);
+    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, `More ways to dismiss: ${SUBJECT}`, `More actions: ${SUBJECT}`]);
   });
 
   it('keeps the overflow menu last when the verb is absent', () => {
     renderRow({ verb: false, more: MORE });
-    expect(desktopOrder()).toEqual([`Dismiss: ${SUBJECT}`, 'More ways to dismiss', `More actions: ${SUBJECT}`]);
+    expect(desktopOrder()).toEqual([`Dismiss: ${SUBJECT}`, `More ways to dismiss: ${SUBJECT}`, `More actions: ${SUBJECT}`]);
   });
 
   it('keeps the overflow menu last when Dismiss is not offered', () => {
@@ -50,7 +50,7 @@ describe('FindingRowActions', () => {
 
   it('keeps the trailing slot empty on a row with no secondary verbs, so Dismiss stays aligned', () => {
     renderRow({ more: [] });
-    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, 'More ways to dismiss']);
+    expect(desktopOrder()).toEqual(['Create network', `Dismiss: ${SUBJECT}`, `More ways to dismiss: ${SUBJECT}`]);
     expect(screen.queryByRole('button', { name: /More actions/ })).not.toBeInTheDocument();
     const slot = screen.getByTestId('finding-row-more-slot');
     expect(slot.previousElementSibling).toBe(screen.getByRole('button', { name: `Dismiss: ${SUBJECT}` }).parentElement);
@@ -92,7 +92,7 @@ describe('FindingRowActions', () => {
     ['empty', [] as FindingRowMoreItem[]],
   ])('keeps the dismiss-only phone menu when `more` is %s', (_label, more) => {
     renderRow({ more });
-    expect(screen.getByRole('button', { name: 'Dismiss options' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: `Dismiss options for ${SUBJECT}` })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: `Actions: ${SUBJECT}` })).not.toBeInTheDocument();
   });
 
@@ -116,6 +116,20 @@ describe('FindingRowActions', () => {
 
   it('locks the dismiss-only phone menu while a dismiss is in flight', () => {
     renderRow({ pending: true });
-    expect(screen.getByRole('button', { name: 'Dismiss options' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: `Dismiss options for ${SUBJECT}` })).toBeDisabled();
+  });
+
+  it('names the dismiss-only phone menu with the row, and falls back to the bare action without one', () => {
+    const labels = (subject?: string): (string | null)[] => {
+      const { container, unmount } = render(
+        <FindingRowActions dismissPolicy="any" canDismiss subject={subject} onDismiss={vi.fn()} />,
+      );
+      const names = Array.from(container.querySelectorAll('button')).map(b => b.getAttribute('aria-label'));
+      unmount();
+      return names;
+    };
+    expect(labels('Shared network')).toContain('Dismiss options for Shared network');
+    // The attribute string is asserted: the accessible name computation would hide a trailing space or a dangling "for".
+    for (const empty of [undefined, '', '   ']) expect(labels(empty)).toContain('Dismiss options');
   });
 });

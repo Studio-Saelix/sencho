@@ -281,7 +281,7 @@ function SenchoBadge() {
     );
 }
 
-function RollbackProtectedBadge({ kind, onOpen }: { kind?: 'stack' | 'service'; onOpen: () => void }) {
+function RollbackProtectedBadge({ kind, name, onOpen }: { kind?: 'stack' | 'service'; name: string; onOpen: () => void }) {
     const badge = (
         <Badge variant="outline" className="text-[10px] h-5 gap-1 border-brand/40 text-brand">
             <ShieldCheck className="w-3 h-3" strokeWidth={2} />
@@ -293,7 +293,7 @@ function RollbackProtectedBadge({ kind, onOpen }: { kind?: 'stack' | 'service'; 
             <Tooltip>
                 <TooltipTrigger asChild>
                     {kind === 'stack' ? (
-                        <button type="button" onClick={onOpen} aria-label="Rollback protected, show rollback generations" className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50">
+                        <button type="button" onClick={onOpen} aria-label={`Rollback protected, show rollback generations for ${name}`} className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/50">
                             {badge}
                         </button>
                     ) : badge}
@@ -325,6 +325,12 @@ const VOLUME_COMPARATORS: Record<'name' | 'driver', (a: DockerVolume, b: DockerV
 interface ResourcesViewProps {
     /** Notifications + more-menu cluster for the mobile masthead, rehomed from the dropped TopBar. */
     headerActions?: ReactNode;
+}
+
+/** The tag, or the short id for untagged images, which all show the same placeholder. */
+function imageRowName(img: DockerImage): string {
+    const tag = img.RepoTags?.[0];
+    return tag && tag !== '<none>:<none>' ? tag : img.Id.replace(/^sha256:/, '').slice(0, 12);
 }
 
 export default function ResourcesView({ headerActions }: ResourcesViewProps = {}) {
@@ -1052,7 +1058,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                                                         ) : undefined}
                                                     />
                                                     {img.isSencho && <SenchoBadge />}
-                                                    {img.rollbackProtected && <RollbackProtectedBadge kind={img.rollbackProtectionKind} onOpen={() => setResourceTab('rollback')} />}
+                                                    {img.rollbackProtected && <RollbackProtectedBadge kind={img.rollbackProtectionKind} name={imageRowName(img)} onOpen={() => setResourceTab('rollback')} />}
                                                     {(() => {
                                                         const tag = img.RepoTags?.[0];
                                                         const summary = tag ? scanSummaries[tag] : undefined;
@@ -1074,7 +1080,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                                                                         if (!activeNode) return;
                                                                         setInspectImage({ ...img, nodeId: activeNode.id });
                                                                     }}
-                                                                    aria-label={`Inspect ${img.RepoTags?.[0] || 'image'}`}
+                                                                    aria-label={`Inspect ${imageRowName(img)}`}
                                                                 >
                                                                     <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />
                                                                 </Button>
@@ -1126,7 +1132,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                                                                             size="icon"
                                                                             className="h-7 w-7 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground transition-colors disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-destructive/60"
                                                                             disabled={img.isSencho}
-                                                                            aria-label={`Delete image ${img.RepoTags?.[0] || img.Id.substring(0, 12)}`}
+                                                                            aria-label={`Delete image ${imageRowName(img)}`}
                                                                             onClick={() => setConfirmDelete({ type: 'images', id: img.Id, name: img.RepoTags?.[0] })}
                                                                         >
                                                                             <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />

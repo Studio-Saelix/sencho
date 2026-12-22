@@ -35,7 +35,7 @@ describe('ServicePortLink edit affordance', () => {
       />,
     );
     expect(screen.getByLabelText('This service is not in the open compose file.')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Edit service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit service URL/ })).toBeNull();
     expect(onEdit).not.toHaveBeenCalled();
   });
 
@@ -52,7 +52,7 @@ describe('ServicePortLink edit affordance', () => {
         onEdit={() => undefined}
       />,
     );
-    const pencil = screen.getByRole('button', { name: 'Edit service URL' });
+    const pencil = screen.getByRole('button', { name: /^Edit service URL/ });
     fireEvent.focus(pencil);
     expect((await screen.findByRole('tooltip')).textContent).toBe('Edit service URL');
   });
@@ -73,7 +73,7 @@ describe('ServicePortLink edit affordance', () => {
       />,
     );
     expect(screen.getByLabelText('This URL is set in another compose file.')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Edit service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit service URL/ })).toBeNull();
     expect(onEdit).not.toHaveBeenCalled();
   });
 
@@ -93,7 +93,7 @@ describe('ServicePortLink edit affordance', () => {
       />,
     );
     expect(screen.getByLabelText('Sencho cannot verify which compose file sets this URL.')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Edit service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit service URL/ })).toBeNull();
     expect(onEdit).not.toHaveBeenCalled();
   });
 
@@ -149,7 +149,7 @@ describe('ServicePortLink edit affordance', () => {
     expect((pencil as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(pencil);
     expect(onEdit).not.toHaveBeenCalled();
-    expect(screen.queryByRole('button', { name: 'Edit service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit service URL/ })).toBeNull();
   });
 
   it('keeps the last address and the pencil when a refresh fails', () => {
@@ -168,7 +168,7 @@ describe('ServicePortLink edit affordance', () => {
       />,
     );
     expect(screen.getByRole('link').getAttribute('href')).toBe('https://api.example.com');
-    expect(screen.getByRole('button', { name: 'Edit service URL' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Edit service URL/ })).toBeTruthy();
     expect(screen.getByText('Could not refresh')).toBeTruthy();
     expect(screen.queryByText('Service URL unavailable')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
@@ -190,7 +190,7 @@ describe('ServicePortLink edit affordance', () => {
       />,
     );
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Edit service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit service URL/ })).toBeNull();
     expect(screen.queryByText('Service URL unavailable')).toBeNull();
   });
 
@@ -234,11 +234,11 @@ describe('ServicePortLink edit affordance', () => {
     // URL that is not known to exist.
     expect(screen.getByText('8080')).toBeTruthy();
     expect(screen.queryByRole('link')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Edit service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit service URL/ })).toBeNull();
 
     rerender(<ServicePortLink {...props} entry={entry} />);
     expect(screen.getByRole('link').getAttribute('href')).toBe('https://api.example.com');
-    expect(screen.getByRole('button', { name: 'Edit service URL' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Edit service URL/ })).toBeTruthy();
   });
 
   it('keeps a long host inside the card and restores the open arrow', () => {
@@ -269,8 +269,8 @@ describe('ServicePortLink edit affordance', () => {
     expect(row?.className).toContain('max-w-full');
     expect(row?.className).not.toContain('min-w-0');
     expect(row?.className).not.toContain('whitespace-nowrap');
-    expect(screen.getByRole('button', { name: 'Copy service URL' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Edit service URL' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Copy service URL/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Edit service URL/ })).toBeTruthy();
   });
 });
 
@@ -386,7 +386,7 @@ describe('ServicePortLink runtime ownership', () => {
     );
     expect(screen.getByRole('link').getAttribute('href')).toBe('http://localhost:8090');
     expect(screen.getByRole('link').querySelector('svg')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Copy service URL' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Copy service URL/ }));
     await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith('http://localhost:8090'));
   });
 });
@@ -419,7 +419,7 @@ describe('ServicePortLink on a node that predates the io.sencho.* contract', () 
     );
     const link = screen.getByRole('link');
     expect(link.getAttribute('href')).not.toContain('old-label.example.com');
-    expect(screen.queryByRole('button', { name: 'Edit service URL' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit service URL/ })).toBeNull();
     expect(onEdit).not.toHaveBeenCalled();
   });
 });

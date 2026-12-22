@@ -156,7 +156,7 @@ function LabelGroupMuteActions({
   openMuteRulesWithPrefill: (draft: MuteRuleDraft) => void;
 }) {
   const actions = useLabelMuteActions(labelId, labelName, openMuteRulesWithPrefill);
-  return <LabelGroupMuteKebab actions={actions} />;
+  return <LabelGroupMuteKebab actions={actions} labelName={labelName} />;
 }
 
 interface StackListBulkProps {

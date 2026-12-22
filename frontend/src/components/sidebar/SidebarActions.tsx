@@ -20,7 +20,7 @@ export function SidebarActions({ createStackSlot, onScan, isScanning, bulkMode, 
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
+            <Button aria-label="Bulk mode"
               variant="outline"
               size="icon"
               className={cn(hitTarget(), 'rounded-lg shrink-0 shadow-btn-glow', bulkMode && 'border-brand/40 text-brand bg-brand/10')}
@@ -38,7 +38,7 @@ export function SidebarActions({ createStackSlot, onScan, isScanning, bulkMode, 
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
+            <Button aria-label="Scan stacks folder"
               variant="outline"
               size="icon"
               className={hitTarget('grow', 'rounded-lg shrink-0 shadow-btn-glow')}

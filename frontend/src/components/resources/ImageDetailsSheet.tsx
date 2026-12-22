@@ -10,6 +10,7 @@ import { formatShortDigest } from '@/lib/formatDigest';
 import { useAuth } from '@/context/AuthContext';
 import { RegistryTagsPanel } from './RegistryTagsPanel';
 import { Copy } from 'lucide-react';
+import { hitTarget } from '@/lib/hit-target';
 
 interface ImageInspect {
   Id: string;
@@ -167,7 +168,7 @@ export function ImageDetailsSheet({ image, onClose, onOpenStack, crumb }: ImageD
                   <button
                     key={stack}
                     type="button"
-                    className="inline-flex items-center px-1.5 py-0.5 rounded border border-success/25 bg-success/8 text-success text-[10px] font-medium hover:bg-success/15 transition-colors"
+                    className={hitTarget('grow', 'inline-flex items-center px-1.5 py-0.5 rounded border border-success/25 bg-success/8 text-success text-[10px] font-medium hover:bg-success/15 transition-colors')}
                     onClick={() => onOpenStack(stack)}
                   >
                     {stack}
@@ -189,7 +190,7 @@ export function ImageDetailsSheet({ image, onClose, onOpenStack, crumb }: ImageD
                 <p className="font-mono text-xs mt-0.5 flex items-center gap-1.5">
                   {formatShortDigest(inspect.Id)}
                   <button
-                    className="text-muted-foreground hover:text-foreground transition-colors"
+                    className={hitTarget('grow', 'inline-flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors')}
                     onClick={async () => {
                       try { await copyToClipboard(inspect.Id); toast.success('ID copied'); }
                       catch { toast.error('Copy failed.'); }
@@ -332,7 +333,7 @@ function CollapsibleList({ label, count, items }: { label: string; count: number
       <span className="text-xs text-muted-foreground">{label} ({count})</span>
       <div>
         <button
-          className="text-[11px] text-muted-foreground hover:text-foreground transition-colors underline-offset-2 hover:underline"
+          className={hitTarget('grow', 'text-[11px] text-muted-foreground hover:text-foreground transition-colors underline-offset-2 hover:underline')}
           onClick={() => setOpen((v) => !v)}
         >
           {open ? 'Collapse' : 'Expand'}

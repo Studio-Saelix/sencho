@@ -30,6 +30,7 @@ import { useExperimental } from '@/hooks/useExperimental';
 import type { Node } from '@/context/NodeContext';
 import { Bar, BackChip, Kicker, Masthead, MBtn, SectionHead, StateDot, StatePill } from './mobile-ui';
 import type { Tone as UiTone } from './mobile-ui';
+import { hitTarget } from '@/lib/hit-target';
 
 interface MobileFleetProps {
   headerActions: ReactNode;
@@ -136,7 +137,7 @@ function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen, trustIn
       className={`relative w-full overflow-hidden rounded-[12px] border border-card-border border-t-card-border-top bg-card text-left shadow-card-bevel ${node.status === 'online' ? '' : 'opacity-60'}`}
     >
       {local ? <span aria-hidden className="absolute inset-y-0 left-0 w-[2px] bg-brand" /> : null}
-      <button type="button" onClick={onOpen} className="block w-full text-left">
+      <button type="button" onClick={onOpen} className={hitTarget('grow', 'block w-full text-left')}>
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-[13px] pb-2.5 pt-3">
         {/* The dot and the name are one non-wrapping unit, so a name that fills
             the row ellipsizes beside its dot instead of pushing the dot onto a
@@ -182,7 +183,7 @@ function NodeCard({ node, mode, readiness, isActive, isDevImage, onOpen, trustIn
       {trustIndicator ? (
         <div className="px-[13px] pb-2.5" data-testid="mobile-trust-chip">{trustIndicator}</div>
       ) : null}
-      <button type="button" onClick={onOpen} className="block w-full text-left">
+      <button type="button" onClick={onOpen} className={hitTarget('grow', 'block w-full text-left')}>
         <div className="flex items-stretch divide-x divide-hairline border-t border-hairline">
           <StatCell label="stacks" value={`${node.stacks?.length ?? 0}`} />
           <StatCell label="cpu" value={cardCpu !== null ? `${cardCpu.toFixed(0)}%` : '--'} />

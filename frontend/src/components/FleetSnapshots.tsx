@@ -21,6 +21,7 @@ import { useLicense } from '@/context/LicenseContext';
 import { toast } from '@/components/ui/toast-store';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { FleetTabActions, FleetEmptyState, FleetEmptyCard } from './fleet/FleetEmptyState';
+import { rowLabel, snapshotDisplayName } from '@/lib/a11yLabels';
 
 // --- Types ---
 
@@ -933,13 +934,13 @@ export default function FleetSnapshots() {
                 <FleetTabActions>
                     {needsPagination && (
                         <div className="flex items-center gap-1.5">
-                            <Button variant="ghost" size="icon" className="h-6 w-6" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>
+                            <Button aria-label="Previous page" variant="ghost" size="icon" className="h-6 w-6" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>
                                 <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
                             </Button>
                             <span className="text-xs font-mono tabular-nums text-stat-subtitle min-w-[3rem] text-center">
                                 {safePage + 1} / {totalPages}
                             </span>
-                            <Button variant="ghost" size="icon" className="h-6 w-6" disabled={safePage >= totalPages - 1} onClick={() => setPage(safePage + 1)}>
+                            <Button aria-label="Next page" variant="ghost" size="icon" className="h-6 w-6" disabled={safePage >= totalPages - 1} onClick={() => setPage(safePage + 1)}>
                                 <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.5} />
                             </Button>
                         </div>
@@ -1100,7 +1101,7 @@ export default function FleetSnapshots() {
                                                     <TooltipProvider>
                                                         <Tooltip>
                                                             <TooltipTrigger asChild>
-                                                                <Button
+                                                                <Button aria-label={`${rowLabel('Upload snapshot', snapshotDisplayName(snapshot.description, snapshot.id))} to cloud`}
                                                                     variant="ghost"
                                                                     size="sm"
                                                                     className="h-7 px-2 text-xs"
@@ -1119,7 +1120,7 @@ export default function FleetSnapshots() {
                                                     </TooltipProvider>
                                                 )}
                                                 {isAdmin && (
-                                                    <Button
+                                                    <Button aria-label={rowLabel('Delete snapshot', snapshotDisplayName(snapshot.description, snapshot.id))}
                                                         variant="ghost"
                                                         size="sm"
                                                         className="h-7 px-2 text-xs text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"

@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 interface NumberChipProps {
     value: string;
@@ -59,7 +60,7 @@ export function NumberChip({ value, onChange, suffix, singularSuffix, min, max, 
     const shownSuffix = numeric === 1 && singularSuffix ? singularSuffix : suffix;
 
     const chipClass = cn(
-        'inline-flex items-baseline gap-1 rounded-md border px-2.5 py-1 font-mono text-sm tabular-nums tracking-tight transition-colors min-w-[78px] justify-end focus-within:ring-2 focus-within:ring-brand/50 focus-within:outline-none',
+        'inline-flex items-baseline gap-1 rounded-md border px-2.5 py-1 font-mono text-sm tabular-nums tracking-tight transition-colors min-w-[78px] max-md:min-w-[78px] justify-end focus-within:ring-2 focus-within:ring-brand/50 focus-within:outline-none',
         warn
             ? 'border-warning/40 bg-warning/10 text-warning'
             : 'border-card-border bg-card text-stat-value hover:border-brand/50',
@@ -81,7 +82,7 @@ export function NumberChip({ value, onChange, suffix, singularSuffix, min, max, 
                         if (e.key === 'Enter') commit();
                         if (e.key === 'Escape') setEditing(false);
                     }}
-                    className="w-12 bg-transparent text-right outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                    className={hitTarget('grow', 'w-12 bg-transparent text-right outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none')}
                     disabled={disabled}
                 />
                 <span className="text-stat-subtitle">{shownSuffix}</span>
@@ -92,7 +93,7 @@ export function NumberChip({ value, onChange, suffix, singularSuffix, min, max, 
     return (
         <button
             type="button"
-            className={cn(chipClass, 'focus-visible:ring-2 focus-visible:ring-brand/50 focus-visible:outline-none disabled:opacity-50 disabled:cursor-not-allowed')}
+            className={cn(hitTarget(), chipClass, 'focus-visible:ring-2 focus-visible:ring-brand/50 focus-visible:outline-none disabled:opacity-50 disabled:cursor-not-allowed')}
             onClick={startEdit}
             disabled={disabled}
         >

@@ -19,6 +19,7 @@ import { SettingsField } from './SettingsField';
 import { SettingsActions, SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
 import { DEFAULT_SETTINGS } from './types';
+import { roleAssignmentRemoveLabel } from '@/lib/a11yLabels';
 
 interface UserItem {
     id: number;
@@ -523,7 +524,7 @@ export function UsersSection() {
                                                         <span className="text-muted-foreground"> @ {nodeLabel}</span>
                                                     )}
                                                 </span>
-                                                <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => removeRoleAssignment(a.id)}>
+                                                <Button aria-label={roleAssignmentRemoveLabel(a.role, a.resource_type, a.resource_id, nodeLabel)} variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => removeRoleAssignment(a.id)}>
                                                     <Trash2 className="w-3 h-3 text-destructive" strokeWidth={1.5} />
                                                 </Button>
                                             </div>
@@ -661,14 +662,14 @@ export function UsersSection() {
                                                 </td>
                                                 <td className="px-4 py-2.5 text-right">
                                                     <div className="flex gap-1 justify-end">
-                                                        <Button variant="ghost" size="sm" onClick={() => startEdit(u)}>
+                                                        <Button aria-label={`Edit user ${u.username}`} variant="ghost" size="sm" onClick={() => startEdit(u)}>
                                                             <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
                                                         </Button>
                                                         {u.mfaEnabled && (
                                                             <TooltipProvider>
                                                                 <Tooltip>
                                                                     <TooltipTrigger asChild>
-                                                                        <Button
+                                                                        <Button aria-label={`Reset 2FA for ${u.username}`}
                                                                             variant="ghost"
                                                                             size="sm"
                                                                             onClick={() => setResetMfaTarget(u)}
@@ -680,7 +681,7 @@ export function UsersSection() {
                                                                 </Tooltip>
                                                             </TooltipProvider>
                                                         )}
-                                                        <Button
+                                                        <Button aria-label={`Delete user ${u.username}`}
                                                             variant="ghost"
                                                             size="sm"
                                                             disabled={isSelf}

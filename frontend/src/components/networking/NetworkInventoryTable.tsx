@@ -266,7 +266,7 @@ export function NetworkInventoryTable({
                                   size="icon"
                                   className="h-7 w-7"
                                   onClick={() => onOpenStack(row.stack!)}
-                                  aria-label={`Open ${row.stack}`}
+                                  aria-label={`Open ${row.stack} for ${row.name}`}
                                 >
                                   <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.5} />
                                 </Button>

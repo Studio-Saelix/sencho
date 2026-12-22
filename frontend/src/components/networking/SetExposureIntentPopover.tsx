@@ -7,9 +7,9 @@ import type { NetworkingFinding } from '@/types/networking';
 import { ExposureIntentPicker } from './ExposureIntentPicker';
 
 type PopoverTriggerProps =
-  | { label: string; finding: Pick<NetworkingFinding, 'id'>; trigger?: never }
+  | { label: string; finding: Pick<NetworkingFinding, 'id'>; /** Names the trigger per row; it must start with the visible label. */ ariaLabel?: string; trigger?: never }
   /** A surface that already has its own control (a badge) opens the picker from it. */
-  | { trigger: ReactElement; label?: never; finding?: never };
+  | { trigger: ReactElement; label?: never; finding?: never; ariaLabel?: never };
 
 type SetExposureIntentPopoverProps = PopoverTriggerProps & {
   stack: string;
@@ -56,7 +56,7 @@ export function SetExposureIntentPopover(props: SetExposureIntentPopoverProps) {
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         {props.trigger !== undefined ? props.trigger : (
-          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs max-md:min-h-11" data-testid={`finding-verb-${props.finding.id}`}>
+          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs max-md:min-h-11" data-testid={`finding-verb-${props.finding.id}`} aria-label={props.ariaLabel}>
             {props.label}
           </Button>
         )}

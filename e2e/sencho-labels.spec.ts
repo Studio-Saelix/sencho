@@ -342,7 +342,7 @@ test.describe('io.sencho.* labels on a deployed stack', () => {
 
     // Hidden helpers are presentation only: a revealed one keeps its Service actions menu (Start service for a stopped helper).
     const brokenCard = page.getByText('e2e-sencho-labels-live-broken-1')
-      .locator('xpath=ancestor::div[.//button[@aria-label="Service actions"]][1]');
+      .locator('xpath=ancestor::div[.//button[starts-with(@aria-label, "Service actions")]][1]');
     await brokenCard.getByRole('button', { name: 'Service actions' }).click();
     await expect(page.getByRole('menuitem', { name: 'Start service' })).toBeVisible();
   });

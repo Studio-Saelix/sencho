@@ -5,6 +5,7 @@ import { ConfirmModal } from '@/components/ui/modal';
 import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
 import { Textarea } from '@/components/ui/textarea';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 type PublicSopsIdentity = {
   id: string;
@@ -262,7 +263,7 @@ export function GitSourceSecretsSection({
           <p className="text-xs text-stat-subtitle">
             Age identities decrypt SOPS files only in a short-lived overlay during Git apply, Git deploy, candidate validation, or rollback. Ciphertext stays in the repository and on disk.
           </p>
-          <Button type="button" variant="ghost" size="sm" onClick={() => void load()} disabled={loading || disabled}>
+          <Button aria-label="Refresh" type="button" variant="ghost" size="sm" onClick={() => void load()} disabled={loading || disabled}>
             {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
           </Button>
         </div>
@@ -308,7 +309,7 @@ export function GitSourceSecretsSection({
                 <li key={identity.id} className="flex items-start justify-between gap-2 rounded-lg border border-card-border bg-card p-2 max-md:flex-col">
                   <code className="break-all text-[11px] text-stat-subtitle">{identity.recipient}</code>
                   <div className="flex shrink-0 gap-1 max-md:w-full max-md:justify-end">
-                    <Button type="button" size="sm" variant="ghost" onClick={() => void copyRecipient(identity.recipient)} aria-label="Copy recipient">
+                    <Button type="button" size="sm" variant="ghost" onClick={() => void copyRecipient(identity.recipient)} aria-label={cardActionLabel('Copy recipient', identity.recipient)}>
                       <Copy className="h-3.5 w-3.5" />
                     </Button>
                     {canEdit && (
@@ -319,7 +320,7 @@ export function GitSourceSecretsSection({
                           variant="ghost"
                           disabled={disabled || mutating}
                           onClick={() => setRotateTarget(identity)}
-                          aria-label="Rotate identity"
+                          aria-label={cardActionLabel('Rotate identity', identity.recipient)}
                         >
                           <RotateCw className="h-3.5 w-3.5" />
                         </Button>
@@ -329,7 +330,7 @@ export function GitSourceSecretsSection({
                           variant="ghost"
                           disabled={disabled || mutating}
                           onClick={() => void requestDelete(identity)}
-                          aria-label="Delete identity"
+                          aria-label={cardActionLabel('Delete identity', identity.recipient)}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>

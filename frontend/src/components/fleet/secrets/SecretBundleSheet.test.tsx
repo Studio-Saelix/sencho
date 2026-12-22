@@ -100,7 +100,7 @@ describe('SecretBundleSheet masked editing', () => {
         renderSheet();
         await screen.findByDisplayValue('API_KEY');
 
-        const revealButtons = screen.getAllByLabelText('Reveal value');
+        const revealButtons = screen.getAllByLabelText(/^Reveal value: /);
         await userEvent.click(revealButtons[1]);
 
         const input = screen.getByLabelText('Value for DB_PASSWORD') as HTMLInputElement;
@@ -150,15 +150,15 @@ describe('SecretBundleSheet masked editing', () => {
         renderSheet();
         await screen.findByDisplayValue('API_KEY');
 
-        await userEvent.click(screen.getAllByLabelText('Remove key')[0]);
-        expect(screen.getByLabelText('Keep key')).toBeInTheDocument();
+        await userEvent.click(screen.getAllByLabelText(/^Remove key: /)[0]);
+        expect(screen.getByLabelText(/^Keep key: /)).toBeInTheDocument();
         await userEvent.click(screen.getByRole('button', { name: /^save$/i }));
 
         await waitFor(() => expect(vi.mocked(patchSecret)).toHaveBeenCalled());
         expect(vi.mocked(patchSecret).mock.calls[0][1].ops).toEqual([{ op: 'remove', key: 'API_KEY' }]);
 
         vi.mocked(patchSecret).mockClear();
-        await userEvent.click(screen.getByLabelText('Keep key'));
+        await userEvent.click(screen.getByLabelText(/^Keep key: /));
         expect(screen.getByRole('button', { name: /^save$/i })).toBeDisabled();
         expect(vi.mocked(patchSecret)).not.toHaveBeenCalled();
     });
@@ -185,7 +185,7 @@ describe('SecretBundleSheet masked editing', () => {
         renderSheet();
         await screen.findByDisplayValue('API_KEY');
 
-        await userEvent.click(screen.getAllByLabelText('Remove key')[0]);
+        await userEvent.click(screen.getAllByLabelText(/^Remove key: /)[0]);
         await userEvent.click(screen.getByRole('button', { name: /^save$/i }));
         await waitFor(() => expect(vi.mocked(patchSecret)).toHaveBeenCalledWith(7, expect.objectContaining({
             ops: [{ op: 'remove', key: '__proto__' }],
@@ -242,7 +242,7 @@ describe('SecretBundleSheet reveal and import guards', () => {
         await screen.findByDisplayValue('API_KEY');
 
         await userEvent.type(screen.getByLabelText('Value for API_KEY'), 'typed');
-        const revealButtons = screen.getAllByLabelText('Reveal value');
+        const revealButtons = screen.getAllByLabelText(/^Reveal value: /);
         expect(revealButtons[0]).toBeDisabled();
         expect(revealButtons[1]).toBeEnabled();
     });
@@ -253,7 +253,7 @@ describe('SecretBundleSheet reveal and import guards', () => {
         await userEvent.clear(keyInput);
         await userEvent.type(keyInput, 'DATABASE_PASSWORD');
 
-        await userEvent.click(screen.getAllByLabelText('Reveal value')[1]);
+        await userEvent.click(screen.getAllByLabelText(/^Reveal value: /)[1]);
         await waitFor(() => expect(vi.mocked(revealValue)).toHaveBeenCalledWith(7, 'DB_PASSWORD', 3));
     });
 
@@ -261,14 +261,14 @@ describe('SecretBundleSheet reveal and import guards', () => {
         renderSheet();
         await screen.findByDisplayValue('API_KEY');
 
-        await userEvent.click(screen.getAllByLabelText('Reveal value')[1]);
+        await userEvent.click(screen.getAllByLabelText(/^Reveal value: /)[1]);
         const dbValue = screen.getByLabelText('Value for DB_PASSWORD') as HTMLInputElement;
         await waitFor(() => expect(dbValue.value).toBe('hunter2'));
 
         vi.mocked(revealValue).mockResolvedValue({
             key: 'API_KEY', version: 3, value: 'sk-live', expiresAt: Date.now() + 30_000,
         });
-        await userEvent.click(screen.getAllByLabelText('Reveal value')[0]);
+        await userEvent.click(screen.getAllByLabelText(/^Reveal value: /)[0]);
 
         const apiValue = screen.getByLabelText('Value for API_KEY') as HTMLInputElement;
         await waitFor(() => expect(apiValue.value).toBe('sk-live'));
