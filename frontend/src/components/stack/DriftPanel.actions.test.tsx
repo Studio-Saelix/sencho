@@ -173,6 +173,21 @@ describe('DriftPanel button names', () => {
       expect(within(row).getByTestId('drift-verb-redeploy')).toHaveAttribute('aria-label', `Redeploy to match compose: ${subjects[index]}`);
     });
   });
+
+  it('gives every row button its own name when two services have the same finding', async () => {
+    mockReads(report([
+      finding('service-missing', 'db'), finding('service-missing', 'cache'),
+      finding('service-undeclared', 'old'), finding('service-undeclared', 'temp'),
+    ]));
+    renderPanel();
+    const rows = await screen.findAllByTestId('drift-finding');
+    const names = rows.flatMap(row => within(row).getAllByRole('button').map(b => b.getAttribute('aria-label') ?? b.textContent));
+    expect(names).toContain('Start service: db service missing');
+    expect(names).toContain('Start service: cache service missing');
+    expect(names).toContain('Open stack editor: old undeclared');
+    expect(names).toContain('Open stack editor: temp undeclared');
+    expect(new Set(names).size).toBe(names.length);
+  });
 });
 
 describe('DriftPanel verbs without edit authority', () => {

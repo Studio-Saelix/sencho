@@ -29,8 +29,8 @@ function VerbButton({ verb, subject, busy, onClick }: { verb: DriftVerb; subject
       className={VERB_CLASS}
       disabled={busy}
       data-testid={`drift-verb-${verb.kind}`}
-      // Every row that differs offers the same Redeploy. While busy the visible text is the name.
-      aria-label={verb.kind === 'redeploy' && !busy ? `${verb.label}: ${subject}` : undefined}
+      // Rows share their verbs, so the name carries the row. While busy the visible text is the name.
+      aria-label={verb.kind !== 'open-git-source' && !busy ? `${verb.label}: ${subject}` : undefined}
       onClick={onClick}
     >
       {busy ? 'Working…' : verb.label}
