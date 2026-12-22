@@ -21,7 +21,6 @@ import fs from 'fs';
 import { createHash } from 'crypto';
 import { isHostAbsolutePath, isUrl, parseDeclaredInputs, PROJECT_DECLARATION } from '../helpers/composeInputParse';
 import { RepoTree, type RepoEntry, type RepoLookup } from '../helpers/repoTree';
-import { isPathWithinBase } from '../utils/validation';
 import { COMPOSE_OVERRIDE_FILENAMES } from '../utils/composeFilenames';
 import { isLfsPointer } from './GitSourceService';
 import { compileDockerIgnore, type DockerIgnoreMatcher } from '../utils/dockerIgnoreMatch';
@@ -1055,8 +1054,10 @@ export class ComposeInputDiscoveryService {
             if (copiedBytes + stat.size > bounds.maxBytes) {
                 throw new Error(`Materialization exceeds ${bounds.maxBytes} bytes (${copiedBytes} so far)`);
             }
-            const destAbs = path.resolve(destDir, destRel);
-            if (!isPathWithinBase(destAbs, path.resolve(destDir))) {
+            // Inline barrier at the writeFile sink (CodeQL path-injection).
+            const destRoot = path.resolve(destDir);
+            const destAbs = path.resolve(destRoot, destRel);
+            if (!destAbs.startsWith(destRoot + path.sep)) {
                 throw new Error(`Destination escapes the candidate dir: ${destRel}`);
             }
             const key = caseKey(destRel);

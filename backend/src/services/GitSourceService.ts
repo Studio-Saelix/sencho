@@ -801,7 +801,7 @@ async function readRepoFile(rootDir: string, relPath: string, label: string): Pr
     try {
         return (await tree.read(found)).toString('utf-8');
     } catch (e) {
-        console.error(`[GitSource] Could not read ${sanitizeForLog(relPath)} from the clone:`, sanitizeForLog((e as Error).message));
+        console.error('[GitSource] Could not read %s from the clone: %s', sanitizeForLog(relPath), sanitizeForLog((e as Error).message));
         throw new GitSourceError('GIT_ERROR', `${label} ${relPath} could not be read.`);
     }
 }
