@@ -41,6 +41,10 @@ const (
 	planFileName    = "plan.json"
 	incomingDirName = "incoming"
 	originalDirName = "original"
+	// The journal's name once a rollback has put every original back. A rename
+	// needs no free space, and a helper that does not know the name finds no
+	// journal, so it moves nothing.
+	rolledBackFileName = "rolled-back.json"
 	// The restored snapshot root. A whole-snapshot restore of a capture of
 	// `/data` lands as `<incoming>/data`, so the snapshot root's own owner and
 	// mode arrive as an ordinary directory entry the swap can apply.
@@ -189,9 +193,9 @@ var setTimes = os.Chtimes
 // originals still on disk, leaving a work directory no journal explains. Deleting
 // the bulk first keeps the journal until nothing it describes is left, so an
 // interrupted clean-up is repeated rather than parked (`computeStatus` keeps
-// answering `swapped` while the journal says so). Rollback does not use it: a
-// rollback decides what to move from the restored copy, so that copy has to
-// outlive the journal's last use.
+// answering `swapped` while the journal says so). A rollback uses it only after
+// markRolledBack: it decides what to move from the restored copy, so the journal
+// may not describe that copy any more when its removal starts.
 func removeWorkDir(workDir string) error {
 	for _, dir := range []string{
 		filepath.Join(workDir, originalDirName),
@@ -202,6 +206,40 @@ func removeWorkDir(workDir string) error {
 		}
 	}
 	return removeAll(workDir)
+}
+
+// markRolledBack records that every original is back in place. From then on the
+// work directory holds nothing but restored copies, and the only step left is
+// removing it. A rollback deletes nothing before this.
+func markRolledBack(workDir string) error {
+	if err := os.Rename(filepath.Join(workDir, planFileName), filepath.Join(workDir, rolledBackFileName)); err != nil {
+		return err
+	}
+	return syncDir(workDir)
+}
+
+func isMarkedRolledBack(workDir string) bool {
+	return exists(filepath.Join(workDir, rolledBackFileName))
+}
+
+// refuseHeldOriginals is the last check before a rollback deletes anything: an
+// entry still in the originals directory is one that was not put back.
+func refuseHeldOriginals(originalDir string) error {
+	names, err := listNames(originalDir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(names) > 0 {
+		return errors.New("the work directory still holds original entries")
+	}
+	return nil
+}
+
+func syncDirIfExists(path string) error {
+	if !exists(path) {
+		return nil
+	}
+	return syncDir(path)
 }
 
 func listNames(dir string) ([]string, error) {
@@ -301,7 +339,7 @@ func swapPrepare(request swapRequest) (swapReport, error) {
 		}
 		return swapReport{Status: status}, nil
 	}
-	if exists(originalDir) {
+	if exists(originalDir) || isMarkedRolledBack(filepath.Dir(planPath)) {
 		return swapReport{}, errors.New("a work directory exists without a journal")
 	}
 
@@ -413,7 +451,9 @@ func writePlan(path string, plan swapPlan) error {
 	return syncDir(filepath.Dir(path))
 }
 
-func syncDir(path string) error {
+// syncDir is a seam: a kill does not depend on what reached the disk, so the test
+// that stops a rollback at every step skips it.
+var syncDir = func(path string) error {
 	dir, err := os.Open(path)
 	if err != nil {
 		return err
@@ -451,6 +491,7 @@ func computeStatus(request swapRequest, plan swapPlan) (string, error) {
 		}
 	}
 	incomingMoved := 0
+	incomingGone := false
 	for _, name := range plan.Incoming {
 		atIncoming := exists(filepath.Join(incomingRoot, name))
 		atRoot := exists(filepath.Join(request.Root, name))
@@ -460,10 +501,10 @@ func computeStatus(request swapRequest, plan swapPlan) (string, error) {
 			return statusInconsistent, nil
 		case atIncoming:
 			// Not moved yet.
-		case atRoot:
+		case atRoot && isRestoredAtRoot(plan, originalDir, name):
 			incomingMoved++
 		default:
-			return statusInconsistent, nil
+			incomingGone = true
 		}
 	}
 
@@ -485,6 +526,12 @@ func computeStatus(request swapRequest, plan swapPlan) (string, error) {
 	}
 
 	switch {
+	case incomingGone && originalsMoved == 0 && incomingMoved == 0:
+		// Every original is in place and part of the restored copy no longer
+		// exists: a rollback was removing that copy, and its journal is unmarked.
+		return statusRolledBack, nil
+	case incomingGone:
+		return statusInconsistent, nil
 	case originalsMoved == 0 && incomingMoved == 0:
 		return statusPlanned, nil
 	case originalsMoved < len(plan.Originals):
@@ -497,6 +544,14 @@ func computeStatus(request swapRequest, plan swapPlan) (string, error) {
 		// is not a committed swap. `commit` finishes it; nothing may clean up.
 		return statusMetadataPending, nil
 	}
+}
+
+// isRestoredAtRoot reports whether the root entry under an incoming name that has
+// left the incoming copy is the restored one. The commit moves a restored entry up
+// only after every original has moved away, so while an original of that name is not
+// in the originals directory, the entry at the root is that original.
+func isRestoredAtRoot(plan swapPlan, originalDir, name string) bool {
+	return !contains(plan.Originals, name) || exists(filepath.Join(originalDir, name))
 }
 
 func contains(names []string, want string) bool {
@@ -545,6 +600,9 @@ func swapCommit(request swapRequest) (swapReport, error) {
 	}
 	if status == statusInconsistent {
 		return swapReport{}, errors.New(statusInconsistent)
+	}
+	if status == statusRolledBack {
+		return swapReport{}, errors.New("the swap was rolled back")
 	}
 	// The journal is the commit point. A `metadata_pending` state means the moves
 	// finished before a crash but the root metadata was not applied; the rest of
@@ -653,6 +711,9 @@ func swapStatus(request swapRequest) (swapReport, error) {
 	_, _, _, planPath := paths(request)
 	if !exists(planPath) {
 		if exists(filepath.Join(request.Root, workDirPrefix+request.ID)) {
+			if isMarkedRolledBack(filepath.Dir(planPath)) {
+				return swapReport{Status: statusRolledBack}, nil
+			}
 			return swapReport{Status: statusInconsistent}, nil
 		}
 		return swapReport{Status: "absent"}, nil
@@ -677,12 +738,7 @@ func swapRollback(request swapRequest) (swapReport, error) {
 	workDir, incomingRoot, originalDir, planPath := paths(request)
 	if !exists(planPath) {
 		if exists(workDir) {
-			if err := os.RemoveAll(workDir); err != nil {
-				return swapReport{}, err
-			}
-			if err := syncDir(request.Root); err != nil {
-				return swapReport{}, err
-			}
+			return finishRollback(request)
 		}
 		return swapReport{Status: statusRolledBack}, nil
 	}
@@ -704,7 +760,7 @@ func swapRollback(request swapRequest) (swapReport, error) {
 	for _, name := range plan.Incoming {
 		atRoot := filepath.Join(request.Root, name)
 		atIncoming := filepath.Join(incomingRoot, name)
-		if exists(atRoot) && !exists(atIncoming) {
+		if exists(atRoot) && !exists(atIncoming) && isRestoredAtRoot(plan, originalDir, name) {
 			if !consumeMove() {
 				return swapReport{Status: plan.Status}, nil
 			}
@@ -739,7 +795,38 @@ func swapRollback(request swapRequest) (swapReport, error) {
 			return swapReport{}, err
 		}
 	}
-	if err := os.RemoveAll(workDir); err != nil {
+	if err := refuseHeldOriginals(originalDir); err != nil {
+		return swapReport{}, err
+	}
+	// The renames reach the disk before the mark that says they are done.
+	for _, dir := range []string{originalDir, incomingRoot, request.Root} {
+		if err := syncDirIfExists(dir); err != nil {
+			return swapReport{}, err
+		}
+	}
+	if err := markRolledBack(workDir); err != nil {
+		return swapReport{}, err
+	}
+	return finishRollback(request)
+}
+
+// finishRollback removes the work directory of a swap that holds no original:
+// one marked rolled back, or one with no journal, whose swap never started or whose
+// rollback an older helper was already finishing.
+func finishRollback(request swapRequest) (swapReport, error) {
+	workDir, _, originalDir, _ := paths(request)
+	if err := refuseHeldOriginals(originalDir); err != nil {
+		return swapReport{}, err
+	}
+	var originalRoot *rootMeta
+	if isMarkedRolledBack(workDir) {
+		plan, err := readPlan(filepath.Join(workDir, rolledBackFileName))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: the root modification time is not known: %v\n", err)
+		}
+		originalRoot = plan.OriginalRoot
+	}
+	if err := removeWorkDir(workDir); err != nil {
 		return swapReport{}, err
 	}
 	if err := syncDir(request.Root); err != nil {
@@ -750,8 +837,8 @@ func swapRollback(request swapRequest) (swapReport, error) {
 	// not worth failing a rolled back volume for: it is reported on stderr and only
 	// the mtime is lost, as in `cleanup`. An error would leave the caller with no
 	// journal and no answer.
-	if plan.OriginalRoot != nil {
-		mtime := time.Unix(0, plan.OriginalRoot.Mtime)
+	if originalRoot != nil {
+		mtime := time.Unix(0, originalRoot.Mtime)
 		if err := setTimes(request.Root, mtime, mtime); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: the root modification time was not restored: %v\n", err)
 		}
