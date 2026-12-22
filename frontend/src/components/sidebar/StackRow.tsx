@@ -13,6 +13,7 @@ import { updateAvailableLabel } from '@/lib/updateAvailableLabel';
 import { openGitOpsWorkplace } from '@/components/gitops/portfolio/portfolioNavigation';
 import { SOURCE_STATE_LOOKUP } from '@/lib/gitopsState';
 import type { GitOpsSourceStatus } from '@/types/gitops';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface StackRowProps {
   file: string;
@@ -202,7 +203,7 @@ export function StackRow(props: StackRowProps) {
                   e.stopPropagation();
                   openGitOpsWorkplace(gitNodeId != null ? { nodeId: gitNodeId, stack: file } : undefined);
                 }}
-                aria-label="Open this stack in the GitOps portfolio"
+                aria-label={cardActionLabel('Open this stack in the GitOps portfolio', displayName)}
               >
                 <GitBranch className="w-3 h-3 text-brand" strokeWidth={1.5} />
               </button>

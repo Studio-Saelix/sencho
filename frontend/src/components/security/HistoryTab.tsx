@@ -18,6 +18,7 @@ import { ScanComparisonSheet } from '../ScanComparisonSheet';
 import { HistoryScanRow } from './SecurityMobile';
 import { packageCoverage } from '@/lib/scanCoverage';
 import type { VulnerabilityScan, ScanDetailTab, VulnSeverity } from '@/types/security';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 const PAGE_SIZE = 100;
 const SEVERITY_RANK: Record<VulnSeverity, number> = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, UNKNOWN: 0 };
@@ -259,7 +260,7 @@ export function HistoryTab({ onInspect }: HistoryTabProps) {
                 return (
                   <TableRow key={scan.id} className={cn('hover:bg-muted/30 transition-colors', isSelected && 'bg-accent/30')}>
                     <TableCell>
-                      <Checkbox checked={isSelected} onCheckedChange={() => toggleSelect(scan.id)} aria-label="Select scan to compare" />
+                      <Checkbox checked={isSelected} onCheckedChange={() => toggleSelect(scan.id)} aria-label={cardActionLabel('Select scan to compare', `${scan.image_ref} ${new Date(scan.scanned_at).toLocaleString()}`)} />
                     </TableCell>
                     <TableCell className="max-w-[280px]">
                       <div className="font-mono text-xs truncate" title={identity.title}>
@@ -297,11 +298,11 @@ export function HistoryTab({ onInspect }: HistoryTabProps) {
 
       {total > PAGE_SIZE && (
         <div className="flex items-center justify-end gap-1">
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.max(0, safePage - 1))} disabled={safePage === 0}>
+          <Button aria-label="Previous page" variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.max(0, safePage - 1))} disabled={safePage === 0}>
             <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
           </Button>
           <span className="text-xs text-stat-subtitle tabular-nums px-1">{safePage + 1} / {totalPages}</span>
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))} disabled={safePage >= totalPages - 1}>
+          <Button aria-label="Next page" variant="ghost" size="icon" className="h-7 w-7" onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))} disabled={safePage >= totalPages - 1}>
             <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
           </Button>
         </div>

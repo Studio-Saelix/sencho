@@ -126,7 +126,7 @@ describe('HistoryTab', () => {
     mockedFetch.mockResolvedValue(listResponse([newer, older]));
     render(<HistoryTab onInspect={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('a:1')).toBeInTheDocument());
-    const checks = screen.getAllByLabelText('Select scan to compare');
+    const checks = screen.getAllByLabelText(/^Select scan to compare: /);
     await userEvent.click(checks[0]);
     await userEvent.click(checks[1]);
     await userEvent.click(screen.getByRole('button', { name: /Compare/ }));
@@ -143,7 +143,7 @@ describe('HistoryTab', () => {
     ]));
     render(<HistoryTab onInspect={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('a:1')).toBeInTheDocument());
-    const checks = screen.getAllByLabelText('Select scan to compare');
+    const checks = screen.getAllByLabelText(/^Select scan to compare: /);
     await userEvent.click(checks[0]);
     await userEvent.click(checks[1]);
     await userEvent.click(checks[2]);
@@ -186,6 +186,15 @@ describe('HistoryTab', () => {
     await waitFor(() => expect(screen.getByText(/Couldn't load scan history/)).toBeInTheDocument());
     expect(screen.queryByText(/No completed scans yet/)).not.toBeInTheDocument();
   });
+
+  it.each([['desktop', false], ['phone', true]])('names the %s scan checkbox with the image ref', async (_layout, phone) => {
+    installMatchMedia(phone);
+    const ref = `nginx@sha256:${'a'.repeat(64)}`;
+    mockedFetch.mockResolvedValue(listResponse([scan({ image_ref: ref })]));
+    render(<HistoryTab onInspect={vi.fn()} />);
+    const name = `Select scan to compare: ${ref} ${new Date(1_700_000_000_000).toLocaleString()}`;
+    expect(await screen.findByRole('checkbox', { name })).toBeInTheDocument();
+  });
 });
 
 describe('HistoryTab (mobile)', () => {
@@ -221,7 +230,7 @@ describe('HistoryTab (mobile)', () => {
     mockedFetch.mockResolvedValue(listResponse([newer, older]));
     render(<HistoryTab onInspect={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('a:1')).toBeInTheDocument());
-    const checks = screen.getAllByLabelText('Select scan to compare');
+    const checks = screen.getAllByLabelText(/^Select scan to compare: /);
     await userEvent.click(checks[0]);
     await userEvent.click(checks[1]);
     await userEvent.click(screen.getByRole('button', { name: /Compare/ }));
@@ -265,7 +274,7 @@ describe('HistoryTab (mobile)', () => {
     mockedFetch.mockResolvedValue(listResponse([scan({ image_ref: 'nginx:1' })]));
     render(<HistoryTab onInspect={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('nginx:1')).toBeInTheDocument());
-    const checkbox = screen.getByLabelText('Select scan to compare');
+    const checkbox = screen.getByLabelText(/^Select scan to compare: /);
     expect(checkbox.className).toContain('h-11');
     expect(checkbox.className).toContain('w-11');
   });

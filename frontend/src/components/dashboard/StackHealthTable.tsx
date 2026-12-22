@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/button';
 import { Sparkline } from '@/components/ui/sparkline';
 import { AlertCircle, ArrowUp, ArrowDown, ChevronRight, CircleArrowUp, Layers, RefreshCw } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { cardActionLabel } from '@/lib/a11yLabels';
 import { Skeleton } from '@/components/ui/skeleton';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import type { RowState } from './classifyRow';
@@ -325,7 +326,7 @@ export function StackHealthTable({
                         e.stopPropagation();
                         openGitOpsWorkplace({ nodeId: row.node.id, stack: row.name });
                       }}
-                      aria-label="Open this stack in the GitOps portfolio"
+                      aria-label={cardActionLabel('Open this stack in the GitOps portfolio', scope === 'all-nodes' ? `${row.name} on ${row.node.name}` : row.name)}
                       className="min-w-0 cursor-pointer"
                     >
                       <GitOpsBadge facet="source" status={row.gitopsSourceState} />

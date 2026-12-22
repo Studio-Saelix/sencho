@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Tabs as RadixTabs } from 'radix-ui';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 import {
   Tabs,
@@ -17,7 +18,7 @@ const TabsList = React.forwardRef<
   <AnimateTabsList
     ref={ref}
     className={cn(
-      'inline-flex h-9 items-center justify-center rounded-lg bg-glass border border-glass-border p-1 text-muted-foreground',
+      'inline-flex h-9 max-md:h-auto items-center justify-center rounded-lg bg-glass border border-glass-border p-1 text-muted-foreground',
       className
     )}
     {...props}
@@ -32,7 +33,7 @@ const TabsTrigger = React.forwardRef<
   <AnimateTabsTrigger
     ref={ref}
     className={cn(
-      'inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1 text-sm font-medium ring-offset-background transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 hover:text-foreground data-[state=active]:text-brand',
+      hitTarget('grow', 'inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1 text-sm font-medium ring-offset-background transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 hover:text-foreground data-[state=active]:text-brand'),
       className
     )}
     {...props}

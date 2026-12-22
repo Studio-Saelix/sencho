@@ -28,6 +28,17 @@ interface NetworkingFindingActionsProps {
 }
 
 /**
+ * What a row is about, for its buttons' accessible names. Backend titles are
+ * fixed text per rule, so the row's identity comes first. The last part of a
+ * live finding's id (a duplicated DNS name, a container) separates rows that
+ * share service, stack and network; a Doctor-only card's holds rule ids.
+ */
+function rowSubject(finding: NetworkingFinding): string {
+  const detail = finding.sources.includes('live') ? finding.id.split('|')[4] : undefined;
+  return [finding.service, finding.stack, finding.network, detail, finding.title].filter(Boolean).join(', ');
+}
+
+/**
  * The action cluster for one networking finding, shared by the Findings list
  * and the Overview "Operator attention" block: its resolving verb, then Dismiss,
  * then the rest in the trailing overflow menu. Exposure intent is set in a
@@ -41,6 +52,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
     else void onAction(verb.action);
   };
   const primary = verbs.primary;
+  const subject = rowSubject(finding);
 
   return (
     <FindingRowActions
@@ -48,7 +60,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
       dismissPolicy={finding.dismissPolicy}
       canDismiss={controls.canDismiss(finding)}
       pending={controls.isDismissing(finding)}
-      subject={finding.title}
+      subject={subject}
       onDismiss={(mode, days) => controls.onDismiss(finding, mode, days)}
     >
       {primary !== null && (primary.action.kind === 'set-exposure-intent' && finding.stack !== undefined ? (
@@ -57,6 +69,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
           service={primary.action.service}
           nodeId={nodeId}
           label={primary.label}
+          ariaLabel={`${primary.label} for ${subject}`}
           finding={finding}
           onSaved={onResolved}
         />
@@ -66,6 +79,7 @@ export function NetworkingFindingActions({ finding, controls }: NetworkingFindin
           size="sm"
           className="h-7 px-2 text-xs max-md:min-h-11"
           data-testid={`finding-verb-${finding.id}`}
+          aria-label={`${primary.label} for ${subject}`}
           onClick={() => run(primary)}
         >
           {primary.label}

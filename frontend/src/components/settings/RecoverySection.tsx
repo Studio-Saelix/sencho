@@ -17,6 +17,7 @@ import { COMPOSE_DIFF_PREVIEW_KEY } from '@/hooks/use-compose-diff-preview-enabl
 import { resetPreferenceDomain } from '@/lib/preferences/resetPreferences';
 import { getUnsavedEpisode, subscribeToUnsaved } from '@/lib/preferences/preferenceEvents';
 import { inspectQueue } from '@/lib/preferences/syncBus';
+import { hitTarget } from '@/lib/hit-target';
 
 // Mirrors the backend DiagnosticsReport (services/DiagnosticsService.ts). Kept
 // local because the frontend cannot import backend types.
@@ -412,7 +413,7 @@ export function RecoverySection() {
                         href="https://docs.sencho.io/operations/recovery"
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-brand transition-colors hover:text-brand/80"
+                        className={hitTarget('grow', 'inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-brand transition-colors hover:text-brand/80')}
                     >
                         Open guide
                         <ExternalLink className="h-3.5 w-3.5" />

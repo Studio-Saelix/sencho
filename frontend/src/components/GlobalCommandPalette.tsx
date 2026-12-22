@@ -26,6 +26,7 @@ import {
     type StackStatus,
 } from '@/hooks/useCrossNodeStackSearch';
 import type { TopBarNavItem } from './TopBar';
+import { hitTarget } from '@/lib/hit-target';
 
 const MAX_STACK_HITS = 50;
 
@@ -89,7 +90,7 @@ export function GlobalCommandPaletteTrigger() {
             aria-label="Open search (Ctrl+K)"
             title="Search (Ctrl+K)"
             className={cn(
-                'inline-flex h-8 w-8 items-center justify-center rounded-lg',
+                hitTarget('grow', 'inline-flex h-8 w-8 items-center justify-center rounded-lg'),
                 'text-foreground/80 hover:bg-accent hover:text-foreground transition-colors',
             )}
         >

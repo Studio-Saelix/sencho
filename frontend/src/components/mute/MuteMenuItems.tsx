@@ -11,6 +11,7 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import type { useStackMuteActions, useLabelMuteActions, useNodeMuteActions } from '@/hooks/useMuteRuleActions';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 type StackMuteActions = ReturnType<typeof useStackMuteActions>;
 type LabelMuteActions = ReturnType<typeof useLabelMuteActions>;
@@ -75,8 +76,10 @@ export function NodeMuteSubmenu({ actions }: { actions: NodeMuteActions }) {
 
 export function LabelGroupMuteKebab({
     actions,
+    labelName,
 }: {
     actions: LabelMuteActions;
+    labelName: string;
 }) {
     if (!actions.canMute) return null;
     return (
@@ -84,7 +87,7 @@ export function LabelGroupMuteKebab({
             <DropdownMenuTrigger asChild>
                 <button
                     type="button"
-                    aria-label="Label mute actions"
+                    aria-label={cardActionLabel('Label mute actions', labelName)}
                     className="inline-flex items-center justify-center w-5 h-5 rounded text-stat-icon hover:text-foreground hover:bg-glass-highlight/40 transition-colors"
                     onClick={(e) => e.stopPropagation()}
                 >

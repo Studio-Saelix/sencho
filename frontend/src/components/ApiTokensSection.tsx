@@ -371,7 +371,7 @@ export function ApiTokensSection() {
                         <p className="text-xs text-muted-foreground">This token will not be shown again. Store it securely.</p>
                         <div className="flex items-center gap-2">
                             <code className="flex-1 text-xs font-mono bg-muted px-3 py-2 rounded-lg break-all select-all">{newToken.token}</code>
-                            <Button variant="outline" size="sm" onClick={() => handleCopy(newToken.token, 'Token')}>
+                            <Button aria-label="Copy token" variant="outline" size="sm" onClick={() => handleCopy(newToken.token, 'Token')}>
                                 <Copy className="w-4 h-4" strokeWidth={1.5} />
                             </Button>
                         </div>
@@ -425,7 +425,7 @@ export function ApiTokensSection() {
                                     <Badge variant="warning" size="compact">NODE ADMIN</Badge>
                                 )}
                             </div>
-                            <Button
+                            <Button aria-label={`Revoke token ${token.name}`}
                                 variant="ghost"
                                 size="sm"
                                 className="text-destructive/60 hover:bg-destructive hover:text-destructive-foreground shrink-0"

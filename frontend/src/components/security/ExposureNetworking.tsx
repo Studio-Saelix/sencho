@@ -235,7 +235,7 @@ export function NetworkExposedControl({
           type="button"
           className={BADGE_TRIGGER_CLASS}
           onClick={(e) => e.stopPropagation()}
-          aria-label={choosesService ? 'Network exposed: choose a service' : 'View networking contexts'}
+          aria-label={`${choosesService ? 'Network exposed: choose a service' : 'View networking contexts'} for ${imageRef}`}
         >
           {badge}
         </button>

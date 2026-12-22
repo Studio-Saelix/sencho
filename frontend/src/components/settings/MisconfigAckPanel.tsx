@@ -13,6 +13,7 @@ import { FleetTabHeading } from '@/components/fleet/FleetEmptyState';
 import type { MisconfigAcknowledgement } from '@/types/security';
 import { useAuth } from '@/context/AuthContext';
 import { Textarea } from '@/components/ui/textarea';
+import { ackScopeName, rowLabel } from '@/lib/a11yLabels';
 
 const RULE_RE = /^[A-Z0-9][A-Z0-9_-]{0,199}$/i;
 const PAGE_SIZE = 8;
@@ -199,7 +200,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
             className="h-6 w-6"
             onClick={() => setPage(Math.max(0, safePage - 1))}
             disabled={safePage === 0}
-            aria-label="Previous page"
+            aria-label="Previous page of acknowledgements"
           >
             <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
           </Button>
@@ -212,7 +213,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
             className="h-6 w-6"
             onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
             disabled={safePage >= totalPages - 1}
-            aria-label="Next page"
+            aria-label="Next page of acknowledgements"
           >
             <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
           </Button>
@@ -264,6 +265,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
                       size="icon"
                       className="h-8 w-8 text-stat-subtitle hover:text-stat-value"
                       onClick={() => openEdit(row)}
+                      aria-label={rowLabel('Edit acknowledgement for', ackScopeName(row.rule_id, row.stack_pattern))}
                       title="Edit acknowledgement"
                     >
                       <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -273,6 +275,7 @@ export function MisconfigAckPanel({ isReplica }: MisconfigAckPanelProps) {
                       size="icon"
                       className="h-8 w-8 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"
                       onClick={() => setDeleteRow(row)}
+                      aria-label={rowLabel('Remove acknowledgement for', ackScopeName(row.rule_id, row.stack_pattern))}
                       title="Remove acknowledgement"
                     >
                       <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />
