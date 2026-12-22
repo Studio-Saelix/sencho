@@ -1523,6 +1523,8 @@ export class RecoveryEngineService {
     });
     if (replay) return { operation: replay, replayed: true, intentId: this.intents.getByOperation(replay.id)?.id };
 
+    // The preview and the start share one set of admission checks.
+    await this.requireStorageAccessForIntent(input.pointId, input);
     const admitted = await prepareOverwriteAdmission(deps, {
       pointId: input.pointId,
       confirmationToken: input.confirmationToken,
