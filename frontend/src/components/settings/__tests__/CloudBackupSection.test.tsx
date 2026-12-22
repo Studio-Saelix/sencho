@@ -128,7 +128,7 @@ describe('CloudBackupSection archive encryption', () => {
     it('asks for a passphrase in an overlay and leaves a wrong passphrase on that overlay', async () => {
         render(<CloudBackupSection />);
         const user = userEvent.setup();
-        await user.click(await screen.findByRole('button', { name: 'Import snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Import snapshot: / }));
         expect(await screen.findByText(/adds a new local snapshot/)).toBeInTheDocument();
         expect(screen.getByText(/another copy/)).toBeInTheDocument();
 
@@ -812,7 +812,7 @@ describe('CloudBackupSection archive action locking', () => {
             return json({}, 200);
         });
         render(<CloudBackupSection />);
-        const button = await screen.findByRole('button', { name: 'Import snapshot' });
+        const button = await screen.findByRole('button', { name: /^Import snapshot: / });
         fireEvent.click(button);
         fireEvent.click(button);
         expect(importCalls()).toBe(1);
@@ -820,7 +820,7 @@ describe('CloudBackupSection archive action locking', () => {
 
         resolveImport();
         await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Imported as a new local snapshot.'));
-        expect(screen.getByRole('button', { name: 'Import snapshot' })).not.toBeDisabled();
+        expect(screen.getByRole('button', { name: /^Import snapshot: / })).not.toBeDisabled();
     });
 
     it('locks delete while an archive action is pending', async () => {
@@ -838,11 +838,11 @@ describe('CloudBackupSection archive action locking', () => {
             return json({}, 200);
         });
         render(<CloudBackupSection />);
-        fireEvent.click(await screen.findByRole('button', { name: 'Import snapshot' }));
-        expect(screen.getByRole('button', { name: 'Delete snapshot' })).toBeDisabled();
+        fireEvent.click(await screen.findByRole('button', { name: /^Import snapshot: / }));
+        expect(screen.getByRole('button', { name: /^Delete snapshot: / })).toBeDisabled();
         resolveImport();
         await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Imported as a new local snapshot.'));
-        expect(screen.getByRole('button', { name: 'Delete snapshot' })).not.toBeDisabled();
+        expect(screen.getByRole('button', { name: /^Delete snapshot: / })).not.toBeDisabled();
     });
 
     it('issues one delete for a double-confirm while the request is pending', async () => {
@@ -861,7 +861,7 @@ describe('CloudBackupSection archive action locking', () => {
         });
         render(<CloudBackupSection />);
         const user = userEvent.setup();
-        await user.click(await screen.findByRole('button', { name: 'Delete snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Delete snapshot: / }));
         const confirm = await screen.findByRole('button', { name: 'Delete' });
         fireEvent.click(confirm);
         fireEvent.click(confirm);
@@ -882,9 +882,9 @@ describe('CloudBackupSection archive action locking', () => {
         });
         render(<CloudBackupSection />);
         const user = userEvent.setup();
-        await user.click(await screen.findByRole('button', { name: 'Import snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Import snapshot: / }));
         await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Import failed'));
-        expect(screen.getByRole('button', { name: 'Import snapshot' })).not.toBeDisabled();
+        expect(screen.getByRole('button', { name: /^Import snapshot: / })).not.toBeDisabled();
     });
 });
 
@@ -932,19 +932,19 @@ describe('CloudBackupSection object-key encoding', () => {
         render(<CloudBackupSection />);
         const user = userEvent.setup();
 
-        await user.click(await screen.findByRole('button', { name: 'Import snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Import snapshot: / }));
         const importCall = apiFetch.mock.calls.find(call => String(call[0]).includes('/import'));
         expect(decodeObjectKey(objectPath(String(importCall?.[0]), '/import'))).toBe(unicodeKey);
         // Dismiss the passphrase overlay so the next action is not blocked.
         await user.click(await screen.findByRole('button', { name: 'Cancel' }));
 
-        await user.click(await screen.findByRole('button', { name: 'Download snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Download snapshot: / }));
         const downloadCall = apiFetch.mock.calls.find(call => String(call[0]).includes('/download'));
         expect(decodeObjectKey(objectPath(String(downloadCall?.[0]), '/download'))).toBe(unicodeKey);
         // The GET download answered PASSPHRASE_REQUIRED; dismiss its overlay.
         await user.click(await screen.findByRole('button', { name: 'Cancel' }));
 
-        await user.click(await screen.findByRole('button', { name: 'Delete snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Delete snapshot: / }));
         await user.click(await screen.findByRole('button', { name: 'Delete' }));
         const deleteCall = apiFetch.mock.calls.find(call => call[1]?.method === 'DELETE');
         expect(decodeObjectKey(objectPath(String(deleteCall?.[0])))).toBe(unicodeKey);
@@ -955,7 +955,7 @@ describe('CloudBackupSection object-key encoding', () => {
         render(<CloudBackupSection />);
         const user = userEvent.setup();
 
-        await user.click(await screen.findByRole('button', { name: 'Download snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Download snapshot: / }));
         // The GET attempt answered PASSPHRASE_REQUIRED; retry through the overlay.
         await user.type(await screen.findByLabelText('Passphrase for this archive'), 'correct-horse');
         await user.click(screen.getByRole('button', { name: 'Download' }));
@@ -1410,14 +1410,17 @@ describe('CloudBackupSection destination binding', () => {
     const DESTINATION_ACTIONS = ['Test', 'Import snapshot', 'Download snapshot', 'Delete snapshot', 'Recover archive', 'Reprovision', 'Refresh snapshots'];
 
     // Names of the destination-bound controls a click could act on right now.
+    // A snapshot row's buttons carry the file name after the action.
+    const actionName = (name: string) => new RegExp(`^${name}(: |$)`);
+
     function enabledActions(): string[] {
         return DESTINATION_ACTIONS.filter(name => screen
-            .queryAllByRole('button', { name })
+            .queryAllByRole('button', { name: actionName(name) })
             .some(button => !(button as HTMLButtonElement).disabled));
     }
 
     function snapshotRows(): string[] {
-        return screen.queryAllByRole('button', { name: 'Delete snapshot' }).map(
+        return screen.queryAllByRole('button', { name: /^Delete snapshot: / }).map(
             button => button.closest('li')?.querySelector('.font-mono')?.textContent ?? '',
         );
     }
@@ -1437,7 +1440,7 @@ describe('CloudBackupSection destination binding', () => {
     ])('offers no managed-vault action under an unsaved Custom selection with %s', async (_label, custom) => {
         const server = startServer({ provider: 'sencho', custom });
         render(<CloudBackupSection />);
-        expect(await screen.findByRole('button', { name: 'Delete snapshot' })).toBeEnabled();
+        expect(await screen.findByRole('button', { name: /^Delete snapshot: / })).toBeEnabled();
         const user = userEvent.setup();
         await pick(user, CUSTOM);
         expect(await screen.findByText('Custom S3 Configuration')).toBeInTheDocument();
@@ -1467,7 +1470,7 @@ describe('CloudBackupSection destination binding', () => {
         await pick(user, CUSTOM);
         expect(await screen.findByText('first-bucket-1.tar.gz.senc')).toBeInTheDocument();
         expect(server.lists).toEqual(['custom:first-bucket']);
-        await user.click(screen.getByRole('button', { name: 'Import snapshot' }));
+        await user.click(screen.getByRole('button', { name: /^Import snapshot: / }));
         await waitFor(() => expect(server.log).toEqual(['import@custom:first-bucket']));
     });
 
@@ -1475,7 +1478,7 @@ describe('CloudBackupSection destination binding', () => {
         useExperimentalMock.mockReturnValue({ experimental: true, experimentalReady: true });
         const server = startServer({ provider: 'custom', provisioned: false });
         render(<CloudBackupSection />);
-        expect(await screen.findByRole('button', { name: 'Delete snapshot' })).toBeEnabled();
+        expect(await screen.findByRole('button', { name: /^Delete snapshot: / })).toBeEnabled();
         const user = userEvent.setup();
         await pick(user, 'Sencho Snapshot Vault (included)');
         expect(await screen.findByText('Activate Sencho Snapshot Vault')).toBeInTheDocument();
@@ -1502,7 +1505,7 @@ describe('CloudBackupSection destination binding', () => {
         put.resolve(json({}));
         expect(await screen.findByText('first-bucket-1.tar.gz.senc')).toBeInTheDocument();
         expect(screen.queryByText('managed-1.tar.gz.senc')).not.toBeInTheDocument();
-        await user.click(screen.getByRole('button', { name: 'Delete snapshot' }));
+        await user.click(screen.getByRole('button', { name: /^Delete snapshot: / }));
         await user.click(await screen.findByRole('button', { name: 'Delete' }));
         await waitFor(() => expect(server.log).toEqual([`delete@custom:first-bucket`]));
     });
@@ -1519,7 +1522,7 @@ describe('CloudBackupSection destination binding', () => {
         lateManaged.resolve(undefined);
         await new Promise(resolve => setTimeout(resolve, 20));
         expect(snapshotRows()).toEqual(['first-bucket-1.tar.gz.senc']);
-        await user.click(screen.getByRole('button', { name: 'Delete snapshot' }));
+        await user.click(screen.getByRole('button', { name: /^Delete snapshot: / }));
         await user.click(await screen.findByRole('button', { name: 'Delete' }));
         await waitFor(() => expect(server.log).toEqual([`delete@custom:first-bucket`]));
     });
@@ -1583,7 +1586,7 @@ describe('CloudBackupSection destination binding', () => {
         await user.click(screen.getAllByRole('switch')[0]);
         expect(await screen.findByText('second-bucket-1.tar.gz.senc')).toBeInTheDocument();
         expect(screen.queryByText('first-bucket-1.tar.gz.senc')).not.toBeInTheDocument();
-        await user.click(screen.getByRole('button', { name: 'Delete snapshot' }));
+        await user.click(screen.getByRole('button', { name: /^Delete snapshot: / }));
         await user.click(await screen.findByRole('button', { name: 'Delete' }));
         await waitFor(() => expect(server.log).toEqual(['delete@custom:second-bucket']));
     });
@@ -1616,7 +1619,7 @@ describe('CloudBackupSection destination binding', () => {
         pendingManaged.resolve(undefined);
         expect(await screen.findByText('managed-1.tar.gz.senc')).toBeInTheDocument();
         expect(server.lists).toEqual(['managed']);
-        await user.click(screen.getByRole('button', { name: 'Delete snapshot' }));
+        await user.click(screen.getByRole('button', { name: /^Delete snapshot: / }));
         await user.click(await screen.findByRole('button', { name: 'Delete' }));
         await waitFor(() => expect(server.log).toEqual(['delete@managed']));
     });
@@ -1631,7 +1634,7 @@ describe('CloudBackupSection destination binding', () => {
         await waitFor(() => expect(screen.getByRole('combobox')).toHaveTextContent(CUSTOM));
         expect(await screen.findByText('first-bucket-1.tar.gz.senc')).toBeInTheDocument();
         expect(screen.queryByText('managed-1.tar.gz.senc')).not.toBeInTheDocument();
-        await user.click(screen.getByRole('button', { name: 'Delete snapshot' }));
+        await user.click(screen.getByRole('button', { name: /^Delete snapshot: / }));
         await user.click(await screen.findByRole('button', { name: 'Delete' }));
         await waitFor(() => expect(server.log).toEqual(['delete@custom:first-bucket']));
     });
@@ -1769,7 +1772,7 @@ describe('CloudBackupSection destination binding', () => {
             await user.click(await screen.findByRole('button', { name: 'Test' }));
             await waitFor(() => expect(server.log).toEqual(['test@managed']));
         } else if (_label === 'a delete') {
-            await user.click(await screen.findByRole('button', { name: 'Delete snapshot' }));
+            await user.click(await screen.findByRole('button', { name: /^Delete snapshot: / }));
             await user.click(await screen.findByRole('button', { name: 'Delete' }));
             await waitFor(() => expect(server.log).toEqual(['delete@managed']));
         } else {
@@ -1803,7 +1806,7 @@ describe('CloudBackupSection destination binding', () => {
         render(<CloudBackupSection />);
         const user = userEvent.setup();
         server.opHold = deferredResponse();
-        await user.click(await screen.findByRole('button', { name: 'Import snapshot' }));
+        await user.click(await screen.findByRole('button', { name: /^Import snapshot: / }));
         await waitFor(() => expect(server.log).toEqual(['import@custom:first-bucket']));
         expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
         expect(screen.getAllByRole('switch')[0]).toBeDisabled();
@@ -1849,7 +1852,7 @@ describe('CloudBackupSection destination binding', () => {
         render(<CloudBackupSection />);
         expect(await screen.findByText('first-bucket-1.tar.gz.senc')).toBeInTheDocument();
         server.hang.push(hang);
-        const button = screen.getAllByRole('button', { name: action })[0];
+        const button = screen.getAllByRole('button', { name: actionName(action) })[0];
         let confirmButton: HTMLElement | undefined;
         if (action === 'Delete snapshot') {
             fireEvent.click(button);

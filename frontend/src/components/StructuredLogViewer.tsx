@@ -5,6 +5,7 @@ import { Download, RefreshCw, Maximize2, Minimize2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useLogChipColorMode, type LogChipColorMode } from '@/hooks/use-log-chip-color-mode';
 import { hashLabel } from '@/lib/label-colors';
+import { hitTarget } from '@/lib/hit-target';
 
 interface StructuredLogViewerProps {
   stackName: string;
@@ -312,7 +313,7 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
               type="button"
               onClick={() => setFilter(f)}
               className={cn(
-                'rounded-md px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors',
+                hitTarget('grow', 'rounded-md px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide transition-colors'),
                 filter === f ? 'bg-brand/15 text-brand' : 'text-stat-subtitle hover:text-foreground',
               )}
             >

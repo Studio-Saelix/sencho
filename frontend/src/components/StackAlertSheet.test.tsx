@@ -1016,14 +1016,14 @@ describe('StackAlertSheet Alerts tab', () => {
     const toggle = policyCalls.find(call => call.method === 'PATCH');
     expect(JSON.parse(String(toggle?.body)).enabled).toBe(0);
 
-    await userEvent.click(screen.getByLabelText('Toggle history'));
+    await userEvent.click(screen.getByLabelText(/^Toggle history: /));
     await waitFor(() => expect(policyCalls).toContainEqual({
       url: '/auto-heal/policies/6/history',
       method: 'GET',
       nodeId: 2,
     }));
 
-    await userEvent.click(screen.getByLabelText('Delete policy'));
+    await userEvent.click(screen.getByLabelText(/^Delete policy: /));
     await waitFor(() => expect(policyCalls).toContainEqual({
       url: '/auto-heal/policies/6',
       method: 'DELETE',
@@ -1380,7 +1380,7 @@ describe('StackAlertSheet permission gating (stack:edit deny path)', () => {
     await waitFor(() => expect(screen.getByText('api')).toBeInTheDocument());
     expect(screen.queryByText('Add Rule')).toBeNull();
     expect(screen.queryByText('Add new rule')).toBeNull();
-    expect(screen.queryByLabelText('Delete alert')).toBeNull();
+    expect(screen.queryByLabelText(/^Delete alert: /)).toBeNull();
   });
 
   it('AutoHealTab hides Add new policy and PolicyRow edit affordances when the caller lacks stack:edit', async () => {
@@ -1420,8 +1420,28 @@ describe('StackAlertSheet permission gating (stack:edit deny path)', () => {
     await waitFor(() => expect(screen.getByText('All services')).toBeInTheDocument());
     expect(screen.queryByText('Add Policy')).toBeNull();
     expect(screen.queryByLabelText(/toggle policy for/i)).toBeNull();
-    expect(screen.queryByLabelText('Delete policy')).toBeNull();
+    expect(screen.queryByLabelText(/^Delete policy: /)).toBeNull();
     // History is not edit-gated and should remain available either way.
-    expect(screen.getByLabelText('Toggle history')).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Toggle history: /)).toBeInTheDocument();
+  });
+});
+
+describe('StackAlertSheet row button names', () => {
+  it('names each auto-heal policy\'s buttons with its service', async () => {
+    mockedFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/auto-heal/policies?')) {
+        return jsonRes([autoHealPolicy(), { ...autoHealPolicy(), id: 7, service_name: 'rweb' }]);
+      }
+      if (url.includes('/services')) return jsonRes(['rweb', 'rdb']);
+      return jsonRes(null, false);
+    });
+
+    render(<StackAlertSheet open onOpenChange={() => {}} stackName="my-stack" initialTab="auto-heal" />);
+
+    for (const service of ['rdb', 'rweb']) {
+      expect(await screen.findByRole('button', { name: `Toggle history: ${service}` })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: `Delete policy: ${service}` })).toBeInTheDocument();
+    }
   });
 });

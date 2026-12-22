@@ -16,6 +16,7 @@ import { asIntents, saveExposureIntent, type IntentEntry } from '@/hooks/useExpo
 import { conflictChip, exposureAnswer, proofLine, runtimeUnchecked, runtimeUncheckedMixed, type ExposureAnswer } from '@/lib/detectedExposure';
 import { isRoutingUnverified, tunnelProviderLabel, tunnelScopeLabel } from '@/lib/tunnelExposure';
 import { isProvider, PROXY_PROVIDER_LABEL } from '@/lib/proxyRoutes';
+import { hitTarget } from '@/lib/hit-target';
 import type {
   DetectedPath, DetectedServiceExposure, ExposureIntent, ServiceTunnelExposure, TunnelConnector,
 } from '@/types/networking';
@@ -61,7 +62,10 @@ interface StackNetworkFacts {
 }
 
 const LABEL_CLASS = 'font-mono text-[10px] uppercase tracking-[0.18em] text-stat-subtitle';
-const ACTION_CLASS = 'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40';
+const ACTION_CLASS = hitTarget(
+  'grow',
+  'inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors disabled:opacity-40',
+);
 const ACTION_BUTTON_CLASS = cn(ACTION_CLASS, 'h-auto rounded-none p-0 font-normal hover:bg-transparent [&_svg]:size-3');
 const CARD_CLASS = 'rounded-lg border px-3 py-2.5';
 
@@ -617,7 +621,7 @@ export default function StackNetworkingPanel({ stackName, canEdit, doctorEnabled
             detail: { view: 'networking' },
           }));
         }}
-        className="flex items-center gap-1 font-mono text-[10px] text-stat-subtitle hover:text-stat-value transition-colors"
+        className={hitTarget('grow', 'flex items-center gap-1 font-mono text-[10px] text-stat-subtitle hover:text-stat-value transition-colors')}
       >
         <ArrowRight className="h-3 w-3" strokeWidth={1.5} /> view node networking
       </button>

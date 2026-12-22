@@ -17,6 +17,7 @@ import {
 } from '@/lib/networkingTopology';
 import type { NetworkingTopologyContainerDetail, NetworkingTopologyNetwork } from '@/types/networking';
 import { NetworkDetailDrawer } from './NetworkDetailDrawer';
+import { hitTarget } from '@/lib/hit-target';
 
 const BOOLEAN_FILTERS: { key: keyof Pick<NetworkingTopologyFilters, 'exposedOnly' | 'driftOnly' | 'missingExternalOnly' | 'sharedOnly'>; label: string }[] = [
   { key: 'exposedOnly', label: 'Exposed' },
@@ -41,7 +42,7 @@ function FilterChip({ active, onClick, children }: { active: boolean; onClick: (
       onClick={onClick}
       aria-pressed={active}
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors',
+        hitTarget('grow', 'inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors'),
         active
           ? 'border-brand/60 bg-brand/15 text-brand'
           : 'border-card-border text-muted-foreground hover:text-foreground hover:bg-muted/40',

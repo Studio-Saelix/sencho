@@ -5,6 +5,7 @@ import { toast } from '@/components/ui/toast-store';
 import { apiFetch } from '@/lib/api';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useVisualBusy } from '@/hooks/useVisualBusy';
+import { hitTarget } from '@/lib/hit-target';
 
 interface RegistryRow {
   id: number;
@@ -273,11 +274,11 @@ export function RegistryTagsPanel({
             <button
               key={c.label}
               type="button"
-              className={`px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors ${
+              className={hitTarget('grow', `px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors ${
                 i === selectedRepoIdx
                   ? 'border-foreground/30 bg-muted text-foreground'
                   : 'border-border text-muted-foreground hover:text-foreground'
-              }`}
+              }`)}
               onClick={() => setSelectedRepoIdx(i)}
             >
               {c.label}

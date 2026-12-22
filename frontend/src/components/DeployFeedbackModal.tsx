@@ -63,11 +63,8 @@ export function DeployFeedbackModal({ isMinimized, onMinimize }: DeployFeedbackM
     if (isOpen) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setShowRaw(false);
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setElapsedSeconds(0);
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setCountdown(AUTO_CLOSE_SECONDS);
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setUserScrolledUp(false);
       startTimeRef.current = 0;
       autoCloseHoveredRef.current = false;

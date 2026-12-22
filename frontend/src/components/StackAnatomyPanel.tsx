@@ -36,6 +36,7 @@ import { useNodes } from '@/context/NodeContext';
 import { CANDIDATE_IMAGE_GATE_CAPABILITY } from '@/lib/capabilities';
 import { isPreflightNoteFinding } from '@/lib/preflightNotes';
 import type { NotificationItem } from '@/components/dashboard/types';
+import { hitTarget } from '@/lib/hit-target';
 
 interface StackAnatomyPanelProps {
   stackName: string;
@@ -591,7 +592,7 @@ export default function StackAnatomyPanel({
               type="button"
               data-testid="anatomy-edit-compose-btn"
               onClick={onEditCompose}
-              className="inline-flex items-center gap-1 font-mono text-xs uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors"
+              className={hitTarget('grow', 'inline-flex items-center gap-1 font-mono text-xs uppercase tracking-wide text-stat-subtitle hover:text-brand transition-colors')}
             >
               <Pencil className="h-3 w-3" strokeWidth={1.5} />
               Edit compose
@@ -723,7 +724,7 @@ export default function StackAnatomyPanel({
                 type="button"
                 onClick={onOpenGitSource}
                 aria-label="Git Source"
-                className="inline-flex items-center gap-1.5 font-mono text-xs text-left hover:text-brand transition-colors"
+                className={hitTarget('grow', 'inline-flex items-center gap-1.5 font-mono text-xs text-left hover:text-brand transition-colors')}
               >
                 <GitBranch className="h-3 w-3 shrink-0" strokeWidth={1.5} />
                 {activeGitSource ? (
@@ -882,7 +883,7 @@ export default function StackAnatomyPanel({
                   href={sharedPortClick.href}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10px] text-stat-subtitle hover:text-foreground"
+                  className={hitTarget('grow', 'inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10px] text-stat-subtitle hover:text-foreground')}
                 >
                   <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
                   {sharedPortClick.hostLabel ? sharedPortClick.portLabel.replace(/^:/, '') : `:${primaryHostPort}`}
@@ -899,7 +900,7 @@ export default function StackAnatomyPanel({
                 href={primaryServiceUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-mono text-[10px] text-stat-subtitle hover:text-foreground"
+                className={hitTarget('grow', 'inline-flex items-center gap-1 font-mono text-[10px] text-stat-subtitle hover:text-foreground')}
               >
                 <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
                 :{primaryHostPort}

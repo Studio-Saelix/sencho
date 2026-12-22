@@ -14,6 +14,7 @@ import type { ImageExposureContext, ScanSummary, SecurityOverview, ScanDetailTab
 import { NetworkExposedControl } from './ExposureNetworking';
 import type { IntentSavedHandler } from './imagesTargeting';
 import { packageCoverage } from '@/lib/scanCoverage';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 export interface SecurityMobileTab {
   value: SecurityTab;
@@ -206,7 +207,7 @@ export function HistoryScanRow({ scan, selected, onToggle, onInspect }: {
       <Checkbox
         checked={selected}
         onCheckedChange={onToggle}
-        aria-label="Select scan to compare"
+        aria-label={cardActionLabel('Select scan to compare', `${scan.image_ref} ${new Date(scan.scanned_at).toLocaleString()}`)}
         className="h-11 w-11"
       />
       <button

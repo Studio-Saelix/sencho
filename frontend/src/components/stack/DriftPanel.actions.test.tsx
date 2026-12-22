@@ -162,6 +162,34 @@ describe('DriftPanel verbs', () => {
   });
 });
 
+describe('DriftPanel button names', () => {
+  it('tells two finding kinds on one service apart, on More actions and on Redeploy', async () => {
+    mockReads(report([finding('image-mismatch', 'web'), finding('ports-mismatch', 'web')]));
+    renderPanel();
+    const rows = await screen.findAllByTestId('drift-finding');
+    const subjects = ['web image', 'web ports'];
+    rows.forEach((row, index) => {
+      expect(within(row).getByRole('button', { name: `More actions: ${subjects[index]}` })).toBeInTheDocument();
+      expect(within(row).getByTestId('drift-verb-redeploy')).toHaveAttribute('aria-label', `Redeploy to match compose: ${subjects[index]}`);
+    });
+  });
+
+  it('gives every row button its own name when two services have the same finding', async () => {
+    mockReads(report([
+      finding('service-missing', 'db'), finding('service-missing', 'cache'),
+      finding('service-undeclared', 'old'), finding('service-undeclared', 'temp'),
+    ]));
+    renderPanel();
+    const rows = await screen.findAllByTestId('drift-finding');
+    const names = rows.flatMap(row => within(row).getAllByRole('button').map(b => b.getAttribute('aria-label') ?? b.textContent));
+    expect(names).toContain('Start service: db service missing');
+    expect(names).toContain('Start service: cache service missing');
+    expect(names).toContain('Open stack editor: old undeclared');
+    expect(names).toContain('Open stack editor: temp undeclared');
+    expect(new Set(names).size).toBe(names.length);
+  });
+});
+
 describe('DriftPanel verbs without edit authority', () => {
   it('keeps the deploy verbs but never offers an editor that would do nothing', async () => {
     authBox.canEdit = false;

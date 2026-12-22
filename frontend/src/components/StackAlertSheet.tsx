@@ -25,6 +25,7 @@ import { readComposeInputsRefusal } from '@/lib/composeInputsRefusal';
 import { SERVICE_SCOPED_STACK_ALERT_CAPABILITY } from '@/lib/capabilities';
 import { useNodes } from '@/context/NodeContext';
 import { useAuth } from '@/context/AuthContext';
+import { cardActionLabel, distinctNames } from '@/lib/a11yLabels';
 
 interface StackAlert {
     id?: number;
@@ -387,6 +388,9 @@ function AlertsTab({ stackName, initialService }: { stackName: string; initialSe
     // services is confirmed, leaving the checkbox as the visible confirmation.
     const showMissingInitialService = missingInitialService !== null && service === '';
 
+    const alertNames = distinctNames(alerts, (alert) =>
+        `${metricLabels[alert.metric] || alert.metric} ${alert.operator} ${alert.threshold}, ${alert.service_name ?? 'All services'}`);
+
     const renderTargetLabel = (alert: StackAlert) => {
         if (!alert.service_name) {
             return <span className="text-muted-foreground font-sans">All services</span>;
@@ -500,7 +504,7 @@ function AlertsTab({ stackName, initialService }: { stackName: string; initialSe
                                         className="h-7 w-7 text-muted-foreground hover:text-destructive shrink-0"
                                         onClick={() => alert.id && setConfirmDeleteId(alert.id)}
                                         disabled={isLoading}
-                                        aria-label="Delete alert"
+                                        aria-label={cardActionLabel('Delete alert', alertNames.get(alert))}
                                     >
                                         <Trash2 className="h-4 w-4" strokeWidth={1.5} />
                                     </Button>
@@ -690,6 +694,7 @@ function AutoHealTab({
     const canEditAutoHeal = can('stack:edit', 'stack', stackName, activeNode?.id);
     const [policies, setPolicies] = useState<AutoHealPolicy[]>([]);
     const [policiesNodeId, setPoliciesNodeId] = useState<number | null>(null);
+    const policyNames = distinctNames(policies, (p) => p.service_name ?? 'all services');
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
     const [deleting, setDeleting] = useState(false);
@@ -906,6 +911,7 @@ function AutoHealTab({
                             <PolicyRow
                                 key={policy.id}
                                 policy={policy}
+                                name={policyNames.get(policy) ?? 'all services'}
                                 onDelete={handleDelete}
                                 onToggle={handleToggle}
                                 deleting={deleting}
@@ -1053,9 +1059,11 @@ interface PolicyRowProps {
     canEdit: boolean;
     /** Node that served the policy list; history must be read from the same one. */
     nodeId: number | null;
+    /** Names the row's buttons apart from the next row's. */
+    name: string;
 }
 
-function PolicyRow({ policy, onDelete, onToggle, deleting, saving, canEdit, nodeId }: PolicyRowProps) {
+function PolicyRow({ policy, name, onDelete, onToggle, deleting, saving, canEdit, nodeId }: PolicyRowProps) {
     const [historyOpen, setHistoryOpen] = useState(false);
     const [history, setHistory] = useState<AutoHealHistoryEntry[]>([]);
     const [loadingHistory, setLoadingHistory] = useState(false);
@@ -1108,7 +1116,7 @@ function PolicyRow({ policy, onDelete, onToggle, deleting, saving, canEdit, node
                             checked={policy.enabled === 1}
                             onChange={(checked) => policy.id != null && onToggle(policy.id, checked)}
                             disabled={saving}
-                            aria-label={`Toggle policy for ${policy.service_name ?? 'all services'}`}
+                            aria-label={`Toggle policy for ${name}`}
                         />
                     )}
                     <Button
@@ -1116,7 +1124,7 @@ function PolicyRow({ policy, onDelete, onToggle, deleting, saving, canEdit, node
                         size="icon"
                         className="h-7 w-7 text-muted-foreground hover:text-foreground"
                         onClick={toggleHistory}
-                        aria-label="Toggle history"
+                        aria-label={cardActionLabel('Toggle history', name)}
                         disabled={loadingHistory}
                     >
                         {loadingHistory ? (
@@ -1134,7 +1142,7 @@ function PolicyRow({ policy, onDelete, onToggle, deleting, saving, canEdit, node
                             className="h-7 w-7 text-destructive/60 hover:bg-destructive hover:text-destructive-foreground"
                             onClick={() => policy.id != null && onDelete(policy.id)}
                             disabled={deleting}
-                            aria-label="Delete policy"
+                            aria-label={cardActionLabel('Delete policy', name)}
                         >
                             <Trash2 className="h-4 w-4" strokeWidth={1.5} />
                         </Button>

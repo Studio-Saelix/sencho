@@ -21,6 +21,7 @@ import {
     applyImport,
 } from '@/lib/secretsApi';
 import { copyToClipboard } from '@/lib/clipboard';
+import { cardActionLabel, distinctNames } from '@/lib/a11yLabels';
 
 interface KvRow {
     id: string;
@@ -295,6 +296,8 @@ export function SecretBundleSheet({ open, onOpenChange, secret, onSaved }: Props
 
     const rowError = useMemo(() => validateRows(rows), [rows]);
     const ops = useMemo(() => buildOps(rows), [rows]);
+    // The stored key, else what is typed so far, else the row's place.
+    const keyNames = distinctNames(rows, (row) => row.originalKey ?? (row.key.trim() || `row ${rows.indexOf(row) + 1}`));
     const descriptionChanged = description !== loadedDescription;
     const liveKeys = rows.filter(r => r.key.trim().length > 0).length;
     const tabKeyCount = rows.filter(r => !r.deleted && r.key.trim().length > 0).length;
@@ -684,7 +687,7 @@ export function SecretBundleSheet({ open, onOpenChange, secret, onSaved }: Props
                                                         size="icon"
                                                         onClick={() => (revealed ? hideRow(row) : void handleReveal(row))}
                                                         disabled={revealing.has(row.id) || row.dirty}
-                                                        aria-label={revealed ? 'Hide value' : 'Reveal value'}
+                                                        aria-label={cardActionLabel(revealed ? 'Hide value' : 'Reveal value', keyNames.get(row))}
                                                         title={revealed
                                                             ? 'Hide value'
                                                             : row.dirty
@@ -702,7 +705,7 @@ export function SecretBundleSheet({ open, onOpenChange, secret, onSaved }: Props
                                                         size="icon"
                                                         onClick={() => updateRow(row.id, { hidden: !row.hidden })}
                                                         disabled={row.deleted}
-                                                        aria-label={row.hidden ? 'Show value' : 'Hide value'}
+                                                        aria-label={cardActionLabel(row.hidden ? 'Show value' : 'Hide value', keyNames.get(row))}
                                                     >
                                                         {row.hidden ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
                                                     </Button>
@@ -712,7 +715,7 @@ export function SecretBundleSheet({ open, onOpenChange, secret, onSaved }: Props
                                                     variant="ghost"
                                                     size="icon"
                                                     onClick={() => void handleCopy(row.value)}
-                                                    aria-label="Copy value"
+                                                    aria-label={cardActionLabel('Copy value', keyNames.get(row))}
                                                     disabled={!row.value || row.deleted}
                                                 >
                                                     <Copy className="w-4 h-4" />
@@ -723,7 +726,7 @@ export function SecretBundleSheet({ open, onOpenChange, secret, onSaved }: Props
                                                         variant="ghost"
                                                         size="icon"
                                                         onClick={() => markDeleted(row.id, !row.deleted)}
-                                                        aria-label={row.deleted ? 'Keep key' : 'Remove key'}
+                                                        aria-label={cardActionLabel(row.deleted ? 'Keep key' : 'Remove key', keyNames.get(row))}
                                                         title={row.deleted ? 'Keep key' : 'Remove key'}
                                                     >
                                                         {row.deleted
@@ -736,7 +739,7 @@ export function SecretBundleSheet({ open, onOpenChange, secret, onSaved }: Props
                                                         variant="ghost"
                                                         size="icon"
                                                         onClick={() => removeNewRow(row.id)}
-                                                        aria-label="Remove row"
+                                                        aria-label={cardActionLabel('Remove row', keyNames.get(row))}
                                                     >
                                                         <Trash2 className="w-4 h-4 text-destructive/70" />
                                                     </Button>

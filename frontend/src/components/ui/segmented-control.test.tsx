@@ -52,8 +52,8 @@ describe('SegmentedControl touch target', () => {
         render(<SegmentedControl value="a" options={OPTS} onChange={vi.fn()} ariaLabel="Mode" />);
         for (const name of ['A', 'B']) {
             const cls = screen.getByRole('radio', { name }).className;
-            expect(cls).toContain('max-md:min-h-11');
-            expect(cls).not.toMatch(/(^|\s)min-h-11/);
+            expect(cls).toContain('max-md:min-h-[44px]');
+            expect(cls).not.toMatch(/(^|\s)min-h-(11|\[44px\])/);
         }
     });
 });

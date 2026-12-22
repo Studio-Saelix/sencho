@@ -2,6 +2,7 @@ import * as React from "react"
 import * as SliderPrimitive from "@radix-ui/react-slider"
 
 import { cn } from "@/lib/utils"
+import { hitTarget } from "@/lib/hit-target"
 
 const Slider = React.forwardRef<
   React.ElementRef<typeof SliderPrimitive.Root>,
@@ -9,8 +10,10 @@ const Slider = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <SliderPrimitive.Root
     ref={ref}
+    // The root is the touch area: on phones it is 44px tall while the track
+    // stays as thin as on desktop, centred inside it.
     className={cn(
-      "relative flex w-full touch-none select-none items-center",
+      hitTarget("grow", "relative flex w-full touch-none select-none items-center"),
       className
     )}
     {...props}

@@ -3,10 +3,12 @@
 	interface NodeLabelPillProps {
 	    label: string;
 	    onRemove?: () => void;
+	    /** Where the label is removed from, when the same label repeats in a list. */
+	    from?: string;
 	    size?: 'sm' | 'md';
 	}
 
-	export function NodeLabelPill({ label, onRemove, size = 'md' }: NodeLabelPillProps) {
+	export function NodeLabelPill({ label, onRemove, from, size = 'md' }: NodeLabelPillProps) {
 	    const hue = hashLabel(label);
 	    const sizeClasses = size === 'sm' ? 'text-[10px] px-1.5 py-0' : 'text-[11px] px-2 py-0.5';
 	    return (
@@ -24,7 +26,7 @@
 	                    type="button"
 	                    onClick={(e) => { e.stopPropagation(); onRemove(); }}
 	                    className="opacity-60 hover:opacity-100 ml-0.5 cursor-pointer"
-	                    aria-label={`Remove ${label}`}
+	                    aria-label={from ? `Remove ${label} from ${from}` : `Remove ${label}`}
 	                >
 	                    ×
 	                </button>

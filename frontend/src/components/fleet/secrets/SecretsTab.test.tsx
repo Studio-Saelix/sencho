@@ -84,7 +84,7 @@ describe('SecretsTab create affordance', () => {
         await waitFor(() => expect(screen.getByText('app-config')).toBeInTheDocument());
         expect(createButtons()).toHaveLength(1);
 
-        await userEvent.click(screen.getByRole('button', { name: 'Delete' }));
+        await userEvent.click(screen.getByRole('button', { name: /^Delete: / }));
 
         await waitFor(() => expect(screen.getByText('One source of truth for env')).toBeInTheDocument());
         expect(createButtons()).toHaveLength(1);

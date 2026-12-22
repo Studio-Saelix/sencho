@@ -80,6 +80,25 @@ describe('SuppressionsPanel', () => {
     expect(mockedToast.error).not.toHaveBeenCalled();
   });
 
+  it('names each row button and the pager so no two repeat', async () => {
+    const rows = [
+      suppression({ id: 1, pkg_name: 'openssl' }),
+      suppression({ id: 2, pkg_name: 'libssl3' }),
+      suppression({ id: 3, pkg_name: 'libssl3', image_pattern: 'nginx:*' }),
+      ...Array.from({ length: 6 }, (_, i) => suppression({ id: 10 + i, cve_id: `CVE-2026-010${i}` })),
+    ];
+    mockedFetch.mockResolvedValue({ ok: true, json: async () => rows });
+
+    render(<SuppressionsPanel isReplica={false} />);
+
+    for (const scope of ['CVE-2026-0001 in openssl', 'CVE-2026-0001 in libssl3', 'CVE-2026-0001 in libssl3 on nginx:*']) {
+      expect(await screen.findByRole('button', { name: `Edit suppression for ${scope}` })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: `Remove suppression for ${scope}` })).toBeInTheDocument();
+    }
+    expect(screen.getByRole('button', { name: 'Previous page of suppressions' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next page of suppressions' })).toBeInTheDocument();
+  });
+
   async function openCreateDialog() {
     render(<SuppressionsPanel isReplica={false} />);
     await waitFor(() => expect(screen.getByText('Add suppression')).toBeInTheDocument());

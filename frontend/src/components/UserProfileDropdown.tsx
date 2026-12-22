@@ -18,6 +18,7 @@ import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast-store';
 import { cn } from '@/lib/utils';
 import { TierBadge } from './TierBadge';
+import { hitTarget } from '@/lib/hit-target';
 
 interface UserProfileDropdownProps {
     onOpenSettings: () => void;
@@ -163,7 +164,7 @@ export function UserProfileDropdown({ onOpenSettings }: UserProfileDropdownProps
                     <button
                         type="button"
                         onClick={handleLogout}
-                        className="flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-destructive transition-colors hover:bg-destructive/5 focus-visible:bg-destructive/5 focus-visible:outline-none"
+                        className={hitTarget('grow', 'flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-destructive transition-colors hover:bg-destructive/5 focus-visible:bg-destructive/5 focus-visible:outline-none')}
                     >
                         <LogOut className="h-4 w-4" strokeWidth={1.5} />
                         Log Out
@@ -197,7 +198,7 @@ function MenuRow({
 }: MenuRowProps) {
     const TrailingIcon = trailingIcon ?? (external ? ExternalLink : undefined);
     const classes = cn(
-        'flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-stat-value transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none',
+        hitTarget('grow', 'flex w-full items-center gap-2.5 px-[var(--density-row-x)] py-[var(--density-row-y)] text-left text-sm text-stat-value transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none'),
         disabled && 'pointer-events-none opacity-50',
     );
 
