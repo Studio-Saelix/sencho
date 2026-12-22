@@ -10,6 +10,7 @@ export type EnvInputReadiness =
   | 'input_missing'
   | 'input_too_large'
   | 'invalid_path'
+  | 'project_directory'
   | 'encryption_unsupported'
   | 'identity_missing'
   | 'identity_not_on_target'

@@ -3537,28 +3537,38 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     files: Record<string, string>,
     // A primary compose file below the repository root lands at the stack
     // root, and the files it names move with it: `applied` is that layout.
-    layout: { composePath?: string; applied?: Record<string, string> } = {},
+    layout: {
+      composePath?: string;
+      applied?: Record<string, string>;
+      /** The source's Project directory. */
+      contextDir?: string;
+      /** Content of the `.env` the source syncs to the stack root. */
+      syncedEnv?: string;
+      /** Repository directory links, as link path to target. */
+      links?: Record<string, string>;
+    } = {},
   ) {
     const fixture = seedAuthorizedReadyApp();
     const clone = await fsPromises.mkdtemp(path.join(tmpDir, 'repo-'));
+    for (const [rel, target] of Object.entries(layout.links ?? {})) await fsPromises.symlink(target, path.join(clone, rel));
     for (const [rel, content] of Object.entries(files)) {
       await fsPromises.mkdir(path.dirname(path.join(clone, rel)), { recursive: true });
       await fsPromises.writeFile(path.join(clone, rel), content, 'utf8');
     }
     const { ComposeInputDiscoveryService } = await import('../services/ComposeInputDiscoveryService');
     const { GitProjectManifestService } = await import('../services/GitProjectManifestService');
-    const { classifyInventoryEncryption, buildSecretCapability } = await import('../services/gitops/sops/capability');
+    const { classifyInventoryEncryption, buildSecretCapability, syncEnvInputEntry } = await import('../services/gitops/sops/capability');
     const inventory = await ComposeInputDiscoveryService.getInstance().discoverFromClone({
       cloneDir: clone,
       composePaths: [layout.composePath ?? 'compose.yaml'],
-      contextDir: null,
-      syncEnv: false,
+      contextDir: layout.contextDir ?? null,
+      syncEnv: layout.syncedEnv !== undefined,
       bounds: GitProjectManifestService.getInstance().boundsConfig(),
     });
     const classified = await classifyInventoryEncryption(clone, inventory.inputs);
     const { capability, refusal } = buildSecretCapability({
       policy: 'allow_plaintext',
-      inputs: classified.inputs,
+      inputs: layout.syncedEnv === undefined ? classified.inputs : [...classified.inputs, syncEnvInputEntry(layout.syncedEnv)],
       applicationId: fixture.applicationId,
       stackName: 'src',
     });
@@ -3662,12 +3672,12 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
   it('refuses, on every node and in the preview, an optional env_file the repository holds outside the compose folder', async () => {
     const fixture = await seedFileOutsideComposeFolder(OPTIONAL_SHARED, { 'shared.env': 'SHARED=1\n' });
     const { buildBlueprintPreview } = await import('../services/blueprintPreviewProjection');
-    const reason = /"\.\.\/shared\.env" is in the repository but outside the compose file's folder/;
+    const reason = /"\.\.\/shared\.env" leads out of the folder Compose runs in on a node/;
 
     const { auth, deployStack } = await rollOut(fixture);
 
     expect(auth).toMatchObject({ ok: false });
-    expect(JSON.stringify(auth)).toContain("outside the compose file's folder");
+    expect(JSON.stringify(auth)).toContain('leads out of the folder Compose runs in on a node');
     expect(deployStack).not.toHaveBeenCalled();
     const warnings = (await buildBlueprintPreview(fixture.blueprintId))?.warnings ?? [];
     expect(warnings.filter((item) => reason.test(item.message))).toHaveLength(1);
@@ -3682,6 +3692,140 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     expect(auth).toMatchObject({ ok: true });
     expect(dispatch?.status).toBe('dispatched');
     expect(deployStack).toHaveBeenCalledTimes(1);
+  });
+
+  /** The files under the stack folder on the node, stack-relative. */
+  async function filesOnNode(fixture: Awaited<ReturnType<typeof seedFromRepo>>): Promise<string[]> {
+    const stackDir = path.join(fixture.composeDir, DatabaseService.getInstance().getBlueprint(fixture.blueprintId)!.name);
+    const entries = await fsPromises.readdir(stackDir, { recursive: true, withFileTypes: true });
+    return entries.filter((entry) => entry.isFile()).map((entry) => path.relative(stackDir, path.join(entry.parentPath, entry.name))).sort();
+  }
+
+  /**
+   * `deploy/compose.yaml` with the Project directory `deploy`: the primary file
+   * lands at the stack root, and the files it names keep their repository
+   * place, so `app.env` is held as `deploy/app.env` and `../shared.env` as
+   * `shared.env`. Compose on a node runs in the stack folder without that
+   * setting, and looks for neither of them there.
+   */
+  async function seedWithProjectDirectory(entries: string[], files: Record<string, string>, extra: { syncedEnv?: string } = {}) {
+    const compose = `${COMPOSE}${entries.length > 0 ? `    env_file:\n${entries.map((entry) => `      - ${entry}\n`).join('')}` : ''}`;
+    return seedFromRepo({ 'deploy/compose.yaml': compose, ...files }, {
+      composePath: 'deploy/compose.yaml',
+      contextDir: 'deploy',
+      applied: { 'compose.yaml': compose, ...files, ...(extra.syncedEnv !== undefined ? { '.env': extra.syncedEnv } : {}) },
+      ...extra,
+    });
+  }
+
+  async function expectRefused(fixture: Awaited<ReturnType<typeof seedFromRepo>>, reason: RegExp) {
+    const { buildBlueprintPreview } = await import('../services/blueprintPreviewProjection');
+    const { auth, deployStack } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: false });
+    expect('reason' in auth ? auth.reason : '').toMatch(reason);
+    expect(deployStack).not.toHaveBeenCalled();
+    const warnings = (await buildBlueprintPreview(fixture.blueprintId))?.warnings ?? [];
+    expect(warnings.filter((item) => reason.test(item.message))).toHaveLength(1);
+    return warnings;
+  }
+
+  const OPTIONAL_APP = 'path: app.env\n        required: false';
+  const IN_PROJECT_DIRECTORY = /"app\.env" is in the repository under the source's Project directory/;
+
+  it.each([
+    ['optional', OPTIONAL_APP],
+    ['required', 'app.env'],
+  ])('refuses, with the Project directory as the cause, an env_file held under it that is %s', async (_name, entry) => {
+    const fixture = await seedWithProjectDirectory([entry], { 'deploy/app.env': 'APP=1\n' });
+    const warnings = await expectRefused(fixture, IN_PROJECT_DIRECTORY);
+    // One fact, one warning: the generic "must exist on the node" one is not repeated for it.
+    expect(warnings.filter((item) => item.id === 'req:envfile:app.env')).toEqual([]);
+  });
+
+  it('refuses an optional env_file that leads out of the stack folder with a Project directory set', async () => {
+    const fixture = await seedWithProjectDirectory([OPTIONAL_SHARED], { 'shared.env': 'SHARED=1\n' });
+    await expectRefused(fixture, /"\.\.\/shared\.env" leads out of the folder Compose runs in on a node/);
+  });
+
+  it('leaves a required env_file that leads out of the stack folder to the node with a Project directory set, and writes it nowhere', async () => {
+    const fixture = await seedWithProjectDirectory(['../shared.env'], { 'shared.env': 'SHARED=1\n' });
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    expect(await filesOnNode(fixture)).toEqual(['.blueprint.json', 'compose.yaml']);
+  });
+
+  it('never delivers the file one entry names as the file another entry of the same name reads', async () => {
+    // `../app.env` is held at the place where Compose on a node reads `app.env`.
+    const fixture = await seedWithProjectDirectory(['../app.env', OPTIONAL_APP], { 'app.env': 'OTHER=1\n' });
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    expect(await filesOnNode(fixture)).toEqual(['.blueprint.json', 'compose.yaml']);
+  });
+
+  it('refuses a file two entries name when only the one a node leaves alone comes first', async () => {
+    const fixture = await seedWithProjectDirectory(['../deploy/app.env', OPTIONAL_APP], { 'deploy/app.env': 'APP=1\n' });
+    await expectRefused(fixture, IN_PROJECT_DIRECTORY);
+  });
+
+  it('rolls out with a Project directory and an optional env_file the repository does not hold', async () => {
+    const { auth, dispatch } = await rollOut(await seedWithProjectDirectory([OPTIONAL_APP, OPTIONAL_SHARED], {}));
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+  });
+
+  it('refuses a .env in the Project directory that is not synced, and delivers it once it is', async () => {
+    const env = 'MODE=repo\n';
+    await expectRefused(await seedWithProjectDirectory([], { 'deploy/.env': env }), /"deploy\/\.env" is in the repository under the source's Project directory.*turn on/);
+    vi.restoreAllMocks();
+    const synced = await seedWithProjectDirectory(['.env'], { 'deploy/.env': env }, { syncedEnv: env });
+    const { auth, dispatch } = await rollOut(synced);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    expect(await filesOnNode(synced)).toEqual(['.blueprint.json', '.env', 'compose.yaml']);
+  });
+
+  it.each([
+    ['the same way', '../shared.env'],
+    ['another way', './../shared.env'],
+  ])('leaves an env_file outside the compose folder to the node when one service requires it, spelled %s', async (_name, spelled) => {
+    const fixture = await seedFileOutsideComposeFolder(`${OPTIONAL_SHARED}\n  worker:\n    image: alpine:3.20\n    env_file: ${spelled}`, { 'shared.env': 'SHARED=1\n' });
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+  });
+
+  it('does not refuse for an optional env_file only an override file names, which no rollout sends', async () => {
+    const fixture = await seedFileOutsideComposeFolder('path: local.env\n        required: false', {
+      'shared.env': 'SHARED=1\n',
+      'deploy/compose.override.yaml': `services:\n  web:\n    env_file:\n      - ${OPTIONAL_SHARED}\n`,
+    });
+    const { auth, dispatch } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+  });
+
+  it('counts a path behind a directory link out of the repository as one the repository does not hold', async () => {
+    const outside = await fsPromises.mkdtemp(path.join(tmpDir, 'hub-'));
+    await fsPromises.writeFile(path.join(outside, 'present.env'), 'HUB=1\n', 'utf8');
+    for (const target of [outside, path.relative(tmpDir, outside).replace(/^/, '../')]) {
+      for (const name of ['present.env', 'absent.env']) {
+        const compose = `${COMPOSE}    env_file:\n      - path: ../linked/${name}\n        required: false\n`;
+        const fixture = await seedFromRepo({ 'deploy/compose.yaml': compose }, {
+          composePath: 'deploy/compose.yaml', applied: { 'compose.yaml': compose }, links: { linked: target },
+        });
+        expect(fixture.capability.inputs.some((input) => input.missedOnNode), `${target} ${name}`).toBe(false);
+      }
+    }
+  });
+
+  it('follows a directory link that stays in the repository', async () => {
+    const compose = `${COMPOSE}    env_file:\n      - path: ../linked/shared.env\n        required: false\n`;
+    const fixture = await seedFromRepo({ 'deploy/compose.yaml': compose, 'common/shared.env': 'SHARED=1\n' }, {
+      composePath: 'deploy/compose.yaml', applied: { 'compose.yaml': compose }, links: { linked: './common' },
+    });
+    await expectRefused(fixture, /"\.\.\/linked\/shared\.env" leads out of the folder Compose runs in on a node/);
   });
 
   it.each(HOST_OWNED)('keeps, re-authorizes and repairs an application acknowledged before delivery whose env_file is %s', async (_name, envFile) => {

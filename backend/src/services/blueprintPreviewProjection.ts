@@ -749,7 +749,7 @@ async function gitManagedDeliveryPreview(blueprintId: number): Promise<{
     notDelivered: string[];
     /** True when the generation holds more such files than `notDelivered` names. */
     notDeliveredTruncated: boolean;
-    /** Refusals for optional env files outside the compose file's folder, which no other warning names. */
+    /** Refusals for env files the repository holds and a node would not find, which no other warning names. */
     leftBehind: string[];
 } | null> {
     const store = GitOpsStore.getInstance();
@@ -765,7 +765,10 @@ async function gitManagedDeliveryPreview(blueprintId: number): Promise<{
             const rel = normalizeEnvInputPath(entry.path);
             if (rel && delivered.has(rel)) deliveredEnvWarningIds.add(`req:envfile:${entry.path}`);
         }
-        const leftBehind = bundle.problems.filter((problem) => isHostOwnedEnvFilePath(problem.path)).map((problem) => bundleProblemReason([problem]));
+        const missed = bundle.problems.filter((problem) => problem.kind === 'project_directory' || isHostOwnedEnvFilePath(problem.path));
+        // The refusal says what to do about the file, so the general warning is not repeated.
+        for (const problem of missed) deliveredEnvWarningIds.add(`req:envfile:${problem.path}`);
+        const leftBehind = missed.map((problem) => bundleProblemReason([problem]));
         return { composeContent: bundle.composeContent, deliveredEnvWarningIds, notDelivered: bundle.otherInputs, notDeliveredTruncated: bundle.otherInputsTruncated, leftBehind };
     } catch (err) {
         console.warn(

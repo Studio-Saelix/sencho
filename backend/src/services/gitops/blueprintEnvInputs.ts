@@ -77,7 +77,7 @@ export interface EnvInputRecord {
   sha256: string;
 }
 
-export type BundleProblemKind = 'input_missing' | 'input_too_large' | 'invalid_path';
+export type BundleProblemKind = 'input_missing' | 'input_too_large' | 'invalid_path' | 'project_directory';
 
 export interface BundleProblem {
   path: string;
@@ -153,15 +153,18 @@ export class MaterializationMissingError extends Error {
  * materialized path is one discovery found unmanaged (a `.env` or an optional
  * `env_file` the repository does not hold): it belongs to the node's operator,
  * the rollout neither delivers nor requires it, and a rollback leaves it to the
- * ordinary read. Every reader of the delivered set takes it from here, so the
- * bundle, the preflight, the dispatch, a repair's requirement and a rollback
- * cannot disagree about it. An env_file the compose names joins the set only
- * when it is not host-owned (`isHostOwnedEnvFilePath`).
+ * ordinary read. One a node would look for elsewhere (`missedOnNode`) is not
+ * delivered either: nothing would read it where the generation holds it, and
+ * its place may be the one another entry reads. Every reader of the delivered
+ * set takes it from here, so the bundle, the preflight, the dispatch, a
+ * repair's requirement and a rollback cannot disagree about it. An env_file
+ * the compose names joins the set only when it is not host-owned
+ * (`isHostOwnedEnvFilePath`).
  */
 export function deliveredCapabilityEnvPaths(capability: Pick<SecretCapability, 'inputs'> | null): string[] {
   const paths: string[] = [];
   for (const input of capability?.inputs ?? []) {
-    if (input.role !== 'env' || !input.materializedPath) continue;
+    if (input.role !== 'env' || !input.materializedPath || input.missedOnNode) continue;
     // Discovery keeps a trailing slash (`app.env/`); the rollout writes the
     // file under its clean spelling, so every reader takes that one. A path
     // with no clean spelling stays as recorded, for the bundle to refuse.
@@ -171,22 +174,37 @@ export function deliveredCapabilityEnvPaths(capability: Pick<SecretCapability, '
 }
 
 /**
+ * A generation's capability without the env files a rollout leaves out
+ * (`missedOnNode`): what a stack a rollout wrote can hold and need a key for.
+ */
+export function capabilityOnNodes(capability: SecretCapability | null): SecretCapability | null {
+  if (!capability?.inputs.some((input) => input.missedOnNode)) return capability;
+  const inputs = capability.inputs.filter((input) => !input.missedOnNode);
+  return { ...capability, inputs, requiredRecipients: [...new Set(inputs.flatMap((input) => input.recipientIds))] };
+}
+
+/**
  * Whether an `env_file` path belongs to the node's host rather than the
  * repository: a dynamic path (`$VAR`, `${VAR}`, with or without a default), a
  * home-relative or absolute path, or one that leaves the project directory.
  * Discovery records exactly these as unmanaged (the same helpers decide it
  * there), so a rollout never delivers or requires one: Compose on the node
  * resolves it, and fails there when a required one is absent. An optional one
- * the repository holds is the exception: discovery records it
- * (`optionalFileLeftBehind`) and the bundle refuses it.
+ * that leads out of the stack folder to a file the repository holds is the
+ * exception: discovery records it (`missedOnNode`) and the bundle refuses it.
  */
 export function isHostOwnedEnvFilePath(raw: string): boolean {
   if (isDynamicPath(raw) || isHostAbsolutePath(raw)) return true;
   // Discovery reads a backslash as a separator, so a path that leads out of
   // the directory that way is unmanaged there and left to the node here too.
   // Any other path with a backslash is refused by `normalizeEnvInputPath`.
-  const normalized = path.posix.normalize(raw.replace(/\\/g, '/'));
+  const normalized = lexicalPath(raw);
   return normalized === '..' || normalized.startsWith('../');
+}
+
+/** One spelling for every way to write a path, with a backslash read as a separator. */
+function lexicalPath(raw: string): string {
+  return path.posix.normalize(raw.replace(/\\/g, '/'));
 }
 
 /** The applied directory of a generation, validated against the managed root. */
@@ -240,6 +258,38 @@ function declaredEnvFiles(composeContent: string): Array<{ rawPath: string; requ
   return [...byPath].map(([rawPath, required]) => ({ rawPath, required }));
 }
 
+/**
+ * The files the sent compose names that the repository holds and a node would
+ * miss (`missedOnNode`), as problems. A path under the Project directory is
+ * refused whether or not it is required. One that leads out of the stack
+ * folder is refused only when every entry that names it is optional: Compose
+ * on the node stops by itself when a required one is absent there. Entries of
+ * a file the rollout does not send are not asked about.
+ */
+function missedOnNodeProblems(
+  sentEntries: ReadonlyArray<{ rawPath: string; required: boolean }>,
+  capability: SecretCapability | null,
+): BundleProblem[] {
+  const missed = (capability?.inputs ?? []).filter((input) => input.missedOnNode);
+  const missedPaths = new Set(missed.flatMap((input) => input.missedOnNode?.declaredPaths ?? []));
+  const requiredPaths = new Set(sentEntries.filter((entry) => entry.required).map((entry) => lexicalPath(entry.rawPath)));
+  const problems: BundleProblem[] = [];
+  for (const { rawPath } of sentEntries) {
+    if (!missedPaths.has(rawPath)) continue;
+    if (isHostOwnedEnvFilePath(rawPath)) {
+      if (!requiredPaths.has(lexicalPath(rawPath))) problems.push({ path: rawPath, kind: 'invalid_path' });
+    } else if (normalizeEnvInputPath(rawPath) !== null) {
+      problems.push({ path: rawPath, kind: 'project_directory' });
+    }
+  }
+  // The Project directory's own .env, unless the synced one takes its place at the stack root.
+  const projectEnv = missed.find((input) => input.missedOnNode?.projectEnv)?.materializedPath;
+  if (projectEnv && !deliveredCapabilityEnvPaths(capability).includes('.env')) {
+    problems.push({ path: projectEnv, kind: 'project_directory' });
+  }
+  return problems;
+}
+
 /** The files under `root` other than `excluded`, at most `limit` of them. */
 async function listOtherFiles(
   root: string,
@@ -291,7 +341,10 @@ export async function readAppliedDeliveryBundle(
 
   // path -> required. A file that is required by any source stays required.
   const declared = new Map<string, boolean>();
-  const problems: BundleProblem[] = [];
+  const capability = parseSecretCapabilityFromJson(genRow.secret_capability_json ?? null);
+  const sentEntries = declaredEnvFiles(composeContent);
+  const problems = missedOnNodeProblems(sentEntries, capability);
+  const refused = new Set(problems.map((problem) => problem.path));
   const addDeclared = (raw: string, required: boolean): void => {
     const rel = normalizeEnvInputPath(raw);
     if (rel === null) {
@@ -307,16 +360,17 @@ export async function readAppliedDeliveryBundle(
 
   // Compose reads the stack-root .env for interpolation whenever it exists.
   declared.set('.env', false);
-  for (const entry of declaredEnvFiles(composeContent)) {
-    if (!isHostOwnedEnvFilePath(entry.rawPath)) addDeclared(entry.rawPath, entry.required);
+  for (const entry of sentEntries) {
+    if (!refused.has(entry.rawPath) && !isHostOwnedEnvFilePath(entry.rawPath)) addDeclared(entry.rawPath, entry.required);
   }
-  const capability = parseSecretCapabilityFromJson(genRow.secret_capability_json ?? null);
-  for (const rel of deliveredCapabilityEnvPaths(capability)) addDeclared(rel, true);
-  // A file outside the compose file's folder is never written on a node. When a
-  // required one is absent there, Compose refuses to start; an optional one it
-  // skips silently, so one the repository holds is refused here instead.
-  const leftBehind = new Set((capability?.inputs ?? []).flatMap((input) => input.optionalFileLeftBehind ?? []));
-  for (const declaredPath of leftBehind) problems.push({ path: declaredPath, kind: 'invalid_path' });
+  const delivered = deliveredCapabilityEnvPaths(capability);
+  for (const rel of delivered) addDeclared(rel, true);
+  // Held for the source stack alone. Such a file can sit where a node reads
+  // another entry of that name, so it is never taken for that one.
+  const sourceOnly = new Set((capability?.inputs ?? []).flatMap((input) => (
+    input.missedOnNode && input.materializedPath && !delivered.includes(input.materializedPath) ? [input.materializedPath] : []
+  )));
+  for (const rel of sourceOnly) declared.delete(rel);
 
   const envInputs: DeliveryEnvInput[] = [];
   let total = 0;
@@ -361,6 +415,7 @@ export async function readAppliedDeliveryBundle(
     ...composeFileOrder(genRow).map((file) => normalizeComposePath(file)),
     CANDIDATE_COMPLETE_MARKER,
     ...declared.keys(),
+    ...sourceOnly,
   ]);
   const other = await listOtherFiles(appliedAbs, excluded, OTHER_INPUTS_LIST_LIMIT);
 

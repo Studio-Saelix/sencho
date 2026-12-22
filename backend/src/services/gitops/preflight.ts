@@ -40,6 +40,7 @@ export type EnvInputTargetReadiness =
   | 'input_missing'
   | 'input_too_large'
   | 'invalid_path'
+  | 'project_directory'
   | 'encryption_unsupported'
   | 'identity_missing'
   | 'identity_not_on_target'
@@ -91,6 +92,7 @@ const ENV_INPUT_READINESS: ReadonlySet<EnvInputTargetReadiness> = new Set([
   'input_missing',
   'input_too_large',
   'invalid_path',
+  'project_directory',
   'encryption_unsupported',
   'identity_missing',
   'identity_not_on_target',
@@ -402,7 +404,7 @@ function defaultNodeName(nodeId: number): string {
  * spelled plainly is a link, a directory, or the name of a file Sencho writes
  * itself.
  */
-export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large' | 'invalid_path', file: string): string {
+export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large' | 'invalid_path' | 'project_directory', file: string): string {
   const shown = file.replace(/\0/g, '\\0');
   switch (kind) {
     case 'input_missing':
@@ -417,7 +419,7 @@ export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large
         return `"${shown}" holds a NUL character, which no file name can hold, so the rollout cannot deliver it. Remove it from the env_file entry, then retry.`;
       }
       if (path.posix.normalize(file.replace(/\\/g, '/')).startsWith('../')) {
-        return `"${shown}" is in the repository but outside the compose file's folder, so the rollout cannot deliver it, and Compose would start the service without it because the entry is optional. Move the file into that folder and point the env_file entry at it; or, if every node has its own copy, remove required: false so Compose stops when the copy is missing. Then retry.`;
+        return `"${shown}" leads out of the folder Compose runs in on a node, so the rollout cannot deliver the repository's file there, and Compose would start the service without it because the entry is optional. Put the file in the compose file's folder, name it in env_file by its path from there, and clear the source's Project directory if one is set; or, if every node has its own copy, remove required: false so Compose stops when the copy is missing. Then retry.`;
       }
       if (file.includes('\\')) {
         return `"${shown}" has a backslash, which Compose on Linux reads as part of one file name, so the rollout cannot deliver it. Write the path with forward slashes, then retry.`;
@@ -426,6 +428,10 @@ export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large
         return `"${shown}" names the stack directory, not a file. Point the env_file entry at a file, then retry.`;
       }
       return `"${shown}" is not a file the rollout can deliver: it is a link or a directory in the repository, or has the name of a file Sencho writes itself (compose.yaml, .blueprint.json, .candidate-complete). Replace it with a regular file, renamed if it has one of those names, then retry.`;
+    case 'project_directory': {
+      const sync = path.posix.basename(file) === '.env' ? ' To send the .env next to the compose file, also turn on "Also sync sibling .env file" on the source.' : '';
+      return `"${shown}" is in the repository under the source's Project directory, but a node runs Compose in the stack folder, without that setting, and would not read the file there. Put the file in the compose file's folder and clear the source's Project directory.${sync} Then pull and retry.`;
+    }
   }
 }
 
@@ -438,6 +444,7 @@ function envInputBlockReason(body: PreflightEvidenceBody, nodeName: (nodeId: num
     case 'input_missing':
     case 'input_too_large':
     case 'invalid_path':
+    case 'project_directory':
       return envInputProblemSentence(hit.readiness, file);
     case 'encryption_unsupported':
       return `"${file}" is encrypted with a SOPS backend Sencho cannot decrypt. Encrypt it with age recipients, then retry.`;

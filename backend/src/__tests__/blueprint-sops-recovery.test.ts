@@ -239,6 +239,27 @@ describe('hub-local Blueprint SOPS recovery', () => {
     }
   });
 
+  it('does not ask for an encrypted file, or its key, that the rollout left out', async () => {
+    const seeded = await seedBlueprint({
+      withSourceKey: true,
+      extraInputs: [{
+        role: 'env', encryption: 'sops-age', recipientIds: ['age1notheld'],
+        sourcePath: 'deploy/.env', materializedPath: 'deploy/.env', missedOnNode: { declaredPaths: [], projectEnv: true },
+      }],
+      requiredRecipients: [RECIPIENT, 'age1notheld'],
+    });
+    writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n', '.env': CIPHERTEXT });
+
+    const prep = await prepareRecoveryComposeOverlay({
+      stackName: seeded.blueprintName,
+      nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
+      gitopsGenerationId: seeded.generationId,
+    });
+
+    expect(prep && 'overlayDir' in prep, JSON.stringify(prep)).toBe(true);
+    if (prep && 'overlayDir' in prep) await destroyGitOpsOverlay(prep.binding);
+  });
+
   it('refuses with missing_key when the hub no longer holds the source key', async () => {
     const seeded = await seedBlueprint({ withSourceKey: false });
     writeStack(seeded.blueprintName, { 'compose.yaml': 'services:\n  web:\n    image: alpine\n', '.env': CIPHERTEXT });

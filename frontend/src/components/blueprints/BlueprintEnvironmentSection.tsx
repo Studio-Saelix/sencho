@@ -27,6 +27,7 @@ const READINESS_WORD: Record<EnvInputReadiness, string> = {
     input_missing: 'file missing',
     input_too_large: 'file too large',
     invalid_path: 'not deliverable',
+    project_directory: 'not deliverable',
     encryption_unsupported: 'unsupported encryption',
     identity_missing: 'no key',
     identity_not_on_target: 'no key',

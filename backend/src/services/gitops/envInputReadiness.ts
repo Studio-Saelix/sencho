@@ -145,6 +145,7 @@ const PROBLEM_READINESS: Record<BundleProblemKind, EnvInputTargetReadiness> = {
   input_missing: 'input_missing',
   input_too_large: 'input_too_large',
   invalid_path: 'invalid_path',
+  project_directory: 'project_directory',
 };
 
 /**

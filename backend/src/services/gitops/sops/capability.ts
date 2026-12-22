@@ -231,7 +231,7 @@ export function buildSecretCapability(args: {
       recipientIds: recipients,
       sourcePath: input.sourcePath,
       materializedPath: input.materializedPath,
-      ...(input.optionalFileLeftBehind && input.hostSourcePath ? { optionalFileLeftBehind: input.hostSourcePath } : {}),
+      ...(input.missedOnNode ? { missedOnNode: input.missedOnNode } : {}),
     });
   }
 

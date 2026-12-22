@@ -155,6 +155,8 @@ interface FileContext {
     runtimePath: string;
     projectBase: string | null;
     runtimeProjectBase: string | null;
+    /** True for the primary and merged (-f) files, false for an included or extended one. */
+    topLevel: boolean;
 }
 
 /** True when the path contains a Compose `$VAR` / `${VAR}` interpolation form. */
@@ -607,7 +609,7 @@ function emitInput(
     baseDir: DeclaredInput['baseDir'],
     service: string | null = null,
     required = true,
-    repoPathOutsideProject?: string,
+    missedOnNode?: DeclaredInput['missedOnNode'],
 ): void {
     if (atDeclaredInputCap(refs, fromFile)) return;
     if (rawPath !== null && isDynamicPath(rawPath)) {
@@ -616,7 +618,7 @@ function emitInput(
     }
     refs.inputs.push({
         sourcePath, materializedPath, baseDir, kind, role, fromFile, service, required,
-        ...(repoPathOutsideProject !== undefined ? { repoPathOutsideProject } : {}),
+        ...(missedOnNode ? { missedOnNode } : {}),
     });
 }
 
@@ -642,11 +644,16 @@ function emitProjectRelative(
     }
     const source = resolveWithinBase(ctx.projectBase, raw);
     const materialized = resolveWithinBase(ctx.runtimeProjectBase, raw);
+    // On a rollout's node the project base is the stack folder itself.
+    const missed = kind === 'env_file' && ctx.topLevel && source !== null
+        && (materialized === null || materialized !== resolveWithinBase(null, raw))
+        ? { repoPath: source, missed: { declaredPaths: [raw] } }
+        : undefined;
     if (source === null || materialized === null) {
-        emitInput(refs, raw, raw, null, kind, role, fromFile, 'host', service, required, source ?? undefined);
+        emitInput(refs, raw, raw, null, kind, role, fromFile, 'host', service, required, missed);
         return;
     }
-    emitInput(refs, raw, source, materialized, kind, role, fromFile, baseDir, service, required);
+    emitInput(refs, raw, source, materialized, kind, role, fromFile, baseDir, service, required, missed);
 }
 
 function asString(value: unknown): string | undefined {
@@ -1116,6 +1123,7 @@ function readAndRecurse(
             runtimePath: resolved.materialized,
             projectBase: childOverride?.projectBase ?? dirOf(resolved.source),
             runtimeProjectBase: childOverride?.runtimeProjectBase ?? dirOf(resolved.materialized),
+            topLevel: false,
         },
         nested,
         opts,
@@ -1146,6 +1154,7 @@ export function parseDeclaredInputs(
                 runtimePath: index === 0 ? '' : file.path,
                 projectBase: orderedProjectBase,
                 runtimeProjectBase: orderedRuntimeProjectBase,
+                topLevel: true,
             },
             file.content,
             opts,
@@ -1160,7 +1169,10 @@ export function parseDeclaredInputs(
     // substitution). Always declared; classification decides managed vs absent.
     const interpRoot = opts.projectRoot ?? '';
     const interpPath = interpRoot ? `${interpRoot}/.env` : '.env';
-    emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', '<project>', 'project-root');
+    emitInput(
+        refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', '<project>', 'project-root', null, true,
+        interpRoot ? { repoPath: interpPath, missed: { declaredPaths: [], projectEnv: true } } : undefined,
+    );
 
     return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors };
 }

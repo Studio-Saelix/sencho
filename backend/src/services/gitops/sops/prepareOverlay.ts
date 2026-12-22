@@ -14,7 +14,7 @@ import { NodeRegistry } from '../../NodeRegistry';
 import { DatabaseService } from '../../DatabaseService';
 import { isValidRelativeStackPath } from '../../../utils/validation';
 import { readRegularFile } from '../../../utils/regularFileRead';
-import { ENV_INPUT_FILE_CAP_BYTES, deliveredCapabilityEnvPaths } from '../blueprintEnvInputs';
+import { ENV_INPUT_FILE_CAP_BYTES, capabilityOnNodes, deliveredCapabilityEnvPaths } from '../blueprintEnvInputs';
 
 const GIT_OVERLAY_SOURCES = new Set([
   'from_git',
@@ -192,7 +192,8 @@ export async function prepareRecoveryComposeOverlay(args: {
     return args.blueprintKeyPin ? prepareNodeBlueprintRecoveryOverlay({ ...args, blueprintKeyPin: args.blueprintKeyPin }) : null;
   }
   const { app } = owner;
-  const cap = parseSecretCapabilityFromJson(genRow.secret_capability_json);
+  const stored = parseSecretCapabilityFromJson(genRow.secret_capability_json);
+  const cap = direct ? stored : capabilityOnNodes(stored);
   const identityMap = SopsIdentityStore.getInstance().getIdentityMap(app.id, owner.identityStackName);
   const available = new Set(identityMap.keys());
 
