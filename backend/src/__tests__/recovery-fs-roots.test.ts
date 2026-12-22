@@ -168,7 +168,7 @@ async function candidateFor(
 ) {
   const [candidate] = await roots.candidatesFromListing({
     stackName: 'web',
-    listing: { outcome: 'rendered', roots: [root] },
+    listing: { outcome: 'rendered', roots: [root], volumeMounts: [] },
     composeBaseDir: options.base ?? '/srv/compose',
     ownMounts: options.ownMounts === undefined ? null : options.ownMounts,
     dockerRoot: options.dockerRoot === undefined ? '/var/lib/docker' : options.dockerRoot,
@@ -389,10 +389,10 @@ describe('container matching', () => {
   });
 
   it('makes a read-only ancestor an observer and a sibling with a shared prefix nothing', async () => {
-    expect(await roots.matchContainerToRoot(bind('/', false), root, null, new Map())).toEqual({ depends: false, observes: true, unproven: false, throughVolume: false });
-    expect(await roots.matchContainerToRoot(bind('/srv/app/database'), root, null, new Map())).toEqual({ depends: false, observes: false, unproven: false, throughVolume: false });
+    expect(await roots.matchContainerToRoot(bind('/', false), root, null, new Map())).toEqual({ depends: false, observes: true, unproven: false, throughVolume: false, unknownVolume: false });
+    expect(await roots.matchContainerToRoot(bind('/srv/app/database'), root, null, new Map())).toEqual({ depends: false, observes: false, unproven: false, throughVolume: false, unknownVolume: false });
     expect(await roots.matchContainerToRoot({ Mounts: [{ Type: 'volume', Name: 'plain', Source: '/srv/app/data' }] }, root, null, new Map([['plain', null]])))
-      .toEqual({ depends: false, observes: false, unproven: false, throughVolume: false });
+      .toEqual({ depends: false, observes: false, unproven: false, throughVolume: false, unknownVolume: false });
   });
 
   it('catches a symlinked spelling by mapping the container source into Sencho\'s namespace', async () => {

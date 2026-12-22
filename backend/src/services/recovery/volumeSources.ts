@@ -363,7 +363,7 @@ export type DependentResolution =
       current: StorageDependent[];
       /** True when a container currently mounts the volume, whatever its state. */
       mountedByContainer: boolean;
-      /** A host directory only: a container no known stack owns depends on it. */
+      /** A host directory only: the node-wide check applies (see `FsDependentResolution`). */
       unownedContainer?: boolean;
     }
   /** A stack's model could not be rendered, so the full set is unknown. */

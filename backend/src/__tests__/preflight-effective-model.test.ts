@@ -102,7 +102,7 @@ describe('parseEffectiveModel', () => {
       nfs: volume({ type: 'nfs', o: 'addr=10.0.0.5,rw', device: ':/srv/media' }),
       plugin: volume({ o: 'bind', device: '/srv/media' }, 'other'),
     } }, 'fallback');
-    expect(Object.values(volumes).map((v) => v.bindDevice)).toEqual(['/srv/media', '/srv/media', undefined, undefined]);
+    expect(Object.values(volumes).map((v) => v.bindDevice)).toEqual(['/srv/media/', '/srv/media', undefined, undefined]);
   });
 
   it('parses service network membership (key-space) with aliases', () => {

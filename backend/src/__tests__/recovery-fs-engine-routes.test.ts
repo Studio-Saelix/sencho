@@ -164,9 +164,14 @@ async function stubDocker(): Promise<void> {
       return { Volumes: volumes };
     },
     listContainers: async () => containers,
-    getVolume: () => ({ inspect: async () => { throw Object.assign(new Error('no such volume'), { statusCode: 404 }); } }),
+    getVolume: (name: string) => ({
+      inspect: async () => {
+        if (Array.isArray(volumes) && volumes.some((volume) => volume.Name === name)) return { Name: name, Labels: {} };
+        throw Object.assign(new Error('no such volume'), { statusCode: 404 });
+      },
+    }),
     getContainer: (id: string) => ({
-      inspect: async () => ({ Name: `/${id}`, State: { Running: true, StartedAt: '2026-01-01T00:00:00Z' }, HostConfig: { RestartPolicy: { Name: 'no' } } }),
+      inspect: async () => id.startsWith('gone-') ? Promise.reject(Object.assign(new Error('no such container'), { statusCode: 404 })) : ({ Name: `/${id}`, State: { Running: true, StartedAt: '2026-01-01T00:00:00Z' }, HostConfig: { RestartPolicy: { Name: 'no' } } }),
     }),
     createVolume: async () => { throw Object.assign(new Error('forbidden'), { statusCode: 403 }); },
     getImage: () => ({ inspect: async () => ({ Id: 'sha256:helper' }) }),
@@ -811,6 +816,51 @@ describe('overwriting a host directory', () => {
     const res = await preview(pointId);
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ errorClass: 'identity_unknown', error: expect.stringMatching(/did not list the volumes/) });
+    // The access check asks first. The dependents and the containers of the
+    // overwrite each ask again, and one failed answer to either refuses it.
+    volumes = [];
+    const DockerController = (await import('../services/DockerController')).default;
+    const list = vi.spyOn(DockerController.getInstance(nodeId).getDocker(), 'listVolumes');
+    for (const answered of [1, 2]) {
+      for (let i = 0; i < answered; i += 1) list.mockResolvedValueOnce({ Volumes: [], Warnings: [] });
+      list.mockRejectedValueOnce(new Error('forbidden'));
+      expect((await preview(pointId)).body.error, String(answered)).toMatch(/did not list the volumes/);
+    }
+    expect((await preview(pointId)).status).toBe(200);
+  });
+
+  it('refuses to overwrite a directory beside a container whose volume it cannot compare, unless the container is gone', async () => {
+    const { pointId } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const mounting = (Id: string) => [{ Id, Names: [`/${Id}`], State: 'running', Labels: {}, Mounts: [{ Type: 'volume', Name: 'unlisted', RW: true }] }];
+    containers = mounting('cache-1');
+    const res = await preview(pointId);
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ errorClass: 'identity_unknown', error: expect.stringMatching(/cannot compare with this directory/) });
+    containers = mounting('gone-1');
+    expect((await preview(pointId)).body.target.eligible).toBe(true);
+  });
+
+  it('records no stack for a volume it could not list during a capture, and holds that capture to the node-wide check', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(DockerController, 'resolveProjectNameMap').mockResolvedValue(new Map([['worker', 'worker']]));
+    const data = dataDir('web');
+    stackDir('worker');
+    models.byStack.web = [{ source: data, target: '/data' }];
+    models.volumeDeviceByStack.worker = path.join(shared, 'elsewhere');
+    containers = [{
+      Id: 'worker-1', Names: ['/worker-1'], State: 'running', Labels: { 'com.docker.compose.project': 'worker' },
+      Mounts: [{ Type: 'volume', Name: 'worker_media', RW: true }],
+    }];
+    const rootId = await rootIdOf('web');
+    volumes = new Error('forbidden');
+    expect((await capture('web', rootId, await editorOf('web'))).status).toBe(403);
+    const res = await capture('web', rootId);
+    expect(res.status).toBe(202);
+    await service().whenIdleForTests();
+    const recorded = recoveryDbModule.recoveryDb().prepare('SELECT DISTINCT stack_name AS name FROM recovery_storage_dependents').all();
+    expect(recorded).toEqual([{ name: 'web' }]);
   });
 
   it('counts a stack that declares such a volume with no container in the access check and the fence', async () => {
@@ -1054,6 +1104,24 @@ describe('the fence on a host directory, at the routes', () => {
     // A stack whose directories do not overlap the fenced one is untouched.
     stackDir('other');
     expect((await request(app).get('/api/stacks/other/files').set('Cookie', adminCookie)).status).toBe(200);
+  });
+
+  it('refuses file work on a stack\'s named volume that mounts the fenced directory', async () => {
+    const data = dataDir('web');
+    stackDir('media');
+    models.volumeDeviceByStack.media = data;
+    volumes = [{ Name: 'media_media', Driver: 'local', Options: { type: 'none', o: 'bind', device: data } }];
+    const files = await request(app).get('/api/stacks/media/file-roots').set('Cookie', adminCookie);
+    const rootId = (files.body as Array<{ id: string; kind: string }>).find((root) => root.kind === 'volume')?.id as string;
+    fencedOverwriteOf(data, ['web']);
+    const url = `/api/stacks/media/files?rootId=${encodeURIComponent(rootId)}`;
+    for (const res of [
+      await request(app).get(url).set('Cookie', adminCookie),
+      await request(app).delete(`${url}&path=a.txt`).set('Cookie', adminCookie),
+    ]) {
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'data_restore', error: expect.stringMatching(/overlaps the directory/) });
+    }
   });
 
   it('compares a symlinked stack directory by the directory it resolves to', async () => {

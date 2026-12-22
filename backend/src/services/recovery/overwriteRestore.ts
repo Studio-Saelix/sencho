@@ -420,6 +420,8 @@ const FS_VOLUMES_UNREADABLE_DETAIL =
   'Docker did not list the volumes of this node, so Sencho cannot tell whether one of them points into this directory. Check the Docker endpoint, then try again.';
 const FS_VOLUME_OVERLAP_DETAIL =
   'A container on this node reaches this directory through a Docker volume created with o=bind, so Sencho cannot prove the directory is clear to overwrite. Remove that container, or have it bind the directory directly, then preview again. You can also restore the point into a new volume.';
+const FS_VOLUME_UNKNOWN_DETAIL =
+  'A container on this node mounts a Docker volume that Sencho cannot compare with this directory: Docker does not list the volume, or its device is not a plain absolute path. Remove that container, or create the volume again with an absolute device path, then preview again. You can also restore the point into a new volume.';
 
 /**
  * Every container that mounts the target, with the facts the preview shows. For
@@ -452,15 +454,19 @@ async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarg
       const match = await matchContainerToRoot(container, resolved.location, ownMounts, volumeBinds);
       // A container whose mounts cannot be proven clear of the directory could be
       // writing it under another spelling: the overwrite cannot say which
-      // workloads to stop, so it is refused rather than run beside one.
+      // workloads to stop, so it is refused rather than run beside one. One that
+      // reaches it through a named volume is refused too, never stopped. A
+      // container removed since the list was read is neither.
       if (match.unproven) {
+        if (!await inspectContainer(deps, container.Id)) continue;
         // The container is named in the log only: this runs before the caller is
         // authorized against its stack, so the answer carries no name.
         console.warn(
           '[Recovery] Cannot prove that container %s stays clear of the directory; refusing the overwrite.',
           sanitizeForLog(containerName(container) || container.Id),
         );
-        throw new RecoveryError('identity_unknown', match.throughVolume ? { detail: FS_VOLUME_OVERLAP_DETAIL } : {});
+        if (match.throughVolume) throw new RecoveryError('identity_unknown', { detail: FS_VOLUME_OVERLAP_DETAIL });
+        throw new RecoveryError('identity_unknown', match.unknownVolume ? { detail: FS_VOLUME_UNKNOWN_DETAIL } : {});
       }
       if (!match.depends) continue;
     }
@@ -708,6 +714,7 @@ async function observeFsTarget(
       environment,
     })
     : null;
+  if (resolution?.volumesUnlisted) throw new RecoveryError('identity_unknown', { detail: FS_VOLUMES_UNREADABLE_DETAIL });
   const containers = location ? await listMountingContainers(deps, { kind: 'bind_root', location }) : [];
   const stacks = new Set<string>();
   for (const dependent of resolution?.dependents ?? StorageIdentityStore.getInstance().listDependents(storage.storageKey)) {
@@ -2010,6 +2017,7 @@ async function recheckDependents(
       docker: deps.docker,
       environment: await readFsRootEnvironment(deps.nodeId, deps.docker),
     });
+  if ('volumesUnlisted' in resolution && resolution.volumesUnlisted) return 'unknown';
   if (resolution.kind === 'unrenderable') return 'changed';
   // An unowned container the admission accepted is already a fence member: the
   // set comparison below is what proves it is still the same one. A container

@@ -577,7 +577,8 @@ export async function matchMountsToFencedDirectories(
 ): Promise<MountFenceMatch> {
   const { matchContainerToRoot, readOwnMounts, readsHostPath, readVolumeBindSources } = await import('./fsRoots');
   const fsTargets = RestoreFenceStore.getInstance().liveFencedFsTargets();
-  // With nothing to compare yet, any volume could be a directory fenced later.
+  // With nothing fenced there is nothing to compare, so the volumes are not
+  // listed and each one counts as a directory that could be fenced later.
   const volumeBinds = fsTargets.length > 0 ? await readVolumeBindSources(docker) : 'unreadable';
   const onHostPath = mounts.some((mount) => readsHostPath(mount, volumeBinds));
   const checked = new Set<string>();
@@ -611,7 +612,7 @@ export async function matchMountsToFencedDirectories(
 }
 
 /**
- * Start or restart one container unless a volume it mounts is fenced. Called
+ * Start or restart one container unless a volume or a directory it mounts is fenced. Called
  * from `DockerController`, through which every single-container start and
  * restart of the Sencho process passes. The mounts are read only while a fence is live, so
  * the common case costs one query; the registration still happens, because a

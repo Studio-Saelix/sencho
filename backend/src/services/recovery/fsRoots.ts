@@ -154,8 +154,8 @@ export function normalizeAbsolute(value: string): string | null {
 }
 
 /**
- * The host path each named volume on the node mounts, or null for a volume that
- * mounts none (see `volumeBindDevice`). `unreadable` when Docker would not list
+ * The device each named volume on the node binds, or null for a volume that
+ * binds none (see `volumeBindDevice`). `unreadable` when Docker would not list
  * the volumes: any of them could then be a directory on the host.
  */
 export type VolumeBindSources = ReadonlyMap<string, string | null> | 'unreadable';
@@ -410,10 +410,9 @@ export interface FsRootEnvironment {
   composeBaseDir: string;
   ownMounts: OwnMounts | 'unreadable';
   dockerRoot: string | null;
-  volumeBinds: VolumeBindSources;
 }
 
-export async function readFsRootEnvironment(nodeId: number, docker: Pick<Docker, 'info' | 'listVolumes'>): Promise<FsRootEnvironment> {
+export async function readFsRootEnvironment(nodeId: number, docker: Pick<Docker, 'info'>): Promise<FsRootEnvironment> {
   let ownMounts: OwnMounts | 'unreadable';
   try {
     ownMounts = await readOwnMounts();
@@ -424,7 +423,6 @@ export async function readFsRootEnvironment(nodeId: number, docker: Pick<Docker,
     composeBaseDir: FileSystemService.getInstance(nodeId).getBaseDir(),
     ownMounts,
     dockerRoot: await dockerDataRoot(docker),
-    volumeBinds: await readVolumeBindSources(docker),
   };
 }
 
@@ -443,7 +441,7 @@ export async function listStackFsRootCandidates(input: {
     ownMounts: input.environment.ownMounts,
     dockerRoot: input.environment.dockerRoot,
   });
-  return { outcome: listing.outcome, candidates, volumeMounts: listing.volumeMounts ?? [] };
+  return { outcome: listing.outcome, candidates, volumeMounts: listing.volumeMounts };
 }
 
 // --- The identity proof -------------------------------------------------------
@@ -802,7 +800,10 @@ export interface ContainerMount {
   RW?: boolean;
 }
 
-/** How one container's mounts reach a root. */
+/**
+ * How one container's mounts reach a root. `depends: false` alone does not mean
+ * the container is clear of it: read `unproven` as well.
+ */
 export interface ContainerRootMatch {
   depends: boolean;
   /** A read-only ancestor: it can see the data but not change it. */
@@ -818,17 +819,22 @@ export interface ContainerRootMatch {
   unproven: boolean;
   /** A named volume with `o=bind` depends on the root, whatever the container binds directly. */
   throughVolume: boolean;
+  /** A named volume could not be compared with the root: Docker does not list it, or its device cannot be placed. */
+  unknownVolume: boolean;
 }
 
 /**
  * The host path a mount reads: a bind's source, or the directory a named volume
- * mounts. Null when it reads none, undefined for a volume that could not be
- * looked up.
+ * mounts. Null when it reads none, undefined for a volume that cannot be placed:
+ * one Docker did not list, or whose device is relative or has a `..` segment,
+ * which the daemon resolves through links Sencho does not follow.
  */
 function mountHostPath(mount: ContainerMount, volumeBinds: VolumeBindSources): string | null | undefined {
   if (mount.Type === 'bind') return mount.Source ?? null;
   if (mount.Type !== 'volume') return null;
-  return volumeBinds === 'unreadable' ? undefined : volumeBinds.get(mount.Name ?? '');
+  const device = volumeBinds === 'unreadable' ? undefined : volumeBinds.get(mount.Name ?? '');
+  if (typeof device !== 'string') return device;
+  return device.startsWith('/') && !device.split('/').includes('..') ? device : undefined;
 }
 
 /** Whether a mount reads a host path, or a volume that could be one. */
@@ -851,6 +857,7 @@ export async function matchContainerToRoot(
 ): Promise<ContainerRootMatch> {
   let depends = false;
   let throughVolume = false;
+  let unknownVolume = false;
   let observes = false;
   let unproven = false;
   let rootIdentity: DirectoryIdentity | undefined;
@@ -858,7 +865,7 @@ export async function matchContainerToRoot(
     const source = mountHostPath(mount, volumeBinds);
     if (source === null) continue;
     if (source === undefined) {
-      unproven = true;
+      unknownVolume = true;
       continue;
     }
     const writable = mount.RW !== false;
@@ -876,11 +883,13 @@ export async function matchContainerToRoot(
       } else if (relation === 'ancestor') observes = true;
     }
   }
+  const unplaced = unproven || unknownVolume;
   return {
     depends,
-    observes: observes && !depends && !unproven && !throughVolume,
-    unproven: throughVolume || (unproven && !depends),
+    observes: observes && !depends && !unplaced && !throughVolume,
+    unproven: throughVolume || (unplaced && !depends),
     throughVolume,
+    unknownVolume,
   };
 }
 
@@ -888,8 +897,14 @@ export async function matchContainerToRoot(
 export type FsDependentResolution = DependentResolution & {
   /** Containers that can read the root through a read-only ancestor, for the overwrite preview. */
   observers: string[];
-  /** A container no known stack owns depends on the root: the caller is held to the node-wide check. */
+  /**
+   * The caller is held to the node-wide check: a container no known stack owns
+   * depends on the root, or a container or a stack uses a named volume that
+   * cannot be compared with it.
+   */
   unownedContainer: boolean;
+  /** Docker did not list the volumes, so any of them could reach the root. */
+  volumesUnlisted: boolean;
 };
 
 const IN_USE_STATES: ReadonlySet<string> = new Set(['running', 'paused', 'restarting']);
@@ -897,8 +912,9 @@ const IN_USE_STATES: ReadonlySet<string> = new Set(['running', 'paused', 'restar
 /**
  * Every stack and container that depends on a root, by the rule in
  * `dependsOnRoot`. Sources: the recorded dependents of the storage, the
- * containers that bind it now, and every known stack's declared roots (fresh
- * with `render`, from the 15-second roots cache without). Sencho's own container
+ * containers that reach it now, by a bind or through a named volume, and every
+ * known stack's declared roots and named volumes (fresh with `render`, from the
+ * 15-second roots cache without). Sencho's own container
  * is never a dependent: it mounts the compose base, which is an ancestor of every
  * stack source.
  *
@@ -916,7 +932,7 @@ export async function resolveFsRootDependents(input: {
   render: boolean;
   onlyStacks?: readonly string[];
   cachedOnly?: boolean;
-  docker: Pick<Docker, 'listContainers'>;
+  docker: Pick<Docker, 'listContainers' | 'listVolumes'>;
   environment: FsRootEnvironment;
 }): Promise<FsDependentResolution> {
   const found = new Map<string, StorageDependent>();
@@ -936,9 +952,11 @@ export async function resolveFsRootDependents(input: {
   }
 
   const ownMounts = input.environment.ownMounts === 'unreadable' ? null : input.environment.ownMounts;
-  const { volumeBinds } = input.environment;
   const self = SelfIdentityService.getInstance();
   const containers = await input.docker.listContainers({ all: true }) as ListedContainer[];
+  // After the containers, so a volume one of them mounts is in the list.
+  const volumeBinds = await readVolumeBindSources(input.docker);
+  const volumesUnlisted = volumeBinds === 'unreadable';
   const projectToStack = await DockerController.resolveProjectNameMap(
     [...input.knownStackNames],
     FileSystemService.getInstance(input.nodeId).getBaseDir(),
@@ -958,7 +976,8 @@ export async function resolveFsRootDependents(input: {
     // for every access check: its stack joins the dependents, or an unowned
     // container holds the caller to the node-wide check. It is never a current
     // dependent, because that would make a detached root read as attached and
-    // relax who may read its points.
+    // relax who may read its points. A volume that cannot be compared says
+    // nothing about its stack, so the stack is not recorded for it.
     if (!match.depends && !match.unproven) continue;
     mountedByContainer = true;
     const project = container.Labels?.['com.docker.compose.project'];
@@ -966,8 +985,8 @@ export async function resolveFsRootDependents(input: {
     // fallback can attribute an explicit-named stack's alias to another project.
     const stack = project ? projectToStack.get(project) ?? null : null;
     const service = container.Labels?.['com.docker.compose.service'] ?? null;
-    if (!stack) unownedContainer = true;
-    else if (match.depends) add(stack, service);
+    if (match.depends && stack) add(stack, service);
+    else if (match.unknownVolume || !stack) unownedContainer = true;
     else record(stack, service, found);
   }
 
@@ -989,7 +1008,7 @@ export async function resolveFsRootDependents(input: {
             ownMounts: input.environment.ownMounts,
             dockerRoot: input.environment.dockerRoot,
           }),
-          volumeMounts: cached.volumeMounts ?? [],
+          volumeMounts: cached.volumeMounts,
         };
       }
       return await listStackFsRootCandidates({
@@ -1023,12 +1042,15 @@ export async function resolveFsRootDependents(input: {
     // A volume the stack mounts can be the directory too, with or without a
     // container: by the options it declares, and by those of the volume that
     // exists under that name, which is the one a deploy would reuse.
-    const declaredMounts = listed.volumeMounts.flatMap((mount): ContainerMount[] => [
-      ...(mount.bindDevice !== null ? [{ Type: 'bind', Source: mount.bindDevice, RW: !mount.readOnly }] : []),
-      ...(volumeBinds === 'unreadable' || volumeBinds.has(mount.name) ? [{ Type: 'volume', Name: mount.name, RW: !mount.readOnly }] : []),
-    ]);
-    const declared = await matchContainerToRoot({ Mounts: declaredMounts }, input.root, ownMounts, volumeBinds);
-    if (declared.depends || declared.unproven) record(stackName, null, found);
+    for (const mount of listed.volumeMounts) {
+      const existing = volumesUnlisted || volumeBinds.has(mount.name) ? [volumeBinds] : [];
+      for (const binds of [new Map([[mount.name, mount.bindDevice]]), ...existing]) {
+        const mounts = [{ Type: 'volume', Name: mount.name, RW: !mount.readOnly }];
+        const match = await matchContainerToRoot({ Mounts: mounts }, input.root, ownMounts, binds);
+        if (match.unknownVolume) unownedContainer = true;
+        else if (match.unproven) record(stackName, null, found);
+      }
+    }
   }
 
   return {
@@ -1038,6 +1060,7 @@ export async function resolveFsRootDependents(input: {
     mountedByContainer,
     observers: observers.sort(),
     unownedContainer,
+    volumesUnlisted,
   };
 
   function unrenderable(stackName: string): FsDependentResolution {
@@ -1049,6 +1072,7 @@ export async function resolveFsRootDependents(input: {
       mountedByContainer,
       observers: observers.sort(),
       unownedContainer,
+      volumesUnlisted,
     };
   }
 }
