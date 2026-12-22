@@ -404,7 +404,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
         }
         this.streams.clear();
 
-        try { this.tunnelWs.close(code, reason); } catch { /* ignore */ }
+        try { this.tunnelWs.close(browserCloseCode(code), browserCloseReason(reason)); } catch { /* ignore */ }
         try { this.loopback.close(); } catch { /* ignore */ }
         try { this.wsUpgradeServer.close(); } catch { /* ignore */ }
         this.emit('closed');
@@ -539,16 +539,28 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
         });
 
         socket.on('error', () => {
-            const s = this.streams.get(streamId);
-            if (s) this.teardownStream(s);
-            this.removeStream(streamId);
+            this.closeClientStream(streamId);
+            socket.destroy();
         });
-        socket.on('close', () => {
-            if (this.streams.has(streamId)) {
-                this.sendJson({ t: 'ws_close', s: streamId, code: 1006, reason: 'client closed' });
-                this.removeStream(streamId);
-            }
+        // A viewer that leaves before the agent accepts half-closes the socket:
+        // `end` fires and `close` may not, so close the stream here too.
+        // closeClientStream is idempotent, so a following `close` is a no-op.
+        // The upgrade socket allows half-open, so release it as well: once the
+        // stream is gone nothing else would. rawSocket is cleared on accept,
+        // so an upgraded socket is left to the ws close handshake.
+        socket.on('end', () => {
+            const state = this.streams.get(streamId);
+            this.closeClientStream(streamId);
+            if (state?.kind === 'ws' && state.rawSocket) socket.destroy();
         });
+        socket.on('close', () => this.closeClientStream(streamId));
+    }
+
+    private closeClientStream(streamId: number, code = 1001, reason = 'client closed'): void {
+        if (!this.streams.has(streamId)) return;
+        this.removeStream(streamId);
+        // Older agents pass this code directly to the loopback WebSocket.
+        this.sendJson({ t: 'ws_close', s: streamId, code: isSendableCloseCode(code) ? code : 1001, reason });
     }
 
     // --- Tunnel ingress (frames from agent) ---
@@ -630,15 +642,8 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
                             this.sendJson({ t: 'ws_msg_text', s: frame.s, data: wsDataToString(msg) ?? '' });
                         }
                     });
-                    ws.on('close', (code, reason) => {
-                        if (this.streams.has(frame.s)) {
-                            this.sendJson({ t: 'ws_close', s: frame.s, code, reason: reason?.toString?.() });
-                            this.removeStream(frame.s);
-                        }
-                    });
-                    ws.on('error', () => {
-                        if (this.streams.has(frame.s)) this.removeStream(frame.s);
-                    });
+                    ws.on('close', (code, reason) => this.closeClientStream(frame.s, code, reason.toString()));
+                    ws.on('error', () => this.closeClientStream(frame.s));
                 });
                 break;
             }
@@ -803,7 +808,7 @@ export class PilotTunnelBridge extends EventEmitter implements MeshTunnelHandle 
 
     private onTunnelClose(): void {
         if (this.closed) return;
-        this.close(1006, 'tunnel closed');
+        this.close(1011, 'tunnel closed');
     }
 
     // --- Helpers ---
