@@ -82,6 +82,8 @@ export interface StorageAccessTarget {
   hasHistoricalPoints?: boolean;
   /** Stack names that currently exist on this node; a recorded row for any other name is stale. */
   knownStackNames?: readonly string[];
+  /** No stack uses the storage now and it has points: only global `system:settings` counts. */
+  detached?: boolean;
 }
 
 /** What an admission hands its authorizer: the resolved target plus its own node view. */
@@ -90,6 +92,8 @@ export interface StorageAuthorizationContext {
   dependents: readonly StorageDependent[];
   hasHistoricalPoints: boolean;
   knownStackNames: readonly string[];
+  /** As in `StorageAccessTarget`. Decided before a null `storageKey` is. */
+  detached?: boolean;
 }
 
 /** A dependent name only counts while its stack still exists on this node. */
@@ -118,6 +122,9 @@ export function authorizeStorageAccess(
   if (access === 'configure' || target === null) {
     const allowed = allowedWithoutStack(req, access, action);
     return { allowed, action, checkedStacks: [], deniedStacks: [] };
+  }
+  if (target.detached) {
+    return { allowed: authorizeNodeWide(req, 'configure'), action, checkedStacks: [], deniedStacks: [] };
   }
 
   const stacks = new Set<string>();

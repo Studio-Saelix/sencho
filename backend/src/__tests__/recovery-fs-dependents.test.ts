@@ -107,7 +107,7 @@ async function resolve(options: {
   storageKey?: string | null;
   root?: typeof DATA;
   onlyStacks?: string[];
-  cachedOnly?: boolean;
+  listings?: import('../services/recovery/fsRoots').FsRootsByStack;
 }) {
   return roots.resolveFsRootDependents({
     nodeId: 1,
@@ -116,7 +116,7 @@ async function resolve(options: {
     root: options.root ?? DATA,
     render: true,
     onlyStacks: options.onlyStacks,
-    cachedOnly: options.cachedOnly,
+    listings: options.listings,
     docker: options.docker ?? containers([]),
     environment: ENVIRONMENT,
   });
@@ -207,9 +207,29 @@ describe('dependent stacks', () => {
 
   it('reads only cached roots when asked, and calls a stack with nothing cached unknown', async () => {
     const list = vi.spyOn(StackFileRoots.StackFileRootsService.prototype, 'listFsRoots');
-    const resolution = await resolve({ known: ['web'], cachedOnly: true });
+    const listings = await roots.listFsRootsByStack({ nodeId: 1, stackNames: ['web'], read: 'cached_only', environment: ENVIRONMENT });
+    const resolution = await resolve({ known: ['web'], listings });
     expect(resolution.kind).toBe('unrenderable');
+    expect(resolution.current).toEqual([]);
     expect(list).not.toHaveBeenCalled();
+  });
+
+  it('knows nothing of a stack whose name the root listing refuses, cached or not', async () => {
+    for (const read of ['cached_only', 'cached_or_render'] as const) {
+      const listings = await roots.listFsRootsByStack({ nodeId: 1, stackNames: ['my stack'], read, environment: ENVIRONMENT });
+      expect(listings.get('my stack'), read).toBeNull();
+    }
+  });
+
+  it('counts a stack whose model would not render as using its own source directory, and nothing else', async () => {
+    stackRoots({ broken: { outcome: 'unrenderable', roots: [source('broken')] } });
+    const at = (dir: string) => resolve({ known: ['broken', 'web'], root: { senchoPath: dir, hostPath: dir, aliases: [] } });
+    for (const dir of ['/srv/compose/broken', '/srv/compose/broken/data']) {
+      const resolution = await at(dir);
+      expect(resolution.kind, dir).toBe('unrenderable');
+      expect(resolution.current, dir).toEqual([{ stackName: 'broken', serviceName: null }]);
+    }
+    expect((await at('/srv/compose/broken-other')).current).toEqual([]);
   });
 });
 
@@ -926,7 +946,8 @@ describe('a named volume that mounts a host directory', () => {
     vi.spyOn(StackFileRoots.StackFileRootsService.prototype, 'peekFsRoots').mockReturnValue({
       outcome: 'rendered', roots: [source('declares')], volumeMounts: [{ name: 'declares_data', bindDevice: '/srv/data/media', readOnly: false }],
     });
-    const resolution = await resolve({ known: ['declares'], cachedOnly: true, docker: daemon([], []).docker });
+    const listings = await roots.listFsRootsByStack({ nodeId: 1, stackNames: ['declares'], read: 'cached_only', environment: ENVIRONMENT });
+    const resolution = await resolve({ known: ['declares'], listings, docker: daemon([], []).docker });
     expect(resolution.kind).toBe('resolved');
     expect(resolution.dependents.map((d) => d.stackName)).toEqual(['declares']);
   });
