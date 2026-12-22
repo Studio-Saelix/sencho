@@ -151,8 +151,13 @@ func killRollbackAtEveryStep(t *testing.T) {
 					if _, err := swapCommit(request); err != nil {
 						t.Fatalf("commit stopped at %d: %v", commitStop, err)
 					}
+					// A journal write that failed leaves its temporary file.
+					writeFile(t, filepath.Join(request.Root, workDirPrefix+testIntent, planFileName+journalTempSuffix), "{")
 					// Killed, repeated, killed again, then left to finish.
 					for run, budget := range []int{stop, repeatStop, -1} {
+						if run > 0 {
+							assertStatusLeadsToARepeat(t, request)
+						}
 						moveBudgetForTests = budget
 						report, err := swapRollback(request)
 						if err != nil && !errors.Is(err, errKilled) {
@@ -169,6 +174,23 @@ func killRollbackAtEveryStep(t *testing.T) {
 	}
 	if deletionStops == 0 {
 		t.Fatal("no run was stopped inside a deletion")
+	}
+}
+
+// assertStatusLeadsToARepeat reads the state as the node does before it repeats a
+// rollback: `inconsistent` would end the restore there. Only an empty work directory
+// may read so, because nothing is left in it to explain it.
+func assertStatusLeadsToARepeat(t *testing.T, request swapRequest) {
+	t.Helper()
+	report, err := swapStatus(request)
+	if err != nil {
+		t.Fatalf("status before a repeat: %v", err)
+	}
+	if report.Status != statusInconsistent {
+		return
+	}
+	if left, err := listNames(filepath.Join(request.Root, workDirPrefix+testIntent)); err != nil || len(left) > 0 {
+		t.Fatalf("status before a repeat = inconsistent with %v, %v left in the work directory", left, err)
 	}
 }
 

@@ -101,8 +101,9 @@ func TestARollbackPutsOriginalsBackWhenASyncStartsToBeRefused(t *testing.T) {
 	assertRolledBack(t, request, originals)
 }
 
-// The proof is what lets the rollback go on without its mark: an original that is
-// among the restored copies, and not at the root, stops it before it changes anything.
+// An original that is among the restored copies, and not at the root, stops a rollback
+// before it changes anything. The state read from the directories already refuses it.
+// The proof that lets a rollback go on without its mark is checked here on its own.
 func TestARollbackStopsWhileAnOriginalIsNotBack(t *testing.T) {
 	request, _ := rollbackFixture(t)
 	refuseMark(t)
