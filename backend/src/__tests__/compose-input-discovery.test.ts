@@ -1248,6 +1248,12 @@ describe.skipIf(process.platform === 'win32')('inputs that are present but canno
         expect(result.buildContexts).toEqual([]);
     });
 
+    it('refuses a context whose ignore file has a pattern that is not valid', async () => {
+        const result = await discover({ 'compose.yaml': BUILD, 'web/Dockerfile': 'FROM scratch\n', 'web/.dockerignore': '*.log\n[z-a]\n' });
+        expect(result.refusals.map((r) => r.reason)).toEqual(['Docker ignore file web/.dockerignore has a pattern that is not valid']);
+        expect(result.buildContexts).toEqual([]);
+    });
+
     it('applies an ignore file that links to another file of the repository', async () => {
         const result = await discover(
             { 'compose.yaml': BUILD, 'web/Dockerfile': 'FROM scratch\n', 'web/a.log': 'a\n', 'shared/ignore': '*.log\n.dockerignore\n' },

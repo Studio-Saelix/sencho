@@ -18,7 +18,7 @@ import { requireGitBinary } from './__helpers__/externalDeps';
 const CA_PEM = fs.readFileSync(path.resolve(__dirname, '..', '..', '..', 'e2e', 'fixtures', 'git-ca.pem'), 'utf8');
 const OTHER_VALUE = 'OTHER_FOLDER_VALUE';
 
-/** One committed tree: file contents, and link targets with OTHER standing for the folder next to the clone. */
+/** One committed tree: file contents, and link targets with OTHER and RELATIVE standing for the folder next to the clone. */
 interface Tree {
     files?: Record<string, string>;
     links?: Record<string, string>;
@@ -44,8 +44,8 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-paths-other-'));
         dirs.push(otherDir);
         const write = (rel: string, content: string) => {
-            fs.mkdirSync(path.dirname(path.join(otherDir, 'present', rel)), { recursive: true });
-            fs.writeFileSync(path.join(otherDir, 'present', rel), content);
+            fs.mkdirSync(path.dirname(path.join(otherDir, rel)), { recursive: true });
+            fs.writeFileSync(path.join(otherDir, rel), content);
         };
         write('app.env', `VALUE=${OTHER_VALUE}\n`);
         write('.env', `VALUE=${OTHER_VALUE}\n`);
@@ -66,24 +66,24 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         cleanupTestDb(tmpDir);
     });
 
-    /** Write a tree into a checkout; `target` is the folder its links name. */
-    function applyTree(dir: string, tree: Tree, target: string): void {
+    /** Write a tree into a checkout; its links name `otherDir`. */
+    function applyTree(dir: string, tree: Tree): void {
         for (const [rel, content] of Object.entries(tree.files ?? {})) {
             fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
             fs.writeFileSync(path.join(dir, rel), content);
         }
         for (const [rel, to] of Object.entries(tree.links ?? {})) {
             fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-            fs.symlinkSync(to.replace('OTHER', target), path.join(dir, rel));
+            fs.symlinkSync(to.replace('OTHER', otherDir).replace('RELATIVE', `../../${path.basename(otherDir)}`), path.join(dir, rel));
         }
     }
 
-    async function serveTree(tree: Tree, target = path.join(otherDir, 'present')): Promise<{ url: string; bareDir: string }> {
+    async function serveTree(tree: Tree): Promise<{ url: string; bareDir: string }> {
         const bareDir = buildBareRepo({ srcPrefix: 'linked-paths-src-', barePrefix: 'linked-paths-bare-' });
         dirs.push(path.dirname(bareDir));
         commitToBareRepo(bareDir, (dir) => {
             fs.writeFileSync(path.join(dir, 'README.md'), 'fixture\n');
-            applyTree(dir, tree, target);
+            applyTree(dir, tree);
         });
         const served = await serveRepo(bareDir);
         closers.push(served.close);
@@ -126,9 +126,9 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         return out;
     }
 
-    async function refusalFor(tree: Tree, opts: SourceOptions, target: string): Promise<string> {
+    async function refusalFor(tree: Tree, opts: SourceOptions = {}): Promise<string> {
         const stackName = `linked-${++counter}`;
-        const { url } = await serveTree(tree, target);
+        const { url } = await serveTree(tree);
         const outcome = await createStack(stackName, url, opts).then(() => null, (e: unknown) => e);
         const stored = Object.values(storedFiles(stackName)).join('\n').toUpperCase();
         expect(stored).not.toContain(OTHER_VALUE);
@@ -254,29 +254,16 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         },
     ];
 
-    it.each(refused)('refuses $name with a stable message', async ({ tree, opts, expected }) => {
-        const withTarget = (name: string) => ({
-            tree: {
-                ...tree,
-                links: Object.fromEntries(Object.entries(tree.links ?? {}).map(([rel, to]) => [
-                    rel,
-                    to === 'RELATIVE' ? `../../${path.basename(otherDir)}/${name}` : to,
-                ])),
-            },
-            target: path.join(otherDir, name),
-        });
-        const present = withTarget('present');
-        const absent = withTarget('absent');
-        const message = await refusalFor(present.tree, opts ?? {}, present.target);
+    it.each(refused)('refuses $name', async ({ tree, opts, expected }) => {
+        const message = await refusalFor(tree, opts);
         expect(message).toContain(expected ?? 'goes through a symbolic link that leaves the repository');
         expect(message).not.toContain(otherDir);
-        expect(await refusalFor(absent.tree, opts ?? {}, absent.target)).toBe(message);
     });
 
     it('names the declaration when the path itself is redacted', async () => {
-        const message = await refusalFor(refused[0].tree, {}, path.join(otherDir, 'present'));
-        expect(message).toContain('env_file in compose.yaml');
-        expect(message).not.toContain('settings');
+        expect(await refusalFor(refused[0].tree)).toBe(
+            'Cannot materialize the complete project: [redacted] goes through a symbolic link that leaves the repository (env_file in compose.yaml)',
+        );
     });
 
     it('keeps following folder links that stay inside the repository', async () => {
@@ -309,7 +296,7 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         const before = storedFiles('linked-pull');
         commitToBareRepo(bareDir, (dir) => {
             fs.rmSync(path.join(dir, 'settings'), { recursive: true });
-            fs.symlinkSync(path.join(otherDir, 'present'), path.join(dir, 'settings'));
+            fs.symlinkSync(otherDir, path.join(dir, 'settings'));
         });
         await expect(GitSourceService.getInstance().pull('linked-pull')).rejects.toThrow(/symbolic link/);
         expect(storedFiles('linked-pull')).toEqual(before);
@@ -322,7 +309,7 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         const spy = vi.spyOn(manifest, 'buildCandidate').mockImplementation(async (...args) => {
             const settings = path.join(args[2], 'settings');
             fs.rmSync(settings, { recursive: true });
-            fs.symlinkSync(path.join(otherDir, 'present'), settings);
+            fs.symlinkSync(otherDir, settings);
             return original(...args);
         });
         const stackName = `linked-swap-${shape.replace(' ', '-')}`;

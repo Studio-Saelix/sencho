@@ -388,7 +388,7 @@ export class ComposeInputDiscoveryService {
             // by default; a Dockerfile-specific ignore file named
             // `<DockerfileName>.dockerignore` next to the dockerfile takes
             // precedence when present, and the root one is then not consulted.
-            // The one that applies must be readable: a context planned without
+            // The one that applies must be usable: a context planned without
             // it would hold files the author excludes.
             const inContextRoot = (rel: string): string => (sourceRoot ? `${sourceRoot}/${rel}` : rel);
             const ignoreRels = [inContextRoot('.dockerignore')];
@@ -403,8 +403,13 @@ export class ComposeInputDiscoveryService {
                     break;
                 }
                 if (ignoreFile.text !== null) {
-                    matcher = compileDockerIgnore(ignoreFile.text.split(/\r?\n/));
-                    dockerignoreRel = rel;
+                    try {
+                        matcher = compileDockerIgnore(ignoreFile.text.split(/\r?\n/));
+                        dockerignoreRel = rel;
+                    } catch (e) {
+                        console.error('[ComposeInputDiscovery] Could not compile a Docker ignore file:', (e as Error).message);
+                        ignoreRefusal = this.refusal(rel, 'invalid-ignore-file', `Docker ignore file ${rel} has a pattern that is not valid`, true);
+                    }
                     break;
                 }
             }
