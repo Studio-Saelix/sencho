@@ -866,19 +866,54 @@ export class ComposeService {
   }
 
   /**
-   * The same refusal for an up that does not run the live files: a recovery up
-   * runs a captured invocation, and a deploy from a decrypt overlay reads
-   * decrypted values. The project such an up acts on is the one its own render
-   * names, so an encrypted name counts. When that render cannot be read, the
-   * live files decide, as they do for any other deploy.
+   * The same refusal for the project an exact invocation renders: a recovery up
+   * runs a captured one, and a deploy from a decrypt overlay reads decrypted
+   * values, so an encrypted name counts. When that render cannot be read, the
+   * live files decide. `overlayDir` marks a render of decrypted files.
    */
-  private async assertRenderedUpProjectClaimSafe(stackName: string, render: SharedRender): Promise<void> {
+  private async assertRenderedUpProjectClaimSafe(
+    stackName: string,
+    render: SharedRender,
+    overlayDir?: string,
+  ): Promise<void> {
     const project = await this.renderedProjectName(stackName, render);
-    if (project) {
-      await this.assertProjectClaimForUp(stackName, project);
+    if (!project) {
+      await this.assertUpProjectClaimSafe(stackName);
       return;
     }
-    await this.assertUpProjectClaimSafe(stackName);
+    const hideDetails = overlayDir !== undefined && !(await this.isPublicProjectName(stackName, project));
+    await this.assertProjectClaimForUp(stackName, project, hideDetails);
+  }
+
+  /**
+   * The check an overlay deploy adds to the live-file one. It renders the argv
+   * the `up` will run (every layer and the same `-p` pin), because a render of
+   * a different file set can name a different project.
+   */
+  private async assertOverlayUpProjectClaimSafe(
+    stackName: string,
+    overlayDir: string,
+    pinsComposeFiles: boolean,
+  ): Promise<void> {
+    const prefix = await this.authoredComposeArgs(stackName, [], overlayDir, true);
+    // A digest-pinned up also names the root file and override.
+    if (pinsComposeFiles) await this.ensureExplicitComposeFiles(stackName, prefix, true);
+    await this.assertRenderedUpProjectClaimSafe(
+      stackName,
+      this.sharedRender(stackName, overlayDir, prefix),
+      overlayDir,
+    );
+  }
+
+  /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
+  private async isPublicProjectName(stackName: string, project: string): Promise<boolean> {
+    if (project === normalizeComposeProjectName(stackName)) return true;
+    try {
+      const identity = await readComposeProjectIdentity(stackName, this.nodeId);
+      return !!identity.project && normalizeComposeProjectName(identity.project) === project;
+    } catch {
+      return false;
+    }
   }
 
   /** The normalized project name a render of the invocation pins, or null when it cannot be read. */
@@ -903,9 +938,21 @@ export class ComposeService {
     return normalizeComposeProjectName(parseEffectiveModel(parsed, stackName).projectName) || null;
   }
 
-  private async assertProjectClaimForUp(stackName: string, project: string): Promise<void> {
+  /**
+   * `hideDetails` is for a name that may come from decrypted values. The claim's
+   * reason and remedy quote the name, or folders and containers named after it,
+   * and this message is logged and stored, so neither is repeated.
+   */
+  private async assertProjectClaimForUp(stackName: string, project: string, hideDetails = false): Promise<void> {
     const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, project);
     if (!claim.safe) {
+      if (hideDetails) {
+        throw new ComposeProjectClaimError(
+          `Sencho cannot run this operation on "${stackName}" because it could not confirm that the Compose project these files select belongs to this stack alone. `
+          + 'Nothing was started or replaced; check the project name the Git inputs set (name: or COMPOSE_PROJECT_NAME) and the other containers and stacks on this node, then try again. '
+          + 'The name and the other folder are not shown because they can come from encrypted values.',
+        );
+      }
       throw new ComposeProjectClaimError(
         `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
         + `Nothing was started or replaced; ${claim.remedy ?? 'fix that'}, then try again.`,
@@ -2632,9 +2679,15 @@ export class ComposeService {
     // An `up` matches containers by project label, so a project another folder
     // also claims would have its container replaced by this one. Refuse before
     // any network, image, or container is touched. The live files of an overlay
-    // deploy hold ciphertext, so there the project comes from the render.
-    if (ctx?.overlayDir) await this.assertRenderedUpProjectClaimSafe(stackName, render);
-    else await this.assertUpProjectClaimSafe(stackName);
+    // deploy hold ciphertext, so it also checks what its own up would run.
+    await this.assertUpProjectClaimSafe(stackName);
+    if (ctx?.overlayDir) {
+      await this.assertOverlayUpProjectClaimSafe(
+        stackName,
+        ctx.overlayDir,
+        Object.keys(ctx.digestPins ?? {}).length > 0,
+      );
+    }
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -3241,7 +3294,7 @@ export class ComposeService {
       // folder also claims would lose its containers here. Refuse before the up
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
-      await this.assertRenderedUpProjectClaimSafe(stackName, render);
+      await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir);
       // Every check above can refuse; the caller's step for a restore that is
       // going ahead runs only once none did.
       beforeUp?.();

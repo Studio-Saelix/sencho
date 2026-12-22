@@ -314,9 +314,9 @@ export class GitOpsDecryptOverlay {
  * own earlier overlay apart from a folder that belongs to someone else.
  *
  * The match is strict: an absolute, already normalised path (no dot segments,
- * repeated or trailing separators), directly under the git-secrets base in
+ * repeated or trailing separators) that starts with the git-secrets base, in
  * its configured or its resolved form (Compose records the resolved working
- * folder), with exactly this node id, this stack name and an operation uuid.
+ * folder), then exactly this node id, this stack name and an operation uuid.
  * Every part of it below the base that still exists must be a real directory
  * rather than a link; a part that cannot be inspected fails closed.
  */

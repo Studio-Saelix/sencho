@@ -48,7 +48,9 @@ describe('encrypted env stack across three generations', () => {
   it.each([
     ['at the repository root', 'shop', null],
     ['with a context directory', 'shop-ctx', 'app'],
-  ])('deploys and deletes three generations of a stack %s, leaving no plaintext', async (_label, stack, contextDir) => {
+  // The up claim runs before each of the three generations, the delete claim
+  // once over the last one. Nothing is deployed or deleted here.
+  ])('passes the up and delete claims across three generations of a stack %s, leaving no plaintext', async (_label, stack, contextDir) => {
     const age = await import('age-encryption');
     const identity = await age.generateIdentity();
     const recipient = await age.identityToRecipient(identity);
