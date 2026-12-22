@@ -4346,6 +4346,60 @@ describe('ComposeService - idle-output stall backstop', () => {
 // ── streamLogs ─────────────────────────────────────────────────────────
 
 describe('ComposeService - streamLogs', () => {
+  it('stops before container discovery when the socket closes during the directory check', async () => {
+    const ws = createMockWs();
+    ComposeService.getInstance(1).streamLogs('mystack', ws);
+    ws.emit('close');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockGetContainersByStack).not.toHaveBeenCalled();
+  });
+
+  it('does not start followers after a disconnect during discovery, even on a revisit', async () => {
+    const svc = ComposeService.getInstance(1);
+    const first = createMockWs();
+    const next = createMockWs();
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    const containers = [{ Names: ['/mystack-web-1'], State: 'running', Id: 'abc' }];
+    mockGetContainersByStack.mockImplementationOnce(async () => {
+      first.emit('close');
+      return containers;
+    }).mockResolvedValue(containers);
+
+    svc.streamLogs('mystack', first);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockSpawn).not.toHaveBeenCalled();
+
+    svc.streamLogs('mystack', next);
+    await waitForSpawn();
+    next.emit('close');
+    expect(proc.kill).toHaveBeenCalledTimes(1);
+    proc.emit('close');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the remaining follower attached when a failed spawn emits error and close', async () => {
+    mockGetContainersByStack.mockResolvedValue([
+      { Id: 'abc', State: 'running' },
+      { Id: 'def', State: 'running' },
+    ]);
+    const failed = new EventEmitter(); // File descriptor exhaustion leaves both pipes unavailable.
+    const live = createMockProcess();
+    mockSpawn.mockReturnValueOnce(failed).mockReturnValueOnce(live);
+    const ws = createMockWs();
+    ComposeService.getInstance(1).streamLogs('mystack', ws);
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+
+    failed.emit('error', new Error('spawn failed'));
+    failed.emit('close');
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(mockSpawn).toHaveBeenCalledTimes(2);
+    ws.emit('close');
+    expect(live.kill).toHaveBeenCalledTimes(1);
+  });
+
   it('emits a normalized container name prefix for each container', async () => {
     mockGetContainersByStack.mockResolvedValue([
       { Names: ['/mystack-redis-1'], State: 'running', Id: 'abc123' },

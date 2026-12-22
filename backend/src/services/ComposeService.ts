@@ -3024,10 +3024,21 @@ export class ComposeService {
     let isFirstRun = true;
     let isWaitingForActivity = false;
 
-    ws.on('close', () => { isClosed = true; });
+    const followers = new Set<ReturnType<typeof spawn>>();
+    const isOpen = () => !isClosed && ws.readyState === WebSocket.OPEN;
+    ws.once('close', () => {
+      isClosed = true;
+      for (const child of followers) {
+        try {
+          child.kill();
+        } catch (err) {
+          console.error('[Stacks] Failed to stop Docker log follower:', err);
+        }
+      }
+    });
 
     const startStream = async () => {
-      if (isClosed || ws.readyState !== WebSocket.OPEN) return;
+      if (!isOpen()) return;
 
       // Canonical js/path-injection barrier at the fs.stat sink.
       const baseResolved = path.resolve(this.baseDir);
@@ -3044,16 +3055,16 @@ export class ComposeService {
           // Other stat failures: keep the existing compose-ps path.
         }
       }
+      if (!isOpen()) return;
       if (stackDirGone) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(`\r\n\x1b[33m[Sencho] Stack directory is gone. Log stream idle.\x1b[0m\r\n`);
-        }
+        ws.send(`\r\n\x1b[33m[Sencho] Stack directory is gone. Log stream idle.\x1b[0m\r\n`);
         return;
       }
 
       try {
         const dockerController = DockerController.getInstance(this.nodeId);
         const containers = await dockerController.getContainersByStack(stackName);
+        if (!isOpen()) return;
 
         if (!containers || containers.length === 0) {
           if (!isWaitingForActivity) {
@@ -3079,31 +3090,9 @@ export class ComposeService {
         isFirstRun = false;
         isWaitingForActivity = false;
 
-        let activeProcesses = 0;
-        let streamEndedHandled = false;
-        const localProcesses: ReturnType<typeof spawn>[] = [];
-
-        const onWsClose = () => {
-          localProcesses.forEach(cp => { try { cp.kill(); } catch { } });
-        };
-
-        ws.on('close', onWsClose);
-
-        const handleProcessEnd = () => {
-          activeProcesses--;
-          if (activeProcesses <= 0 && !streamEndedHandled) {
-            streamEndedHandled = true;
-            ws.removeListener('close', onWsClose);
-            if (!isClosed && ws.readyState === WebSocket.OPEN) {
-              setTimeout(startStream, 1000);
-            }
-          }
-        };
-
         for (const container of containersToLog) {
           const rawName = container.Names?.[0]?.replace(/^\//, '') || container.Id;
           const displayName = normalizeContainerName(rawName, stackName);
-          activeProcesses++;
           let lineBuffer = '';
 
           const sendOutput = (data: Buffer) => {
@@ -3130,17 +3119,19 @@ export class ComposeService {
               PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
             }
           });
-          localProcesses.push(child);
-          child.stdout.on('data', sendOutput);
-          child.stderr.on('data', sendOutput);
-          child.on('error', handleProcessEnd);
-          child.on('close', () => {
+          followers.add(child);
+          // A failed spawn emits both error and close. Count it only once.
+          child.on('error', err => console.error('[Stacks] Docker log follower failed:', err));
+          child.once('close', () => {
+            followers.delete(child);
             flushBuffer();
-            handleProcessEnd();
+            if (followers.size === 0 && isOpen()) setTimeout(startStream, 1000);
           });
+          child.stdout?.on('data', sendOutput);
+          child.stderr?.on('data', sendOutput);
         }
       } catch (err) {
-        if (!isClosed && ws.readyState === WebSocket.OPEN) {
+        if (isOpen()) {
           if (!isWaitingForActivity) {
             // A refusal names the file and the reason; "Retrying" alone would
             // hide why no container is ever found.
