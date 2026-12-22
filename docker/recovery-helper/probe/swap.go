@@ -740,7 +740,11 @@ func swapCommit(request swapRequest) (swapReport, error) {
 	}
 
 	for _, name := range plan.Originals {
-		if exists(filepath.Join(originalDir, name)) {
+		aside, err := lookup(filepath.Join(originalDir, name))
+		if err != nil {
+			return swapReport{}, err
+		}
+		if aside {
 			continue
 		}
 		if !exists(filepath.Join(request.Root, name)) {
@@ -770,7 +774,11 @@ func swapCommit(request swapRequest) (swapReport, error) {
 	}
 
 	for _, name := range plan.Incoming {
-		if !exists(filepath.Join(incomingRoot, name)) {
+		waiting, err := lookup(filepath.Join(incomingRoot, name))
+		if err != nil {
+			return swapReport{}, err
+		}
+		if !waiting {
 			// An entry that already reached the root is done; one that never did
 			// is caught by computeStatus above.
 			continue

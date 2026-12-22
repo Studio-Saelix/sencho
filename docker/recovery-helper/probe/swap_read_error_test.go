@@ -144,3 +144,62 @@ func TestAVolumeWithNoJournalKeepsItsAnswers(t *testing.T) {
 		})
 	}
 }
+
+// refuseNthRead refuses one read of path, the nth, and reports whether it was reached.
+func refuseNthRead(t *testing.T, path string, nth int) (reached func() bool, restore func()) {
+	t.Helper()
+	real, reads := lstatEntry, 0
+	restore = func() { lstatEntry = real }
+	t.Cleanup(restore)
+	lstatEntry = func(name string) (os.FileInfo, error) {
+		if name == path {
+			if reads++; reads == nth {
+				return nil, &os.PathError{Op: "lstat", Path: name, Err: syscall.EIO}
+			}
+		}
+		return real(name)
+	}
+	return func() bool { return reads >= nth }, restore
+}
+
+// A commit reads where each entry is before it moves it. Whichever of those reads is
+// refused, a commit that answers `swapped` has the whole restored copy live and every
+// original set aside, and one that answers an error finishes when it is repeated.
+func TestACommitWithARefusedReadIsCompleteOrRepeatable(t *testing.T) {
+	skipSyncs(t)
+	t.Cleanup(func() { moveBudgetForTests = -1 })
+	live := map[string]string{"app.db": "restored", "conf/a.txt": "restored-config", "new.txt": "restored-new"}
+	for _, movedBefore := range []int{0, 2, 4} {
+		for _, entry := range []string{
+			"incoming/data/app.db", "incoming/data/conf", "incoming/data/new.txt",
+			"original/app.db", "original/conf", "original/keep.txt",
+		} {
+			for nth, more := 1, true; more; nth++ {
+				request, originals := rollbackFixture(t)
+				workDir, _, originalDir, _ := paths(request)
+				moveBudgetForTests = movedBefore
+				if _, err := swapCommit(request); err != nil {
+					t.Fatal(err)
+				}
+				moveBudgetForTests = -1
+				reached, readAgain := refuseNthRead(t, filepath.Join(workDir, entry), nth)
+				report, err := swapCommit(request)
+				more = reached()
+				readAgain()
+				if err != nil {
+					report, err = swapCommit(request)
+				}
+				if err != nil || report.Status != statusSwapped {
+					t.Fatalf("%d moved, read %d of %s refused: commit = %+v, %v", movedBefore, nth, entry, report, err)
+				}
+				for root, want := range map[string]map[string]string{request.Root: live, originalDir: originals} {
+					for name, content := range want {
+						if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != content {
+							t.Errorf("%d moved, read %d of %s refused: %s = %q, %v; want %q", movedBefore, nth, entry, name, data, err, content)
+						}
+					}
+				}
+			}
+		}
+	}
+}
