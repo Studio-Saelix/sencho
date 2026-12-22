@@ -203,3 +203,140 @@ func TestACommitWithARefusedReadIsCompleteOrRepeatable(t *testing.T) {
 		}
 	}
 }
+
+// treeOf is what snapshotTree reads of a volume that holds exactly these files.
+func treeOf(t *testing.T, files map[string]string) map[string]string {
+	t.Helper()
+	root := t.TempDir()
+	for name, content := range files {
+		writeFile(t, filepath.Join(root, name), content)
+	}
+	return snapshotTree(t, root)
+}
+
+// refuseOneRead refuses the nth read a step makes, whatever it reads. With `still`,
+// every later read of the same path is refused too.
+func refuseOneRead(t *testing.T, nth int, still bool) (refused func() string, restore func()) {
+	t.Helper()
+	real, reads, path := lstatEntry, 0, ""
+	restore = func() { lstatEntry = real }
+	t.Cleanup(restore)
+	lstatEntry = func(name string) (os.FileInfo, error) {
+		if reads++; reads == nth {
+			path = name
+		}
+		if name == path && (still || reads == nth) {
+			return nil, &os.PathError{Op: "lstat", Path: name, Err: syscall.EIO}
+		}
+		return real(name)
+	}
+	return func() string { return path }, restore
+}
+
+// eachRefusedRead runs check once for every read a step makes, on a volume that had
+// files and on one that was empty, from every state a commit can be stopped in.
+func eachRefusedRead(t *testing.T, check func(t *testing.T, request swapRequest, want map[string]string, nth int, still bool) (refused string)) {
+	t.Helper()
+	skipSyncs(t)
+	t.Cleanup(func() { moveBudgetForTests, writeCommitMarkerForTests = -1, true })
+	incoming := map[string]string{"app.db": "restored", "app.db-wal": "restored-wal", "conf/a.txt": "restored-config"}
+	for volume, originals := range map[string]map[string]string{
+		"had files": {"app.db": "original", "conf/a.txt": "original-config", "keep.txt": "original-only"},
+		"was empty": {},
+	} {
+		t.Run(volume, func(t *testing.T) {
+			want := treeOf(t, originals)
+			for commitStop := 0; commitStop <= len(originals)+len(incoming); commitStop++ {
+				for _, still := range []bool{false, true} {
+					for nth, more := 1, true; more; nth++ {
+						request := setupVolume(t, originals, incoming)
+						if _, err := swapPrepare(request); err != nil {
+							t.Fatal(err)
+						}
+						writeCommitMarkerForTests, moveBudgetForTests = false, commitStop
+						if _, err := swapCommit(request); err != nil {
+							t.Fatal(err)
+						}
+						moveBudgetForTests = -1
+						more = check(t, request, want, nth, still) != ""
+					}
+				}
+			}
+		})
+	}
+}
+
+// Whichever read is refused, a rollback that answers `rolled_back` leaves exactly the
+// original entries, and one that answers an error does so when it is repeated.
+func TestARollbackWithARefusedReadIsCompleteOrRepeatable(t *testing.T) {
+	eachRefusedRead(t, func(t *testing.T, request swapRequest, want map[string]string, nth int, still bool) string {
+		refused, readAgain := refuseOneRead(t, nth, still)
+		report, err := swapRollback(request)
+		readAgain()
+		if err != nil {
+			report, err = swapRollback(request)
+		}
+		if err != nil || report.Status != statusRolledBack {
+			t.Fatalf("read of %s refused: rollback = %+v, %v", refused(), report, err)
+		}
+		if got := snapshotTree(t, request.Root); !reflect.DeepEqual(got, want) {
+			t.Fatalf("read of %s refused: volume after the rollback\n got  %v\n want %v", refused(), got, want)
+		}
+		return refused()
+	})
+}
+
+// A state read with a refused read is the real one or an error, never another state.
+func TestAStatusWithARefusedReadIsTheRealOneOrAnError(t *testing.T) {
+	eachRefusedRead(t, func(t *testing.T, request swapRequest, _ map[string]string, nth int, still bool) string {
+		real, err := swapStatus(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused, readAgain := refuseOneRead(t, nth, still)
+		report, err := swapStatus(request)
+		readAgain()
+		if err == nil && report != real {
+			t.Fatalf("read of %s refused: status = %+v, want %+v or an error", refused(), report, real)
+		}
+		return refused()
+	})
+}
+
+// The originals directory is synced before the commit is recorded, whatever a read of it answers.
+func TestACommitSyncsTheOriginalsWithoutReadingForThem(t *testing.T) {
+	request, _ := rollbackFixture(t)
+	_, _, originalDir, _ := paths(request)
+	real, synced := syncDir, false
+	t.Cleanup(func() { syncDir = real })
+	syncDir = func(path string) error {
+		synced = synced || path == originalDir
+		return nil
+	}
+	refuseReads(t, syscall.EIO, originalDir)
+	if report, err := swapCommit(request); err != nil || report.Status != statusSwapped {
+		t.Fatalf("commit = %+v, %v", report, err)
+	}
+	if !synced {
+		t.Fatal("the commit was recorded and the originals directory was not synced")
+	}
+}
+
+// With no journal, an originals directory that cannot be read may hold entries, so
+// `prepare` does not write a new journal over it.
+func TestAPrepareRefusesAnOriginalsDirectoryItCannotRead(t *testing.T) {
+	request, originals := committedMoves(t)
+	_, _, originalDir, planPath := paths(request)
+	journal := readFile(t, planPath)
+	if err := os.Remove(planPath); err != nil {
+		t.Fatal(err)
+	}
+	readAgain := refuseReads(t, syscall.EIO, originalDir)
+	assertRefusedUnchanged(t, request, syscall.EIO, []swapStep{{"prepare", swapPrepare}})
+	readAgain()
+	writeFile(t, planPath, journal)
+	if report, err := swapRollback(request); err != nil || report.Status != statusRolledBack {
+		t.Fatalf("rollback = %+v, %v", report, err)
+	}
+	assertRolledBack(t, request, originals)
+}

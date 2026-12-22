@@ -290,8 +290,8 @@ func proveOriginalsBack(root, originalDir string, originals []string) error {
 }
 
 func syncDirIfExists(path string) error {
-	if !exists(path) {
-		return nil
+	if there, err := lookup(path); err != nil || !there {
+		return err
 	}
 	return syncDir(path)
 }
@@ -359,6 +359,8 @@ func withoutWorkDirs(names []string) []string {
 // lstatEntry is a seam: no test can make a filesystem refuse a read on demand.
 var lstatEntry = os.Lstat
 
+// exists takes a read error as "not there". It is only for a check whose "not there"
+// is a refusal, or a directory created again; every other read uses lookup.
 func exists(path string) bool {
 	_, err := lstatEntry(path)
 	return err == nil
@@ -594,27 +596,44 @@ func computeStatus(request swapRequest, plan swapPlan) (string, error) {
 	_, incomingRoot, originalDir, _ := paths(request)
 	originalsMoved := 0
 	for _, name := range plan.Originals {
-		switch {
-		case exists(filepath.Join(originalDir, name)):
+		aside, err := lookup(filepath.Join(originalDir, name))
+		if err != nil {
+			return "", err
+		}
+		if aside {
 			originalsMoved++
-		case exists(filepath.Join(request.Root, name)):
-			// Not moved yet.
-		default:
+			continue
+		}
+		atRoot, err := lookup(filepath.Join(request.Root, name))
+		if err != nil {
+			return "", err
+		}
+		if !atRoot {
 			return statusInconsistent, nil
 		}
 	}
 	incomingMoved := 0
 	incomingGone := false
 	for _, name := range plan.Incoming {
-		atIncoming := exists(filepath.Join(incomingRoot, name))
-		atRoot := exists(filepath.Join(request.Root, name))
+		atIncoming, err := lookup(filepath.Join(incomingRoot, name))
+		if err != nil {
+			return "", err
+		}
+		atRoot, err := lookup(filepath.Join(request.Root, name))
+		if err != nil {
+			return "", err
+		}
+		restored, err := isRestoredAtRoot(plan, originalDir, name)
+		if err != nil {
+			return "", err
+		}
 		switch {
 		case atIncoming && atRoot && !contains(plan.Originals, name):
 			// The root already holds an entry the plan does not explain.
 			return statusInconsistent, nil
 		case atIncoming:
 			// Not moved yet.
-		case atRoot && isRestoredAtRoot(plan, originalDir, name):
+		case atRoot && restored:
 			incomingMoved++
 		default:
 			incomingGone = true
@@ -663,8 +682,11 @@ func computeStatus(request swapRequest, plan swapPlan) (string, error) {
 // left the incoming copy is the restored one. The commit moves a restored entry up
 // only after every original has moved away, so while an original of that name is not
 // in the originals directory, the entry at the root is that original.
-func isRestoredAtRoot(plan swapPlan, originalDir, name string) bool {
-	return !contains(plan.Originals, name) || exists(filepath.Join(originalDir, name))
+func isRestoredAtRoot(plan swapPlan, originalDir, name string) (bool, error) {
+	if !contains(plan.Originals, name) {
+		return true, nil
+	}
+	return lookup(filepath.Join(originalDir, name))
 }
 
 func contains(names []string, want string) bool {
@@ -758,10 +780,8 @@ func swapCommit(request swapRequest) (swapReport, error) {
 		}
 		moved++
 	}
-	if exists(originalDir) {
-		if err := syncDir(originalDir); err != nil {
-			return swapReport{}, err
-		}
+	if err := syncDir(originalDir); err != nil {
+		return swapReport{}, err
 	}
 	if err := syncDir(request.Root); err != nil {
 		return swapReport{}, err
@@ -897,7 +917,19 @@ func swapRollback(request swapRequest) (swapReport, error) {
 	for _, name := range plan.Incoming {
 		atRoot := filepath.Join(request.Root, name)
 		atIncoming := filepath.Join(incomingRoot, name)
-		if exists(atRoot) && !exists(atIncoming) && isRestoredAtRoot(plan, originalDir, name) {
+		live, err := lookup(atRoot)
+		if err != nil {
+			return swapReport{}, err
+		}
+		waiting, err := lookup(atIncoming)
+		if err != nil {
+			return swapReport{}, err
+		}
+		restored, err := isRestoredAtRoot(plan, originalDir, name)
+		if err != nil {
+			return swapReport{}, err
+		}
+		if live && !waiting && restored {
 			if !consumeMove() {
 				return swapReport{Status: plan.Status}, nil
 			}
@@ -911,7 +943,11 @@ func swapRollback(request swapRequest) (swapReport, error) {
 	}
 	for _, name := range plan.Originals {
 		atOriginal := filepath.Join(originalDir, name)
-		if !exists(atOriginal) {
+		aside, err := lookup(atOriginal)
+		if err != nil {
+			return swapReport{}, err
+		}
+		if !aside {
 			continue
 		}
 		if !consumeMove() {
