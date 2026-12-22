@@ -9,7 +9,8 @@
  * backend against a scratch compose directory, deploys `--stacks` one-service
  * stacks (busybox, sleeping), registers `--nodes` proxy-mode remote nodes that
  * point back at the same instance over its LAN address (so the fleet overview
- * pays a real HTTP fan-out), then times:
+ * pays a real HTTP fan-out), each enrolled with its own installation identity,
+ * then times:
  *
  *   stacks             GET /api/stacks
  *   statuses-miss      GET /api/stacks/statuses after the status cache expired
@@ -51,8 +52,8 @@ import { networkInterfaces, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { randomBytes } from 'node:crypto'
-import { get as httpGet } from 'node:http'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { createServer, get as httpGet } from 'node:http'
 
 const run = promisify(execFile)
 
@@ -403,27 +404,63 @@ async function api(method, path, { cookie, body } = {}) {
 }
 
 /**
+ * Registers `count` proxy-mode remote nodes that all target `targetUrl`, each
+ * bound to a fresh installation identity. The hub refuses a second node that
+ * reports an identity it already holds, and every node here is one instance, so
+ * each registers through its own path on a short-lived endpoint on `host` that
+ * answers `/api/meta` with a new identity, and is then pointed at `targetUrl`.
+ * `call` performs one hub API request and returns the parsed response. Throws
+ * unless the hub reports each node bound to the identity it was given.
+ */
+export async function enrollRemoteNodes({ call, count, host, targetUrl, token }) {
+  const identities = new Map()
+  const server = createServer((req, res) => {
+    const identity = identities.get(req.url)
+    if (!identity) return res.writeHead(404).end()
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ capabilities: [], operatorInstallationId: identity }))
+  })
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject)
+    server.listen(0, host, resolveListen)
+  })
+  try {
+    for (let i = 1; i <= count; i++) {
+      const name = `bench-remote-${i}`
+      const identity = randomUUID()
+      identities.set(`/${name}/api/meta`, identity)
+      const { id } = await call('POST', '/api/nodes', {
+        name, type: 'remote', mode: 'proxy', api_url: `http://${host}:${server.address().port}/${name}`, api_token: token,
+      })
+      await call('PUT', `/api/nodes/${id}`, { api_url: targetUrl })
+      const { bound } = await call('GET', `/api/nodes/${id}/operator-identity`)
+      if (bound !== identity) throw new Error(`${name} was not enrolled with its own installation identity (bound: ${bound})`)
+    }
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+}
+
+/**
  * Creates the admin account and, when `nodes` is above zero, issues a
  * full-admin API token (what a real remote node is given) and registers the
- * remote nodes. Returns the session cookie.
+ * remote nodes. Returns the session cookie. `request` makes the API calls, so
+ * tests can stand in for the backend.
  */
-async function setUp(nodes, remoteHost) {
+export async function setUp(nodes, remoteHost, request = api) {
   const password = randomBytes(18).toString('base64url')
-  const res = await api('POST', '/api/auth/setup', {
+  const res = await request('POST', '/api/auth/setup', {
     body: { username: 'bench', password, confirmPassword: password },
   })
   const cookie = res.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ')
   if (!cookie) throw new Error('Setup returned no session cookie')
   if (nodes === 0) return cookie
-  const token = await (await api('POST', '/api/api-tokens', {
+  const token = await (await request('POST', '/api/api-tokens', {
     cookie, body: { name: 'bench-fleet', scope: 'full-admin', expires_in: 30 },
   })).json()
-  for (let i = 1; i <= nodes; i++) {
-    await api('POST', '/api/nodes', {
-      cookie,
-      body: { name: `bench-remote-${i}`, type: 'remote', mode: 'proxy', api_url: `http://${remoteHost}:${PORT}`, api_token: token.token },
-    })
-  }
+  const call = async (method, path, body) => (await request(method, path, { cookie, body })).json()
+  await enrollRemoteNodes({ call, count: nodes, host: remoteHost, targetUrl: `http://${remoteHost}:${PORT}`, token: token.token })
   return cookie
 }
 
