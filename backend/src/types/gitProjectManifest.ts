@@ -74,6 +74,13 @@ export interface ComposeInputEntry {
    * ordinary and dynamic inputs.
    */
   hostSourcePath?: string | null;
+  /**
+   * True on an optional `env_file` that leads out of the compose file's folder
+   * to a file the repository holds. The project cannot hold it, and Compose
+   * skips it without a word when it is absent, so a rollout that sends the
+   * project to other nodes has to refuse it. Absent on every other input.
+   */
+  optionalFileLeftBehind?: true;
   role: InputRole;
   dependencyKind: InputDependencyKind;
   ownership: InputOwnership;
@@ -232,6 +239,11 @@ export interface DeclaredInput {
    */
   materializedPath: string | null;
   baseDir: 'repo-root' | 'project-root' | 'compose-file-dir' | 'host';
+  /**
+   * Where a host input that leads out of the project's folder, but not out of
+   * the repository, points in the repository. Absent on every other input.
+   */
+  repoPathOutsideProject?: string;
   kind: InputDependencyKind;
   role: InputRole;
   /**

@@ -13,7 +13,7 @@ import {
 } from './DatabaseService';
 import { BlueprintReconciler, type ReconcileDecision } from './BlueprintReconciler';
 import { GitOpsStore } from './gitops/store';
-import { normalizeEnvInputPath, readAppliedDeliveryBundle } from './gitops/blueprintEnvInputs';
+import { bundleProblemReason, isHostOwnedEnvFilePath, normalizeEnvInputPath, readAppliedDeliveryBundle } from './gitops/blueprintEnvInputs';
 import { sanitizeForLog } from '../utils/safeLog';
 import { GitOpsTransitions } from './gitops/transitions';
 import { projectBlueprintRevision } from '../helpers/gitopsResponse';
@@ -749,6 +749,8 @@ async function gitManagedDeliveryPreview(blueprintId: number): Promise<{
     notDelivered: string[];
     /** True when the generation holds more such files than `notDelivered` names. */
     notDeliveredTruncated: boolean;
+    /** Refusals for optional env files outside the compose file's folder, which no other warning names. */
+    leftBehind: string[];
 } | null> {
     const store = GitOpsStore.getInstance();
     const app = store.getLiveBlueprintApplication(blueprintId);
@@ -763,7 +765,8 @@ async function gitManagedDeliveryPreview(blueprintId: number): Promise<{
             const rel = normalizeEnvInputPath(entry.path);
             if (rel && delivered.has(rel)) deliveredEnvWarningIds.add(`req:envfile:${entry.path}`);
         }
-        return { composeContent: bundle.composeContent, deliveredEnvWarningIds, notDelivered: bundle.otherInputs, notDeliveredTruncated: bundle.otherInputsTruncated };
+        const leftBehind = bundle.problems.filter((problem) => isHostOwnedEnvFilePath(problem.path)).map((problem) => bundleProblemReason([problem]));
+        return { composeContent: bundle.composeContent, deliveredEnvWarningIds, notDelivered: bundle.otherInputs, notDeliveredTruncated: bundle.otherInputsTruncated, leftBehind };
     } catch (err) {
         console.warn(
             '[BlueprintPreview] Could not read the accepted generation of Blueprint %d: %s',
@@ -865,6 +868,9 @@ export async function buildBlueprintPreview(
         else warnings.push(item);
     }
     warnings.push(...reqWarnings);
+    for (const message of delivery?.leftBehind ?? []) {
+        warnings.push({ id: `left-behind:${createHashId(message)}`, source: 'requirement', severity: 'warning', message });
+    }
     if (delivery && delivery.notDelivered.length > 0) {
         // Not a block: the rollout delivers environment files only, and each
         // other file the generation holds has to be on the node already.

@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import path from 'path';
 import { encodeGitOpsJson, isPreflightFingerprint } from './json';
 import type { ArtifactQualification } from './types';
 
@@ -414,6 +415,9 @@ export function envInputProblemSentence(kind: 'input_missing' | 'input_too_large
     case 'invalid_path':
       if (file.includes('\0')) {
         return `"${shown}" holds a NUL character, which no file name can hold, so the rollout cannot deliver it. Remove it from the env_file entry, then retry.`;
+      }
+      if (path.posix.normalize(file.replace(/\\/g, '/')).startsWith('../')) {
+        return `"${shown}" is in the repository but outside the compose file's folder, so the rollout cannot deliver it, and Compose would start the service without it because the entry is optional. Move the file into that folder and point the env_file entry at it; or, if every node has its own copy, remove required: false so Compose stops when the copy is missing. Then retry.`;
       }
       if (file.includes('\\')) {
         return `"${shown}" has a backslash, which Compose on Linux reads as part of one file name, so the rollout cannot deliver it. Write the path with forward slashes, then retry.`;

@@ -3652,6 +3652,38 @@ describe('a Blueprint rolls out from a capability built by real discovery', () =
     expect(deployStack).toHaveBeenCalledTimes(1);
   });
 
+  // A compose file in a folder of the repository, naming a file beside that folder.
+  async function seedFileOutsideComposeFolder(entry: string, files: Record<string, string>) {
+    const compose = `${COMPOSE}    env_file:\n      - ${entry}\n`;
+    return seedFromRepo({ 'deploy/compose.yaml': compose, ...files }, { composePath: 'deploy/compose.yaml', applied: { 'compose.yaml': compose } });
+  }
+  const OPTIONAL_SHARED = 'path: ../shared.env\n        required: false';
+
+  it('refuses, on every node and in the preview, an optional env_file the repository holds outside the compose folder', async () => {
+    const fixture = await seedFileOutsideComposeFolder(OPTIONAL_SHARED, { 'shared.env': 'SHARED=1\n' });
+    const { buildBlueprintPreview } = await import('../services/blueprintPreviewProjection');
+    const reason = /"\.\.\/shared\.env" is in the repository but outside the compose file's folder/;
+
+    const { auth, deployStack } = await rollOut(fixture);
+
+    expect(auth).toMatchObject({ ok: false });
+    expect(JSON.stringify(auth)).toContain("outside the compose file's folder");
+    expect(deployStack).not.toHaveBeenCalled();
+    const warnings = (await buildBlueprintPreview(fixture.blueprintId))?.warnings ?? [];
+    expect(warnings.filter((item) => reason.test(item.message))).toHaveLength(1);
+  });
+
+  it.each([
+    ['an optional one the repository does not hold', OPTIONAL_SHARED, {}],
+    ['a required one, which Compose on the node checks', '../shared.env', { 'shared.env': 'SHARED=1\n' }],
+  ])('leaves an env_file outside the compose folder to the node when it is %s', async (_name, entry, files) => {
+    const fixture = await seedFileOutsideComposeFolder(entry, files as Record<string, string>);
+    const { auth, dispatch, deployStack } = await rollOut(fixture);
+    expect(auth).toMatchObject({ ok: true });
+    expect(dispatch?.status).toBe('dispatched');
+    expect(deployStack).toHaveBeenCalledTimes(1);
+  });
+
   it.each(HOST_OWNED)('keeps, re-authorizes and repairs an application acknowledged before delivery whose env_file is %s', async (_name, envFile) => {
     const fixture = await seedFromRepo({ 'compose.yaml': `${COMPOSE}    env_file: ${JSON.stringify(envFile)}\n` });
     const first = await rollOut(fixture);

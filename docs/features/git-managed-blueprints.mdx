@@ -133,6 +133,7 @@ The Blueprint sheet's **Environment files** section shows each node's state and 
 | The node runs a Sencho version that cannot receive environment files, or that cannot decrypt an encrypted one with its own key | Upgrade the node |
 | The node is reached over plain HTTP and a file is not encrypted | Connect the node over HTTPS or a Pilot tunnel that connects over HTTPS, or mark it as on a trusted network |
 | A file the rollout would deliver is a link or a directory (an optional file too, the stack-root `.env` included), or a required `env_file` has the name of a file Sencho writes itself (`compose.yaml`, `.blueprint.json`, `.candidate-complete`) | Replace it with a regular file, renamed if it has one of those names |
+| An optional `env_file` (`required: false`) leads out of the compose file's directory to a file the repository holds, such as `../shared.env` next to `apps/web/compose.yaml`. The rollout cannot deliver it, and Compose would start the service without it and say nothing | Move the file into the compose file's directory and point the entry at it; or, if every node has its own copy, remove `required: false` so Compose stops when the copy is missing |
 | A required `env_file` path has a backslash, which Compose on Linux reads as part of one file name, or a NUL character | Write the path with forward slashes and no NUL |
 | A file is encrypted with a SOPS backend other than age | Encrypt it with age recipients |
 | A file is encrypted and no key opens it on the node that holds the Git source | Add the key in the source's [Repository secrets](/features/git-secrets) |
@@ -144,11 +145,11 @@ Some `env_file` paths are host-owned: the rollout does not deliver them and auth
 - names a variable (`${VAR}` or `$VAR`, with or without a default), even one that points at a file in the repository;
 - starts with `~`, as `~/app.env` and `~app.env` both do;
 - is absolute, such as `/etc/app/app.env`;
-- leads out of the directory that holds the compose file, such as `../shared.env` next to `apps/web/compose.yaml`, even when that file is in the repository.
+- leads out of the directory that holds the compose file, such as `../shared.env` next to `apps/web/compose.yaml`. A required one is left to the node even when that file is in the repository; an optional one is refused when the repository holds the file, as the table above says, and is left to the node when it does not.
 
 A required path with a backslash is refused, unless reading its backslashes as slashes leads it out of the compose file's directory: that path is host-owned. Any other path is read the way Compose cleans it, so `./config/../app.env` names `app.env` and `config/./app.env` names `config/app.env`. An optional `env_file` with one of the names Sencho writes itself, or with a backslash that keeps it in the compose file's directory, is not delivered and not refused.
 
-The Blueprint preview still lists a required host-owned file among the files that must exist on the target nodes.
+The Blueprint preview still lists a required host-owned file among the files that must exist on the target nodes, and warns about an optional one the rollout refuses.
 
 Other files the repository holds, such as configs mounted from the project, are not delivered. The rollout preview lists them per node as "not delivered by the rollout and must exist on the node", up to 200 per node, and says so when there are more.
 

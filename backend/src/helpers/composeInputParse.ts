@@ -607,13 +607,17 @@ function emitInput(
     baseDir: DeclaredInput['baseDir'],
     service: string | null = null,
     required = true,
+    repoPathOutsideProject?: string,
 ): void {
     if (atDeclaredInputCap(refs, fromFile)) return;
     if (rawPath !== null && isDynamicPath(rawPath)) {
         refs.dynamic.push({ sourcePath: rawPath, kind, note: DYNAMIC_PATH_NOTE });
         return;
     }
-    refs.inputs.push({ sourcePath, materializedPath, baseDir, kind, role, fromFile, service, required });
+    refs.inputs.push({
+        sourcePath, materializedPath, baseDir, kind, role, fromFile, service, required,
+        ...(repoPathOutsideProject !== undefined ? { repoPathOutsideProject } : {}),
+    });
 }
 
 /**
@@ -639,7 +643,7 @@ function emitProjectRelative(
     const source = resolveWithinBase(ctx.projectBase, raw);
     const materialized = resolveWithinBase(ctx.runtimeProjectBase, raw);
     if (source === null || materialized === null) {
-        emitInput(refs, raw, raw, null, kind, role, fromFile, 'host', service, required);
+        emitInput(refs, raw, raw, null, kind, role, fromFile, 'host', service, required, source ?? undefined);
         return;
     }
     emitInput(refs, raw, source, materialized, kind, role, fromFile, baseDir, service, required);

@@ -176,7 +176,9 @@ export function deliveredCapabilityEnvPaths(capability: Pick<SecretCapability, '
  * home-relative or absolute path, or one that leaves the project directory.
  * Discovery records exactly these as unmanaged (the same helpers decide it
  * there), so a rollout never delivers or requires one: Compose on the node
- * resolves it, and fails there when a required one is absent.
+ * resolves it, and fails there when a required one is absent. An optional one
+ * the repository holds is the exception: discovery records it
+ * (`optionalFileLeftBehind`) and the bundle refuses it.
  */
 export function isHostOwnedEnvFilePath(raw: string): boolean {
   if (isDynamicPath(raw) || isHostAbsolutePath(raw)) return true;
@@ -310,6 +312,11 @@ export async function readAppliedDeliveryBundle(
   }
   const capability = parseSecretCapabilityFromJson(genRow.secret_capability_json ?? null);
   for (const rel of deliveredCapabilityEnvPaths(capability)) addDeclared(rel, true);
+  // A file outside the compose file's folder is never written on a node. When a
+  // required one is absent there, Compose refuses to start; an optional one it
+  // skips silently, so one the repository holds is refused here instead.
+  const leftBehind = new Set((capability?.inputs ?? []).flatMap((input) => input.optionalFileLeftBehind ?? []));
+  for (const declaredPath of leftBehind) problems.push({ path: declaredPath, kind: 'invalid_path' });
 
   const envInputs: DeliveryEnvInput[] = [];
   let total = 0;

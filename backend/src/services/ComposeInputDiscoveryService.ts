@@ -211,6 +211,22 @@ export class ComposeInputDiscoveryService {
     }
 
     /**
+     * Whether this is an optional env_file outside the compose file's folder
+     * that the repository holds. Only what is at the path is looked at: a link
+     * or an oversized file is still a file the repository means to provide, and
+     * so is one that cannot be looked at: the rollout then says so by name.
+     */
+    private async leavesOptionalEnvFileBehind(cloneDir: string, input: DeclaredInput): Promise<boolean> {
+        if (input.kind !== 'env_file' || input.required || input.repoPathOutsideProject === undefined) return false;
+        try {
+            return !(await fs.promises.lstat(path.join(cloneDir, input.repoPathOutsideProject))).isDirectory();
+        } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            return code !== 'ENOENT' && code !== 'ENOTDIR';
+        }
+    }
+
+    /**
      * Classify one resolved clone-relative path. Returns the refusal on
      * failure; callers record actionable refusals.
      */
@@ -727,6 +743,7 @@ export class ComposeInputDiscoveryService {
                     sourcePath: null,
                     materializedPath: null,
                     ...(input.sourcePath !== null ? { hostSourcePath: input.sourcePath } : {}),
+                    ...(await this.leavesOptionalEnvFileBehind(cloneDir, input) ? { optionalFileLeftBehind: true as const } : {}),
                     role: input.role,
                     dependencyKind: kind,
                     ownership: 'unmanaged',

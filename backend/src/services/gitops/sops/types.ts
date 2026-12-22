@@ -20,6 +20,8 @@ export type SecretCapabilityInput = {
   sourcePath: string | null;
   /** Stack-relative ciphertext path at this generation. Recovery overlay fails closed when this is missing. */
   materializedPath: string | null;
+  /** As declared: an optional env_file outside the compose file's folder that the repository holds. */
+  optionalFileLeftBehind?: string;
 };
 
 /** Redacted capability metadata stored on generations; never contains secret values. */
