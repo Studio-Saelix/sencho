@@ -2820,6 +2820,21 @@ describe('GitSourceService.fetchFromGit (LFS + submodule detection)', () => {
         );
     });
 
+    it.runIf(process.platform !== 'win32')('returns a submodule warning when .gitmodules cannot be looked up', async () => {
+        mockSuccessfulClone();
+        const writeClone = mockGitClone.getMockImplementation()!;
+        mockGitClone.mockImplementation(async (args: { dir: string }) => {
+            await writeClone(args);
+            fs.symlinkSync('.gitmodules', path.join(args.dir, '.gitmodules'));
+        });
+        const result = await svc().fetchFromGit({
+            repoUrl: 'https://github.com/example/repo.git',
+            branch: 'main',
+            composePaths: ['compose.yaml'],
+        });
+        expect(result.warnings).toEqual([expect.stringMatching(/submodules/i)]);
+    });
+
     it('returns no warnings when .gitmodules is absent', async () => {
         mockSuccessfulClone();
         const result = await svc().fetchFromGit({

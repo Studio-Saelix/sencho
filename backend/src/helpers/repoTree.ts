@@ -1,15 +1,15 @@
 /**
  * Path lookup and reads for a cloned repository tree.
  *
- * A path a repository declares is resolved one component at a time against the
- * tree itself, so a committed folder link that stays inside the tree is
- * followed and the lookup stops at the first link that leaves it. Nothing past
+ * A declared path is normalized, then resolved one component at a time against
+ * the tree. A relative link that stays inside the tree is followed; an absolute
+ * link target, or one that steps above the root, stops the lookup. Nothing past
  * that link is looked up, which keeps the answer a function of the cloned
  * revision alone. `.git` is never part of the tree, however a path reaches it.
  *
  * Lookups are synchronous because the Compose parser reads included files
- * through a synchronous callback, and both callers must agree on what a path
- * names.
+ * through a synchronous callback, and every reader of the clone must agree on
+ * what a path names.
  */
 import fs from 'fs';
 import path from 'path';
@@ -17,7 +17,8 @@ import { isPathWithinBase } from '../utils/validation';
 
 /** Same bound the kernel puts on links in one lookup. */
 const MAX_LINKS = 40;
-// Unused by a read-only open; passed so the open never depends on the umask.
+// A read-only open ignores the mode; it is given for static analyzers that
+// expect one on every open.
 const READ_MODE = 0o600;
 
 /** An entry of the tree, with the link-free path that names it. */
@@ -28,9 +29,12 @@ export interface RepoEntry {
 }
 
 /**
- * Why a path names no entry of the tree: `link` is the path's own last
- * component being a link when links were not to be followed there, and
- * `outside` is a path or link that leads out of the tree.
+ * Why a path names no usable entry of the tree. Only `missing` means there is
+ * nothing at the path. `link` is the path's own last component being a link
+ * when links were not to be followed there, `outside` is a path or link that
+ * leads out of the tree, `git-meta` is `.git` or anything below it, and
+ * `unreadable` is every lookup that could not be finished: a link loop, a path
+ * that goes through a file, or an error of the filesystem.
  */
 export type RepoLookup = RepoEntry | { kind: 'missing' | 'link' | 'outside' | 'git-meta' | 'unreadable' };
 
@@ -42,6 +46,11 @@ function readFlags(): number {
     const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
     // The last two are absent on Windows, where they do not apply.
     return O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0);
+}
+
+/** Callers report a neutral reason; the cause is kept here. The OS message names absolute paths, the code does not. */
+function logFailure(action: string, e: unknown): void {
+    console.error(`[RepoTree] Could not ${action} the clone:`, (e as NodeJS.ErrnoException).code ?? 'unknown error');
 }
 
 function isSameFile(a: fs.Stats, b: fs.Stats): boolean {
@@ -92,11 +101,16 @@ export class RepoTree {
             }
             return { kind: 'found', abs: current, stat: fs.lstatSync(current) };
         } catch (e) {
-            return { kind: (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable' };
+            if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing' };
+            logFailure('look up a path of', e);
+            return { kind: 'unreadable' };
         }
     }
 
-    /** List a folder of the tree, or null when the path is not one or changed meanwhile. */
+    /**
+     * List a folder of the tree, or null when the path is not one, or no longer
+     * names the same folder after it is read.
+     */
     async list(relPath: string): Promise<fs.Dirent[] | null> {
         const found = this.lookup(relPath, { followLast: false });
         if (found.kind !== 'found') return null;
@@ -106,12 +120,16 @@ export class RepoTree {
             const entries = await fs.promises.readdir(abs, { withFileTypes: true });
             const now = this.lookup(relPath, { followLast: false });
             return now.kind === 'found' && now.stat.ino === found.stat.ino ? entries : null;
-        } catch {
+        } catch (e) {
+            logFailure('list a folder of', e);
             return null;
         }
     }
 
-    /** Read a file `lookup` found. Throws when the tree changed since. */
+    /**
+     * Read a file `lookup` found. Throws when it cannot be opened or the path
+     * no longer leads to the same file.
+     */
     async read(entry: RepoEntry): Promise<Buffer> {
         const handle = await fs.promises.open(this.contained(entry), readFlags(), READ_MODE);
         try {

@@ -4,6 +4,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { ComposeInputDiscoveryService } from '../services/ComposeInputDiscoveryService';
+import { GitProjectManifestService } from '../services/GitProjectManifestService';
+import { RepoTree } from '../helpers/repoTree';
 import type { ManifestBounds } from '../types/gitProjectManifest';
 
 const BOUNDS: ManifestBounds = {
@@ -418,7 +420,7 @@ configs:
 });
 
 describe('walkAndCopy', () => {
-    it.runIf(process.platform !== 'win32')('keeps the committed file mode', async () => {
+    it.runIf(process.platform !== 'win32')('keeps the checked-out file mode', async () => {
         const clone = makeClone({ 'web/run.sh': '#!/bin/sh\n', 'web/plain.txt': 'x\n' });
         fs.chmodSync(path.join(clone, 'web/run.sh'), 0o755);
         fs.chmodSync(path.join(clone, 'web/plain.txt'), 0o644);
@@ -1169,5 +1171,145 @@ describe('repo-root build context overlap (audit round 2)', () => {
         // compose.yaml + src/main.go: no duplicate-path failure, no double copy.
         expect(result.copiedFiles).toBe(2);
         expect(fs.readFileSync(path.join(dest, 'src/main.go'), 'utf8')).toBe('package main\n');
+    });
+});
+
+// Links are committed relative to their own folder. A link to itself stands
+// for any path whose lookup cannot be finished.
+describe.skipIf(process.platform === 'win32')('inputs that are present but cannot be used', () => {
+    const PLAIN = 'services:\n  web:\n    image: nginx\n';
+    const BUILD = 'services:\n  web:\n    build:\n      context: web\n      dockerfile: Dockerfile\n';
+
+    async function discover(files: Record<string, string>, links: Record<string, string> = {}, contextDir: string | null = null) {
+        const clone = makeClone(files);
+        for (const [rel, target] of Object.entries(links)) {
+            fs.mkdirSync(path.dirname(path.join(clone, rel)), { recursive: true });
+            fs.symlinkSync(target, path.join(clone, rel));
+        }
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        return discovery().discoverFromClone({ cloneDir: clone, composePaths: ['compose.yaml'], contextDir, bounds: BOUNDS });
+    }
+    const publicReasons = (result: Awaited<ReturnType<typeof discover>>) =>
+        GitProjectManifestService.getInstance().toPublicRefusals(result.refusals).map((r) => r.reason);
+
+    it('names the project .env and an env_file called env once their paths are redacted', async () => {
+        const result = await discover(
+            { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    env_file: env\n', 'real.env': 'A=1\n' },
+            { '.env': 'real.env', env: 'real.env' },
+        );
+        expect(publicReasons(result).sort()).toEqual([
+            '[redacted] is a symbolic link (env_file in compose.yaml)',
+            '[redacted] is a symbolic link (project .env)',
+        ]);
+    });
+
+    it('names the include whose project .env is refused', async () => {
+        const result = await discover(
+            { 'compose.yaml': `include:\n  - app/part.yaml\n${PLAIN}`, 'app/part.yaml': 'services: {}\n', 'real.env': 'A=1\n' },
+            { 'app/.env': '../real.env' },
+        );
+        expect(publicReasons(result)).toEqual(['[redacted] is a symbolic link (project .env of an include in compose.yaml)']);
+    });
+
+    it('refuses a project .env that cannot be looked up', async () => {
+        const result = await discover({ 'compose.yaml': PLAIN }, { app: 'app' }, 'app');
+        expect(publicReasons(result)).toEqual(['[redacted] cannot be read (project .env)']);
+    });
+
+    it('treats a project .env link to a file the repository lacks as no project .env', async () => {
+        const result = await discover({ 'compose.yaml': PLAIN }, { '.env': 'absent.env' });
+        expect(result.refusals).toEqual([]);
+        expect(result.inputs.find((i) => i.dependencyKind === 'interpolation-env')?.note).toContain('No project .env');
+    });
+
+    it('refuses an implicit override it cannot use and does not pass on to the next name', async () => {
+        const result = await discover(
+            { 'compose.yaml': PLAIN, 'real.yaml': PLAIN, 'docker-compose.override.yaml': PLAIN },
+            { 'compose.override.yaml': 'real.yaml', 'compose.override.yml': 'real.yaml' },
+        );
+        expect(result.refusals.map((r) => r.reason)).toEqual([expect.stringMatching(/^compose\.override\.ya?ml is a symbolic link$/)]);
+        expect(result.inputs.some((i) => i.dependencyKind === 'implicit-override')).toBe(false);
+    });
+
+    it('refuses the pull when .gitmodules cannot be read', async () => {
+        const result = await discover({ 'compose.yaml': PLAIN }, { '.gitmodules': '.gitmodules' });
+        expect(result.refusals).toEqual([expect.objectContaining({ kind: 'unreadable', reason: '.gitmodules cannot be read', actionable: true })]);
+    });
+
+    it('tells a build context it cannot read from one that is missing', async () => {
+        const compose = 'services:\n  web:\n    build: vendor/app\n';
+        expect((await discover({ 'compose.yaml': compose }, { vendor: 'vendor' })).refusals[0].reason).toBe('Build context vendor/app cannot be read');
+        expect((await discover({ 'compose.yaml': compose })).refusals[0].reason).toBe('Build context vendor/app does not exist in the repository');
+    });
+
+    it.each(['.dockerignore', 'Dockerfile.dockerignore'])('refuses a context whose %s cannot be read', async (name) => {
+        const result = await discover({ 'compose.yaml': BUILD, 'web/Dockerfile': 'FROM scratch\n' }, { [`web/${name}`]: name });
+        expect(result.refusals.map((r) => r.reason)).toEqual([`Docker ignore file web/${name} cannot be read`]);
+        expect(result.buildContexts).toEqual([]);
+    });
+
+    it('applies an ignore file that links to another file of the repository', async () => {
+        const result = await discover(
+            { 'compose.yaml': BUILD, 'web/Dockerfile': 'FROM scratch\n', 'web/a.log': 'a\n', 'shared/ignore': '*.log\n.dockerignore\n' },
+            { 'web/.dockerignore': '../shared/ignore' },
+        );
+        expect(result.refusals).toEqual([]);
+        expect(result.buildContexts[0].files.map((f) => f.path)).toEqual(['Dockerfile']);
+    });
+
+    it('uses the Dockerfile-specific ignore file in place of the root one', async () => {
+        const files = {
+            'compose.yaml': BUILD,
+            'web/Dockerfile': 'FROM scratch\n',
+            'web/a.log': 'a\n',
+            'web/b.txt': 'b\n',
+            'web/Dockerfile.dockerignore': '*.log\n*.dockerignore\n.dockerignore\n',
+        };
+        const plain = await discover({ ...files, 'web/.dockerignore': '*.txt\n' });
+        expect(plain.buildContexts[0].files.map((f) => f.path).sort()).toEqual(['Dockerfile', 'b.txt']);
+        // The root one is not consulted, so what it links to does not matter.
+        const linked = await discover(files, { 'web/.dockerignore': '../../elsewhere' });
+        expect(linked.refusals).toEqual([]);
+        expect(linked.buildContexts[0].files.map((f) => f.path).sort()).toEqual(['Dockerfile', 'b.txt']);
+    });
+
+    it.each(['a folder', 'a file'])('refuses a context when %s in it cannot be read', async (what) => {
+        if (what === 'a folder') {
+            const list = RepoTree.prototype.list;
+            vi.spyOn(RepoTree.prototype, 'list').mockImplementation(function (this: RepoTree, rel) {
+                return rel === 'web/src' ? Promise.resolve(null) : list.call(this, rel);
+            });
+        } else {
+            const read = RepoTree.prototype.read;
+            vi.spyOn(RepoTree.prototype, 'read').mockImplementation(function (this: RepoTree, entry) {
+                return entry.abs.endsWith('index.js') ? Promise.reject(new Error('changed')) : read.call(this, entry);
+            });
+        }
+        const result = await discover({ 'compose.yaml': BUILD, 'web/Dockerfile': 'FROM scratch\n', 'web/src/index.js': '\n' });
+        expect(result.refusals).toEqual([expect.objectContaining({ kind: 'unsafe-context', reason: 'Build context web holds an entry that cannot be read' })]);
+        expect(result.buildContexts).toEqual([]);
+    });
+
+    it('does not load an included file over the read limit', async () => {
+        const readSync = vi.spyOn(RepoTree.prototype, 'readSync');
+        const result = await discover({ 'compose.yaml': `include:\n  - big.yaml\n${PLAIN}`, 'big.yaml': '#'.repeat(10 * 1024 * 1024 + 1) });
+        expect(readSync).not.toHaveBeenCalled();
+        expect(result.refusals.some((r) => r.kind === 'file-too-large')).toBe(true);
+    });
+
+    it('does not copy a path that is itself a link', async () => {
+        const clone = makeClone({ 'real.env': 'A=1\n' });
+        fs.symlinkSync('real.env', path.join(clone, 'app.env'));
+        const dest = makeClone({});
+        await expect(discovery().walkAndCopy(clone, dest, [{ srcRel: 'app.env', destRel: 'app.env' }], [], BOUNDS)).rejects.toThrow(/Not a regular file/);
+        expect(fs.readdirSync(dest)).toEqual([]);
+    });
+
+    it('copies to a filesystem that does not support changing file modes', async () => {
+        const rejected = Object.assign(new Error('not permitted'), { code: 'EPERM' });
+        vi.spyOn(fs.promises, 'chmod').mockRejectedValue(rejected);
+        const dest = makeClone({});
+        await discovery().walkAndCopy(makeClone({ 'app.env': 'A=1\n' }), dest, [{ srcRel: 'app.env', destRel: 'app.env' }], [], BOUNDS);
+        expect(fs.readFileSync(path.join(dest, 'app.env'), 'utf8')).toBe('A=1\n');
     });
 });

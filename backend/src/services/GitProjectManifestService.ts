@@ -504,14 +504,16 @@ export class GitProjectManifestService {
      * Public projection of refusals for every API surface (summary, pull, and
      * abort messages): high-sensitivity refusals lose their source path and
      * the path text is scrubbed (case-insensitively) from the reason so
-     * secret file names never cross the API.
+     * secret file names never cross the API. The declaration is added after
+     * that, or a short path such as `env` would be scrubbed out of it too.
      */
     toPublicRefusals(refusals: RefusalInfo[]): RefusalInfo[] {
         return refusals.map((r) => {
             if (r.sensitivity !== 'high' || r.sourcePath === null) return r;
             const pattern = r.sourcePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const scrubbedReason = r.reason.replace(new RegExp(pattern, 'gi'), '[redacted]');
-            return { ...r, sourcePath: null, reason: scrubbedReason };
+            const { declaredBy, ...rest } = r;
+            return { ...rest, sourcePath: null, reason: declaredBy ? `${scrubbedReason} (${declaredBy})` : scrubbedReason };
         });
     }
 

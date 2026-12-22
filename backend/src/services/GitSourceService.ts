@@ -763,13 +763,11 @@ export function isLfsPointer(content: string): boolean {
  * warn the caller that any paths inside submodule directories will be
  * empty at deploy time.
  */
-async function hasSubmodules(dir: string): Promise<boolean> {
-    try {
-        const found = new RepoTree(dir).lookup('.gitmodules', { followLast: true });
-        return found.kind === 'found' && found.stat.isFile() && found.stat.size > 0;
-    } catch {
-        return false;
-    }
+function hasSubmodules(dir: string): boolean {
+    const found = new RepoTree(dir).lookup('.gitmodules', { followLast: true });
+    // One that is there but cannot be looked up still says the repository has them.
+    if (found.kind !== 'found') return found.kind !== 'missing';
+    return found.stat.isFile() && found.stat.size > 0;
 }
 
 async function readRepoFile(rootDir: string, relPath: string, label: string): Promise<string> {
@@ -1679,7 +1677,7 @@ export class GitSourceService {
             // with --no-recurse-submodules, so any path that lives inside a
             // submodule directory will be empty after apply. Users need to know.
             const warnings: string[] = [];
-            if (await hasSubmodules(fetched.dir)) {
+            if (hasSubmodules(fetched.dir)) {
                 console.warn(`[GitSource] Submodules detected in ${repoHost(repoUrl)}; contents not cloned.`);
                 warnings.push(SUBMODULE_WARNING);
             }
@@ -1980,10 +1978,10 @@ export class GitSourceService {
         const applicationId = GitOpsStore.getInstance().getLiveDirectApplication(stackName)?.id ?? stackName;
         const policy = getEncryptedSourcePolicy(stackName);
         const classified = await classifyInventoryEncryption(cloneDir, inventory.inputs);
-        if (classified.composeRefusals.length > 0) {
+        if (classified.refusals.length > 0) {
             throw new GitSourceError(
                 'GIT_ERROR',
-                classified.composeRefusals.map((r) => r.reason).join('; '),
+                classified.refusals.map((r) => r.reason).join('; '),
             );
         }
         inventory.inputs = classified.inputs;
@@ -5727,10 +5725,10 @@ export class GitSourceService {
             bounds,
         });
         const classified = await classifyInventoryEncryption(candidateAbs, inventory.inputs);
-        if (classified.composeRefusals.length > 0) {
+        if (classified.refusals.length > 0) {
             return {
                 ok: false,
-                reason: classified.composeRefusals.map((r) => r.reason).join('; '),
+                reason: classified.refusals.map((r) => r.reason).join('; '),
             };
         }
         inventory.inputs = classified.inputs;

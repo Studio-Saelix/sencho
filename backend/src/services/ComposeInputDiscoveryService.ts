@@ -19,8 +19,8 @@
 import path from 'path';
 import fs from 'fs';
 import { createHash } from 'crypto';
-import { isHostAbsolutePath, isUrl, parseDeclaredInputs } from '../helpers/composeInputParse';
-import { RepoTree, type RepoLookup } from '../helpers/repoTree';
+import { isHostAbsolutePath, isUrl, parseDeclaredInputs, PROJECT_DECLARATION } from '../helpers/composeInputParse';
+import { RepoTree, type RepoEntry, type RepoLookup } from '../helpers/repoTree';
 import { isPathWithinBase } from '../utils/validation';
 import { COMPOSE_OVERRIDE_FILENAMES } from '../utils/composeFilenames';
 import { isLfsPointer } from './GitSourceService';
@@ -162,42 +162,62 @@ function hostEntryNote(hostAbsolute: boolean, kind: InputDependencyKind, baseDir
     return 'Declared without a resolvable file path';
 }
 
-async function readSubmodulePaths(tree: RepoTree): Promise<string[]> {
-    const gitmodules = tree.lookup('.gitmodules', { followLast: true });
-    if (gitmodules.kind !== 'found') return [];
-    try {
-        const raw = (await tree.read(gitmodules)).toString('utf8');
-        const paths: string[] = [];
-        for (const line of raw.split(/\r?\n/)) {
-            const m = /^\s*path\s*=\s*(.+)$/.exec(line);
-            if (m) paths.push(posixRel(m[1].trim()));
-        }
-        return paths;
-    } catch {
-        return [];
+interface LookupRefusal {
+    kind: string;
+    reason: string;
+}
+
+/** Refusal kind and wording for a lookup that found something it cannot use. */
+function lookupRefusal(kind: Exclude<RepoLookup['kind'], 'found' | 'missing'>, label: string): LookupRefusal {
+    switch (kind) {
+        case 'link':
+            return { kind: 'unsafe-symlink', reason: `${label} is a symbolic link` };
+        case 'outside':
+            return { kind: 'unsafe-symlink', reason: `${label} goes through a symbolic link that leaves the repository` };
+        case 'git-meta':
+            return { kind: 'git-meta', reason: `${label} targets the .git metadata directory` };
+        case 'unreadable':
+            return { kind: 'unreadable', reason: `${label} cannot be read` };
     }
 }
 
-/** Refusal kind and wording for a path that leads out of the repository's own files, or null for any other lookup. */
-function outsideTreeReason(found: RepoLookup, label: string): { kind: string; reason: string } | null {
-    if (found.kind === 'outside') {
-        return { kind: 'unsafe-symlink', reason: `${label} goes through a symbolic link that leaves the repository` };
-    }
-    if (found.kind === 'git-meta') return { kind: 'git-meta', reason: `${label} targets the .git metadata directory` };
-    return null;
-}
-
-/**
- * Compile a Docker ignore file, or null when there is none to read (nothing
- * ignored).
- */
-async function readDockerIgnore(tree: RepoTree, found: RepoLookup): Promise<DockerIgnoreMatcher | null> {
-    if (found.kind !== 'found') return null;
+/** Read a file of the clone, or null when that fails. The OS message embeds the absolute path, so only its code is logged. */
+async function readEntry(tree: RepoTree, entry: RepoEntry): Promise<Buffer | null> {
     try {
-        return compileDockerIgnore((await tree.read(found)).toString('utf8').split(/\r?\n/));
-    } catch {
+        return await tree.read(entry);
+    } catch (e) {
+        const { code, message } = e as NodeJS.ErrnoException;
+        console.error('[ComposeInputDiscovery] Could not read a file of the clone:', code ?? message);
         return null;
     }
+}
+
+/** Text of a file the repository may leave out (null when it does), or why the one it has cannot be used. */
+async function readOptionalText(
+    tree: RepoTree,
+    relPath: string,
+    label: string,
+): Promise<{ text: string | null } | { refused: LookupRefusal }> {
+    const found = tree.lookup(relPath, { followLast: true });
+    if (found.kind === 'missing') return { text: null };
+    if (found.kind !== 'found') return { refused: lookupRefusal(found.kind, label) };
+    const content = await readEntry(tree, found);
+    return content === null ? { refused: lookupRefusal('unreadable', label) } : { text: content.toString('utf8') };
+}
+
+function parseSubmodulePaths(gitmodules: string): string[] {
+    const paths: string[] = [];
+    for (const line of gitmodules.split(/\r?\n/)) {
+        const m = /^\s*path\s*=\s*(.+)$/.exec(line);
+        if (m) paths.push(posixRel(m[1].trim()));
+    }
+    return paths;
+}
+
+/** Where a declaration is written, for a refusal whose path is redacted. */
+function declarationLabel(input: DeclaredInput): string {
+    if (input.kind !== 'interpolation-env') return `${input.kind} in ${input.fromFile}`;
+    return input.fromFile === PROJECT_DECLARATION ? 'project .env' : `project .env of an include in ${input.fromFile}`;
 }
 
 export class ComposeInputDiscoveryService {
@@ -258,13 +278,9 @@ export class ComposeInputDiscoveryService {
         if (found.kind === 'missing') {
             return { ok: false, refusal: this.refusal(relPath, 'missing-file', `File not found in repository: ${relPath}`, true) };
         }
-        if (found.kind === 'link') {
-            return { ok: false, refusal: this.refusal(relPath, 'unsafe-symlink', `${relPath} is a symbolic link`, true) };
-        }
-        const outside = outsideTreeReason(found, relPath);
-        if (outside) return { ok: false, refusal: this.refusal(relPath, outside.kind, outside.reason, true) };
         if (found.kind !== 'found') {
-            return { ok: false, refusal: this.refusal(relPath, 'unreadable', `Cannot stat ${relPath}`, true) };
+            const { kind, reason } = lookupRefusal(found.kind, relPath);
+            return { ok: false, refusal: this.refusal(relPath, kind, reason, true) };
         }
         const { stat } = found;
         if (stat.isDirectory()) {
@@ -276,12 +292,10 @@ export class ComposeInputDiscoveryService {
         if (stat.size > bounds.maxFileBytes) {
             return { ok: false, refusal: this.refusal(relPath, 'file-too-large', `${relPath} is too large (${stat.size} bytes; maximum ${bounds.maxFileBytes})`, true) };
         }
-        let content: Buffer;
-        try {
-            content = await tree.read(found);
-        } catch {
-            // The OS error message embeds the ABSOLUTE path; never included.
-            return { ok: false, refusal: this.refusal(relPath, 'unreadable', `Cannot read ${relPath}`, true) };
+        const content = await readEntry(tree, found);
+        if (content === null) {
+            const { kind, reason } = lookupRefusal('unreadable', relPath);
+            return { ok: false, refusal: this.refusal(relPath, kind, reason, true) };
         }
         if (isLfsPointer(content.toString('utf8', 0, LFS_POINTER_PREFIX_LEN + 64))) {
             return { ok: false, refusal: this.refusal(relPath, 'lfs-pointer', `${relPath} is a Git LFS pointer; LFS content is not fetched`, true) };
@@ -324,17 +338,13 @@ export class ComposeInputDiscoveryService {
             const materializedRoot = materializedResolved === '.' || materializedResolved === '' ? '' : materializedResolved;
 
             const contextDir = tree.lookup(sourceRoot, { followLast: false });
-            if (contextDir.kind === 'link') {
-                refusals.push(this.refusal(sourceRoot, 'unsafe-symlink', `Build context ${sourceRoot} is a symbolic link`, true));
-                continue;
-            }
-            const outside = outsideTreeReason(contextDir, `Build context ${sourceRoot}`);
-            if (outside) {
-                refusals.push(this.refusal(sourceRoot, outside.kind, outside.reason, true));
+            if (contextDir.kind === 'missing') {
+                refusals.push(this.refusal(sourceRoot, 'missing-file', `Build context ${sourceRoot} does not exist in the repository`, true));
                 continue;
             }
             if (contextDir.kind !== 'found') {
-                refusals.push(this.refusal(sourceRoot, 'missing-file', `Build context ${sourceRoot} does not exist in the repository`, true));
+                const { kind, reason } = lookupRefusal(contextDir.kind, `Build context ${sourceRoot}`);
+                refusals.push(this.refusal(sourceRoot, kind, reason, true));
                 continue;
             }
             if (!contextDir.stat.isDirectory()) {
@@ -377,21 +387,25 @@ export class ComposeInputDiscoveryService {
             // Docker's ignore selection: the context-root .dockerignore applies
             // by default; a Dockerfile-specific ignore file named
             // `<DockerfileName>.dockerignore` next to the dockerfile takes
-            // precedence when present.
+            // precedence when present, and the root one is then not consulted.
+            // The one that applies must be readable: a context planned without
+            // it would hold files the author excludes.
             const inContextRoot = (rel: string): string => (sourceRoot ? `${sourceRoot}/${rel}` : rel);
             const ignoreRels = [inContextRoot('.dockerignore')];
-            if (dockerfileRel !== null && !dockerfileOutsideContext) ignoreRels.push(`${dockerfileRel}.dockerignore`);
+            if (dockerfileRel !== null && !dockerfileOutsideContext) ignoreRels.unshift(`${dockerfileRel}.dockerignore`);
             let matcher: DockerIgnoreMatcher | null = null;
             let dockerignoreRel: string | null = null;
             let ignoreRefusal: RefusalInfo | null = null;
             for (const rel of ignoreRels) {
-                const found = tree.lookup(rel, { followLast: true });
-                const outsideIgnore = outsideTreeReason(found, `Docker ignore file ${rel}`);
-                if (outsideIgnore) ignoreRefusal = this.refusal(rel, outsideIgnore.kind, outsideIgnore.reason, true);
-                const candidate = await readDockerIgnore(tree, found);
-                if (candidate !== null) {
-                    matcher = candidate;
+                const ignoreFile = await readOptionalText(tree, rel, `Docker ignore file ${rel}`);
+                if ('refused' in ignoreFile) {
+                    ignoreRefusal = this.refusal(rel, ignoreFile.refused.kind, ignoreFile.refused.reason, true);
+                    break;
+                }
+                if (ignoreFile.text !== null) {
+                    matcher = compileDockerIgnore(ignoreFile.text.split(/\r?\n/));
                     dockerignoreRel = rel;
+                    break;
                 }
             }
             if (ignoreRefusal) {
@@ -471,10 +485,12 @@ export class ComposeInputDiscoveryService {
             let lfsInContext = false;
             let specialInContext: string | null = null;
             const contextFiles: Array<{ path: string; sha256: string; sizeBytes: number }> = [];
+            // A name is only put in a message once the lookup confirms it.
+            const unreadableInContext = `Build context ${sourceRoot || '.'} holds an entry that cannot be read`;
             const walk = async (rel: string): Promise<void> => {
                 const entriesList = await tree.list(inContextRoot(rel));
                 if (entriesList === null) {
-                    specialInContext = `Cannot read ${rel || 'the build context'}`;
+                    specialInContext = unreadableInContext;
                     return;
                 }
                 for (const entry of entriesList) {
@@ -492,34 +508,32 @@ export class ComposeInputDiscoveryService {
                         ignoredCount += 1;
                         continue;
                     }
-                    if (entry.isSymbolicLink()) {
+                    const found = tree.lookup(inContextRoot(childRel), { followLast: false });
+                    if (found.kind === 'link') {
                         specialInContext = `${childRel} is a symbolic link inside the build context`;
                         return;
                     }
-                    if (entry.isDirectory()) {
+                    if (found.kind !== 'found') {
+                        specialInContext = unreadableInContext;
+                        return;
+                    }
+                    const st = found.stat;
+                    if (st.isDirectory()) {
                         await walk(childRel);
                         if (specialInContext) return;
                         continue;
                     }
-                    if (entry.isCharacterDevice() || entry.isBlockDevice() || entry.isSocket() || entry.isFIFO()) {
+                    if (st.isCharacterDevice() || st.isBlockDevice() || st.isSocket() || st.isFIFO()) {
                         specialInContext = `${childRel} is a device, socket or pipe inside the build context`;
                         return;
                     }
-                    const found = tree.lookup(inContextRoot(childRel), { followLast: false });
-                    if (found.kind !== 'found') {
-                        specialInContext = `Cannot read ${childRel}`;
-                        return;
-                    }
-                    const st = found.stat;
                     if (st.size > bounds.maxFileBytes) {
                         specialInContext = `${childRel} is too large for the build context (${st.size} bytes)`;
                         return;
                     }
-                    let content: Buffer;
-                    try {
-                        content = await tree.read(found);
-                    } catch {
-                        specialInContext = `Cannot read ${childRel}`;
+                    const content = await readEntry(tree, found);
+                    if (content === null) {
+                        specialInContext = unreadableInContext;
                         return;
                     }
                     contextBytes += st.size;
@@ -617,7 +631,12 @@ export class ComposeInputDiscoveryService {
         const refusals: RefusalInfo[] = [];
         const dynamic: DynamicInput[] = [];
         const tree = new RepoTree(cloneDir);
-        const submodules = await readSubmodulePaths(tree);
+        // Without the submodule list, a path inside one would pass as missing.
+        const gitmodules = await readOptionalText(tree, '.gitmodules', '.gitmodules');
+        if ('refused' in gitmodules) {
+            refusals.push(this.refusal('.gitmodules', gitmodules.refused.kind, gitmodules.refused.reason, true));
+        }
+        const submodules = 'text' in gitmodules ? parseSubmodulePaths(gitmodules.text ?? '') : [];
 
         // Read the ordered explicit compose files (non-throwing).
         const ordered: Array<{ path: string; content: string }> = [];
@@ -652,6 +671,12 @@ export class ComposeInputDiscoveryService {
                 if (result.ok) {
                     implicitOverridePath = rel;
                     ordered.push({ path: rel, content: result.content.toString('utf8') });
+                    break;
+                }
+                // Compose loads the first override present, so one that cannot
+                // be used is refused rather than passed over.
+                if (result.refusal.kind !== 'missing-file') {
+                    refusals.push(result.refusal);
                     break;
                 }
             }
@@ -818,11 +843,11 @@ export class ComposeInputDiscoveryService {
                 continue;
             }
 
-            // A missing interpolation .env is not a refusal: compose tolerates an
+            // A project .env that is missing is not a refusal: compose tolerates an
             // absent project env (variables resolve from the environment), and the
             // synced stack-root .env covers the common case. Record it unmanaged.
-            const projectEnv = kind === 'interpolation-env' ? tree.lookup(sourcePath, { followLast: true }).kind : null;
-            if (projectEnv === 'missing' || projectEnv === 'unreadable') {
+            // One that is there but cannot be used is classified, and refused, below.
+            if (kind === 'interpolation-env' && tree.lookup(sourcePath, { followLast: true }).kind === 'missing') {
                 inputs.push({
                     sourcePath,
                     materializedPath: null,
@@ -849,15 +874,10 @@ export class ComposeInputDiscoveryService {
                     inputs.push(this.optionalEnvUnmanaged(input, sourcePath, 'Optional env file not present in the repository; compose skips it'));
                     continue;
                 }
-                // The public message redacts a sensitive path, so a link refusal
-                // also names the declaration it comes from.
-                const declaredBy = classified.refusal.kind === 'unsafe-symlink'
-                    ? ` (${kind === 'interpolation-env' ? 'project .env' : `${kind} in ${input.fromFile}`})`
-                    : '';
                 refusals.push({
                     ...classified.refusal,
-                    reason: `${classified.refusal.reason}${declaredBy}`,
                     sensitivity: sensitivityFor(kind, 'medium'),
+                    ...(isSensitiveKind(kind) ? { declaredBy: declarationLabel(input) } : {}),
                 });
                 continue;
             }
@@ -1038,9 +1058,9 @@ export class ComposeInputDiscoveryService {
             if (seen.has(key)) throw new Error(`Duplicate materialized path (case-insensitive): ${destRel}`);
             seen.add(key);
             await fs.promises.mkdir(path.dirname(destAbs), { recursive: true });
-            await fs.promises.writeFile(destAbs, await tree.read(found));
-            // Keep the committed file mode (an executable script stays one).
-            await fs.promises.chmod(destAbs, stat.mode);
+            // Keep the checked-out file mode (an executable script stays one).
+            // Given at creation, since some filesystems reject a later chmod.
+            await fs.promises.writeFile(destAbs, await tree.read(found), { mode: stat.mode & 0o777 });
             copiedFiles += 1;
             copiedBytes += stat.size;
         };

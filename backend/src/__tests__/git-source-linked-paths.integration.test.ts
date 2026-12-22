@@ -5,7 +5,7 @@
  *
  * A generation contains files of the cloned revision. A folder link that stays
  * inside the repository is followed; a path through one that leaves it is
- * refused with the same message whatever the link names.
+ * refused with a message that depends only on the repository.
  */
 import fs from 'fs';
 import os from 'os';
@@ -16,9 +16,9 @@ import { buildBareRepo, commitToBareRepo, serveRepo } from './__helpers__/gitFix
 import { requireGitBinary } from './__helpers__/externalDeps';
 
 const CA_PEM = fs.readFileSync(path.resolve(__dirname, '..', '..', '..', 'e2e', 'fixtures', 'git-ca.pem'), 'utf8');
-const MARKER = 'OUTSIDE_MARKER';
+const OTHER_VALUE = 'OTHER_FOLDER_VALUE';
 
-/** One committed tree: file contents, and link targets with OUTSIDE standing for the folder next to the clone. */
+/** One committed tree: file contents, and link targets with OTHER standing for the folder next to the clone. */
 interface Tree {
     files?: Record<string, string>;
     links?: Record<string, string>;
@@ -28,7 +28,7 @@ const ENV_FILE_COMPOSE = (file: string) => `services:\n  web:\n    image: nginx\
 
 describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source paths through committed links (real git)', () => {
     let tmpDir: string;
-    let outside: string;
+    let otherDir: string;
     let GitSourceService: typeof import('../services/GitSourceService').GitSourceService;
     const closers: Array<() => void> = [];
     const dirs: string[] = [];
@@ -41,19 +41,19 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
             GitSourceService.getInstance() as unknown as { runDockerCompose: () => Promise<{ code: number; stdout: string; stderr: string }> },
             'runDockerCompose',
         ).mockResolvedValue({ code: 0, stdout: '', stderr: '' });
-        outside = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-paths-outside-'));
-        dirs.push(outside);
+        otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-paths-other-'));
+        dirs.push(otherDir);
         const write = (rel: string, content: string) => {
-            fs.mkdirSync(path.dirname(path.join(outside, 'present', rel)), { recursive: true });
-            fs.writeFileSync(path.join(outside, 'present', rel), content);
+            fs.mkdirSync(path.dirname(path.join(otherDir, 'present', rel)), { recursive: true });
+            fs.writeFileSync(path.join(otherDir, 'present', rel), content);
         };
-        write('app.env', `VALUE=${MARKER}\n`);
-        write('.env', `VALUE=${MARKER}\n`);
-        write('sub/app.env', `VALUE=${MARKER}\n`);
-        write('part.yaml', `services:\n  part:\n    image: ${MARKER.toLowerCase()}\n`);
-        write('compose.yaml', `services:\n  web:\n    image: ${MARKER.toLowerCase()}\n`);
-        write('Dockerfile', `FROM scratch\n# ${MARKER}\n`);
-        write('app/Dockerfile', `FROM scratch\n# ${MARKER}\n`);
+        write('app.env', `VALUE=${OTHER_VALUE}\n`);
+        write('.env', `VALUE=${OTHER_VALUE}\n`);
+        write('sub/app.env', `VALUE=${OTHER_VALUE}\n`);
+        write('part.yaml', `services:\n  part:\n    image: ${OTHER_VALUE.toLowerCase()}\n`);
+        write('compose.yaml', `services:\n  web:\n    image: ${OTHER_VALUE.toLowerCase()}\n`);
+        write('Dockerfile', `FROM scratch\n# ${OTHER_VALUE}\n`);
+        write('app/Dockerfile', `FROM scratch\n# ${OTHER_VALUE}\n`);
         write('ignore', '*.txt\n');
     });
 
@@ -66,7 +66,7 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         cleanupTestDb(tmpDir);
     });
 
-    /** Write a tree into a checkout; `target` is the outside folder its links name. */
+    /** Write a tree into a checkout; `target` is the folder its links name. */
     function applyTree(dir: string, tree: Tree, target: string): void {
         for (const [rel, content] of Object.entries(tree.files ?? {})) {
             fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -74,11 +74,11 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         }
         for (const [rel, to] of Object.entries(tree.links ?? {})) {
             fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-            fs.symlinkSync(to.replace('OUTSIDE', target), path.join(dir, rel));
+            fs.symlinkSync(to.replace('OTHER', target), path.join(dir, rel));
         }
     }
 
-    async function serveTree(tree: Tree, target = path.join(outside, 'present')): Promise<{ url: string; bareDir: string }> {
+    async function serveTree(tree: Tree, target = path.join(otherDir, 'present')): Promise<{ url: string; bareDir: string }> {
         const bareDir = buildBareRepo({ srcPrefix: 'linked-paths-src-', barePrefix: 'linked-paths-bare-' });
         dirs.push(path.dirname(bareDir));
         commitToBareRepo(bareDir, (dir) => {
@@ -131,66 +131,68 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         const { url } = await serveTree(tree, target);
         const outcome = await createStack(stackName, url, opts).then(() => null, (e: unknown) => e);
         const stored = Object.values(storedFiles(stackName)).join('\n').toUpperCase();
-        expect(stored).not.toContain(MARKER);
+        expect(stored).not.toContain(OTHER_VALUE);
         expect(outcome).toBeInstanceOf(Error);
         return (outcome as Error).message;
     }
 
-    const refused: Array<{ name: string; tree: Tree; opts?: SourceOptions }> = [
+    const refused: Array<{ name: string; tree: Tree; opts?: SourceOptions; expected?: string }> = [
         {
             name: 'an env_file through a linked folder',
-            tree: { files: { 'compose.yaml': ENV_FILE_COMPOSE('settings/app.env') }, links: { settings: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': ENV_FILE_COMPOSE('settings/app.env') }, links: { settings: 'OTHER' } },
         },
         {
             name: 'an env_file through a link nested below a real folder',
-            tree: { files: { 'compose.yaml': ENV_FILE_COMPOSE('conf/live/sub/app.env'), 'conf/keep': '' }, links: { 'conf/live': 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': ENV_FILE_COMPOSE('conf/live/sub/app.env'), 'conf/keep': '' }, links: { 'conf/live': 'OTHER' } },
         },
         {
             name: 'an env_file through a chain of links',
-            tree: { files: { 'compose.yaml': ENV_FILE_COMPOSE('one/app.env') }, links: { one: 'nested/two', 'nested/two': '../three', three: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': ENV_FILE_COMPOSE('one/app.env') }, links: { one: 'nested/two', 'nested/two': '../three', three: 'OTHER' } },
         },
         {
-            name: 'an env_file through a link that climbs out of the repository',
+            name: 'an env_file through a relative link that points outside the repository',
             tree: { files: { 'compose.yaml': ENV_FILE_COMPOSE('settings/app.env') }, links: { settings: 'RELATIVE' } },
         },
         {
             name: 'an optional env_file through a linked folder',
             tree: {
                 files: { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    env_file:\n      - path: settings/app.env\n        required: false\n' },
-                links: { settings: 'OUTSIDE' },
+                links: { settings: 'OTHER' },
             },
         },
         {
             name: 'a label_file through a linked folder',
-            tree: { files: { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    label_file: settings/app.env\n' }, links: { settings: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    label_file: settings/app.env\n' }, links: { settings: 'OTHER' } },
         },
         {
             name: 'a config file through a linked folder',
-            tree: { files: { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    configs: [c]\nconfigs:\n  c:\n    file: settings/app.env\n' }, links: { settings: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    configs: [c]\nconfigs:\n  c:\n    file: settings/app.env\n' }, links: { settings: 'OTHER' } },
         },
         {
             name: 'a secret file through a linked folder',
-            tree: { files: { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    secrets: [s]\nsecrets:\n  s:\n    file: settings/app.env\n' }, links: { settings: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': 'services:\n  web:\n    image: nginx\n    secrets: [s]\nsecrets:\n  s:\n    file: settings/app.env\n' }, links: { settings: 'OTHER' } },
         },
         {
             name: 'an include through a linked folder',
-            tree: { files: { 'compose.yaml': 'include:\n  - parts/part.yaml\nservices:\n  web:\n    image: nginx\n' }, links: { parts: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': 'include:\n  - parts/part.yaml\nservices:\n  web:\n    image: nginx\n' }, links: { parts: 'OTHER' } },
         },
         {
             name: 'an include that is itself a link',
-            tree: { files: { 'compose.yaml': 'include:\n  - part.yaml\nservices:\n  web:\n    image: nginx\n' }, links: { 'part.yaml': 'OUTSIDE/part.yaml' } },
+            tree: { files: { 'compose.yaml': 'include:\n  - part.yaml\nservices:\n  web:\n    image: nginx\n' }, links: { 'part.yaml': 'OTHER/part.yaml' } },
+            expected: 'part.yaml is a symbolic link',
         },
         {
             name: 'an extends file through a linked folder',
-            tree: { files: { 'compose.yaml': 'services:\n  web:\n    extends:\n      file: parts/part.yaml\n      service: part\n' }, links: { parts: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': 'services:\n  web:\n    extends:\n      file: parts/part.yaml\n      service: part\n' }, links: { parts: 'OTHER' } },
         },
         {
             name: 'a build context through a linked folder',
-            tree: { files: { 'compose.yaml': 'services:\n  web:\n    build: vendor/app\n' }, links: { vendor: 'OUTSIDE' } },
+            tree: { files: { 'compose.yaml': 'services:\n  web:\n    build: vendor/app\n' }, links: { vendor: 'OTHER' } },
         },
         {
             name: 'a build context that is itself a link',
-            tree: { files: { 'compose.yaml': 'services:\n  web:\n    build: vendor\n' }, links: { vendor: 'OUTSIDE/app' } },
+            tree: { files: { 'compose.yaml': 'services:\n  web:\n    build: vendor\n' }, links: { vendor: 'OTHER/app' } },
+            expected: 'Build context vendor is a symbolic link',
         },
         {
             name: 'an additional build context through a linked folder',
@@ -199,70 +201,80 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
                     'compose.yaml': 'services:\n  web:\n    build:\n      context: web\n      additional_contexts:\n        shared: vendor/app\n',
                     'web/Dockerfile': 'FROM scratch\n',
                 },
-                links: { vendor: 'OUTSIDE' },
+                links: { vendor: 'OTHER' },
             },
         },
         {
             name: 'a Dockerfile outside its context through a linked folder',
             tree: {
                 files: { 'compose.yaml': 'services:\n  web:\n    build:\n      context: web\n      dockerfile: ../docker/Dockerfile\n', 'web/index.js': '' },
-                links: { docker: 'OUTSIDE' },
+                links: { docker: 'OTHER' },
             },
         },
         {
             name: 'an ignore file that is a link',
             tree: {
                 files: { 'compose.yaml': 'services:\n  web:\n    build: web\n', 'web/Dockerfile': 'FROM scratch\n', 'web/a.txt': 'a\n' },
-                links: { 'web/.dockerignore': 'OUTSIDE/ignore' },
+                links: { 'web/.dockerignore': 'OTHER/ignore' },
             },
+            expected: 'Docker ignore file web/.dockerignore goes through a symbolic link',
+        },
+        {
+            name: 'a Dockerfile-specific ignore file that is a link',
+            tree: {
+                files: { 'compose.yaml': 'services:\n  web:\n    build:\n      context: web\n      dockerfile: Dockerfile\n', 'web/Dockerfile': 'FROM scratch\n' },
+                links: { 'web/Dockerfile.dockerignore': 'OTHER/ignore' },
+            },
+            expected: 'Docker ignore file web/Dockerfile.dockerignore goes through a symbolic link',
         },
         {
             name: 'a compose file whose own folder is a link',
-            tree: { links: { deploy: 'OUTSIDE' } },
+            tree: { links: { deploy: 'OTHER' } },
             opts: { composePaths: ['deploy/compose.yaml'] },
         },
         {
             name: 'an additional compose file through a linked folder',
-            tree: { links: { deploy: 'OUTSIDE' } },
+            tree: { links: { deploy: 'OTHER' } },
             opts: { composePaths: ['compose.yaml', 'deploy/part.yaml'] },
         },
         {
             name: 'a Project directory that is a link',
-            tree: { links: { project: 'OUTSIDE' } },
+            tree: { links: { project: 'OTHER' } },
             opts: { contextDir: 'project' },
         },
         {
             name: 'a project .env that is a link',
-            tree: { links: { '.env': 'OUTSIDE/.env' } },
+            tree: { links: { '.env': 'OTHER/.env' } },
+            expected: '[redacted] is a symbolic link (project .env)',
         },
         {
             name: 'a synced env file through a linked folder',
-            tree: { links: { settings: 'OUTSIDE' } },
+            tree: { links: { settings: 'OTHER' } },
             opts: { envPath: 'settings/app.env' },
         },
     ];
 
-    it.each(refused)('refuses $name with one message for every target', async ({ tree, opts }) => {
+    it.each(refused)('refuses $name with a stable message', async ({ tree, opts, expected }) => {
         const withTarget = (name: string) => ({
             tree: {
                 ...tree,
                 links: Object.fromEntries(Object.entries(tree.links ?? {}).map(([rel, to]) => [
                     rel,
-                    to === 'RELATIVE' ? `../../${path.basename(outside)}/${name}` : to,
+                    to === 'RELATIVE' ? `../../${path.basename(otherDir)}/${name}` : to,
                 ])),
             },
-            target: path.join(outside, name),
+            target: path.join(otherDir, name),
         });
         const present = withTarget('present');
         const absent = withTarget('absent');
         const message = await refusalFor(present.tree, opts ?? {}, present.target);
-        expect(message).toMatch(/symbolic link|unreadable/);
-        expect(message).not.toContain(outside);
+        expect(message).toContain(expected ?? 'goes through a symbolic link that leaves the repository');
+        expect(message).not.toContain(otherDir);
         expect(await refusalFor(absent.tree, opts ?? {}, absent.target)).toBe(message);
     });
 
     it('names the declaration when the path itself is redacted', async () => {
-        const message = await refusalFor(refused[0].tree, {}, path.join(outside, 'present'));
+        const message = await refusalFor(refused[0].tree, {}, path.join(otherDir, 'present'));
         expect(message).toContain('env_file in compose.yaml');
         expect(message).not.toContain('settings');
     });
@@ -297,20 +309,20 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
         const before = storedFiles('linked-pull');
         commitToBareRepo(bareDir, (dir) => {
             fs.rmSync(path.join(dir, 'settings'), { recursive: true });
-            fs.symlinkSync(path.join(outside, 'present'), path.join(dir, 'settings'));
+            fs.symlinkSync(path.join(otherDir, 'present'), path.join(dir, 'settings'));
         });
         await expect(GitSourceService.getInstance().pull('linked-pull')).rejects.toThrow(/symbolic link/);
         expect(storedFiles('linked-pull')).toEqual(before);
     });
 
-    it.each(['env file', 'build context'])('refuses a folder replaced by a link before the copy (%s)', async (shape) => {
+    it.each(['env file', 'build context'])('rechecks paths at copy time when a folder has changed type (%s)', async (shape) => {
         const { GitProjectManifestService } = await import('../services/GitProjectManifestService');
         const manifest = GitProjectManifestService.getInstance();
         const original = manifest.buildCandidate.bind(manifest);
         const spy = vi.spyOn(manifest, 'buildCandidate').mockImplementation(async (...args) => {
             const settings = path.join(args[2], 'settings');
             fs.rmSync(settings, { recursive: true });
-            fs.symlinkSync(path.join(outside, 'present'), settings);
+            fs.symlinkSync(path.join(otherDir, 'present'), settings);
             return original(...args);
         });
         const stackName = `linked-swap-${shape.replace(' ', '-')}`;
@@ -318,9 +330,9 @@ describe.skipIf(process.platform === 'win32' || !requireGitBinary())('Git source
             const { url } = await serveTree(shape === 'env file'
                 ? { files: { 'compose.yaml': ENV_FILE_COMPOSE('settings/app.env'), 'settings/app.env': 'VALUE=inside\n' } }
                 : { files: { 'compose.yaml': 'services:\n  web:\n    build: settings\n', 'settings/Dockerfile': 'FROM scratch\n' } });
-            await expect(createStack(stackName, url)).rejects.toThrow();
+            await expect(createStack(stackName, url)).rejects.toThrow(/Not a regular file of the repository/);
             expect(spy).toHaveBeenCalled();
-            expect(Object.values(storedFiles(stackName)).join('\n')).not.toContain(MARKER);
+            expect(Object.values(storedFiles(stackName)).join('\n')).not.toContain(OTHER_VALUE);
         } finally {
             spy.mockRestore();
         }

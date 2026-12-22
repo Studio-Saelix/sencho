@@ -25,9 +25,9 @@ describe.skipIf(process.platform === 'win32')('RepoTree', () => {
         clone = path.join(base, 'repo');
         write('repo/real/app.env', 'inside\n');
         write('repo/.git/config');
-        write('next/app.env', 'next door\n');
+        write('next/app.env', 'other\n');
         // Shares the clone's name as a prefix.
-        write('repo-other/app.env', 'next door\n');
+        write('repo-other/app.env', 'other\n');
     });
 
     afterEach(() => {
@@ -56,7 +56,7 @@ describe.skipIf(process.platform === 'win32')('RepoTree', () => {
         ['a relative target', () => '../next'],
         ['a target that shares the tree name as a prefix', () => '../repo-other'],
         ['a target that does not exist', () => '../absent'],
-        ['a target that leaves and comes back', () => '../repo/real'],
+        ['a relative target that steps above the root', () => '../repo/real'],
     ])('stops at a link with %s', (_name, target) => {
         fs.symlinkSync(target(base), path.join(clone, 'out'));
         expect(kindOf('out/app.env')).toBe('outside');
@@ -67,6 +67,9 @@ describe.skipIf(process.platform === 'win32')('RepoTree', () => {
         fs.symlinkSync('.git', path.join(clone, 'meta'));
         expect(kindOf('.git/config')).toBe('git-meta');
         expect(kindOf('meta/config')).toBe('git-meta');
+        fs.symlinkSync('.GIT', path.join(clone, 'meta-upper'));
+        expect(kindOf('.Git/config')).toBe('git-meta');
+        expect(kindOf('meta-upper/config')).toBe('git-meta');
     });
 
     it('tells a missing path from one it cannot resolve', () => {
@@ -85,7 +88,7 @@ describe.skipIf(process.platform === 'win32')('RepoTree', () => {
         expect(await tree.list('out')).toBeNull();
     });
 
-    it('drops a listing when the folder is a link only while it is listed', async () => {
+    it('drops a listing when the folder changes during the read', async () => {
         const tree = new RepoTree(clone);
         const realDir = path.join(clone, 'real');
         const readdir = fs.promises.readdir.bind(fs.promises) as (dir: string, opts: { withFileTypes: true }) => Promise<fs.Dirent[]>;
@@ -97,6 +100,36 @@ describe.skipIf(process.platform === 'win32')('RepoTree', () => {
         expect(await tree.list('real')).toBeNull();
     });
 
+    it('drops a listing when the path names another folder after the read', async () => {
+        const tree = new RepoTree(clone);
+        const realDir = path.join(clone, 'real');
+        const readdir = fs.promises.readdir.bind(fs.promises) as (dir: string, opts: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+        vi.spyOn(fs.promises, 'readdir').mockImplementation((async (dir: string, opts: { withFileTypes: true }) => {
+            const entries = await readdir(dir, opts);
+            fs.renameSync(realDir, path.join(clone, 'moved'));
+            fs.mkdirSync(realDir);
+            return entries;
+        }) as unknown as typeof fs.promises.readdir);
+        expect(await tree.list('real')).toBeNull();
+    });
+
+    it('drops a listing the filesystem cannot finish', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        vi.spyOn(fs.promises, 'readdir').mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' }));
+        expect(await new RepoTree(clone).list('real')).toBeNull();
+        expect(console.error).toHaveBeenCalledWith(expect.stringContaining('list a folder'), 'EACCES');
+    });
+
+    it('refuses a read when another file took the place of the one looked up', async () => {
+        const tree = new RepoTree(clone);
+        const entry = found(tree, 'real/app.env');
+        // Same size, and written before the first is gone, so only the file itself differs.
+        write('repo/real/new.env', 'second\n');
+        fs.renameSync(path.join(clone, 'real/new.env'), path.join(clone, 'real/app.env'));
+        await expect(tree.read(entry)).rejects.toThrow(/changed/);
+        expect(() => tree.readSync(entry)).toThrow(/changed/);
+    });
+
     it('refuses a read when a folder became a link after the lookup', async () => {
         const tree = new RepoTree(clone);
         const entry = found(tree, 'real/app.env');
@@ -106,7 +139,7 @@ describe.skipIf(process.platform === 'win32')('RepoTree', () => {
         expect(() => tree.readSync(entry)).toThrow(/changed/);
     });
 
-    it('refuses a read when the folder is a link only while the file is opened', async () => {
+    it('refuses a read when the folder changes while the file is opened', async () => {
         const tree = new RepoTree(clone);
         const entry = found(tree, 'real/app.env');
         const realDir = path.join(clone, 'real');

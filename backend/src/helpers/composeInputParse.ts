@@ -1122,6 +1122,9 @@ function readAndRecurse(
     );
 }
 
+/** `fromFile` of the project's own .env, which no Compose file declares. */
+export const PROJECT_DECLARATION = '<project>';
+
 export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
@@ -1156,7 +1159,7 @@ export function parseDeclaredInputs(
     // substitution). Always declared; classification decides managed vs absent.
     const interpRoot = opts.projectRoot ?? '';
     const interpPath = interpRoot ? `${interpRoot}/.env` : '.env';
-    emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', '<project>', 'project-root');
+    emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', PROJECT_DECLARATION, 'project-root');
 
     return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors };
 }
