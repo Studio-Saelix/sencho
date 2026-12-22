@@ -145,6 +145,14 @@ describe('Git source compose file shape', () => {
         expect(await fsp.readFile(live, 'utf8')).toBe(WEB);
     });
 
+    it('stops reading compose files that are not UTF-8 after a few megabytes', async () => {
+        const large = Buffer.alloc(5 * 1024 * 1024, 0xff);
+        const names = ['a.yaml', 'b.yaml', 'c.yaml', 'd.yaml'];
+        commit({ 'compose.yaml': `include: [${names.join(', ')}]\n${WEB}`, ...Object.fromEntries(names.map((n) => [n, large])) });
+        const error = await create(`shape-${counter}`).then(() => '', (e: Error) => e.message);
+        expect(error.match(/is not UTF-8 text/g)).toHaveLength(2);
+    });
+
     it('checks a staged pull again when it is applied', async () => {
         commit({ 'compose.yaml': WEB });
         await create('shape-apply');

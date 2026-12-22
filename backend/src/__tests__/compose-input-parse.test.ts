@@ -1353,6 +1353,16 @@ describe('parseDeclaredInputs value shapes', () => {
         expect(reads).toBe(9);
     });
 
+    it('tries a file it cannot read once', () => {
+        let reads = 0;
+        const { parseErrors } = parseDeclaredInputs(
+            [{ path: 'compose.yaml', content: `include: [a.yaml, a.yaml, a.yaml]\n${WEB}` }],
+            { projectRoot: null, read: () => { reads += 1; return null; } },
+        );
+        expect(parseErrors).toHaveLength(1);
+        expect(reads).toBe(1);
+    });
+
     it('bounds how many files one project can read', () => {
         const entries = Array.from({ length: 600 }, (_, i) => `  - { path: s/a.yaml, project_directory: d${i} }\n`).join('');
         expect(errorsOf(`include:\n${entries}${WEB}`, { 's/a.yaml': 'services: {}\n' })[0]).toContain('reads more than 512 compose files');

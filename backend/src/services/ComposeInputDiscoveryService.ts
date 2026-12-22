@@ -49,6 +49,8 @@ const LFS_POINTER_PREFIX_LEN = 48;
 // Include/extends recursion reads stay under this bound (the clone download
 // cap bounds the pack, not the decompressed tree).
 const MAX_REPO_READ_BYTES = 10 * 1024 * 1024;
+/** Compose files that are not UTF-8 stop being read once they add up to this. */
+const MAX_UNDECODED_BYTES = 8 * 1024 * 1024;
 
 export interface DiscoverFromCloneParams {
     /** Root of the cloned tree (immutable resolved revision). */
@@ -592,6 +594,9 @@ export class ComposeInputDiscoveryService {
         projectRoot: string | null,
         refusals: RefusalInfo[],
     ): ParsedDeclaredInputs {
+        // The parser bounds the text it receives; this bounds the reads that
+        // end without text.
+        let undecodedBytes = 0;
         const parsed = parseDeclaredInputs(ordered, {
             projectRoot,
             read: (repoPath) => {
@@ -604,7 +609,10 @@ export class ComposeInputDiscoveryService {
                 try {
                     const st = fs.statSync(abs);
                     if (!st.isFile() || st.size > MAX_REPO_READ_BYTES) return null;
-                    return this.composeText(repoPath, fs.readFileSync(abs), refusals);
+                    if (undecodedBytes > MAX_UNDECODED_BYTES) return null;
+                    const text = this.composeText(repoPath, fs.readFileSync(abs), refusals);
+                    if (text === null) undecodedBytes += st.size;
+                    return text;
                 } catch {
                     return null;
                 }

@@ -1243,6 +1243,7 @@ function readAndRecurse(
     if (visited.has(visitKeyOf(childCtx)) && !stack.has(normalizeRepoPath(resolved.source))) return;
     const nested = opts.read(resolved.source);
     if (nested === null) {
+        visited.add(visitKeyOf(childCtx)); // one failed read and one error per file
         pushParseError(refs, `${errorLabel} ${resolved.source} is unreadable`);
         return;
     }
