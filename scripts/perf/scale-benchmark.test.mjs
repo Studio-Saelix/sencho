@@ -6,8 +6,9 @@
  * These cover the parts that decide pass or fail (statistics, the regression
  * rule and its limits, baseline validation and scale check, the checks that
  * the run measured real work and that miss samples were misses, the debug log
- * parsing, argument parsing, the remote-node address). The benchmark itself needs
- * Docker and a built backend, and runs in the scale-benchmark workflow.
+ * parsing, argument parsing, the remote-node address) and the remote-node
+ * enrollment. The benchmark itself needs Docker and a built backend, and runs
+ * in the scale-benchmark workflow.
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -18,8 +19,8 @@ import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  assertAllMisses, assertMeasuredWork, assertSameScale, compare, failures, formatTable, lanAddress, limitsFrom,
-  parseArgs, parseBaseline, percentile, prepareWorkDir, statusOutcomes, summarize,
+  assertAllMisses, assertMeasuredWork, assertSameScale, compare, enrollRemoteNodes, failures, formatTable, lanAddress, limitsFrom,
+  parseArgs, parseBaseline, percentile, prepareWorkDir, setUp, statusOutcomes, summarize,
 } from './scale-benchmark.mjs'
 
 const LIMITS = { ratio: 1.5, floorMs: 25 }
@@ -232,6 +233,68 @@ describe('lanAddress', () => {
 
   it('fails clearly when there is no usable address', () => {
     assert.throws(() => lanAddress({ lo: [{ family: 'IPv4', internal: true, address: '127.0.0.1' }] }), /No non-loopback IPv4/)
+  })
+})
+
+describe('remote node enrollment', () => {
+  const target = 'http://192.0.2.10:1852'
+
+  /**
+   * The hub's side of enrollment: registration reads the identity from the
+   * node's /api/meta and refuses one another node already holds.
+   * `binds: false` stands for a hub that no longer takes it from there.
+   */
+  function fakeHub({ binds = true, instance = target } = {}) {
+    const nodes = []
+    const call = async (method, path, body) => {
+      if (method === 'POST') {
+        // The instance itself has one identity, whichever node entry asks.
+        const meta = body.api_url === instance
+          ? { capabilities: [], operatorInstallationId: 'the-instance' }
+          : await (await fetch(`${body.api_url}/api/meta`)).json()
+        assert.ok(Array.isArray(meta.capabilities), 'the hub reads meta without a capabilities list as malformed')
+        assert.match(meta.operatorInstallationId, /^[A-Za-z0-9-]{8,128}$/)
+        if (nodes.some((n) => n.identity === meta.operatorInstallationId)) throw new Error('409 NODE_IDENTITY_CONFLICT')
+        nodes.push({ ...body, id: nodes.length + 2, identity: meta.operatorInstallationId, enrolledAt: body.api_url })
+        return { id: nodes.at(-1).id }
+      }
+      const suffix = method === 'PUT' ? '' : '/operator-identity'
+      const node = nodes.find((n) => path === `/api/nodes/${n.id}${suffix}`)
+      if (method === 'PUT') return Object.assign(node, body)
+      return { bound: binds ? node.identity : null }
+    }
+    return { nodes, call }
+  }
+  const enroll = (hub) => enrollRemoteNodes({ call: hub.call, count: 3, host: '127.0.0.1', targetUrl: target, token: 'token' })
+  const assertEndpointClosed = (node) => assert.rejects(fetch(`${node.enrolledAt}/api/meta`), 'the enrollment endpoint still answers')
+
+  it('gives every node its own identity, then points it at the instance', async () => {
+    const hub = fakeHub()
+    await enroll(hub)
+    assert.deepEqual(hub.nodes.map((n) => n.name), ['bench-remote-1', 'bench-remote-2', 'bench-remote-3'])
+    assert.equal(new Set(hub.nodes.map((n) => n.identity)).size, 3)
+    assert.deepEqual(hub.nodes.map((n) => n.api_url), [target, target, target])
+    await assertEndpointClosed(hub.nodes[0])
+  })
+
+  it('fails when a node is not bound to the identity it was given, and closes the endpoint', async () => {
+    const hub = fakeHub({ binds: false })
+    await assert.rejects(enroll(hub), /bench-remote-1 was not enrolled with its own installation identity/)
+    await assertEndpointClosed(hub.nodes[0])
+  })
+
+  it('is how setUp registers the remote nodes', async () => {
+    // setUp listens on the host it is given and targets the instance's port there.
+    const instance = 'http://127.0.0.1:1852'
+    const hub = fakeHub({ instance })
+    const request = async (method, path, { body } = {}) => {
+      if (path === '/api/auth/setup') return { headers: { getSetCookie: () => ['session=abc; Path=/'] } }
+      const reply = path === '/api/api-tokens' ? { token: 'token' } : await hub.call(method, path, body)
+      return { json: async () => reply }
+    }
+    await setUp(3, '127.0.0.1', request)
+    assert.equal(new Set(hub.nodes.map((n) => n.identity)).size, 3)
+    assert.deepEqual(hub.nodes.map((n) => n.api_url), [instance, instance, instance])
   })
 })
 
