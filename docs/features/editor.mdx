@@ -208,6 +208,8 @@ Below the Command Center the left column reserves the rest of its height for the
 
 Both modes connect to the same WebSocket and switch instantly without losing the stream. In Structured mode, an **Expand logs** button next to **Download logs** collapses the Command Center card so the log pane fills the left column; click again (now **Collapse logs**) to bring the Command Center back. This control is mutually exclusive with the container-list **Expand containers** toggle above.
 
+Switching stacks or closing the tab stops that tab's log stream on the node. Other tabs watching the same stack keep streaming.
+
 ## Log viewer
 
 The **View logs** button on a container row opens a dedicated modal that streams output from a single container in real time using Server-Sent Events. Logs auto-scroll to the bottom as new lines arrive. Close the modal to stop the stream.
