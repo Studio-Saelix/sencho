@@ -6463,7 +6463,8 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
     ['another node\'s overlay', overlay('2', 'shop')],
     ['a leaf that is not an operation id', overlay('1', 'shop', 'not-a-uuid')],
     ['a dot segment inside the overlay path', `${DATA_DIR}/git-secrets/1/copy/../shop/${OP}`],
-    ['a folder below an overlay', `${overlay('1', 'shop')}/nested`],
+    ['a folder below another stack\'s overlay', `${overlay('1', 'copy')}/app`],
+    ['a folder below another node\'s overlay', `${overlay('2', 'shop')}/app`],
     ['a lookalike secrets folder', `${DATA_DIR}/git-secrets-old/1/shop/${OP}`],
     ['a folder outside the data folder', `/srv/elsewhere/1/shop/${OP}`],
   ])('still refuses a running container from %s that no longer exists', async (_label, dir) => {

@@ -110,7 +110,10 @@ describe('isStackDecryptOverlayPath', () => {
     ['another stack', () => path.join(secrets, '1', 'copy', OP)],
     ['another node', () => path.join(secrets, '2', 'shop', OP)],
     ['a leaf that is not an operation id', () => path.join(secrets, '1', 'shop', 'not-a-uuid')],
-    ['a folder below an overlay', () => path.join(secrets, '1', 'shop', OP, 'nested')],
+    ['a folder below another stack\'s overlay', () => path.join(secrets, '1', 'copy', OP, 'app')],
+    ['a folder below another node\'s overlay', () => path.join(secrets, '2', 'shop', OP, 'app')],
+    ['a folder below a leaf that is not an operation id', () => path.join(secrets, '1', 'shop', 'not-a-uuid', 'app')],
+    ['a dot segment below an overlay', () => `${secrets}/1/shop/${OP}/app/../../${OP}`],
     ['the stack folder itself', () => path.join(secrets, '1', 'shop')],
     ['a dot segment', () => `${secrets}/1/copy/../shop/${OP}`],
     ['a current-folder segment', () => `${secrets}/1/./shop/${OP}`],
@@ -145,6 +148,27 @@ describe('isStackDecryptOverlayPath', () => {
   it('refuses an overlay leaf that is a file', () => {
     fs.writeFileSync(path.join(secrets, '1', 'shop', OP), 'x');
     expect(isStackDecryptOverlayPath(path.join(secrets, '1', 'shop', OP), 1, 'shop')).toBe(false);
+  });
+
+  // A Git source with a context directory makes that folder, below the
+  // overlay, the working folder Compose records.
+  it('accepts a folder below the stack\'s own overlay, present or removed', () => {
+    const nested = path.join(secrets, '1', 'shop', OP, 'deploy', 'app');
+    expect(isStackDecryptOverlayPath(nested, 1, 'shop')).toBe(true);
+    fs.mkdirSync(nested, { recursive: true });
+    expect(isStackDecryptOverlayPath(nested, 1, 'shop')).toBe(true);
+  });
+
+  it('refuses a folder below an overlay when a part of it is a link or a file', () => {
+    const overlay = path.join(secrets, '1', 'shop', OP);
+    const foreign = path.join(root, 'foreign-below');
+    fs.mkdirSync(path.join(foreign, 'app'), { recursive: true });
+    fs.mkdirSync(overlay);
+    fs.symlinkSync(foreign, path.join(overlay, 'linked'));
+    fs.writeFileSync(path.join(overlay, 'file'), 'x');
+    expect(isStackDecryptOverlayPath(path.join(overlay, 'linked'), 1, 'shop')).toBe(false);
+    expect(isStackDecryptOverlayPath(path.join(overlay, 'linked', 'app'), 1, 'shop')).toBe(false);
+    expect(isStackDecryptOverlayPath(path.join(overlay, 'file'), 1, 'shop')).toBe(false);
   });
 
   it.each([

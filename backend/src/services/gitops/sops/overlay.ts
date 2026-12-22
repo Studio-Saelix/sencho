@@ -303,21 +303,22 @@ export class GitOpsDecryptOverlay {
 }
 
 /**
- * Whether `candidate` names a decrypt overlay of this node's stack:
- * `<git-secrets>/<nodeId>/<stackName>/<operation uuid>`, with nothing else.
+ * Whether `candidate` names a decrypt overlay of this node's stack, or a folder
+ * inside one: `<git-secrets>/<nodeId>/<stackName>/<operation uuid>[/...]`.
  *
  * A Git deploy with encrypted inputs runs Compose inside the overlay, so its
- * containers record the overlay as their Compose working folder, and the
- * overlay is destroyed once the deploy ends. The project-claim guard reads that
+ * containers record the overlay as their Compose working folder, or the context
+ * directory below it when the Git source has one (`--project-directory`), and
+ * the overlay is destroyed once the deploy ends. The project-claim guard reads that
  * recorded folder on the next deploy or delete, so it has to tell the stack's
  * own earlier overlay apart from a folder that belongs to someone else.
  *
  * The match is strict: an absolute, already normalised path (no dot segments,
  * repeated or trailing separators), directly under the git-secrets base in
  * its configured or its resolved form (Compose records the resolved working
- * folder), with exactly this node id, this stack name and a uuid leaf. Any
- * part of it below the base that still exists must be a real directory rather
- * than a link; a part that cannot be inspected fails closed.
+ * folder), with exactly this node id, this stack name and an operation uuid.
+ * Every part of it below the base that still exists must be a real directory
+ * rather than a link; a part that cannot be inspected fails closed.
  */
 export function isStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): boolean {
   if (!Number.isInteger(nodeId) || nodeId <= 0 || !isValidStackName(stackName)) return false;
@@ -337,16 +338,16 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
   }
   const nodeSegment = String(nodeId);
   const base = bases.find((root) => {
-    const segments = path.relative(root, candidate).split(path.sep);
-    return segments.length === 3
-      && segments[0] === nodeSegment
-      && segments[1] === stackName
-      && OVERLAY_OPERATION_ID_RE.test(segments[2]);
+    const [node, stack, operation] = path.relative(root, candidate).split(path.sep);
+    return node === nodeSegment
+      && stack === stackName
+      && operation !== undefined
+      && OVERLAY_OPERATION_ID_RE.test(operation);
   });
   if (base === undefined) return false;
-  const nodeDir = path.join(base, nodeSegment);
-  const stackDir = path.join(nodeDir, stackName);
-  for (const part of [nodeDir, stackDir, candidate]) {
+  let part = base;
+  for (const segment of path.relative(base, candidate).split(path.sep)) {
+    part = path.join(part, segment);
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(part);

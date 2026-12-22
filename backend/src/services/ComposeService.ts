@@ -866,13 +866,13 @@ export class ComposeService {
   }
 
   /**
-   * The same refusal for a recovery up. It runs a captured invocation, so the
-   * project it acts on is the one its own render names (read through the
-   * decrypt overlay when there is one, so an encrypted name counts), not the one
-   * the live files name. When that render cannot be read, the live files decide,
-   * as they do for a deploy.
+   * The same refusal for an up that does not run the live files: a recovery up
+   * runs a captured invocation, and a deploy from a decrypt overlay reads
+   * decrypted values. The project such an up acts on is the one its own render
+   * names, so an encrypted name counts. When that render cannot be read, the
+   * live files decide, as they do for any other deploy.
    */
-  private async assertRecoveryUpProjectClaimSafe(stackName: string, render: SharedRender): Promise<void> {
+  private async assertRenderedUpProjectClaimSafe(stackName: string, render: SharedRender): Promise<void> {
     const project = await this.renderedProjectName(stackName, render);
     if (project) {
       await this.assertProjectClaimForUp(stackName, project);
@@ -2631,8 +2631,10 @@ export class ComposeService {
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'project-up' }, render);
     // An `up` matches containers by project label, so a project another folder
     // also claims would have its container replaced by this one. Refuse before
-    // any network, image, or container is touched.
-    await this.assertUpProjectClaimSafe(stackName);
+    // any network, image, or container is touched. The live files of an overlay
+    // deploy hold ciphertext, so there the project comes from the render.
+    if (ctx?.overlayDir) await this.assertRenderedUpProjectClaimSafe(stackName, render);
+    else await this.assertUpProjectClaimSafe(stackName);
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -3239,7 +3241,7 @@ export class ComposeService {
       // folder also claims would lose its containers here. Refuse before the up
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
-      await this.assertRecoveryUpProjectClaimSafe(stackName, render);
+      await this.assertRenderedUpProjectClaimSafe(stackName, render);
       // Every check above can refuse; the caller's step for a restore that is
       // going ahead runs only once none did.
       beforeUp?.();

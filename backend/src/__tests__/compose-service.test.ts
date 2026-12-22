@@ -1336,6 +1336,31 @@ describe('ComposeService - same-named Compose project', () => {
     }
   });
 
+  // The live files of an overlay deploy hold ciphertext, so a project name
+  // that is encrypted is readable only from the render of the overlay.
+  it('refuses an overlay deploy before Compose runs, checking the project its render names', async () => {
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+      { rendered: JSON.stringify({ name: 'victim', services: {} }), stderr: '', code: 0, timedOut: false } as Awaited<ReturnType<ComposeService['renderConfig']>>,
+    );
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      reason: 'the Compose project has a container running from another folder (/opt/stacks/victim)',
+    });
+    const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
+    try {
+      await expect(svc.deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir }))
+        .rejects.toMatchObject({ name: 'ComposeProjectClaimError', code: 'project_claim_conflict' });
+
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'victim');
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockRemoveContainers).not.toHaveBeenCalled();
+    } finally {
+      render.mockRestore();
+    }
+  });
+
   it('runs the caller\'s step once a recovery up passes its guards, before Compose is spawned', async () => {
     const svc = ComposeService.getInstance(1);
     const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
@@ -1693,8 +1718,10 @@ describe('ComposeService - deployStack', () => {
     // The refusal came before anything was cleaned up, removed, or started.
     expect(mockGetLegacyOrphanContainersByStack).not.toHaveBeenCalled();
     expect(mockRemoveContainers).not.toHaveBeenCalled();
-    // One render, no compose up: the containers were never replaced.
-    expect(spawnCount()).toBe(1);
+    // The claim check's render and the Pilot guard's, and no compose up: the
+    // containers were never replaced. (The suite stubs the secret-volume check,
+    // which otherwise makes the first of the two before either.)
+    expect(spawnCount()).toBe(2);
     expect(
       mockSpawn.mock.calls.some((call) => Array.isArray(call[1]) && (call[1] as string[]).includes('up')),
       'compose up must never run for a refused deploy',
@@ -2503,6 +2530,9 @@ describe('ComposeService - deployStack', () => {
     mockSpawn.mockReturnValue(proc);
     mockGetGlobalSettings.mockReturnValue({});
     mockGetLegacyOrphanContainersByStack.mockResolvedValue([]);
+    // An overlay deploy renders for its claim check; the one process here is the up's.
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig')
+      .mockResolvedValue({ rendered: null, stderr: '', code: 1, timedOut: false });
     const ws = createMockWs();
 
     const result = ComposeService.getInstance(1)
@@ -2514,6 +2544,7 @@ describe('ComposeService - deployStack', () => {
     proc.emit('close', 1);
 
     const error = await result;
+    render.mockRestore();
     const streamed = ws.send.mock.calls.map((call) => String(call[0])).join('');
     return { error, streamed };
   }
@@ -2565,6 +2596,8 @@ describe('ComposeService - deployStack', () => {
       declaredExternalCount: 0,
       renderError: WITHHELD_DECRYPTED_RENDER_OUTPUT,
     });
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig')
+      .mockResolvedValue({ rendered: null, stderr: '', code: 1, timedOut: false });
 
     const error = await ComposeService.getInstance(1)
       .deployStack('my-stack', undefined, false, {
@@ -2572,6 +2605,7 @@ describe('ComposeService - deployStack', () => {
         overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1'),
       })
       .then(() => null, (e: Error) => e);
+    render.mockRestore();
 
     expect(error?.message).toBe(WITHHELD_DECRYPTED_RENDER_OUTPUT);
     expect(error?.message).not.toContain('audit-decrypted-value-marker');
