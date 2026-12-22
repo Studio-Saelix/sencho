@@ -54,6 +54,12 @@ export function numberRepeats(names: readonly string[]): string[] {
   });
 }
 
+/** Each row's name, numbered where two rows would otherwise share it. */
+export function distinctNames<T>(rows: readonly T[], nameOf: (row: T) => string): Map<T, string> {
+  const names = numberRepeats(rows.map(nameOf));
+  return new Map(rows.map((row, i) => [row, names[i]]));
+}
+
 /** The CVE with the package and image pattern it is scoped to; together they are unique. */
 export function suppressionScopeName(
   cveId: string,

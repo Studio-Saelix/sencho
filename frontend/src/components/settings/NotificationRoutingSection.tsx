@@ -560,7 +560,7 @@ export function NotificationRoutingSection() {
                                             return (
                                                 <Badge key={id} variant="secondary" className="text-xs gap-1 pr-1">
                                                     {lbl?.name ?? `Label ${id}`}
-                                                    <ChipRemoveButton label="Remove label filter" onClick={() => removeLabel(id)} />
+                                                    <ChipRemoveButton label={`Remove label filter ${lbl?.name ?? id}`} onClick={() => removeLabel(id)} />
                                                 </Badge>
                                             );
                                         })}
@@ -583,7 +583,7 @@ export function NotificationRoutingSection() {
                                         {formCategories.map(c => (
                                             <Badge key={c} variant="secondary" className="text-xs gap-1 pr-1">
                                                 {CATEGORY_LABELS[c]}
-                                                <ChipRemoveButton label="Remove category filter" onClick={() => removeCategory(c)} />
+                                                <ChipRemoveButton label={`Remove category filter ${CATEGORY_LABELS[c]}`} onClick={() => removeCategory(c)} />
                                             </Badge>
                                         ))}
                                     </div>
@@ -606,7 +606,7 @@ export function NotificationRoutingSection() {
                                         {formLevels.map((l) => (
                                             <Badge key={l} variant="outline" className="text-xs gap-1 pr-1">
                                                 {LEVEL_LABELS[l]}
-                                                <ChipRemoveButton label="Remove level filter" onClick={() => removeLevel(l)} />
+                                                <ChipRemoveButton label={`Remove level filter ${LEVEL_LABELS[l]}`} onClick={() => removeLevel(l)} />
                                             </Badge>
                                         ))}
                                     </div>

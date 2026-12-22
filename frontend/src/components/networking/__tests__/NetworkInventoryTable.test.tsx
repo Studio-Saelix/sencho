@@ -58,10 +58,10 @@ describe('NetworkInventoryTable', () => {
       />,
     );
     const actionButtons = screen.getAllByRole('button').filter((b) =>
-      ['Open app', 'Inspect a-net', 'Show a-net in topology', 'Delete a-net'].includes(b.getAttribute('aria-label') ?? ''),
+      ['Open app for a-net', 'Inspect a-net', 'Show a-net in topology', 'Delete a-net'].includes(b.getAttribute('aria-label') ?? ''),
     );
     expect(actionButtons.map((b) => b.getAttribute('aria-label'))).toEqual([
-      'Open app', 'Inspect a-net', 'Show a-net in topology', 'Delete a-net',
+      'Open app for a-net', 'Inspect a-net', 'Show a-net in topology', 'Delete a-net',
     ]);
   });
 

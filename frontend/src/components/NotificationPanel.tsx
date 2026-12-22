@@ -30,6 +30,7 @@ import { CATEGORY_LABELS } from '@/lib/notificationCategories';
 import { countVisibleUnread, filterPanelVisible } from '@/lib/notificationVisibility';
 import type { NotificationCategory, NotificationItem } from './dashboard/types';
 import type { Node } from '@/context/NodeContext';
+import { cardActionLabel, distinctNames, truncateForLabel } from '@/lib/a11yLabels';
 
 const NODE_FILTER_ALL = 'all' as const;
 const CATEGORY_FILTER_ALL = 'all' as const;
@@ -180,6 +181,10 @@ export function NotificationPanel({
         [notifications, filter, effectiveNodeFilter, categoryFilter],
     );
     const groups = useMemo(() => groupByDay(filtered), [filtered]);
+    const rowNames = useMemo(
+        () => distinctNames(filtered, (n) => truncateForLabel(n.message)),
+        [filtered],
+    );
 
     const filterOptions = useMemo(
         () => [
@@ -375,6 +380,7 @@ export function NotificationPanel({
                                     <NotificationRow
                                         key={`${notif.nodeId ?? 'local'}:${notif.level}:${notif.id}`}
                                         notif={notif}
+                                        name={rowNames.get(notif) ?? notif.message}
                                         showNodeName={
                                             notif.nodeId !== undefined && remoteNodeIds.has(notif.nodeId)
                                         }
@@ -396,6 +402,8 @@ export function NotificationPanel({
 
 interface NotificationRowProps {
     notif: NotificationItem;
+    /** Names the row's buttons apart from the next row's. */
+    name: string;
     showNodeName: boolean;
     onDelete: (notif: NotificationItem) => void;
     onMarkRead: (notif: NotificationItem) => void;
@@ -404,7 +412,7 @@ interface NotificationRowProps {
     canMute?: boolean;
 }
 
-function NotificationRow({ notif, showNodeName, onDelete, onMarkRead, onNavigate, onNavigateChangelog, canMute }: NotificationRowProps) {
+function NotificationRow({ notif, name, showNodeName, onDelete, onMarkRead, onNavigate, onNavigateChangelog, canMute }: NotificationRowProps) {
     const config = LEVEL_CONFIG[notif.level];
     const Icon = config.icon;
     const isUnread = !notif.is_read;
@@ -502,7 +510,7 @@ function NotificationRow({ notif, showNodeName, onDelete, onMarkRead, onNavigate
                 <div className={surfaceClasses}>{content}</div>
             )}
             <div className="absolute right-2 top-2 z-20 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 max-md:opacity-100">
-                {canMute ? <NotificationMuteMenu notif={notif} /> : null}
+                {canMute ? <NotificationMuteMenu notif={notif} name={name} /> : null}
                 {isUnread ? (
                     <Button
                         variant="ghost"
@@ -510,7 +518,7 @@ function NotificationRow({ notif, showNodeName, onDelete, onMarkRead, onNavigate
                         className="h-6 w-6"
                         onClick={() => onMarkRead(notif)}
                         title="Mark read"
-                        aria-label="Mark read"
+                        aria-label={cardActionLabel('Mark read', name)}
                     >
                         <Check className="h-3 w-3" strokeWidth={1.5} />
                     </Button>
@@ -521,7 +529,7 @@ function NotificationRow({ notif, showNodeName, onDelete, onMarkRead, onNavigate
                     className="h-6 w-6"
                     onClick={() => onDelete(notif)}
                     title="Dismiss"
-                    aria-label="Dismiss"
+                    aria-label={cardActionLabel('Dismiss', name)}
                 >
                     <X className="h-3 w-3" strokeWidth={1.5} />
                 </Button>

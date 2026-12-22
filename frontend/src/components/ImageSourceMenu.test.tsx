@@ -25,7 +25,7 @@ function inspectRes(labels: Record<string, string> | null, ok = true) {
   } as unknown as Response;
 }
 
-const trigger = () => screen.getByRole('button', { name: 'Image source links' });
+const trigger = () => screen.getByRole('button', { name: 'Image source links: web' });
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -41,12 +41,12 @@ describe('ImageSourceMenu', () => {
   });
 
   it('renders nothing when the image ref is absent', () => {
-    const { container } = render(<ImageSourceMenu imageRef={null} />);
+    const { container } = render(<ImageSourceMenu subject="web" imageRef={null} />);
     expect(container).toBeEmptyDOMElement();
   });
 
   it('shows the deterministic registry link with safe external-link attributes', async () => {
-    render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1.2" />);
+    render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1.2" />);
     await userEvent.click(trigger());
     const link = await screen.findByRole('menuitem', { name: /Open on GitHub Container Registry/ });
     expect(link).toHaveAttribute('href', 'https://github.com/owner');
@@ -55,14 +55,14 @@ describe('ImageSourceMenu', () => {
   });
 
   it('does not fetch labels when no imageId is provided', async () => {
-    render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1.2" />);
+    render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1.2" />);
     await userEvent.click(trigger());
     await screen.findByRole('menuitem', { name: /Open on/ });
     expect(apiFetch).not.toHaveBeenCalled();
   });
 
   it('fetches OCI labels once on first open and not again on reopen', async () => {
-    render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1.2" imageId="sha256:abc" />);
+    render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1.2" imageId="sha256:abc" />);
     await userEvent.click(trigger());
     expect(await screen.findByRole('menuitem', { name: 'Source repository' })).toHaveAttribute(
       'href', 'https://github.com/owner/repo',
@@ -81,7 +81,7 @@ describe('ImageSourceMenu', () => {
     vi.mocked(apiFetch).mockResolvedValueOnce(inspectRes({
       'org.opencontainers.image.source': 'https://github.com/owner/old',
     }));
-    const { rerender } = render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1" imageId="sha256:aaa" />);
+    const { rerender } = render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1" imageId="sha256:aaa" />);
     await userEvent.click(trigger());
     expect(await screen.findByRole('menuitem', { name: 'Source repository' })).toHaveAttribute(
       'href', 'https://github.com/owner/old',
@@ -91,7 +91,7 @@ describe('ImageSourceMenu', () => {
     vi.mocked(apiFetch).mockResolvedValueOnce(inspectRes({
       'org.opencontainers.image.source': 'https://github.com/owner/new',
     }));
-    rerender(<ImageSourceMenu imageRef="ghcr.io/owner/app:2" imageId="sha256:bbb" />);
+    rerender(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:2" imageId="sha256:bbb" />);
     await userEvent.click(trigger());
     expect(await screen.findByRole('menuitem', { name: 'Source repository' })).toHaveAttribute(
       'href', 'https://github.com/owner/new',
@@ -104,12 +104,12 @@ describe('ImageSourceMenu', () => {
     let resolveOld!: (v: Response) => void;
     vi.mocked(apiFetch).mockReturnValueOnce(new Promise<Response>((res) => { resolveOld = res; }));
 
-    const { rerender } = render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1" imageId="sha256:aaa" />);
+    const { rerender } = render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1" imageId="sha256:aaa" />);
     await userEvent.click(trigger());
     await screen.findByRole('menuitem', { name: /Loading source/ });
 
     // The image id changes while the old inspect is still pending (e.g. node switch).
-    rerender(<ImageSourceMenu imageRef="ghcr.io/owner/app:2" imageId="sha256:bbb" />);
+    rerender(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:2" imageId="sha256:bbb" />);
 
     // The stale response now resolves; the request-token guard must discard it.
     // Drain the full response chain (.then -> res.json() -> .then) inside act so a
@@ -124,7 +124,7 @@ describe('ImageSourceMenu', () => {
 
   it('surfaces a toast when the copy fails', async () => {
     vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error('no clipboard'));
-    render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1.2" />);
+    render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1.2" />);
     await userEvent.click(trigger());
     await userEvent.click(await screen.findByRole('menuitem', { name: /Copy image reference/ }));
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Copy failed.'));
@@ -132,7 +132,7 @@ describe('ImageSourceMenu', () => {
 
   it('still renders deterministic links when the inspect fetch fails', async () => {
     vi.mocked(apiFetch).mockRejectedValue(new Error('boom'));
-    render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1.2" imageId="sha256:abc" />);
+    render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1.2" imageId="sha256:abc" />);
     await userEvent.click(trigger());
     await screen.findByRole('menuitem', { name: /Open on GitHub Container Registry/ });
     await waitFor(() => expect(apiFetch).toHaveBeenCalled());
@@ -140,14 +140,14 @@ describe('ImageSourceMenu', () => {
   });
 
   it('copies the image reference on the copy action', async () => {
-    render(<ImageSourceMenu imageRef="ghcr.io/owner/app:1.2" />);
+    render(<ImageSourceMenu subject="web" imageRef="ghcr.io/owner/app:1.2" />);
     await userEvent.click(trigger());
     await userEvent.click(await screen.findByRole('menuitem', { name: /Copy image reference/ }));
     expect(copyToClipboard).toHaveBeenCalledWith('ghcr.io/owner/app:1.2');
   });
 
   it('shows the host with no Open link for an unknown private registry', async () => {
-    render(<ImageSourceMenu imageRef="registry.example.com:5000/team/app:1.2" />);
+    render(<ImageSourceMenu subject="web" imageRef="registry.example.com:5000/team/app:1.2" />);
     await userEvent.click(trigger());
     await screen.findByText(/Registry · registry.example.com:5000/);
     expect(screen.queryByRole('menuitem', { name: /Open on/ })).toBeNull();

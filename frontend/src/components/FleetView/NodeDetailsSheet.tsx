@@ -375,7 +375,7 @@ export function NodeDetailsSheet({
                     <div>
                         <span className="text-xs text-muted-foreground">Labels</span>
                         <div className="mt-1">
-                            <NodeLabelPicker nodeId={node.id} canEdit={canManageNode} />
+                            <NodeLabelPicker nodeId={node.id} nodeName={node.name} canEdit={canManageNode} />
                         </div>
                     </div>
                     <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">

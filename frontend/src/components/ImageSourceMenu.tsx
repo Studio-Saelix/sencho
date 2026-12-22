@@ -24,7 +24,7 @@ interface ImageSourceMenuProps {
   /** Sizing classes for the trigger button so each surface matches its row. */
   className?: string;
   /** The card or row the menu belongs to, so repeated triggers have their own names. */
-  subject?: string;
+  subject: string;
 }
 
 type LabelState = 'idle' | 'loading' | 'loaded' | 'error';

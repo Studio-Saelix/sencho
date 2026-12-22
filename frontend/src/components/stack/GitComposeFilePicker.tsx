@@ -112,11 +112,11 @@ export function GitComposeFilePicker({
               {isMobile ? (
                 <div className="flex flex-col -my-1">
                   <button type="button" disabled={disabled || index === 0} onClick={() => move(index, index - 1)}
-                    className={hitTarget('grow', 'text-stat-subtitle hover:text-foreground disabled:opacity-30')} aria-label="Move up">
+                    className={hitTarget('grow', 'text-stat-subtitle hover:text-foreground disabled:opacity-30')} aria-label={`Move ${p} up`}>
                     <ArrowUp className="w-3.5 h-3.5" />
                   </button>
                   <button type="button" disabled={disabled || index === composePaths.length - 1} onClick={() => move(index, index + 1)}
-                    className={hitTarget('grow', 'text-stat-subtitle hover:text-foreground disabled:opacity-30')} aria-label="Move down">
+                    className={hitTarget('grow', 'text-stat-subtitle hover:text-foreground disabled:opacity-30')} aria-label={`Move ${p} down`}>
                     <ArrowDown className="w-3.5 h-3.5" />
                   </button>
                 </div>

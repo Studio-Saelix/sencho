@@ -25,6 +25,7 @@ import { useFleetSyncStatus } from '@/hooks/useFleetSyncStatus';
 import { resetFleetSyncAnchor, STICKY_CONTROL_IDENTITY_MISMATCH } from '@/lib/fleetSyncApi';
 import { SENCHO_NAVIGATE_EVENT, type SenchoNavigateDetail } from '@/lib/events';
 import { hitTarget } from '@/lib/hit-target';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface NodeSchedulingSummary {
   active_tasks: number;
@@ -431,7 +432,7 @@ export function NodeManager() {
                 </TableCell>
                 <TableCell>{getStatusBadge(node.status)}</TableCell>
                 <TableCell>
-                  <NodeLabelPicker nodeId={node.id} canEdit={can('node:manage', 'node', String(node.id))} />
+                  <NodeLabelPicker nodeId={node.id} nodeName={node.name} canEdit={can('node:manage', 'node', String(node.id))} />
                 </TableCell>
                 <TableCell>
                   {(() => {
@@ -522,7 +523,7 @@ export function NodeManager() {
                               className="h-8 w-8"
                               onClick={() => testConnection(node)}
                               disabled={testing === node.id}
-                              aria-label="Test connection"
+                              aria-label={cardActionLabel('Test connection', node.name)}
                             >
                               <Wifi className={`w-4 h-4 ${testing === node.id ? 'animate-pulse' : ''}`} />
                             </Button>
@@ -541,7 +542,7 @@ export function NodeManager() {
                               size="icon"
                               className="h-8 w-8"
                               onClick={() => openEdit(node)}
-                              aria-label="Edit node"
+                              aria-label={cardActionLabel('Edit node', node.name)}
                             >
                               <Pencil className="w-4 h-4" />
                             </Button>
@@ -560,7 +561,7 @@ export function NodeManager() {
                               size="icon"
                               className="h-8 w-8 text-destructive hover:text-destructive"
                               onClick={() => openDelete(node)}
-                              aria-label="Delete node"
+                              aria-label={cardActionLabel('Delete node', node.name)}
                             >
                               <Trash2 className="w-4 h-4" />
                             </Button>

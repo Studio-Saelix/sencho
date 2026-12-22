@@ -35,6 +35,7 @@ import type { Label as StackLabel } from '../label-types';
 import type { FleetNode, NodeUpdateStatus } from './types';
 import { getNodeCpuUsage, getNodeMemUsage, getNodeMemUsed, getNodeMemTotal, getNodeDisk, isCritical } from './nodeUtils';
 import { ShowUsageLink } from '@/components/ui/show-usage-link';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 // --- Types ---
 
@@ -149,7 +150,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                         <DropdownMenuTrigger asChild>
                             <button
                                 type="button"
-                                aria-label="Node actions"
+                                aria-label={cardActionLabel('Node actions', node.name)}
                                 className="inline-flex items-center justify-center w-6 h-6 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
                             >
                                 <MoreVertical className="w-4 h-4" />
@@ -229,6 +230,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                 {updateStatus?.updateStatus && (
                                     <UpdateStatusBadge
                                         status={updateStatus.updateStatus}
+                                        nodeName={node.name}
                                         error={updateStatus.error}
                                         onRetry={isAdmin && onRetryUpdate ? () => onRetryUpdate(node.id) : undefined}
                                         onDismiss={isAdmin && onDismissUpdate ? () => onDismissUpdate(node.id) : undefined}

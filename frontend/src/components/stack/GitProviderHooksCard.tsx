@@ -20,6 +20,7 @@ import { useNodes } from '@/context/NodeContext';
 import { apiFetch } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 type GitProviderKind = 'github' | 'gitlab' | 'gitea' | 'forgejo' | 'bitbucket_cloud';
 type GitProviderEventScope = 'configured_ref' | 'configured_ref_and_prs';
@@ -494,7 +495,7 @@ export function GitProviderHooksCard({ stackName, canEdit, nodeId }: GitProvider
                     <code className="flex-1 text-[11px] font-mono bg-muted px-2.5 py-1.5 rounded-md break-all">
                       {url}
                     </code>
-                    <Button aria-label="Copy URL"
+                    <Button aria-label={cardActionLabel('Copy URL', PROVIDER_LABEL[endpoint.provider])}
                       variant="outline"
                       size="sm"
                       className="h-7 px-2 max-md:w-full"

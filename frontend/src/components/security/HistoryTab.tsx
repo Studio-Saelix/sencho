@@ -18,6 +18,7 @@ import { ScanComparisonSheet } from '../ScanComparisonSheet';
 import { HistoryScanRow } from './SecurityMobile';
 import { packageCoverage } from '@/lib/scanCoverage';
 import type { VulnerabilityScan, ScanDetailTab, VulnSeverity } from '@/types/security';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 const PAGE_SIZE = 100;
 const SEVERITY_RANK: Record<VulnSeverity, number> = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, UNKNOWN: 0 };
@@ -259,7 +260,7 @@ export function HistoryTab({ onInspect }: HistoryTabProps) {
                 return (
                   <TableRow key={scan.id} className={cn('hover:bg-muted/30 transition-colors', isSelected && 'bg-accent/30')}>
                     <TableCell>
-                      <Checkbox checked={isSelected} onCheckedChange={() => toggleSelect(scan.id)} aria-label="Select scan to compare" />
+                      <Checkbox checked={isSelected} onCheckedChange={() => toggleSelect(scan.id)} aria-label={cardActionLabel('Select scan to compare', `${identity.primary} ${new Date(scan.scanned_at).toLocaleString()}`)} />
                     </TableCell>
                     <TableCell className="max-w-[280px]">
                       <div className="font-mono text-xs truncate" title={identity.title}>
