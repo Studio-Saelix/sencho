@@ -90,7 +90,7 @@ RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
         npm ci --omit=dev; \
     fi
 
-# Stage 4a: Build Docker CLI from source against Go 1.27.4
+# Stage 4a: Build Docker CLI from source against Go 1.27.5
 #
 # CLI v29.4.1 ships otel/sdk v1.43.0, resolving CVE-2026-39883 (BSD kenv) and
 # CVE-2026-39882 (OTLP response OOM). Building against grpc v1.83.2 below
@@ -98,15 +98,16 @@ RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
 # CVE-2026-41178 (baggage header parsing dropped its raw-length cap, allowing
 # resource exhaustion via an oversized header, present through v1.43.0). It
 # also carries the CVE-2025-15558 fix (Windows plugin search path LPE, fixed
-# since v29.2.0). Building from source with Go 1.27.4 additionally eliminates
+# since v29.2.0). Building from source with Go 1.27.5 additionally eliminates
 # Go stdlib CVEs present in the upstream static binary.
 #
 # Runs on the BUILD platform; GOARCH cross-compiles the static binary for
 # TARGET. The fetch pulls only the v29.4.1 commit, minimising transfer size.
 # docker/cli uses CalVer and ships vendor.mod instead of go.mod to avoid
 # SemVer compliance requirements. We copy vendor.mod -> go.mod, drop the
-# committed vendor tree, bump golang.org/x/net to v0.62.0, golang.org/x/text
-# to v0.43.0, google.golang.org/grpc to v1.83.2,
+# committed vendor tree, bump golang.org/x/net to v0.64.0, golang.org/x/text
+# to v0.44.0, google.golang.org/grpc to v1.83.2,
+# github.com/grpc-ecosystem/grpc-gateway/v2 to v2.29.0,
 # github.com/moby/go-archive to v0.3.0, github.com/go-jose/go-jose/v4 to
 # v4.1.6, and github.com/klauspost/compress to v1.20.2, and build with
 # -mod=mod so the patched modules are resolved from the module proxy. x/net
@@ -125,6 +126,8 @@ RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
 # directory. go-jose v4.1.4 is flagged for CVE-2026-116587 (HIGH), where
 # crafted RSA parameters in a JWK make key validation consume cubic CPU time.
 # compress v1.18.7 is flagged for CVE-2026-116591 (HIGH), fixed in v1.20.2.
+# grpc-gateway v2.28.0 is flagged for CVE-2026-37236 (CRITICAL), fixed in
+# v2.29.0.
 # Removing vendor/ keeps -mod=mod from reading the stale copy, and
 # avoids `go mod tidy` (which does not run cleanly against docker/cli's
 # vendor.mod manifest). This stage now fetches modules at build time rather
@@ -160,6 +163,7 @@ RUN cp vendor.mod go.mod && cp vendor.sum go.sum && \
     go get golang.org/x/net@v0.64.0 \
            golang.org/x/text@v0.44.0 \
            google.golang.org/grpc@v1.83.2 \
+           github.com/grpc-ecosystem/grpc-gateway/v2@v2.29.0 \
            github.com/moby/go-archive@v0.3.0 \
            github.com/go-jose/go-jose/v4@v4.1.6 \
            github.com/klauspost/compress@v1.20.2 && \
