@@ -1373,6 +1373,23 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockRemoveContainers).not.toHaveBeenCalled();
   });
 
+  // The live files cannot stand in: an encrypted name is ciphertext in them.
+  it.each([
+    ['fails', { rendered: null, stderr: 'boom', code: 1, timedOut: false }],
+    ['times out', { rendered: null, stderr: '', code: null, timedOut: true }],
+  ])('refuses an overlay deploy before Compose runs when the render of its up %s', async (_label, outcome) => {
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(outcome);
+    const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
+    try {
+      await expect(ComposeService.getInstance(1).deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir }))
+        .rejects.toMatchObject({ code: 'project_claim_conflict', message: expect.stringContaining('could not read') });
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockRemoveContainers).not.toHaveBeenCalled();
+    } finally {
+      render.mockRestore();
+    }
+  });
+
   it('still refuses an overlay deploy on the live project when the rendered one is free', async () => {
     mockSpawn.mockImplementation(() => {
       const proc = createMockProcess();
@@ -2551,6 +2568,8 @@ describe('ComposeService - deployStack', () => {
   // whole subprocess output is withheld for the life of the operation rather
   // than filtered. The control below pins the other side of the same
   // boundary: a deploy without an overlay still reports Compose's words.
+  /** An overlay deploy goes no further unless the render of its up names a project. */
+  const READABLE_RENDER = { rendered: JSON.stringify({ name: 'my-stack', services: {} }), stderr: '', code: 0, timedOut: false };
   const leakingDiagnostic = 'unable to get image \'audit-decrypted-value-marker:?\': invalid reference format';
 
   async function runFailingDeploy(
@@ -2562,7 +2581,7 @@ describe('ComposeService - deployStack', () => {
     mockGetLegacyOrphanContainersByStack.mockResolvedValue([]);
     // An overlay deploy renders for its claim check; the one process here is the up's.
     const render = vi.spyOn(ComposeService.prototype, 'renderConfig')
-      .mockResolvedValue({ rendered: null, stderr: '', code: 1, timedOut: false });
+      .mockResolvedValue(READABLE_RENDER);
     const ws = createMockWs();
 
     const result = ComposeService.getInstance(1)
@@ -2602,6 +2621,7 @@ describe('ComposeService - deployStack', () => {
   // port, an external network name) out of ciphertext and refuses a deploy
   // whose own model already validated.
   it('gates external networks on the overlay the deploy runs Compose in', async () => {
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(READABLE_RENDER);
     setupAutoCloseSpawn(0);
     mockListContainers.mockResolvedValue([]);
     const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
@@ -2614,6 +2634,7 @@ describe('ComposeService - deployStack', () => {
     expect(mockResolveMissingExternalNetworks).toHaveBeenCalledWith(1, 'my-stack', {
       stackDirOverride: overlayDir,
     });
+    render.mockRestore();
   });
 
   it('surfaces the withheld render text, not Compose words, when the gate cannot read the model', async () => {
@@ -2627,7 +2648,7 @@ describe('ComposeService - deployStack', () => {
       renderError: WITHHELD_DECRYPTED_RENDER_OUTPUT,
     });
     const render = vi.spyOn(ComposeService.prototype, 'renderConfig')
-      .mockResolvedValue({ rendered: null, stderr: '', code: 1, timedOut: false });
+      .mockResolvedValue(READABLE_RENDER);
 
     const error = await ComposeService.getInstance(1)
       .deployStack('my-stack', undefined, false, {
@@ -2712,6 +2733,7 @@ describe('ComposeService - deployStack', () => {
   });
 
   it('lets an overlay deploy through when its variable check resolved', async () => {
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(READABLE_RENDER);
     mockListContainers.mockResolvedValue([]);
     setupAutoCloseSpawn(0);
     mockGetGlobalSettings.mockReturnValue({ env_block_deploy_on_missing_required: '1' });
@@ -2731,6 +2753,7 @@ describe('ComposeService - deployStack', () => {
     } finally {
       mockGetGlobalSettings.mockReturnValue({});
     }
+    render.mockRestore();
   });
 
   it('refuses rather than waits on an overlay variable check that never returns', async () => {

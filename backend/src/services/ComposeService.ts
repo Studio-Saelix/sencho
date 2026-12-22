@@ -888,7 +888,8 @@ export class ComposeService {
   /**
    * The check an overlay deploy adds to the live-file one. It renders the argv
    * the `up` will run (every layer and the same `-p` pin), because a render of
-   * a different file set can name a different project.
+   * a different file set can name a different project. It refuses when that
+   * render cannot be read: the live files cannot stand in for decrypted ones.
    */
   private async assertOverlayUpProjectClaimSafe(
     stackName: string,
@@ -898,11 +899,14 @@ export class ComposeService {
     const prefix = await this.authoredComposeArgs(stackName, [], overlayDir, true);
     // A digest-pinned up also names the root file and override.
     if (pinsComposeFiles) await this.ensureExplicitComposeFiles(stackName, prefix, true);
-    await this.assertRenderedUpProjectClaimSafe(
-      stackName,
-      this.sharedRender(stackName, overlayDir, prefix),
-      overlayDir,
-    );
+    const render = this.sharedRender(stackName, overlayDir, prefix);
+    if (!(await this.renderedProjectName(stackName, render))) {
+      throw new ComposeProjectClaimError(
+        `Sencho cannot run this operation on "${stackName}" because it could not read which Compose project these files select. `
+        + 'Nothing was started or replaced; check that the files render, then try again.',
+      );
+    }
+    await this.assertRenderedUpProjectClaimSafe(stackName, render, overlayDir);
   }
 
   /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
