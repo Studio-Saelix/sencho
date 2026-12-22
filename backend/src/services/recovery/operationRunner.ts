@@ -47,7 +47,7 @@ import {
   readFsRootEnvironment,
   resolveFsRootDependents,
 } from './fsRoots';
-import { hostRootEngineDeps, requiresNodeWideCheck, storageAccessTargetFor, storageAdapterFor } from './storageAdapters';
+import { hostRootEngineDeps, storageAccessTargetFor, storageAdapterFor } from './storageAdapters';
 import { StackOpLockService } from '../StackOpLockService';
 import {
   describeVolumeLocator,
@@ -738,16 +738,7 @@ export class RecoveryEngineService {
       render: true,
       docker,
     });
-    // A stack whose model cannot be rendered may own this volume, so the check
-    // runs without a stack (the action globally, or a role on the node) rather
-    // than against a narrower set.
-    const storageKeyForCheck = resolution.kind === 'unrenderable' ? null : described.storageKey;
-    if (!input.authorize({
-      storageKey: storageKeyForCheck,
-      dependents: existingDependents(resolution.dependents, knownStackNames),
-      hasHistoricalPoints: this.hasHistoricalPoints(described.storageKey),
-      knownStackNames,
-    })) {
+    if (!input.authorize(this.captureAccessContext(described.storageKey, resolution, knownStackNames))) {
       throw new RecoveryError('permission_denied');
     }
     if (!described.eligible) throw new RecoveryError('invalid_request');
@@ -892,13 +883,8 @@ export class RecoveryEngineService {
     });
     // A directory whose host path is unknown has no record yet; it is checked
     // against the stacks that declare it now, under a key no row can carry.
-    const keyForCheck = requiresNodeWideCheck(resolution) ? null : (naturalKey ?? `unmapped:${candidate.senchoPath}`);
-    if (!input.authorize({
-      storageKey: keyForCheck,
-      dependents: existingDependents(resolution.dependents, knownStackNames),
-      hasHistoricalPoints: this.hasHistoricalPoints(keyForCheck),
-      knownStackNames,
-    })) {
+    const keyForCheck = naturalKey ?? `unmapped:${candidate.senchoPath}`;
+    if (!input.authorize(this.captureAccessContext(keyForCheck, resolution, knownStackNames))) {
       throw new RecoveryError('permission_denied');
     }
     if (candidate.status === 'mapping_unreadable') {
@@ -952,12 +938,7 @@ export class RecoveryEngineService {
     }
     const locator = alias ? alias.locator : hostPath;
     if (alias && alias.locator !== hostPath) {
-      if (!input.authorize({
-        storageKey: keyForCheck === null ? null : alias.storageKey,
-        dependents: existingDependents(resolution.dependents, knownStackNames),
-        hasHistoricalPoints: this.hasHistoricalPoints(alias.storageKey),
-        knownStackNames,
-      })) {
+      if (!input.authorize(this.captureAccessContext(alias.storageKey, resolution, knownStackNames))) {
         throw new RecoveryError('permission_denied');
       }
     }
@@ -1895,8 +1876,25 @@ export class RecoveryEngineService {
   }
 
   /** Whether this storage key has any point, in any generation. */
-  private hasHistoricalPoints(storageKey: string | null): boolean {
-    return storageKey !== null && this.points.listForStorageKey(storageKey).length > 0;
+  private hasHistoricalPoints(storageKey: string): boolean {
+    return this.points.listForStorageKey(storageKey).length > 0;
+  }
+
+  /** What a capture is authorized on: the decision every other change to the storage gets. */
+  private captureAccessContext(
+    storageKey: string,
+    resolution: DependentResolution,
+    knownStackNames: readonly string[],
+  ): StorageAuthorizationContext {
+    const hasHistoricalPoints = this.hasHistoricalPoints(storageKey);
+    const target = storageAccessTargetFor({ storageKey, resolution, knownStackNames, hasHistoricalPoints });
+    return {
+      storageKey: target ? storageKey : null,
+      dependents: existingDependents(resolution.dependents, knownStackNames),
+      hasHistoricalPoints,
+      knownStackNames,
+      detached: target?.detached,
+    };
   }
 
   /**

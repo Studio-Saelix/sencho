@@ -53,11 +53,13 @@ import {
   isFsTargetKey,
   listStackFsRootCandidates,
   readFsRootEnvironment,
+  listFsRootsByStack,
   resolveFsRootDependents,
   statSenchoView,
   storedFsRootSenchoPath,
   type FsRootCandidate,
   type FsRootEnvironment,
+  type FsRootsByStack,
 } from '../services/recovery/fsRoots';
 import { storageAccessTargetFor, storageAdapterFor } from '../services/recovery/storageAdapters';
 import {
@@ -751,9 +753,9 @@ recoveryRouter.get('/storage', handle(async (req, res) => {
 /**
  * The host-directory half of the storage listing. Starts no helper: a recreated
  * directory is seen from Sencho's own `stat` against the stored token. Each root
- * is authorized against its own dependents (recorded, containers, and the
- * listed stack's cached roots, with no render), and a root the caller may not
- * read is listed as `inaccessible` with its path withheld.
+ * is authorized against its own dependents (recorded, containers, and the listed
+ * stack's roots, or node-wide the cached roots of every stack), and a root the
+ * caller may not read is listed as `inaccessible` with its path withheld.
  */
 async function listFsRootEntries(req: Request, input: {
   stackName: string | null;
@@ -772,6 +774,12 @@ async function listFsRootEntries(req: Request, input: {
   if (!input.stackName && recorded.length === 0) return { roots, coverageInputs };
   const environment = await readFsRootEnvironment(req.nodeId, input.docker);
   const activeRepositoryId = RecoveryRepositoryStore.getInstance().getActive()?.id ?? null;
+  const readStacks = (read: 'cached_only' | 'cached_or_render'): Promise<FsRootsByStack> => listFsRootsByStack({
+    nodeId: req.nodeId, stackNames: input.knownStackNames, read, environment,
+  });
+  // Node-wide, every stack's cached roots are read and none is rendered.
+  const cachedListings = input.stackName ? undefined : await readStacks('cached_only');
+  let fullListings: Promise<FsRootsByStack> | null = null;
 
   const describe = async (entry: {
     identity: StorageIdentity | null;
@@ -787,29 +795,36 @@ async function listFsRootEntries(req: Request, input: {
       role: entry.candidate?.role ?? null,
       stackName: entry.candidate?.stackName ?? null,
     };
-    const resolution = entry.location
-      ? await resolveFsRootDependents({
-        nodeId: req.nodeId,
-        storageKey: entry.storageKey,
-        knownStackNames: input.knownStackNames,
-        root: entry.location,
-        render: false,
-        // A stack listing reads that stack's roots, as a volume listing reads that
-        // stack's model. Node-wide, every stack's cached roots are read and none is
-        // rendered: a stack with nothing cached makes the set unknown, and the
-        // root is then held to the node-wide check instead of the recorded rows.
-        onlyStacks: input.stackName ? [input.stackName] : undefined,
-        cachedOnly: !input.stackName,
-        docker: input.docker,
-        environment,
-      })
-      : null;
+    // A stack listing reads that stack's roots, as a volume listing reads that
+    // stack's model. A directory Sencho cannot place is matched against no stack,
+    // as the other routes do.
+    const onlyStacks = entry.dependentsUnknown ? [] : input.stackName ? [input.stackName] : undefined;
+    const { location } = entry;
+    const resolve = location && ((listings: FsRootsByStack | undefined) => resolveFsRootDependents({
+      nodeId: req.nodeId,
+      storageKey: entry.storageKey,
+      knownStackNames: input.knownStackNames,
+      root: location,
+      render: false,
+      onlyStacks,
+      listings,
+      docker: input.docker,
+      environment,
+    }));
+    let resolution = resolve ? await resolve(cachedListings) : null;
     const hasHistoricalPoints = entry.storageKey !== null
       && RecoveryPointStore.getInstance().listForStorageKey(entry.storageKey).length > 0;
+    // The stack that uses a directory with points may only be missing from the
+    // cache, and without one the directory is detached. The stacks are then read
+    // as the history route reads them, once per request, unless the caller may
+    // see a detached directory anyway.
+    if (resolve && cachedListings && hasHistoricalPoints && !authorizeNodeWide(req, 'configure')
+      && resolution?.kind === 'unrenderable' && resolution.current.length === 0) {
+      fullListings ??= readStacks('cached_or_render');
+      resolution = await resolve(await fullListings);
+    }
     const storageKey = entry.storageKey ?? `unmapped:${entry.candidate?.senchoPath ?? ''}`;
-    // A stack whose roots are only missing from the cache may be the one that
-    // uses the directory, so an incomplete listing keeps the node-wide check.
-    let target: StorageAccessTarget | null = null;
+    let target: StorageAccessTarget | null;
     if (!resolution) {
       const declaring = entry.candidate ? [{ stackName: entry.candidate.stackName, serviceName: null }] : [];
       target = {
@@ -818,7 +833,7 @@ async function listFsRootEntries(req: Request, input: {
         hasHistoricalPoints,
         knownStackNames: input.knownStackNames,
       };
-    } else if (resolution.kind === 'resolved' || entry.dependentsUnknown) {
+    } else {
       target = storageAccessTargetFor({
         storageKey,
         resolution: entry.dependentsUnknown ? { ...resolution, kind: 'unrenderable', stackName: '' } : resolution,
@@ -916,7 +931,7 @@ async function listFsRootEntries(req: Request, input: {
       const senchoPath = await storedFsRootSenchoPath(identity.locator, environment);
       // A root Sencho cannot place in its own namespace (its mounts are
       // unreadable, or none covers it) cannot be matched against any stack, so
-      // it is held to the node-wide check, as every other route holds it.
+      // only its recorded rows and containers count, as on every other route.
       await describe({
         identity,
         storageKey: identity.storageKey,
@@ -1654,15 +1669,24 @@ async function authorizeOperation(req: Request, operation: RecoveryOperation, ac
     if (target === null) nodeWide = true;
     else dependents.push(...target.liveDependents);
   }
+  const intent = operation.kind === 'restore' ? RestoreIntentStore.getInstance().getByOperation(operation.id) : null;
+  const scope = intent && intent.targetMode === 'staged_overwrite'
+    ? overwriteIntentScope(intent, RestoreFenceStore.getInstance())
+    : null;
+  const fenced: StorageDependent[] = (scope?.stacks ?? []).map((stackName) => ({ stackName, serviceName: null }));
+  // Detached is decided before the fence can ask for the node-wide check: a
+  // container no stack owns does not attach the storage. The stacks the overwrite
+  // recorded count like the stored rows, only while they still exist.
+  const recorded = StorageIdentityStore.getInstance().listDependents(storage.storageKey);
+  if (!nodeWide && hasHistoricalPoints
+    && existingDependents([...recorded, ...dependents, ...fenced], knownStackNames).length === 0) {
+    return authorizeNodeWide(req, 'configure');
+  }
   // An overwrite is also held to the stacks its fence stopped: cancelling it
   // rolls back and starts those containers, and a stack that has since dropped
   // the volume is no longer in the stored set.
-  const intent = operation.kind === 'restore' ? RestoreIntentStore.getInstance().getByOperation(operation.id) : null;
-  if (intent && intent.targetMode === 'staged_overwrite') {
-    const scope = overwriteIntentScope(intent, RestoreFenceStore.getInstance());
-    if (scope.unowned) nodeWide = true;
-    for (const stackName of scope.stacks) dependents.push({ stackName, serviceName: null });
-  }
+  dependents.push(...fenced);
+  if (scope?.unowned) nodeWide = true;
   // An unrenderable model or a workload no stack owns keeps the node-wide check.
   if (nodeWide) return authorizeNodeWide(req, access);
   return authorizeStorageAccess(req, access, {

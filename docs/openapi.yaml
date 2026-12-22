@@ -8379,7 +8379,9 @@ paths:
         With `?stack=`, returns the volumes that stack's rendered model declares, its own
         source directory, and every directory it binds. Without it, considers every volume
         on the node and the host directories that already have a recorded identity, and
-        answers `fsRootsScope: recorded_only`; it renders no stack. Each root carries its eligibility, its
+        answers `fsRootsScope: recorded_only`. It answers from the stack models Sencho has
+        cached, and reads the others only when a directory with points shows no stack using it
+        and the caller lacks global `system:settings`. Each root carries its eligibility, its
         coverage reason, and the covering point when there is one. A root the caller may
         not read appears as `{"access": "inaccessible"}` with its name withheld, and it
         still counts against the verdict. A volume recreated since its last capture reads
