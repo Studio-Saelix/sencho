@@ -335,17 +335,17 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
       console.warn('[GitOpsDecryptOverlay] Could not resolve the git-secrets area: %s', sanitizeForLog((err as Error).message));
     }
   }
-  const expected = [String(nodeId), stackName];
+  const nodeSegment = String(nodeId);
   const base = bases.find((root) => {
     const segments = path.relative(root, candidate).split(path.sep);
     return segments.length === 3
-      && segments[0] === expected[0]
-      && segments[1] === expected[1]
+      && segments[0] === nodeSegment
+      && segments[1] === stackName
       && OVERLAY_OPERATION_ID_RE.test(segments[2]);
   });
   if (base === undefined) return false;
-  const nodeDir = path.join(base, expected[0]);
-  const stackDir = path.join(nodeDir, expected[1]);
+  const nodeDir = path.join(base, nodeSegment);
+  const stackDir = path.join(nodeDir, stackName);
   for (const part of [nodeDir, stackDir, candidate]) {
     let stat: fs.Stats;
     try {
