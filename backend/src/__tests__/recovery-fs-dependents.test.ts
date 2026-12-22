@@ -891,6 +891,9 @@ describe('a named volume that mounts a host directory', () => {
     // Binding the directory as well does not make the volume's use of it known.
     expect(await roots.matchContainerToRoot({ Mounts: [{ Type: 'bind', Source: '/srv/data' }, mountOf('inside')] }, DATA, null, volumeBinds))
       .toEqual({ ...reaches, depends: true });
+    // Nor does reading an ancestor of the directory as well.
+    expect(await roots.matchContainerToRoot({ Mounts: [{ Type: 'bind', Source: '/srv', RW: false }, mountOf('inside')] }, DATA, null, volumeBinds))
+      .toEqual(reaches);
   });
 
   it('makes the stack of its container a dependent and its live container a use of the directory', async () => {
@@ -917,6 +920,32 @@ describe('a named volume that mounts a host directory', () => {
     const known = ['declares', 'external', 'reader', 'other'];
     const { docker } = daemon([bindVolume('shared_media', '/srv/data')], []);
     expect((await dependentsOf(docker, known)).dependents.map((d) => d.stackName).sort()).toEqual(['declares', 'external']);
+  });
+
+  it('makes a stack that declares it a dependent from the cached roots alone', async () => {
+    vi.spyOn(StackFileRoots.StackFileRootsService.prototype, 'peekFsRoots').mockReturnValue({
+      outcome: 'rendered', roots: [source('declares')], volumeMounts: [{ name: 'declares_data', bindDevice: '/srv/data/media', readOnly: false }],
+    });
+    const resolution = await resolve({ known: ['declares'], cachedOnly: true, docker: daemon([], []).docker });
+    expect(resolution.kind).toBe('resolved');
+    expect(resolution.dependents.map((d) => d.stackName)).toEqual(['declares']);
+  });
+
+  it('is compared when it is created while the containers are being listed', async () => {
+    stackRoots({});
+    for (const [device, reaches] of [['/srv/data', true], ['/srv/elsewhere', false]] as const) {
+      const appearing = () => {
+        const volumes: unknown[] = [];
+        const { docker } = daemon(volumes);
+        const list = docker.listContainers.bind(docker);
+        Object.assign(docker, { listContainers: async () => { volumes.push(bindVolume('media_data', device)); return list(); } });
+        return docker;
+      };
+      const { dependents, unownedContainer } = await dependentsOf(appearing());
+      expect(dependents.map((d) => d.stackName), device).toEqual(reaches ? ['media'] : []);
+      expect(unownedContainer, device).toBe(false);
+      expect((await roots.observeFsRootInUse({ docker: appearing(), root: DATA, ownMounts: null })).inUse, device).toBe(reaches);
+    }
   });
 
   it('holds the caller to the node-wide check, and names no stack, while a volume cannot be compared', async () => {

@@ -24,6 +24,8 @@ const models = vi.hoisted(() => ({
   byStack: {} as Record<string, Array<{ source: string; target: string; read_only?: boolean }>>,
   /** A named volume of `o=bind` the stack's service mounts, by the directory it names. */
   volumeDeviceByStack: {} as Record<string, string>,
+  /** An external volume the stack's service mounts read-only, by its Docker name. */
+  externalVolumeByStack: {} as Record<string, string>,
 }));
 
 vi.mock('../services/ComposeService', () => ({
@@ -49,6 +51,7 @@ vi.mock('../services/ComposeService', () => ({
         if (!readable) return { rendered: null, stderr: 'no compose file', timedOut: false };
         const binds = models.byStack[stackName] ?? [];
         const device = models.volumeDeviceByStack[stackName];
+        const external = models.externalVolumeByStack[stackName];
         return {
           rendered: JSON.stringify({
             name: stackName,
@@ -58,13 +61,15 @@ vi.mock('../services/ComposeService', () => ({
                 volumes: [
                   ...binds.map((b) => ({ type: 'bind', source: b.source, target: b.target, read_only: b.read_only === true })),
                   ...(device ? [{ type: 'volume', source: 'media', target: '/media' }] : []),
+                  ...(external ? [{ type: 'volume', source: 'shared', target: '/shared', read_only: true }] : []),
                 ],
               },
             },
             networks: {},
-            volumes: device
-              ? { media: { name: `${stackName}_media`, driver: 'local', driver_opts: { type: 'none', o: 'bind', device } } }
-              : {},
+            volumes: {
+              ...(device ? { media: { name: `${stackName}_media`, driver: 'local', driver_opts: { type: 'none', o: 'bind', device } } } : {}),
+              ...(external ? { shared: { name: external, external: true } } : {}),
+            },
           }),
           stderr: '',
           timedOut: false,
@@ -345,6 +350,7 @@ beforeEach(async () => {
   fs.mkdirSync(process.env.COMPOSE_DIR as string, { recursive: true });
   models.byStack = {};
   models.volumeDeviceByStack = {};
+  models.externalVolumeByStack = {};
   volumes = [];
   daemonView = {};
   nestedMounts = [];
@@ -883,6 +889,54 @@ describe('overwriting a host directory', () => {
     const { RestoreFenceStore } = await import('../services/recovery/restoreFence');
     RestoreFenceStore.getInstance().setFenceState(intent.id, 'held');
     expect(RestoreFenceStore.getInstance().isStackFenced('media')).toBe(true);
+  });
+
+  it('counts a stack that mounts an external volume by the name and the access it declares', async () => {
+    const { pointId, data } = await capturedPoint();
+    stackDir('reader');
+    models.externalVolumeByStack.reader = 'shared_media';
+    const volumeAt = (device: string) => [{ Name: 'shared_media', Driver: 'local', Options: { type: 'none', o: 'bind', device } }];
+    volumes = volumeAt(data);
+    expect((await preview(pointId)).body.dependents.stacks).toEqual(['reader', 'web']);
+    // Read-only, so a directory around this one does not count.
+    volumes = volumeAt(path.dirname(data));
+    expect((await preview(pointId)).body.dependents.stacks).toEqual(['web']);
+  });
+
+  it('ends an admitted overwrite before its fence when the volumes cannot be listed for the dependents', async () => {
+    const { pointId, data } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(readerEngine, 'restore').mockResolvedValue({ ok: true, evidence: { filesRestored: 1, bytesRestored: 1, verified: true } } as never);
+    const docker = (await import('../services/DockerController')).default.getInstance(nodeId).getDocker();
+    // The staging volume the point is proven in.
+    let staging: Record<string, unknown> | null = null;
+    vi.spyOn(docker, 'createVolume').mockImplementation((async (options: Record<string, unknown>) => { staging = options; }) as never);
+    vi.spyOn(docker, 'getVolume').mockImplementation((() => ({
+      inspect: async () => staging ?? Promise.reject(Object.assign(new Error('no such volume'), { statusCode: 404 })),
+      remove: async () => { staging = null; },
+    })) as never);
+    const intent = () => recoveryDbModule.recoveryDb().prepare('SELECT phase, fence_state AS fence FROM recovery_restore_intents').get() as { phase: string; fence: string } | undefined;
+    // Only the first answer after the point was proven fails: the containers of
+    // the directory are read with a list that worked.
+    let refused = 0;
+    vi.spyOn(docker, 'listVolumes').mockImplementation((async () => {
+      if (refused === 0 && intent()?.phase === 'staged_verified') {
+        refused += 1;
+        throw new Error('forbidden');
+      }
+      return { Volumes: [], Warnings: [] };
+    }) as never);
+    const setFence = vi.spyOn((await import('../services/recovery/restoreFence')).RestoreFenceStore.prototype, 'setFenceState');
+    const before = await preview(pointId);
+    const admitted = await request(app).post(`/api/recovery/points/${pointId}/overwrite`).set('Cookie', adminCookie)
+      .send({ idempotencyKey: randomUUID(), confirmationToken: before.body.confirmation.token, confirmHostPath: data });
+    expect(admitted.status).toBe(202);
+    await service().whenIdleForTests();
+    expect(refused).toBe(1);
+    expect(recoveryDbModule.recoveryDb().prepare('SELECT state, error_class AS errorClass FROM recovery_operations WHERE id = ?').get(admitted.body.operation.id))
+      .toEqual({ state: 'failed', errorClass: 'identity_unknown' });
+    expect(intent()?.phase).toBe('rolled_back');
+    expect(setFence).not.toHaveBeenCalledWith(expect.anything(), 'held');
   });
 
   it('refuses as unknown, not as undeclared, when the only declaration of the directory cannot be placed', async () => {
