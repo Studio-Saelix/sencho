@@ -417,7 +417,7 @@ describe.each([['desktop', false], ['phone', true]])('overlapping intent saves o
 
     const openList = async () => {
       if (screen.queryAllByRole('button', { name: /^(Set|Change) intent for web\// }).length === 0) {
-        await userEvent.click(await screen.findByRole('button', { name: 'Network exposed: choose a service' }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Network exposed: choose a service for / }));
       }
     };
     await openList();

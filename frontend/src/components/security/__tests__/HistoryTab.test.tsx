@@ -186,6 +186,15 @@ describe('HistoryTab', () => {
     await waitFor(() => expect(screen.getByText(/Couldn't load scan history/)).toBeInTheDocument());
     expect(screen.queryByText(/No completed scans yet/)).not.toBeInTheDocument();
   });
+
+  it.each([['desktop', false], ['phone', true]])('names the %s scan checkbox with the image ref', async (_layout, phone) => {
+    installMatchMedia(phone);
+    const ref = `nginx@sha256:${'a'.repeat(64)}`;
+    mockedFetch.mockResolvedValue(listResponse([scan({ image_ref: ref })]));
+    render(<HistoryTab onInspect={vi.fn()} />);
+    const name = `Select scan to compare: ${ref} ${new Date(1_700_000_000_000).toLocaleString()}`;
+    expect(await screen.findByRole('checkbox', { name })).toBeInTheDocument();
+  });
 });
 
 describe('HistoryTab (mobile)', () => {

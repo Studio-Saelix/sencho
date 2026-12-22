@@ -20,7 +20,8 @@ const CONTROL_TAGS = new Set([
   'a', 'button', 'Button', 'Checkbox', 'ChipRemoveButton',
   'CollapsibleTrigger', 'DialogTrigger', 'DropdownMenuTrigger', 'PopoverTrigger', 'TooltipTrigger',
 ]);
-// Attributes that can name a control, in the order a screen reader takes them.
+// The attributes read for a fixed name: the first one present in this order decides,
+// and aria-labelledby passes because it points at other text.
 const NAME_ATTRS = ['aria-labelledby', 'aria-label', 'label', 'title'];
 
 /** Controls with a fixed name that never repeats, keyed "file: name". */

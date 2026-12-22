@@ -260,7 +260,7 @@ export function HistoryTab({ onInspect }: HistoryTabProps) {
                 return (
                   <TableRow key={scan.id} className={cn('hover:bg-muted/30 transition-colors', isSelected && 'bg-accent/30')}>
                     <TableCell>
-                      <Checkbox checked={isSelected} onCheckedChange={() => toggleSelect(scan.id)} aria-label={cardActionLabel('Select scan to compare', `${identity.primary} ${new Date(scan.scanned_at).toLocaleString()}`)} />
+                      <Checkbox checked={isSelected} onCheckedChange={() => toggleSelect(scan.id)} aria-label={cardActionLabel('Select scan to compare', `${scan.image_ref} ${new Date(scan.scanned_at).toLocaleString()}`)} />
                     </TableCell>
                     <TableCell className="max-w-[280px]">
                       <div className="font-mono text-xs truncate" title={identity.title}>
