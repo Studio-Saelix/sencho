@@ -26,7 +26,7 @@ let SelfIdentityService: typeof import('../services/SelfIdentityService').defaul
 let DockerController: typeof import('../services/DockerController').default;
 let tmpDir: string;
 
-const ENVIRONMENT = { composeBaseDir: '/srv/compose', ownMounts: null, dockerRoot: '/var/lib/docker' } as const;
+const ENVIRONMENT = { composeBaseDir: '/srv/compose', ownMounts: null, dockerRoot: '/var/lib/docker', volumeBinds: new Map<string, string | null>() } as const;
 
 beforeAll(async () => {
   tmpDir = await setupTestDb();
@@ -94,7 +94,8 @@ function containers(list: Array<{ Id: string; project?: string; service?: string
       Labels: c.project ? { 'com.docker.compose.project': c.project, 'com.docker.compose.service': c.service ?? 'app' } : {},
       Mounts: c.Mounts.map((m) => ({ Type: 'bind', Source: m.Source, Destination: '/x', RW: m.RW !== false })),
     })),
-  } as unknown as Pick<Docker, 'listContainers'>;
+    listVolumes: async () => ({ Volumes: [] }),
+  } as unknown as Pick<Docker, 'listContainers' | 'listVolumes'>;
 }
 
 const DATA = { senchoPath: '/srv/data', hostPath: '/srv/data', aliases: [] as string[] };
@@ -161,8 +162,8 @@ describe('dependent stacks', () => {
       const resolution = await resolve({ known: ['web', 'other'], root });
       expect(resolution.dependents.map((d) => d.stackName)).toEqual(['web']);
       const bindOf = (Source: string) => ({ Mounts: [{ Type: 'bind', Source, Destination: '/x', RW: true }] });
-      expect((await roots.matchContainerToRoot(bindOf('/mnt/second/data'), root, null)).depends).toBe(true);
-      expect((await roots.matchContainerToRoot(bindOf('/mnt/second/other'), root, null)).depends).toBe(false);
+      expect((await roots.matchContainerToRoot(bindOf('/mnt/second/data'), root, null, new Map())).depends).toBe(true);
+      expect((await roots.matchContainerToRoot(bindOf('/mnt/second/other'), root, null, new Map())).depends).toBe(false);
     } finally {
       fs.rmSync(real, { recursive: true, force: true });
     }
@@ -403,7 +404,8 @@ describe('the fence on a host directory', () => {
   function inspectable(mounts: Array<{ Type: string; Source?: string; Name?: string; RW?: boolean }>) {
     return {
       getContainer: () => ({ inspect: async () => ({ Mounts: mounts }) }),
-    } as unknown as Pick<Docker, 'getContainer'>;
+      listVolumes: async () => ({ Volumes: [] }),
+    } as unknown as Pick<Docker, 'getContainer' | 'listVolumes'>;
   }
 
   it('refuses a container that would write the fenced directory, and starts one that only reads an ancestor', async () => {
@@ -493,7 +495,8 @@ describe('the fence when nothing was fenced at the match', () => {
           return { Mounts: [{ Type: 'bind', Source: '/srv/data', RW: true }] };
         },
       }),
-    } as unknown as Pick<Docker, 'getContainer'>;
+      listVolumes: async () => ({ Volumes: [] }),
+    } as unknown as Pick<Docker, 'getContainer' | 'listVolumes'>;
     vi.spyOn(fence.RestoreFenceStore.getInstance(), 'liveFencedVolumeNames').mockReturnValue(['some_volume']);
     const start = vi.fn(async () => 'started');
     await expect(fence.startContainerUnderFence(docker, 'c1', start)).rejects.toMatchObject({ code: 'data_restore' });
@@ -586,7 +589,10 @@ describe('the fence through another spelling of the fenced directory', () => {
 
   describe('a container start', () => {
     function inspectable(mounts: Array<{ Type: string; Source?: string; Name?: string; RW?: boolean }>) {
-      return { getContainer: () => ({ inspect: async () => ({ Mounts: mounts }) }) } as unknown as Pick<Docker, 'getContainer'>;
+      return {
+        getContainer: () => ({ inspect: async () => ({ Mounts: mounts }) }),
+        listVolumes: async () => ({ Volumes: [{ Name: 'other_volume', Driver: 'local', Options: null }] }),
+      } as unknown as Pick<Docker, 'getContainer' | 'listVolumes'>;
     }
     const affected = () => [
       { label: 'equal', mounts: [{ Type: 'bind', Source: second, RW: true }] },
@@ -665,7 +671,10 @@ describe('another spelling of a directory whose identity cannot be read', () => 
   }
 
   function inspectable(mounts: Array<{ Type: string; Source?: string; RW?: boolean }>) {
-    return { getContainer: () => ({ inspect: async () => ({ Mounts: mounts }) }) } as unknown as Pick<Docker, 'getContainer'>;
+    return {
+      getContainer: () => ({ inspect: async () => ({ Mounts: mounts }) }),
+      listVolumes: async () => ({ Volumes: [] }),
+    } as unknown as Pick<Docker, 'getContainer' | 'listVolumes'>;
   }
 
   const spellings = () => [
@@ -815,11 +824,143 @@ describe('another spelling of a directory whose identity cannot be read', () => 
     const root = { senchoPath: real, hostPath: real, aliases: [] as string[] };
     unreadable(second);
     const bindOf = (Source: string, RW = true) => ({ Mounts: [{ Type: 'bind', Source, Destination: '/x', RW }] });
-    expect(await roots.matchContainerToRoot(bindOf(second), root, null)).toEqual({ depends: false, observes: false, unproven: true });
-    expect(await roots.matchContainerToRoot(bindOf(unrelated), root, null)).toEqual({ depends: false, observes: false, unproven: false });
+    expect(await roots.matchContainerToRoot(bindOf(second), root, null, new Map())).toEqual({ depends: false, observes: false, unproven: true, throughVolume: false });
+    expect(await roots.matchContainerToRoot(bindOf(unrelated), root, null, new Map())).toEqual({ depends: false, observes: false, unproven: false, throughVolume: false });
     // A proven dependency wins over an unproven one.
-    expect(await roots.matchContainerToRoot({ Mounts: [...bindOf(second).Mounts, ...bindOf(real).Mounts] }, root, null))
-      .toEqual({ depends: true, observes: false, unproven: false });
+    expect(await roots.matchContainerToRoot({ Mounts: [...bindOf(second).Mounts, ...bindOf(real).Mounts] }, root, null, new Map()))
+      .toEqual({ depends: true, observes: false, unproven: false, throughVolume: false });
+  });
+});
+
+describe('a named volume that mounts a host directory', () => {
+  const localVolume = (Name: string, Options: Record<string, string> | null) => ({ Name, Driver: 'local', Options });
+  const bindVolume = (Name: string, device: string, o = 'bind') => localVolume(Name, { type: 'none', o, device });
+  const mountOf = (Name: string, RW = true) => ({ Type: 'volume', Name, Source: `/var/lib/docker/volumes/${Name}/_data`, RW });
+
+  /** A daemon with these volumes, whose only container (stack `media`) has these mounts. */
+  function daemon(volumes: unknown[] | Error, mounts: Array<Record<string, unknown>> = [mountOf('media_data')]) {
+    const createContainer = vi.fn(async () => { throw new Error('a helper was created'); });
+    const docker = {
+      info: async () => ({ DockerRootDir: '/var/lib/docker' }),
+      listVolumes: async () => {
+        if (volumes instanceof Error) throw volumes;
+        return { Volumes: volumes };
+      },
+      listContainers: async () => [{
+        Id: 'media-1', Names: ['/media-1'], State: 'running', Mounts: mounts,
+        Labels: { 'com.docker.compose.project': 'media', 'com.docker.compose.service': 'app' },
+      }],
+      getContainer: () => ({ inspect: async () => ({ Mounts: mounts }) }),
+      getVolume: () => ({ inspect: async () => ({ Labels: {} }) }),
+      getImage: () => ({ inspect: async () => ({ Id: 'sha256:alpine' }) }),
+      createContainer,
+    } as unknown as Docker;
+    return { docker, createContainer };
+  }
+
+  async function dependentsOf(docker: Docker, known: string[] = ['media']) {
+    return roots.resolveFsRootDependents({
+      nodeId: 1, storageKey: null, knownStackNames: known, root: DATA, render: true, docker,
+      environment: { ...ENVIRONMENT, volumeBinds: await roots.readVolumeBindSources(docker) },
+    });
+  }
+
+  beforeEach(() => {
+    vi.spyOn(SelfIdentityService.getInstance(), 'getBindMounts').mockResolvedValue(null);
+    vi.spyOn(SelfIdentityService.getInstance(), 'getState').mockReturnValue('not_containerized' as never);
+  });
+
+  it('is compared with a directory by the path it mounts', async () => {
+    const volumeBinds = await roots.readVolumeBindSources(daemon([
+      bindVolume('whole', '/srv/data'), bindVolume('inside', '/srv/data/media', 'rbind,ro'), bindVolume('above', '/srv'),
+      bindVolume('relative', 'srv/data'), bindVolume('sibling', '/srv/database'),
+      localVolume('plain', null), localVolume('nfs', { type: 'nfs', o: 'addr=10.0.0.5,rw', device: ':/srv/data' }),
+      { ...bindVolume('plugin', '/srv/data'), Driver: 'other' },
+    ]).docker);
+    const match = (name: string, RW = true) => roots.matchContainerToRoot({ Mounts: [mountOf(name, RW)] }, DATA, null, volumeBinds);
+    const reaches = { depends: false, observes: false, unproven: true, throughVolume: true };
+    const clear = { depends: false, observes: false, unproven: false, throughVolume: false };
+    for (const name of ['whole', 'inside', 'above', 'relative']) expect(await match(name), name).toEqual(reaches);
+    for (const name of ['sibling', 'plain', 'nfs', 'plugin']) expect(await match(name), name).toEqual(clear);
+    expect(await match('inside', false)).toEqual(reaches);
+    // A read-only ancestor only observes, as a bind of it does.
+    expect(await match('above', false)).toEqual({ ...clear, observes: true });
+    // A volume that was not listed could be any directory.
+    expect(await match('unlisted')).toEqual({ ...reaches, throughVolume: false });
+    // Binding the directory as well does not make the volume's use of it known.
+    expect(await roots.matchContainerToRoot({ Mounts: [{ Type: 'bind', Source: '/srv/data' }, mountOf('inside')] }, DATA, null, volumeBinds))
+      .toEqual({ ...reaches, depends: true });
+  });
+
+  it('makes the stack of its container a dependent and its live container a use of the directory', async () => {
+    stackRoots({});
+    const { docker } = daemon([bindVolume('media_data', '/srv/data/media')]);
+    const resolution = await dependentsOf(docker);
+    expect(resolution.dependents.map((d) => d.stackName)).toEqual(['media']);
+    expect(resolution.current).toEqual([]);
+    expect((await dependentsOf(docker, [])).unownedContainer).toBe(true);
+    expect(await roots.observeFsRootInUse({ docker, root: DATA, ownMounts: null })).toEqual({ inUse: true, liveContainers: ['media-1'] });
+    const clear = daemon([bindVolume('media_data', '/srv/elsewhere')]).docker;
+    expect((await dependentsOf(clear)).dependents).toEqual([]);
+    expect((await roots.observeFsRootInUse({ docker: clear, root: DATA, ownMounts: null })).inUse).toBe(false);
+  });
+
+  it('makes a stack that declares it a dependent without a container', async () => {
+    const mount = (name: string, bindDevice: string | null, readOnly = false) => ({ name, bindDevice, readOnly });
+    stackRoots({
+      declares: { outcome: 'rendered', roots: [source('declares')], volumeMounts: [mount('declares_data', '/srv/data/media')] },
+      external: { outcome: 'rendered', roots: [source('external')], volumeMounts: [mount('shared_media', null)] },
+      reader: { outcome: 'rendered', roots: [source('reader')], volumeMounts: [mount('reader_all', '/srv', true)] },
+      other: { outcome: 'rendered', roots: [source('other')], volumeMounts: [mount('other_data', null), mount('other_bind', '/srv/elsewhere')] },
+    });
+    const known = ['declares', 'external', 'reader', 'other'];
+    const { docker } = daemon([bindVolume('shared_media', '/srv/data')], []);
+    expect((await dependentsOf(docker, known)).dependents.map((d) => d.stackName).sort()).toEqual(['declares', 'external']);
+  });
+
+  it('counts every volume as a possible use of the directory while the volumes cannot be listed', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    stackRoots({
+      down: { outcome: 'rendered', roots: [source('down')], volumeMounts: [{ name: 'down_data', bindDevice: null, readOnly: false }] },
+    });
+    const { docker } = daemon(new Error('forbidden'));
+    expect((await dependentsOf(docker, ['media', 'down'])).dependents.map((d) => d.stackName).sort()).toEqual(['down', 'media']);
+    expect((await roots.observeFsRootInUse({ docker, root: DATA, ownMounts: null })).inUse).toBe(true);
+  });
+
+  it('refuses to start its container while the directory is fenced, and starts one on another volume', async () => {
+    fencedDirectory({ senchoPath: '/srv/data', hostPath: '/srv/data' });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const start = vi.fn(async () => 'started');
+    await expect(fence.startContainerUnderFence(daemon([bindVolume('media_data', '/srv/data/media')]).docker, 'media-1', start))
+      .rejects.toMatchObject({ code: 'data_restore', message: expect.stringMatching(/This container uses the directory "\/srv\/data"/) });
+    await expect(fence.startContainerUnderFence(daemon(new Error('forbidden')).docker, 'media-1', start))
+      .rejects.toMatchObject({ code: 'data_restore', message: expect.stringMatching(/cannot prove/) });
+    expect(start).not.toHaveBeenCalled();
+    await expect(fence.startContainerUnderFence(daemon([localVolume('media_data', null)]).docker, 'media-1', start)).resolves.toBe('started');
+  });
+
+  it('refuses a start on a volume when a directory is fenced after the match', async () => {
+    vi.spyOn(fence.RestoreFenceStore.getInstance(), 'liveFencedVolumeNames').mockReturnValue(['some_volume']);
+    const { docker } = daemon([bindVolume('media_data', '/srv/data')]);
+    const match = await fence.matchMountsToFencedDirectories(docker, [mountOf('media_data')], 'browse');
+    expect(match.refusal).toBeNull();
+    expect(match.recheck()).toBeNull();
+    fencedDirectory({ senchoPath: '/srv/data', hostPath: '/srv/data' });
+    expect(match.recheck()).toMatchObject({ code: 'data_restore', message: expect.stringMatching(/while this file operation was being checked/) });
+  });
+
+  it('is not opened by Files & Volumes while the directory is fenced, for a read or a delete', async () => {
+    fencedDirectory({ senchoPath: '/srv/data', hostPath: '/srv/data' });
+    const { docker, createContainer } = daemon([bindVolume('media_data', '/srv/data/media'), localVolume('plain', null)]);
+    vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue(docker);
+    const { VolumeBrowserService } = await import('../services/VolumeBrowserService');
+    const browser = VolumeBrowserService.getInstance(1);
+    const refusal = { code: 'data_restore', message: expect.stringMatching(/overlaps the directory "\/srv\/data"/) };
+    await expect(browser.deletePath('media_data', 'albums', true)).rejects.toMatchObject(refusal);
+    await expect(browser.listDir('media_data', '')).rejects.toMatchObject(refusal);
+    expect(createContainer).not.toHaveBeenCalled();
+    await expect(browser.deletePath('plain', 'albums', true)).rejects.toThrow('a helper was created');
   });
 });
 

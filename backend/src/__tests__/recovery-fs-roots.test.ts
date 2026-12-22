@@ -381,18 +381,18 @@ describe('container matching', () => {
   const bind = (Source: string, RW = true) => ({ Mounts: [{ Type: 'bind', Source, Destination: '/x', RW }] });
 
   it('matches equal, inside and read-write ancestor binds, and an alias spelling', async () => {
-    expect((await roots.matchContainerToRoot(bind('/srv/app/data'), root, null)).depends).toBe(true);
-    expect((await roots.matchContainerToRoot(bind('/srv/app/data/db', false), root, null)).depends).toBe(true);
-    expect((await roots.matchContainerToRoot(bind('/srv/app'), root, null)).depends).toBe(true);
-    expect((await roots.matchContainerToRoot(bind('/srv/link-data'), root, null)).depends).toBe(true);
-    expect((await roots.matchContainerToRoot(bind('/srv/app/data/'), root, null)).depends).toBe(true);
+    expect((await roots.matchContainerToRoot(bind('/srv/app/data'), root, null, new Map())).depends).toBe(true);
+    expect((await roots.matchContainerToRoot(bind('/srv/app/data/db', false), root, null, new Map())).depends).toBe(true);
+    expect((await roots.matchContainerToRoot(bind('/srv/app'), root, null, new Map())).depends).toBe(true);
+    expect((await roots.matchContainerToRoot(bind('/srv/link-data'), root, null, new Map())).depends).toBe(true);
+    expect((await roots.matchContainerToRoot(bind('/srv/app/data/'), root, null, new Map())).depends).toBe(true);
   });
 
   it('makes a read-only ancestor an observer and a sibling with a shared prefix nothing', async () => {
-    expect(await roots.matchContainerToRoot(bind('/', false), root, null)).toEqual({ depends: false, observes: true, unproven: false });
-    expect(await roots.matchContainerToRoot(bind('/srv/app/database'), root, null)).toEqual({ depends: false, observes: false, unproven: false });
-    expect(await roots.matchContainerToRoot({ Mounts: [{ Type: 'volume', Source: '/srv/app/data' }] }, root, null))
-      .toEqual({ depends: false, observes: false, unproven: false });
+    expect(await roots.matchContainerToRoot(bind('/', false), root, null, new Map())).toEqual({ depends: false, observes: true, unproven: false, throughVolume: false });
+    expect(await roots.matchContainerToRoot(bind('/srv/app/database'), root, null, new Map())).toEqual({ depends: false, observes: false, unproven: false, throughVolume: false });
+    expect(await roots.matchContainerToRoot({ Mounts: [{ Type: 'volume', Name: 'plain', Source: '/srv/app/data' }] }, root, null, new Map([['plain', null]])))
+      .toEqual({ depends: false, observes: false, unproven: false, throughVolume: false });
   });
 
   it('catches a symlinked spelling by mapping the container source into Sencho\'s namespace', async () => {
@@ -402,10 +402,10 @@ describe('container matching', () => {
     fs.symlinkSync(real, link);
     const target = { senchoPath: real, hostPath: '/host/real', aliases: [] };
     // Not containerized: the container's source is Sencho's own path, resolved.
-    expect((await roots.matchContainerToRoot(bind(link), target, null)).depends).toBe(true);
+    expect((await roots.matchContainerToRoot(bind(link), target, null, new Map())).depends).toBe(true);
     // Containerized: the source maps through Sencho's mount, then resolves.
     const mounts = [{ source: '/hostside', destination: linkParent }];
-    expect((await roots.matchContainerToRoot(bind('/hostside/data'), target, mounts)).depends).toBe(true);
+    expect((await roots.matchContainerToRoot(bind('/hostside/data'), target, mounts, new Map())).depends).toBe(true);
   });
 });
 

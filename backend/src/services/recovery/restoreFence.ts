@@ -6,7 +6,7 @@ import { recoveryDb } from './recoveryDb';
 import { parseFsTargetPaths, type FsTargetPaths } from './fsTargets';
 import { RecoveryError } from './redaction';
 import type { RestoreFenceState } from './restoreIntents';
-import type { OwnMounts } from './fsRoots';
+import type { ContainerMount, OwnMounts } from './fsRoots';
 
 /**
  * The durable restore fence.
@@ -552,6 +552,64 @@ export async function waitForWorkBeforeFence(fsTarget: FsTargetPaths | null): Pr
   return null;
 }
 
+/** A container's mounts compared with the fenced directories. */
+export interface MountFenceMatch {
+  refusal: DataRestoreFenceError | null;
+  /**
+   * The refusal for a directory fenced after the match, which was never compared
+   * with these mounts. Evaluated at registration, which is synchronous with the
+   * fence write, so a fence is either matched or seen here; the caller retries.
+   */
+  recheck: () => DataRestoreFenceError | null;
+}
+
+/**
+ * Compare the mounts of a container about to start with every fenced host
+ * directory, by the dependency rule: a bind of it, of a path inside it, or of an
+ * ancestor that can write it, directly or through a named volume. A read-only
+ * ancestor (a monitoring agent) still starts. Docker's volumes are listed only
+ * while a directory is fenced.
+ */
+export async function matchMountsToFencedDirectories(
+  docker: Pick<Docker, 'listVolumes'>,
+  mounts: readonly ContainerMount[],
+  subject: 'container' | 'browse',
+): Promise<MountFenceMatch> {
+  const { matchContainerToRoot, readOwnMounts, readsHostPath, readVolumeBindSources } = await import('./fsRoots');
+  const fsTargets = RestoreFenceStore.getInstance().liveFencedFsTargets();
+  // With nothing to compare yet, any volume could be a directory fenced later.
+  const volumeBinds = fsTargets.length > 0 ? await readVolumeBindSources(docker) : 'unreadable';
+  const onHostPath = mounts.some((mount) => readsHostPath(mount, volumeBinds));
+  const checked = new Set<string>();
+  const recheck = (): DataRestoreFenceError | null => {
+    if (!onHostPath) return null;
+    const unchecked = RestoreFenceStore.getInstance().liveFencedFsTargets().find((target) => !checked.has(target.hostPath));
+    return unchecked ? new DataRestoreFenceError(unchecked.hostPath, subject === 'browse' ? 'files_recheck' : 'recheck', 'directory') : null;
+  };
+  if (fsTargets.length === 0 || !onHostPath) return { refusal: null, recheck };
+  // `null` means Sencho is not in a container, so its paths are the host's.
+  // Mounts that cannot be read are not that: without them a symlinked or
+  // second spelling of the fenced directory cannot be recognised, so a start
+  // that reads any host path is refused until they can be read again.
+  const ownMounts = await readOwnMounts().catch(() => 'unreadable' as const);
+  if (ownMounts === 'unreadable') {
+    return { refusal: new DataRestoreFenceError(fsTargets[0].hostPath, 'unproven', 'directory'), recheck };
+  }
+  for (const target of fsTargets) {
+    const match = await matchContainerToRoot({ Mounts: [...mounts] }, target, ownMounts, volumeBinds);
+    if (match.depends || match.throughVolume) {
+      return { refusal: new DataRestoreFenceError(target.hostPath, subject, 'directory'), recheck };
+    }
+    // A mount whose relationship to the fenced directory could not be read
+    // could be another spelling of it: refused like an unreadable mount table.
+    if (match.unproven) {
+      return { refusal: new DataRestoreFenceError(target.hostPath, 'unproven', 'directory'), recheck };
+    }
+    checked.add(target.hostPath);
+  }
+  return { refusal: null, recheck };
+}
+
 /**
  * Start or restart one container unless a volume it mounts is fenced. Called
  * from `DockerController`, through which every single-container start and
@@ -560,12 +618,12 @@ export async function waitForWorkBeforeFence(fsTarget: FsTargetPaths | null): Pr
  * fence installed a moment later has to find this start.
  */
 export async function startContainerUnderFence<T>(
-  docker: FenceDocker,
+  docker: FenceDocker & Pick<Docker, 'listVolumes'>,
   containerId: string,
   start: () => Promise<T>,
 ): Promise<T> {
   if (RestoreFenceStore.getInstance().liveFencedVolumeNames().length === 0) return startUnderFence([], start);
-  let mounts: Array<{ Type?: string; Name?: string; Source?: string; RW?: boolean }>;
+  let mounts: ContainerMount[];
   try {
     const inspected = await (docker.getContainer(containerId) as unknown as InspectableContainer).inspect();
     mounts = inspected.Mounts ?? [];
@@ -576,44 +634,9 @@ export async function startContainerUnderFence<T>(
   const names = mounts
     .filter((m) => m.Type === 'volume' && m.Name !== undefined)
     .map((m) => m.Name as string);
-  // A host directory under a fence is matched by the dependency rule: a bind of
-  // it, of a path inside it, or of an ancestor that can write it. A read-only
-  // ancestor (a monitoring agent) still starts.
-  const fsTargets = RestoreFenceStore.getInstance().liveFencedFsTargets();
-  const bindsHostPath = mounts.some((m) => m.Type === 'bind');
-  const checked = new Set<string>();
-  if (fsTargets.length > 0 && bindsHostPath) {
-    const { matchContainerToRoot, readOwnMounts } = await import('./fsRoots');
-    // `null` means Sencho is not in a container, so its paths are the host's.
-    // Mounts that cannot be read are not that: without them a symlinked or
-    // second spelling of the fenced directory cannot be recognised, so a start
-    // that binds any host path is refused until they can be read again.
-    const ownMounts = await readOwnMounts().catch(() => 'unreadable' as const);
-    if (ownMounts === 'unreadable') {
-      return Promise.reject(new DataRestoreFenceError(fsTargets[0].hostPath, 'unproven', 'directory'));
-    }
-    for (const target of fsTargets) {
-      const match = await matchContainerToRoot({ Mounts: mounts }, target, ownMounts);
-      if (match.depends) {
-        return Promise.reject(new DataRestoreFenceError(target.hostPath, 'container', 'directory'));
-      }
-      // A bind whose relationship to the fenced directory could not be read
-      // could be another spelling of it: refused like an unreadable mount table.
-      if (match.unproven) {
-        return Promise.reject(new DataRestoreFenceError(target.hostPath, 'unproven', 'directory'));
-      }
-      checked.add(target.hostPath);
-    }
-  }
-  // A directory fenced after the match above was never compared with this
-  // container. It is refused at registration, which is synchronous with the
-  // fence write, so a fence is either matched or seen here; the caller retries.
-  const recheck = (): DataRestoreFenceError | null => {
-    if (!bindsHostPath) return null;
-    const unchecked = RestoreFenceStore.getInstance().liveFencedFsTargets().find((target) => !checked.has(target.hostPath));
-    return unchecked ? new DataRestoreFenceError(unchecked.hostPath, 'recheck', 'directory') : null;
-  };
-  return startUnderFence(names, start, 'container', recheck);
+  const directories = await matchMountsToFencedDirectories(docker, mounts, 'container');
+  if (directories.refusal) throw directories.refusal;
+  return startUnderFence(names, start, 'container', directories.recheck);
 }
 
 // --- Stack file work under a directory fence --------------------------------

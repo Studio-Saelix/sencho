@@ -47,8 +47,10 @@ import {
   proveHostRoot,
   readFsRootEnvironment,
   readOwnMounts,
+  readVolumeBindSources,
   resolveFsRootDependents,
   type FsRootLocation,
+  type VolumeBindSources,
   type FsTargetPaths,
 } from './fsRoots';
 import type { ProvenHostRoot } from './hostRoots';
@@ -414,12 +416,18 @@ async function intentHostRoot(
   return proven.root;
 }
 
+const FS_VOLUMES_UNREADABLE_DETAIL =
+  'Docker did not list the volumes of this node, so Sencho cannot tell whether one of them points into this directory. Check the Docker endpoint, then try again.';
+const FS_VOLUME_OVERLAP_DETAIL =
+  'A container on this node reaches this directory through a Docker volume created with o=bind, so Sencho cannot prove the directory is clear to overwrite. Remove that container, or have it bind the directory directly, then preview again. You can also restore the point into a new volume.';
+
 /**
  * Every container that mounts the target, with the facts the preview shows. For
  * a host directory, a container depends on it by the rule in `dependsOnRoot`;
  * a read-only ancestor is not fenced, and Sencho's own container never is. A
- * container whose binds cannot be proven clear of the directory throws
- * `identity_unknown`: at the preview and the admission that refuses the
+ * container that cannot be proven clear of the directory, or that reaches it
+ * through a named volume, throws `identity_unknown`, and so does a node whose
+ * volumes cannot be listed: at the preview and the admission that refuses the
  * overwrite, and on a later check it settles the restore as a rollback.
  */
 async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarget | string): Promise<OverwriteContainerFact[]> {
@@ -433,14 +441,16 @@ async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarg
   }>;
   const projectToStack = await projectToStackMap(deps.nodeId, deps.knownStackNames);
   const ownMounts = resolved.kind === 'bind_root' ? await readOwnMounts() : null;
+  const volumeBinds: VolumeBindSources = resolved.kind === 'bind_root' ? await readVolumeBindSources(deps.docker) : new Map();
+  if (volumeBinds === 'unreadable') throw new RecoveryError('identity_unknown', { detail: FS_VOLUMES_UNREADABLE_DETAIL });
   const facts: OverwriteContainerFact[] = [];
   for (const container of listed) {
     if (resolved.kind === 'named_volume') {
       if (!(container.Mounts ?? []).some((m) => m.Type === 'volume' && m.Name === resolved.volumeName)) continue;
     } else {
       if (SelfIdentityService.getInstance().isOwnContainer(container.Id)) continue;
-      const match = await matchContainerToRoot(container, resolved.location, ownMounts);
-      // A container whose binds cannot be proven clear of the directory could be
+      const match = await matchContainerToRoot(container, resolved.location, ownMounts, volumeBinds);
+      // A container whose mounts cannot be proven clear of the directory could be
       // writing it under another spelling: the overwrite cannot say which
       // workloads to stop, so it is refused rather than run beside one.
       if (match.unproven) {
@@ -450,7 +460,7 @@ async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarg
           '[Recovery] Cannot prove that container %s stays clear of the directory; refusing the overwrite.',
           sanitizeForLog(containerName(container) || container.Id),
         );
-        throw new RecoveryError('identity_unknown');
+        throw new RecoveryError('identity_unknown', match.throughVolume ? { detail: FS_VOLUME_OVERLAP_DETAIL } : {});
       }
       if (!match.depends) continue;
     }

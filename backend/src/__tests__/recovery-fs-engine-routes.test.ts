@@ -20,7 +20,11 @@ import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTes
 import type { HelperRunSpec } from '../services/recovery/restic/helperRunner';
 import type { GitOpsApplicationRow } from '../services/gitops/types';
 
-const models = vi.hoisted(() => ({ byStack: {} as Record<string, Array<{ source: string; target: string; read_only?: boolean }>> }));
+const models = vi.hoisted(() => ({
+  byStack: {} as Record<string, Array<{ source: string; target: string; read_only?: boolean }>>,
+  /** A named volume of `o=bind` the stack's service mounts, by the directory it names. */
+  volumeDeviceByStack: {} as Record<string, string>,
+}));
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
@@ -44,17 +48,23 @@ vi.mock('../services/ComposeService', () => ({
           });
         if (!readable) return { rendered: null, stderr: 'no compose file', timedOut: false };
         const binds = models.byStack[stackName] ?? [];
+        const device = models.volumeDeviceByStack[stackName];
         return {
           rendered: JSON.stringify({
             name: stackName,
             services: {
               app: {
                 image: 'nginx',
-                volumes: binds.map((b) => ({ type: 'bind', source: b.source, target: b.target, read_only: b.read_only === true })),
+                volumes: [
+                  ...binds.map((b) => ({ type: 'bind', source: b.source, target: b.target, read_only: b.read_only === true })),
+                  ...(device ? [{ type: 'volume', source: 'media', target: '/media' }] : []),
+                ],
               },
             },
             networks: {},
-            volumes: {},
+            volumes: device
+              ? { media: { name: `${stackName}_media`, driver: 'local', driver_opts: { type: 'none', o: 'bind', device } } }
+              : {},
           }),
           stderr: '',
           timedOut: false,
@@ -84,6 +94,8 @@ let daemonView: Record<string, string> = {};
 let nestedMounts: string[] = [];
 let helperRuns: HelperRunSpec[] = [];
 let containers: Array<Record<string, unknown>> = [];
+/** What the daemon lists as volumes; an error when it refuses to. */
+let volumes: Array<Record<string, unknown>> | Error = [];
 /** Names the work-directory probe reports at a root's top level. */
 let topWorkDirs: string[] = [];
 /** What the daemon says its data root is; undefined when it does not say. */
@@ -147,7 +159,10 @@ async function stubDocker(): Promise<void> {
   const DockerController = (await import('../services/DockerController')).default;
   vi.spyOn(DockerController.prototype, 'getDocker').mockReturnValue({
     info: async () => ({ ID: 'engine-fs', ...(dockerRootDir === undefined ? {} : { DockerRootDir: dockerRootDir }) }),
-    listVolumes: async () => ({ Volumes: [] }),
+    listVolumes: async () => {
+      if (volumes instanceof Error) throw volumes;
+      return { Volumes: volumes };
+    },
     listContainers: async () => containers,
     getVolume: () => ({ inspect: async () => { throw Object.assign(new Error('no such volume'), { statusCode: 404 }); } }),
     getContainer: (id: string) => ({
@@ -324,6 +339,8 @@ beforeEach(async () => {
   fs.rmSync(process.env.COMPOSE_DIR as string, { recursive: true, force: true });
   fs.mkdirSync(process.env.COMPOSE_DIR as string, { recursive: true });
   models.byStack = {};
+  models.volumeDeviceByStack = {};
+  volumes = [];
   daemonView = {};
   nestedMounts = [];
   helperRuns = [];
@@ -765,6 +782,57 @@ describe('overwriting a host directory', () => {
     const clear = await preview(pointId);
     expect(clear.status).toBe(200);
     expect(clear.body.target).toMatchObject({ hostPath: data, eligible: true });
+  });
+
+  it('refuses to overwrite a directory a container reaches through a named volume, and says why', async () => {
+    const { pointId, data } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const before = await preview(pointId);
+    volumes = [{ Name: 'media_data', Driver: 'local', Options: { type: 'none', o: 'bind', device: path.join(data, 'media') } }];
+    containers = [{ Id: 'media-1', Names: ['/media-1'], State: 'exited', Labels: {}, Mounts: [{ Type: 'volume', Name: 'media_data', RW: true }] }];
+    const res = await preview(pointId);
+    const confirm = await request(app).post(`/api/recovery/points/${pointId}/overwrite`).set('Cookie', adminCookie)
+      .send({ idempotencyKey: randomUUID(), confirmationToken: before.body.confirmation.token, confirmHostPath: data });
+    for (const refused of [res, confirm]) {
+      expect(refused.status).toBe(409);
+      expect(refused.body).toMatchObject({ errorClass: 'identity_unknown', error: expect.stringMatching(/through a Docker volume created with o=bind/) });
+      expect(JSON.stringify(refused.body)).not.toContain('media-1');
+    }
+    expect(recoveryDbModule.recoveryDb().prepare('SELECT COUNT(*) AS n FROM recovery_restore_intents').get()).toEqual({ n: 0 });
+    // The same volume somewhere else is no part of the overwrite.
+    volumes = [{ Name: 'media_data', Driver: 'local', Options: { type: 'none', o: 'bind', device: path.join(shared, 'elsewhere') } }];
+    expect((await preview(pointId)).body.target).toMatchObject({ hostPath: data, eligible: true });
+  });
+
+  it('refuses to overwrite a directory while the node\'s volumes cannot be listed', async () => {
+    const { pointId } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    volumes = new Error('forbidden');
+    const res = await preview(pointId);
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ errorClass: 'identity_unknown', error: expect.stringMatching(/did not list the volumes/) });
+  });
+
+  it('counts a stack that declares such a volume with no container in the access check and the fence', async () => {
+    const { pointId, data } = await capturedPoint();
+    stackDir('media');
+    models.volumeDeviceByStack.media = path.join(data, 'media');
+    expect((await preview(pointId, await editorOf('web'))).status).toBe(403);
+    const cookie = await editorOf('web', 'media');
+    const allowed = await preview(pointId, cookie);
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.target.eligible).toBe(true);
+    const admitted = await request(app).post(`/api/recovery/points/${pointId}/overwrite`).set('Cookie', cookie)
+      .send({ idempotencyKey: randomUUID(), confirmationToken: allowed.body.confirmation.token, confirmHostPath: data });
+    expect(admitted.status).toBe(202);
+    const intent = recoveryDbModule.recoveryDb().prepare('SELECT id, dependent_stacks_json AS stacks FROM recovery_restore_intents WHERE operation_id = ?')
+      .get(admitted.body.operation.id) as { id: string; stacks: string };
+    expect(JSON.parse(intent.stacks)).toEqual(['media', 'web']);
+    await service().whenIdleForTests();
+    // The recorded set is what refuses its deploy while the fence is held.
+    const { RestoreFenceStore } = await import('../services/recovery/restoreFence');
+    RestoreFenceStore.getInstance().setFenceState(intent.id, 'held');
+    expect(RestoreFenceStore.getInstance().isStackFenced('media')).toBe(true);
   });
 
   it('refuses as unknown, not as undeclared, when the only declaration of the directory cannot be placed', async () => {

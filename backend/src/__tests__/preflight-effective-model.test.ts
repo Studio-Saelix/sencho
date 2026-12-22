@@ -94,6 +94,17 @@ describe('parseEffectiveModel', () => {
     expect(m.volumes.cache).toEqual({ name: 'myapp_cache', external: false, internal: false, ...emptyResourceExtras });
   });
 
+  it('keeps the host path of a volume declared with o=bind, and of no other volume', () => {
+    const volume = (driver_opts: Record<string, string>, driver?: string) => ({ driver_opts, driver });
+    const { volumes } = parseEffectiveModel({ volumes: {
+      media: volume({ type: 'none', o: 'bind', device: '/srv/media/' }),
+      flags: volume({ type: 'none', o: 'ro, rbind', device: '/srv/media' }, 'local'),
+      nfs: volume({ type: 'nfs', o: 'addr=10.0.0.5,rw', device: ':/srv/media' }),
+      plugin: volume({ o: 'bind', device: '/srv/media' }, 'other'),
+    } }, 'fallback');
+    expect(Object.values(volumes).map((v) => v.bindDevice)).toEqual(['/srv/media', '/srv/media', undefined, undefined]);
+  });
+
   it('parses service network membership (key-space) with aliases', () => {
     const web = parseEffectiveModel(render(), 'fallback').services[0];
     expect(web.networks).toEqual([

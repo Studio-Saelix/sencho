@@ -85,6 +85,15 @@ export interface FsRootDeclaration {
   readonly: boolean;
 }
 
+/** One service's use of a named volume, with the host path the volume is declared to mount. */
+export interface DeclaredVolumeMount {
+  /** Resolved Docker volume name. */
+  name: string;
+  /** The declared `o=bind` device, or null when the declaration names none (an external volume, for one). */
+  bindDevice: string | null;
+  readOnly: boolean;
+}
+
 /** One stack's recovery roots, with how its model was read. */
 export interface FsRootListing {
   /**
@@ -95,6 +104,8 @@ export interface FsRootListing {
    */
   outcome: 'rendered' | 'absent' | 'unrenderable';
   roots: FsRootDeclaration[];
+  /** The named volumes the services mount. Present only when the model was rendered. */
+  volumeMounts?: DeclaredVolumeMount[];
 }
 
 export interface StackFileRoot {
@@ -639,7 +650,13 @@ export class StackFileRootsService {
       });
     }
     source.declaredSources.sort();
-    const listing: FsRootListing = { outcome: 'rendered', roots };
+    const volumeMounts: DeclaredVolumeMount[] = [];
+    for (const mount of model.services.flatMap((service) => service.storageMounts ?? [])) {
+      if (mount.type !== 'named' || !mount.source) continue;
+      const volume = model.volumes[mount.source];
+      volumeMounts.push({ name: volume?.name ?? mount.source, bindDevice: volume?.bindDevice ?? null, readOnly: mount.readOnly });
+    }
+    const listing: FsRootListing = { outcome: 'rendered', roots, volumeMounts };
     fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
     return listing;
   }

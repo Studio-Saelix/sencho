@@ -654,6 +654,12 @@ export class VolumeBrowserService {
     const stderrStream = new Writable({ write(chunk, _enc, cb) { stderrChunks.push(chunk); cb(); } });
     const wantStdin = opts.stdin !== undefined;
 
+    // A volume can be a host directory a restore holds, whatever its own name:
+    // refused before a helper exists, for a read as well as a write.
+    const { matchMountsToFencedDirectories, startUnderFence } = await import('./recovery/restoreFence');
+    const directories = await matchMountsToFencedDirectories(docker, [{ Type: 'volume', Name: volumeName }], 'browse');
+    if (directories.refusal) throw directories.refusal;
+
     // Manual lifecycle (create -> attach -> start -> wait -> remove). Using
     // dockerode's docker.run() with AutoRemove races: Docker can delete the
     // container before run()'s internal wait() callback fires, surfacing as
@@ -703,8 +709,7 @@ export class VolumeBrowserService {
       // The helper mounts the volume, so it is a start like any other: refused
       // once an overwrite fences the volume, and waited for if it was already
       // on its way when the fence went up.
-      const { startUnderFence } = await import('./recovery/restoreFence');
-      await startUnderFence([volumeName], () => container.start(), 'browse');
+      await startUnderFence([volumeName], () => container.start(), 'browse', directories.recheck);
       if (wantStdin && opts.stdin) {
         // Feed the file content to the container's stdin, then close it so the
         // helper's `cat > file` sees EOF and exits.
