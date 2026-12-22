@@ -167,7 +167,9 @@ Creating a stack with **Deploy now** also holds the stack operation lock from be
 
 Every repository-local input the project needs is materialized: the ordered compose files, implicit `compose.override.*` files, recursive `include:` and `extends.file` dependencies, service env files, file-backed configs and secrets, label files, and build contexts with `.dockerignore` semantics. The set is recorded in a versioned managed-project manifest, and each pull stages a candidate validated with the exact deployment invocation before anything on disk changes.
 
-Inputs that cannot be reproduced safely fail the pull with a message naming the path and the reason: URL includes, Git LFS pointers, submodule contents, symbolic links, oversized build contexts, and `include` or `extends` declarations that point outside the repository or use dynamic `${VAR}` paths. Nothing is applied until the declaration is fixed. A declared path may go through a folder link that stays inside the repository. A path through any other link fails the pull. Absolute host paths, host bind mounts, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
+Inputs that cannot be reproduced safely fail the pull with a message giving the reason and the path: URL includes, Git LFS pointers, submodule contents, unsupported symbolic links, files that cannot be read, oversized build contexts, and `include` or `extends` declarations that point outside the repository or use dynamic `${VAR}` paths. For env files other than the synced one (the project `.env` included), configs, secrets, label files and URL includes the path is shown as `[redacted]`; when such a file is missing, unreadable or a link, the message names the declaration instead, for example `env_file in compose.yaml`. Nothing is applied until the declaration is fixed. Absolute host paths and bind mounts from them, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
+
+A declared path may pass through a folder that is a relative symbolic link to another folder in the repository. The pull fails when the declared file or build context is itself a link, when a link is absolute or leads outside the repository, or when a build context contains a link that its ignore file does not exclude.
 
 The project is bounded by file count, total bytes, per-file size, path depth, and build-context size, each adjustable with a `GITSOURCE_*` variable (see [Configuration](/getting-started/configuration)). Crossing a bound refuses the pull with the counts so far. Which Git features are supported at all is listed in [Git transport support](/features/git-transport-support).
 
@@ -196,7 +198,7 @@ Some read-only views, such as the dependency graph, drift snapshot, and networki
 - **One source links one stack on one node.** To run one repository on several nodes, use a [Git-managed Blueprint](/features/git-managed-blueprints).
 - **They do not delete what they do not manage.** Applying leaves unmanaged files on disk, and a rollback never touches named volumes or bind-mounted data.
 - **A commit SHA never moves.** A source whose ref is a full SHA changes only when you edit the ref.
-- **Not every Git feature is reproduced.** LFS pointers, submodule contents, symbolic links, and URL includes are refused; see [What a pull materializes](#what-a-pull-materializes).
+- **Not every Git feature is reproduced.** LFS pointers, submodule contents, most symbolic links, and URL includes are refused; see [What a pull materializes](#what-a-pull-materializes).
 
 ## Troubleshooting
 
