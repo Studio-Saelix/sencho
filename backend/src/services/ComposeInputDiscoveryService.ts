@@ -604,17 +604,23 @@ export class ComposeInputDiscoveryService {
                 // targets can carry `..` segments, and every read stays inside
                 // the project and under the per-file limit.
                 if (hasGitMetaSegment(repoPath)) return null;
-                const abs = path.resolve(rootDir, repoPath);
-                if (!isPathWithinBase(abs, path.resolve(rootDir))) return null;
+                const base = path.resolve(rootDir);
+                const abs = path.resolve(base, repoPath);
+                // Inline barrier at the read sink (CodeQL path-injection).
+                if (!abs.startsWith(base + path.sep)) return null;
+                let fd: number | undefined;
                 try {
-                    const st = fs.statSync(abs);
+                    fd = fs.openSync(abs, 'r');
+                    const st = fs.fstatSync(fd);
                     if (!st.isFile() || st.size > MAX_REPO_READ_BYTES) return null;
                     if (undecodedBytes > MAX_UNDECODED_BYTES) return null;
-                    const text = this.composeText(repoPath, fs.readFileSync(abs), refusals);
+                    const text = this.composeText(repoPath, fs.readFileSync(fd), refusals);
                     if (text === null) undecodedBytes += st.size;
                     return text;
                 } catch {
                     return null;
+                } finally {
+                    if (fd !== undefined) fs.closeSync(fd);
                 }
             },
         });
