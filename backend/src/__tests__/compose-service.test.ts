@@ -1306,9 +1306,14 @@ describe('ComposeService - same-named Compose project', () => {
   it.each([
     ['the project its render names', { rendered: JSON.stringify({ name: 'restored', services: {} }), stderr: '', code: 0, timedOut: false }, 'restored'],
     ['the live project when its render cannot be read', { rendered: null, stderr: 'boom', code: 1, timedOut: false }, 'shop'],
+    ['the live project when its render is not a model', { rendered: '[]', stderr: '', code: 0, timedOut: false }, 'shop'],
+    ['the live project when its render is not JSON', { rendered: 'name: x', stderr: '', code: 0, timedOut: false }, 'shop'],
+    ['the live project when its render throws', new Error('decrypted-value-in-error'), 'shop'],
   ])('refuses a recovery up before Compose runs, checking %s', async (_label, outcome, project) => {
     const svc = ComposeService.getInstance(1);
-    vi.spyOn(svc, 'renderConfig').mockResolvedValue(outcome as Awaited<ReturnType<ComposeService['renderConfig']>>);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    if (outcome instanceof Error) vi.spyOn(svc, 'renderConfig').mockRejectedValue(outcome);
+    else vi.spyOn(svc, 'renderConfig').mockResolvedValue(outcome as Awaited<ReturnType<ComposeService['renderConfig']>>);
     mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
     mockUpProjectClaim.mockResolvedValue({
       safe: false,
@@ -1322,6 +1327,9 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', project);
     expect(beforeUp).not.toHaveBeenCalled();
     expect(mockSpawn).not.toHaveBeenCalled();
+    // The render can run on a decrypt overlay, so its error text never reaches the log.
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('decrypted-value-in-error');
+    warn.mockRestore();
   });
 
   it('runs the caller\'s step once a recovery up passes its guards, before Compose is spawned', async () => {

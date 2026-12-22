@@ -3165,6 +3165,10 @@ export class ComposeService {
    * (`--pull never --no-build`). Used by manual rollback and deploy/update
    * compensation. When `invocation` is set, Compose args come from the
    * generation capture instead of the live database-derived invocation.
+   * `beforeUp` runs once every guard has passed, just before Compose is
+   * spawned; a refused up never runs it, and a Compose failure after it does
+   * not undo it. A project another folder claims refuses the up with
+   * `ComposeProjectClaimError`.
    */
   async composeUpWithRecoveryOverride(
     stackName: string,
