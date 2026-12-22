@@ -2148,9 +2148,9 @@ export class DatabaseService {
         last_fired_at INTEGER DEFAULT 0
       );
 
-      -- FK cascade is declarative only: PRAGMA foreign_keys is never enabled
-      -- on this connection, so parent deletes must remove children explicitly
-      -- (see deleteStackAlert).
+      -- The driver enforces foreign keys on this connection, so dropping or
+      -- deleting from stack_alerts cascades here. deleteStackAlert also removes
+      -- the children explicitly.
       CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
         alert_id INTEGER NOT NULL,
         service_name TEXT NOT NULL,
@@ -4334,7 +4334,7 @@ stmt.run('gitops_schema_version', '1');
 
     private migrateNodeSealingKeys(): void {
         try {
-            // FK is declarative only (foreign_keys pragma off); deleteNode removes children.
+            // FK is enforced, so removing a node cascades here; deleteNode also removes children.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS node_sealing_keys (
                     node_id INTEGER PRIMARY KEY,
@@ -4352,7 +4352,7 @@ stmt.run('gitops_schema_version', '1');
     private migrateStackAlertServiceScope(): void {
         this.tryAddColumn('stack_alerts', 'service_name', 'TEXT');
         try {
-            // FK is not enforced (foreign_keys pragma off); deleteStackAlert removes children.
+            // FK is enforced, so removing an alert cascades here; deleteStackAlert also removes children.
             this.db.prepare(`
                 CREATE TABLE IF NOT EXISTS stack_alert_service_cooldowns (
                     alert_id INTEGER NOT NULL,
@@ -4703,9 +4703,10 @@ stmt.run('gitops_schema_version', '1');
     /**
      * Rebuild blueprints when the content-origin pairing CHECK is missing.
      * Additive ALTER TABLE cannot install a two-column CHECK, so older DBs
-     * follow the health_gate_runs rebuild: drop a stale temp table, copy in
-     * one transaction, then recreate indexes. Existing Inline rows stay
-     * inline with a null application_id; compose_content stays NOT NULL.
+     * copy the rows into a new table and swap it in. blueprint_deployments
+     * references this table with ON DELETE CASCADE, so the swap must run with
+     * foreign keys off or the DROP deletes every deployment. Existing Inline
+     * rows stay inline with a null application_id; compose_content stays NOT NULL.
      */
     private migrateBlueprintContentBinding(): void {
         const tableSql = (this.db.prepare(
@@ -4729,9 +4730,9 @@ stmt.run('gitops_schema_version', '1');
         const originExpr = colNames.has('content_origin') ? 'content_origin' : "'inline'";
         const applicationExpr = colNames.has('application_id') ? 'application_id' : 'NULL';
 
-        this.db.exec('DROP TABLE IF EXISTS blueprints_new');
-        this.db.transaction(() => {
+        this.rebuildReferencedTable(() => {
             this.db.exec(`
+                DROP TABLE IF EXISTS blueprints_new;
                 CREATE TABLE blueprints_new (${this.blueprintsTableBodySql()});
                 INSERT INTO blueprints_new (
                     id, name, description, compose_content, selector_json, drift_mode,
@@ -4751,7 +4752,32 @@ stmt.run('gitops_schema_version', '1');
                 ALTER TABLE blueprints_new RENAME TO blueprints;
             `);
             this.ensureBlueprintsApplicationIndex();
-        })();
+        });
+    }
+
+    /**
+     * Run a drop-and-rename rebuild of a table that other tables reference.
+     * The connection enforces foreign keys (the driver turns them on), and with
+     * them on, DROP TABLE deletes the parent rows first and cascades into the
+     * children. The pragma is ignored inside a transaction, so it is switched
+     * around one. Any failure rolls the whole rebuild back and stops startup;
+     * the next start runs it again. Rows that were already orphaned are left
+     * alone: only an orphan the rebuild adds is a failure.
+     */
+    private rebuildReferencedTable(rebuild: () => void): void {
+        const countOrphans = () => (this.db.pragma('foreign_key_check') as unknown[]).length;
+        this.db.pragma('foreign_keys = OFF');
+        try {
+            this.db.transaction(() => {
+                const orphansBefore = countOrphans();
+                rebuild();
+                if (countOrphans() > orphansBefore) {
+                    throw new Error('Table rebuild would leave a row without its parent');
+                }
+            })();
+        } finally {
+            this.db.pragma('foreign_keys = ON');
+        }
     }
 
     private migrateFleetSyncStickyError(): void {
