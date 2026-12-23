@@ -340,6 +340,47 @@ test.describe('Resizable stacks sidebar', () => {
     await context.close();
   });
 
+  test('dragging the stack list scrollbar scrolls the list and keeps the width', async ({ browser }) => {
+    const stackNames = Array.from({ length: 12 }, (_, i) => `sidebar-scroll-e2e-${i}`);
+    // A short viewport so a dozen stacks overflow the list.
+    const context = await browser.newContext({ viewport: { width: 1280, height: 500 } });
+    try {
+      for (const stackName of stackNames) {
+        await admin!.delete(`/api/stacks/${stackName}`);
+        const created = await admin!.post('/api/stacks', { data: { stackName } });
+        expect(created.ok()).toBe(true);
+      }
+      await putDomain(prefUser!.request, prefUser!.userId, 'appearance',
+        { ...APPEARANCE_DOC, sidebarMode: 'resizable', sidebarWidth: 256 });
+      const page = await context.newPage();
+      await loginAs(page, SUITE_USER, TEST_PASSWORD, { viewerSafe: true });
+      await waitForShellReady(page);
+
+      const list = pane(page).locator('[data-radix-scroll-area-viewport]');
+      await expect.poll(() => list.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0);
+      await list.hover();
+      const scrollbar = pane(page).locator('[data-orientation="vertical"]');
+      const bar = await scrollbar.boundingBox();
+      const thumb = await scrollbar.locator('> div').boundingBox();
+      expect(bar).not.toBeNull();
+      expect(thumb).not.toBeNull();
+
+      // Grab the thumb by its right side, the part nearest the sidebar divider.
+      const x = bar!.x + bar!.width - 2;
+      const y = thumb!.y + thumb!.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 6, y + 60, { steps: 4 });
+      await page.mouse.up();
+
+      await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      await expect(pane(page)).toHaveAttribute('style', /width: 256px/);
+    } finally {
+      await context.close();
+      for (const stackName of stackNames) await admin!.delete(`/api/stacks/${stackName}`);
+    }
+  });
+
   test('mobile viewport shows no handle and unchanged layout', async ({ browser }) => {
     const context = await browser.newContext();
     const page = await context.newPage();

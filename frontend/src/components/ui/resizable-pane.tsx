@@ -7,6 +7,9 @@ export interface ResizablePaneConfig {
   minComplementWidth: number;
   separatorSize: number;
   boundsFootprint: number;
+  /** Start the grab area at the divider and reach rightwards instead of centring
+   *  it, so it never covers the scrollbar of a pane on the left. */
+  grabAreaStartsAtSeparator?: boolean;
   keyboardStep: number;
   /** The default width stands for "no chosen width": the pane takes half of the
    *  shared space until the user picks a size. */
@@ -148,6 +151,8 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
     onCommitWidth(nextWidth);
   }, [applyPaneWidth, config.bounds.default, config.evenSplitAtDefault, effectiveMax, onCommitWidth]);
 
+  const grabAreaPosition = config.grabAreaStartsAtSeparator ? 'left-0' : 'left-1/2 -translate-x-1/2';
+
   const pane = (
     <div ref={paneRef} id={paneId} data-testid={`${config.testId}-pane`} className={config.paneClassName} style={{ width: effectiveWidth }}>
       {children}
@@ -179,11 +184,11 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
       onDoubleClick={onDoubleClick}
     >
       <span
-        className="absolute inset-y-0 left-1/2 -translate-x-1/2"
+        className={`absolute inset-y-0 ${grabAreaPosition}`}
         style={{ width: config.boundsFootprint }}
         aria-hidden
       >
-        <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-glass-border transition-colors group-hover:bg-brand group-focus-visible:bg-brand group-data-[dragging]:bg-brand" />
+        <span className={`absolute inset-y-0 w-px ${grabAreaPosition} bg-glass-border transition-colors group-hover:bg-brand group-focus-visible:bg-brand group-data-[dragging]:bg-brand`} />
       </span>
     </div>
   );
