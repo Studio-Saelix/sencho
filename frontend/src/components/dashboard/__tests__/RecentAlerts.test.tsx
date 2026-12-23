@@ -323,6 +323,7 @@ describe('RecentAlerts fixed height', () => {
 });
 
 
+vi.mock('@/context/NodeContext', () => ({ useNodes: () => ({ nodes: [] }) }));
 vi.mock('@/lib/muteRules', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/muteRules')>()),
   createMuteFromNotification: vi.fn().mockResolvedValue(true),
@@ -386,7 +387,7 @@ describe('RecentAlerts read and mute', () => {
     await user.click(screen.getByRole('button', { name: /^Mute options: / }));
     await user.click(await screen.findByRole('menuitem', { name: 'Mute this stack' }));
 
-    expect(createMuteFromNotification).toHaveBeenCalledWith(expect.objectContaining({ id: 9 }), 'stack');
+    expect(createMuteFromNotification).toHaveBeenCalledWith(expect.objectContaining({ id: 9 }), 'stack', null);
     expect(navigation.open).not.toHaveBeenCalled();
   });
 

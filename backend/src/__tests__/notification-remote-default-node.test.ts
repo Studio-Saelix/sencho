@@ -178,6 +178,24 @@ describe('the node a notification route may be scoped to', () => {
   });
 });
 
+describe('creating a mute rule while a remote node is the default', () => {
+  const create = (nodeId?: number) => {
+    const req = request(app).post('/api/notification-suppression-rules').set('Cookie', cookie);
+    return (nodeId === undefined ? req : req.set('x-node-id', String(nodeId))).send({
+      name: 'quick mute', node_id: localId, stack_patterns: [], label_ids: null, categories: null, levels: null,
+      applies_to: 'both', enabled: true, expires_at: null, schedule: null,
+    });
+  };
+
+  it('works when the request names this instance, and is refused when it names no node or the remote', async () => {
+    expect((await create(localId)).status).toBe(201);
+    for (const res of [await create(), await create(remoteId)]) {
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe('HUB_ONLY_ENDPOINT');
+    }
+  });
+});
+
 describe('alerts raised while the local node is the default', () => {
   it('are filed locally and ignore rules saved for a remote node', async () => {
     setDefault(localId);
