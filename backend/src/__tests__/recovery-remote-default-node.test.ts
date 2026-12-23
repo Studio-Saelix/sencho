@@ -8,6 +8,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 
 const HOUR = 60 * 60 * 1000;
+const GRACE = 5 * 60 * 1000;
 const SLOT1 = Date.UTC(2026, 11, 6, 1, 0, 0);
 const SLOT2 = SLOT1 + HOUR;
 const OWN_CONTAINER = 'a'.repeat(64);
@@ -207,6 +208,23 @@ describe.each([
     expect(admitRemote).not.toHaveBeenCalled();
     expect(alertNodes).toEqual([localId]);
     expect(requestedDockerIds).not.toContain(remoteId);
+  });
+
+  it('alerts once, for this machine, when the engine is still not ready after the grace period', async () => {
+    const scheduler = RecoveryRetentionScheduler.getInstance();
+    const alerts: Array<{ level: string; nodeId: number }> = [];
+    scheduler.setAlertForTests(async (level, _message, nodeId) => { alerts.push({ level, nodeId }); });
+    const lastSlot = () => schedulerState.SchedulerStateStore.getInstance().read().lastSlot;
+    expect(RecoveryEngineService.getInstance(localId).isReady()).toBe(false);
+
+    await scheduler.tick(SLOT2 + GRACE);
+    expect(alerts).toEqual([]);
+    expect(lastSlot()).toBe(SLOT1);
+
+    await scheduler.tick(SLOT2 + GRACE + 1);
+    await scheduler.tick(SLOT2 + GRACE + 60_000);
+    expect(alerts).toEqual([{ level: 'warning', nodeId: localId }]);
+    expect(lastSlot()).toBe(SLOT2);
   });
 });
 
