@@ -287,11 +287,12 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, showServ
     const distanceFromBottom = el.scrollHeight - top - el.clientHeight;
     // Any move up away from the end is the user leaving, however small. Nothing
     // else is: scroll events arrive late, so newer rows or a resize may already
-    // have moved the end away from where auto-scroll left it.
+    // have moved the end away from where auto-scroll left it. Only moving down to
+    // the end resumes: a smooth scroll up can start with a single pixel.
     if (top < lastTop && distanceFromBottom > 1) {
       followingRef.current = false;
       setFollowing(false);
-    } else if (top !== lastTop && distanceFromBottom < 24) {
+    } else if (top > lastTop && distanceFromBottom < 24) {
       followingRef.current = true;
       setFollowing(true);
     } else if (followingRef.current) {

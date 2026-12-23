@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useEffect } from 'react';
 import type { ReactNode } from 'react';
 import { EditorView } from '../EditorView';
@@ -31,6 +31,7 @@ class FakeSocket {
   static all: FakeSocket[] = [];
   static open = () => FakeSocket.all.filter((s) => !s.closed).map((s) => s.stack);
   closed = false;
+  onmessage?: (e: { data: string }) => void;
   stack: string;
   constructor(url: string) {
     this.stack = /stacks\/([^/]+)\/logs/.exec(url)?.[1] ?? url;
@@ -118,6 +119,25 @@ describe('EditorView log stream', () => {
     rerender(view({ logsMode, containers: running('app', 'extra') }));
     expect(FakeSocket.all).toHaveLength(2);
     expect(FakeSocket.open()).toEqual(['duo']);
+  });
+
+  it('keeps the level filter and the paused state when the stream restarts', async () => {
+    const send = (data: string) => act(() => { FakeSocket.all.at(-1)!.onmessage?.({ data }); });
+    const { rerender } = render(view({ containers: running('app') }));
+    fireEvent.click(screen.getByRole('button', { name: 'warn' }));
+    send('app | 2026-01-01T10:00:01.000000000Z WARN first');
+    await screen.findByText('WARN first');
+    const pane = screen.getByRole('region', { name: 'logs · duo' });
+    pane.scrollTop = 100;
+    fireEvent.wheel(pane, { deltaY: -100 });
+
+    rerender(view({ containers: running('app', 'extra') }));
+    expect(FakeSocket.all).toHaveLength(2);
+    send('extra | 2026-01-01T10:00:02.000000000Z INFO second\nextra | 2026-01-01T10:00:02.000000000Z WARN third');
+    await screen.findByText('WARN third');
+    expect(screen.getByText('WARN first')).toBeInTheDocument();
+    expect(screen.queryByText('INFO second')).toBeNull();
+    expect(screen.getByRole('button', { name: 'resume follow' })).toBeInTheDocument();
   });
 
   // With no container to follow, the node keeps looking until it finds some.

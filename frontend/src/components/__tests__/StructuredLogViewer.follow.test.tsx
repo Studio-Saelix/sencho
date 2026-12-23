@@ -169,6 +169,17 @@ describe('StructuredLogViewer auto-follow', () => {
     expect(pane.el.scrollTop).toBe(reading);
   });
 
+  it('stays paused when a key scroll starts with a single pixel', () => {
+    const pane = openPane(200);
+    pane.log(100);
+    fireEvent.keyDown(pane.el, { key: 'ArrowUp' });
+    pane.scrollBy(-1);
+    const reading = pane.el.scrollTop;
+    pane.log(1);
+    expect(isFollowing()).toBe(false);
+    expect(pane.el.scrollTop).toBe(reading);
+  });
+
   it.each(['ArrowDown', 'PageDown', 'End', ' ', 'Tab', 'a'])('keeps following on the "%s" key', (key) => {
     const pane = openPane(200);
     pane.log(100);
