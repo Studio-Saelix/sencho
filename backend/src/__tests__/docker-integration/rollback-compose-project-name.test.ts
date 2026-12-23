@@ -4,7 +4,7 @@
  * alone. Every step goes through the public routes against a real engine.
  * Skipped when Docker is unavailable.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
@@ -109,6 +109,7 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
   }, 300_000);
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await gitRepo?.close();
     gitRepo = null;
     const ids = docker(['ps', '-aq', '--filter', 'label=com.docker.compose.project']).split('\n').filter(Boolean);
@@ -127,7 +128,13 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     cleanupTestDb(tmpDir);
   });
 
-  const call = (method: 'get' | 'post' | 'put', url: string, body?: object) => {
+  /** Everything written to the console from here on. */
+  function captureConsole(): () => string {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) => vi.spyOn(console, level));
+    return () => spies.flatMap((spy) => spy.mock.calls).map((args) => args.map(String).join(' ')).join('\n');
+  }
+
+  const call = (method: 'get' | 'post' | 'put' | 'delete', url: string, body?: object) => {
     const req = request(app)[method](`/api/stacks${url}`).set('Cookie', cookie);
     return body === undefined ? req : req.send(body);
   };
@@ -225,35 +232,144 @@ describe.skipIf(!hasDocker)('rollback of a stack whose files name the Compose pr
     expect(running(stack).map((c) => [c.project, c.image])).toEqual([[project, imageId(BASE_IMAGE)]]);
   });
 
-  it('brings back the previous values of an encrypted Git stack whose commit renamed the project', async () => {
+  it.each([
+    ['in the compose file', (project: string) => ({ name: project, env: {} })],
+    ['from an encrypted value', (project: string) => ({ name: '${PROJECT_NAME}', env: { PROJECT_NAME: project } })],
+  ])('brings back the previous values of an encrypted Git stack whose commit renamed the project %s', async (_where, naming) => {
     const stack = `${RUN}en`;
     const { identity, recipient } = await ageIdentity();
-    const files = async (project: string, value: string, image: string) => ({
-      'compose.yaml': composeText(project, image, [STAY_UP, '    environment:', '      APP_VALUE: ${APP_VALUE}']),
-      '.env': await buildSopsAgeDotenvDocument({ values: { APP_VALUE: value }, identity, recipient }),
-    });
-    await encryptedGitStack(stack, identity, await files(`${RUN}en-one`, 'first', BASE_IMAGE));
-    await applyCommit(stack, await files(`${RUN}en-two`, 'second', NEXT_IMAGE));
+    const files = async (project: string, value: string, image: string) => {
+      const { name, env } = naming(project);
+      return {
+        'compose.yaml': composeText(name, image, [STAY_UP, '    environment:', '      APP_VALUE: ${APP_VALUE}']),
+        '.env': await buildSopsAgeDotenvDocument({ values: { APP_VALUE: value, ...env }, identity, recipient }),
+      };
+    };
+    const logged = captureConsole();
+    await gitStack(stack, { 'compose.yaml': composeText(null, BASE_IMAGE, [STAY_UP]), '.env': 'APP_VALUE=plain\n' }, true);
+    const imported = await call('post', `/${stack}/git-source/sops-identities/import`, { identity });
+    expect(imported.status, JSON.stringify(imported.body)).toBe(201);
+    await applyCommit(stack, await files(`${stack}-one`, 'first', BASE_IMAGE));
+    await applyCommit(stack, await files(`${stack}-two`, 'second', NEXT_IMAGE));
 
     const res = await call('post', `/${stack}/rollback`, {});
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const after = running(stack);
-    expect(after.map((c) => [c.project, c.image])).toEqual([[`${RUN}en-one`, imageId(BASE_IMAGE)]]);
+    expect(after.map((c) => [c.project, c.image])).toEqual([[`${stack}-one`, imageId(BASE_IMAGE)]]);
     expect(after[0].env).toContain('APP_VALUE=first');
+    if (naming('x').name !== 'x') expect(logged()).not.toMatch(new RegExp(`${stack}-(one|two)`));
+    await call('delete', `/${stack}`);
+  });
+
+  it('brings back a version that shares a fixed container name with the one it replaces', async () => {
+    const stack = `${RUN}cn`;
+    const fixed = [STAY_UP, `    container_name: ${stack}-fixed`];
+    await gitStack(stack, { 'compose.yaml': composeText(null, BASE_IMAGE, fixed) }, false);
+    await applyCommit(stack, { 'compose.yaml': composeText(`${stack}-custom`, NEXT_IMAGE, fixed) });
+    expect(running(stack).map((c) => c.project)).toEqual([`${stack}-custom`]);
+
+    const res = await call('post', `/${stack}/rollback`, {});
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(running(stack).map((c) => [c.project, c.image])).toEqual([[stack, imageId(BASE_IMAGE)]]);
+  });
+
+  it('brings the previous image back when a save renamed the project', async () => {
+    const stack = `${RUN}sv`;
+    await editorStack(stack, composeText(null, GOOD_V1));
+    await deploy(stack);
+    await save(stack, composeText(`${stack}-custom`, GOOD_V2));
+    await deploy(stack);
+
+    const res = await call('post', `/${stack}/rollback`, {});
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(running(stack).map((c) => [c.project, c.image])).toEqual([[`${stack}-custom`, imageId(GOOD_V1)]]);
+  });
+
+  it('refuses when the recovery point recorded no running version, and leaves the stack running', async () => {
+    const stack = `${RUN}no`;
+    await editorStack(stack, composeText(`${stack}-custom`, GOOD_V1));
+    await deploy(stack);
+    const before = running(stack).map((c) => c.id);
+
+    const readiness = await call('get', `/${stack}/rollback-readiness`);
+    expect(readiness.body.overall).toBe('not_ready');
+    const res = await call('post', `/${stack}/rollback`, {});
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect(res.body.error).toContain('recorded no running containers');
+    expect(running(stack).map((c) => c.id)).toEqual(before);
+  });
+
+  it('refuses a recovery point an earlier version took of a custom-named stack', async () => {
+    const stack = `${RUN}ol`;
+    await editorStack(stack, composeText(`${stack}-custom`, GOOD_V1));
+    await deploy(stack);
+    await save(stack, composeText(`${stack}-custom`, GOOD_V2));
+    await deploy(stack);
+    const before = running(stack).map((c) => c.id);
+    const { StackUpdateRecoveryService } = await import('../../services/StackUpdateRecoveryService');
+    const { RollbackGenerationStore } = await import('../../services/RollbackGenerationStore');
+    const row = StackUpdateRecoveryService.getInstance().getCurrent(1, stack)!;
+    const file = path.join(RollbackGenerationStore.getGenerationDir(row.node_id, stack, row.content_path!), 'generation.json');
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete manifest.capturedSelectedProject;
+    fs.writeFileSync(file, JSON.stringify(manifest));
+
+    const res = await call('post', `/${stack}/rollback`, {});
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect(running(stack).map((c) => c.id)).toEqual(before);
+  });
+
+  describe('when a commit renamed the project and its previous containers are gone', () => {
+    async function renamedStack(stack: string): Promise<string[]> {
+      await gitStack(stack, { 'compose.yaml': composeText(`${stack}-one`, BASE_IMAGE, [STAY_UP]) }, false);
+      await applyCommit(stack, { 'compose.yaml': composeText(`${stack}-two`, NEXT_IMAGE, [STAY_UP]) });
+      docker(['rm', '-f', ...running(`${stack}-one`).map((c) => c.id)]);
+      return running(stack).map((c) => c.id);
+    }
+
+    it('says why and starts the current version again when the previous one cannot start', async () => {
+      const stack = `${RUN}fl`;
+      const before = await renamedStack(stack);
+      const held = docker(['image', 'ls', '--format', '{{.Repository}}:{{.Tag}}']).split('\n').filter((ref) => ref.startsWith('sencho-rb/'));
+      docker(['rmi', ...held]);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.body.error).toContain('image is missing');
+      expect(res.body.error).toContain('started again');
+      expect(running(stack).map((c) => c.id)).toEqual(before);
+      expect(fs.readFileSync(path.join(process.env.COMPOSE_DIR!, stack, 'compose.yaml'), 'utf8')).toContain(`${stack}-two`);
+    });
+
+    it('refuses when another folder runs the previous project name, and touches neither', async () => {
+      const stack = `${RUN}fo`;
+      const before = await renamedStack(stack);
+      const elsewhere = path.join(tmpDir, 'elsewhere');
+      fs.mkdirSync(elsewhere, { recursive: true });
+      fs.writeFileSync(path.join(elsewhere, 'compose.yaml'), composeText(`${stack}-one`, GOOD_V1));
+      docker(['compose', '-f', path.join(elsewhere, 'compose.yaml'), 'up', '-d']);
+      const foreign = running(`${stack}-one`).map((c) => c.id);
+
+      const res = await call('post', `/${stack}/rollback`, {});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body).toMatchObject({ code: 'project_claim_conflict', failureClass: 'pre_mutation' });
+      expect(running(`${stack}-two`).map((c) => c.id)).toEqual(before);
+      expect(running(`${stack}-one`).map((c) => c.id)).toEqual(foreign);
+    });
   });
 
   async function ageIdentity(): Promise<{ identity: string; recipient: string }> {
     const age = await import('age-encryption');
     const identity = await age.generateX25519Identity();
     return { identity, recipient: await age.identityToRecipient(identity) };
-  }
-
-  /** A stack created from plaintext first: the key is stored on the source, so the source has to exist. */
-  async function encryptedGitStack(stack: string, identity: string, files: Record<string, string>): Promise<void> {
-    await gitStack(stack, { ...files, '.env': 'APP_VALUE=plain\n' }, true);
-    const imported = await call('post', `/${stack}/git-source/sops-identities/import`, { identity });
-    expect(imported.status, JSON.stringify(imported.body)).toBe(201);
-    await applyCommit(stack, files);
   }
 });

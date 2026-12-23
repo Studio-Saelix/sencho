@@ -3754,23 +3754,28 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // the restore lands it arms its own recovery observation, so ending
           // the gates after it would end that one too and the rollback could
           // never be verified healthy.
-          (overridePath, invocation, overlay) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
+          (overridePath, invocation, overlay, beforeUp) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
             stackName,
             overridePath,
             getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
             invocation,
             overlay,
-            () => HealthGateService.getInstance().supersedeForContainerOp(
-              req.nodeId,
-              stackName,
-              'the stack was rolled back during the observation',
-            ),
+            async (project) => {
+              await beforeUp(project);
+              HealthGateService.getInstance().supersedeForContainerOp(
+                req.nodeId,
+                stackName,
+                'the stack was rolled back during the observation',
+              );
+            },
           ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
         );
         if (!compensation.rolledBack) {
           res.status(500).json({
-            error: 'Rollback restore did not complete.',
+            error: compensation.reason
+              ? `Rollback restore did not complete: ${compensation.reason}`
+              : 'Rollback restore did not complete.',
             // The service classified how far the restore got; the hub
             // restoring through this node needs it and cannot guess it.
             failureClass: compensation.failureClass,
@@ -3810,7 +3815,8 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // point with a replaced runtime, so they skip it.
           await retireRollbackServiceRecoveries(req.nodeId, stackName);
           res.status(500).json({
-            error: 'Rollback restore completed but recovery probe failed.',
+            error: ['Rollback restore completed but recovery probe failed.', (compError as { runtimeNote?: string }).runtimeNote]
+              .filter(Boolean).join(' '),
             code: 'RECOVERY_PROBE_FAILED',
             ...compFailureClass,
           });
@@ -3923,10 +3929,9 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // under a data restore's fence after the pre-check: refused before
       // Compose ran. The backup path puts its restored files back here, and
       // the answer says whether they could be; a generation's restore reverts
-      // its own files and rethrows only once they are back (pre_mutation). When
-      // the refusal came as the generation's up was spawned, the live gates
-      // were already ended just before it; a refusal by one of the up's own
-      // guards, or before the restore, ended none.
+      // its own files and rethrows only once they are back (pre_mutation).
+      // The up's files are admitted before the live gates are ended, so a
+      // refusal ends none.
       let failureClass: 'pre_mutation' | 'post_mutation' = 'pre_mutation';
       if (revertRestore) {
         try {

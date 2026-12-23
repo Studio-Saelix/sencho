@@ -527,6 +527,7 @@ export class RollbackGenerationStore {
       }
     }
     manifest.images = images;
+    manifest.capturedSelectedProject = true;
     const manifestPath = path.resolve(genResolved, GENERATION_JSON);
     if (!manifestPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });

@@ -210,7 +210,7 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
     ));
     const compensate = vi.spyOn(StackUpdateRecoveryService.prototype, 'compensateWithCandidateOutcome')
       .mockImplementation(async (_id, composeUp) => {
-        await composeUp('rollback-override-path', null, undefined);
+        await composeUp('rollback-override-path', null, undefined, async () => undefined);
         return { rolledBack: true };
       });
     try {
@@ -235,7 +235,7 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
     // The up runs the caller's step once its own guards pass, just before it
     // spawns Compose; this stand-in does the same.
     mockComposeUpWithRecoveryOverride.mockImplementation(async (...args: unknown[]) => {
-      (args[5] as (() => void) | undefined)?.();
+      await (args[5] as ((project: string | null) => Promise<void>) | undefined)?.('web');
       order.push('compose up');
       return undefined;
     });
@@ -244,7 +244,7 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
     const compensate = vi.spyOn(StackUpdateRecoveryService.prototype, 'compensateWithCandidateOutcome')
       .mockImplementation(async (_id, composeUp) => {
         order.push('restore permitted');
-        await composeUp('rollback-override-path', null, undefined);
+        await composeUp('rollback-override-path', null, undefined, async () => undefined);
         return { rolledBack: true };
       });
     try {

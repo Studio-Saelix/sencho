@@ -159,6 +159,12 @@ vi.mock('fs/promises', () => ({
 import { DatabaseService, type StackUpdateRecoveryGenerationRow } from '../services/DatabaseService';
 import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryService';
 
+/** What a capture records for one running service. */
+const RUNNING_WEB = JSON.stringify([{
+  serviceName: 'web', scale: 1, hasBuild: false, declaredImageRef: 'nginx:latest', referenceKind: 'moving_tag',
+  replicas: [{ containerId: 'c1', imageId: 'sha256:abc', repoDigest: null, state: 'running', rollbackTag: 'sencho-rb/aaaaaaaaaaaa/web:hold' }],
+}]);
+
 describe('StackUpdateRecoveryService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -167,7 +173,7 @@ describe('StackUpdateRecoveryService', () => {
     vi.spyOn(DatabaseService.prototype, 'listStackUpdateRecoveryGenerationsForNode')
       .mockReturnValue([]);
     mockListContainers.mockResolvedValue([
-      { Id: 'c1', State: 'running', Labels: {} },
+      { Id: 'c1', State: 'running', Labels: { 'com.docker.compose.service': 'web' } },
     ]);
     mockInspectContainer.mockResolvedValue({
       State: { Status: 'running', ExitCode: 0 },
@@ -358,7 +364,7 @@ describe('StackUpdateRecoveryService', () => {
         content_path: opts.contentPath,
         operation_kind: opts.contentPath ? 'update' : null,
         override_path: '/test/compose/my-stack/.sencho-recovery-cccccccccccc.yml',
-        services_json: '[]',
+        services_json: RUNNING_WEB,
         health_gate_id: null,
         gate_retain_until: null,
         artifact_expires_at: null,
@@ -507,7 +513,7 @@ describe('StackUpdateRecoveryService', () => {
     it('holds a project claim refusal as post_mutation and marks recovery_required when the revert fails', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails', claim: true });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: expect.stringContaining('running from another folder') });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('post_mutation');
     });
@@ -515,7 +521,7 @@ describe('StackUpdateRecoveryService', () => {
     it('holds a fence refusal as post_mutation and marks recovery_required when the revert fails', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails', fence: true });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: expect.stringContaining('data restore is overwriting') });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('post_mutation');
     });
@@ -531,7 +537,7 @@ describe('StackUpdateRecoveryService', () => {
     it('holds as post_mutation and marks recovery_required when the revert of the restored files fails', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: genId, revert: 'fails' });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: 'carries the Docker connection' });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledTimes(1);
       expect(failed).toHaveBeenCalledWith('post_mutation');
@@ -540,7 +546,7 @@ describe('StackUpdateRecoveryService', () => {
     it('holds as post_mutation when files were restored but there is no generation content to revert them from', async () => {
       const { outcome, update, failed } = await refuseRestoreUp({ contentPath: null });
 
-      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+      await expect(outcome).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: 'carries the Docker connection' });
       expect(update).toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'recovery_required' }));
       expect(failed).toHaveBeenCalledWith('post_mutation');
     });
@@ -1086,7 +1092,7 @@ describe('StackUpdateRecoveryService', () => {
       content_path: genId,
       operation_kind: 'update',
       override_path: '/test/compose/my-stack/.sencho-recovery-dddddddddddd.yml',
-      services_json: '[]',
+      services_json: RUNNING_WEB,
       health_gate_id: null,
       gate_retain_until: null,
       artifact_expires_at: null,
@@ -1104,7 +1110,7 @@ describe('StackUpdateRecoveryService', () => {
 
     await expect(
       StackUpdateRecoveryService.getInstance().compensateWithCandidateOutcome(genId, async () => undefined),
-    ).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation' });
+    ).resolves.toEqual({ rolledBack: false, failureClass: 'post_mutation', reason: 'write failed mid-restore' });
     expect(restoreSpy).toHaveBeenCalled();
   });
 

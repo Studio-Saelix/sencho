@@ -478,6 +478,8 @@ export type RecoveryGenerationInfo =
     restoreCoverage: RestoreCoverage;
     /** Whether the generation holds the compose layers it selected. */
     composeCoverage?: StoredComposeCoverage;
+    /** The capture found no running container, so a rollback to it is refused. */
+    nothingRunning?: boolean;
   };
 
 /** What a stored generation holds of the compose layers it selected. */
@@ -608,8 +610,17 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
       unreadable: `${named} exists, but what it holds could not be read.`,
       not_recorded: `${named} is available. What it holds was not recorded.`,
     };
-    const detail = detailByCoverage[recoveryInfo.restoreCoverage];
-    items.push({ id: 'recovery_generation', state: 'ready', label: 'Recovery generation', detail });
+    if (recoveryInfo.nothingRunning) {
+      items.push({
+        id: 'recovery_generation',
+        state: 'blocked',
+        label: 'Recovery generation',
+        detail: `${named} recorded no running containers, so a rollback has no previous version to bring back. The next deploy or update of the running stack records a new one.`,
+      });
+    } else {
+      const detail = detailByCoverage[recoveryInfo.restoreCoverage];
+      items.push({ id: 'recovery_generation', state: 'ready', label: 'Recovery generation', detail });
+    }
   } else {
     items.push({
       id: 'recovery_generation',
@@ -736,7 +747,8 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
 }
 
 /**
- * compose_source gates not_ready; ready additionally requires env coverage and
+ * compose_source gates not_ready, as does a recovery generation a rollback
+ * would refuse; ready additionally requires env coverage and
  * a known previous image tag. A generation that records its own omissions, or
  * whose coverage could not be read or was never recorded, restores partially,
  * so it caps the overall state at partial rather than letting the badge
@@ -745,7 +757,7 @@ export function buildRollbackItems(inputs: RollbackInputs, now: number): Rollbac
  */
 export function aggregateRollbackOverall(items: RollbackReadinessItem[]): RollbackOverall {
   const byId = new Map(items.map(i => [i.id, i.state]));
-  if (byId.get('policy_eligibility') === 'blocked' || byId.get('sops_keys') === 'blocked') {
+  if (byId.get('recovery_generation') === 'blocked' || byId.get('policy_eligibility') === 'blocked' || byId.get('sops_keys') === 'blocked') {
     return 'not_ready';
   }
   if (byId.get('compose_source') !== 'ready') {

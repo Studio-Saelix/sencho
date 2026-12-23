@@ -437,6 +437,7 @@ export class UpdateGuardService {
     ]);
 
     const { StackUpdateRecoveryService, shortGenerationId } = await import('./StackUpdateRecoveryService');
+    const { recordedNothingRunning } = await import('./recoveryServicesJson');
     const { assessGenerationEligibility } = await import('./rollbackEligibility');
     const { RollbackGenerationStore } = await import('./RollbackGenerationStore');
     const recoverySvc = StackUpdateRecoveryService.getInstance();
@@ -459,7 +460,7 @@ export class UpdateGuardService {
       : storedComposeCoverage(storedManifest);
 
     const recoveryGeneration = currentGen
-      ? { exists: true as const, shortId: shortGenerationId(currentGen.id), restoreCoverage, composeCoverage }
+      ? { exists: true as const, shortId: shortGenerationId(currentGen.id), restoreCoverage, composeCoverage, nothingRunning: recordedNothingRunning(currentGen.services_json) }
       : { exists: false as const };
 
     const policyEligibility = currentGen

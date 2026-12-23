@@ -178,6 +178,18 @@ interface OwnershipIndex {
   ambiguousProjects: Set<string>;
 }
 
+/** One deployed Compose container, as `listProjectMembers` reports it. */
+export interface ProjectMember {
+  id: string;
+  name: string;
+  /** Not created, exited or dead. */
+  live: boolean;
+  /** Normalized Compose project; can come from a decrypted value. */
+  project: string;
+  /** Proven to have been started by the asked stack. */
+  own: boolean;
+}
+
 /** The fields of the typed `docker df` sections that the Resources figures read. */interface DfVolumeEntry {
   Name?: string;
   Labels?: Record<string, string> | null;
@@ -5221,6 +5233,41 @@ class DockerController {
         ...(match === 'other' ? {} : { decrypt: match }),
       }];
     });
+  }
+
+  /**
+   * The deployed containers of every Compose project on this node (one-off
+   * runs left out), each with whether it is proven to be this stack's own: it
+   * was started from the stack folder, or from a decrypt folder this
+   * installation recorded for the stack. A project name can come from a
+   * decrypted value, so callers must not show, log or store it.
+   */
+  public async listProjectMembers(stackName: string): Promise<ProjectMember[]> {
+    if (!isValidStackName(stackName)) {
+      throw new Error('Invalid stack path');
+    }
+    const stackDir = path.join(NodeRegistry.getInstance().getComposeDir(this.nodeId), stackName);
+    const all = await this.docker.listContainers({
+      all: true,
+      filters: { label: ['com.docker.compose.project'] },
+    });
+    return all.flatMap((c) => {
+      const labels = c.Labels ?? {};
+      if (DockerController.isComposeOneOff(labels)) return [];
+      const workingDir = labels['com.docker.compose.project.working_dir'];
+      return [{
+        id: c.Id,
+        name: c.Names?.[0]?.replace(/^\//, '') ?? '',
+        live: !PRUNEABLE_CONTAINER_STATES.has((c.State ?? '').toLowerCase()),
+        project: normalizeComposeProjectName(labels['com.docker.compose.project'] ?? ''),
+        own: DockerController.containerHasStackDirEvidence(labels, stackDir)
+          || (!!workingDir && claimStackDecryptOverlayPath(workingDir, this.nodeId, stackName) === 'own'),
+      }];
+    });
+  }
+
+  public async renameContainer(containerId: string, name: string): Promise<void> {
+    await this.docker.getContainer(containerId).rename({ name });
   }
 
   /** UI listing path: smartFallback, or empty list if it throws. */

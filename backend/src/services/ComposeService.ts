@@ -860,17 +860,19 @@ export class ComposeService {
    * containers it belongs to are identified by the project plus working-dir and
    * config-file labels, never by the authored name alone. An identity Sencho
    * cannot establish is left to the Docker endpoint guard, which already refused
-   * the operation before this ran.
+   * the operation before this ran. Answers the project it checked, or null when
+   * it could not establish one.
    */
-  private async assertUpProjectClaimSafe(stackName: string): Promise<void> {
+  private async assertUpProjectClaimSafe(stackName: string): Promise<string | null> {
     let identity: ComposeIdentity;
     try {
       identity = await readComposeProjectIdentity(stackName, this.nodeId);
     } catch {
-      return;
+      return null;
     }
-    if (identity.unknown || !identity.project) return;
+    if (identity.unknown || !identity.project) return null;
     await this.assertProjectClaimForUp(stackName, identity.project);
+    return identity.project;
   }
 
   /**
@@ -879,13 +881,14 @@ export class ComposeService {
    * values, so an encrypted name counts. `overlayDir` marks a render of
    * decrypted files: when that one cannot be read the up is refused, because
    * the live files cannot stand in for decrypted ones. Without an overlay the
-   * live files decide then.
+   * live files decide then. Answers the project it checked, or null when neither
+   * could be read.
    */
   private async assertRenderedUpProjectClaimSafe(
     stackName: string,
     render: SharedRender,
     overlayDir?: string,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const project = await this.renderedProjectName(stackName, render);
     if (!project) {
       if (overlayDir !== undefined) {
@@ -894,11 +897,11 @@ export class ComposeService {
           + 'Nothing was started or replaced; check that the files render, then try again.',
         );
       }
-      await this.assertUpProjectClaimSafe(stackName);
-      return;
+      return this.assertUpProjectClaimSafe(stackName);
     }
     const hideDetails = overlayDir !== undefined && !(await this.isPublicProjectName(stackName, project));
     await this.assertProjectClaimForUp(stackName, project, hideDetails);
+    return project;
   }
 
   /**
@@ -911,12 +914,27 @@ export class ComposeService {
     stackName: string,
     overlayDir: string,
     pinsComposeFiles: boolean,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const prefix = await this.authoredComposeArgs(stackName, [], overlayDir, true);
     // A digest-pinned up also names the root file and override.
     if (pinsComposeFiles) await this.ensureExplicitComposeFiles(stackName, prefix, true);
     const render = this.sharedRender(stackName, overlayDir, prefix);
-    await this.assertRenderedUpProjectClaimSafe(stackName, render, overlayDir);
+    return this.assertRenderedUpProjectClaimSafe(stackName, render, overlayDir);
+  }
+
+  /**
+   * The Compose project an `up` of this stack's files selects, spelled as the
+   * container label is, or null when it cannot be read. With `overlayDir` the
+   * files are the decrypted ones, so the name may be a secret: it is for
+   * matching containers only, never for a message, a log or a record.
+   */
+  public async readSelectedProject(stackName: string, overlayDir?: string): Promise<string | null> {
+    const prefix = overlayDir ? await this.authoredComposeArgs(stackName, [], overlayDir, true) : undefined;
+    const rendered = await this.renderedProjectName(stackName, this.sharedRender(stackName, overlayDir, prefix));
+    // The live files cannot stand in for decrypted ones.
+    if (rendered || overlayDir) return rendered;
+    const identity = await readComposeProjectIdentity(stackName, this.nodeId);
+    return identity.unknown ? null : identity.project;
   }
 
   /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
@@ -2722,14 +2740,16 @@ export class ComposeService {
     // also claims would have its container replaced by this one. Refuse before
     // any network, image, or container is touched. The live files of an overlay
     // deploy hold ciphertext, so it also checks what its own up would run.
-    await this.assertUpProjectClaimSafe(stackName);
+    // The crash check after the up looks for the containers under this project.
+    let project = await this.assertUpProjectClaimSafe(stackName);
     if (ctx?.overlayDir) {
-      await this.assertOverlayUpProjectClaimSafe(
+      project = await this.assertOverlayUpProjectClaimSafe(
         stackName,
         ctx.overlayDir,
         Object.keys(ctx.digestPins ?? {}).length > 0,
       );
     }
+    project ??= await this.renderedProjectName(stackName, render) ?? normalizeComposeProjectName(stackName);
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
     // reads it rather than the live stack.
@@ -2918,7 +2938,7 @@ export class ComposeService {
       const dockerController = DockerController.getInstance(this.nodeId);
       const containers = await dockerController.getDocker().listContainers({
         all: true,
-        filters: { label: [`com.docker.compose.project=${stackName}`] }
+        filters: { label: [`com.docker.compose.project=${project}`] }
       });
 
       for (const containerInfo of containers) {
@@ -3001,12 +3021,13 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, beforeUp) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
+              beforeUp,
             ),
           ),
           (message) => {
@@ -3253,10 +3274,12 @@ export class ComposeService {
    * (`--pull never --no-build`). Used by manual rollback and deploy/update
    * compensation. When `invocation` is set, Compose args come from the
    * generation capture instead of the live database-derived invocation.
-   * `beforeUp` runs once every guard has passed, just before Compose is
-   * spawned; a refused up never runs it, and a Compose failure after it does
-   * not undo it. A project another folder claims refuses the up with
-   * `ComposeProjectClaimError`.
+   * `beforeUp` runs once every guard has passed and the up's files are
+   * admitted, just before Compose is spawned; a refused up never runs it, and a
+   * Compose failure after it does not undo it. It is told the Compose project
+   * the up acts on (null when it cannot be read, a secret when it comes from an
+   * overlay) and can refuse the up by throwing. A project another folder claims
+   * refuses the up with `ComposeProjectClaimError`.
    */
   async composeUpWithRecoveryOverride(
     stackName: string,
@@ -3264,7 +3287,7 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
-    beforeUp?: () => void,
+    beforeUp?: (project: string | null) => void | Promise<void>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
@@ -3327,19 +3350,26 @@ export class ComposeService {
       // folder also claims would lose its containers here. Refuse before the up
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
-      await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir);
-      // Every check above can refuse; the caller's step for a restore that is
-      // going ahead runs only once none did.
-      beforeUp?.();
-      await this.execute(
-        'docker',
-        args,
-        stackDir,
-        ws,
-        true,
-        env,
-        getComposeStallTimeoutMs(),
-      );
+      const project = await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir);
+      // Every check above can refuse, and so can the admission; the caller's
+      // step for a restore that is going ahead runs only once none did.
+      const lease = await admitComposeProcess({ cwd: stackDir, args, env });
+      try {
+        await beforeUp?.(project);
+        await this.execute(
+          'docker',
+          args,
+          stackDir,
+          ws,
+          true,
+          env,
+          getComposeStallTimeoutMs(),
+          undefined,
+          lease,
+        );
+      } finally {
+        lease.release();
+      }
     }, sendOutput);
     return { mutatedByCompose: true };
   }
@@ -3891,7 +3921,10 @@ export class ComposeService {
     // The update's `up --remove-orphans` acts on the whole Compose project, so
     // a same-named project running from another folder would be replaced while
     // this stack's images are pulled. Refuse before the capture and the pulls.
-    await this.assertUpProjectClaimSafe(stackName);
+    // The crash check after the up looks for the containers under this project.
+    const project = await this.assertUpProjectClaimSafe(stackName)
+      ?? await this.renderedProjectName(stackName, render)
+      ?? normalizeComposeProjectName(stackName);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const debug = isDebugEnabled();
@@ -4049,7 +4082,7 @@ export class ComposeService {
 
       const containers = await dockerController.getDocker().listContainers({
         all: true,
-        filters: { label: [`com.docker.compose.project=${stackName}`] },
+        filters: { label: [`com.docker.compose.project=${project}`] },
       });
 
       for (const containerInfo of containers) {
@@ -4138,12 +4171,13 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, beforeUp) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
+              beforeUp,
             ),
           ),
           (message) => {

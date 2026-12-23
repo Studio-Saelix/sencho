@@ -173,3 +173,9 @@ export function scrapeRollbackTagsLenient(raw: string): string[] {
     return [];
   }
 }
+
+/** Whether a capture found no running container, so it holds no version to bring back. */
+export function recordedNothingRunning(servicesJson: string): boolean {
+  const parsed = parseServicesJsonStrict(servicesJson);
+  return parsed.ok && parsed.services.every((service) => service.scale === 0);
+}

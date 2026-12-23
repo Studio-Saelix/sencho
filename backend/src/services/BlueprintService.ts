@@ -1796,10 +1796,10 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                async (overridePath, invocation, overlay) => {
+                                async (overridePath, invocation, overlay, beforeUp) => {
                                     try {
                                         await ComposeService.getInstance(nodeId)
-                                            .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
+                                            .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay, beforeUp);
                                         restoreRan = true;
                                     } catch (upError) {
                                         // A refusal started nothing; any other

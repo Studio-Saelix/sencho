@@ -384,15 +384,17 @@ function restoreLocal(args: {
         }
         const compensation = await recovery.compensateWithCandidateOutcome(
           current.id,
-          (overridePath, invocation, overlay) => ComposeService.getInstance(args.nodeId)
-            .composeUpWithRecoveryOverride(args.stackName, overridePath, undefined, invocation, overlay),
+          (overridePath, invocation, overlay, beforeUp) => ComposeService.getInstance(args.nodeId)
+            .composeUpWithRecoveryOverride(args.stackName, overridePath, undefined, invocation, overlay, beforeUp),
           policyOptions(args.actor, args.app.id, (allowed) => { policyEvidence = allowed; }),
         );
         if (!compensation.rolledBack) {
           return {
             ok: false as const,
             code: 'ROLLBACK_FAILED',
-            error: 'The restore did not complete.',
+            error: compensation.reason
+              ? `The restore did not complete: ${compensation.reason}`
+              : 'The restore did not complete.',
             failureClass: compensation.failureClass,
           };
         }
