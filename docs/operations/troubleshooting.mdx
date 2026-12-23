@@ -76,9 +76,9 @@ The message ends with a remedy chosen by the cause, in place of one fixed instru
 
 1. In the stack header choose **Stop**. **Stop** alone is not enough, because the next deploy would start the same container again.
 2. Choose **Take down** from the stack's sidebar context menu, which removes the containers and keeps named volumes. Anything written inside the containers or to anonymous volumes is not carried over.
-3. Deploy again from Git: open **Git Source**, click **Pull now**, tick **Deploy after apply** and click **Apply**, even when the commit has not changed. The **Deploy** button is refused for a stack with encrypted inputs. To delete the stack instead, **Delete** works right after **Stop**.
+3. Deploy again from Git: open **Git Source**, click **Pull now**, tick **Deploy after apply** and click **Apply**, even when the commit has not changed. The **Deploy** button is refused for a stack with encrypted inputs. To delete the stack instead, **Delete** works right after **Stop**. A stack whose encrypted `.env` sets `COMPOSE_PROJECT_NAME` does not deploy this way; see below.
 
-When the project name comes from an encrypted value, **Stop** and **Take down** cannot reach the containers: **Stop** finds none, and **Take down** is refused or reports success while they keep running. Remove them on the host instead, using the container ids a refused deploy lists. Their working folder contains `git-secrets`, the node id, the stack's name and the id the message shows:
+When the project name comes from an encrypted value, **Stop** and **Take down** cannot reach the containers: **Stop** finds none, and **Take down** is refused or reports success while they keep running. Remove them on the host instead; find their container ids with the command below. Their working folder contains `git-secrets`, the node id and the stack's name:
 
 ```bash
 docker ps -a --format '{{.ID}} {{.Names}} {{.Label "com.docker.compose.project.working_dir"}}' | grep '/git-secrets/.*/<stack-name>/'
@@ -94,6 +94,17 @@ docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}} {{.Crea
 ```
 
 Do not remove a container that belongs to the other installation. Its volumes are its data.
+
+**A stack whose encrypted `.env` sets `COMPOSE_PROJECT_NAME` does not deploy from Git:** **Apply** writes the files without deploying them and reports that private registry readiness could not be proven, and a later apply stops with `Rollback capture failed before apply`. To deploy it, create the stack again with the project name taken out of the encrypted file:
+
+1. Remove the stack's containers on the host, if it has any, as above.
+2. Open the stack's `.env` in the editor, delete the `COMPOSE_PROJECT_NAME` line and save.
+3. Delete the stack without removing volumes.
+4. In the repository, remove `COMPOSE_PROJECT_NAME` from the encrypted `.env`.
+5. Create the stack from Git again, under the same name, without deploying. The node keeps the stack's age identity, so there is nothing to import.
+6. Open **Git Source**, click **Pull now**, tick **Deploy after apply** and click **Apply**.
+
+The new deploy runs under a project named after the stack, so volumes of the old project name are not attached to it.
 
 **A delete answers `423` for a stack whose encrypted `.env` sets `COMPOSE_PROJECT_NAME`:** the encrypted value is not a valid project name, so Sencho cannot tell which volumes the delete would touch (`secret_volume_protected`, or `recovery_volume_protected` with volume removal). Removing the containers does not clear it. Open the stack's `.env` in the editor, delete the `COMPOSE_PROJECT_NAME` line, save, and delete the stack again. If the delete then lists containers, follow the check above.
 
