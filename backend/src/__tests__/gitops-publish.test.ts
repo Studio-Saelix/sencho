@@ -589,6 +589,32 @@ describe('gitops transition announcements', () => {
     }
   });
 
+  it('files a settled attempt that names no node under this instance, not under a remote default node', () => {
+    const service = DatabaseService.getInstance();
+    const localId = service.getLocalNodeId()!;
+    const remoteId = service.addNode({
+      name: 'publish-settled-remote-default', type: 'remote', compose_dir: '/srv/remote', is_default: true,
+      api_url: 'https://remote.example.com:1852', api_token: 'tok',
+    });
+    try {
+      const operationId = 'op-settled-remote-default';
+      const historyId = writeHistory(operationId, 'source_reconcile_settled', 'committed', {
+        nodeId: null,
+        after: { outcome: 'applied', reason: 'ok', nextAction: 'none' },
+      });
+      if (!historyId) throw new Error('expected settled history insert');
+      resetGitOpsPublicationsForTests();
+      repairGitOpsOutbox();
+
+      expect(service.getDefaultNode()?.id).toBe(remoteId);
+      expect(db().prepare('SELECT node_id FROM notification_history WHERE dedupe_key = ?')
+        .get(gitOpsAttemptNotificationKey(operationId))).toEqual({ node_id: localId });
+    } finally {
+      service.updateNode(localId, { is_default: true });
+      service.deleteNode(remoteId);
+    }
+  });
+
   it('names the Blueprint when a Git-managed application has no stack name', () => {
     const { application, blueprintName } = seedBlueprintApplication('bp-notify-label');
     const historyId = insertHistory(db(), {
