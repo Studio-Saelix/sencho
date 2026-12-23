@@ -1458,6 +1458,39 @@ describe('ComposeService - same-named Compose project', () => {
     }
   });
 
+  // The stack's `name:` comes from an encrypted value: the cause and the removal
+  // have to reach the operator without the name.
+  it.each([
+    ['restore', (svc: ComposeService, overlayDir: string) => svc
+      .composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, { overlayDir })],
+    ['deploy', (svc: ComposeService, overlayDir: string) => svc
+      .deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir })],
+  ])('tells a hidden-name %s which containers have no creation record and how to remove them', async (_label, run) => {
+    const rendered = JSON.stringify({ name: 'sealed-name', services: {} });
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig')
+      .mockResolvedValue({ rendered, stderr: '', code: 0, timedOut: false });
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockImplementation(async (_stack: string, project: string) => (project === 'sealed-name'
+      ? {
+        safe: false,
+        reason: 'the Compose project has a running container from a decrypt folder this installation has no record of creating (11111111-2222-4333-8444-555555555555)',
+        remedy: 'not shown here',
+        decryptContainerIds: ['a1b2c3d4e5f6', 'f6e5d4c3b2a1'],
+      }
+      : { safe: true }));
+    try {
+      const error = await run(svc, path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1')).then(() => null, (e: Error) => e);
+
+      expect(error).toMatchObject({ code: 'project_claim_conflict' });
+      expect(error?.message).toContain('no record of creating (11111111-2222-4333-8444-555555555555) (container ids: a1b2c3d4e5f6, f6e5d4c3b2a1)');
+      expect(error?.message).toContain('remove them on the host with `docker rm -f <container id>`');
+      expect(error?.message).not.toContain('sealed-name');
+    } finally {
+      render.mockRestore();
+    }
+  });
+
   it('still refuses an overlay deploy on the live project when the rendered one is free', async () => {
     mockSpawn.mockImplementation(() => {
       const proc = createMockProcess();

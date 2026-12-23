@@ -6509,9 +6509,21 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
       const controller = DockerController.getInstance(1);
 
       // Deploys and restores ask through upProjectClaim.
-      expect(await controller.upProjectClaim('shop', 'shop')).toEqual(refusal);
+      expect(await controller.upProjectClaim('shop', 'shop')).toEqual({ ...refusal, decryptContainerIds: ['c1'] });
       expect(await controller.teardownProjectClaim('shop', 'shop')).toEqual(refusal);
       expect(await controller.teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true })).toEqual(refusal);
+    });
+
+    it('names the operation id, not the context directory, and every such container', async () => {
+      const inContext = runningFrom(`${overlay('1', 'shop', UNRECORDED)}/app`);
+      mockDocker.listContainers.mockResolvedValue([
+        inContext,
+        { ...inContext, Id: 'a1b2c3d4e5f6a7b8', State: 'exited' },
+        { ...runningFrom(overlay('1', 'shop')), Id: 'recorded-one' },
+      ]);
+
+      expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop'))
+        .toEqual({ ...refusal, decryptContainerIds: ['c1', 'a1b2c3d4e5f6'] });
     });
 
     it('keeps the volumes on cleanup and says why', async () => {

@@ -968,6 +968,17 @@ export class ComposeService {
   private async assertProjectClaimForUp(stackName: string, project: string, hideDetails = false): Promise<void> {
     const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, project);
     if (!claim.safe) {
+      // A decrypt folder refusal names no project or folder path, so the cause
+      // can be told even when the name has to stay hidden.
+      if (hideDetails && claim.decryptContainerIds) {
+        throw new ComposeProjectClaimError(
+          `Sencho cannot run this operation on "${stackName}" because ${claim.reason} (container ids: ${claim.decryptContainerIds.join(', ')}). `
+          + `Nothing was started or replaced; check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}", `
+          + 'and if they are this stack\'s own, remove them on the host with `docker rm -f <container id>` (named volumes are kept), '
+          + 'because Stop and Take down cannot reach a project name that comes from an encrypted value, then try again. '
+          + 'The name is not shown for that reason.',
+        );
+      }
       if (hideDetails) {
         throw new ComposeProjectClaimError(
           `Sencho cannot run this operation on "${stackName}" because it could not confirm that the Compose project these files select belongs to this stack alone. `

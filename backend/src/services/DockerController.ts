@@ -36,7 +36,7 @@ import {
 } from './prunePlan';
 import type { NetworkingNetworkBase } from './network/networkingTypes';
 import { isValidStackName } from '../utils/validation';
-import { claimStackDecryptOverlayPath, isStackDecryptOverlayPath, matchStackDecryptOverlayPath } from './gitops/sops/overlay';
+import { claimStackDecryptOverlayPath, decryptOverlayOperationId, isStackDecryptOverlayPath, matchStackDecryptOverlayPath } from './gitops/sops/overlay';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, sanitizeForLog } from '../utils/safeLog';
@@ -1727,19 +1727,39 @@ class DockerController {
     // refuses it in any state.
     const wayOut = 'stop the stack and take it down once (named volumes are kept), or remove the container on the host if Sencho cannot';
     const container = folderPresent ? 'a container' : 'a running container';
+    const operationId = decryptOverlayOperationId(workingDir, this.nodeId, stackName);
     if (claim === 'unrecorded') {
       return {
-        reason: `the Compose project has ${container} from a decrypt folder this installation has no record of creating (${path.basename(workingDir)})`,
+        reason: `the Compose project has ${container} from a decrypt folder this installation has no record of creating (${operationId})`,
         remedy: `check that it does not belong to a second Sencho installation on this Docker host with a stack named "${stackName}", and if it is this stack's own, ${folderPresent ? 'remove it' : wayOut}`,
       };
     }
     if (claim === 'unverified') {
       return {
-        reason: `the Compose project has ${container} from this stack's decrypt folder, which Sencho could not inspect (${path.basename(workingDir)})`,
+        reason: `the Compose project has ${container} from this stack's decrypt folder, which Sencho could not inspect (${operationId})`,
         remedy: 'repair the git-secrets area of the data folder (permissions, links or stray files)',
       };
     }
     return null;
+  }
+
+  /**
+   * The short ids of the project's containers started from a decrypt folder of
+   * this stack that is not accepted. All states: a stopped one is started again
+   * by the next `up` and would then refuse the action after it.
+   */
+  private unacceptedDecryptContainerIds(
+    containers: ReadonlyArray<{ Id?: string; Labels?: Record<string, string> }>,
+    stackName: string,
+    project: string,
+  ): string[] {
+    return containers.flatMap((container) => {
+      const claimed = container.Labels?.['com.docker.compose.project'];
+      if (!claimed || normalizeComposeProjectName(claimed) !== project) return [];
+      const workingDir = container.Labels?.['com.docker.compose.project.working_dir'] ?? '';
+      const claim = claimStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
+      return claim === 'unrecorded' || claim === 'unverified' ? [String(container.Id ?? '').slice(0, 12)] : [];
+    });
   }
 
   /** The remedy that matches the cause of a refused volume cleanup claim, when one applies. */
@@ -2146,7 +2166,7 @@ class DockerController {
   public async upProjectClaim(
     stackName: string,
     project: string,
-  ): Promise<{ safe: boolean; reason?: string; remedy?: string }> {
+  ): Promise<{ safe: boolean; reason?: string; remedy?: string; decryptContainerIds?: string[] }> {
     let stackNames: string[];
     try {
       stackNames = await FileSystemService.getInstance(this.nodeId).getStacks();
@@ -2221,12 +2241,15 @@ class DockerController {
         { nodeId: this.nodeId, stackName },
       );
       if (foreignWorkingDir !== null) {
+        const decrypt = this.decryptFolderRefusal(labels, stackName, true);
         return {
           safe: false,
-          ...(this.decryptFolderRefusal(labels, stackName, true) ?? {
-            reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
-            remedy: DockerController.foreignFolderRemedy(project, foreignWorkingDir),
-          }),
+          ...(decrypt
+            ? { ...decrypt, decryptContainerIds: this.unacceptedDecryptContainerIds(containers, stackName, normalizedProject) }
+            : {
+              reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
+              remedy: DockerController.foreignFolderRemedy(project, foreignWorkingDir),
+            }),
         };
       }
       const removedFolder = await DockerController.runningContainerFromRemovedFolder(
@@ -2236,12 +2259,15 @@ class DockerController {
         { nodeId: this.nodeId, stackName },
       );
       if (removedFolder !== null) {
+        const decrypt = this.decryptFolderRefusal(labels, stackName);
         return {
           safe: false,
-          ...(this.decryptFolderRefusal(labels, stackName) ?? {
-            reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(removedFolder)})`,
-            remedy: DockerController.REMOVED_FOLDER_REMEDY,
-          }),
+          ...(decrypt
+            ? { ...decrypt, decryptContainerIds: this.unacceptedDecryptContainerIds(containers, stackName, normalizedProject) }
+            : {
+              reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(removedFolder)})`,
+              remedy: DockerController.REMOVED_FOLDER_REMEDY,
+            }),
         };
       }
     }

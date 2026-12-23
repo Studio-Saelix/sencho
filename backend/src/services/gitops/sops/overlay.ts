@@ -364,6 +364,15 @@ export function matchStackDecryptOverlayPath(candidate: string, nodeId: number, 
   return inspectDecryptOverlayPath(candidate, nodeId, stackName).match;
 }
 
+/**
+ * The operation id in a matching path, or '' for any other path. A working
+ * folder can sit below the overlay (a context directory), so its last segment
+ * is not the id.
+ */
+export function decryptOverlayOperationId(candidate: string, nodeId: number, stackName: string): string {
+  return inspectDecryptOverlayPath(candidate, nodeId, stackName).operationId;
+}
+
 function inspectDecryptOverlayPath(
   candidate: string,
   nodeId: number,
@@ -402,7 +411,7 @@ function inspectDecryptOverlayPath(
     const at = tail.lastIndexOf('git-secrets');
     const sameTail = at >= 0 && tail[at + 1] === nodeSegment && tail[at + 2] === stackName
       && OVERLAY_OPERATION_ID_RE.test(tail[at + 3] ?? '');
-    return answer(resolvedFormUnknown && sameTail ? 'unverified' : 'other');
+    return resolvedFormUnknown && sameTail ? answer('unverified', tail[at + 3]) : answer('other');
   }
   const operationId = path.relative(base, candidate).split(path.sep)[2];
   let part = base;
@@ -422,9 +431,9 @@ function inspectDecryptOverlayPath(
         sanitizeForLog(stackName),
         sanitizeForLog((err as Error).message),
       );
-      return answer('unverified');
+      return answer('unverified', operationId);
     }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) return answer('unverified');
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return answer('unverified', operationId);
   }
   // The overlay still exists (its deploy is running, or a crash left it) and
   // every part of it below the base is a real directory.
