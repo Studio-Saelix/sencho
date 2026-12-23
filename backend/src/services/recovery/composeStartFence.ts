@@ -3,6 +3,8 @@ import { promises as fsPromises } from 'fs';
 import type Docker from 'dockerode';
 import { NodeRegistry } from '../NodeRegistry';
 import { parseEffectiveModel, type EffectiveModel } from '../preflight/effectiveModel';
+import { MAX_COMPOSE_INPUT_BYTES } from '../../helpers/composeExpansionGuard';
+import { readComposeInputWithinCap } from '../../helpers/composeInputReadSink';
 import { composeActionIndex } from '../../helpers/composeInvocation';
 import { prepareFileWorkAdmission, spawnUnderLease, type ComposeProcessInput } from '../../helpers/composeArgvFence';
 import { DataRestoreFenceError } from '../../helpers/dataRestoreFenceError';
@@ -97,16 +99,17 @@ async function fileState(paths: readonly string[]): Promise<string> {
 
 /**
  * Whether any of the files may bring in others by `include` or `extends`. Those
- * are not among the files `fileState` follows. A comment that says either word
- * counts too, and so does a file that cannot be read.
+ * are not among the files `fileState` follows. The words count wherever they
+ * stand, a comment included, and so does an escape that could spell one. A file
+ * Compose may read and this cannot (too large, not a regular file, a failed
+ * read) counts too.
  */
 async function mayReadOtherFiles(paths: readonly string[]): Promise<boolean> {
   const found = await Promise.all(paths.map(async (file) => {
-    try {
-      return /include|extends/.test(await fsPromises.readFile(file, 'utf8'));
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code !== 'ENOENT';
-    }
+    const read = await readComposeInputWithinCap(file, MAX_COMPOSE_INPUT_BYTES).catch(() => null);
+    if (read === null) return true;
+    if (read.content === null) return read.tooLarge || read.nonRegular !== undefined;
+    return /include|extends|\\[xuU]/.test(read.content);
   }));
   return found.includes(true);
 }

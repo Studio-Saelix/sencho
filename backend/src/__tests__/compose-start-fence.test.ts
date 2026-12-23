@@ -380,7 +380,7 @@ describe('a deploy and a restore that begin together', () => {
     lease.release();
   });
 
-  it.each(['include:\n  - other.yaml\n', 'services:\n  web:\n    extends:\n      file: other.yaml\n      service: web\n'])(
+  it.each(['include:\n  - other.yaml\n', 'services:\n  web:\n    extends:\n      file: other.yaml\n      service: web\n', '"\\x69nclude":\n  - other.yaml\n'])(
     'waits for a running deploy that reads files its own Compose file names: %j',
     async (content) => {
       setStartDrainTimeoutForTests(50);
