@@ -8,6 +8,7 @@
  */
 import type { BlueprintDeployment, BlueprintDeploymentStatus, EffectiveApproval } from './blueprintsApi';
 import type { StatusTone } from './statusTone';
+import { nameList } from './nameList';
 
 export type BlueprintVerb =
     | { kind: 'reapply'; label: 'Re-apply' | 'Review rollout' | 'Apply now' }
@@ -33,12 +34,6 @@ export interface BlueprintStatusInput {
     approval: EffectiveApproval;
     deployments: readonly Pick<BlueprintDeployment, 'node_id' | 'status' | 'last_error' | 'awaitingApply'>[];
     nodeName: (nodeId: number) => string;
-}
-
-/** "beta", "beta and gamma", "beta, gamma and 2 more". */
-export function nameList(names: string[]): string {
-    if (names.length <= 2) return names.join(' and ');
-    return `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`;
 }
 
 const KNOWN_STATUS: ReadonlySet<string> = new Set<BlueprintDeploymentStatus>([

@@ -7,7 +7,7 @@ import { IdentityRow } from '@/components/gitops/GitOpsIdentityRow';
 import { ShortId } from '@/components/gitops/GitOpsShortId';
 import { GitOpsTargetCard } from '@/components/gitops/GitOpsTargetCard';
 import { absentFault, liveSourceFacet } from '@/lib/gitopsState';
-import { nameList } from '@/lib/blueprintStatus';
+import { nameList } from '@/lib/nameList';
 import {
     type ApplyBlueprintResult,
     type BlueprintPreview,
