@@ -1701,38 +1701,55 @@ export class BlueprintService {
                 if (options.captureRecovery === true && !createdStack) {
                     const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                     const recoverySvc = StackUpdateRecoveryService.getInstance();
-                    const candidate = await recoverySvc.captureCandidate({
-                        nodeId,
-                        stackName,
-                        createdBy: 'blueprint-rollout',
-                        operationKind: 'deployment',
-                        gitopsBinding: options.recoveryBinding,
-                    });
-                    if (!recoverySvc.markAcquired(candidate.id)) {
-                        await recoverySvc.abandon(candidate.id);
-                        throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
+                    const unstarted = await recoverySvc.getUnstartedCurrent(
+                        nodeId, stackName, options.recoveryBinding?.gitops_generation_id ?? null,
+                    );
+                    if (unstarted) {
+                        // An earlier apply of this rollout ended before Compose
+                        // started and its point is the current one. This apply
+                        // takes it up with the up. Refused before that, it owns
+                        // no point and puts back only the compose file it found.
+                        handOffRecovery = () => {
+                            recoveryId = unstarted.id;
+                            handedOff = true;
+                            if (!recoverySvc.resumeUnstarted(unstarted.id)) {
+                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                            }
+                        };
+                    } else {
+                        const candidate = await recoverySvc.captureCandidate({
+                            nodeId,
+                            stackName,
+                            createdBy: 'blueprint-rollout',
+                            operationKind: 'deployment',
+                            gitopsBinding: options.recoveryBinding,
+                        });
+                        if (!recoverySvc.markAcquired(candidate.id)) {
+                            await recoverySvc.abandon(candidate.id);
+                            throw new Error('Failed to acquire the recovery generation for this Blueprint apply');
+                        }
+                        recoveryId = candidate.id;
+                        // The handoff supersedes the stack's previous rollback
+                        // point, so the deploy runs it only when nothing can refuse
+                        // it any more. Until then the row is a candidate the catch
+                        // below abandons; after it, the row is the stack's current
+                        // point and the catch compensates it.
+                        handOffRecovery = () => {
+                            if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
+                                throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
+                            }
+                            handedOff = true;
+                            if (!recoverySvc.markReconciling(candidate.id)) {
+                                throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
+                            }
+                        };
                     }
-                    recoveryId = candidate.id;
-                    // The handoff supersedes the stack's previous rollback
-                    // point, so the deploy runs it only when nothing can refuse
-                    // it any more. Until then the row is a candidate the catch
-                    // below abandons; after it, the row is the stack's current
-                    // point and the catch compensates it.
-                    handOffRecovery = () => {
-                        if (!recoverySvc.handoff(candidate.id, nodeId, stackName)) {
-                            throw new Error('Failed to hand off the recovery generation for this Blueprint apply');
-                        }
-                        handedOff = true;
-                        if (!recoverySvc.markReconciling(candidate.id)) {
-                            throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
-                        }
-                    };
                 }
                 let composeWritten = false;
                 try {
                     if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
-                        await StackUpdateRecoveryService.getInstance().recordReplacedCompose(recoveryId, composeContent);
+                        await StackUpdateRecoveryService.getInstance().markFilesReplaced(recoveryId);
                     }
                     await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
                     composeWritten = true;

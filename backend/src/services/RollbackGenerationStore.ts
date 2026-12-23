@@ -32,7 +32,7 @@ const GENERATION_JSON = 'generation.json';
 const FILES_DIR = 'files';
 const PRE_RESTORE_DIR = 'pre-restore';
 const RESTORE_INTENT_FILE = 'restore-intent.json';
-const REPLACED_COMPOSE_FILE = 'replaced-compose.sha256';
+const FILES_REPLACED_FILE = 'files-replaced';
 
 /**
  * Declaration-set brackets of restore transactions that have rewritten the
@@ -961,41 +961,37 @@ export class RollbackGenerationStore {
   }
 
   /**
-   * Record, before it is written, the digest of the compose file an operation
-   * puts in place of the one this generation captured. If the process stops
-   * before the operation settles, it says which file is the operation's own.
+   * Record, before it writes the first one, that an operation replaces the
+   * files this generation captured. If the process stops before the operation
+   * settles, it says the generation may hold the only copy of them.
    */
-  static async recordReplacedCompose(
-    nodeId: number,
-    stackName: string,
-    generationId: string,
-    sha256: string,
-  ): Promise<void> {
+  static async markFilesReplaced(nodeId: number, stackName: string, generationId: string): Promise<void> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
     const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
-    const recordPath = path.resolve(genResolved, REPLACED_COMPOSE_FILE);
-    // Inline barrier at the record write sink.
-    if (!recordPath.startsWith(genResolved + path.sep)) {
+    const markPath = path.resolve(genResolved, FILES_REPLACED_FILE);
+    // Inline barrier at the mark write sink.
+    if (!markPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
     }
-    await fsPromises.writeFile(recordPath, sha256, { encoding: 'utf8', flush: true });
+    await fsPromises.writeFile(markPath, '', { flush: true });
   }
 
-  /** The digest `recordReplacedCompose` left, or null when the operation replaced no file. */
-  static async readReplacedCompose(nodeId: number, stackName: string, generationId: string): Promise<string | null> {
+  /** Whether `markFilesReplaced` was recorded for this generation. */
+  static async hasFilesReplaced(nodeId: number, stackName: string, generationId: string): Promise<boolean> {
     assertSafeStackName(stackName);
     assertSafeGenerationId(generationId);
     const genResolved = path.resolve(this.getGenerationDir(nodeId, stackName, generationId));
-    const recordPath = path.resolve(genResolved, REPLACED_COMPOSE_FILE);
-    // Inline barrier at the record read sink.
-    if (!recordPath.startsWith(genResolved + path.sep)) {
+    const markPath = path.resolve(genResolved, FILES_REPLACED_FILE);
+    // Inline barrier at the mark read sink.
+    if (!markPath.startsWith(genResolved + path.sep)) {
       throw Object.assign(new Error('Path escapes generation directory'), { code: 'INVALID_PATH' });
     }
     try {
-      return await fsPromises.readFile(recordPath, 'utf8');
+      await fsPromises.access(markPath);
+      return true;
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
       throw e;
     }
   }

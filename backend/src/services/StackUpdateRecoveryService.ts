@@ -59,7 +59,6 @@ import type {
 } from '../types/rollbackGeneration';
 import { getBackupBaseDir, RollbackGenerationStore } from './RollbackGenerationStore';
 import { getErrorMessage } from '../utils/errors';
-import { sha256Hex } from '../utils/hashing';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
@@ -337,60 +336,67 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Revert any crash-interrupted generation restores (files + Git side state)
-   * before background mutators or HTTP accept traffic. Then settle the
-   * candidates whose operation had replaced the compose file: no operation of
-   * an earlier process is still running, and nothing has built on that file yet.
+   * Settle the candidates whose operation had replaced the stack's files (no
+   * operation of an earlier process is still running), then revert any
+   * crash-interrupted generation restores (files + Git side state) before
+   * background mutators or HTTP accept traffic. In that order a restore that
+   * was open on such a candidate, or a start that fails on it, leaves a point
+   * that is already the current one.
    */
   public async reconcileInterruptedRestoresAtStartup(): Promise<void> {
     const db = DatabaseService.getInstance();
-    await this.sweepInterruptedRestores(db);
     for (const row of db.listStaleStackUpdateRecoveryCandidates(Number.MAX_SAFE_INTEGER)) {
       await this.settleLeftoverCandidate(row, { onlyReplaced: true });
     }
+    await this.sweepInterruptedRestores(db);
   }
 
   /**
    * Record that the operation owning this candidate is about to replace the
-   * stack's compose file with `composeContent`, so a candidate it leaves behind
-   * is not dropped before the captured files are back.
+   * stack's files, so a candidate it leaves behind is kept as the point to roll
+   * back to.
    */
-  public async recordReplacedCompose(id: string, composeContent: string): Promise<void> {
+  public async markFilesReplaced(id: string): Promise<void> {
     const row = this.get(id);
     if (!row?.content_path) throw new Error('The recovery generation holds no captured files');
-    await RollbackGenerationStore.recordReplacedCompose(
-      row.node_id, row.stack_name, row.content_path, sha256Hex(composeContent),
-    );
+    await RollbackGenerationStore.markFilesReplaced(row.node_id, row.stack_name, row.content_path);
   }
 
   /**
-   * Settle a candidate no operation settled. When its operation had replaced
-   * the compose file and that file is still in place, the captured files go
-   * back first; if they cannot, the candidate becomes the current point, because
-   * it holds the only copy of them. Returns whether it was dropped. A candidate
-   * whose stack is busy, or that could not be read, is left for the next sweep.
+   * Settle a candidate no operation settled. One whose operation had replaced
+   * the stack's files may hold the only copy of them, so it becomes the current
+   * point and a rollback offers them; the live files are neither read nor
+   * written. It is dropped only when the stack has a newer point, which it must
+   * not supersede. Returns whether it was dropped. A candidate whose stack is
+   * busy, or that could not be settled, is left for the next sweep.
    */
   private async settleLeftoverCandidate(
     row: StackUpdateRecoveryGenerationRow,
     opts: { onlyReplaced?: boolean } = {},
   ): Promise<boolean> {
     try {
-      const replaced = row.content_path
-        ? await RollbackGenerationStore.readReplacedCompose(row.node_id, row.stack_name, row.content_path)
-        : null;
-      if (replaced === null) return opts.onlyReplaced ? false : await this.abandon(row.id);
+      const contentPath = row.content_path;
+      if (!contentPath || !await RollbackGenerationStore.hasFilesReplaced(row.node_id, row.stack_name, contentPath)) {
+        return opts.onlyReplaced ? false : await this.abandon(row.id);
+      }
       const { StackOpLockService } = await import('./StackOpLockService');
       const settled = await StackOpLockService.getInstance().runExclusive(
         row.node_id, row.stack_name, 'rollback', 'system',
         async () => {
           if (this.get(row.id)?.status !== 'candidate') return false;
-          if (await this.putBackReplacedFiles(row, replaced)) return this.abandon(row.id);
+          if (this.hasNewerPoint(row)) {
+            // An open restore still needs what this generation holds.
+            if (await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, contentPath)) return false;
+            return this.abandon(row.id);
+          }
+          if (!this.handoff(row.id, row.node_id, row.stack_name)) {
+            throw new Error('The recovery generation could not be handed off');
+          }
           console.warn(
-            '[StackUpdateRecovery] Keeping recovery point %s of %s: its files could not be put back',
+            '[StackUpdateRecovery] Kept recovery point %s of %s as the current one: its operation stopped before Compose started',
             sanitizeForLog(row.id),
             sanitizeForLog(row.stack_name),
           );
-          this.handoff(row.id, row.node_id, row.stack_name);
           return false;
         },
       );
@@ -405,26 +411,40 @@ export class StackUpdateRecoveryService {
     }
   }
 
-  /** Put the captured files back over the compose file with digest `replaced`. False when they are not all back. */
-  private async putBackReplacedFiles(row: StackUpdateRecoveryGenerationRow, replaced: string): Promise<boolean> {
-    try {
-      const live = await FileSystemService.getInstance(row.node_id)
-        .readStackFile(row.stack_name, 'compose.yaml')
-        .catch((error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return null;
-          throw error;
-        });
-      // Gone, never written, already put back, or changed by someone since.
-      if (live?.content === undefined || sha256Hex(live.content) !== replaced) return true;
-      return await this.revertToGenerationContent(row.id);
-    } catch (error) {
-      console.warn(
-        '[StackUpdateRecovery] Could not put the captured files of %s back: %s',
-        sanitizeForLog(row.stack_name),
-        sanitizeForLog(getErrorMessage(error, 'unknown')),
-      );
-      return false;
-    }
+  /** Whether the stack handed off another point after this candidate was captured. */
+  private hasNewerPoint(candidate: StackUpdateRecoveryGenerationRow): boolean {
+    return DatabaseService.getInstance()
+      .listStackUpdateRecoveryGenerationsForNode(candidate.node_id)
+      .some((row) => row.stack_name === candidate.stack_name
+        && row.created_at > candidate.created_at
+        && row.status !== 'candidate'
+        && row.status !== 'abandoned');
+  }
+
+  /**
+   * The current point, when an apply took it, replaced the files and ended
+   * before Compose started. The stack still runs what the point describes, so
+   * an apply that would record the same application generation keeps it: a new
+   * capture would hold files that never ran, and would supersede it.
+   */
+  public async getUnstartedCurrent(
+    nodeId: number,
+    stackName: string,
+    gitopsGenerationId: string | null,
+  ): Promise<StackUpdateRecoveryGenerationRow | null> {
+    const current = this.getCurrent(nodeId, stackName);
+    if (!current?.content_path || current.phase !== 'handoff_committed') return null;
+    if ((current.gitops_generation_id ?? null) !== gitopsGenerationId) return null;
+    return await RollbackGenerationStore.hasFilesReplaced(nodeId, stackName, current.content_path) ? current : null;
+  }
+
+  /** Take up a point `getUnstartedCurrent` returned, for the apply that now starts Compose. */
+  public resumeUnstarted(id: string): boolean {
+    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, {
+      status: 'active',
+      operation_lease_expires_at: Date.now() + getComposeCommandTimeoutMs() + RECOVERY_TTL_BUFFER_MS,
+    });
+    return this.markReconciling(id);
   }
 
   private async sweepInterruptedRestores(db: DatabaseService): Promise<void> {
@@ -441,8 +461,8 @@ export class StackUpdateRecoveryService {
             row.stack_name,
             row.content_path,
           );
-          // A candidate was never the current point: it stays one, and is
-          // settled with the other leftovers.
+          // A candidate is not the current point yet, and only a candidate can
+          // become it, so it stays one for the leftovers to settle.
           if (reverted && row.status !== 'candidate') {
             db.updateStackUpdateRecoveryGeneration(row.id, { status: 'recovery_required' });
           }
@@ -459,7 +479,7 @@ export class StackUpdateRecoveryService {
             sanitizeForLog(row.id),
             sanitizeForLog(getErrorMessage(e, 'unknown')),
           );
-          this.markGenerationRecoveryRequiredBestEffort(db, row.id);
+          if (row.status !== 'candidate') this.markGenerationRecoveryRequiredBestEffort(db, row.id);
           failures.push(row.id);
         }
       }

@@ -448,7 +448,7 @@ describe('BlueprintService per-stack lock', () => {
 
         const recovery = StackUpdateRecoveryService.getInstance();
         const captureSpy = vi.spyOn(recovery, 'captureCandidate').mockResolvedValue({ id: 'rec-1' } as never);
-        vi.spyOn(recovery, 'recordReplacedCompose').mockResolvedValue(undefined);
+        vi.spyOn(recovery, 'markFilesReplaced').mockResolvedValue(undefined);
         vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
         vi.spyOn(recovery, 'handoff').mockReturnValue(true);
         vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
@@ -531,7 +531,7 @@ describe('BlueprintService per-stack lock', () => {
         const abandonSpy = vi.spyOn(recovery, 'abandon').mockResolvedValue(true);
         vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
         const handoffSpy = vi.spyOn(recovery, 'handoff').mockReturnValue(true);
-        vi.spyOn(recovery, 'recordReplacedCompose').mockResolvedValue(undefined);
+        vi.spyOn(recovery, 'markFilesReplaced').mockResolvedValue(undefined);
         const revertSpy = vi.spyOn(recovery, 'revertToGenerationContent').mockResolvedValue(true);
         vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
         vi.spyOn(recovery, 'markImmediateVerified').mockReturnValue(true);
