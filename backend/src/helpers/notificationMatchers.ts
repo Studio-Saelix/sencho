@@ -15,7 +15,8 @@ export interface NotificationFilterRule {
 }
 
 export interface NotificationMatchContext {
-    localNodeId: number;
+    /** The ids a rule can name to mean the instance raising the alert. */
+    ownNodeIds: readonly number[];
     stackName?: string;
     category: NotificationCategory;
     level: NotificationLevel;
@@ -29,7 +30,7 @@ export function matchesNotificationFilters(
     ctx: NotificationMatchContext,
     rule: NotificationFilterRule,
 ): boolean {
-    if (rule.node_id != null && rule.node_id !== ctx.localNodeId) return false;
+    if (rule.node_id != null && !ctx.ownNodeIds.includes(rule.node_id)) return false;
     if (
         rule.stack_patterns.length > 0
         && (ctx.stackName === undefined

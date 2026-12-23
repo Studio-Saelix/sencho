@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useNodes } from '@/context/NodeContext';
+import { namedOwnNodeId } from '@/lib/ownNode';
 import {
     createMuteRuleWithToast,
     stackMuteAllDraft,
@@ -24,21 +25,22 @@ export function useCanMuteNotifications(): boolean {
 }
 
 export function useStackMuteActions(stackName: string, openMuteRulesWithPrefill: OpenMuteRulesPrefill) {
-    const { activeNode } = useNodes();
+    const { activeNode, nodes } = useNodes();
+    const ownNodeId = namedOwnNodeId(nodes);
     const canMute = useCanMuteNotifications();
     const nodeId = activeNode?.id ?? null;
 
     const muteAll = useCallback(() => {
-        void createMuteRuleWithToast(stackMuteAllDraft(stackName, nodeId));
-    }, [stackName, nodeId]);
+        void createMuteRuleWithToast(stackMuteAllDraft(stackName, nodeId), ownNodeId);
+    }, [stackName, nodeId, ownNodeId]);
 
     const muteDeploySuccess = useCallback(() => {
-        void createMuteRuleWithToast(stackMuteDeploySuccessDraft(stackName, nodeId));
-    }, [stackName, nodeId]);
+        void createMuteRuleWithToast(stackMuteDeploySuccessDraft(stackName, nodeId), ownNodeId);
+    }, [stackName, nodeId, ownNodeId]);
 
     const muteMonitor = useCallback(() => {
-        void createMuteRuleWithToast(stackMuteMonitorDraft(stackName, nodeId));
-    }, [stackName, nodeId]);
+        void createMuteRuleWithToast(stackMuteMonitorDraft(stackName, nodeId), ownNodeId);
+    }, [stackName, nodeId, ownNodeId]);
 
     const manage = useCallback(() => {
         openMuteRulesWithPrefill(stackMuteAllDraft(stackName, nodeId));
@@ -55,21 +57,22 @@ export function useLabelMuteActions(
     labelName: string,
     openMuteRulesWithPrefill: OpenMuteRulesPrefill,
 ) {
-    const { activeNode } = useNodes();
+    const { activeNode, nodes } = useNodes();
+    const ownNodeId = namedOwnNodeId(nodes);
     const canMute = useCanMuteNotifications();
     const nodeId = activeNode?.id ?? null;
 
     const muteAll = useCallback(() => {
-        void createMuteRuleWithToast(labelMuteAllDraft(labelId, labelName, nodeId));
-    }, [labelId, labelName, nodeId]);
+        void createMuteRuleWithToast(labelMuteAllDraft(labelId, labelName, nodeId), ownNodeId);
+    }, [labelId, labelName, nodeId, ownNodeId]);
 
     const muteExternal = useCallback(() => {
-        void createMuteRuleWithToast(labelMuteExternalDraft(labelId, labelName, nodeId));
-    }, [labelId, labelName, nodeId]);
+        void createMuteRuleWithToast(labelMuteExternalDraft(labelId, labelName, nodeId), ownNodeId);
+    }, [labelId, labelName, nodeId, ownNodeId]);
 
     const muteLowPriority = useCallback(() => {
-        void createMuteRuleWithToast(labelMuteLowPriorityDraft(labelId, labelName, nodeId));
-    }, [labelId, labelName, nodeId]);
+        void createMuteRuleWithToast(labelMuteLowPriorityDraft(labelId, labelName, nodeId), ownNodeId);
+    }, [labelId, labelName, nodeId, ownNodeId]);
 
     const manage = useCallback(() => {
         openMuteRulesWithPrefill(labelMuteAllDraft(labelId, labelName, nodeId));
@@ -82,19 +85,21 @@ export function useLabelMuteActions(
 }
 
 export function useNodeMuteActions(nodeId: number, nodeName: string, openMuteRulesWithPrefill: OpenMuteRulesPrefill) {
+    const { nodes } = useNodes();
+    const ownNodeId = namedOwnNodeId(nodes);
     const canMute = useCanMuteNotifications();
 
     const muteAll = useCallback(() => {
-        void createMuteRuleWithToast(nodeMuteAllDraft(nodeId, nodeName));
-    }, [nodeId, nodeName]);
+        void createMuteRuleWithToast(nodeMuteAllDraft(nodeId, nodeName), ownNodeId);
+    }, [nodeId, nodeName, ownNodeId]);
 
     const muteUpdates = useCallback(() => {
-        void createMuteRuleWithToast(nodeMuteUpdatesDraft(nodeId, nodeName));
-    }, [nodeId, nodeName]);
+        void createMuteRuleWithToast(nodeMuteUpdatesDraft(nodeId, nodeName), ownNodeId);
+    }, [nodeId, nodeName, ownNodeId]);
 
     const muteMonitor = useCallback(() => {
-        void createMuteRuleWithToast(nodeMuteMonitorDraft(nodeId, nodeName));
-    }, [nodeId, nodeName]);
+        void createMuteRuleWithToast(nodeMuteMonitorDraft(nodeId, nodeName), ownNodeId);
+    }, [nodeId, nodeName, ownNodeId]);
 
     const manage = useCallback(() => {
         openMuteRulesWithPrefill(nodeMuteAllDraft(nodeId, nodeName));

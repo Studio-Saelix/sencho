@@ -1,4 +1,4 @@
-import { DatabaseService } from '../DatabaseService';
+import { NodeRegistry } from '../NodeRegistry';
 import { NotificationService } from '../NotificationService';
 import { errorMessageForLog } from '../../utils/safeLog';
 import { RecoveryOperationStore } from './operations';
@@ -126,8 +126,10 @@ export class RecoveryRetentionScheduler {
     const latest = latestRetentionOccurrence(settings.cron, now);
     if (latest === null) return;
 
-    const nodeId = DatabaseService.getInstance().getDefaultNode()?.id;
-    if (nodeId === undefined) return;
+    // The run deletes from this instance's own repository, so it goes to this
+    // machine's engine whichever node is the default.
+    const nodeId = NodeRegistry.getInstance().getLocalNodeId();
+    if (nodeId === null) return;
 
     if (!settings.enabled) {
       // Keep the slot position current while off, so turning the schedule on

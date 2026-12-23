@@ -267,10 +267,10 @@ export class NotificationService {
         // Callers that gate cooldowns on history use `persisted` (true only after the row write).
         let wroteHistory = false;
         try {
-            // Internal writes use the middleware default so they share a row key
-            // with user-initiated requests; otherwise the UI and monitors split
-            // between different node_id buckets.
-            const localNodeId = NodeRegistry.getInstance().getDefaultNodeId();
+            // Internal writes use this instance's own node id, the key its bell
+            // and channel settings are read with. The default node can be a
+            // remote, whose id those requests never read here: they are proxied.
+            const localNodeId = NodeRegistry.getInstance().getOwnRecordsNodeId();
             // Use the full resolution chain (node.compose_dir, env, default)
             // so messages mentioning a per-node compose override get collapsed.
             const sanitized = sanitizeNotificationMessage(message, {
@@ -317,8 +317,10 @@ export class NotificationService {
             const stackLabelIds = needsStackLabels
                 ? this.dbService.getStackLabelIds(localNodeId, stackName!)
                 : [];
+            // A mute rule that names a remote node, the default included, is
+            // about that node, so only this instance's own id mutes its alerts.
             const matchCtx = {
-                localNodeId,
+                ownNodeIds: [localNodeId],
                 stackName,
                 category,
                 level,
@@ -361,7 +363,7 @@ export class NotificationService {
             // Routing keys are read only when a rule filters on them, and only
             // after the bell, so a render can never hold the bell back.
             const routeKeys = await this.resolveRouteKeys(routes, stackName, serviceName, nodeId ?? localNodeId);
-            const routeMatchCtx = { ...matchCtx, routeKeys };
+            const routeMatchCtx = { ...matchCtx, ownNodeIds: NodeRegistry.getInstance().getOwnRouteNodeIds(), routeKeys };
             const matched = routes.filter(r => matchesNotificationFilters(routeMatchCtx, r));
             if (routeKeys.length > 0 && notification.id != null) {
                 // Recorded after dispatch, in the same style as the suppression
@@ -391,7 +393,7 @@ export class NotificationService {
                 return { persisted: wroteHistory };
             }
 
-            // 4. Fall back to this instance's agents (keyed by this instance's default node id).
+            // 4. Fall back to this instance's agents (keyed by this instance's own node id).
             const agents = this.dbService.getEnabledAgents(localNodeId);
             if (agents.length === 0) {
                 if (isDebugEnabled()) console.log('[Notify:diag] No routes or agents matched; skipping external dispatch');
