@@ -79,9 +79,13 @@ vi.mock('../services/NodeRegistry', () => ({
   },
 }));
 
+// The decrypt overlays this installation recorded, as `node/stack/operation`.
+const recordedOverlaysRef = vi.hoisted(() => ({ current: new Set<string>() }));
+
 vi.mock('../services/DatabaseService', () => ({
   DatabaseService: {
     getInstance: () => ({
+      hasStackDecryptOverlay: (node: number, stack: string, id: string) => recordedOverlaysRef.current.has(`${node}/${stack}/${id}`),
       getGitSource: () => undefined,
       getStackProjectEnvFiles: () => [],
     }),
@@ -6367,5 +6371,276 @@ describe('DockerController - getBulkStackStatuses with an unestablished project'
 
     expect(result['broken-stack'].status).toBe('running');
     expect(result['broken-stack'].running).toBe(1);
+  });
+});
+
+describe('DockerController - project claim of a stack deployed from its decrypt overlay', () => {
+  // A Git deploy with encrypted inputs runs Compose in
+  // <DATA_DIR>/git-secrets/<node>/<stack>/<operation uuid> and removes that
+  // folder when the deploy ends, so the stack's own running containers record
+  // a working folder that no longer exists.
+  const DATA_DIR = '/test/sencho-data';
+  const OP = '98540e09-f2d1-405b-b383-04de45050184';
+  const overlay = (node: string, stack: string, leaf = OP) => `${DATA_DIR}/git-secrets/${node}/${stack}/${leaf}`;
+  let previousDataDir: string | undefined;
+
+  const runningFrom = (dir: string, project = 'shop') => ({
+    Id: 'c1',
+    Names: ['/shop-web-1'],
+    State: 'running',
+    Labels: {
+      'com.docker.compose.project': project,
+      'com.docker.compose.project.working_dir': dir,
+      'com.docker.compose.project.config_files': `${dir}/compose.yaml,${dir}/.sencho-persistent-binds.yml`,
+    },
+  });
+
+  beforeEach(() => {
+    previousDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = DATA_DIR;
+    recordedOverlaysRef.current = new Set([`1/shop/${OP}`]);
+    composeDirRef.current = '/test/compose';
+    allStacksRef.current = ['shop', 'copy'];
+    CacheService.getInstance().flush();
+    mockDocker.listContainers.mockReset();
+    vi.spyOn(fs, 'readFile').mockImplementation(async (filePath) => {
+      const file = String(filePath);
+      if (file.endsWith('/shop/compose.yaml')) return 'name: shop\nservices:\n  web:\n    image: alpine\n';
+      if (file.endsWith('/copy/compose.yaml')) return 'name: copy\nservices:\n  web:\n    image: alpine\n';
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    vi.spyOn(fs, 'stat').mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+  });
+
+  afterEach(() => {
+    if (previousDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = previousDataDir;
+    vi.restoreAllMocks();
+  });
+
+  it('lets the next deploy run over a container from the stack\'s own removed overlay', async () => {
+    mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop'))]);
+
+    expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual({ safe: true });
+  });
+
+  it('lets the stack be deleted with its volumes over a container from its own removed overlay', async () => {
+    mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop'))]);
+
+    expect(await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop')).toEqual({ safe: true });
+    expect(await DockerController.getInstance(1)
+      .teardownProjectClaim('shop', 'shop', { requireVolumeAttribution: true })).toEqual({ safe: true });
+  });
+
+  it('accepts the stack\'s own overlay that still exists, and refuses another stack\'s', async () => {
+    // A crash can leave an overlay behind; it is still this stack's folder.
+    // Both overlays are real folders here, so the guard and the overlay match
+    // both see them as present.
+    const realFs = await import('fs');
+    const dataDir = realFs.realpathSync(realFs.mkdtempSync(path.join(os.tmpdir(), 'claim-overlay-')));
+    process.env.DATA_DIR = dataDir;
+    const own = `${dataDir}/git-secrets/1/shop/${OP}`;
+    const other = `${dataDir}/git-secrets/1/copy/${OP}`;
+    realFs.mkdirSync(own, { recursive: true });
+    realFs.mkdirSync(other, { recursive: true });
+    vi.spyOn(fs, 'stat').mockImplementation(async (target) => {
+      const file = String(target);
+      if (file.startsWith(dataDir)) return realFs.statSync(file) as Awaited<ReturnType<typeof fs.stat>>;
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    });
+    try {
+      mockDocker.listContainers.mockResolvedValue([runningFrom(own)]);
+      expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual({ safe: true });
+      expect(await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop')).toEqual({ safe: true });
+
+      mockDocker.listContainers.mockResolvedValue([runningFrom(other)]);
+      expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toMatchObject({
+        safe: false,
+        reason: `the Compose project has a container running from another folder (${other})`,
+      });
+    } finally {
+      realFs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['another stack\'s overlay', overlay('1', 'copy')],
+    ['another node\'s overlay', overlay('2', 'shop')],
+    ['a leaf that is not an operation id', overlay('1', 'shop', 'not-a-uuid')],
+    ['a dot segment inside the overlay path', `${DATA_DIR}/git-secrets/1/copy/../shop/${OP}`],
+    ['a folder below another stack\'s overlay', `${overlay('1', 'copy')}/app`],
+    ['a folder below another node\'s overlay', `${overlay('2', 'shop')}/app`],
+    ['a lookalike secrets folder', `${DATA_DIR}/git-secrets-old/1/shop/${OP}`],
+    ['a folder outside the data folder', `/srv/elsewhere/1/shop/${OP}`],
+  ])('still refuses a running container from %s that no longer exists', async (_label, dir) => {
+    mockDocker.listContainers.mockResolvedValue([runningFrom(dir)]);
+
+    const refusal = {
+      safe: false,
+      reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(path.resolve(dir))})`,
+      remedy: REMOVED_FOLDER_REMEDY,
+    };
+    expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual(refusal);
+    expect(await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop')).toEqual(refusal);
+  });
+
+  it('still refuses a project that runs from another stack\'s existing folder', async () => {
+    mockDocker.listContainers.mockResolvedValue([runningFrom('/test/compose/copy')]);
+
+    expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual({
+      safe: false,
+      reason: 'the Compose project has a container started from another stack folder (copy)',
+      remedy: expect.any(String),
+    });
+  });
+
+  // Another installation on the same Docker host can produce this exact path,
+  // so the path alone must not let anything proceed.
+  describe('with no record of creating the overlay', () => {
+    const UNRECORDED = '11111111-2222-4333-8444-555555555555';
+    const refusal = {
+      safe: false,
+      decryptFolder: 'unrecorded',
+      reason: `the Compose project has a running container from a decrypt folder this installation has no record of creating (${UNRECORDED})`,
+      remedy: 'check that it does not belong to a second Sencho installation on this Docker host with a stack named "shop", and if it is this stack\'s own, stop the stack and take it down once (named volumes are kept), or remove the container on the host if Sencho cannot',
+    };
+
+    it('refuses a deploy or restore, and a take down or delete', async () => {
+      mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop', UNRECORDED))]);
+      const controller = DockerController.getInstance(1);
+
+      // Deploys and restores ask through upProjectClaim.
+      expect(await controller.upProjectClaim('shop', 'shop')).toEqual({ ...refusal, decryptContainerIds: ['c1'] });
+      expect(await controller.teardownProjectClaim('shop', 'shop')).toEqual(refusal);
+      expect(await controller.teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true })).toEqual(refusal);
+    });
+
+    it('names the operation id, not the context directory, and every such container', async () => {
+      const inContext = runningFrom(`${overlay('1', 'shop', UNRECORDED)}/app`);
+      mockDocker.listContainers.mockResolvedValue([
+        inContext,
+        { ...inContext, Id: 'a1b2c3d4e5f6a7b8', State: 'exited' },
+        { ...runningFrom(overlay('1', 'shop')), Id: 'recorded-one' },
+      ]);
+
+      expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop'))
+        .toEqual({ ...refusal, decryptContainerIds: ['c1', 'a1b2c3d4e5f6'] });
+    });
+
+    it('keeps the volumes on cleanup and says why', async () => {
+      mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop', UNRECORDED))]);
+      mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'shop_data', Labels: { 'com.docker.compose.project': 'shop' } }] });
+
+      expect(await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop')).toEqual({
+        removed: 0,
+        remaining: ['shop_data'],
+        reason: 'container-outside-stack',
+        detail: `${refusal.reason}; ${refusal.remedy}`,
+      });
+    });
+
+    it('lets a stopped one through, as for any removed folder', async () => {
+      mockDocker.listContainers.mockResolvedValue([{ ...runningFrom(overlay('1', 'shop', UNRECORDED)), State: 'exited' }]);
+
+      expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual({ safe: true });
+    });
+
+    it('still counts it on delete under another project', async () => {
+      mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop', UNRECORDED), 'sealed-name')]);
+
+      expect(await DockerController.getInstance(1)
+        .teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true })).toMatchObject({ safe: false });
+    });
+  });
+
+  // A delete takes down the project the live files render. In these forms that
+  // is not the project the running containers carry, so the down would miss
+  // them and the delete would report success.
+  it.each([
+    ['a commit changed the Compose name', 'shop-v2', overlay('1', 'shop')],
+    ['the name is an encrypted variable and there is no context directory', 'encaes256_gcmdataabc', overlay('1', 'shop')],
+    ['COMPOSE_PROJECT_NAME is encrypted and there is a context directory', 'encaes256_gcmdataxyz', `${overlay('1', 'shop')}/app`],
+  ])('refuses a delete when %s', async (_label, rendered, dir) => {
+    mockDocker.listContainers.mockResolvedValue([
+      { ...runningFrom(dir, 'sealed-name'), Id: 'a1b2c3d4e5f6a7b8' },
+      { ...runningFrom(dir, 'sealed-name'), Id: 'f6e5d4c3b2a1f0e9', State: 'exited' },
+    ]);
+
+    const claim = await DockerController.getInstance(1)
+      .teardownProjectClaim('shop', rendered, { countOwnDecryptFolders: true });
+
+    expect(claim).toEqual({
+      safe: false,
+      reason: 'containers this stack started from encrypted Git inputs run under another Compose project, which this delete would leave behind (container ids: a1b2c3d4e5f6, f6e5d4c3b2a1)',
+      remedy: 'check that they do not belong to a second Sencho installation on this Docker host with a stack named "shop" before removing those containers, and any of their volumes you no longer need',
+    });
+    // Take down, stop and restart do not ask for this.
+    expect(await DockerController.getInstance(1).teardownProjectClaim('shop', rendered)).toEqual({ safe: true });
+  });
+
+  it.each([
+    ['another stack\'s overlay', overlay('1', 'copy')],
+    ['another node\'s overlay', overlay('2', 'shop')],
+    ['another data folder', `/srv/elsewhere/git-secrets/1/shop/${OP}`],
+    ['a leaf that is not an operation id', overlay('1', 'shop', 'not-a-uuid')],
+  ])('does not count a container from %s as this stack\'s on delete', async (_label, dir) => {
+    mockDocker.listContainers.mockResolvedValue([runningFrom(dir, 'other-project')]);
+
+    expect(await DockerController.getInstance(1)
+      .teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true })).toEqual({ safe: true });
+  });
+
+  // A delete whose stack folder is gone, or whose Compose inputs are refused,
+  // asks only which containers are still bound to the stack.
+  it('reports containers from the stack\'s own overlay as still bound to it, by id', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { ...runningFrom(overlay('1', 'shop'), 'sealed-name'), Id: 'a1b2c3d4e5f6a7b8', Names: ['/sealed-name-web-1'] },
+      { ...runningFrom(overlay('1', 'copy'), 'other'), Id: 'other-stack' },
+      { ...runningFrom(overlay('2', 'shop'), 'elsewhere'), Id: 'other-node' },
+    ]);
+
+    expect(await DockerController.getInstance(1).listContainersBoundToStackDir('shop'))
+      .toEqual([{ Id: 'a1b2c3d4e5f6a7b8', Name: 'a1b2c3d4e5f6', State: 'running', decrypt: 'own' }]);
+  });
+
+  // "Could not check" is not "not this stack's" for a delete. The claim guard
+  // still treats it as foreign.
+  it.skipIf(process.getuid?.() === 0).each([
+    ['an unreadable folder', (stackDir: string, realFs: typeof import('fs')) => realFs.chmodSync(stackDir, 0o000)],
+    ['a link in the path', (stackDir: string, realFs: typeof import('fs')) => {
+      realFs.renameSync(stackDir, `${stackDir}-moved`);
+      realFs.symlinkSync(`${stackDir}-moved`, stackDir);
+    }],
+    ['a file in the path', (stackDir: string, realFs: typeof import('fs')) => {
+      realFs.rmSync(stackDir, { recursive: true });
+      realFs.writeFileSync(stackDir, 'x');
+    }],
+  ])('refuses a delete, and still counts the container as bound, with %s', async (_label, damage) => {
+    const realFs = await import('fs');
+    const dataDir = realFs.realpathSync(realFs.mkdtempSync(path.join(os.tmpdir(), 'claim-unverified-')));
+    process.env.DATA_DIR = dataDir;
+    const stackDir = `${dataDir}/git-secrets/1/shop`;
+    realFs.mkdirSync(stackDir, { recursive: true });
+    damage(stackDir, realFs);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mockDocker.listContainers.mockResolvedValue([
+      { ...runningFrom(`${stackDir}/${OP}`, 'sealed-name'), Id: 'a1b2c3d4e5f6a7b8' },
+    ]);
+    try {
+      expect(await DockerController.getInstance(1)
+        .teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true }))
+        .toMatchObject({ safe: false, reason: expect.stringContaining('could not inspect that folder (container ids: a1b2c3d4e5f6)') });
+      expect(await DockerController.getInstance(1).listContainersBoundToStackDir('shop'))
+        .toMatchObject([{ Name: 'a1b2c3d4e5f6', decrypt: 'unverified' }]);
+      // Under the same project, the refusal still names the decrypt folder.
+      mockDocker.listContainers.mockResolvedValue([runningFrom(`${stackDir}/${OP}`)]);
+      expect(await DockerController.getInstance(1).teardownProjectClaim('shop', 'shop')).toMatchObject({
+        safe: false,
+        reason: expect.stringContaining('decrypt folder, which Sencho could not inspect'),
+      });
+    } finally {
+      if (!realFs.lstatSync(stackDir).isSymbolicLink()) realFs.chmodSync(stackDir, 0o700);
+      realFs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

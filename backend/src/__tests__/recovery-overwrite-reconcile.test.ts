@@ -209,7 +209,8 @@ describe('reconciliation before the swap', () => {
 });
 
 describe('reconciliation at the journal', () => {
-  for (const status of ['planned', 'moving_originals', 'moving_incoming'] as const) {
+  // `rolled_back`: every original is back, and only the work directory is left to remove.
+  for (const status of ['planned', 'moving_originals', 'moving_incoming', 'rolled_back'] as const) {
     it(`rolls back when the journal says ${status}`, async () => {
       const { seeded, fake } = await seed({ phase: 'swapping', createdAt: new Date().toISOString(), fenced: true });
       // The status answer comes first in this script.
@@ -245,7 +246,7 @@ describe('reconciliation at the journal', () => {
 
   it('finishes a committed swap whose fence release failed, with the journal already cleaned', async () => {
     const { seeded, fake } = await seed({ phase: 'swapped', createdAt: new Date().toISOString(), fenced: true });
-    intents.RestoreIntentStore.getInstance().setFenceState(seeded.intentId, 'release_failed');
+    fence.RestoreFenceStore.getInstance().setFenceState(seeded.intentId, 'release_failed');
     // Cleanup ran and removed the work directory, so the helper answers `absent`.
     const helper = scriptedHelper({ swapAnswers: [{ action: 'status', exitCode: 0, status: 'absent' }] });
     const outcome = await overwrite.reconcileOverwriteIntent(
@@ -464,7 +465,7 @@ describe('a fence that outlived its intent', () => {
     const { seeded, fake } = await seed({ phase: 'swapped', createdAt: new Date().toISOString(), fenced: true });
     intents.RestoreIntentStore.getInstance().advance(seeded.intentId, 'committed');
     // A release that failed after the commit left the fence held.
-    intents.RestoreIntentStore.getInstance().setFenceState(seeded.intentId, 'held');
+    fence.RestoreFenceStore.getInstance().setFenceState(seeded.intentId, 'held');
     expect(fence.RestoreFenceStore.getInstance().isVolumeFenced(VOLUME)).toBe(true);
     await overwrite.reconcileOverwriteIntentsAtStartup(deps(fake, answers()));
     expect(fence.RestoreFenceStore.getInstance().isVolumeFenced(VOLUME)).toBe(false);
@@ -474,7 +475,7 @@ describe('a fence that outlived its intent', () => {
   it('can be released by the resolve route after the intent settled', async () => {
     const { seeded, fake } = await seed({ phase: 'swapped', createdAt: new Date().toISOString(), fenced: true });
     intents.RestoreIntentStore.getInstance().advance(seeded.intentId, 'committed');
-    intents.RestoreIntentStore.getInstance().setFenceState(seeded.intentId, 'release_failed');
+    fence.RestoreFenceStore.getInstance().setFenceState(seeded.intentId, 'release_failed');
     const result = await overwrite.resolveOverwriteIntent(deps(fake, answers()), {
       intentId: seeded.intentId,
       action: 'retry',

@@ -322,6 +322,8 @@ describe('PilotAssistedMigrationDialog', () => {
         }))));
         render(<PilotAssistedMigrationDialog open onOpenChange={noop} nodeId={7} nodeName="legacy-edge" onChanged={onChanged} onRouteToWorkflowB={noop} />);
         await screen.findByText('Waiting for reconnect');
+        // The text can show before the effect that reports the first state has run.
+        await act(async () => {});
         onChanged.mockClear();
         currentState = nextState;
         await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });

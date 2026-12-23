@@ -10,6 +10,7 @@ import {
   type RestoreIntentRecord,
 } from './restoreIntents';
 import {
+  abandonRestoreFence,
   applyRestoreFence,
   fenceIdentityFor,
   releaseRestoreFence,
@@ -29,9 +30,11 @@ import {
   describeIneligible,
   generationTokenMatchesVolume,
   inspectVolumeSource,
+  knownStacksFor,
   probeGenerationToken,
   probeVolumeReport,
   resolveVolumeDependents,
+  type DependentResolution,
 } from './volumeSources';
 import { runSwapStep, swapIncomingDir, swapWorkDir, type SwapRunResult, type SwapStatus } from './volumeSwap';
 import {
@@ -47,8 +50,11 @@ import {
   proveHostRoot,
   readFsRootEnvironment,
   readOwnMounts,
+  readVolumeBindSources,
   resolveFsRootDependents,
+  type FsDependentResolution,
   type FsRootLocation,
+  type VolumeBindSources,
   type FsTargetPaths,
 } from './fsRoots';
 import type { ProvenHostRoot } from './hostRoots';
@@ -236,6 +242,8 @@ interface TargetObservation {
   generationChanged: boolean;
   containers: OverwriteContainerFact[];
   stacks: string[];
+  /** The members of `stacks` that are only closed to a deploy: nothing ties them to the target. */
+  lockOnlyStacks: string[];
   /** Free bytes on the volume's filesystem, or null when the probe could not say. */
   freeBytes: number | null;
   /** False when the volume root could not be listed for a leftover work directory. */
@@ -414,12 +422,20 @@ async function intentHostRoot(
   return proven.root;
 }
 
+const FS_VOLUMES_UNREADABLE_DETAIL =
+  'Docker did not list the volumes of this node, so Sencho cannot tell whether one of them points into this directory. Check the Docker endpoint, then try again.';
+const FS_VOLUME_OVERLAP_DETAIL =
+  'A container on this node reaches this directory through a Docker volume created with o=bind, so Sencho cannot prove the directory is clear to overwrite. Remove that container, or have it bind the directory directly, then preview again. You can also restore the point into a new volume.';
+const FS_VOLUME_UNKNOWN_DETAIL =
+  'A container on this node mounts a Docker volume that Sencho cannot compare with this directory: Docker does not list the volume, or its device is not a plain absolute path. Remove that container, or create the volume again with an absolute device path, then preview again. You can also restore the point into a new volume.';
+
 /**
  * Every container that mounts the target, with the facts the preview shows. For
  * a host directory, a container depends on it by the rule in `dependsOnRoot`;
  * a read-only ancestor is not fenced, and Sencho's own container never is. A
- * container whose binds cannot be proven clear of the directory throws
- * `identity_unknown`: at the preview and the admission that refuses the
+ * container that cannot be proven clear of the directory, or that reaches it
+ * through a named volume, throws `identity_unknown`, and so does a node whose
+ * volumes cannot be listed: at the preview and the admission that refuses the
  * overwrite, and on a later check it settles the restore as a rollback.
  */
 async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarget | string): Promise<OverwriteContainerFact[]> {
@@ -433,24 +449,30 @@ async function listMountingContainers(deps: OverwriteDeps, target: OverwriteTarg
   }>;
   const projectToStack = await projectToStackMap(deps.nodeId, deps.knownStackNames);
   const ownMounts = resolved.kind === 'bind_root' ? await readOwnMounts() : null;
+  const volumeBinds: VolumeBindSources = resolved.kind === 'bind_root' ? await readVolumeBindSources(deps.docker) : new Map();
+  if (volumeBinds === 'unreadable') throw new RecoveryError('identity_unknown', { detail: FS_VOLUMES_UNREADABLE_DETAIL });
   const facts: OverwriteContainerFact[] = [];
   for (const container of listed) {
     if (resolved.kind === 'named_volume') {
       if (!(container.Mounts ?? []).some((m) => m.Type === 'volume' && m.Name === resolved.volumeName)) continue;
     } else {
       if (SelfIdentityService.getInstance().isOwnContainer(container.Id)) continue;
-      const match = await matchContainerToRoot(container, resolved.location, ownMounts);
-      // A container whose binds cannot be proven clear of the directory could be
+      const match = await matchContainerToRoot(container, resolved.location, ownMounts, volumeBinds);
+      // A container whose mounts cannot be proven clear of the directory could be
       // writing it under another spelling: the overwrite cannot say which
-      // workloads to stop, so it is refused rather than run beside one.
+      // workloads to stop, so it is refused rather than run beside one. One that
+      // reaches it through a named volume is refused too, never stopped. A
+      // container removed since the list was read is neither.
       if (match.unproven) {
+        if (!await inspectContainer(deps, container.Id)) continue;
         // The container is named in the log only: this runs before the caller is
         // authorized against its stack, so the answer carries no name.
         console.warn(
           '[Recovery] Cannot prove that container %s stays clear of the directory; refusing the overwrite.',
           sanitizeForLog(containerName(container) || container.Id),
         );
-        throw new RecoveryError('identity_unknown');
+        if (match.throughVolume) throw new RecoveryError('identity_unknown', { detail: FS_VOLUME_OVERLAP_DETAIL });
+        throw new RecoveryError('identity_unknown', match.unknownVolume ? { detail: FS_VOLUME_UNKNOWN_DETAIL } : {});
       }
       if (!match.depends) continue;
     }
@@ -633,6 +655,7 @@ async function observeTarget(deps: OverwriteDeps, pointId: string): Promise<Targ
     observers: [],
     nestedMounts: [],
     liveGenerationToken: null,
+    lockOnlyStacks: [],
     eligible,
     ineligibleReason,
     generationToken: storage.generationToken,
@@ -698,12 +721,17 @@ async function observeFsTarget(
       environment,
     })
     : null;
+  if (resolution?.volumesUnlisted) throw new RecoveryError('identity_unknown', { detail: FS_VOLUMES_UNREADABLE_DETAIL });
   const containers = location ? await listMountingContainers(deps, { kind: 'bind_root', location }) : [];
   const stacks = new Set<string>();
   for (const dependent of resolution?.dependents ?? StorageIdentityStore.getInstance().listDependents(storage.storageKey)) {
     stacks.add(dependent.stackName);
   }
   for (const container of containers) if (container.stack) stacks.add(container.stack);
+  // A deploy of one of these could reach the directory, so it is closed too. It
+  // is kept apart, because it does not count as using the directory.
+  const lockOnlyStacks = (resolution?.uncomparedStacks ?? []).filter((stackName) => !stacks.has(stackName));
+  for (const stackName of lockOnlyStacks) stacks.add(stackName);
   const unknownSet = location === null
     || declared.unrenderable !== null
     || resolution?.kind === 'unrenderable'
@@ -829,6 +857,7 @@ async function observeFsTarget(
     observers: resolution?.observers ?? [],
     nestedMounts,
     liveGenerationToken,
+    lockOnlyStacks,
     eligible,
     ineligibleReason: eligible ? null : (ineligibleReason ?? FS_UNPROVEN_REASON),
     refusalReason: eligible ? undefined : refusalReason,
@@ -865,7 +894,14 @@ export function confirmationTokenFor(input: {
    * declaring it, or a mount that appears, moves the token. Omitted for a volume,
    * whose token is unchanged.
    */
-  hostDirectory?: { stacks: readonly string[]; hostPath: string; aliases: readonly string[]; nestedMounts: readonly string[] };
+  hostDirectory?: {
+    stacks: readonly string[];
+    /** Named apart as well, so one of them that starts using the directory moves the token. */
+    lockOnlyStacks: readonly string[];
+    hostPath: string;
+    aliases: readonly string[];
+    nestedMounts: readonly string[];
+  };
 }): string {
   // Running state and restart policy are part of what the operator saw: a
   // container that stops or changes policy after the preview would otherwise
@@ -886,6 +922,7 @@ export function confirmationTokenFor(input: {
   if (input.hostDirectory) {
     canonical.push(JSON.stringify({
       stacks: [...input.hostDirectory.stacks].sort(),
+      lockOnlyStacks: [...input.hostDirectory.lockOnlyStacks].sort(),
       hostPath: input.hostDirectory.hostPath,
       aliases: [...input.hostDirectory.aliases].sort(),
       nestedMounts: [...input.hostDirectory.nestedMounts].sort(),
@@ -905,6 +942,7 @@ function tokenForObservation(observed: TargetObservation, generationToken: strin
     hostDirectory: observed.targetPaths
       ? {
         stacks: observed.stacks,
+        lockOnlyStacks: observed.lockOnlyStacks,
         hostPath: observed.targetPaths.hostPath,
         aliases: observed.targetPaths.aliases,
         nestedMounts: observed.nestedMounts,
@@ -979,6 +1017,8 @@ export interface AdmittedOverwrite {
   fenceMembers: FenceMemberInput[];
   /** Every stack whose model declares the volume, with or without containers. */
   stacks: string[];
+  /** The members of `stacks` that are only closed to a deploy. */
+  lockOnlyStacks: string[];
   storageKey: string;
   liveGenerationToken: string;
   /** What the intent records as its target: the volume name, or the directory's `fs:` key. */
@@ -1075,6 +1115,7 @@ export async function prepareOverwriteAdmission(deps: OverwriteDeps, input: {
     point: observed.point,
     repository: observed.repository,
     stacks: observed.stacks,
+    lockOnlyStacks: observed.lockOnlyStacks,
     fenceMembers: observed.containers.map((container) => ({
       containerId: container.id,
       containerName: container.name,
@@ -1108,6 +1149,8 @@ export function recordOverwriteIntent(
     fenceMembers: readonly FenceMemberInput[];
     /** Every stack whose model declares the volume, with or without containers. */
     dependentStacks?: readonly string[];
+    /** The members of `dependentStacks` that are only closed to a deploy. */
+    lockOnlyStacks?: readonly string[];
     /** A host directory's paths; required when `targetVolume` is an `fs:` key. */
     targetPaths?: FsTargetPaths | null;
   },
@@ -1122,6 +1165,7 @@ export function recordOverwriteIntent(
     stagingVolume: stagingVolumeFor(input.intentId),
     expectedGenerationToken: input.expectedGenerationToken,
     dependentStacks: input.dependentStacks ? [...input.dependentStacks] : undefined,
+    lockOnlyStacks: input.lockOnlyStacks ? [...input.lockOnlyStacks] : undefined,
     targetPaths: input.targetPaths ?? undefined,
   });
   deps.points.addHold({ pointId: input.pointId, holderKind: 'restore_intent', holderRef: intent.id });
@@ -1404,17 +1448,18 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
   const unfinished = await waitForWorkBeforeFence(
     isFsTargetKey(state.intent.targetVolume) ? state.intent.targetPaths : null,
   );
-  // Nothing has been stopped or re-pinned yet, so an abort from here puts the
-  // fence back to `none`: a release would otherwise restore the admission-time
-  // policies and start members an operator stopped since, or fail on a member
-  // that no longer exists and leave the volume fenced for good.
+  // This restore has stopped and re-pinned nothing yet, so an abort from here
+  // gives the fence up instead of releasing it: a release would restore the
+  // admission-time policies and start members an operator stopped since. The fence
+  // goes back to `none`, unless another restore handed a container over meanwhile:
+  // it is then kept for that container alone, and the rollback gives it back.
   if (unfinished !== null) {
     console.warn(
       '[Recovery] A %s is still unanswered; refusing the fence on %s.',
       unfinished === 'start' ? 'container start' : 'file operation on the directory',
       sanitizeForLog(state.intent.id),
     );
-    deps.fence.setFenceState(state.intent.id, 'none');
+    abandonRestoreFence(state.intent.id);
     await settleRollback(ctx, state, 'fence_unavailable');
     return false;
   }
@@ -1423,13 +1468,13 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
     current = await listMountingContainers(deps, targetOfIntent(state.intent));
   } catch (err) {
     logEngineThrow(state, 'Listing the containers that use the target', err);
-    deps.fence.setFenceState(state.intent.id, 'none');
+    abandonRestoreFence(state.intent.id);
     await settleRollback(ctx, state, classifyRecoveryError(err));
     return false;
   }
   const recorded = new Set(state.members.map((member) => member.containerId));
   if (current.length !== state.members.length || current.some((container) => !recorded.has(container.id))) {
-    deps.fence.setFenceState(state.intent.id, 'none');
+    abandonRestoreFence(state.intent.id);
     await settleRollback(ctx, state, 'dependents_changed');
     return false;
   }
@@ -1791,9 +1836,8 @@ async function readSwapStatus(
 }
 
 async function releaseAfterCommit(ctx: OverwriteRunContext, state: PipelineState): Promise<boolean> {
-  const members = ctx.deps.fence.listMembers(state.intent.id);
   try {
-    await releaseRestoreFence(state.intent.id, ctx.deps.docker, members, { restart: true });
+    await releaseRestoreFence(state.intent.id, ctx.deps.docker, { restart: true });
     return true;
   } catch (err) {
     console.warn(
@@ -1937,15 +1981,8 @@ async function releaseFence(deps: OverwriteDeps, intentId: string, restart: bool
   const intent = deps.intents.get(intentId);
   if (!intent) return false;
   if (intent.fenceState === 'none' || intent.fenceState === 'released') return true;
-  const members = deps.fence.listMembers(intentId);
-  if (members.length === 0) {
-    // Nothing to restart, but the fence itself has to leave `held`, or every
-    // later overwrite of this volume is refused by a fence no one owns.
-    deps.intents.setFenceState(intentId, 'released');
-    return true;
-  }
   try {
-    await releaseRestoreFence(intentId, deps.docker, members, { restart });
+    await releaseRestoreFence(intentId, deps.docker, { restart });
     return true;
   } catch (err) {
     console.warn('[Recovery] Could not release the restore fence on intent %s:', sanitizeForLog(intentId), errorMessageForLog(err));
@@ -1977,11 +2014,12 @@ async function recheckDependents(
   state: PipelineState,
   options: { requireStopped: boolean },
 ): Promise<'ok' | 'changed' | 'unknown'> {
-  const deps = ctx.deps;
+  // The stacks are listed again: one created since admission counts too.
+  const deps = { ...ctx.deps, knownStackNames: await knownStacksFor(ctx.deps.nodeId) };
   const volumeName = state.intent.targetVolume ?? '';
   const target = targetOfIntent(state.intent);
   const source = target.kind === 'named_volume' ? await inspectVolumeSource(deps.docker, volumeName) : null;
-  const resolution = target.kind === 'named_volume'
+  const resolution: DependentResolution & Partial<FsDependentResolution> = target.kind === 'named_volume'
     ? await resolveVolumeDependents({
       nodeId: deps.nodeId,
       ownerNodeKey: deps.ownerNodeKey,
@@ -2000,6 +2038,7 @@ async function recheckDependents(
       docker: deps.docker,
       environment: await readFsRootEnvironment(deps.nodeId, deps.docker),
     });
+  if (resolution.volumesUnlisted) return 'unknown';
   if (resolution.kind === 'unrenderable') return 'changed';
   // An unowned container the admission accepted is already a fence member: the
   // set comparison below is what proves it is still the same one. A container
@@ -2014,14 +2053,15 @@ async function recheckDependents(
   // taken down still does. It has no fence member, so the set to compare with is
   // the one admission recorded (every declaring stack), plus the stacks of the
   // containers the fence owns. A stack that appeared after admission is in
-  // neither, and that is what aborts here.
-  const recordedStacks = new Set<string>(state.intent.dependentStacks);
+  // neither, and that is what aborts here. A stack recorded as only closed to a
+  // deploy may stay as it was; one that now declares the target counts as new.
+  const lockOnlyStacks = new Set<string>(state.intent.lockOnlyStacks);
+  const recordedStacks = new Set<string>(state.intent.dependentStacks.filter((stackName) => !lockOnlyStacks.has(stackName)));
   for (const member of state.members) {
     if (member.stackName !== null) recordedStacks.add(member.stackName);
   }
-  for (const dependent of resolution.dependents) {
-    if (!recordedStacks.has(dependent.stackName)) return 'changed';
-  }
+  if (resolution.dependents.some((dependent) => !recordedStacks.has(dependent.stackName))) return 'changed';
+  if (resolution.uncomparedStacks?.some((stackName) => !recordedStacks.has(stackName) && !lockOnlyStacks.has(stackName))) return 'changed';
   try {
     const live = target.kind === 'named_volume'
       ? await probeGenerationToken({
@@ -2582,7 +2622,8 @@ export async function resolveOverwriteIntent(
  * stack claims. The live dependents of the volume are not this set, because a
  * stack can drop the volume or be renamed after the fence stopped its containers,
  * and the decisions that start those containers again (resolve, cancel) must be
- * held to the stacks that were actually stopped.
+ * held to the stacks that were actually stopped. A stack that was only closed to
+ * a deploy is left out: the storage keeps no record of it, so it decides no access.
  */
 export interface OverwriteIntentScope {
   stacks: string[];
@@ -2590,10 +2631,10 @@ export interface OverwriteIntentScope {
 }
 
 export function overwriteIntentScope(
-  intent: Pick<RestoreIntentRecord, 'id' | 'dependentStacks'>,
+  intent: Pick<RestoreIntentRecord, 'id' | 'dependentStacks' | 'lockOnlyStacks'>,
   fence: Pick<RestoreFenceStore, 'listMembers'>,
 ): OverwriteIntentScope {
-  const stacks = new Set<string>(intent.dependentStacks);
+  const stacks = new Set<string>(intent.dependentStacks.filter((stackName) => !intent.lockOnlyStacks.includes(stackName)));
   let unowned = false;
   for (const member of fence.listMembers(intent.id)) {
     if (member.stackName) stacks.add(member.stackName);

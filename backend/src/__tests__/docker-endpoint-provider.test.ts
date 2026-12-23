@@ -18,6 +18,10 @@ vi.mock('../services/DockerController', () => ({
   },
 }));
 
+vi.mock('../services/NodeRegistry', () => ({
+  NodeRegistry: { getInstance: () => ({ getLocalNodeId: () => 1 }) },
+}));
+
 import SelfIdentityService from '../services/SelfIdentityService';
 import {
   parseDockerEndpoint,
