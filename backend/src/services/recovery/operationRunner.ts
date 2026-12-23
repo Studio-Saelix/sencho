@@ -287,6 +287,8 @@ async function collectRestoreTargetOwners(
 export class RecoveryEngineService {
   private static instances = new Map<number, RecoveryEngineService>();
   private static engineFactory: EngineFactory | null = null;
+  /** The restores being settled now, by intent id. Intents are shared by every node instance, so this is too. */
+  private static readonly settling = new Set<string>();
 
   private readonly operations = RecoveryOperationStore.getInstance();
   private readonly points = RecoveryPointStore.getInstance();
@@ -1628,6 +1630,15 @@ export class RecoveryEngineService {
     if (operation && (operation.state === 'queued' || operation.state === 'running')) {
       throw new RecoveryError('lock_held');
     }
+    // A settle moves data and then lets the containers go, so each restore is settled
+    // by one call at a time. Nothing is awaited between this check and the claim.
+    const { settling } = RecoveryEngineService;
+    if (settling.has(intent.id)) {
+      throw new RecoveryError('lock_held', {
+        detail: 'This restore is already being settled. Wait for that to end, then read the restore again.',
+      });
+    }
+    settling.add(intent.id);
     try {
       return await resolveOverwriteIntent(await this.overwriteDeps(input), {
         intentId: input.intentId,
@@ -1643,6 +1654,7 @@ export class RecoveryEngineService {
       } catch (err) {
         console.warn('[Recovery] Could not settle the operation of restore %s:', sanitizeForLog(input.intentId), errorMessageForLog(err));
       }
+      settling.delete(intent.id);
     }
   }
 
