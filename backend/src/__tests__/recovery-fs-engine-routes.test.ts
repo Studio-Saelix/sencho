@@ -329,6 +329,7 @@ beforeAll(async () => {
   capability = await import('../services/recovery/capability');
   StackFileRoots = await import('../services/StackFileRootsService');
   intentsModule = await import('../services/recovery/restoreIntents');
+  fenceModule = await import('../services/recovery/restoreFence');
   nodeId = DatabaseService.getInstance().getDefaultNode()?.id ?? 1;
   adminCookie = await loginAsTestAdmin(app);
 });
@@ -1266,11 +1267,12 @@ function fencedOverwriteOfPaths(targetPaths: { senchoPath: string; hostPath: str
     dependentStacks,
   });
   for (const step of ['staging', 'staged_verified', 'fenced'] as const) store.advance(intent.id, step);
-  store.setFenceState(intent.id, 'held');
+  fenceModule!.RestoreFenceStore.getInstance().setFenceState(intent.id, 'held');
   return intent.id;
 }
 
 let intentsModule: typeof import('../services/recovery/restoreIntents') | null = null;
+let fenceModule: typeof import('../services/recovery/restoreFence') | null = null;
 function intentsStore() {
   return intentsModule!.RestoreIntentStore.getInstance();
 }

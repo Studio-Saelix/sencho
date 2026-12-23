@@ -711,7 +711,7 @@ describeIf('staged overwrite against real Docker', () => {
       expect(docker(['inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', runningName]).trim()).toBe('no');
       expect(docker(['inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', stoppedName]).trim()).toBe('no');
 
-      await releaseRestoreFence(intent.id, dockerClient, RestoreFenceStore.getInstance().listMembers(intent.id), { restart: true });
+      await releaseRestoreFence(intent.id, dockerClient, { restart: true });
       expect(docker(['inspect', '-f', '{{.State.Running}}', runningName]).trim()).toBe('true');
       expect(docker(['inspect', '-f', '{{.State.Running}}', stoppedName]).trim()).toBe('false');
       expect(docker(['inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', runningName]).trim()).toBe('always');

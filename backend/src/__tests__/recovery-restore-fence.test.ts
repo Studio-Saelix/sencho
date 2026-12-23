@@ -163,7 +163,7 @@ describe('the fence record', () => {
       member({ containerId: 'c2', restartPolicy: { Name: 'on-failure', MaximumRetryCount: 3 }, wasRunning: false }),
     ]);
     await fence.releaseRestoreFence(
-      intentId, fake.docker, fence.RestoreFenceStore.getInstance().listMembers(intentId), { restart: true },
+      intentId, fake.docker, { restart: true },
     );
 
     const c1 = fake.containers.get('c1');
@@ -183,7 +183,7 @@ describe('the fence record', () => {
     fake.failOn = (call) => (call === 'update:c1' ? new Error('daemon gone') : null);
     fence.RestoreFenceStore.getInstance().recordMembers(intentId, [member()]);
     await expect(fence.releaseRestoreFence(
-      intentId, fake.docker, fence.RestoreFenceStore.getInstance().listMembers(intentId), { restart: true },
+      intentId, fake.docker, { restart: true },
     )).rejects.toMatchObject({ errorClass: 'fence_unavailable' });
     expect(intents.RestoreIntentStore.getInstance().get(intentId)?.fenceState).toBe('release_failed');
   });
@@ -232,7 +232,7 @@ describe('what the fence closes', () => {
     store.recordMembers(intentId, [member()]);
     store.setFenceState(intentId, 'held');
     expect(locks.StackOpLockService.getInstance().tryAcquire(1, 'stack-dir', 'start', 'alice').acquired).toBe(false);
-    intents.RestoreIntentStore.getInstance().setFenceState(intentId, 'released');
+    fence.RestoreFenceStore.getInstance().setFenceState(intentId, 'released');
     intents.RestoreIntentStore.getInstance().advance(intentId, 'rolled_back');
     expect(locks.StackOpLockService.getInstance().tryAcquire(1, 'stack-dir', 'start', 'alice').acquired).toBe(true);
   });
@@ -501,7 +501,7 @@ describe('a start that races the fence', () => {
       member({ containerId: 'c2', containerName: 'two-1', restartPolicy: { Name: 'always' }, wasRunning: true }),
     ]);
     await fence.releaseRestoreFence(
-      intentId, fake.docker, fence.RestoreFenceStore.getInstance().listMembers(intentId), { restart: true },
+      intentId, fake.docker, { restart: true },
     );
     // A removed container has no policy to restore, so it cannot hold the volume
     // fenced; the others are still released.

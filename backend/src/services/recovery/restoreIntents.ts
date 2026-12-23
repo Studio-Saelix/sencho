@@ -391,13 +391,6 @@ export class RestoreIntentStore {
     }).immediate();
   }
 
-  /** Record the fence state. The fence members themselves are written first. */
-  setFenceState(id: string, state: RestoreFenceState, now = Date.now()): RestoreIntentRecord {
-    recoveryDb().prepare('UPDATE recovery_restore_intents SET fence_state = ?, updated_at = ? WHERE id = ?')
-      .run(state, now, id);
-    return this.require(id);
-  }
-
   /**
    * Record evidence or an outcome without moving the phase.
    *

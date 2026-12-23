@@ -317,7 +317,7 @@ describe('preview', () => {
       for (const phase of ['staging', 'staged_verified', 'fenced', 'protecting', 'materializing', 'swapping', 'completion_unknown'] as const) {
         store.advance(intent.id, phase);
       }
-      store.setFenceState(intent.id, 'released');
+      fence.RestoreFenceStore.getInstance().setFenceState(intent.id, 'released');
       const helper = scriptedHelper({ workDirs: [`.sencho-restore-${intent.id}`] });
       const preview = await overwrite.previewOverwrite(deps(fake.docker, helper), seeded.pointId);
       expect(preview.target.eligible).toBe(false);
@@ -646,7 +646,7 @@ describe('admission', () => {
     for (const phase of ['staging', 'staged_verified', 'fenced', 'protecting', 'materializing', 'swapping', 'completion_unknown'] as const) {
       store.advance(intent.id, phase);
     }
-    store.setFenceState(intent.id, 'held');
+    fence.RestoreFenceStore.getInstance().setFenceState(intent.id, 'held');
     const attempt = () => overwrite.prepareOverwriteAdmission(base, {
       pointId: seeded.pointId,
       confirmationToken: preview.confirmation.token!,
@@ -655,7 +655,7 @@ describe('admission', () => {
     await expect(attempt()).rejects.toMatchObject({ errorClass: 'lock_held' });
 
     // The storage lock of the unproven restore is what answers `lock_stale` from here on.
-    store.setFenceState(intent.id, 'released');
+    fence.RestoreFenceStore.getInstance().setFenceState(intent.id, 'released');
     await expect(attempt()).resolves.toMatchObject({ storageKey: expect.any(String) });
   });
 
@@ -684,7 +684,7 @@ describe('admission', () => {
     }
     // Committed, but the release failed: the containers are still stopped with
     // their restart policy pinned to `no`.
-    store.setFenceState(intent.id, 'release_failed');
+    fence.RestoreFenceStore.getInstance().setFenceState(intent.id, 'release_failed');
     const attempt = () => overwrite.prepareOverwriteAdmission(base, {
       pointId: seeded.pointId,
       confirmationToken: preview.confirmation.token!,
@@ -693,7 +693,7 @@ describe('admission', () => {
     await expect(attempt()).rejects.toMatchObject({ errorClass: 'lock_held' });
 
     // Once the fence is released the volume is free again.
-    store.setFenceState(intent.id, 'released');
+    fence.RestoreFenceStore.getInstance().setFenceState(intent.id, 'released');
     await expect(attempt()).resolves.toMatchObject({ storageKey: expect.any(String) });
   });
 
