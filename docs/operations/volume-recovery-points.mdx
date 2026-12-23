@@ -547,7 +547,6 @@ The answer names the volume or directory being restored. When the stack's files 
 A refused command starts no container and leaves the running ones as they are. Some actions do more than run that command:
 
 - **A Git apply** keeps the new files. It answers with success, `deployed: false` and the reason in `deployError`. Deploy the stack once the restore has been resolved.
-- **A Blueprint apply** that took a recovery point puts the previous version back, which can recreate the stack's containers. If the previous version reaches the held data too, that is refused as well and the containers stay as they are.
 - **A template deploy** removes the stack it created and answers with `rolledBack: true`, or `rolledBack: false` when the files could not be removed.
 - **A webhook, a scheduled task and a Blueprint deployment** record the refusal as a failure with the same reason, except for some scheduled updates. A scheduled update of one stack, or of every stack on a node, reads **Success**, and its **Details** carry the refusal as `Stack "<name>" failed:` with the reason. A scheduled update that picks stacks by label reads **Failed**.
 

@@ -17,7 +17,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import path from 'path';
-import { promises as fsPromises } from 'fs';
+import { promises as fsPromises, readFileSync } from 'fs';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import * as composeArgvFence from '../helpers/composeArgvFence';
 
@@ -426,5 +426,91 @@ describe('a recovery up refused by what it mounts', () => {
     expect(beforeUp).toHaveBeenCalledTimes(1);
     expect(composeMutations()).toHaveLength(1);
     expect(m.fsWorkInFlightCountForTests()).toBe(0);
+  });
+});
+
+describe('a Blueprint apply that took a recovery point and stops before Compose is handed the up', () => {
+  const LIVE = 'services:\n  web:\n    image: nginx:previous\n';
+  const LEFTOVER = 'services:\n  web:\n    image: nginx:leftover\n';
+  const NEXT = 'services:\n  web:\n    image: nginx:next\n';
+  const marker = JSON.stringify({ blueprintId: 7, revision: 2, lastApplied: 1 });
+  const read = (name: string) => fsPromises.readFile(path.join(stackDir, name), 'utf8');
+
+  /** The stack as an earlier apply left it, with its real recovery capture. Only the applied version mounts `nextMount`. */
+  async function blueprintApply(nextMount = path.join(tmpDir, 'elsewhere')) {
+    const deploy = harness();
+    vi.mocked(m.StackUpdateRecoveryService.getInstance().captureCandidate).mockRestore();
+    await fsPromises.unlink(path.join(stackDir, 'compose.override.yml'));
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), LIVE);
+    await fsPromises.writeFile(path.join(stackDir, 'docker-compose.yml'), LEFTOVER);
+    await fsPromises.writeFile(path.join(stackDir, '.blueprint.json'), JSON.stringify({ blueprintId: 7, revision: 1, lastApplied: 1 }));
+    vi.spyOn(rendered, 'model', 'get').mockImplementation(() => modelOn(
+      readFileSync(path.join(stackDir, 'compose.yaml'), 'utf8') === NEXT ? nextMount : path.join(tmpDir, 'elsewhere'),
+    ));
+    // Each call builds a service, so the apply is given the one the stand-ins sit on.
+    vi.spyOn(m.ComposeService, 'getInstance').mockReturnValue(deploy.svc);
+    const { BlueprintService } = await import('../services/BlueprintService');
+    const apply = () => BlueprintService.getInstance().applyLocalUnderLock(
+      nodeId, STACK, NEXT, marker, '/api/blueprints/apply-local', { captureRecovery: true },
+    );
+    return { ...deploy, apply };
+  }
+
+  function modelOn(source: string): string {
+    return JSON.stringify({
+      name: STACK,
+      services: { web: { image: 'nginx', volumes: [{ type: 'bind', source, target: '/data' }] } },
+    });
+  }
+
+  /** The points this apply took, the earlier one left out. */
+  function takenPoints() {
+    return db().getDb().prepare(
+      'SELECT status, is_current FROM stack_update_recovery_generations WHERE stack_name = ? AND id != ?',
+    ).all(STACK, PREVIOUS);
+  }
+
+  async function expectNothingChanged({ removed }: Awaited<ReturnType<typeof blueprintApply>>) {
+    expect(composeMutations()).toEqual([]);
+    expect(removed).not.toHaveBeenCalled();
+    expect(await read('compose.yaml')).toBe(LIVE);
+    expect(await read('docker-compose.yml')).toBe(LEFTOVER);
+    expect(await read('.blueprint.json')).toContain('"revision":1');
+    expect(rowOf(PREVIOUS)).toMatchObject({ status: 'active', is_current: 1 });
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)?.id).toBe(PREVIOUS);
+    expect(takenPoints()).toEqual([{ status: 'abandoned', is_current: 0 }]);
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
+  }
+
+  it('starts nothing, puts the files back and keeps the earlier rollback point when a data restore refuses it', async () => {
+    const library = path.join(tmpDir, 'blueprint-library');
+    await fsPromises.mkdir(library, { recursive: true });
+    const run = await blueprintApply(library);
+    run.compensate.mockRestore();
+    holdFence(library);
+    const error = await refusal(run.apply());
+    expect(m.isDataRestoreFenceError(error), String(error)).toBe(true);
+    await expectNothingChanged(run);
+  });
+
+  it('does the same when the project claim guard refuses it', async () => {
+    const run = await blueprintApply();
+    run.compensate.mockRestore();
+    const { ComposeProjectClaimError } = await import('../services/ComposeService');
+    const claimed = new ComposeProjectClaimError('Refused. Nothing was started or replaced; fix that, then try again.');
+    vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockRejectedValue(claimed);
+    expect(await refusal(run.apply())).toBe(claimed);
+    await expectNothingChanged(run);
+  });
+
+  it('hands its point off once nothing can refuse the up, and restores from it when the up fails', async () => {
+    const run = await blueprintApply();
+    vi.spyOn(run.svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
+      .mockImplementation(async (_c, args) => { if (args.includes('up')) throw new Error('up failed'); });
+    expect(String(await refusal(run.apply()))).toContain('up failed');
+    expect(run.compensate).toHaveBeenCalledTimes(1);
+    expect(rowOf(PREVIOUS)?.status).toBe('superseded');
+    expect(takenPoints()).toEqual([{ status: 'active', is_current: 1 }]);
+    expect(await read('compose.yaml')).toBe(LIVE);
   });
 });

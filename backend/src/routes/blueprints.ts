@@ -653,13 +653,12 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
             return;
         }
         // The project-claim guard refused the apply, so the hub is told why, as
-        // the stack deploy route answers it. It changed nothing unless the
-        // automatic restore ran afterwards.
+        // the stack deploy route answers it. It changed nothing.
         if (error instanceof ComposeProjectClaimError) {
             res.status(409).json({
                 error: error.message,
                 code: error.code,
-                ...(error.restoreRan ? {} : { failureClass: 'pre_mutation' }),
+                failureClass: 'pre_mutation',
             });
             return;
         }

@@ -167,17 +167,9 @@ export class ComposeDownFailedError extends Error {
 /** A stack action refused because its Compose project is claimed by another stack. */
 export class ComposeProjectClaimError extends Error {
   readonly code = 'project_claim_conflict' as const;
-  /** An automatic restore of the previous version ran after this refusal. */
-  restoreRan = false;
   constructor(message: string) {
     super(message);
     this.name = 'ComposeProjectClaimError';
-  }
-
-  noteRestoreRan(): void {
-    this.restoreRan = true;
-    this.message = `${this.message.replace('Nothing was started or replaced; ', 'To continue, ')} `
-      + 'The refused step started nothing, but Sencho then restored the previous version, which may have recreated containers.';
   }
 }
 
@@ -2884,6 +2876,7 @@ export class ComposeService {
               throw new Error('Failed to mark recovery generation as reconciling after handoff');
             }
           }
+          ctx?.beforeUp?.();
           gitopsDeploy = this.beginGitOpsDeploy(stackName, ctx?.gitopsDeployOperationId);
           try {
             if (legacyOrphans.length > 0) {

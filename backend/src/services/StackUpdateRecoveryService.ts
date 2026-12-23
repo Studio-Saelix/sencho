@@ -1475,10 +1475,9 @@ export class StackUpdateRecoveryService {
 
   /**
    * Restore generation project files + Git manifesto/DB without compose-up,
-   * for a legacy Git materialize that fails mid-write and must reinstate the
-   * pre-apply capture before abandoning the recovery candidate. Nothing in
-   * the current code calls it; its file set is registered with the directory
-   * fences like a rollback's, so a caller added later inherits that.
+   * for a Blueprint apply that stops before Compose starts and must reinstate
+   * the pre-apply capture before abandoning the recovery candidate. Its file
+   * set is registered with the directory fences like a rollback's.
    */
   public async revertToGenerationContent(generationId: string): Promise<boolean> {
     const row = this.get(generationId);
