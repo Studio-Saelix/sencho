@@ -1300,6 +1300,280 @@ describe('ComposeService - same-named Compose project', () => {
     expect(mockRemoveContainers).not.toHaveBeenCalled();
   });
 
+  // The recovery up runs with --remove-orphans, so it would remove the other
+  // folder's containers if it ran. It checks the project its own invocation
+  // renders, and the live files only when that render cannot be read.
+  it.each([
+    ['the project its render names', { rendered: JSON.stringify({ name: 'restored', services: {} }), stderr: '', code: 0, timedOut: false }, 'restored'],
+    ['the live project when its render cannot be read', { rendered: null, stderr: 'boom', code: 1, timedOut: false }, 'shop'],
+    ['the live project when its render is not a model', { rendered: '[]', stderr: '', code: 0, timedOut: false }, 'shop'],
+    ['the live project when its render is not JSON', { rendered: 'name: x', stderr: '', code: 0, timedOut: false }, 'shop'],
+    ['the live project when its render throws', new Error('decrypted-value-in-error'), 'shop'],
+  ])('refuses a recovery up before Compose runs, checking %s', async (_label, outcome, project) => {
+    const svc = ComposeService.getInstance(1);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const render = vi.spyOn(svc, 'renderConfig');
+    if (outcome instanceof Error) render.mockRejectedValue(outcome);
+    else render.mockResolvedValue(outcome as Awaited<ReturnType<ComposeService['renderConfig']>>);
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      reason: 'the Compose project has a container running from another folder (/opt/stacks/shop-copy)',
+    });
+    const beforeUp = vi.fn();
+    try {
+      await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
+        .rejects.toMatchObject({ name: 'ComposeProjectClaimError', code: 'project_claim_conflict' });
+
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', project);
+      expect(beforeUp).not.toHaveBeenCalled();
+      expect(mockSpawn).not.toHaveBeenCalled();
+      // The render can run on a decrypt overlay, so its error text never reaches the log.
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('decrypted-value-in-error');
+    } finally {
+      render.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  // The live files of an overlay deploy hold ciphertext, so a project name that
+  // is encrypted is readable only from a render of the overlay. That render has
+  // to run the up's own layers: the name can differ without the Mesh one.
+  it.each([
+    ['without a Mesh layer', null],
+    ['with a Mesh layer', '/test/mesh/my-stack.override.yml'],
+  ])('refuses an overlay deploy on the project its own up would run, %s', async (_label, mesh) => {
+    mockEnsureStackOverride.mockResolvedValue(mesh);
+    const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
+    mockSpawn.mockImplementation((_command: string, args: string[], opts: { cwd?: string }) => {
+      const proc = createMockProcess();
+      const upRender = opts?.cwd === overlayDir && (!mesh || args.includes(mesh));
+      Promise.resolve().then(() => {
+        proc.stdout.emit('data', Buffer.from(JSON.stringify({ name: upRender ? 'victim' : 'my-stack', services: {} })));
+        proc.emit('close', 0);
+      });
+      return proc;
+    });
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockImplementation(async (_stack: string, project: string) => (project === 'victim'
+      ? { safe: false, reason: 'the Compose project has a container running from another folder (/opt/stacks/victim)' }
+      : { safe: true }));
+
+    const error = await ComposeService.getInstance(1)
+      .deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir })
+      .then(() => null, (e: Error) => e);
+
+    expect(error).toMatchObject({ name: 'ComposeProjectClaimError', code: 'project_claim_conflict' });
+    // The name came from the decrypted files, so neither it nor the folder
+    // that shares it reaches the message.
+    expect(error?.message).not.toContain('victim');
+    // The live-file check still runs, as it did before the render one.
+    expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'encaes256_gcmdata');
+    expect(mockSpawn.mock.calls.some((call) => (call[1] as string[]).includes('up'))).toBe(false);
+    expect(mockRemoveContainers).not.toHaveBeenCalled();
+  });
+
+  // The live files cannot stand in: an encrypted name is ciphertext in them.
+  it.each([
+    ['fails', { rendered: null, stderr: '', code: 1, timedOut: false, withheld: true }],
+    ['times out', { rendered: null, stderr: '', code: null, timedOut: true, withheld: true }],
+  ])('refuses an overlay deploy before Compose runs when the render of its up %s', async (_label, outcome) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(outcome);
+    const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
+    try {
+      await expect(ComposeService.getInstance(1).deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir }))
+        .rejects.toMatchObject({ code: 'project_claim_conflict', message: expect.stringContaining('could not read') });
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockRemoveContainers).not.toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).toContain(outcome.timedOut ? 'timed out' : 'diagnostics are withheld');
+    } finally {
+      render.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  // The live files cannot stand in for a restore from an overlay either. The
+  // refusal is a project claim one, which leaves the recovery point for a retry.
+  it.each([
+    ['fails', { rendered: null, stderr: '', code: 1, timedOut: false, withheld: true }, 'diagnostics are withheld'],
+    ['times out', { rendered: null, stderr: '', code: null, timedOut: true, withheld: true }, 'timed out'],
+    ['is not a model', { rendered: '["decrypted-value-in-error"]', stderr: '', code: 0, timedOut: false }, 'not a Compose model'],
+    ['is not JSON', { rendered: 'decrypted-value-in-error', stderr: '', code: 0, timedOut: false }, 'not JSON'],
+    ['throws', new Error('decrypted-value-in-error'), 'Could not render'],
+  ])('refuses an overlay recovery up whose render %s, and runs it on a retry', async (_label, outcome, logged) => {
+    const svc = ComposeService.getInstance(1);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const render = vi.spyOn(svc, 'renderConfig');
+    if (outcome instanceof Error) render.mockRejectedValue(outcome);
+    else render.mockResolvedValue(outcome);
+    const execute = vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute')
+      .mockResolvedValue(undefined);
+    const beforeUp = vi.fn();
+    const overlay = { overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1') };
+    const recover = () => svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, overlay, beforeUp);
+    try {
+      await expect(recover())
+        .rejects.toMatchObject({ code: 'project_claim_conflict', message: expect.stringContaining('could not read') });
+      expect(beforeUp).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).toContain(logged);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('decrypted-value-in-error');
+
+      render.mockResolvedValue({ rendered: JSON.stringify({ name: 'my-stack', services: {} }), stderr: '', code: 0, timedOut: false });
+      await recover();
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      render.mockRestore();
+      execute.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('names neither the decrypted project nor the other folder when it refuses an overlay recovery up', async () => {
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+      { rendered: JSON.stringify({ name: 'sealed-name', services: {} }), stderr: '', code: 0, timedOut: false },
+    );
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      reason: 'the Compose project "sealed-name" has a container running from another folder (/opt/stacks/neighbour)',
+      remedy: 'stop the containers in /opt/stacks/neighbour',
+    });
+    try {
+      const error = await svc
+        .composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, {
+          overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1'),
+        })
+        .then(() => null, (e: Error) => e);
+
+      expect(error).toMatchObject({ code: 'project_claim_conflict' });
+      expect(error?.message).not.toContain('sealed-name');
+      expect(error?.message).not.toContain('neighbour');
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'sealed-name');
+      expect(mockSpawn).not.toHaveBeenCalled();
+    } finally {
+      render.mockRestore();
+    }
+  });
+
+  // The stack's `name:` comes from an encrypted value: the cause and the removal
+  // have to reach the operator without the name.
+  it.each([
+    ['restore', (svc: ComposeService, overlayDir: string) => svc
+      .composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, { overlayDir })],
+    ['deploy', (svc: ComposeService, overlayDir: string) => svc
+      .deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir })],
+  ])('tells a hidden-name %s which containers have no creation record and how to remove them', async (_label, run) => {
+    const rendered = JSON.stringify({ name: 'sealed-name', services: {} });
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig')
+      .mockResolvedValue({ rendered, stderr: '', code: 0, timedOut: false });
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockImplementation(async (_stack: string, project: string) => (project === 'sealed-name'
+      ? {
+        safe: false,
+        decryptFolder: 'unrecorded',
+        reason: 'the Compose project has a running container from a decrypt folder this installation has no record of creating (11111111-2222-4333-8444-555555555555)',
+        remedy: 'not shown here',
+        decryptContainerIds: ['a1b2c3d4e5f6', 'f6e5d4c3b2a1'],
+      }
+      : { safe: true }));
+    try {
+      const error = await run(svc, path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1')).then(() => null, (e: Error) => e);
+
+      expect(error).toMatchObject({ code: 'project_claim_conflict' });
+      expect(error?.message).toContain('no record of creating (11111111-2222-4333-8444-555555555555) (container ids: a1b2c3d4e5f6, f6e5d4c3b2a1)');
+      expect(error?.message).toContain('remove them on the host with `docker rm -f <container id>`');
+      expect(error?.message).not.toContain('sealed-name');
+    } finally {
+      render.mockRestore();
+    }
+  });
+
+  // Removing a container does not repair a folder Sencho cannot inspect.
+  it('tells a hidden-name deploy to repair a decrypt folder it cannot inspect, not to remove containers', async () => {
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+      { rendered: JSON.stringify({ name: 'sealed-name', services: {} }), stderr: '', code: 0, timedOut: false },
+    );
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockImplementation(async (_stack: string, project: string) => (project === 'sealed-name'
+      ? {
+        safe: false,
+        decryptFolder: 'unverified',
+        reason: 'the Compose project has a running container from this stack\'s decrypt folder, which Sencho could not inspect (op-id)',
+        remedy: 'repair the git-secrets area of the data folder',
+      }
+      : { safe: true }));
+    try {
+      const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
+      const error = await svc.deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir })
+        .then(() => null, (e: Error) => e);
+
+      expect(error?.message).toContain('could not inspect (op-id). Nothing was started or replaced; repair the git-secrets area of the data folder');
+      expect(error?.message).not.toContain('docker rm');
+      expect(error?.message).not.toContain('sealed-name');
+    } finally {
+      render.mockRestore();
+    }
+  });
+
+  it('lists the container ids of an unrecorded folder under a visible project name', async () => {
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      decryptFolder: 'unrecorded',
+      reason: 'the Compose project has a running container from a decrypt folder this installation has no record of creating (op-id)',
+      remedy: 'remove it',
+      decryptContainerIds: ['a1b2c3d4e5f6'],
+    });
+
+    await expect(ComposeService.getInstance(1).deployStack('my-stack'))
+      .rejects.toThrow('no record of creating (op-id) (container ids: a1b2c3d4e5f6). Nothing was started or replaced; remove it, then try again.');
+  });
+
+  it('still refuses an overlay deploy on the live project when the rendered one is free', async () => {
+    mockSpawn.mockImplementation(() => {
+      const proc = createMockProcess();
+      Promise.resolve().then(() => {
+        proc.stdout.emit('data', Buffer.from(JSON.stringify({ name: 'op-1', services: {} })));
+        proc.emit('close', 0);
+      });
+      return proc;
+    });
+    mockUpProjectClaim.mockImplementation(async (_stack: string, project: string) => (project === 'my-stack'
+      ? { safe: false, reason: 'the Compose project has a container running from another folder (/opt/stacks/shop-copy)' }
+      : { safe: true }));
+    const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
+
+    await expect(ComposeService.getInstance(1).deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir }))
+      .rejects.toMatchObject({ code: 'project_claim_conflict', message: expect.stringContaining('/opt/stacks/shop-copy') });
+    expect(mockSpawn.mock.calls.some((call) => (call[1] as string[]).includes('up'))).toBe(false);
+  });
+
+  it('runs the caller\'s step once a recovery up passes its guards, before Compose is spawned', async () => {
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+      { rendered: JSON.stringify({ name: 'shop', services: {} }), stderr: '', code: 0, timedOut: false } as Awaited<ReturnType<ComposeService['renderConfig']>>,
+    );
+    const order: string[] = [];
+    const execute = vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute')
+      .mockImplementation(async () => { order.push('compose up'); });
+    const beforeUp = vi.fn(() => { order.push('before up'); });
+    try {
+      await expect(svc.composeUpWithRecoveryOverride('my-stack', '/tmp/override.yml', undefined, undefined, undefined, beforeUp))
+        .resolves.toEqual({ mutatedByCompose: true });
+
+      expect(mockUpProjectClaim).toHaveBeenCalledWith('my-stack', 'shop');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['before up', 'compose up']);
+    } finally {
+      render.mockRestore();
+      execute.mockRestore();
+    }
+  });
+
   it('runs deploy when only this folder uses the project', async () => {
     mockSpawn.mockImplementation(() => {
       const proc = createMockProcess();
@@ -1635,8 +1909,9 @@ describe('ComposeService - deployStack', () => {
     // The refusal came before anything was cleaned up, removed, or started.
     expect(mockGetLegacyOrphanContainersByStack).not.toHaveBeenCalled();
     expect(mockRemoveContainers).not.toHaveBeenCalled();
-    // One render, no compose up: the containers were never replaced.
-    expect(spawnCount()).toBe(1);
+    // Two renders, the claim check's and the Pilot guard's, and no compose up:
+    // the containers were never replaced.
+    expect(spawnCount()).toBe(2);
     expect(
       mockSpawn.mock.calls.some((call) => Array.isArray(call[1]) && (call[1] as string[]).includes('up')),
       'compose up must never run for a refused deploy',
@@ -2429,6 +2704,9 @@ describe('ComposeService - deployStack', () => {
     }
   });
 
+  /** An overlay deploy goes no further unless the render of its up names a project. */
+  const READABLE_RENDER = { rendered: JSON.stringify({ name: 'my-stack', services: {} }), stderr: '', code: 0, timedOut: false };
+
   // A deploy against a GitOps decrypt overlay runs Compose over decrypted
   // secret files, and Compose echoes interpolated values back in its
   // diagnostics (`unable to get image 'audit-...?': invalid reference
@@ -2445,6 +2723,9 @@ describe('ComposeService - deployStack', () => {
     mockSpawn.mockReturnValue(proc);
     mockGetGlobalSettings.mockReturnValue({});
     mockGetLegacyOrphanContainersByStack.mockResolvedValue([]);
+    // An overlay deploy renders for its claim check; the one process here is the up's.
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig')
+      .mockResolvedValue(READABLE_RENDER);
     const ws = createMockWs();
 
     const result = ComposeService.getInstance(1)
@@ -2456,6 +2737,7 @@ describe('ComposeService - deployStack', () => {
     proc.emit('close', 1);
 
     const error = await result;
+    render.mockRestore();
     const streamed = ws.send.mock.calls.map((call) => String(call[0])).join('');
     return { error, streamed };
   }
@@ -2483,6 +2765,7 @@ describe('ComposeService - deployStack', () => {
   // port, an external network name) out of ciphertext and refuses a deploy
   // whose own model already validated.
   it('gates external networks on the overlay the deploy runs Compose in', async () => {
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(READABLE_RENDER);
     setupAutoCloseSpawn(0);
     mockListContainers.mockResolvedValue([]);
     const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
@@ -2495,6 +2778,7 @@ describe('ComposeService - deployStack', () => {
     expect(mockResolveMissingExternalNetworks).toHaveBeenCalledWith(1, 'my-stack', {
       stackDirOverride: overlayDir,
     });
+    render.mockRestore();
   });
 
   it('surfaces the withheld render text, not Compose words, when the gate cannot read the model', async () => {
@@ -2507,6 +2791,8 @@ describe('ComposeService - deployStack', () => {
       declaredExternalCount: 0,
       renderError: WITHHELD_DECRYPTED_RENDER_OUTPUT,
     });
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig')
+      .mockResolvedValue(READABLE_RENDER);
 
     const error = await ComposeService.getInstance(1)
       .deployStack('my-stack', undefined, false, {
@@ -2514,6 +2800,7 @@ describe('ComposeService - deployStack', () => {
         overlayDir: path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1'),
       })
       .then(() => null, (e: Error) => e);
+    render.mockRestore();
 
     expect(error?.message).toBe(WITHHELD_DECRYPTED_RENDER_OUTPUT);
     expect(error?.message).not.toContain('audit-decrypted-value-marker');
@@ -2590,6 +2877,7 @@ describe('ComposeService - deployStack', () => {
   });
 
   it('lets an overlay deploy through when its variable check resolved', async () => {
+    const render = vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue(READABLE_RENDER);
     mockListContainers.mockResolvedValue([]);
     setupAutoCloseSpawn(0);
     mockGetGlobalSettings.mockReturnValue({ env_block_deploy_on_missing_required: '1' });
@@ -2609,6 +2897,7 @@ describe('ComposeService - deployStack', () => {
     } finally {
       mockGetGlobalSettings.mockReturnValue({});
     }
+    render.mockRestore();
   });
 
   it('refuses rather than waits on an overlay variable check that never returns', async () => {
@@ -3847,7 +4136,7 @@ describe('ComposeService - downStack', () => {
     expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
       'my-stack',
       'my-stack',
-      { requireVolumeAttribution: true },
+      { requireVolumeAttribution: true, countOwnDecryptFolders: true },
     );
   });
 
@@ -3861,7 +4150,7 @@ describe('ComposeService - downStack', () => {
     expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
       'my-stack',
       'my-stack',
-      { requireVolumeAttribution: false },
+      { requireVolumeAttribution: false, countOwnDecryptFolders: true },
     );
   });
 
