@@ -1608,6 +1608,35 @@ describe('a stack that declares the volume without a container', () => {
     expect(fake.calls.some((call) => call.startsWith('stop:') || call.startsWith('update:'))).toBe(false);
   });
 
+  it('rolls back before the swap when a stack created during the restore declares the volume', async () => {
+    const { ComposeService } = await import('../services/ComposeService');
+    vi.spyOn(ComposeService.prototype, 'renderConfig').mockImplementation(async (stackName) => ({
+      rendered: JSON.stringify({ name: stackName, services: {}, volumes: { data: { name: VOLUME } } }), stderr: '', code: 0, timedOut: false,
+    }));
+    const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [member] });
+    recordDependentStacks(seeded.intentId, [STACK]);
+    const created = path.join(process.env.COMPOSE_DIR as string, 'stack-new');
+    const engine = scriptedEngine({
+      createPoint: async () => {
+        fs.mkdirSync(created, { recursive: true });
+        fs.writeFileSync(path.join(created, 'compose.yaml'), 'services: {}\n');
+        return { ok: true as const, evidence: { ...DEFAULT_CAPTURE } };
+      },
+    });
+    try {
+      const { outcomes } = await run({ fake, helper: successHelper(), engine, seeded });
+
+      expect(outcomes).toEqual([{ state: 'failed', errorClass: 'dependents_changed' }]);
+      expect(engine.createPointCalls).toBe(1);
+      expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)?.phase).toBe('rolled_back');
+      expect(fake.containers.get('c1')?.State).toBe('running');
+    } finally {
+      fs.rmSync(created, { recursive: true, force: true });
+    }
+  });
+
   it('re-checks the same rule before the commit, and rolls back when a stack appeared meanwhile', async () => {
     const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
     const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [member] });

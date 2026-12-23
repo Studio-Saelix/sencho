@@ -5433,8 +5433,8 @@ class DockerController {
   }
 
   /**
-   * Run a start or restart unless a staged overwrite has fenced a volume the
-   * container mounts. The fence is checked and the start registered in one
+   * Run a start or restart unless a staged overwrite has fenced a volume or a
+   * directory the container mounts. The fence is checked and the start registered in one
    * step, so a start cannot slip between the check and a fence being installed
    * (see `startUnderFence`). Docker is asked only when a fence is live.
    */
