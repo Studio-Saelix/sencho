@@ -77,9 +77,10 @@ export function recordPlacementShift(
     const blueprint = db.getBlueprint(blueprintId);
     if (!blueprint) {
       // Unlike the skip above, this one is a fault. A live application exists
-      // for a Blueprint whose own row is gone, and with cascade off nothing
-      // else will notice. The placement really did move, no intent or candidate
-      // is minted for it, and the caller goes on to report that nothing moved.
+      // for a Blueprint whose own row is gone, and with no foreign key between
+      // them nothing else will notice. The placement really did move, no intent
+      // or candidate is minted for it, and the caller goes on to report that
+      // nothing moved.
       console.error(
         '[GitOps] Placement shift skipped: blueprint %s has a live application but no blueprint row.',
         sanitizeForLog(blueprintId),

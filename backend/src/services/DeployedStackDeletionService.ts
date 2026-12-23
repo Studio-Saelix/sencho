@@ -842,11 +842,11 @@ export class DeployedStackDeletionService {
       for (const target of store.listActiveTargetsForNode(nodeId)) {
         const application = store.getApplication(target.application_id);
         if (!application) {
-          // No foreign key backs this column and the database runs without
-          // cascade, so an orphaned target is possible, and this is the only
-          // path that would ever look at one. Collapsing it into the Direct
-          // case below would make a referential fault read as the normal
-          // outcome. The tombstone still retires the row either way.
+          // No foreign key backs this column, so an orphaned target is
+          // possible, and this is the only path that would ever look at one.
+          // Collapsing it into the Direct case below would make a referential
+          // fault read as the normal outcome. The tombstone still retires the
+          // row either way.
           console.error(
             '[DeployedStackDeletion] Orphaned GitOps target on node %s: application %s is missing.',
             sanitizeForLog(nodeId),
