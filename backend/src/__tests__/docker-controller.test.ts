@@ -6488,4 +6488,41 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
       remedy: expect.any(String),
     });
   });
+
+  // A delete takes down the project the live files render. In these forms that
+  // is not the project the running containers carry, so the down would miss
+  // them and the delete would report success.
+  it.each([
+    ['a commit changed the Compose name', 'shop-v2', overlay('1', 'shop')],
+    ['the name is an encrypted variable and there is no context directory', 'encaes256_gcmdataabc', overlay('1', 'shop')],
+    ['COMPOSE_PROJECT_NAME is encrypted and there is a context directory', 'encaes256_gcmdataxyz', `${overlay('1', 'shop')}/app`],
+  ])('refuses a delete when %s', async (_label, rendered, dir) => {
+    mockDocker.listContainers.mockResolvedValue([
+      { ...runningFrom(dir, 'sealed-name'), Id: 'a1b2c3d4e5f6a7b8' },
+      { ...runningFrom(dir, 'sealed-name'), Id: 'f6e5d4c3b2a1f0e9', State: 'exited' },
+    ]);
+
+    const claim = await DockerController.getInstance(1)
+      .teardownProjectClaim('shop', rendered, { countOwnDecryptFolders: true });
+
+    expect(claim).toEqual({
+      safe: false,
+      reason: 'containers this stack started from encrypted Git inputs run under another Compose project, which this delete would leave behind (container ids: a1b2c3d4e5f6, f6e5d4c3b2a1)',
+      remedy: 'remove those containers, and any of their volumes you no longer need',
+    });
+    // Take down, stop and restart do not ask for this.
+    expect(await DockerController.getInstance(1).teardownProjectClaim('shop', rendered)).toEqual({ safe: true });
+  });
+
+  it.each([
+    ['another stack\'s overlay', overlay('1', 'copy')],
+    ['another node\'s overlay', overlay('2', 'shop')],
+    ['another data folder', `/srv/elsewhere/git-secrets/1/shop/${OP}`],
+    ['a leaf that is not an operation id', overlay('1', 'shop', 'not-a-uuid')],
+  ])('does not count a container from %s as this stack\'s on delete', async (_label, dir) => {
+    mockDocker.listContainers.mockResolvedValue([runningFrom(dir, 'other-project')]);
+
+    expect(await DockerController.getInstance(1)
+      .teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true })).toEqual({ safe: true });
+  });
 });

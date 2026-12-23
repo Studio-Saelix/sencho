@@ -4061,7 +4061,7 @@ describe('ComposeService - downStack', () => {
     expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
       'my-stack',
       'my-stack',
-      { requireVolumeAttribution: true },
+      { requireVolumeAttribution: true, countOwnDecryptFolders: true },
     );
   });
 
@@ -4075,7 +4075,7 @@ describe('ComposeService - downStack', () => {
     expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
       'my-stack',
       'my-stack',
-      { requireVolumeAttribution: false },
+      { requireVolumeAttribution: false, countOwnDecryptFolders: true },
     );
   });
 

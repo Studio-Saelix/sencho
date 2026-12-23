@@ -1896,11 +1896,16 @@ class DockerController {
    * attributable after the down. `requireVolumeAttribution` applies the same
    * fail-closed rule the cleanup uses, before anything is stopped, so an
    * unreadable peer cannot turn a completed teardown into a kept-file failure.
+   *
+   * `countOwnDecryptFolders` is for a delete. A Git deploy with encrypted
+   * inputs starts containers from a decrypt overlay, not the stack folder, and
+   * the live files may render another project than the one they run under, so
+   * the delete counts that stack's own overlays as it counts the stack folder.
    */
   public async teardownProjectClaim(
     stackName: string,
     project: string,
-    options: { requireVolumeAttribution?: boolean } = {},
+    options: { requireVolumeAttribution?: boolean; countOwnDecryptFolders?: boolean } = {},
   ): Promise<{ safe: boolean; reason?: string; remedy?: string }> {
     const renameRemedy = DockerController.renameProjectRemedy(project);
     let roster: { stacks: string[]; unreadable: string[] };
@@ -1946,6 +1951,25 @@ class DockerController {
         return {
           safe: false,
           reason: `the stack folder still holds a container of Compose project "${boundProject}", which this delete would orphan`,
+        };
+      }
+    }
+    if (options.countOwnDecryptFolders) {
+      const leftBehind = allContainers.filter((container) => {
+        const boundProject = container.Labels?.['com.docker.compose.project'];
+        const workingDir = container.Labels?.['com.docker.compose.project.working_dir'];
+        return !!boundProject && !!workingDir
+          && normalizeComposeProjectName(boundProject) !== project
+          && isStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
+      });
+      if (leftBehind.length > 0) {
+        // Ids only: the project name, and the container names built from it,
+        // may come from an encrypted value.
+        const ids = leftBehind.map((container) => String(container.Id ?? '').slice(0, 12)).join(', ');
+        return {
+          safe: false,
+          reason: `containers this stack started from encrypted Git inputs run under another Compose project, which this delete would leave behind (container ids: ${ids})`,
+          remedy: 'remove those containers, and any of their volumes you no longer need',
         };
       }
     }

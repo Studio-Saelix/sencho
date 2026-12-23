@@ -4516,7 +4516,7 @@ export class ComposeService {
       const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
         stackName,
         project,
-        { requireVolumeAttribution: options?.removeVolumes === true },
+        { requireVolumeAttribution: options?.removeVolumes === true, countOwnDecryptFolders: true },
       );
       if (!claim.safe) {
         const nextStep = claim.remedy ?? 'fix the cause';
