@@ -124,6 +124,11 @@ describe('Git source compose file shape', () => {
             message: /compose\.yaml uses the YAML tag !reset inside include/,
         },
         {
+            name: 'an include key that is not on the list',
+            tree: { 'compose.yaml': `include: [{ path: s/part.yaml, Project_Directory: d }]\n${WEB}`, 's/part.yaml': 'services: {}\n' },
+            message: /compose\.yaml has a key inside include other than path/,
+        },
+        {
             name: 'an unquoted number as include project_directory',
             tree: { 'compose.yaml': `include: [{ path: s/part.yaml, project_directory: 010 }]\n${WEB}`, 's/part.yaml': 'services: {}\n' },
             message: /compose\.yaml has an include project_directory that must be in quotes/,
@@ -173,13 +178,14 @@ describe('Git source compose file shape', () => {
         await expect(fsp.access(path.join(process.env.COMPOSE_DIR!, stackName))).rejects.toThrow();
     });
 
-    it('refuses the same files on a pull and keeps the applied files', async () => {
+    // Four parts, so that each one stays well inside the test timeout.
+    it.each([0, 1, 2, 3])('refuses the same files on a pull and keeps the applied files, part %i', async (part) => {
         commit({ 'compose.yaml': WEB });
-        await create('shape-pull');
-        const live = path.join(process.env.COMPOSE_DIR!, 'shape-pull', 'compose.yaml');
-        for (const { tree, message } of refused.filter((c) => !c.opts)) {
+        await create(`shape-pull-${part}`);
+        const live = path.join(process.env.COMPOSE_DIR!, `shape-pull-${part}`, 'compose.yaml');
+        for (const { tree, message } of refused.filter((c) => !c.opts).filter((_, i) => i % 4 === part)) {
             commit(tree);
-            const error = await GitSourceService.getInstance().pull('shape-pull')
+            const error = await GitSourceService.getInstance().pull(`shape-pull-${part}`)
                 .then((result) => result.validation.error, (e: Error) => e.message);
             expect(error).toMatch(message);
         }

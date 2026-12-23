@@ -1126,8 +1126,8 @@ function processIncludeEntry(
         }
     };
     // interpolation: false disables interpolation for the included project,
-    // so its default .env is never probed.
-    const interpolate = map?.interpolation !== false;
+    // so its default .env is never probed. A Git source always lists it.
+    const interpolate = refs.strict || map?.interpolation !== false;
     const projectDirText = pathText(refs, map?.project_directory, 'include project_directory', fromFile);
     // An empty project_directory counts as not set.
     const projectDir = refs.strict ? projectDirText || undefined : projectDirText;

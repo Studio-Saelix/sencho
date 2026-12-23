@@ -1308,6 +1308,32 @@ describe('parseDeclaredInputs value shapes', () => {
             .toEqual(['Compose file compose.yaml has an alias as a key inside include']);
     });
 
+    it.each([
+        'path: s/a.yaml, Project_Directory: d',
+        'path: s/a.yaml, PROJECT_DIRECTORY: d',
+        'path: s/a.yaml, Path: d/ok.yaml',
+        'path: s/a.yaml, Env_File: d/ok.env',
+        'path: s/a.yaml, name: d',
+        'path: s/a.yaml, 1: d',
+        '<<: { Project_Directory: d }, path: s/a.yaml',
+    ])('refuses the include entry { %s }', (entry) => {
+        const refused = ['Compose file compose.yaml has a key inside include other than path, project_directory, env_file and interpolation'];
+        for (const compose of [`include: [{ ${entry} }]\n${WEB}`, `x-i: &i { ${entry} }\ninclude: [*i]\n${WEB}`]) {
+            expect(errorsOf(compose, { 's/a.yaml': 'services: {}\n', 'd/ok.yaml': 'services: {}\n' })).toEqual(refused);
+        }
+    });
+
+    it('lists the .env of an included project whatever interpolation says', () => {
+        for (const interpolation of ['true', 'false']) {
+            const { result } = parse({
+                'compose.yaml': `include: [{ path: s/a.yaml, interpolation: ${interpolation} }]\n${WEB}`,
+                's/a.yaml': 'services: {}\n',
+            });
+            expect(result.parseErrors).toEqual([]);
+            expect(byKind(result, 'interpolation-env').map((i) => i.sourcePath)).toContain('s/.env');
+        }
+    });
+
     const directoryErrors = (dir: string) => [
         `include: [{ path: s/a.yaml, project_directory: ${dir} }]\n${WEB}`,
         `x-d: &d ${dir}\ninclude: [{ path: s/a.yaml, project_directory: *d }]\n${WEB}`,

@@ -18,6 +18,9 @@ const ACCEPTED_TAGS: ReadonlySet<string> = new Set([
 /** The tags accepted inside `include`. */
 const ACCEPTED_INCLUDE_TAGS: ReadonlySet<string> = new Set(coreTags('str', 'map', 'seq'));
 
+/** The keys accepted in an `include` entry, spelled exactly; `<<` is checked with the other merges. */
+const ACCEPTED_INCLUDE_KEYS: ReadonlySet<unknown> = new Set(['path', 'project_directory', 'env_file', 'interpolation', '<<']);
+
 /** An unquoted `project_directory`: a name that starts with a letter or `_`, or a path that starts with `.`, `/`, `~`, `$` or `\`. */
 const UNQUOTED_DIRECTORY = /^(?:\.{0,2}\/|\.{1,2}$|\.?[\p{L}_]|[~$\\])/u;
 
@@ -100,6 +103,9 @@ function includeShapeError(root: unknown, targets: AliasTargets): string | null 
         if (!isMap(node)) continue;
         for (const { key, value } of node.items) {
             if (isAlias(key)) return 'has an alias as a key inside include';
+            if (!ACCEPTED_INCLUDE_KEYS.has(keyText(key))) {
+                return 'has a key inside include other than path, project_directory, env_file and interpolation';
+            }
             if (keyText(key) === 'project_directory' && !isDirectoryText(targetOf(value, targets))) {
                 return 'has an include project_directory that must be in quotes';
             }
