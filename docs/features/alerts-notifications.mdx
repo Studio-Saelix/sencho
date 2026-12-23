@@ -126,7 +126,7 @@ If at least one route matches, every matching route fires and the **global chann
 
 A route with all six matchers left unconstrained (`Node` = any, and empty Stacks, Labels, Categories, Routing keys, and Severity) matches every alert and intercepts global delivery entirely. A route scoped to a node with the other five matchers empty matches every alert on that node. Stack-less alerts (host CPU, RAM, disk, fleet-sync warnings, and scheduled-task results without a stack target) almost always miss any populated `Stacks` filter, so they fall back to global by default.
 
-Routing rules match on the Sencho instance that runs the stack. A rule on the control instance matches the stacks that instance runs, not the stacks on remote nodes.
+Routing rules match on the Sencho instance that runs the stack. A rule on the control instance matches the stacks that instance runs, not the stacks on remote nodes. While a remote node is the default node, a routing rule on the control instance that names it matches the control instance's own alerts, not that node's.
 
 Mute rules are evaluated first. A mute rule that covers external delivery stops the alert before routing, so a routing rule's keys never apply to it. When several rules match an alert, every one of them fires; **Priority** only orders the rule list, it does not pick a winner.
 
@@ -185,6 +185,8 @@ Open **Settings · Notifications · Mute Rules** and click **+ Add mute rule**.
 | **Enabled** | Toggle the rule without deleting it. |
 
 All non-empty matchers must match (AND). Suppressed alerts are still written to stack activity history; only delivery is affected. When a mute rule blocks delivery, the activity row shows a **Suppressed** badge with the matched rule name in a tooltip.
+
+A mute rule that names a remote node mutes that node's alerts only, even while that node is the default. To mute the control instance's own alerts, choose its own node or `Any node`.
 
 Rules you create on the control instance replicate to remote nodes so alerts emitted on a remote stack honor the same suppression. Replication is best-effort. Remotes that do not support weekly windows do not receive scheduled replicas as all-day mutes: Sencho skips the push and attempts to remove any prior replica. If a remote is unreachable, cleanup may stay pending until connectivity returns and you re-save or clear the rule. Before downgrading a node past a release that introduced weekly windows, clear every weekly window (or disable those rules) so an older binary does not treat them as always-on.
 
@@ -373,7 +375,7 @@ The popover holds the latest 50 rows per node per fetch. There is no `Load more`
 
 ## Cross-node delivery
 
-The bell aggregates across the entire fleet by hitting `/api/notifications` against every registered node and opening one WebSocket per node: `/ws/notifications` for the local instance and `/ws/notifications?nodeId=<id>` for every remote. A new alert on any remote arrives in the bell within about a second; a 60-second safety-net poll catches anything the WebSocket dropped.
+The bell aggregates across the entire fleet by hitting `/api/notifications` against every registered node and opening one WebSocket per node: `/ws/notifications` for the local instance and `/ws/notifications?nodeId=<id>` for every remote. While a remote node is the default, the bell names the local instance by its node ID as well, because a request or connection that names no node goes to the default node. A new alert on any remote arrives in the bell within about a second; a 60-second safety-net poll catches anything the WebSocket dropped.
 
 Per-stack alert rules and channel configuration are **stored on the node where the stack runs**. To configure a rule on a remote, switch the active node via the picker, open the stack's **Monitor** sheet, and the form's POST is forwarded to the remote.
 

@@ -18,7 +18,7 @@ describe('muteRules schedule defaults', () => {
   });
 
   it('createMuteRule sends schedule null when draft omits it', async () => {
-    await createMuteRule(stackMuteAllDraft('web'));
+    await createMuteRule(stackMuteAllDraft('web'), null);
     expect(mockApiFetch).toHaveBeenCalledWith(
       '/notification-suppression-rules',
       expect.objectContaining({
@@ -29,7 +29,7 @@ describe('muteRules schedule defaults', () => {
   });
 
   it('createMuteRule always addresses the hub, whichever node is active', async () => {
-    await createMuteRule(stackMuteAllDraft('web'));
+    await createMuteRule(stackMuteAllDraft('web'), null);
     expect(mockApiFetch).toHaveBeenCalledWith(
       '/notification-suppression-rules',
       expect.objectContaining({ localOnly: true }),

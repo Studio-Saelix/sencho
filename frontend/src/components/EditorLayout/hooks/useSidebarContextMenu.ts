@@ -12,6 +12,7 @@ import {
   labelMuteExternalDraft,
   labelMuteLowPriorityDraft,
 } from '@/lib/muteRules';
+import { namedOwnNodeId } from '@/lib/ownNode';
 import type { StackMenuCtx } from '@/components/sidebar/sidebar-types';
 import type { Label as StackLabel, LabelColor } from '../../label-types';
 import type { OverlayState } from './useOverlayState';
@@ -46,7 +47,8 @@ export function useSidebarContextMenu({
   can,
   serviceUrlEntry = null,
 }: UseSidebarContextMenuOptions) {
-  const { hasCapability } = useNodes();
+  const { hasCapability, nodes } = useNodes();
+  const ownNodeId = namedOwnNodeId(nodes);
   const buildMenuCtx = useCallback((file: string): StackMenuCtx => {
     const sName = file.replace(/\.(yml|yaml)$/, '');
     const mainPort = stackListState.stackPorts[file];
@@ -172,25 +174,25 @@ export function useSidebarContextMenu({
       },
       canMuteNotifications,
       muteStackAll: () => {
-        void createMuteRuleWithToast(stackMuteAllDraft(sName, nodeId));
+        void createMuteRuleWithToast(stackMuteAllDraft(sName, nodeId), ownNodeId);
       },
       muteStackDeploySuccess: () => {
-        void createMuteRuleWithToast(stackMuteDeploySuccessDraft(sName, nodeId));
+        void createMuteRuleWithToast(stackMuteDeploySuccessDraft(sName, nodeId), ownNodeId);
       },
       muteStackMonitor: () => {
-        void createMuteRuleWithToast(stackMuteMonitorDraft(sName, nodeId));
+        void createMuteRuleWithToast(stackMuteMonitorDraft(sName, nodeId), ownNodeId);
       },
       openStackMuteRules: () => {
         navState.openMuteRulesWithPrefill(stackMuteAllDraft(sName, nodeId));
       },
       muteLabelAll: (labelId: number, labelName: string) => {
-        void createMuteRuleWithToast(labelMuteAllDraft(labelId, labelName, nodeId));
+        void createMuteRuleWithToast(labelMuteAllDraft(labelId, labelName, nodeId), ownNodeId);
       },
       muteLabelExternal: (labelId: number, labelName: string) => {
-        void createMuteRuleWithToast(labelMuteExternalDraft(labelId, labelName, nodeId));
+        void createMuteRuleWithToast(labelMuteExternalDraft(labelId, labelName, nodeId), ownNodeId);
       },
       muteLabelLowPriority: (labelId: number, labelName: string) => {
-        void createMuteRuleWithToast(labelMuteLowPriorityDraft(labelId, labelName, nodeId));
+        void createMuteRuleWithToast(labelMuteLowPriorityDraft(labelId, labelName, nodeId), ownNodeId);
       },
       openLabelMuteRules: (labelId: number, labelName: string) => {
         navState.openMuteRulesWithPrefill(labelMuteAllDraft(labelId, labelName, nodeId));
@@ -205,7 +207,7 @@ export function useSidebarContextMenu({
     stackListState.stackStatuses, stackListState.stackPorts, stackListState.stackSelfFlags, isAdmin, can,
     stackListState.isPinned, stackListState.labels, stackListState.stackLabelMap,
     stackListState.pin, stackListState.unpin, activeNode?.type, activeNode?.api_url, activeNode?.id,
-    hasCapability, navState.openMuteRulesWithPrefill, serviceUrlEntry, stackListState.selectedFile,
+    hasCapability, ownNodeId, navState.openMuteRulesWithPrefill, serviceUrlEntry, stackListState.selectedFile,
   ]);
 
   return buildMenuCtx;
