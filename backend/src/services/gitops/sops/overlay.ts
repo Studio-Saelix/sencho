@@ -124,7 +124,10 @@ export class GitOpsDecryptOverlay {
       } catch (err) {
         lock.close();
         if (errorCode(err) === 'SQLITE_BUSY') {
-          throw new Error('Another Sencho process on this data folder is removing leftover decrypted files. Try again in a moment.');
+          throw new Error(
+            'Another Sencho process on this data folder is removing leftover decrypted files. Try again in a moment.',
+            { cause: err },
+          );
         }
         throw err;
       }
