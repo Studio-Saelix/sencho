@@ -86,8 +86,24 @@ describe('absent stack directory deletion', () => {
 
     expect(res.status).not.toBe(200);
     expect(res.body.error).toMatch(/container/i);
+    expect(res.status).toBe(500);
     expect(FileSystemService.prototype.deleteStack).not.toHaveBeenCalled();
     expect(MeshService.getInstance().optOutStack).not.toHaveBeenCalled();
+  });
+
+  it('asks for the second-installation check before removing containers found by the decrypt folder', async () => {
+    vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([
+      { Id: 'a1b2c3d4e5f6a7b8', Name: 'a1b2c3d4e5f6', State: 'running', decrypt: 'unverified' },
+    ]);
+
+    const res = await request(app).delete('/api/stacks/ghost').set('Cookie', adminCookie);
+
+    // Found only through the decrypt folder: a claim refusal, not a failure.
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('project_claim_conflict');
+    expect(res.body.error).toContain('could not inspect the decrypt folder');
+    expect(res.body.error).toContain('second Sencho installation on this Docker host with a stack named "ghost"');
+    expect(FileSystemService.prototype.deleteStack).not.toHaveBeenCalled();
   });
 
   it('refuses when Docker evidence for the absent directory cannot be read', async () => {

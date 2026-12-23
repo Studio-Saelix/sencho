@@ -169,6 +169,7 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const child of state.spawned) child.emit('close', 0);
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   setStartDrainTimeoutForTests(120_000);
   await fsPromises.rm(root, { recursive: true, force: true });
 });
@@ -248,6 +249,21 @@ describe('what cannot be read or compared', () => {
     holdDirectory();
     state.model = null;
     expect(await refusalOf()).toContain('cannot tell what this stack mounts');
+  });
+
+  it('compares a deploy and a restored version that run in a decrypt overlay', async () => {
+    vi.stubEnv('DATA_DIR', path.join(root, 'data'));
+    stackDir = path.join(root, 'data', 'git-secrets', '1', 'fresh', 'operation');
+    await fsPromises.mkdir(stackDir, { recursive: true });
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), 'services: {}\n');
+    holdDirectory();
+    const recovery = ['compose', '-p', 'fresh', '-f', 'compose.yaml', 'up', '-d', '--remove-orphans', '--pull', 'never', '--no-build'];
+    for (const args of [UP, recovery]) {
+      state.model = modelWith([bind(held)]);
+      expect(await refusalOf(args)).toContain(`uses the directory "${held}"`);
+      state.model = modelWith([bind(path.join(root, 'elsewhere'))]);
+      expect(await refusalOf(args)).toBeNull();
+    }
   });
 
   it('refuses a command that runs outside the directories a stack runs in', async () => {

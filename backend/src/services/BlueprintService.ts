@@ -8,7 +8,7 @@ import {
     type BlueprintDeploymentStatus,
     type Node,
 } from './DatabaseService';
-import { ComposeService } from './ComposeService';
+import { ComposeProjectClaimError, ComposeService } from './ComposeService';
 import { StackOpLockService, stackOpSkipMessage, type StackOpAction } from './StackOpLockService';
 import { DeployedStackDeletionService } from './DeployedStackDeletionService';
 import { FileSystemService } from './FileSystemService';
@@ -564,6 +564,7 @@ export class BlueprintService {
                     || `A stack named "${blueprint.name}" already exists on this node and is not managed by this blueprint.`,
                 );
             }
+            BlueprintService.throwIfProjectClaimRefusal(res.data);
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {
@@ -1713,6 +1714,7 @@ export class BlueprintService {
                     // left running a half-applied generation. A restore that
                     // cannot complete is logged and the original failure still
                     // surfaces.
+                    let restoreRan = false;
                     if (recoveryId !== null) {
                         try {
                             // A data restore overwriting a compose file the
@@ -1721,8 +1723,18 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                (overridePath, invocation, overlay) => ComposeService.getInstance(nodeId)
-                                    .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay),
+                                async (overridePath, invocation, overlay) => {
+                                    try {
+                                        await ComposeService.getInstance(nodeId)
+                                            .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
+                                        restoreRan = true;
+                                    } catch (upError) {
+                                        // A refusal started nothing; any other
+                                        // failure may have recreated containers.
+                                        restoreRan = !(isDataRestoreFenceError(upError) || upError instanceof ComposeProjectClaimError);
+                                        throw upError;
+                                    }
+                                },
                             );
                             if (!recovered) {
                                 console.warn(
@@ -1731,11 +1743,14 @@ export class BlueprintService {
                                 );
                             }
                         } catch (compError) {
-                            // A data restore's fence refusing the restore is
-                            // a refusal, not a failed compensation.
-                            if (isDataRestoreFenceError(compError)) {
+                            // A data restore's fence or the project claim
+                            // guard refusing the restore is a refusal, not a
+                            // failed compensation: nothing was started.
+                            if (isDataRestoreFenceError(compError) || compError instanceof ComposeProjectClaimError) {
                                 console.warn(
-                                    '[BlueprintService] Recovery compensation for "%s" was refused by a data restore: %s',
+                                    isDataRestoreFenceError(compError)
+                                        ? '[BlueprintService] Recovery compensation for "%s" was refused by a data restore: %s'
+                                        : '[BlueprintService] Recovery compensation for "%s" was refused by the project claim guard: %s',
                                     sanitizeForLog(stackName),
                                     sanitizeForLog(BlueprintService.formatError(compError)),
                                 );
@@ -1769,6 +1784,7 @@ export class BlueprintService {
                             );
                         }
                     }
+                    if (restoreRan && err instanceof ComposeProjectClaimError) err.noteRestoreRan();
                     throw err;
                 }
             },
@@ -1852,6 +1868,7 @@ export class BlueprintService {
                     || `A stack named "${blueprint.name}" already exists on this node and is not managed by this blueprint.`,
                 );
             }
+            BlueprintService.throwIfProjectClaimRefusal(res.data);
             throw new Error(`blueprint apply skipped: ${BlueprintService.extractApiError(res.data) || 'another operation is already in progress'}`);
         }
         if (res.status >= 400) {
@@ -1931,6 +1948,19 @@ export class BlueprintService {
     private static ownershipProbeError(blueprintName: string, detail: string): BlueprintOwnershipProbeError {
         return new BlueprintOwnershipProbeError(
             `Cannot verify stack ownership for "${blueprintName}": ${detail}`,
+        );
+    }
+
+    /**
+     * A node that refused an apply on its project-claim guard answers 409
+     * `project_claim_conflict`. That refusal is the deploy failure, not a
+     * skipped apply, so the node's reason becomes the recorded error.
+     */
+    private static throwIfProjectClaimRefusal(body: unknown): void {
+        if (BlueprintService.extractApiCode(body) !== 'project_claim_conflict') return;
+        throw new ComposeProjectClaimError(
+            BlueprintService.extractApiError(body)
+            || 'The node refused the apply because another folder claims this stack\'s Compose project.',
         );
     }
 
