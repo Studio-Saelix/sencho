@@ -44,6 +44,10 @@ Signing out now ends the session on the server. Each sign-in is recorded on the 
 
 Sessions belong to the instance that issued them, so a control instance and its nodes can be upgraded in either order. Signing in to the control instance and working on a node through it is unaffected by the node's version.
 
+### Scheduled retention on the control instance
+
+The control instance runs its retention schedule on its own recovery repository, whichever node is the default. If a remote node is your default and retention is enabled on the control instance, check which points its policy selects before you upgrade, because they are removed at the first scheduled time after the upgrade. Read `GET /api/recovery/settings` and `GET /api/recovery/retention/plan` with `x-node-id` set to the control instance's own node ID, which `GET /api/nodes` lists. To keep those points, send `{"enabled": false}` to `PUT /api/recovery/settings` with the same header, signed in as an administrator: a Full Admin API token can read these settings but not change them. Retention is off unless an administrator enabled it. See [Growth and retention](/operations/volume-recovery-points#growth-and-retention).
+
 ### Rolling back
 
 A release before 0.100.0 does not read the session records. After a rollback, sessions issued by 0.100.0 keep working, signing out clears only the browser's cookie again, and a session that was signed out on 0.100.0 is accepted again by anyone who still holds a copy of its cookie. If you signed a session out because you suspected it was stolen, end it after the rollback by changing that user's password, which ends every other session of the account. Upgrading again asks everyone to sign in once more.
