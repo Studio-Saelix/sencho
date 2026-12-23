@@ -128,12 +128,13 @@ export class NodeRegistry extends EventEmitter {
     }
 
     /**
-     * The node ids a notification route or mute rule can name to mean this
-     * instance: its own, and the default node's. A rule saved while a remote
-     * node was the default carries that node's id, and keeps matching for as
-     * long as that node stays the default.
+     * The node ids a notification route can name to mean this instance: its
+     * own, and the default node's. A route saved while a remote node was the
+     * default carries that node's id, and keeps matching for as long as that
+     * node stays the default. Routes are never sent to a remote, so the id has
+     * no other meaning. A mute rule naming a remote is about that remote.
      */
-    public getOwnRuleNodeIds(): number[] {
+    public getOwnRouteNodeIds(): number[] {
         const own = this.getOwnRecordsNodeId();
         const defaultId = DatabaseService.getInstance().getDefaultNodeId();
         return defaultId === null || defaultId === own ? [own] : [own, defaultId];

@@ -86,7 +86,7 @@ function validateNodeId(nodeId: unknown, res: Response): number | null | false {
     res.status(400).json({ error: 'node_id must be an integer or null' });
     return false;
   }
-  if (!NodeRegistry.getInstance().getOwnRuleNodeIds().includes(nodeId)) {
+  if (!NodeRegistry.getInstance().getOwnRouteNodeIds().includes(nodeId)) {
     res.status(400).json({ error: 'node_id must match the local node or be null' });
     return false;
   }

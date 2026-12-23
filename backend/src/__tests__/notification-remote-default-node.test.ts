@@ -1,8 +1,9 @@
 /**
  * An operator can make a remote node the default. Alerts this instance raises
  * still belong to this instance: they are filed where its own bell reads them,
- * go to its own channels, and match the rules saved for it, including the ones
- * saved under the remote default's id.
+ * go to its own channels, and match the routes saved for it, including the ones
+ * saved under the remote default's id. A mute rule that names the remote default
+ * is about that node and never silences this instance.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
@@ -42,10 +43,10 @@ function saveRoute(nodeId: number | null): void {
   });
 }
 
-function saveMute(nodeId: number | null): void {
+function saveMute(nodeId: number | null, labelIds: number[] | null = null): void {
   const now = Date.now();
   DatabaseService.getInstance().createNotificationSuppressionRule({
-    name: 'mute', node_id: nodeId, stack_patterns: [], label_ids: null, categories: null, levels: null,
+    name: 'mute', node_id: nodeId, stack_patterns: [], label_ids: labelIds, categories: null, levels: null,
     applies_to: 'external', enabled: true, expires_at: null, schedule: null, created_at: now, updated_at: now,
   });
 }
@@ -114,19 +115,51 @@ describe('alerts raised by this instance while a remote node is the default', ()
   });
 
   it.each([
-    ['this instance', () => localId, true],
-    ['the remote default node', () => remoteId, true],
-    ['every node', () => null, true],
-    ['another remote node', () => otherRemoteId, false],
-  ])('match a route and a mute rule saved for %s', async (_label, scope, matches) => {
+    ['this instance', () => localId, true, true],
+    ['the remote default node', () => remoteId, true, false],
+    ['every node', () => null, true, true],
+    ['another remote node', () => otherRemoteId, false, false],
+  ])('match routes and mute rules saved for %s', async (_label, scope, routed, muted) => {
     saveRoute(scope());
     await raise('routed');
-    expect(deliveredTo()).toEqual([matches ? ROUTE_CHANNEL : OWN_CHANNEL]);
+    const destination = routed ? ROUTE_CHANNEL : OWN_CHANNEL;
+    expect(deliveredTo()).toEqual([destination]);
 
     fetchMock.mockClear();
     saveMute(scope());
     await raise('muted');
-    expect(deliveredTo()).toEqual(matches ? [] : [OWN_CHANNEL]);
+    expect(deliveredTo()).toEqual(muted ? [] : [destination]);
+  });
+
+  it('are not muted by muting the remote default node, which still reaches that node', async () => {
+    const { NodeRegistry } = await import('../services/NodeRegistry');
+    vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget')
+      .mockReturnValue({ apiUrl: 'http://127.0.0.1:1853', apiToken: '', trustedLoopback: true });
+    const push = vi.spyOn(NotificationService.getInstance() as unknown as { broadcastToSubscribers: () => void }, 'broadcastToSubscribers');
+
+    // The rule "Mute" on the remote node's fleet card creates.
+    const created = await request(app).post('/api/notification-suppression-rules')
+      .set('Cookie', cookie).set('x-node-id', String(localId))
+      .send({ name: 'Mute remote-default', node_id: remoteId, stack_patterns: [], applies_to: 'both', enabled: true });
+    expect(created.status).toBe(201);
+    await vi.waitFor(() => expect(deliveredTo()).toEqual(['http://127.0.0.1:1853/api/notification-suppression-rules/replica']));
+    fetchMock.mockClear();
+
+    await raise('disk is full');
+
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(deliveredTo()).toEqual([OWN_CHANNEL]);
+  });
+
+  it('are not muted by a label rule for the remote default node whose label shares a number', async () => {
+    const db = DatabaseService.getInstance();
+    const label = db.createLabel(localId, 'critical', 'rose');
+    db.setStackLabels('db', localId, [label.id]);
+    saveMute(remoteId, [label.id]);
+
+    await raise('db failed', 'db');
+
+    expect(deliveredTo()).toEqual([OWN_CHANNEL]);
   });
 
   it('match a route filtered by a label on this instance\'s stack', async () => {

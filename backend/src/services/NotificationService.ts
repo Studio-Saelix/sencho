@@ -317,8 +317,10 @@ export class NotificationService {
             const stackLabelIds = needsStackLabels
                 ? this.dbService.getStackLabelIds(localNodeId, stackName!)
                 : [];
+            // A mute rule that names a remote node, the default included, is
+            // about that node, so only this instance's own id mutes its alerts.
             const matchCtx = {
-                ownNodeIds: NodeRegistry.getInstance().getOwnRuleNodeIds(),
+                ownNodeIds: [localNodeId],
                 stackName,
                 category,
                 level,
@@ -361,7 +363,7 @@ export class NotificationService {
             // Routing keys are read only when a rule filters on them, and only
             // after the bell, so a render can never hold the bell back.
             const routeKeys = await this.resolveRouteKeys(routes, stackName, serviceName, nodeId ?? localNodeId);
-            const routeMatchCtx = { ...matchCtx, routeKeys };
+            const routeMatchCtx = { ...matchCtx, ownNodeIds: NodeRegistry.getInstance().getOwnRouteNodeIds(), routeKeys };
             const matched = routes.filter(r => matchesNotificationFilters(routeMatchCtx, r));
             if (routeKeys.length > 0 && notification.id != null) {
                 // Recorded after dispatch, in the same style as the suppression

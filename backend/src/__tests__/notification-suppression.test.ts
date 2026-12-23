@@ -50,7 +50,7 @@ vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
     getInstance: () => ({
       getOwnRecordsNodeId: () => 1,
-      getOwnRuleNodeIds: () => [1],
+      getOwnRouteNodeIds: () => [1],
       getComposeDir: () => '/app/compose',
     }),
   },
