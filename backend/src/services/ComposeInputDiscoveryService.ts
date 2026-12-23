@@ -20,6 +20,12 @@ import path from 'path';
 import fs from 'fs';
 import { createHash } from 'crypto';
 import { decodeComposeText } from '../helpers/composeFileShape';
+import {
+    MAX_COMPOSE_ENV_COPIED,
+    MAX_COMPOSE_ENV_RAW_VALUE,
+    MAX_COMPOSE_ENV_STATEMENT_READS,
+    MAX_COMPOSE_TEMPLATE_DEPTH,
+} from '../helpers/composeExpansionGuard';
 import { isHostAbsolutePath, isUrl, parseDeclaredInputs } from '../helpers/composeInputParse';
 import { isPathWithinBase } from '../utils/validation';
 import { ComposeEnvFiles } from '../utils/composeDotenv';
@@ -672,6 +678,9 @@ export class ComposeInputDiscoveryService {
         }
         const parsed = this.parseProject(rootDir, ordered, contextDir, refusals);
         if (refusals.length > 0) return refusals[0].reason;
+        if (parsed.dynamic.some(({ kind }) => kind === 'include' || kind === 'extends')) {
+            return 'An include or extends path holds a variable; write the path out';
+        }
         for (const { kind, sourcePath, baseDir, fromFile } of parsed.inputs) {
             if (kind !== 'include' && kind !== 'extends') continue;
             if (sourcePath !== null && isUrl(sourcePath)) return `An ${kind} path in ${fromFile} is a URL; remote files are not fetched`;
@@ -689,6 +698,7 @@ export class ComposeInputDiscoveryService {
     private async composeFileVariableRefusal(base: string, envFiles: string[]): Promise<string | null> {
         // Env file arguments carry resolved paths, so both sides are resolved.
         const root = fs.realpathSync(base);
+        const shared = { remaining: MAX_COMPOSE_ENV_COPIED };
         for (const file of new Set(['.env', ...envFiles])) {
             const abs = path.resolve(root, file);
             // Inline barrier at the read sink (CodeQL path-injection).
@@ -702,7 +712,12 @@ export class ComposeInputDiscoveryService {
             }
             if (!text.includes('COMPOSE_FILE')) continue;
             const name = path.relative(root, abs);
-            const env = new ComposeEnvFiles(() => undefined);
+            const env = new ComposeEnvFiles(() => undefined, {
+                maxRawValue: MAX_COMPOSE_ENV_RAW_VALUE,
+                maxStatementReads: MAX_COMPOSE_ENV_STATEMENT_READS,
+                maxTemplateDepth: MAX_COMPOSE_TEMPLATE_DEPTH,
+                shared,
+            });
             try {
                 env.read(text);
             } catch {

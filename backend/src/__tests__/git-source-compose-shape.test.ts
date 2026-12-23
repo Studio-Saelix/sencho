@@ -233,6 +233,19 @@ describe('Git source compose file shape', () => {
             expect(await refusal()).toBe('include path ../part.yaml in compose.yaml is not a file of the repository');
         });
 
+        it.each(['/srv/$X.yaml', '~/${X}.yaml', 'https://example.com/$X.yaml'])('refuses the include and extends path %s', async (file) => {
+            for (const compose of [`include: ['${file}']\n${WEB}`, extendsFile(`'${file}'`)]) {
+                await fsp.writeFile(path.join(dir, 'compose.yaml'), compose);
+                expect(await refusal()).toMatch(/^(include|extends) path.* in compose\.yaml holds a \$; write the path out$/);
+            }
+        });
+
+        it('refuses an .env whose values grow past the env file limits', async () => {
+            const doubling = Array.from({ length: 40 }, (_, i) => `A${i + 1}=\${A${i}}\${A${i}}\n`).join('');
+            await fsp.writeFile(path.join(dir, '.env'), `A0=xxxxxxxx\n${doubling}COMPOSE_FILE=other.yaml\n`);
+            expect(await refusal()).toMatch(/^\.env mentions COMPOSE_FILE and cannot be read/);
+        });
+
         it('refuses an .env that mentions COMPOSE_FILE and cannot be read', async () => {
             await fsp.writeFile(path.join(dir, '.env'), 'A="open\nCOMPOSE_FILE=other.yaml\n');
             expect(await refusal()).toMatch(/^\.env mentions COMPOSE_FILE and cannot be read the way Compose reads it/);

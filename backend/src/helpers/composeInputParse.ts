@@ -863,6 +863,11 @@ function walkService(serviceName: string, service: unknown, fromFile: string, re
     // maps, which the top-level walk emits; nothing to record here.
 }
 
+/** A refused path for a message. A URL or a path with `@` can carry a user name or token, so it is left out. */
+function shownPath(raw: string): string {
+    return raw.includes('@') || isUrl(raw) ? '' : ` ${raw}`;
+}
+
 /**
  * Emit a file-relative declaration (include/extends/include-env), returning
  * the resolved source/materialized pair; the caller recurses via
@@ -877,6 +882,15 @@ function emitFileRelative(
     ctx: FileContext,
     baseDir: DeclaredInput['baseDir'] = 'repo-root',
 ): { source: string | null; materialized: string | null } {
+    const isRemoteOrHost = isHostAbsolutePath(raw) || isUrl(raw);
+    // Compose expands a variable in every form, so `$` is checked first.
+    const checksPath = refs.strict && kind !== 'include-env' && (!isRemoteOrHost || raw.includes('$'));
+    const pathError = checksPath ? repositoryPathError(raw) : null;
+    if (pathError !== null) {
+        pushParseError(refs, `${kind} path${shownPath(raw)} in ${fromFile} ${pathError}`);
+        if (isDynamicPath(raw)) emitInput(refs, raw, raw, null, kind, role, fromFile, baseDir);
+        return NOT_FOLLOWED;
+    }
     if (isHostAbsolutePath(raw)) {
         emitInput(refs, raw, raw, null, kind, role, fromFile, 'host');
         return { source: null, materialized: null };
@@ -884,13 +898,6 @@ function emitFileRelative(
     if (isUrl(raw)) {
         emitInput(refs, raw, raw.trim(), null, kind, role, fromFile, baseDir);
         return { source: null, materialized: null };
-    }
-    const pathError = refs.strict && kind !== 'include-env' ? repositoryPathError(raw) : null;
-    if (pathError !== null) {
-        // A path with `@` can carry a user name or token, so it is not repeated.
-        pushParseError(refs, `${kind} path${raw.includes('@') ? '' : ` ${raw}`} in ${fromFile} ${pathError}`);
-        if (isDynamicPath(raw)) emitInput(refs, raw, raw, null, kind, role, fromFile, baseDir);
-        return NOT_FOLLOWED;
     }
     // Include, include-env, and extends paths resolve against the current
     // level's EFFECTIVE PROJECT base (compose-go: the local resource
@@ -1135,7 +1142,7 @@ function processIncludeEntry(
         const isHostPath = refs.strict && isHostAbsolutePath(projectDir);
         const pathError = refs.strict && !isHostPath ? repositoryPathError(projectDir) : null;
         if (pathError !== null) {
-            pushParseError(refs, `Include project_directory ${projectDir} in ${fromFile} ${pathError}`);
+            pushParseError(refs, `Include project_directory${shownPath(projectDir)} in ${fromFile} ${pathError}`);
             return;
         }
         if (opts.reportUnenumerable && isDynamicPath(projectDir)) {
@@ -1149,7 +1156,7 @@ function processIncludeEntry(
         childRuntimeProjectBase = isHostPath ? null : resolveWithinBase(ctx.runtimeProjectBase, projectDir);
         if (childProjectBase === null || childRuntimeProjectBase === null) {
             if (!opts.reportUnenumerable) {
-                pushParseError(refs, `Include project_directory ${projectDir} in ${fromFile} escapes its base`);
+                pushParseError(refs, `Include project_directory${shownPath(projectDir)} in ${fromFile} escapes its base`);
             } else {
                 if (first?.source != null) {
                     // The main included file was followed (it is inside the base) but its

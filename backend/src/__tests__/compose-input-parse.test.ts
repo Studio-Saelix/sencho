@@ -1315,7 +1315,15 @@ describe('parseDeclaredInputs value shapes', () => {
     });
 
     it('does not repeat a path that can carry a user name', () => {
-        expect(errorsOf(`include: ['token@example.com:a.yaml']\n${WEB}`)[0]).not.toContain('token');
+        for (const compose of [
+            `include: ['token@example.com:a.yaml']\n${WEB}`,
+            `include: ['https://token@example.com/$X.yaml']\n${WEB}`,
+            `include: [{ path: a.yaml, project_directory: 'token@example.com:a' }]\n${WEB}`,
+        ]) {
+            const errors = errorsOf(compose, { 'a.yaml': 'services: {}\n' });
+            expect(errors).toHaveLength(1);
+            expect(errors[0]).not.toContain('token');
+        }
     });
 
     it('lists a data path with a variable outside ASCII as resolved by Compose', () => {
