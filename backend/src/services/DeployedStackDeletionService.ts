@@ -36,6 +36,7 @@ import {
 } from '../helpers/blueprintMarker';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
+import { GitOpsDecryptOverlay } from './gitops/sops/overlay';
 import { scrapeRollbackTagsLenient } from './recoveryServicesJson';
 import { StorageIdentityStore } from './recovery/storageIdentity';
 
@@ -621,6 +622,10 @@ export class DeployedStackDeletionService {
         error: 'Failed to commit stack deletion ready transaction',
       };
     }
+
+    // Decrypted files must not outlive the stack. A failure is logged inside and
+    // never fatal to the deletion; the next start removes what is left.
+    await GitOpsDecryptOverlay.getInstance().destroyStackLeftovers(nodeId, stackName);
 
     try {
       db.clearStackUpdateStatus(nodeId, stackName);
