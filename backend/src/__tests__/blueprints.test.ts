@@ -592,6 +592,57 @@ describe('BlueprintService per-stack lock', () => {
         }
     });
 
+    // The apply route claims "nothing changed" for a claim refusal, so the
+    // refusal has to say when the restore that followed did run.
+    it.each([
+        ['recreated containers', undefined, true],
+        ['failed part way', new Error('up failed'), true],
+        ['was itself refused', 'claim', false],
+    ])('marks a claim refusal when the restore %s', async (_label, restoreError, ran) => {
+        const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
+        const { ComposeService, ComposeProjectClaimError } = await import('../services/ComposeService');
+        const reason = 'Refused. Nothing was started or replaced; fix that, then try again.';
+        const refusal = new ComposeProjectClaimError(reason);
+        deploySpy.mockRejectedValue(refusal);
+        const up = vi.spyOn(ComposeService.prototype, 'composeUpWithRecoveryOverride');
+        if (restoreError === undefined) up.mockResolvedValue({ mutatedByCompose: true });
+        else up.mockRejectedValue(restoreError === 'claim' ? new ComposeProjectClaimError(reason) : restoreError);
+        compensateSpy.mockImplementation(async (_id: unknown, composeUp: unknown) => {
+            await (composeUp as (file: string) => Promise<void>)('/tmp/override.yml').catch(() => undefined);
+            return true;
+        });
+        const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+            await expect(apply()).rejects.toBe(refusal);
+            expect(refusal.restoreRan).toBe(ran);
+            expect(refusal.message).toBe(ran
+                ? 'Refused. To continue, fix that, then try again. The refused step started nothing, but Sencho then restored the previous version, which may have recreated containers.'
+                : reason);
+        } finally {
+            warns.mockRestore();
+            up.mockRestore();
+        }
+    });
+
+    it('reports a compensation the project claim guard refuses as a refusal, keeping the claim refusal as the failure', async () => {
+        const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
+        const { ComposeProjectClaimError } = await import('../services/ComposeService');
+        const reason = 'Sencho cannot run this operation on "x" because the Compose project has a container running from another folder (/srv/other).';
+        deploySpy.mockRejectedValue(new ComposeProjectClaimError(reason));
+        compensateSpy.mockRejectedValue(new ComposeProjectClaimError(reason));
+        const errors = vi.spyOn(console, 'error');
+        const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+            await expect(apply()).rejects.toMatchObject({ code: 'project_claim_conflict' });
+            const said = (spy: typeof errors) => spy.mock.calls.map(([first]) => String(first));
+            expect(said(errors).filter((line) => line.includes('Recovery compensation failed'))).toEqual([]);
+            expect(said(warns).some((line) => line.includes('was refused by the project claim guard'))).toBe(true);
+        } finally {
+            errors.mockRestore();
+            warns.mockRestore();
+        }
+    });
+
     it('still logs a compensation that fails for another reason as failed', async () => {
         const { apply, deploySpy, compensateSpy } = await setupCaptureApply();
         deploySpy.mockRejectedValue(new Error('compose up failed'));

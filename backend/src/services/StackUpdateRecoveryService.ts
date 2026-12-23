@@ -33,7 +33,7 @@ import {
   type StackRecoveryReplicaCapture,
   type StackRecoveryServiceCapture,
 } from './recoveryServicesJson';
-import { getComposeCommandTimeoutMs } from './ComposeService';
+import { ComposeProjectClaimError, getComposeCommandTimeoutMs } from './ComposeService';
 import type { ComposeMutationResult } from './ComposeService';
 import { HealthGateService } from './HealthGateService';
 import type { HealthRunReservation } from './gitops/transitions';
@@ -1410,14 +1410,15 @@ export class StackUpdateRecoveryService {
           );
         }
       }
-      // The Docker endpoint guard, the secret volume guard, or a data restore's
-      // fence on a compose file the recovery up names, refused that up before
-      // Compose ran, and the files are back where they were: no container
-      // changed, and the recovery point is still intact for a later restore, so
-      // it is neither marked recovery_required nor flattened into a failed
-      // restore.
+      // The Docker endpoint guard, the secret volume guard, the project claim
+      // guard, or a data restore's fence on a compose file the recovery up
+      // names, refused that up before Compose ran, and the files are back where
+      // they were: no container changed, and the recovery point is still intact
+      // for a later restore, so it is neither marked recovery_required nor
+      // flattened into a failed restore.
       const refusedBeforeAnyMovement = (isDockerEndpointProtectedError(error)
         || isSecretVolumeProtectedError(error)
+        || error instanceof ComposeProjectClaimError
         || isDataRestoreFenceError(error))
         && !revertFailed && filesRevertedClean;
       if (refusedBeforeAnyMovement) failureClass = 'pre_mutation';
