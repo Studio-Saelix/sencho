@@ -159,6 +159,7 @@ export function ShellOverlays({
         onOpenChange={(open) => { if (!open) closeTakeDownDialog(); }}
         stackName={takeDownTarget?.name ?? null}
         showVolumeOption={canOfferVolumeRemoval}
+        confirmContainers={takeDownTarget?.confirmContainers}
         onConfirm={stackActions.takeDownStack}
         confirming={isTakeDownConfirming}
       />

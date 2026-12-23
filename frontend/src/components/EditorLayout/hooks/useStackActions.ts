@@ -8,6 +8,7 @@ import {
   isSelfStackProtectedResponse,
   parseStackActionError,
   parseStackOpInProgress,
+  parseTakeDownConfirmation,
   parseUpdateSuccessBody,
   postStackUpdate,
   stackOpInProgressMessage,
@@ -2943,7 +2944,12 @@ export function useStackActions(options: UseStackActionsOptions) {
           const url = removeVolumes
             ? `/stacks/${stackToTakeDown}/down?removeVolumes=true`
             : `/stacks/${stackToTakeDown}/down`;
-          const response = await apiFetch(url, withDeploySession(ds, { method: 'POST', nodeId: opNodeId }));
+          const confirmed = takeDownTarget.confirmContainers;
+          const response = await apiFetch(url, withDeploySession(ds, {
+            method: 'POST',
+            nodeId: opNodeId,
+            ...(confirmed ? { body: JSON.stringify({ confirmContainers: confirmed.map((container) => container.id) }) } : {}),
+          }));
           if (!response.ok) {
             const errText = await response.text();
             if (response.status === 409) {
@@ -2953,12 +2959,19 @@ export function useStackActions(options: UseStackActionsOptions) {
                 toast.error(message);
                 return { ok: false as const, errorMessage: message };
               }
+              const toConfirm = parseTakeDownConfirmation(errText);
+              if (toConfirm) {
+                overlayState.askTakeDownConfirmation(takeDownTarget, toConfirm);
+                return { ok: false as const, errorMessage: 'Nothing was taken down. Confirm the listed containers first.' };
+              }
             }
             if (openProtectedRefusal(errText, response.status, stackFile, opNodeId)) {
               overlayState.closeTakeDownDialog();
               return { ok: false as const, errorMessage: 'Protected stack' };
             }
             const actionError = parseStackActionError(errText, 'Take down failed', response.status);
+            // The open dialog covers the progress output, so say why here too.
+            toast.error(actionError.message);
             recordActionFailureFor(stackFile, stackToTakeDown, 'down', startedAt, actionError.message, false, actionError.failure);
             await refreshSelectedContainers(stackToTakeDown, stackFile);
             return { ok: false as const, errorMessage: actionError.message };

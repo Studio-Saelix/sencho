@@ -145,6 +145,7 @@ function makeOverlay(over: Partial<OverlayState> = {}): OverlayState {
     deleteTarget: null,
     closeDeleteDialog: vi.fn(),
     closeTakeDownDialog: vi.fn(),
+    askTakeDownConfirmation: vi.fn(),
     ...over,
   } as unknown as OverlayState;
 }
@@ -2869,6 +2870,57 @@ describe('useStackActions refusal target binding', () => {
       stackFile: 'other.yml',
     }));
     expect(overlayState.closeTakeDownDialog).toHaveBeenCalled();
+  });
+
+  describe('take down of containers the node asks about', () => {
+    const id = 'c'.repeat(64);
+    const container = { id, name: 'web-app-1', service: 'app', folder: '/srv/old/web', oneOff: false };
+    const refusal = (confirmContainers: unknown) => new Response(
+      JSON.stringify({ error: 'claimed', code: 'project_claim_conflict', confirmContainers }), { status: 409 },
+    );
+    const target = { name: 'web.yml', nodeId: 1 };
+    const setupTakeDown = (takeDownTarget: object = target) => setup({
+      overlay: { takeDownTarget: takeDownTarget as never },
+      stackList: { selectedFile: 'web.yml', files: ['web.yml'] },
+    });
+
+    it('puts them in the open dialog and removes nothing yet', async () => {
+      vi.mocked(apiFetch).mockReset();
+      vi.mocked(apiFetch).mockResolvedValue(refusal([container]));
+      const { result, overlayState } = setupTakeDown();
+
+      await act(async () => { await result.current.takeDownStack(false); });
+
+      const [, init] = vi.mocked(apiFetch).mock.calls.find(([url]) => url === '/stacks/web.yml/down')!;
+      expect(init?.body).toBeUndefined();
+      expect(overlayState.askTakeDownConfirmation).toHaveBeenCalledWith(target, [container]);
+      expect(overlayState.closeTakeDownDialog).not.toHaveBeenCalled();
+    });
+
+    it('sends exactly the ids the dialog showed', async () => {
+      vi.mocked(apiFetch).mockReset();
+      vi.mocked(apiFetch).mockImplementation(async () => new Response('{}', { status: 200 }));
+      const { result, overlayState } = setupTakeDown({ ...target, confirmContainers: [container] });
+
+      await act(async () => { await result.current.takeDownStack(false); });
+
+      const [, init] = vi.mocked(apiFetch).mock.calls.find(([url]) => url === '/stacks/web.yml/down')!;
+      expect(JSON.parse(String(init?.body))).toEqual({ confirmContainers: [id] });
+      expect(overlayState.closeTakeDownDialog).toHaveBeenCalled();
+    });
+
+    it.each([['no list', undefined], ['an entry it cannot show', [container, { name: 'x' }]]])(
+      'asks nothing and says why when the refusal carries %s', async (_label, list) => {
+        vi.mocked(apiFetch).mockReset();
+        vi.mocked(apiFetch).mockImplementation(async () => refusal(list));
+        const { result, overlayState } = setupTakeDown();
+
+        await act(async () => { await result.current.takeDownStack(false); });
+
+        expect(overlayState.askTakeDownConfirmation).not.toHaveBeenCalled();
+        expect(overlayState.closeTakeDownDialog).not.toHaveBeenCalled();
+        expect(toast.error).toHaveBeenCalledWith('claimed');
+      });
   });
 
   it.each([
