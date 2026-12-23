@@ -4,6 +4,12 @@ import os from 'os';
 import path from 'path';
 import { isStackDecryptOverlayPath } from '../services/gitops/sops/overlay';
 
+// Every overlay here counts as recorded, so these cases isolate the path and
+// folder rules. The record itself is covered in stack-decrypt-overlay-records.
+vi.mock('../services/DatabaseService', () => ({
+  DatabaseService: { getInstance: () => ({ hasStackDecryptOverlay: () => true }) },
+}));
+
 // The project-claim guard accepts a running container whose recorded Compose
 // working folder is this stack's own decrypt overlay. These cases run against
 // a real directory tree, so links and folders that still exist are real too.

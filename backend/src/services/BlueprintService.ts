@@ -1714,6 +1714,7 @@ export class BlueprintService {
                     // left running a half-applied generation. A restore that
                     // cannot complete is logged and the original failure still
                     // surfaces.
+                    let restoreRan = false;
                     if (recoveryId !== null) {
                         try {
                             // A data restore overwriting a compose file the
@@ -1722,8 +1723,18 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                (overridePath, invocation, overlay) => ComposeService.getInstance(nodeId)
-                                    .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay),
+                                async (overridePath, invocation, overlay) => {
+                                    try {
+                                        await ComposeService.getInstance(nodeId)
+                                            .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
+                                        restoreRan = true;
+                                    } catch (upError) {
+                                        // A refusal started nothing; any other
+                                        // failure may have recreated containers.
+                                        restoreRan = !(isDataRestoreFenceError(upError) || upError instanceof ComposeProjectClaimError);
+                                        throw upError;
+                                    }
+                                },
                             );
                             if (!recovered) {
                                 console.warn(
@@ -1773,6 +1784,7 @@ export class BlueprintService {
                             );
                         }
                     }
+                    if (restoreRan && err instanceof ComposeProjectClaimError) err.noteRestoreRan();
                     throw err;
                 }
             },

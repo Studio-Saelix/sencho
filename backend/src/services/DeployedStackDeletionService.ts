@@ -280,7 +280,7 @@ export class DeployedStackDeletionService {
     const stackDirAbsent = dirProbe.kind === 'absent';
     if (stackDirAbsent) {
       const refusal = await this.absentDirectoryRuntimeRefusal(nodeId, stackName);
-      if (refusal) return { ok: false, code: 'compose_down_failed', error: refusal };
+      if (refusal) return { ok: false, ...refusal };
     }
     let skipPhysical = false;
     if (requiredBlueprintId != null) {
@@ -421,7 +421,7 @@ export class DeployedStackDeletionService {
       // a volume to; the cleanup would guess the folder name and could remove a
       // differently started project's volume.
       if (intent.prune_volumes_requested === 1 && !stackDirAbsent) {
-        const cleanupCause = (reason: string | undefined, unreadableStack: string | undefined): string => {
+        const cleanupCause = (reason: string | undefined, unreadableStack: string | undefined, detail: string | undefined): string => {
           switch (reason) {
             case 'identity-unreadable': return 'its Compose identity could not be read';
             case 'ambiguous-project': return 'more than one stack claims its Compose project';
@@ -431,7 +431,7 @@ export class DeployedStackDeletionService {
                 ? `the stack folder "${unreadableStack}" cannot be read; fix or remove it and retry`
                 : 'another unreadable stack may claim its Compose project';
             case 'roster-unreadable': return 'the stack roster could not be read';
-            case 'container-outside-stack': return 'a running container of its Compose project was started from a folder that no longer exists';
+            case 'container-outside-stack': return detail ?? 'a running container of its Compose project was started from a folder that no longer exists';
             case 'volume-before-stack': return 'a volume of its Compose project was created before this stack folder and may belong to another stack';
             case 'volume-list-unreadable': return 'the volumes on this node could not be listed';
             case 'daemon-refused': return 'the daemon refused a volume removal';
@@ -441,11 +441,13 @@ export class DeployedStackDeletionService {
         let remaining: string[] = [];
         let reason: string | undefined;
         let unreadableStack: string | undefined;
+        let detail: string | undefined;
         try {
           const cleanup = await DockerController.getInstance(nodeId).pruneVolumesForDeletedStack(stackName);
           remaining = cleanup.remaining;
           reason = cleanup.reason;
           unreadableStack = cleanup.unreadableStack;
+          detail = cleanup.detail;
         } catch (pruneErr) {
           remaining = ['unknown'];
           reason = undefined;
@@ -462,7 +464,7 @@ export class DeployedStackDeletionService {
           return {
             ok: false,
             code: 'volume_cleanup_failed',
-            error: `The stack "${stackName}" has volumes that could not be removed because ${cleanupCause(reason, unreadableStack)}. Its files were kept so the volumes stay attributable; delete it again after fixing the cause.`,
+            error: `The stack "${stackName}" has volumes that could not be removed because ${cleanupCause(reason, unreadableStack, detail)}. Its files were kept so the volumes stay attributable; delete it again after fixing the cause.`,
             keptVolumes: remaining,
           };
         }
@@ -500,7 +502,7 @@ export class DeployedStackDeletionService {
   private async absentDirectoryRuntimeRefusal(
     nodeId: number,
     stackName: string,
-  ): Promise<string | null> {
+  ): Promise<{ code: 'compose_down_failed' | 'project_claim_conflict'; error: string } | null> {
     let bound: BoundContainer[];
     try {
       bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
@@ -510,12 +512,20 @@ export class DeployedStackDeletionService {
         sanitizeForLog(stackName),
         sanitizeForLog(getErrorMessage(lookupErr, 'unknown')),
       );
-      return `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`;
+      return {
+        code: 'compose_down_failed',
+        error: `The stack directory for "${stackName}" is gone, but Sencho could not check whether its containers are still running, so nothing was deleted.`,
+      };
     }
     if (bound.length === 0) return null;
     const names = bound.slice(0, 5).map((c) => c.Name).join(', ');
     const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
-    return `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.${decryptFolderCaution(bound, stackName)}`;
+    return {
+      // Containers found only through the decrypt folder are a claim on the
+      // project like the others this delete refuses for.
+      code: bound.every((c) => c.decrypt) ? 'project_claim_conflict' : 'compose_down_failed',
+      error: `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.${decryptFolderCaution(bound, stackName)}`,
+    };
   }
 
   /**
@@ -937,7 +947,7 @@ export class DeployedStackDeletionService {
           console.warn(
             '[DeployedStackDeletion] Startup kept prepared deletion for %s: %s',
             sanitizeForLog(stackName),
-            sanitizeForLog(runtimeRefusal),
+            sanitizeForLog(runtimeRefusal.error),
           );
           continue;
         }

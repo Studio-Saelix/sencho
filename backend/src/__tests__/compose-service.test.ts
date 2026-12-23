@@ -1398,8 +1398,8 @@ describe('ComposeService - same-named Compose project', () => {
   it.each([
     ['fails', { rendered: null, stderr: '', code: 1, timedOut: false, withheld: true }, 'diagnostics are withheld'],
     ['times out', { rendered: null, stderr: '', code: null, timedOut: true, withheld: true }, 'timed out'],
-    ['is not a model', { rendered: '[]', stderr: '', code: 0, timedOut: false }, null],
-    ['is not JSON', { rendered: 'name: x', stderr: '', code: 0, timedOut: false }, null],
+    ['is not a model', { rendered: '["decrypted-value-in-error"]', stderr: '', code: 0, timedOut: false }, 'not a Compose model'],
+    ['is not JSON', { rendered: 'decrypted-value-in-error', stderr: '', code: 0, timedOut: false }, 'not JSON'],
     ['throws', new Error('decrypted-value-in-error'), 'Could not render'],
   ])('refuses an overlay recovery up whose render %s, and runs it on a retry', async (_label, outcome, logged) => {
     const svc = ComposeService.getInstance(1);
@@ -1417,7 +1417,7 @@ describe('ComposeService - same-named Compose project', () => {
         .rejects.toMatchObject({ code: 'project_claim_conflict', message: expect.stringContaining('could not read') });
       expect(beforeUp).not.toHaveBeenCalled();
       expect(execute).not.toHaveBeenCalled();
-      if (logged) expect(JSON.stringify(warn.mock.calls)).toContain(logged);
+      expect(JSON.stringify(warn.mock.calls)).toContain(logged);
       expect(JSON.stringify(warn.mock.calls)).not.toContain('decrypted-value-in-error');
 
       render.mockResolvedValue({ rendered: JSON.stringify({ name: 'my-stack', services: {} }), stderr: '', code: 0, timedOut: false });

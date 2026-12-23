@@ -167,9 +167,17 @@ export class ComposeDownFailedError extends Error {
 /** A stack action refused because its Compose project is claimed by another stack. */
 export class ComposeProjectClaimError extends Error {
   readonly code = 'project_claim_conflict' as const;
+  /** An automatic restore of the previous version ran after this refusal. */
+  restoreRan = false;
   constructor(message: string) {
     super(message);
     this.name = 'ComposeProjectClaimError';
+  }
+
+  noteRestoreRan(): void {
+    this.restoreRan = true;
+    this.message = `${this.message.replace('Nothing was started or replaced; ', 'To continue, ')} `
+      + 'The refused step started nothing, but Sencho then restored the previous version, which may have recreated containers.';
   }
 }
 
@@ -941,9 +949,14 @@ export class ComposeService {
     try {
       parsed = JSON.parse(result.rendered);
     } catch {
+      // Fixed phrases only here and below: the output may hold decrypted values.
+      console.warn('[ComposeService] Could not read the Compose project of "%s": the render output is not JSON', sanitizeForLog(stackName));
       return null;
     }
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      console.warn('[ComposeService] Could not read the Compose project of "%s": the render output is not a Compose model', sanitizeForLog(stackName));
+      return null;
+    }
     return normalizeComposeProjectName(parseEffectiveModel(parsed, stackName).projectName) || null;
   }
 

@@ -646,10 +646,15 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
             res.status(409).json({ error: error.message, code: 'name_conflict' });
             return;
         }
-        // The project-claim guard refused before Compose started anything, so
-        // the hub is told why, as the stack deploy route answers it.
+        // The project-claim guard refused the apply, so the hub is told why, as
+        // the stack deploy route answers it. It changed nothing unless the
+        // automatic restore ran afterwards.
         if (error instanceof ComposeProjectClaimError) {
-            res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+            res.status(409).json({
+                error: error.message,
+                code: error.code,
+                ...(error.restoreRan ? {} : { failureClass: 'pre_mutation' }),
+            });
             return;
         }
         if (error instanceof BlueprintOwnershipProbeError) {
