@@ -1156,13 +1156,6 @@ export function useStackActions(options: UseStackActionsOptions) {
     // otherwise the node this tab captured. Captured once here so no request in
     // the chain can follow a node another tab made active mid-load.
     const opNodeId = options?.nodeId !== undefined ? options.nodeId : (activeNode?.id ?? null);
-    // Loading the stack that is already open is an explicit reload, so its log
-    // stream reopens too: the node does not look for recreated or added
-    // containers while another one is logging. A same-named stack on another
-    // node is a new visit and opens its own stream.
-    if (stackListState.selectedFile === filename && opNodeId === (activeNode?.id ?? null)) {
-      editorState.setLogReloadKey(key => key + 1);
-    }
     // Name the node this load is pinned to, not whichever node is active by
     // the time the failure renders. loadFileOnNode sets the active node and
     // calls straight into this closure, so `activeNode` can still be the

@@ -42,7 +42,6 @@ class MockWS {
   onerror: ((e?: unknown) => void) | null = null;
   send = vi.fn();
   close = vi.fn();
-  addEventListener = vi.fn();
   constructor(url: string) { this.url = url; MockWS.instances.push(this); }
   static reset() { MockWS.instances = []; }
 }
@@ -99,32 +98,6 @@ describe('TerminalComponent WebSocket URL', () => {
   it('falls back to the active node on the stack-logs stream when no nodeId prop is given', async () => {
     const url = await urlFor({ stackName: 'web' });
     expect(url).toContain('/api/stacks/web/logs?nodeId=9');
-  });
-});
-
-describe('TerminalComponent leaving a stack log stream', () => {
-  const LINE = '\x1b[36mweb\x1b[0m | 2026-01-01T10:00:00.000000000Z up\r\n';
-  const NOTICE = '\r\n\x1b[33m[Sencho] No containers found. Waiting for activity...\x1b[0m\r\n';
-
-  it.each([
-    ['at once on a first stream', false, [], true],
-    ['once the node has found the containers of a restarted stream', true, [], false],
-    ['at once when a restarted stream shows a line', true, [LINE], true],
-    ['once the node has found the containers after a notice', false, [LINE, NOTICE], false],
-  ])('closes it %s', async (_label, nodeLooking, messages, closedAtOnce) => {
-    const onContainerLine = vi.fn();
-    const { unmount } = render(<TerminalComponent stackName="web" nodeLooking={nodeLooking} onContainerLine={onContainerLine} />);
-    await waitFor(() => expect(MockWS.instances.length).toBeGreaterThan(0));
-    const [socket] = MockWS.instances;
-    messages.forEach((data) => socket.onmessage?.({ data }));
-    expect(onContainerLine).toHaveBeenCalledTimes(messages.filter((data) => data === LINE).length);
-
-    unmount();
-    expect(socket.close).toHaveBeenCalledTimes(closedAtOnce ? 1 : 0);
-    if (closedAtOnce) return;
-    const [, onMessage] = socket.addEventListener.mock.calls[0];
-    onMessage({ data: LINE });
-    expect(socket.close).toHaveBeenCalled();
   });
 });
 

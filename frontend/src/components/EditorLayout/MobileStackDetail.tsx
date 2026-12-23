@@ -288,7 +288,6 @@ export function MobileStackDetail(props: EditorViewProps) {
                             setLogsMode={setLogsMode}
                             showServiceChips={isMultiContainerLayout}
                             containerCount={props.containersLoadStatus === 'success' ? safeContainers.length : null}
-                            reloadKey={props.logReloadKey}
                         />
                     )}
                     {segment === 'compose' && (

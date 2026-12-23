@@ -170,7 +170,6 @@ export default function EditorLayout() {
     containersLoadError,
     activeTab, setActiveTab,
     logsMode, setLogsMode,
-    logReloadKey,
     gitSourceOpen, setGitSourceOpen,
     gitSourcePendingMap,
     isFileLoading,
@@ -1232,7 +1231,6 @@ export default function EditorLayout() {
       isEditing={isEditing}
       editingCompose={editingCompose}
       logsMode={logsMode}
-      logReloadKey={logReloadKey}
       loadingAction={loadingAction}
       stackMisconfigScanning={stackMisconfigScanning}
       can={can}

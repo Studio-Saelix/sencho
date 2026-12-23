@@ -4,7 +4,6 @@ import { Input } from './ui/input';
 import { Download, Search, ChevronUp, ChevronDown, X } from 'lucide-react';
 import { loadXtermModules, type Terminal, type FitAddon, type SearchAddon, type SerializeAddon } from '@/lib/xtermLoader';
 import { buildXtermTheme } from '@/lib/terminalTheme';
-import { closeOnceFound, hasContainerLine } from '@/lib/logStream';
 
 interface TerminalComponentProps {
   stackName?: string;
@@ -21,13 +20,9 @@ interface TerminalComponentProps {
    *  caller can stop waiting on a best-effort progress stream. */
   onError?: () => void;
   onMessage?: (text: string) => void;
-  /** True while the node may still be looking for containers; leaving then holds the close. */
-  nodeLooking?: boolean;
-  /** Called when the log stream delivers a line from a container. Must be stable. */
-  onContainerLine?: () => void;
 }
 
-export default function TerminalComponent({ stackName, nodeId, deploySessionId, onReady, onError, onMessage, nodeLooking = false, onContainerLine }: TerminalComponentProps) {
+export default function TerminalComponent({ stackName, nodeId, deploySessionId, onReady, onError, onMessage }: TerminalComponentProps) {
   const terminalRef = useRef<HTMLDivElement>(null);
   const terminalInstance = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -35,7 +30,6 @@ export default function TerminalComponent({ stackName, nodeId, deploySessionId, 
   const serializeAddonRef = useRef<SerializeAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const lookingRef = useRef(false);
 
   const [isSearchVisible, setIsSearchVisible] = useState(false);
   const [searchText, setSearchText] = useState('');
@@ -63,7 +57,6 @@ export default function TerminalComponent({ stackName, nodeId, deploySessionId, 
     }
 
     let mounted = true;
-    lookingRef.current = false;
 
     const initTerminal = async () => {
       if (!mounted || !terminalRef.current) return;
@@ -162,11 +155,6 @@ export default function TerminalComponent({ stackName, nodeId, deploySessionId, 
           if (mounted && terminalInstance.current) {
             const text = typeof event.data === 'string' ? event.data : event.data.toString();
             onMessage?.(text);
-            if (cleanStackName) {
-              // The node's own notices mean that it is looking for containers again.
-              lookingRef.current = !hasContainerLine(text);
-              if (!lookingRef.current) onContainerLine?.();
-            }
             terminalInstance.current.write(text.replace(/\r?\n/g, '\r\n'));
           }
         };
@@ -219,8 +207,7 @@ export default function TerminalComponent({ stackName, nodeId, deploySessionId, 
       resizeObserver.disconnect();
       if (wsRef.current) {
         try {
-          if (lookingRef.current) closeOnceFound(wsRef.current);
-          else wsRef.current.close();
+          wsRef.current.close();
         } catch {
           // Ignore close errors
         }
@@ -238,10 +225,7 @@ export default function TerminalComponent({ stackName, nodeId, deploySessionId, 
       searchAddonRef.current = null;
       serializeAddonRef.current = null;
     };
-  }, [stackName, nodeId, deploySessionId, onReady, onError, onMessage, onContainerLine]);
-
-  // After the stream effect, so it applies to the stream that one just opened.
-  useEffect(() => { if (nodeLooking) lookingRef.current = true; }, [nodeLooking, stackName]);
+  }, [stackName, nodeId, deploySessionId, onReady, onError, onMessage]);
 
   const handleDownload = () => {
     if (!serializeAddonRef.current) return;

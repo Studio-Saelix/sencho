@@ -55,8 +55,6 @@ export function useEditorViewState() {
 
   const [activeTab, setActiveTab] = useState<EditorTab>('compose');
   const [logsMode, setLogsMode] = useState<LogsMode>(readLogsMode);
-  // Counts reloads of the stack that is already open; each reopens its log stream.
-  const [logReloadKey, setLogReloadKey] = useState(0);
   useEffect(() => {
     try { localStorage.setItem(LOGS_MODE_STORAGE_KEY, logsMode); } catch { /* ignore */ }
   }, [logsMode]);
@@ -94,7 +92,6 @@ export function useEditorViewState() {
     serviceUpdateInProgress, setServiceUpdateInProgress,
     activeTab, setActiveTab,
     logsMode, setLogsMode,
-    logReloadKey, setLogReloadKey,
     gitSourceOpen, setGitSourceOpen,
     gitSourcePendingMap, setGitSourcePendingMap,
     isFileLoading, setIsFileLoading,
