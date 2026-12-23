@@ -10,15 +10,48 @@
  *
  * Derived on read, never stored: a database an earlier build already upgraded
  * reads the same as one upgraded now, and the state ends by itself when the
- * first deploy creates the target.
+ * first deploy is acknowledged.
  */
 import type { Blueprint, BlueprintDeployment, BlueprintDeploymentStatus } from '../DatabaseService';
 import type { DriftCause, RepairBlock } from '../BlueprintService';
 import { recordableApplication } from './blueprintProducers';
 import { GitOpsStore } from './store';
+import type { GitOpsTargetCurrentRow } from './types';
 
 /** The states a drift check reads. The others are in flight, failed, or an operator's to settle. */
 const CHECKED_STATUSES: ReadonlySet<BlueprintDeploymentStatus> = new Set(['active', 'drifted', 'repair_held']);
+
+/**
+ * Whether a check that began on `before` may still be recorded on `now`.
+ *
+ * A check waits on the node, and an Apply can deploy meanwhile. What the check
+ * found then describes a workload that is gone: written over a deploy that
+ * failed it would take the row out of the retry, and written over one that
+ * succeeded it would report a drift that is already repaired.
+ */
+export function isSameCheckedDeployment(
+  before: BlueprintDeployment | undefined,
+  now: BlueprintDeployment | undefined,
+): boolean {
+  return !!before && !!now
+    && CHECKED_STATUSES.has(now.status)
+    && now.last_deployed_at === before.last_deployed_at;
+}
+
+/**
+ * Whether this target rules out a kept deployment.
+ *
+ * A deploy creates the target when it starts, and only an acknowledgement
+ * records the intent and the generation, so a target whose one deploy failed
+ * confirms nothing. Either one settles it: a restore records a generation
+ * without an intent. So does a severed target, whose placement was ended on
+ * purpose.
+ */
+export function settlesKeptDeployment(target: GitOpsTargetCurrentRow): boolean {
+  return target.target_status !== 'active'
+    || target.intent_revision_id !== null
+    || target.desired_generation_id !== null;
+}
 
 /**
  * Nodes whose deployment of the current revision was kept by an upgrade.
@@ -34,12 +67,12 @@ export function keptDeploymentNodeIds(
   const store = GitOpsStore.getInstance();
   const app = store.getLiveBlueprintApplication(blueprint.id);
   if (!recordableApplication(app) || app.target_mode !== 'inline_blueprint') return new Set();
-  const withTarget = new Set(store.listTargets(app.id).map((target) => target.node_id));
+  const settled = new Set(store.listTargets(app.id).filter(settlesKeptDeployment).map((target) => target.node_id));
   return new Set(
     deployments
       .filter((dep) => CHECKED_STATUSES.has(dep.status)
         && dep.applied_revision === blueprint.revision
-        && !withTarget.has(dep.node_id))
+        && !settled.has(dep.node_id))
       .map((dep) => dep.node_id),
   );
 }

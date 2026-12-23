@@ -442,6 +442,126 @@ describe('Apply on a kept deployment', () => {
   });
 });
 
+describe('an Apply that overlaps a background check', () => {
+  /** Starts a tick whose container check hangs, and returns how to finish it. */
+  async function tickDuringCheck(blueprint: Blueprint) {
+    const { probe } = stubNode(blueprint, GONE);
+    let finish!: (health: typeof GONE | { kind: 'running' }) => void;
+    let started!: () => void;
+    const checking = new Promise<void>((resolve) => { started = resolve; });
+    probe.mockImplementationOnce(() => {
+      started();
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    const pass = tick(blueprint);
+    await checking;
+    return async (health: typeof GONE | { kind: 'running' }) => { finish(health); await pass; };
+  }
+
+  it.each<DriftMode>(['observe', 'suggest', 'enforce'])('keeps the retry of an Apply that failed meanwhile in %s', async (mode) => {
+    const node = seedNode();
+    const blueprint = seedKept(node, mode);
+    const alerts = spyAlerts();
+    const deploys = spyDeploys();
+    const finishCheck = await tickDuringCheck(blueprint);
+    vi.spyOn(nodeFacing(), 'deployLocal').mockRejectedValueOnce(new Error('policy blocked'));
+    await applyNow(blueprint);
+    expect(row(blueprint, node).status).toBe('failed');
+
+    await finishCheck(GONE);
+
+    expect(row(blueprint, node)).toMatchObject({ status: 'failed', last_error: 'policy blocked' });
+    expect(alerts.filter(([category]) => category.startsWith('blueprint_drift'))).toEqual([]);
+
+    const before = deploys.count();
+    await tick(blueprint);
+    expect(deploys.count() - before, 'the next pass retries it').toBe(1);
+    expect(row(blueprint, node).status).toBe('active');
+  });
+
+  it.each<DriftMode>(['observe', 'suggest', 'enforce'])('does not report what ran before an Apply that succeeded meanwhile in %s', async (mode) => {
+    const node = seedNode();
+    const blueprint = seedKept(node, mode);
+    const alerts = spyAlerts();
+    const deploys = spyDeploys();
+    const finishCheck = await tickDuringCheck(blueprint);
+    await applyNow(blueprint);
+
+    await finishCheck(GONE);
+
+    expect(row(blueprint, node)).toMatchObject({ status: 'active', drift_summary: null });
+    expect(alerts).toEqual([]);
+    expect(deploys.count()).toBe(1);
+  });
+});
+
+describe('which deployments count as kept', () => {
+  async function awaitingApply(blueprint: Blueprint): Promise<boolean[]> {
+    const res = await request(app).get(`/api/blueprints/${blueprint.id}`).set('Cookie', cookie);
+    return res.body.deployments.map((d: { awaitingApply: boolean }) => d.awaitingApply);
+  }
+
+  it('still counts one whose only Apply failed, once an eviction was called off', async () => {
+    const node = seedNode();
+    const other = seedNode();
+    const blueprint = seedKept(node, 'enforce', 'stateful');
+    const { probe } = stubNode(blueprint, GONE);
+    spyAlerts();
+    const deploys = spyDeploys();
+    vi.spyOn(nodeFacing(), 'deployLocal').mockRejectedValueOnce(new Error('policy blocked'));
+    await applyNow(blueprint);
+    expect(row(blueprint, node).status).toBe('failed');
+
+    const retarget = async (to: Node) => {
+      DatabaseService.getInstance().updateBlueprint(blueprint.id, { selector: { type: 'nodes', ids: [to.id] } });
+      await applyNow(blueprint);
+    };
+    await retarget(other);
+    expect(row(blueprint, node).status).toBe('evict_blocked');
+    await retarget(node);
+    expect(row(blueprint, node).status).toBe('active');
+
+    expect(await awaitingApply(blueprint)).toContain(true);
+    await tick(blueprint);
+    expect(row(blueprint, node).drift_summary).toContain('Apply now');
+
+    const before = deploys.count();
+    await applyNow(blueprint);
+    expect(deploys.count() - before).toBe(1);
+    probe.mockResolvedValue({ kind: 'running' });
+    expect(await awaitingApply(blueprint)).not.toContain(true);
+  });
+
+  it.each(['failed', 'pending', 'evict_blocked', 'name_conflict'] as const)('does not count one that reads %s', async (status) => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    DatabaseService.getInstance().upsertDeployment({ blueprint_id: blueprint.id, node_id: node.id, status });
+
+    expect(await awaitingApply(blueprint)).toEqual([false]);
+  });
+
+  it('does not count one that runs an older revision, which an update brings forward', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    DatabaseService.getInstance().upsertDeployment({
+      blueprint_id: blueprint.id, node_id: node.id, status: 'active', applied_revision: blueprint.revision - 1,
+    });
+
+    expect(await awaitingApply(blueprint)).toEqual([false]);
+  });
+
+  it('does not count one of a Git-managed Blueprint, where Apply is not the way out', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    const live = GitOpsStore.getInstance().getLiveBlueprintApplication(blueprint.id)!;
+    DatabaseService.getInstance().getDb().prepare(
+      "UPDATE gitops_applications SET target_mode = 'blueprint', configured_repo_url = 'https://example.invalid/x.git' WHERE id = ?",
+    ).run(live.id);
+
+    expect(await awaitingApply(blueprint)).toEqual([false]);
+  });
+});
+
 describe('the Apply message', () => {
   it.each([
     ['failed', { failed: 1, pending: 0 }],

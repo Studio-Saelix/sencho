@@ -74,6 +74,7 @@ import {
     KEPT_DEPLOYMENT_FOREIGN_STACK,
     KEPT_DEPLOYMENT_UNCOMPARED,
     keptDeploymentNodeIds,
+    settlesKeptDeployment,
     keptDeploymentRepairBlock,
 } from './gitops/keptDeployments';
 import { GitOpsStore } from './gitops/store';
@@ -1022,7 +1023,7 @@ export class BlueprintService {
      * merely fails to prove the repair authority is not one, because nothing
      * would have attempted a repair anyway.
      *
-     * A deployment an upgrade kept has no target row. Its marker and containers
+     * A deployment an upgrade kept has no acknowledged target. Its marker and containers
      * are checked like any other, but nothing acknowledged what it runs, so a
      * drift there always carries a block and a pass is never `matched`.
      *
@@ -1079,14 +1080,14 @@ export class BlueprintService {
             }
 
             const target = store.getTarget(app.id, node.id);
-            if (!target) {
+            if (!target || !settlesKeptDeployment(target)) {
                 const deployment = DatabaseService.getInstance().getDeployment(blueprint.id, node.id);
                 kept = !!deployment && keptDeploymentNodeIds(blueprint, [deployment]).has(node.id);
-                // With neither a target nor a deployment to check there is no
-                // runtime to speak about. That is missing evidence, not a
-                // decision to decline a repair.
-                if (!kept) return { kind: 'unverified', reason: 'no GitOps target for this node' };
             }
+            // With neither a target nor a deployment to check there is no
+            // runtime to speak about. That is missing evidence, not a decision
+            // to decline a repair.
+            if (!target && !kept) return { kind: 'unverified', reason: 'no GitOps target for this node' };
 
             // Resolved first so the rest of the check can carry the block, not
             // stop on it. A kept deployment is not announced as held while it is

@@ -30,6 +30,7 @@ import {
     decodeGitOpsRequiredTargetsJson,
 } from './gitops/json';
 import { GitOpsStore } from './gitops/store';
+import { isSameCheckedDeployment } from './gitops/keptDeployments';
 import { isGitManagedBlueprint } from './gitops/gitManaged';
 import { materializeAndFreezeGitManagedArtifactSet } from './gitops/gitManagedMaterialization';
 import { dispatchPreparedGitManagedGeneration } from './gitops/gitManagedHandoff';
@@ -650,7 +651,16 @@ export class BlueprintReconciler {
             }
             case 'check_observe':
             case 'check_enforce': {
+                const db = DatabaseService.getInstance();
+                const before = db.getDeployment(blueprint.id, node.id);
                 const driftResult = await svc.checkForDrift(blueprint, node);
+                const block = driftResult.kind === 'drifted' && blueprint.drift_mode === 'enforce'
+                    ? await this.effectiveRepairBlock(blueprint, node, driftResult.repairBlock)
+                    : undefined;
+                // After the last wait on the node and before the first write.
+                if (!isSameCheckedDeployment(before, db.getDeployment(blueprint.id, node.id))) {
+                    return { ...base, status: 'skipped', error: 'Check not completed: the deployment changed while it was being checked' };
+                }
                 if (driftResult.kind === 'matched') {
                     this.clearSettledDriftState(blueprint.id, node.id);
                     return { ...base, status: 'ok' };
@@ -685,12 +695,9 @@ export class BlueprintReconciler {
                 // would flip the row between the two states every tick, so
                 // neither write would ever be suppressed and every tick would
                 // append history and fire an alert.
-                if (blueprint.drift_mode === 'enforce') {
-                    const block = await this.effectiveRepairBlock(blueprint, node, driftResult.repairBlock);
-                    if (block) {
-                        this.recordRepairHold(blueprint, node, block);
-                        return checked;
-                    }
+                if (block) {
+                    this.recordRepairHold(blueprint, node, block);
+                    return checked;
                 }
                 const reason = driftResult.reason;
                 // The drift episode began when the row first read a drift state,
