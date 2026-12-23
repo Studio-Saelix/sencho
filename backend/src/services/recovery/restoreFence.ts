@@ -490,6 +490,9 @@ interface InspectableContainer {
 
 type FenceDocker = Pick<Docker, 'getContainer'>;
 
+/** A release also lists the volumes, to compare a container with a directory another restore overwrites. */
+type ReleaseDocker = FenceDocker & Pick<Docker, 'listVolumes'>;
+
 /** Docker answers 304 for an operation that is already in the asked state. */
 function isNotModified(err: unknown): boolean {
   return (err as { statusCode?: number }).statusCode === 304;
@@ -539,17 +542,19 @@ export async function applyRestoreFence(
 }
 
 /** Whether a container's mounts reach what a restore overwrites. What cannot be told counts as reaching it. */
-async function mountsReachRestore(mounts: ContainerMounts, restore: HoldingRestore): Promise<boolean> {
+async function mountsReachRestore(docker: ReleaseDocker, mounts: ContainerMounts, restore: HoldingRestore): Promise<boolean> {
   if (restore.targetVolume === null) return true;
   if (!isFsTargetKey(restore.targetVolume)) {
     return mounts.some((mount) => mount.Type === 'volume' && mount.Name === restore.targetVolume);
   }
-  if (!mounts.some((mount) => mount.Type === 'bind')) return false;
+  const { matchContainerToRoot, readOwnMounts, readsHostPath, readVolumeBindSources } = await import('./fsRoots');
+  const volumeBinds = mounts.some((mount) => mount.Type === 'volume') ? await readVolumeBindSources(docker) : new Map<string, null>();
+  if (!mounts.some((mount) => readsHostPath(mount, volumeBinds))) return false;
   if (!restore.targetPaths) return true;
-  const { matchContainerToRoot, readOwnMounts } = await import('./fsRoots');
   const ownMounts = await readOwnMounts().catch(() => 'unreadable' as const);
   if (ownMounts === 'unreadable') return true;
-  const match = await matchContainerToRoot({ Mounts: mounts }, restore.targetPaths, ownMounts);
+  // `unproven` also covers a container that reaches the directory through a named volume.
+  const match = await matchContainerToRoot({ Mounts: mounts }, restore.targetPaths, ownMounts, volumeBinds);
   return match.depends || match.unproven;
 }
 
@@ -560,6 +565,7 @@ async function mountsReachRestore(mounts: ContainerMounts, restore: HoldingResto
  * the container mounts.
  */
 async function findHolder(
+  docker: ReleaseDocker,
   intentId: string,
   container: InspectableContainer,
   containerId: string,
@@ -573,7 +579,7 @@ async function findHolder(
   if (unrecorded.length === 0) return { holderId: null, clear };
   const mounts = (await container.inspect()).Mounts ?? [];
   for (const other of unrecorded) {
-    if (await mountsReachRestore(mounts, other)) return { holderId: other.id, clear };
+    if (await mountsReachRestore(docker, mounts, other)) return { holderId: other.id, clear };
     clear.add(other.id);
   }
   return { holderId: null, clear };
@@ -590,7 +596,7 @@ async function findHolder(
  * member is then left as it is, and the caller, which reads it again, repeats this.
  */
 async function releaseMember(
-  docker: FenceDocker,
+  docker: ReleaseDocker,
   intentId: string,
   containerId: string,
   restart: boolean,
@@ -601,7 +607,7 @@ async function releaseMember(
   // Another release took this claim over while this one waited for its turn.
   if (!recorded || recorded.releasedAt !== null) return;
   const container = docker.getContainer(containerId) as unknown as InspectableContainer;
-  const { holderId, clear } = await findHolder(intentId, container, containerId);
+  const { holderId, clear } = await findHolder(docker, intentId, container, containerId);
   if (holderId !== null) {
     if (store.handOver(recorded, holderId, restart, now)) {
       console.warn(
@@ -668,7 +674,7 @@ async function inTurnFor(containerId: string, release: () => Promise<void>): Pro
  */
 export async function releaseRestoreFence(
   intentId: string,
-  docker: FenceDocker,
+  docker: ReleaseDocker,
   options: { restart: boolean },
   now = Date.now(),
 ): Promise<void> {

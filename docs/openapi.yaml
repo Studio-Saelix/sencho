@@ -9226,9 +9226,10 @@ paths:
         nothing. When the journal proves the swap committed, it removes the hidden directory
         that holds the originals and settles the restore `committed`; if that removal fails,
         the fence is still released but the restore stays open with `cleanup_failed`. In every
-        other case it leaves the restore `completion_unknown`. One that did not finish releasing the
-        containers can be sent again; `retry` no longer rolls the data back once it has begun.
-        A container that another unsettled restore also stopped is not started by either action, and
+        other case it leaves the restore `completion_unknown`. While the restore is
+        still open, a `release_fence` that did not finish releasing the containers can be sent again;
+        `retry` no longer rolls the data back once it has begun.
+        A container that another unsettled restore still holds is not started by either action, and
         keeps the restart policy `no`: it is left to that restore, and this one settles without it.
         The last restore to let it go restores its policy, and starts it if it was running. When one
         of them was accepted with `release_fence` it can stay stopped, because that starts nothing.

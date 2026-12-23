@@ -232,7 +232,7 @@ describe('what the fence closes', () => {
     store.recordMembers(intentId, [member()]);
     store.setFenceState(intentId, 'held');
     expect(locks.StackOpLockService.getInstance().tryAcquire(1, 'stack-dir', 'start', 'alice').acquired).toBe(false);
-    intents.RestoreIntentStore.getInstance().setFenceState(intentId, 'released');
+    fence.RestoreFenceStore.getInstance().setFenceState(intentId, 'released');
     intents.RestoreIntentStore.getInstance().advance(intentId, 'rolled_back');
     expect(locks.StackOpLockService.getInstance().tryAcquire(1, 'stack-dir', 'start', 'alice').acquired).toBe(true);
   });

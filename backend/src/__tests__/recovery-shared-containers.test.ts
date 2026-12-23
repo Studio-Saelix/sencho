@@ -10,6 +10,7 @@ import { randomUUID } from 'crypto';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import { container, delayContainerCall, fakeDocker, gate, scriptedHelper, type FakeContainer } from './__helpers__/overwriteFixture';
 import type { RestoreIntentPhase } from '../services/recovery/types';
+import type { FsTargetPaths } from '../services/recovery/fsTargets';
 
 let recoveryDbModule: typeof import('../services/recovery/recoveryDb');
 let repositories: typeof import('../services/recovery/repositories');
@@ -17,6 +18,7 @@ let points: typeof import('../services/recovery/recoveryPoints');
 let intents: typeof import('../services/recovery/restoreIntents');
 let fence: typeof import('../services/recovery/restoreFence');
 let overwrite: typeof import('../services/recovery/overwriteRestore');
+let SelfIdentityService: typeof import('../services/SelfIdentityService').default;
 let tmpDir: string;
 
 beforeAll(async () => {
@@ -27,6 +29,7 @@ beforeAll(async () => {
   intents = await import('../services/recovery/restoreIntents');
   fence = await import('../services/recovery/restoreFence');
   overwrite = await import('../services/recovery/overwriteRestore');
+  SelfIdentityService = (await import('../services/SelfIdentityService')).default;
 });
 
 afterAll(() => cleanupTestDb(tmpDir));
@@ -58,8 +61,11 @@ type Daemon = ReturnType<typeof daemon>;
 
 let admitted = 0;
 
-/** An overwrite of `volume` as the next start finds it in `phase`, with its fence over `holds` as Docker showed them then. */
-async function heldRestore(fake: Daemon, volume: string, holds: string[], phase: RestoreIntentPhase): Promise<string> {
+/**
+ * An overwrite of `volume` as the next start finds it in `phase`, with its fence over `holds` as Docker showed them then.
+ * With `targetPaths` it overwrites that host directory, and `volume` is its `fs:` key.
+ */
+async function heldRestore(fake: Daemon, volume: string, holds: string[], phase: RestoreIntentPhase, targetPaths?: FsTargetPaths): Promise<string> {
   const db = recoveryDbModule.recoveryDb();
   db.exec(`
     INSERT OR IGNORE INTO recovery_storage_identities
@@ -80,7 +86,7 @@ async function heldRestore(fake: Daemon, volume: string, holds: string[], phase:
     .run(pointId, operationId);
   admitted += 1;
   const intent = intents.RestoreIntentStore.getInstance().recordOverwrite({
-    operationId, pointId, targetVolume: volume, actor: 'admin', processEpoch: 'old',
+    operationId, pointId, targetVolume: volume, targetPaths, actor: 'admin', processEpoch: 'old',
     stagingVolume: `staging-${admitted}`, expectedGenerationToken: 'token-1',
   }, admitted);
   const store = fence.RestoreFenceStore.getInstance();
@@ -338,6 +344,58 @@ describe('a fence that goes up while another restore releases', () => {
     expect(fence.RestoreFenceStore.getInstance().listMembers(b)).toMatchObject([{ restartPolicy: ALWAYS, wasRunning: true, releasedAt: null }]);
   });
 
+  it('leaves it to a restore with no record of it whose fence goes up while its mounts are looked at', async () => {
+    const fake = daemon({ c1: ['volume-a', 'volume-b'], c2: ['volume-c'], c3: ['volume-b'] });
+    const a = await heldRestore(fake, 'volume-a', ['c1'], 'completion_unknown');
+    await heldRestore(fake, 'volume-c', ['c2'], 'swapping');
+    const b = await admittedRestore(fake, 'volume-b', ['c3']);
+    const hold = gate();
+    const entered = gate();
+    delayContainerCall(fake, 'inspect', 'c1', hold.promise, entered.open);
+    const release = fence.releaseRestoreFence(a, fake.docker, { restart: true });
+    await entered.promise;
+    fence.RestoreFenceStore.getInstance().setFenceState(b, 'held');
+    hold.open();
+    await release;
+    expect(fake.calls).not.toContain('start:c1');
+    expect(seen(fake, 'c1')).toEqual(STOPPED);
+    expect(fence.RestoreFenceStore.getInstance().getMember(b, 'c1')).toMatchObject({ restartPolicy: ALWAYS, wasRunning: true, releasedAt: null });
+  });
+
+  it.each(['has settled', 'has let it go'])('gives it back itself when the other restore %s while its mounts are looked at', async (how) => {
+    const fake = daemon({ c1: ['volume-a', 'volume-b'], c2: ['volume-b'] });
+    const looked = asSeen(fake.containers.get('c1')!);
+    const a = await heldRestore(fake, 'volume-a', ['c1'], 'completion_unknown');
+    const b = await heldRestore(fake, 'volume-b', ['c2'], 'completion_unknown');
+    const store = fence.RestoreFenceStore.getInstance();
+    const hold = gate();
+    const entered = gate();
+    delayContainerCall(fake, 'inspect', 'c1', hold.promise, entered.open);
+    const release = fence.releaseRestoreFence(a, fake.docker, { restart: true });
+    await entered.promise;
+    if (how === 'has settled') {
+      store.setFenceState(b, 'released');
+    } else {
+      store.recordMembers(b, [looked]);
+      store.markMemberReleased(b, 'c1', 7);
+    }
+    hold.open();
+    await release;
+    expect(seen(fake, 'c1')).toEqual(RUNNING);
+    expect(store.getMember(b, 'c1')?.releasedAt).toBe(how === 'has settled' ? undefined : 7);
+  });
+
+  it.each([true, false])('tells a restore that has only recorded it what it was before (restart: %s)', async (restart) => {
+    const fake = daemon({ c1: ['volume-a', 'volume-b'] });
+    const a = await heldRestore(fake, 'volume-a', ['c1'], 'completion_unknown');
+    const b = await admittedRestore(fake, 'volume-b', ['c1']);
+    const store = fence.RestoreFenceStore.getInstance();
+    expect(store.getMember(b, 'c1')).toMatchObject({ restartPolicy: PINNED, wasRunning: false });
+    await fence.releaseRestoreFence(a, fake.docker, { restart });
+    // After an accept a person starts it, so the other restore does not.
+    expect(store.getMember(b, 'c1')).toMatchObject({ restartPolicy: ALWAYS, wasRunning: restart, releasedAt: null });
+  });
+
   it('releases it once when two restores let go of it at the same time', async () => {
     const fake = daemon({ c1: ['volume-a', 'volume-b'] });
     const a = await heldRestore(fake, 'volume-a', ['c1'], 'rolled_back');
@@ -429,5 +487,62 @@ describe('a fence that goes up while another restore releases', () => {
     expect(seen(fake, 'c2').state).toBe('exited');
     expect(fake.calls).not.toContain('update:c2');
     expect(fence.RestoreFenceStore.getInstance().liveFencedVolumeNames()).toEqual([]);
+  });
+});
+
+describe('a container a directory restore has no record of', () => {
+  const DIRECTORY = '/srv/app/data';
+  const paths: FsTargetPaths = { senchoPath: DIRECTORY, hostPath: DIRECTORY, aliases: [] };
+  const bind = (Source: string, RW = true) => ({ Type: 'bind', Source, RW });
+  const volume = (Name: string) => ({ Type: 'volume', Name });
+
+  /** Settle a volume restore that stopped c1 beside a directory restore, and say how c1 is left. */
+  async function settleBeside(mount: { Type: string }, setUp: (fake: Daemon) => void = () => undefined) {
+    const fake = daemon({ c1: ['volume-a'], c2: [] });
+    fake.containers.get('c1')!.Mounts.push(mount as never);
+    const devices: Record<string, string> = { 'on-directory': DIRECTORY, 'on-parent': '/srv/app', elsewhere: '/srv/other' };
+    const listed = [{ Name: 'volume-a' }, { Name: 'plain' }, ...Object.entries(devices).map(([Name, device]) => ({
+      Name, Options: { type: 'none', o: 'bind', device },
+    }))].map((entry) => ({ Driver: 'local', Options: null, ...entry }));
+    vi.spyOn(fake.docker, 'listVolumes').mockResolvedValue({ Volumes: listed, Warnings: [] } as never);
+    vi.spyOn(SelfIdentityService.getInstance(), 'getBindMounts').mockResolvedValue(null);
+    const a = await heldRestore(fake, 'volume-a', ['c1'], 'completion_unknown');
+    const b = await heldRestore(fake, 'fs:directory-key', ['c2'], 'completion_unknown', paths);
+    setUp(fake);
+    await fence.releaseRestoreFence(a, fake.docker, { restart: true });
+    return { fake, b, left: seen(fake, 'c1') };
+  }
+
+  it.each([
+    ['binds the directory', bind(DIRECTORY), STOPPED],
+    ['binds a path inside it', bind(`${DIRECTORY}/db`, false), STOPPED],
+    ['binds a parent it can write', bind('/srv/app'), STOPPED],
+    ['binds a parent read-only', bind('/srv/app', false), RUNNING],
+    ['binds another directory', bind('/srv/other'), RUNNING],
+    ['reaches the directory through a named volume', volume('on-directory'), STOPPED],
+    ['reaches a parent through a named volume', volume('on-parent'), STOPPED],
+    ['mounts a volume Docker does not list', volume('unlisted'), STOPPED],
+    ['mounts a named volume on another directory', volume('elsewhere'), RUNNING],
+    ['mounts a plain volume', volume('plain'), RUNNING],
+  ])('goes by the mounts of one that %s', async (_label, mount, expected) => {
+    const { fake, b, left } = await settleBeside(mount);
+    expect(left).toEqual(expected);
+    // The directory restore gives back what was left to it.
+    await fence.releaseRestoreFence(b, fake.docker, { restart: true });
+    expect(seen(fake, 'c1')).toEqual(RUNNING);
+  });
+
+  it.each([
+    ['the volumes of the node', volume('plain'), (fake: Daemon) => {
+      vi.spyOn(fake.docker, 'listVolumes').mockRejectedValue(new Error('daemon gone'));
+    }],
+    ['its own mounts', bind('/srv/other'), () => {
+      vi.spyOn(SelfIdentityService.getInstance(), 'getBindMounts').mockRejectedValue(new Error('inspect failed'));
+    }],
+    ['the paths of the restore', bind('/srv/other'), () => {
+      recoveryDbModule.recoveryDb().prepare('UPDATE recovery_restore_intents SET target_paths_json = NULL').run();
+    }],
+  ])('leaves it stopped when Sencho cannot read %s', async (_label, mount, setUp) => {
+    expect((await settleBeside(mount, setUp)).left).toEqual(STOPPED);
   });
 });

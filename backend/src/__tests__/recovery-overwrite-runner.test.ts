@@ -2017,6 +2017,49 @@ describe('the fence window between the first recheck and the stop', () => {
     expect(fence.RestoreFenceStore.getInstance().liveIntentForVolume(VOLUME)).toBeNull();
   });
 
+  it.each([
+    ['a start does not answer in time', 'fence_unavailable'],
+    ['the containers cannot be listed', 'internal'],
+    ['a new container appears', 'dependents_changed'],
+  ])('gives back a container another restore left to it, and touches no other, when %s', async (how, errorClass) => {
+    const shared = container({ Id: 'c1', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const own = container({ Id: 'c2', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [shared, own, container({ Id: 'x', State: 'exited' })] });
+    const store = fence.RestoreFenceStore.getInstance();
+    // An unsettled restore of a directory stopped c1 first, so this one finds it stopped at admission.
+    const earlier = seed({ createdAt: '', members: [shared], directory: { path: '/srv/other', generationToken: 'token' } });
+    await fence.applyRestoreFence(earlier.intentId, fake.docker, store.listMembers(earlier.intentId));
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [shared, own] });
+    const { hold, start } = await holdAStartInFlight(fake);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const unanswered = how === 'a start does not answer in time';
+    if (unanswered) fence.setStartDrainTimeoutForTests(1_000);
+    try {
+      const finished = run({ fake, helper: successHelper(), engine: scriptedEngine(), seeded });
+      await untilFenceHeld(seeded.intentId);
+      await fence.releaseRestoreFence(earlier.intentId, fake.docker, { restart: true });
+      expect(fake.containers.get('c1')?.State).toBe('exited');
+      // The operator stops c2 in the same window.
+      fake.containers.get('c2')!.State = 'exited';
+      if (how === 'the containers cannot be listed') failNextContainerList(fake);
+      if (how === 'a new container appears') {
+        fake.containers.set('c3', container({ Id: 'c3', Mounts: [{ Type: 'volume', Name: VOLUME }] }));
+      }
+      if (!unanswered) hold.open();
+      const { outcomes } = await finished;
+      expect(outcomes).toEqual([{ state: 'failed', errorClass }]);
+    } finally {
+      fence.setStartDrainTimeoutForTests(120_000);
+      hold.open();
+      await start;
+    }
+    expect(fake.containers.get('c1')).toMatchObject({ State: 'running', HostConfig: { RestartPolicy: { Name: 'always' } } });
+    expect(fake.containers.get('c2')?.State).toBe('exited');
+    expect(fake.calls.filter((call) => call.endsWith(':c2'))).toEqual([]);
+    expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)).toMatchObject({ phase: 'rolled_back', fenceState: 'released' });
+    expect(store.liveFencedVolumeNames()).toEqual([]);
+  });
+
   it('refuses the fence, before stopping anything, when a start does not answer in time', async () => {
     const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
     const other = container({ Id: 'x', State: 'exited' });

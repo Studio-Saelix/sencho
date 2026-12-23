@@ -1448,10 +1448,11 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
   const unfinished = await waitForWorkBeforeFence(
     isFsTargetKey(state.intent.targetVolume) ? state.intent.targetPaths : null,
   );
-  // Nothing has been stopped or re-pinned yet, so an abort from here puts the
-  // fence back to `none`: a release would otherwise restore the admission-time
-  // policies and start members an operator stopped since, or fail on a member
-  // that no longer exists and leave the volume fenced for good.
+  // This restore has stopped and re-pinned nothing yet, so an abort from here
+  // gives the fence up instead of releasing it: a release would restore the
+  // admission-time policies and start members an operator stopped since. The fence
+  // goes back to `none`, unless another restore handed a container over meanwhile:
+  // it is then kept for that container alone, and the rollback gives it back.
   if (unfinished !== null) {
     console.warn(
       '[Recovery] A %s is still unanswered; refusing the fence on %s.',
