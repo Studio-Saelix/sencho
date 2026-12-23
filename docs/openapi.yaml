@@ -5781,7 +5781,12 @@ paths:
       operationId: updateNode
       tags: [Nodes]
       summary: Update node
-      description: Updates node configuration. Node type is immutable after creation. Requires `node:manage` permission.
+      description: |
+        Updates node configuration. Node type is immutable after creation. Requires `node:manage` permission.
+
+        A saved API token is only used with the address it was entered for. Send `api_token` together with a new
+        `api_url`; without it the request answers `400` with code `NODE_TOKEN_REQUIRED` and changes nothing. The same
+        address written differently (letter case, a written-out default port, a trailing slash) needs no token.
       parameters:
         - $ref: "#/components/parameters/idPath"
       requestBody:
@@ -5799,8 +5804,10 @@ paths:
                   type: boolean
                 api_url:
                   type: string
+                  description: The node's address. A new address needs `api_token` in the same request.
                 api_token:
                   type: string
+                  description: Omit or leave empty to keep the saved token.
       responses:
         "200":
           description: Node updated.
@@ -5815,11 +5822,19 @@ paths:
                   warning:
                     type: string
         "400":
-          description: Validation error.
+          description: Validation error, or a new `api_url` without its `api_token`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                    enum: [NODE_TOKEN_REQUIRED]
+                    description: Present when a new `api_url` was sent without `api_token`.
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":

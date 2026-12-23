@@ -41,6 +41,7 @@ import { isArchiveStorableName } from '../services/cloudBackupArchive';
 import { getExistingSealingKey } from '../helpers/registryEnvelopeSeal';
 import { SealedSecretDeliveryService, type SealingKeyReport } from '../services/sealedSecrets/SealedSecretDeliveryService';
 import { isSealedSecretError } from '../services/sealedSecrets/errors';
+import { normalizeNodeAddress, NODE_TOKEN_REQUIRED_CODE, NODE_TOKEN_REQUIRED_MESSAGE } from '../helpers/nodeAddress';
 import { nodeCredentialProblem, isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
 
 const NODE_SCOPE_MESSAGE = 'API tokens cannot manage nodes.';
@@ -999,6 +1000,9 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
     }
 
     if (updates.api_url !== undefined && updates.api_url !== '') {
+      if (typeof updates.api_url !== 'string') {
+        return res.status(400).json({ error: 'API URL must be text' });
+      }
       const urlCheck = isValidRemoteUrl(updates.api_url);
       if (!urlCheck.valid) {
         return res.status(400).json({ error: urlCheck.reason });
@@ -1013,6 +1017,20 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
           return res.status(400).json({ error: message });
         }
         throw error;
+      }
+
+      // A saved token belongs to the address it was entered for, so a new
+      // address is saved only together with its own token. Read the node again
+      // here: it can change during the lookup above, and nothing may be awaited
+      // between this check and the save.
+      const savedUrl = DatabaseService.getInstance().getNode(id)?.api_url ?? '';
+      if (updates.api_url !== savedUrl) {
+        const plainUrl = normalizeNodeAddress(updates.api_url);
+        if (plainUrl !== null && plainUrl === normalizeNodeAddress(savedUrl)) {
+          updates.api_url = plainUrl;
+        } else if (updates.api_token === undefined) {
+          return res.status(400).json({ error: NODE_TOKEN_REQUIRED_MESSAGE, code: NODE_TOKEN_REQUIRED_CODE });
+        }
       }
     }
 
