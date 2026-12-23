@@ -4227,6 +4227,9 @@ function sendFsError(
   if (isSenchoVolumeProtectedError(err)) {
     return res.status(403).json({ error: err.message, code: err.code });
   }
+  if (isDataRestoreFenceError(err)) {
+    return res.status(409).json({ error: err.message, code: DATA_RESTORE_FENCE_CODE });
+  }
   // Helper-backed (named-volume) ops throw an ExecError carrying an HTTP status;
   // honour it (403 permission-denied, 409 conflict, 413 too-large, 504 timeout).
   // A 4xx message is a self-explanatory client error and is forwarded as-is; a

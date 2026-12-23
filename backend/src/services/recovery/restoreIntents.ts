@@ -105,6 +105,8 @@ export interface RestoreIntentRecord {
   expectedGenerationToken: string | null;
   /** Stacks whose models declare the target volume, with or without containers. */
   dependentStacks: string[];
+  /** The members of `dependentStacks` that are only closed to a deploy and decide no access. */
+  lockOnlyStacks: string[];
   /** Where a host directory target lives, for an overwrite of one; null for a volume. */
   targetPaths: FsTargetPaths | null;
   /** The root point taken with the workloads stopped, before any live entry moves. */
@@ -159,6 +161,7 @@ function toRecord(row: IntentRow): RestoreIntentRecord {
     stagingVolume: row.staging_volume,
     expectedGenerationToken: row.expected_generation_token,
     dependentStacks: parseStackList(row.dependent_stacks_json),
+    lockOnlyStacks: parseLockOnlyStacks(row.target_paths_json),
     targetPaths: parseFsTargetPaths(row.target_paths_json),
     preRestorePointId: row.pre_restore_point_id,
     fenceState: row.fence_state,
@@ -196,11 +199,29 @@ export interface RestoreIntentInput {
 function parseStackList(raw: string | null): string[] {
   if (!raw) return [];
   try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+    return stringsOf(JSON.parse(raw));
   } catch {
     return [];
   }
+}
+
+/**
+ * The stacks closed only because Sencho cannot compare their volume with the
+ * directory. They stay in `dependent_stacks_json`, which the deploy lock reads,
+ * and are named again beside the directory's paths, the only target that has any.
+ */
+function parseLockOnlyStacks(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && 'lockOnlyStacks' in parsed ? stringsOf(parsed.lockOnlyStacks) : [];
+  } catch {
+    return [];
+  }
+}
+
+function stringsOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
 export interface OverwriteIntentInput extends RestoreIntentInput {
@@ -215,6 +236,8 @@ export interface OverwriteIntentInput extends RestoreIntentInput {
   expectedGenerationToken: string;
   /** Every stack whose model declares the target volume. */
   dependentStacks?: string[];
+  /** The members of `dependentStacks` that are only closed to a deploy; only a host directory has any. */
+  lockOnlyStacks?: string[];
   /** A host directory target's paths; required when `targetVolume` is an `fs:` key. */
   targetPaths?: FsTargetPaths;
 }
@@ -259,6 +282,7 @@ export class RestoreIntentStore {
       stagingVolume: input.stagingVolume,
       expectedGenerationToken: input.expectedGenerationToken,
       dependentStacks: input.dependentStacks,
+      lockOnlyStacks: input.lockOnlyStacks,
       targetPaths: input.targetPaths,
     }, now);
   }
@@ -266,7 +290,7 @@ export class RestoreIntentStore {
   private insert(
     targetMode: RestoreIntentTargetMode,
     input: RestoreIntentInput,
-    extra: { stagingVolume?: string; expectedGenerationToken?: string; dependentStacks?: string[]; targetPaths?: FsTargetPaths },
+    extra: Partial<Pick<OverwriteIntentInput, 'stagingVolume' | 'expectedGenerationToken' | 'dependentStacks' | 'lockOnlyStacks' | 'targetPaths'>>,
     now: number,
   ): RestoreIntentRecord {
     if (!input.targetVolume) throw new RecoveryError('invalid_request');
@@ -302,6 +326,7 @@ export class RestoreIntentStore {
             senchoPath: extra.targetPaths.senchoPath,
             hostPath: extra.targetPaths.hostPath,
             aliases: [...extra.targetPaths.aliases].sort(),
+            ...(extra.lockOnlyStacks && extra.lockOnlyStacks.length > 0 ? { lockOnlyStacks: extra.lockOnlyStacks } : {}),
           })
           : null,
         input.actor,

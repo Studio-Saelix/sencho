@@ -85,6 +85,15 @@ export interface FsRootDeclaration {
   readonly: boolean;
 }
 
+/** One service's use of a named volume, with the host path the volume is declared to mount. */
+export interface DeclaredVolumeMount {
+  /** Resolved Docker volume name. */
+  name: string;
+  /** The declared `o=bind` device, or null when the declaration names none (an external volume, for one). */
+  bindDevice: string | null;
+  readOnly: boolean;
+}
+
 /** One stack's recovery roots, with how its model was read. */
 export interface FsRootListing {
   /**
@@ -95,6 +104,8 @@ export interface FsRootListing {
    */
   outcome: 'rendered' | 'absent' | 'unrenderable';
   roots: FsRootDeclaration[];
+  /** The named volumes the services mount. Empty unless the model was rendered. */
+  volumeMounts: DeclaredVolumeMount[];
 }
 
 export interface StackFileRoot {
@@ -582,7 +593,7 @@ export class StackFileRootsService {
     if (!isValidStackName(stackName)) {
       throw Object.assign(new Error('Invalid stack name'), { code: 'INVALID_STACK_NAME' });
     }
-    return { outcome: 'unrenderable', roots: [await this.sourceDeclaration(stackName)] };
+    return { outcome: 'unrenderable', roots: [await this.sourceDeclaration(stackName)], volumeMounts: [] };
   }
 
   private async sourceDeclaration(stackName: string): Promise<FsRootDeclaration> {
@@ -605,7 +616,8 @@ export class StackFileRootsService {
   /**
    * The directories a stack's recovery points may cover: the stack source and
    * every bind group, each with the explorer's own verdicts. Never a client
-   * path: the caller matches a server-minted `rootId` against this list.
+   * path: the caller matches a server-minted `rootId` against this list. The
+   * named volumes the services mount come with them, for the dependency check.
    *
    * `fresh` bypasses the cache, for a caller about to change data.
    */
@@ -622,9 +634,9 @@ export class StackFileRootsService {
     const stackDir = path.join(baseDir, stackName);
     const source = await this.sourceDeclaration(stackName);
     const model = await renderStackModel(this.nodeId, stackName);
-    if (model === 'unrenderable') return { outcome: 'unrenderable', roots: [source] };
+    if (model === 'unrenderable') return { outcome: 'unrenderable', roots: [source], volumeMounts: [] };
     if (model === null) {
-      const listing: FsRootListing = { outcome: 'absent', roots: [source] };
+      const listing: FsRootListing = { outcome: 'absent', roots: [source], volumeMounts: [] };
       fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
       return listing;
     }
@@ -654,7 +666,13 @@ export class StackFileRootsService {
       });
     }
     source.declaredSources.sort();
-    const listing: FsRootListing = { outcome: 'rendered', roots };
+    const volumeMounts: DeclaredVolumeMount[] = [];
+    for (const mount of model.services.flatMap((service) => service.storageMounts ?? [])) {
+      if (mount.type !== 'named' || !mount.source) continue;
+      const volume = model.volumes[mount.source];
+      volumeMounts.push({ name: volume?.name ?? mount.source, bindDevice: volume?.bindDevice ?? null, readOnly: mount.readOnly });
+    }
+    const listing: FsRootListing = { outcome: 'rendered', roots, volumeMounts };
     fsRootsCache.set(key, { listing, expiresAt: Date.now() + ROOTS_CACHE_TTL_MS });
     return listing;
   }
