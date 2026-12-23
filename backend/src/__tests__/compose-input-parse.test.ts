@@ -1334,6 +1334,74 @@ describe('parseDeclaredInputs value shapes', () => {
         }
     });
 
+    it('finishes on an include list that holds itself', () => {
+        expect(errorsOf(`include: &a [*a]\n${WEB}`)).toHaveLength(1);
+    });
+
+    const OUTSIDE = 'include env_file in compose.yaml is outside the project; use a file inside it';
+    it.each([
+        ['an absolute path', '/srv/shared.env', OUTSIDE],
+        ['the null device', '/dev/null', OUTSIDE],
+        ['a home path', '"~/shared.env"', OUTSIDE],
+        ['a path above the project', '../shared.env', OUTSIDE],
+        ['a path that leaves through a folder', 's/../../shared.env', OUTSIDE],
+        ['a later path of a list', '[a.env, ../shared.env]', OUTSIDE],
+        ['an alias', '*e', OUTSIDE],
+        ['a variable', '"${DIR}/shared.env"', 'include env_file in compose.yaml holds a $; write the path out'],
+        ['an escaped $', '"a$$b.env"', 'include env_file in compose.yaml holds a $; write the path out'],
+        ['a backslash', "'..\\shared.env'", 'include env_file in compose.yaml holds a backslash; use / between folders'],
+        ['a URL', 'https://example.com/../../../shared.env', 'include env_file in compose.yaml names a remote location or holds a colon; use a path in the repository'],
+        ['a drive path', '"C:/shared.env"', 'include env_file in compose.yaml names a remote location or holds a colon; use a path in the repository'],
+        ['a folder', 'env/', 'include env_file in compose.yaml does not end in a file name'],
+        ['an empty path', '""', 'include env_file in compose.yaml does not end in a file name'],
+        ['the long form', '[{ path: ../shared.env }]', 'include env_file in compose.yaml must be text'],
+    ])('refuses an include env_file that is %s', (_name, env, message) => {
+        const { result } = parse({
+            'compose.yaml': `x-e: &e ../shared.env\ninclude: [{ path: s/a.yaml, env_file: ${env} }]\n${WEB}`,
+            's/a.yaml': 'services: {}\n',
+        });
+        expect(result.parseErrors).toEqual([message]);
+        expect(byKind(result, 'include-env').map((i) => i.sourcePath)).toEqual(env.startsWith('[a.env') ? ['a.env'] : []);
+    });
+
+    it('refuses an include env_file from a merge, and one of a nested include', () => {
+        expect(errorsOf(`x-e: &e { env_file: ../shared.env }\ninclude: [{ <<: *e, path: s/a.yaml }]\n${WEB}`, { 's/a.yaml': 'services: {}\n' }))
+            .toEqual(['Cannot enumerate compose file compose.yaml: YAML merge key hides declaration "env_file"']);
+        expect(errorsOf(`include: [s/a.yaml]\n${WEB}`, {
+            's/a.yaml': 'include: [{ path: b.yaml, env_file: ../../shared.env }]\n',
+            's/b.yaml': 'services: {}\n',
+        })).toEqual(['include env_file in s/a.yaml is outside the project; use a file inside it']);
+    });
+
+    it('refuses an include env_file that the stack layout does not hold', () => {
+        const compose = `include: [{ path: a.yaml, env_file: ../shared.env }]\n${WEB}`;
+        const { result } = parse({ 'dep/compose.yaml': compose, 'dep/a.yaml': 'services: {}\n', 'shared.env': 'A=1\n' });
+        expect(result.parseErrors).toEqual(['include env_file in dep/compose.yaml is outside the project; use a file inside it']);
+    });
+
+    it('accepts an include env_file inside the project', () => {
+        const { result } = parse({
+            'compose.yaml': `include: [{ path: s/a.yaml, env_file: [./a.env, s/../env/b.env] }]\n${WEB}`,
+            's/a.yaml': 'services: {}\n',
+        });
+        expect(result.parseErrors).toEqual([]);
+        expect(byKind(result, 'include-env').map((i) => i.sourcePath)).toEqual(['a.env', 'env/b.env']);
+    });
+
+    it.each(['s/a.yaml/', 's/a.yaml/.', 's/', '.'])('refuses the include and extends path %s, which does not end in a file name', (file) => {
+        for (const [kind, compose] of [
+            ['include', `include: [${file}]\n${WEB}`],
+            ['include', `include: [{ path: [${file}] }]\n${WEB}`],
+            ['extends', service(`extends: { file: ${file}, service: a }`)],
+        ]) {
+            expect(errorsOf(compose, { 's/a.yaml': 'services: {}\n' })).toEqual([`${kind} path ${file} in compose.yaml does not end in a file name`]);
+        }
+    });
+
+    it('accepts a project_directory that ends in a slash', () => {
+        expect(errorsOf(`include: [{ path: s/a.yaml, project_directory: s/ }]\n${WEB}`, { 's/a.yaml': 'services: {}\n' })).toEqual([]);
+    });
+
     const directoryErrors = (dir: string) => [
         `include: [{ path: s/a.yaml, project_directory: ${dir} }]\n${WEB}`,
         `x-d: &d ${dir}\ninclude: [{ path: s/a.yaml, project_directory: *d }]\n${WEB}`,
@@ -1467,6 +1535,11 @@ describe('parseDeclaredInputs value shapes', () => {
         ['a byte order mark on a later line', '# note\n\ufeffx-note: 1\n'],
     ])('refuses %s', (_name, head) => {
         expect(errorsOf(`${head}${WEB}`)).toEqual([expect.stringMatching(/^Compose file compose\.yaml has a (line separator|byte order mark)/)]);
+    });
+
+    it('finds a line separator after many Windows line endings', () => {
+        const compose = `${'# note\r\n'.repeat(200)}services:\r\n  web:\r\n    image: nginx\r\n    labels:\r\n      note: "a\u2028        b"\r\n`;
+        expect(errorsOf(compose)).toEqual(['Compose file compose.yaml has a line separator (U+2028 or U+2029) inside a key or value']);
     });
 
     it('stops reading files once a project reaches the read limit', () => {

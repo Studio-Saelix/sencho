@@ -646,13 +646,11 @@ export class ComposeInputDiscoveryService {
         rootDir: string,
         composeFiles: string[],
         contextDir: string | null,
-        envFiles: string[],
     ): Promise<string | null> {
         const refusals: RefusalInfo[] = [];
         const ordered: Array<{ path: string; content: string }> = [];
         const base = path.resolve(rootDir);
-        const usesFileDiscovery = composeFiles.length === 1 && !contextDir;
-        const overrides = usesFileDiscovery ? COMPOSE_OVERRIDE_FILENAMES : [];
+        const overrides = composeFiles.length === 1 && !contextDir ? COMPOSE_OVERRIDE_FILENAMES : [];
         for (const [index, file] of [...composeFiles, ...overrides].entries()) {
             const abs = path.resolve(base, file);
             // Inline barrier at the read sink (CodeQL path-injection).
@@ -670,10 +668,6 @@ export class ComposeInputDiscoveryService {
             if (content !== null) ordered.push({ path: file, content });
             if (index >= composeFiles.length) break; // one override file applies
         }
-        if (usesFileDiscovery) {
-            const envRefusal = await this.composeFileVariableRefusal(base, envFiles);
-            if (envRefusal !== null) return envRefusal;
-        }
         const parsed = this.parseProject(rootDir, ordered, contextDir, refusals);
         if (refusals.length > 0) return refusals[0].reason;
         if (parsed.dynamic.some(({ kind }) => kind === 'include' || kind === 'extends')) {
@@ -688,12 +682,19 @@ export class ComposeInputDiscoveryService {
     }
 
     /**
-     * Why an env file of a single-file project is refused, or null. The compose
-     * files are listed in the Git source, not in `COMPOSE_FILE`.
+     * Why an env file of a staged single-file project is refused, or null. The
+     * compose files are listed in the Git source, not in `COMPOSE_FILE`. The
+     * reason names the env file and the variable, and holds no value.
      */
-    private async composeFileVariableRefusal(base: string, envFiles: string[]): Promise<string | null> {
+    async composeFileVariableRefusal(
+        rootDir: string,
+        composeFiles: string[],
+        contextDir: string | null,
+        envFiles: string[],
+    ): Promise<string | null> {
+        if (composeFiles.length !== 1 || contextDir) return null;
         // Env file arguments carry resolved paths, so both sides are resolved.
-        const root = fs.realpathSync(base);
+        const root = fs.realpathSync(path.resolve(rootDir));
         const shared = { remaining: MAX_COMPOSE_ENV_COPIED };
         for (const file of new Set(['.env', ...envFiles])) {
             const abs = path.resolve(root, file);

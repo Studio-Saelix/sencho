@@ -53,7 +53,7 @@ import type {
     InputRole,
     ParsedDeclaredInputs,
 } from '../types/gitProjectManifest';
-import { composeShapeError, foldLineBreaks, isBlankYaml, repositoryPathError, SEPARATOR_ERROR, withoutSeparators } from './composeFileShape';
+import { composeShapeError, foldLineBreaks, isBlankYaml, repositoryFileError, repositoryPathError, SEPARATOR_ERROR, withoutSeparators } from './composeFileShape';
 
 // Refuse to parse anything beyond this bound so a malformed (or adversarial)
 // compose file cannot exhaust heap while walking the project. Mirrors the cap
@@ -866,6 +866,28 @@ function shownPath(raw: string): string {
 }
 
 /**
+ * Emit an include `env_file` of a Git source, which names a file inside the
+ * project. The message leaves the path out, as for every env file.
+ */
+function emitIncludeEnv(
+    refs: ComposeRefs,
+    raw: string,
+    fromFile: string,
+    ctx: FileContext,
+): { source: string | null; materialized: string | null } {
+    const source = isHostAbsolutePath(raw) ? null : resolveWithinBase(ctx.projectBase, raw);
+    const materialized = isHostAbsolutePath(raw) ? null : resolveWithinBase(ctx.runtimeProjectBase, raw);
+    const isOutside = source === null || materialized === null;
+    const error = repositoryFileError(raw) ?? (isOutside ? 'is outside the project; use a file inside it' : null);
+    if (error !== null) {
+        pushParseError(refs, `include env_file in ${fromFile} ${error}`);
+        return NOT_FOLLOWED;
+    }
+    emitInput(refs, raw, source, materialized, 'include-env', 'env', fromFile, 'repo-root');
+    return { source, materialized };
+}
+
+/**
  * Emit a file-relative declaration (include/extends/include-env), returning
  * the resolved source/materialized pair; the caller recurses via
  * readAndRecurse when the target is a repository file.
@@ -879,9 +901,10 @@ function emitFileRelative(
     ctx: FileContext,
     baseDir: DeclaredInput['baseDir'] = 'repo-root',
 ): { source: string | null; materialized: string | null } {
+    if (refs.strict && kind === 'include-env') return emitIncludeEnv(refs, raw, fromFile, ctx);
     const isRemoteOrHost = isHostAbsolutePath(raw) || isUrl(raw);
-    const checksPath = refs.strict && kind !== 'include-env' && (!isRemoteOrHost || raw.includes('$'));
-    const pathError = checksPath ? repositoryPathError(raw) : null;
+    const checksPath = refs.strict && (!isRemoteOrHost || raw.includes('$'));
+    const pathError = checksPath ? repositoryFileError(raw) : null;
     if (pathError !== null) {
         pushParseError(refs, `${kind} path${shownPath(raw)} in ${fromFile} ${pathError}`);
         // Listed as dynamic too, unless the entry would repeat a path the message leaves out.

@@ -167,7 +167,7 @@ Creating a stack with **Deploy now** also holds the stack operation lock from be
 
 Every repository-local input the project needs is materialized: the ordered compose files, implicit `compose.override.*` files, recursive `include:` and `extends.file` dependencies, service env files, file-backed configs and secrets, label files, and build contexts with `.dockerignore` semantics. The set is recorded in a versioned managed-project manifest, and each pull stages a candidate validated with the exact deployment invocation before anything on disk changes.
 
-Inputs that cannot be reproduced safely fail the pull with a message naming the path and the reason: URL includes, Git LFS pointers, submodule contents, symbolic links, oversized build contexts, and `include` or `extends` declarations that point outside the repository or use dynamic `${VAR}` paths. Nothing is applied until the declaration is fixed. Absolute host paths, host bind mounts, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
+Inputs that cannot be reproduced safely fail the pull with a message naming the path and the reason: URL includes, Git LFS pointers, submodule contents, symbolic links, oversized build contexts, and `include` or `extends` declarations, or an `env_file` in an `include` entry, that point outside the repository or use dynamic `${VAR}` paths. Nothing is applied until the declaration is fixed. Absolute host paths, host bind mounts, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
 
 The project is bounded by file count, total bytes, per-file size, path depth, and build-context size, each adjustable with a `GITSOURCE_*` variable (see [Configuration](/getting-started/configuration)). Crossing a bound refuses the pull with the counts so far. Which Git features are supported at all is listed in [Git transport support](/features/git-transport-support).
 
@@ -177,7 +177,8 @@ Compose files from a repository follow these rules:
 - The only YAML tags are `!reset`, `!override`, `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!map` and `!!seq`.
 - `!reset` is not used in a mapping that also has a merge key (`<<`) or an alias as a key.
 - Inside `include`, the only tags are `!!str`, `!!map` and `!!seq`, and no key is an alias. An entry has only the keys `path`, `project_directory`, `env_file` and `interpolation`, in lower case. Quote a `project_directory` that does not start with a letter, `_`, `.` or `/`, or that is a number.
-- The paths of `include`, `extends.file` and `project_directory` are written out, with `/` between folders and without `$`, `\` or `:`. An `include` or `extends.file` path does not start with `github.com/`, and `project_directory` names a directory inside the project.
+- The paths of `include`, `extends.file` and `project_directory`, and of an `env_file` in an `include` entry, are written out, with `/` between folders and without `$`, `\` or `:`. They do not start with `github.com/`, and all but `project_directory` end in a file name.
+- `project_directory` names a directory inside the project, and an `env_file` in an `include` entry names a file inside it.
 - For a stack with one compose file and no project directory, the `.env` file from the repository does not set `COMPOSE_FILE`. List every compose file in the Git source instead.
 
 A pull that was fetched earlier is checked again when you apply it.

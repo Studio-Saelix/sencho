@@ -2078,7 +2078,8 @@ export class GitSourceService {
      * Validate the staged candidate with the same -f order, -p project name,
      * and --project-directory deploy will use, run inside the candidate dir.
      * --env-file comes from candidateValidationEnvFileArgs. Candidate
-     * validation gets a 30s budget.
+     * validation gets a 30s budget. `holdsNoValue` marks an error that may be
+     * shown when the candidate holds decrypted inputs.
      */
     private async validateCandidate(
         stackName: string,
@@ -2087,7 +2088,7 @@ export class GitSourceService {
         contextDir: string | null,
         syncEnv: boolean,
         validationRoot?: string,
-    ): Promise<{ ok: boolean; error?: string }> {
+    ): Promise<{ ok: boolean; error?: string; holdsNoValue?: boolean }> {
         const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
         const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
         const candidateAbs = validationRoot ?? path.join(dataDir, 'git-managed', String(nodeId), stackName, candidateRelPath);
@@ -2127,6 +2128,12 @@ export class GitSourceService {
         }
         const envFiles = args.filter((_arg, i) => args[i - 1] === '--env-file');
         args.push('config', '--quiet');
+        // The staged files are checked before anything opens a file they name.
+        const discovery = ComposeInputDiscoveryService.getInstance();
+        const settingRefusal = await discovery.composeFileVariableRefusal(candidateAbs, localFiles, contextDir, envFiles);
+        if (settingRefusal !== null) return { ok: false, error: settingRefusal, holdsNoValue: true };
+        const refusal = await discovery.stagedProjectRefusal(candidateAbs, localFiles, contextDir);
+        if (refusal !== null) return { ok: false, error: refusal };
         try {
             await assertComposeInputsWithinExpansionLimits({
                 cwd: candidateAbs,
@@ -2138,8 +2145,6 @@ export class GitSourceService {
             }
             throw err;
         }
-        const refusal = await ComposeInputDiscoveryService.getInstance().stagedProjectRefusal(candidateAbs, localFiles, contextDir, envFiles);
-        if (refusal !== null) return { ok: false, error: refusal };
         const result = await this.runDockerCompose(args, candidateAbs, 30_000);
         if (result.code === 0) return { ok: true };
         const timeoutHint = result.stderr.includes('Validation timed out') ? ' (docker compose config timed out after 30s)' : '';
@@ -2154,7 +2159,8 @@ export class GitSourceService {
      * first. The overlay is removed before this returns, including when
      * compose config fails. Live and staged files stay ciphertext. A failure
      * is reported as WITHHELD_DECRYPTED_DIAGNOSTIC rather than Compose's own
-     * message, because the overlay held decrypted content for this attempt.
+     * message, because the overlay held decrypted content for this attempt. Only
+     * an error marked `holdsNoValue` is returned as it is.
      */
     private async validateStagedCandidate(args: {
         stackName: string;
@@ -2176,7 +2182,11 @@ export class GitSourceService {
             args.syncEnv,
             root,
         );
-        if (!manifestInputsNeedOverlay({ inputs: args.inputs })) return validate();
+        const validateAsStaged = async () => {
+            const { ok, error } = await validate();
+            return error === undefined ? { ok } : { ok, error };
+        };
+        if (!manifestInputsNeedOverlay({ inputs: args.inputs })) return validateAsStaged();
         const overlay = await buildGitOpsDecryptOverlay({
             stackName: args.stackName,
             nodeId: NodeRegistry.getInstance().getDefaultNodeId(),
@@ -2186,14 +2196,15 @@ export class GitSourceService {
             sourceRoot: args.sourceRoot,
             manifest: { inputs: args.inputs },
         });
-        if (!overlay) return validate();
+        if (!overlay) return validateAsStaged();
         // Reaching this point means the overlay decrypted at least one managed
         // input (buildGitOpsDecryptOverlay returns null when none qualifies and
         // throws when one cannot be decrypted), so a failing validation is
         // withheld wholesale rather than returned.
         try {
-            const result = await validate(overlay.overlayDir);
-            if (result.ok || !result.error) return result;
+            const { ok, error, holdsNoValue } = await validate(overlay.overlayDir);
+            if (ok || !error) return { ok };
+            if (holdsNoValue) return { ok, error };
             return { ok: false, error: WITHHELD_DECRYPTED_DIAGNOSTIC };
         } catch {
             // A thrown validation error is withheld for the same reason: the
@@ -8291,6 +8302,14 @@ export class GitSourceService {
         const candidateAbs = path.resolve(managedRoot, pending.candidateRelPath);
         if (!candidateAbs.startsWith(managedRoot + path.sep)) {
             throw new GitSourceError('GIT_ERROR', 'Invalid candidate path');
+        }
+        const refusal = await ComposeInputDiscoveryService.getInstance().stagedProjectRefusal(
+            candidateAbs,
+            gitSourceLocalComposeFiles(src.compose_paths),
+            src.context_dir,
+        );
+        if (refusal !== null) {
+            throw new GitSourceError('GIT_ERROR', `Candidate validation failed: ${refusal}`);
         }
         const stagingDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'sencho-regprep-'));
         try {

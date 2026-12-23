@@ -32,12 +32,18 @@ describe('Git source compose file shape', () => {
     let tmpDir: string;
     let GitSourceService: typeof import('../services/GitSourceService').GitSourceService;
     let ComposeInputDiscoveryService: typeof import('../services/ComposeInputDiscoveryService').ComposeInputDiscoveryService;
+    let NodeRegistry: typeof import('../services/NodeRegistry').NodeRegistry;
+    let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
+    let expansionGuard: typeof import('../helpers/composeExpansionGuard');
     let counter = 0;
 
     beforeAll(async () => {
         tmpDir = await setupTestDb();
         ({ GitSourceService } = await import('../services/GitSourceService'));
         ({ ComposeInputDiscoveryService } = await import('../services/ComposeInputDiscoveryService'));
+        ({ NodeRegistry } = await import('../services/NodeRegistry'));
+        ({ DatabaseService } = await import('../services/DatabaseService'));
+        expansionGuard = await import('../helpers/composeExpansionGuard');
     });
 
     beforeEach(() => {
@@ -133,6 +139,16 @@ describe('Git source compose file shape', () => {
             tree: { 'compose.yaml': `include: [{ path: s/part.yaml, project_directory: 010 }]\n${WEB}`, 's/part.yaml': 'services: {}\n' },
             message: /compose\.yaml has an include project_directory that must be in quotes/,
         },
+        ...['/dev/zero', '../shared.env', 'https://example.com/../../../shared.env', '"${DIR}/shared.env"'].map((env) => ({
+            name: `the include env_file ${env}`,
+            tree: { 'compose.yaml': `include: [{ path: part.yaml, env_file: ${env} }]\n${WEB}`, 'part.yaml': 'services: {}\n' },
+            message: /include env_file in compose\.yaml (is outside the project|names a remote location|holds a \$)/,
+        })),
+        {
+            name: 'an include path that ends in a slash',
+            tree: { 'compose.yaml': `include: [part.yaml/]\n${WEB}`, 'part.yaml': 'services: {}\n' },
+            message: /include path part\.yaml\/ in compose\.yaml does not end in a file name/,
+        },
         {
             name: 'an include path that holds $',
             tree: { 'compose.yaml': `include: [pa$$rt.yaml]\n${WEB}`, 'pa$$rt.yaml': WEB },
@@ -219,19 +235,39 @@ describe('Git source compose file shape', () => {
         expect(result.source.manifest_state).toBe('active');
     });
 
-    it('accepts COMPOSE_FILE in an .env that is not from the repository', async () => {
+    it.each([
+        { from: 'the stack folder', inRepository: false, validation: { ok: true } },
+        {
+            from: 'the repository',
+            inRepository: true,
+            validation: { ok: false, error: 'app.env sets COMPOSE_FILE; remove it and list the compose files in the Git source' },
+        },
+    ])('checks a project env file from $from for COMPOSE_FILE', async ({ inRepository, validation }) => {
+        const stackName = `shape-project-env-${inRepository}`;
+        const text = 'COMPOSE_FILE=other.yaml\n';
         commit({ 'compose.yaml': WEB });
-        await create('shape-local-env');
-        await fsp.writeFile(path.join(process.env.COMPOSE_DIR!, 'shape-local-env', '.env'), 'COMPOSE_FILE=compose.yaml\n');
-        commit({ 'compose.yaml': `# next\n${WEB}` });
-        const pulled = await GitSourceService.getInstance().pull('shape-local-env');
-        expect(pulled.validation).toEqual({ ok: true });
+        await create(stackName);
+        const local = path.join(process.env.COMPOSE_DIR!, stackName, 'app.env');
+        await fsp.writeFile(local, text);
+        const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+        DatabaseService.getInstance().setStackProjectEnvFiles(nodeId, stackName, ['app.env']);
+        commit(inRepository
+            ? { 'compose.yaml': `${WEB}    env_file: app.env\n`, 'app.env': text }
+            : { 'compose.yaml': `# next\n${WEB}` });
+        const compose = vi.spyOn(GitSourceService.getInstance() as unknown as { runDockerCompose: (args: string[]) => unknown }, 'runDockerCompose');
+        const pulled = await GitSourceService.getInstance().pull(stackName);
+        expect(pulled.validation).toEqual(validation);
+        // The accepted case reached Compose with the file of the stack folder.
+        if (!inRepository) expect(compose.mock.calls.at(-1)?.[0]).toEqual(expect.arrayContaining(['--env-file', local]));
     });
 
     describe('a staged project', () => {
         let dir: string;
-        const refusal = (root = dir, envFiles: string[] = []) =>
-            ComposeInputDiscoveryService.getInstance().stagedProjectRefusal(root, ['compose.yaml'], null, envFiles);
+        const refusal = async (root = dir, envFiles: string[] = []) => {
+            const discovery = ComposeInputDiscoveryService.getInstance();
+            return await discovery.composeFileVariableRefusal(root, ['compose.yaml'], null, envFiles)
+                ?? discovery.stagedProjectRefusal(root, ['compose.yaml'], null);
+        };
 
         beforeEach(async () => {
             dir = await fsp.mkdtemp(path.join(tmpDir, 'staged-'));
@@ -254,6 +290,13 @@ describe('Git source compose file shape', () => {
         it('names the file and path of an include outside the project', async () => {
             await fsp.writeFile(path.join(dir, 'compose.yaml'), `include: [../part.yaml]\n${WEB}`);
             expect(await refusal()).toBe('include path ../part.yaml in compose.yaml is not a file of the repository');
+            await fsp.writeFile(path.join(dir, 'compose.yaml'), extendsFile('../part.yaml'));
+            expect(await refusal()).toBe('extends path ../part.yaml in compose.yaml is not a file of the repository');
+        });
+
+        it('refuses an include URL without repeating it', async () => {
+            await fsp.writeFile(path.join(dir, 'compose.yaml'), `include: ['https://token@example.com/part.yaml']\n${WEB}`);
+            expect(await refusal()).toBe('An include path in compose.yaml is a URL; remote files are not fetched');
         });
 
         it.each(['/srv/$X.yaml', '~/${X}.yaml', 'https://example.com/$X.yaml'])('refuses the include and extends path %s', async (file) => {
@@ -292,22 +335,35 @@ describe('Git source compose file shape', () => {
         expect(error.match(/is not UTF-8 text/g)).toHaveLength(2);
     });
 
-    it('checks a staged pull again when it is applied', async () => {
+    // The expansion limits have a message of their own for /dev/zero, so the
+    // second case also shows that the staged files are checked first.
+    it.each<{ name: string; tree: Tree; message: RegExp }>([
+        { name: 'an extends file that is not text', tree: { 'compose.yaml': extendsFile('true') }, message: /extends\.file in compose\.yaml must be text/ },
+        {
+            name: 'an include env_file outside the project',
+            tree: { 'compose.yaml': `include: [{ path: part.yaml, env_file: /dev/zero }]\n${WEB}`, 'part.yaml': 'services: {}\n' },
+            message: /include env_file in compose\.yaml is outside the project/,
+        },
+    ])('checks a staged pull again when it is applied: $name', async ({ tree, message }) => {
+        const stackName = `shape-apply-${counter}`;
         commit({ 'compose.yaml': WEB });
-        await create('shape-apply');
-        const live = path.join(process.env.COMPOSE_DIR!, 'shape-apply', 'compose.yaml');
-        // Only the apply runs the check here.
-        const sha = commit({ 'compose.yaml': extendsFile('true') });
+        await create(stackName);
+        const live = path.join(process.env.COMPOSE_DIR!, stackName, 'compose.yaml');
+        // Only the later steps run the checks here.
+        const sha = commit(tree);
+        const limits = vi.spyOn(expansionGuard, 'assertComposeInputsWithinExpansionLimits').mockResolvedValue(undefined);
         const discovery = ComposeInputDiscoveryService.getInstance();
         const real = discovery.discoverFromClone.bind(discovery);
         vi.spyOn(discovery, 'discoverFromClone').mockImplementation(async (params) => ({ ...(await real(params)), refusals: [] }));
         const staged = vi.spyOn(discovery, 'stagedProjectRefusal').mockResolvedValueOnce(null);
-        await GitSourceService.getInstance().pull('shape-apply');
+        await GitSourceService.getInstance().pull(stackName);
         staged.mockRestore();
+        limits.mockRestore();
 
+        await expect(GitSourceService.getInstance().prepareRegistryDeliveryFromPending(stackName)).rejects.toThrow(message);
         await expect(
-            GitSourceService.getInstance().apply('shape-apply', sha, { requirePlanFingerprint: false, deploy: false }),
-        ).rejects.toThrow(/extends\.file in compose\.yaml must be text/);
+            GitSourceService.getInstance().apply(stackName, sha, { requirePlanFingerprint: false, deploy: false }),
+        ).rejects.toThrow(message);
         expect(await fsp.readFile(live, 'utf8')).toBe(WEB);
     });
 

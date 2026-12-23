@@ -579,7 +579,7 @@ describe('GitSourceService.validateCompose (YAML pre-check)', () => {
             }).validateCandidate.bind(instance);
             const r = await validate('my-stack', 'candidate', ['compose.yaml'], null, false, candidateDir);
             expect(r.ok).toBe(false);
-            expect(r.error).toContain('nested YAML aliases');
+            expect(r.error).toMatch(/bomb\.yaml.*alias count/);
             expect(runSpy).not.toHaveBeenCalled();
         } finally {
             runSpy.mockRestore();
@@ -12142,6 +12142,34 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
         } finally {
             promoteSpy.mockRestore();
             runSpy.mockRestore();
+            await cleanupStackDir(stackName);
+        }
+    });
+
+    it.each<{ name: string; values: Record<string, string>; stagedReason: string | null; error: string | null }>([
+        {
+            name: 'shows a COMPOSE_FILE refusal',
+            values: { COMPOSE_FILE: 's3cret.yaml' },
+            stagedReason: null,
+            error: '.env sets COMPOSE_FILE; remove it and list the compose files in the Git source',
+        },
+        { name: 'withholds a refusal that comes from the compose files', values: { PORT: '8080' }, stagedReason: 'a parser reason', error: null },
+    ])('$name when the source has encrypted inputs', async ({ values, stagedReason, error }) => {
+        const stackName = `sync-env-sops-refusal-${stagedReason === null}`;
+        const { ComposeInputDiscoveryService } = await import('../services/ComposeInputDiscoveryService');
+        const stagedSpy = vi.spyOn(ComposeInputDiscoveryService.getInstance(), 'stagedProjectRefusal').mockResolvedValue(stagedReason);
+        try {
+            const { svc } = await stageSopsSyncEnv(
+                stackName,
+                (stagedReason === null ? 'abce' : 'abcf').repeat(10),
+                'services:\n  web:\n    image: nginx\n',
+                values,
+            );
+            const pull = await svc.pull(stackName);
+            expect(pull.validation).toEqual({ ok: false, error: error ?? WITHHELD_DECRYPTED_DIAGNOSTIC });
+            expect(await overlayEntries(stackName)).toEqual([]);
+        } finally {
+            stagedSpy.mockRestore();
             await cleanupStackDir(stackName);
         }
     });

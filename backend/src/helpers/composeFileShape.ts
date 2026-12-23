@@ -163,3 +163,8 @@ export function repositoryPathError(value: string): string | null {
     if (value.includes(':') || value.startsWith('github.com/')) return 'names a remote location or holds a colon; use a path in the repository';
     return null;
 }
+
+/** `repositoryPathError` for a path that names a file: it also ends in a file name. */
+export function repositoryFileError(value: string): string | null {
+    return repositoryPathError(value) ?? (/(?:^|\/)\.{0,2}$/.test(value) ? 'does not end in a file name' : null);
+}
