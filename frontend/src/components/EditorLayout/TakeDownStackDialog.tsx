@@ -51,9 +51,7 @@ export function TakeDownStackDialog({
                     'Take down stack?'
                 )
             }
-            description={asking
-                ? `Confirm the containers to remove before taking down ${stackName ?? 'the stack'}.`
-                : 'This removes running containers and compose-created networks. The stack configuration stays on disk so you can deploy again later.'}
+            description="This removes running containers and compose-created networks. The stack configuration stays on disk so you can deploy again later."
             hint={asking ? 'NAMED VOLUMES KEPT' : willRemoveVolumes ? 'VOLUMES REMOVED' : 'VOLUMES KEPT'}
             confirmLabel={asking ? 'Remove and take down' : 'Take down'}
             busyConfirmLabel="Taking down..."

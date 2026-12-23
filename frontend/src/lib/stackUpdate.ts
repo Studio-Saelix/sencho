@@ -181,30 +181,22 @@ export interface TakeDownContainer {
   oneOff: boolean;
 }
 
+const isTakeDownContainer = (entry: unknown): entry is TakeDownContainer =>
+  isRecord(entry) && typeof entry.id === 'string' && !!entry.id && typeof entry.folder === 'string';
+
 /**
  * The containers a refused take down asks about, or null when confirming is not
  * the way on. One entry this client cannot show voids the whole list: nobody
  * confirms a container they were not shown.
  */
 export const parseTakeDownConfirmation = (rawBody: string): TakeDownContainer[] | null => {
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(rawBody);
+    const parsed: unknown = JSON.parse(rawBody);
+    const list = isRecord(parsed) && parsed.confirmContainers;
+    return Array.isArray(list) && list.length > 0 && list.every(isTakeDownContainer) ? list : null;
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.code !== 'project_claim_conflict' || !Array.isArray(parsed.confirmContainers)) return null;
-  const containers = parsed.confirmContainers.flatMap((entry: unknown): TakeDownContainer[] => {
-    if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) return [];
-    return [{
-      id: entry.id,
-      name: typeof entry.name === 'string' ? entry.name : null,
-      service: typeof entry.service === 'string' ? entry.service : null,
-      folder: typeof entry.folder === 'string' ? entry.folder : '',
-      oneOff: entry.oneOff === true,
-    }];
-  });
-  return containers.length > 0 && containers.length === parsed.confirmContainers.length ? containers : null;
 };
 
 export const parseStackActionError = (rawBody: string, fallback: string, status?: number): StackActionError => {

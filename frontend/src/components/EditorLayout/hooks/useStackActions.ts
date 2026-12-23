@@ -2944,11 +2944,11 @@ export function useStackActions(options: UseStackActionsOptions) {
           const url = removeVolumes
             ? `/stacks/${stackToTakeDown}/down?removeVolumes=true`
             : `/stacks/${stackToTakeDown}/down`;
-          const confirmed = takeDownTarget.confirmContainers;
           const response = await apiFetch(url, withDeploySession(ds, {
             method: 'POST',
             nodeId: opNodeId,
-            ...(confirmed ? { body: JSON.stringify({ confirmContainers: confirmed.map((container) => container.id) }) } : {}),
+            body: takeDownTarget.confirmContainers
+              && JSON.stringify({ confirmContainers: takeDownTarget.confirmContainers.map((container) => container.id) }),
           }));
           if (!response.ok) {
             const errText = await response.text();
