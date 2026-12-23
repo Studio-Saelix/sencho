@@ -825,6 +825,38 @@ export type FsDependentResolution = DependentResolution & {
   unownedContainer: boolean;
 };
 
+/** Each stack's candidates by name; null when reading them failed. */
+export type FsRootsByStack = ReadonlyMap<string, FsRootCandidates | null>;
+
+/**
+ * The declared roots of several stacks, at most four at a time: the bound the
+ * volume resolution renders under, because a read may shell out to Compose.
+ * `cached_only` never renders: a stack with nothing cached is answered with its
+ * source directory alone, as one whose model does not render is.
+ */
+export async function listFsRootsByStack(input: {
+  nodeId: number;
+  stackNames: readonly string[];
+  read: 'fresh' | 'cached_or_render' | 'cached_only';
+  environment: FsRootEnvironment;
+}): Promise<FsRootsByStack> {
+  const { nodeId, read, environment } = input;
+  const service = StackFileRootsService.getInstance(nodeId);
+  const entries = await mapLimited(input.stackNames, RENDER_CONCURRENCY, async (stackName): Promise<[string, FsRootCandidates | null]> => {
+    try {
+      if (read !== 'cached_only') {
+        return [stackName, await listStackFsRootCandidates({ nodeId, stackName, fresh: read === 'fresh', environment })];
+      }
+      const listing = service.peekFsRoots(stackName) ?? await service.sourceOnlyFsRoots(stackName);
+      return [stackName, { outcome: listing.outcome, candidates: await candidatesFromListing({ stackName, listing, ...environment }) }];
+    } catch (err) {
+      console.warn('[Recovery] Could not list the roots of stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
+      return [stackName, null];
+    }
+  });
+  return new Map(entries);
+}
+
 const IN_USE_STATES: ReadonlySet<string> = new Set(['running', 'paused', 'restarting']);
 
 /**
@@ -837,9 +869,11 @@ const IN_USE_STATES: ReadonlySet<string> = new Set(['running', 'paused', 'restar
  *
  * `onlyStacks` limits the declared-roots pass to the named stacks (a listing
  * for one stack); the recorded rows and the containers are still read.
- * `cachedOnly` reads only roots already in the cache and never renders: a stack
- * whose roots are not cached makes the answer unknown, so the caller falls back
- * to the node-wide check rather than trusting a stale recorded set.
+ * `listings` hands in roots the caller already read (`listFsRootsByStack`), for a
+ * request that asks about several directories.
+ *
+ * A stack whose binds are not known makes the answer unknown, but its own source
+ * directory is known without a render and still counts as its use of the root.
  */
 export async function resolveFsRootDependents(input: {
   nodeId: number;
@@ -848,7 +882,7 @@ export async function resolveFsRootDependents(input: {
   root: FsRootLocation;
   render: boolean;
   onlyStacks?: readonly string[];
-  cachedOnly?: boolean;
+  listings?: FsRootsByStack;
   docker: Pick<Docker, 'listContainers'>;
   environment: FsRootEnvironment;
 }): Promise<FsDependentResolution> {
@@ -905,41 +939,21 @@ export async function resolveFsRootDependents(input: {
 
   const stacks = (input.onlyStacks ?? input.knownStackNames).filter((name) => input.knownStackNames.includes(name));
   const rootIdentity = await identityOf(input.root.senchoPath);
-  // Each stack's roots are read at most four at a time, the same bound the
-  // volume resolution renders under: a fresh read shells out to Compose.
-  const listings = await mapLimited(stacks, RENDER_CONCURRENCY, async (stackName): Promise<FsRootCandidates | null> => {
-    try {
-      if (input.cachedOnly) {
-        const cached = StackFileRootsService.getInstance(input.nodeId).peekFsRoots(stackName);
-        if (!cached) return null;
-        return {
-          outcome: cached.outcome,
-          candidates: await candidatesFromListing({
-            stackName,
-            listing: cached,
-            composeBaseDir: input.environment.composeBaseDir,
-            ownMounts: input.environment.ownMounts,
-            dockerRoot: input.environment.dockerRoot,
-          }),
-        };
-      }
-      return await listStackFsRootCandidates({
-        nodeId: input.nodeId,
-        stackName,
-        fresh: input.render,
-        environment: input.environment,
-      });
-    } catch (err) {
-      console.warn('[Recovery] Could not list the roots of stack %s:', sanitizeForLog(stackName), errorMessageForLog(err));
-      return null;
-    }
+  const listings = input.listings ?? await listFsRootsByStack({
+    nodeId: input.nodeId,
+    stackNames: stacks,
+    read: input.render ? 'fresh' : 'cached_or_render',
+    environment: input.environment,
   });
-  for (let index = 0; index < stacks.length; index += 1) {
-    const stackName = stacks[index];
-    const listed = listings[index];
+  let unread: string | null = null;
+  for (const stackName of stacks) {
+    const listed = listings.get(stackName);
     // Nothing cached, a failed read, or a model that would not render: the
-    // set is unknown.
-    if (!listed || listed.outcome === 'unrenderable') return unrenderable(stackName);
+    // set is unknown. The other stacks are still read, so what is known does
+    // not depend on the order of the stacks. An unrenderable listing still
+    // holds the stack's source directory, which is matched below.
+    if (!listed || listed.outcome === 'unrenderable') unread ??= stackName;
+    if (!listed) continue;
     for (const candidate of listed.candidates) {
       const relation = await relateWithIdentity(candidate.senchoPath, input.root.senchoPath, rootIdentity);
       // A declaration that cannot be proven clear of the root joins the access
@@ -953,26 +967,14 @@ export async function resolveFsRootDependents(input: {
     }
   }
 
-  return {
-    kind: 'resolved',
+  const known = {
     dependents: [...found.values()],
     current: [...current.values()],
     mountedByContainer,
     observers: observers.sort(),
     unownedContainer,
   };
-
-  function unrenderable(stackName: string): FsDependentResolution {
-    return {
-      kind: 'unrenderable',
-      stackName,
-      dependents: [...found.values()],
-      current: [...current.values()],
-      mountedByContainer,
-      observers: observers.sort(),
-      unownedContainer,
-    };
-  }
+  return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }
 
 /**
