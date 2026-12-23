@@ -171,7 +171,15 @@ Inputs that cannot be reproduced safely fail the pull with a message naming the 
 
 The project is bounded by file count, total bytes, per-file size, path depth, and build-context size, each adjustable with a `GITSOURCE_*` variable (see [Configuration](/getting-started/configuration)). Crossing a bound refuses the pull with the counts so far. Which Git features are supported at all is listed in [Git transport support](/features/git-transport-support).
 
-Compose files must be UTF-8 text with a YAML mapping at the top level, and every key and path in them must be plain text. An override or included file that is empty or holds only comments is accepted. An `include` that sets `project_directory` must name a directory inside the project, written out without variables. A pull that was fetched earlier is checked again when you apply it.
+Compose files from a repository follow these rules:
+
+- They are UTF-8 text with a YAML mapping at the top level, and every path in them is plain text. An override or included file that is empty or holds only comments is accepted.
+- The only YAML tags are `!reset`, `!override`, `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!map` and `!!seq`.
+- `!reset` is not used in a mapping that also has a merge key (`<<`) or an alias as a key.
+- The paths of `include`, `extends.file` and `project_directory` are written out, with `/` between folders and without `$`, `\` or `:`. An `include` or `extends.file` path does not start with `github.com/`, and `project_directory` names a directory inside the project.
+- For a stack with one compose file and no project directory, the `.env` file from the repository does not set `COMPOSE_FILE`. List every compose file in the Git source instead.
+
+A pull that was fetched earlier is checked again when you apply it.
 
 ## Failure, rollback, and detach
 
@@ -220,7 +228,11 @@ Some read-only views, such as the dependency graph, drift snapshot, and networki
   </Accordion>
 
   <Accordion title="Compose validation failed">
-    Sencho runs `docker compose config` against the incoming content before letting you apply. Common causes: a file saved in an encoding other than UTF-8, unresolved `${VAR}` interpolation (commit a `.env` next to the compose file and enable sibling `.env` sync), invalid `include:` paths, or schema issues from a recent change. When the candidate includes a decrypted secret file, the banner shows a fixed message instead of the Compose diagnostic. Validation has a 10-second budget, so an unusually large compose may need splitting.
+    Sencho runs `docker compose config` against the incoming content before letting you apply. Common causes: unresolved `${VAR}` interpolation (commit a `.env` next to the compose file and enable sibling `.env` sync), invalid `include:` paths, a repository `.env` that sets `COMPOSE_FILE`, or schema issues from a recent change. When the candidate includes a decrypted secret file, the banner shows a fixed message instead of the Compose diagnostic. Validation has a 10-second budget, so an unusually large compose may need splitting.
+  </Accordion>
+
+  <Accordion title="Cannot materialize the complete project">
+    The create or pull stopped before anything on disk changed, and the message names the compose file and the reason. Common causes: a compose file saved in an encoding other than UTF-8, a YAML tag outside the accepted list, or an `include` or `extends.file` path that holds `$` or `\`. Fix the file in the repository, then pull again. The full list of rules is in [What a pull materializes](#what-a-pull-materializes).
   </Accordion>
 
   <Accordion title="Local conflicts block apply">

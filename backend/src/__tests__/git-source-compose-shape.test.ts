@@ -24,7 +24,6 @@ vi.mock('../services/git/nativeGitTransport', () => ({
 type Tree = Record<string, string | Buffer>;
 
 const WEB = 'services:\n  web:\n    image: nginx\n';
-const binary = (text: string) => `!!binary ${Buffer.from(text).toString('base64')}`;
 const utf16le = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
 const utf16be = (text: string) => utf16le(text).swap16();
 const extendsFile = (file: string) => `services:\n  web:\n    extends:\n      file: ${file}\n      service: part\n`;
@@ -108,11 +107,41 @@ describe('Git source compose file shape', () => {
         },
         { name: 'a compose file that is a list', tree: { 'compose.yaml': '- web\n' }, message: /compose\.yaml must contain a YAML mapping/ },
         { name: 'a compose file that is plain text', tree: { 'compose.yaml': 'web\n' }, message: /compose\.yaml must contain a YAML mapping/ },
-        { name: 'an extends file that is not text', tree: { 'compose.yaml': extendsFile(binary('part.yaml')) }, message: /extends\.file in compose\.yaml must be text/ },
+        { name: 'an extends file that is not text', tree: { 'compose.yaml': extendsFile('true') }, message: /extends\.file in compose\.yaml must be text/ },
         {
-            name: 'a key that is not text',
-            tree: { 'compose.yaml': `${binary('include')}: [part.yaml]\n${WEB}` },
-            message: /compose\.yaml has a mapping key that is not text/,
+            name: 'a key with a tag that is not on the list',
+            tree: { 'compose.yaml': `!<tag:yaml.org,2002:bin%61ry> ${Buffer.from('include').toString('base64')}: [part.yaml]\n${WEB}` },
+            message: /compose\.yaml uses the YAML tag !!bin%61ry/,
+        },
+        {
+            name: 'a reset beside a merge key',
+            tree: { 'compose.yaml': 'x-a: &a { extends: { file: part.yaml, service: part } }\nservices:\n  web:\n    <<: *a\n    image: nginx\n    extends: !reset {}\n' },
+            message: /compose\.yaml uses !reset in a mapping that also has a merge key/,
+        },
+        {
+            name: 'an include path with a doubled dollar sign',
+            tree: { 'compose.yaml': `include: [pa$$rt.yaml]\n${WEB}`, 'pa$$rt.yaml': WEB },
+            message: /include path pa\$\$rt\.yaml in compose\.yaml holds a \$/,
+        },
+        {
+            name: 'an extends file with a variable outside ASCII',
+            tree: { 'compose.yaml': extendsFile('$\u017fub.yaml'), '$\u017fub.yaml': 'services:\n  part: { image: nginx }\n', '.env': 'SUB=part\n' },
+            message: /extends path \$\u017fub\.yaml in compose\.yaml holds a \$/,
+        },
+        {
+            name: 'an include path with a backslash',
+            tree: { 'compose.yaml': `include: ['s\\part.yaml']\n${WEB}`, 's/part.yaml': 'services: {}\n' },
+            message: /include path s\\part\.yaml in compose\.yaml holds a backslash/,
+        },
+        {
+            name: 'an include path that names a remote location',
+            tree: { 'compose.yaml': `include: [github.com/example/part.yaml]\n${WEB}`, 'github.com/example/part.yaml': 'services: {}\n' },
+            message: /include path github\.com\/example\/part\.yaml in compose\.yaml names a remote location/,
+        },
+        {
+            name: 'an .env that selects the compose files',
+            tree: { 'compose.yaml': WEB, 'other.yaml': WEB, '.env': 'TAG=1\nexport COMPOSE_FILE=other.yaml\n' },
+            message: /\.env sets COMPOSE_FILE; remove it and list the compose files in the Git source/,
         },
         {
             name: 'an include of a missing file after a carriage return',
@@ -140,9 +169,83 @@ describe('Git source compose file shape', () => {
         const live = path.join(process.env.COMPOSE_DIR!, 'shape-pull', 'compose.yaml');
         for (const { tree, message } of refused.filter((c) => !c.opts)) {
             commit(tree);
-            await expect(GitSourceService.getInstance().pull('shape-pull')).rejects.toThrow(message);
+            const error = await GitSourceService.getInstance().pull('shape-pull')
+                .then((result) => result.validation.error, (e: Error) => e.message);
+            expect(error).toMatch(message);
         }
         expect(await fsp.readFile(live, 'utf8')).toBe(WEB);
+    });
+
+    it('names an included file that is not UTF-8 once', async () => {
+        commit({ 'compose.yaml': `include: [part.yaml]\n${WEB}`, 'part.yaml': utf16le(WEB) });
+        await expect(create(`shape-${counter}`)).rejects.toThrow(
+            /^Cannot materialize the complete project: Compose file part\.yaml is not UTF-8 text; save it as UTF-8$/,
+        );
+    });
+
+    it.each<{ name: string; tree: Tree; opts: Parameters<typeof create>[1] }>([
+        { name: 'a commented COMPOSE_FILE', tree: { 'compose.yaml': WEB, '.env': '# COMPOSE_FILE=other.yaml\nTAG=1\n' }, opts: {} },
+        {
+            name: 'COMPOSE_FILE beside a list of compose files',
+            tree: { 'compose.yaml': WEB, 'extra.yaml': WEB, '.env': 'COMPOSE_FILE=other.yaml\n' },
+            opts: { composePaths: ['compose.yaml', 'extra.yaml'] },
+        },
+    ])('accepts $name', async ({ tree, opts }) => {
+        commit(tree);
+        const result = await create(`shape-${counter}`, opts);
+        expect(result.source.manifest_state).toBe('active');
+    });
+
+    it('accepts COMPOSE_FILE in an .env that is not from the repository', async () => {
+        commit({ 'compose.yaml': WEB });
+        await create('shape-local-env');
+        await fsp.writeFile(path.join(process.env.COMPOSE_DIR!, 'shape-local-env', '.env'), 'COMPOSE_FILE=compose.yaml\n');
+        commit({ 'compose.yaml': `# next\n${WEB}` });
+        const pulled = await GitSourceService.getInstance().pull('shape-local-env');
+        expect(pulled.validation).toEqual({ ok: true });
+    });
+
+    describe('a staged project', () => {
+        let dir: string;
+        const refusal = (root = dir, envFiles: string[] = []) =>
+            ComposeInputDiscoveryService.getInstance().stagedProjectRefusal(root, ['compose.yaml'], null, envFiles);
+
+        beforeEach(async () => {
+            dir = await fsp.mkdtemp(path.join(tmpDir, 'staged-'));
+            await fsp.writeFile(path.join(dir, 'compose.yaml'), WEB);
+        });
+
+        it('reads only the override file Compose reads', async () => {
+            await fsp.writeFile(path.join(dir, 'compose.override.yml'), WEB);
+            await fsp.writeFile(path.join(dir, 'compose.override.yaml'), utf16le(WEB));
+            expect(await refusal()).toBeNull();
+            await fsp.rm(path.join(dir, 'compose.override.yml'));
+            expect(await refusal()).toMatch(/compose\.override\.yaml is not UTF-8 text/);
+        });
+
+        it('refuses a folder named like an override file', async () => {
+            await fsp.mkdir(path.join(dir, 'compose.override.yml'));
+            expect(await refusal()).toBe('Compose path compose.override.yml is a folder, not a file');
+        });
+
+        it('names the file and path of an include outside the project', async () => {
+            await fsp.writeFile(path.join(dir, 'compose.yaml'), `include: [../part.yaml]\n${WEB}`);
+            expect(await refusal()).toBe('include path ../part.yaml in compose.yaml is not a file of the repository');
+        });
+
+        it('refuses an .env that mentions COMPOSE_FILE and cannot be read', async () => {
+            await fsp.writeFile(path.join(dir, '.env'), 'A="open\nCOMPOSE_FILE=other.yaml\n');
+            expect(await refusal()).toMatch(/^\.env mentions COMPOSE_FILE and cannot be read the way Compose reads it/);
+        });
+
+        it('checks the env files it is run with, through a linked data folder', async () => {
+            await fsp.mkdir(path.join(dir, 'conf'));
+            await fsp.writeFile(path.join(dir, 'conf/app.env'), 'COMPOSE_FILE=other.yaml\n');
+            const linked = `${dir}-link`;
+            await fsp.symlink(dir, linked);
+            const env = await fsp.realpath(path.join(dir, 'conf/app.env'));
+            expect(await refusal(linked, [env])).toMatch(/^conf\/app\.env sets COMPOSE_FILE/);
+        });
     });
 
     it('stops reading compose files that are not UTF-8 after a few megabytes', async () => {
@@ -159,7 +262,7 @@ describe('Git source compose file shape', () => {
         const live = path.join(process.env.COMPOSE_DIR!, 'shape-apply', 'compose.yaml');
         // Stage a pull without the fetch-time check, so the apply makes the
         // only one.
-        const sha = commit({ 'compose.yaml': extendsFile(binary('part.yaml')) });
+        const sha = commit({ 'compose.yaml': extendsFile('true') });
         const discovery = ComposeInputDiscoveryService.getInstance();
         const real = discovery.discoverFromClone.bind(discovery);
         vi.spyOn(discovery, 'discoverFromClone').mockImplementation(async (params) => ({ ...(await real(params)), refusals: [] }));

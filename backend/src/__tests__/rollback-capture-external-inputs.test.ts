@@ -78,6 +78,29 @@ describe('rollback capture with inputs outside the stack', () => {
     await fsPromises.rm(dataDir, { recursive: true, force: true });
   });
 
+  // A stack that is already on this machine may use any form Compose runs. The
+  // shape rules of a Git source must not make its deploys lose their rollback.
+  const ENV = '    env_file: app.env\n';
+  it.each<[string, string | Buffer, string[]]>([
+    ['a line separator in a quoted label', `services:\n  web:\n    image: nginx\n    labels: { note: "a\u2028b" }\n${ENV}`, ['app.env']],
+    ['a line separator in a comment', `# a\u2028b\nservices:\n  web:\n    image: nginx\n${ENV}`, ['app.env']],
+    ['a byte order mark in a comment', `services:\n  web:\n    image: nginx # \ufeffnote\n${ENV}`, ['app.env']],
+    ['a boolean additional context', `services:\n  web:\n    build: { context: ., additional_contexts: { a: true } }\n${ENV}`, ['app.env']],
+    ['a binary value and a tag of its own', `services:\n  web:\n    image: nginx\n    environment: { A: !!binary eA== }\n    command: !own x\n${ENV}`, ['app.env']],
+    ['a reset beside a merge', `x-a: &a { restart: always }\nservices:\n  web:\n    <<: *a\n    image: nginx\n    ports: !reset []\n${ENV}`, ['app.env']],
+    ['a literal $ in an include path', `include: [part$.yaml]\nservices:\n  web:\n    image: nginx\n${ENV}`, ['app.env', 'part$.yaml']],
+    ['UTF-16 text', Buffer.from('\ufeffservices:\n  web:\n    image: nginx\n', 'utf16le'), []],
+  ])('captures a compose file with %s', async (_name, compose, captured) => {
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), compose);
+    await fsPromises.writeFile(path.join(stackDir, 'app.env'), 'A=1\n', 'utf8');
+    await fsPromises.writeFile(path.join(stackDir, 'part$.yaml'), 'services: {}\n', 'utf8');
+
+    const inventory = await resolveRollbackInventory(NODE, STACK);
+
+    expect(inventory.coverageRefusal).toBeNull();
+    expect(inventory.entries.map((e) => e.relativePath).sort()).toEqual([...captured, 'compose.yaml'].sort());
+  });
+
   it('captures what the inventory admits and records what it left out', async () => {
     await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), [
       'include:',

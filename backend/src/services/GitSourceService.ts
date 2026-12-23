@@ -2125,6 +2125,7 @@ export class GitSourceService {
         } catch (err) {
             return { ok: false, error: (err as Error).message || 'Invalid project env file configuration.' };
         }
+        const envFiles = args.filter((_arg, i) => args[i - 1] === '--env-file');
         args.push('config', '--quiet');
         try {
             await assertComposeInputsWithinExpansionLimits({
@@ -2137,7 +2138,7 @@ export class GitSourceService {
             }
             throw err;
         }
-        const refusal = await ComposeInputDiscoveryService.getInstance().stagedProjectRefusal(candidateAbs, localFiles, contextDir);
+        const refusal = await ComposeInputDiscoveryService.getInstance().stagedProjectRefusal(candidateAbs, localFiles, contextDir, envFiles);
         if (refusal !== null) return { ok: false, error: refusal };
         const result = await this.runDockerCompose(args, candidateAbs, 30_000);
         if (result.code === 0) return { ok: true };

@@ -19,8 +19,10 @@
 import path from 'path';
 import fs from 'fs';
 import { createHash } from 'crypto';
-import { decodeComposeText, isHostAbsolutePath, isUrl, parseDeclaredInputs } from '../helpers/composeInputParse';
+import { decodeComposeText } from '../helpers/composeFileShape';
+import { isHostAbsolutePath, isUrl, parseDeclaredInputs } from '../helpers/composeInputParse';
 import { isPathWithinBase } from '../utils/validation';
+import { ComposeEnvFiles } from '../utils/composeDotenv';
 import { COMPOSE_OVERRIDE_FILENAMES } from '../utils/composeFilenames';
 import { isLfsPointer } from './GitSourceService';
 import { loadDockerIgnore, type DockerIgnoreMatcher } from '../utils/dockerIgnoreMatch';
@@ -615,8 +617,9 @@ export class ComposeInputDiscoveryService {
                     if (!st.isFile() || st.size > MAX_REPO_READ_BYTES) return null;
                     if (undecodedBytes > MAX_UNDECODED_BYTES) return null;
                     const text = this.composeText(repoPath, fs.readFileSync(fd), refusals);
-                    if (text === null) undecodedBytes += st.size;
-                    return text;
+                    if (text !== null) return text;
+                    undecodedBytes += st.size;
+                    return ''; // refused above; an empty file adds no second message
                 } catch {
                     return null;
                 } finally {
@@ -633,29 +636,83 @@ export class ComposeInputDiscoveryService {
      * them from. Returns why it is refused, or null. A staged project can be
      * applied long after it was fetched, so the shape checks run on it too.
      */
-    async stagedProjectRefusal(rootDir: string, composeFiles: string[], contextDir: string | null): Promise<string | null> {
+    async stagedProjectRefusal(
+        rootDir: string,
+        composeFiles: string[],
+        contextDir: string | null,
+        envFiles: string[],
+    ): Promise<string | null> {
         const refusals: RefusalInfo[] = [];
         const ordered: Array<{ path: string; content: string }> = [];
-        const candidates = composeFiles.length === 1 && !contextDir
-            ? [...composeFiles, ...COMPOSE_OVERRIDE_FILENAMES]
-            : composeFiles;
         const base = path.resolve(rootDir);
-        for (const file of candidates) {
+        const usesFileDiscovery = composeFiles.length === 1 && !contextDir;
+        // Compose reads the first override file it finds and no other.
+        const override = usesFileDiscovery
+            ? COMPOSE_OVERRIDE_FILENAMES.find((name) => fs.existsSync(path.join(base, name)))
+            : undefined;
+        for (const file of override ? [...composeFiles, override] : composeFiles) {
             const abs = path.resolve(base, file);
             // Inline barrier at the read sink (CodeQL path-injection).
             if (!abs.startsWith(base + path.sep)) return `Compose path ${file} is outside the project`;
-            // A missing file is reported by the Compose validation that follows.
-            if (!fs.existsSync(abs)) continue;
-            const content = this.composeText(file, await fs.promises.readFile(abs), refusals);
+            let bytes: Buffer;
+            try {
+                bytes = await fs.promises.readFile(abs);
+            } catch (e) {
+                const { code } = e as NodeJS.ErrnoException;
+                if (code === 'ENOENT') continue; // reported by the Compose validation that follows
+                if (code === 'EISDIR') return `Compose path ${file} is a folder, not a file`;
+                throw e;
+            }
+            const content = this.composeText(file, bytes, refusals);
             if (content !== null) ordered.push({ path: file, content });
+        }
+        if (usesFileDiscovery) {
+            const envRefusal = await this.composeFileVariableRefusal(base, envFiles);
+            if (envRefusal !== null) return envRefusal;
         }
         const parsed = this.parseProject(rootDir, ordered, contextDir, refusals);
         if (refusals.length > 0) return refusals[0].reason;
-        const isDependency = (input: { kind: InputDependencyKind }) => input.kind === 'include' || input.kind === 'extends';
-        const outside = parsed.inputs.some((i) => isDependency(i) && (i.sourcePath === null || i.baseDir === 'host' || isUrl(i.sourcePath)));
-        return outside || parsed.dynamic.some(isDependency)
-            ? 'An include or extends path is not a file of the repository'
-            : null;
+        for (const { kind, sourcePath, baseDir, fromFile } of parsed.inputs) {
+            if (kind !== 'include' && kind !== 'extends') continue;
+            if (sourcePath !== null && isUrl(sourcePath)) return `An ${kind} path in ${fromFile} is a URL; remote files are not fetched`;
+            if (sourcePath === null || baseDir === 'host') return `${kind} path ${sourcePath} in ${fromFile} is not a file of the repository`;
+        }
+        return null;
+    }
+
+    /**
+     * Why an env file of a single-file project is refused, or null. Such a
+     * project runs with Compose's own file discovery, where `COMPOSE_FILE`
+     * replaces the compose file the source selected. A project with several
+     * files or a project directory names its files on the command line instead.
+     */
+    private async composeFileVariableRefusal(base: string, envFiles: string[]): Promise<string | null> {
+        // Env file arguments carry resolved paths, so both sides are resolved.
+        const root = fs.realpathSync(base);
+        for (const file of new Set(['.env', ...envFiles])) {
+            const abs = path.resolve(root, file);
+            // Inline barrier at the read sink (CodeQL path-injection).
+            if (!abs.startsWith(root + path.sep)) continue; // the operator's own file, not the repository's
+            let text: string;
+            try {
+                text = await fs.promises.readFile(abs, 'utf8');
+            } catch (e) {
+                if (['ENOENT', 'EISDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) continue; // no env file to read
+                throw e;
+            }
+            if (!text.includes('COMPOSE_FILE')) continue;
+            const name = path.relative(root, abs);
+            const env = new ComposeEnvFiles(() => undefined);
+            try {
+                env.read(text);
+            } catch {
+                return `${name} mentions COMPOSE_FILE and cannot be read the way Compose reads it; remove COMPOSE_FILE from it`;
+            }
+            if (env.assigned('COMPOSE_FILE') !== undefined) {
+                return `${name} sets COMPOSE_FILE; remove it and list the compose files in the Git source`;
+            }
+        }
+        return null;
     }
 
     /**

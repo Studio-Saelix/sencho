@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { isDynamicPath, listComposeServiceNames, parseComposeYaml, parseDeclaredInputs } from '../helpers/composeInputParse';
 import type { DeclaredInput, DynamicInput } from '../types/gitProjectManifest';
 
@@ -994,8 +994,8 @@ describe('parseDeclaredInputs reportUnenumerable mode', () => {
     };
 
     it.each([
-        ['an interpolated include', interpolatedInclude, /is unreadable/],
-        ['an interpolated extends file', interpolatedExtends, /is unreadable/],
+        ['an interpolated include', interpolatedInclude, /holds a \$/],
+        ['an interpolated extends file', interpolatedExtends, /holds a \$/],
         ['a project_directory outside the base', outsideProjectDir, /escapes its base/],
     ])('keeps %s a parse error by default, for Git materialization', (_label, files, message) => {
         const result = run(files, false);
@@ -1226,41 +1226,102 @@ describe('parseComposeYaml', () => {
 
 describe('parseDeclaredInputs value shapes', () => {
     const WEB = 'services:\n  web:\n    image: nginx\n';
-    const BIN = '!!binary eA==';
+    const refusedTag = (tag: string) => `Compose file compose.yaml uses the YAML tag ${tag}, which a Git source does not accept`;
     const errorsOf = (compose: string, extra: Record<string, string> = {}, projectRoot: string | null = null) =>
         parse({ 'compose.yaml': compose, ...extra }, projectRoot).result.parseErrors;
     const service = (fields: string) => `services:\n  web: { image: nginx, ${fields} }\n`;
 
     it.each([
         ['include entry', `include: [[a.yaml]]\n${WEB}`, 'Include entry in compose.yaml must be text or a mapping'],
-        ['include path in a list', `include: [{ path: [a.yaml, ${BIN}] }]\n${WEB}`, 'include path in compose.yaml must be text'],
-        ['include env_file', `include: [{ path: a.yaml, env_file: [${BIN}] }]\n${WEB}`, 'include env_file in compose.yaml must be text'],
-        ['include project_directory', `include: [{ path: a.yaml, project_directory: ${BIN} }]\n${WEB}`, 'include project_directory in compose.yaml must be text'],
-        ['extends.file', service(`extends: { file: ${BIN}, service: a }`), 'extends.file in compose.yaml must be text'],
-        ['extends.file of a job', `${WEB}jobs:\n  nightly: { extends: { file: ${BIN}, service: a } }\n`, 'extends.file in compose.yaml must be text'],
-        ['env_file', service(`env_file: [${BIN}]`), 'env_file entry in compose.yaml has no resolvable path'],
-        ['label_file', service(`label_file: [${BIN}]`), 'label_file in compose.yaml must be text'],
-        ['build', service(`build: ${BIN}`), 'build in compose.yaml must be text'],
-        ['build.context', service(`build: { context: ${BIN} }`), 'build.context in compose.yaml must be text'],
-        ['build.dockerfile', service(`build: { dockerfile: ${BIN} }`), 'build.dockerfile in compose.yaml must be text'],
-        ['build.additional_contexts', service(`build: { additional_contexts: { a: ${BIN} } }`), 'build.additional_contexts in compose.yaml must be text'],
-        ['build.additional_contexts list', service(`build: { additional_contexts: [${BIN}] }`), 'build.additional_contexts in compose.yaml must be text'],
-        ['short volume', service(`volumes: [${BIN}]`), 'volumes entry in compose.yaml must be text'],
-        ['volume source', service(`volumes: [{ type: bind, source: ${BIN}, target: /x }]`), 'volume source in compose.yaml must be text'],
-        ['volume type', service(`volumes: [{ type: ${BIN}, source: ./x, target: /x }]`), 'volume type in compose.yaml must be text'],
-        ['config file', `configs: { c: { file: ${BIN} } }\n${WEB}`, 'config file in compose.yaml must be text'],
-        ['secret file', `secrets: { s: { file: ${BIN} } }\n${WEB}`, 'secret file in compose.yaml must be text'],
+        ['include path in a list', `include: [{ path: [a.yaml, true] }]\n${WEB}`, 'include path in compose.yaml must be text'],
+        ['include env_file', `include: [{ path: a.yaml, env_file: [true] }]\n${WEB}`, 'include env_file in compose.yaml must be text'],
+        ['include project_directory', `include: [{ path: a.yaml, project_directory: true }]\n${WEB}`, 'include project_directory in compose.yaml must be text'],
+        ['extends.file', service(`extends: { file: true, service: a }`), 'extends.file in compose.yaml must be text'],
+        ['extends.file of a job', `${WEB}jobs:\n  nightly: { extends: { file: true, service: a } }\n`, 'extends.file in compose.yaml must be text'],
+        ['env_file', service(`env_file: [true]`), 'env_file entry in compose.yaml has no resolvable path'],
+        ['label_file', service(`label_file: [true]`), 'label_file in compose.yaml must be text'],
+        ['build', service(`build: true`), 'build in compose.yaml must be text'],
+        ['build.context', service(`build: { context: true }`), 'build.context in compose.yaml must be text'],
+        ['build.dockerfile', service(`build: { dockerfile: true }`), 'build.dockerfile in compose.yaml must be text'],
+        ['build.additional_contexts', service(`build: { additional_contexts: { a: true } }`), 'build.additional_contexts in compose.yaml must be text'],
+        ['build.additional_contexts list', service(`build: { additional_contexts: [true] }`), 'build.additional_contexts in compose.yaml must be text'],
+        ['short volume', service(`volumes: [true]`), 'volumes entry in compose.yaml must be text'],
+        ['volume source', service(`volumes: [{ type: bind, source: true, target: /x }]`), 'volume source in compose.yaml must be text'],
+        ['volume type', service(`volumes: [{ type: true, source: ./x, target: /x }]`), 'volume type in compose.yaml must be text'],
+        ['config file', `configs: { c: { file: true } }\n${WEB}`, 'config file in compose.yaml must be text'],
+        ['secret file', `secrets: { s: { file: true } }\n${WEB}`, 'secret file in compose.yaml must be text'],
     ])('refuses a value that is not text: %s', (_name, compose, message) => {
         expect(errorsOf(compose, { 'a.yaml': 'services: {}\n' })).toContain(message);
     });
 
     it.each([
-        ['a binary key', `!!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`],
-        ['a binary key through an alias', `x-k: &k !!binary aW5jbHVkZQ==\n*k : [a.yaml]\n${WEB}`],
-        ['a binary key under a tag handle', `%TAG !e! tag:yaml.org,2002:\n---\n!e!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`],
-        ['a nested binary key', 'services:\n  web:\n    image: nginx\n    !!binary ZXh0ZW5kcw==: { file: a.yaml, service: a }\n'],
-    ])('refuses a mapping key that is not text: %s', (_name, compose) => {
-        expect(errorsOf(compose, { 'a.yaml': 'services: {}\n' })).toEqual(['Compose file compose.yaml has a mapping key that is not text']);
+        ['a binary key', `!!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!binary'],
+        ['a binary key under a tag handle', `%TAG !e! tag:yaml.org,2002:\n---\n!e!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!binary'],
+        ['a binary value', service('environment: { A: !!binary eA== }'), '!!binary'],
+        ['a full tag name with an escape', `!<tag:yaml.org,2002:bin%61ry> aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!bin%61ry'],
+        ['a tag handle with an escape', `%TAG !e! tag:yaml.org,2002:bin%61\n---\n!e!ry aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!bin%61ry'],
+        ['an escape in the short form', `!!bin%61ry aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!binary'],
+        ['a tag of its own', service('command: !shell x'), '!shell'],
+        ['an empty tag', service('command: ! x'), '!'],
+        ['an ordered map', '!!omap [services: {}]\n', '!!omap'],
+    ])('refuses a tag that is not on the list: %s', (_name, compose, tag) => {
+        expect(errorsOf(compose, { 'a.yaml': 'services: {}\n' })).toEqual([refusedTag(tag)]);
+    });
+
+    it('accepts the listed tags on keys and values', () => {
+        const compose = '!!str services: !!map\n  web: !override\n    image: !!str nginx\n    ports: !reset []\n    command: !!seq [!!int 1, !!float 1.5, !!bool true, !!null null]\n';
+        expect(errorsOf(compose)).toEqual([]);
+    });
+
+    it.each([
+        ['a merged service', 'x-a: &a { extends: { file: a.yaml, service: a } }\nservices:\n  web:\n    <<: *a\n    extends: !reset\n'],
+        ['merged services', 'x-a: &a { web: { image: nginx } }\nservices:\n  <<: *a\n  web: !reset\n'],
+        ['a merged top level', `<<: { include: [a.yaml] }\ninclude: !reset []\n${WEB}`],
+        ['a merged include entry', `include:\n  - <<: { path: a.yaml }\n    path: !reset b.yaml\n${WEB}`],
+        ['a reset through an alias', 'x-r: &r !reset {}\nx-a: &a { extends: { file: a.yaml, service: a } }\nservices:\n  web:\n    <<: *a\n    extends: *r\n'],
+        ['an alias as a key', 'x-k: &k extends\nservices:\n  web:\n    image: nginx\n    extends: { file: a.yaml, service: a }\n    *k : !reset {}\n'],
+    ])('refuses a reset beside a merge or alias key: %s', (_name, compose) => {
+        expect(errorsOf(compose, { 'a.yaml': 'services:\n  a: { image: nginx }\n' }))
+            .toEqual(['Compose file compose.yaml uses !reset in a mapping that also has a merge key or an alias as a key']);
+    });
+
+    it('accepts a reset in a mapping without a merge', () => {
+        expect(errorsOf('x-a: &a { restart: always }\nservices:\n  web:\n    <<: *a\n    image: nginx\n  db:\n    image: nginx\n    ports: !reset []\n')).toEqual([]);
+    });
+
+    const pathForms: Array<[string, RegExp]> = [
+        ['a$$b.yaml', /holds a \$/],
+        ['$\u017fub/a.yaml', /holds a \$/],
+        ['$\u212aey/a.yaml', /holds a \$/],
+        ['a$1.yaml', /holds a \$/],
+        ['s\\e.yaml', /holds a backslash/],
+        ['github.com/example/a.yaml', /names a remote location or holds a colon/],
+        ['git@example.com:a.yaml', /names a remote location or holds a colon/],
+    ];
+
+    it.each(pathForms)('refuses the path %s in include, extends and project_directory', (file, message) => {
+        const read = vi.fn(() => 'services: {}\n');
+        for (const compose of [
+            `include: ['${file}']\n${WEB}`,
+            `include: [{ path: [a.yaml, '${file}'] }]\n${WEB}`,
+            `include: [{ path: a.yaml, project_directory: '${file}' }]\n${WEB}`,
+            service(`extends: { file: '${file}', service: a }`),
+        ]) {
+            const { parseErrors } = parseDeclaredInputs([{ path: 'compose.yaml', content: compose }], { projectRoot: null, read });
+            expect(parseErrors).toEqual([expect.stringMatching(message)]);
+            expect(parseErrors[0]).toContain('in compose.yaml');
+        }
+        expect(read.mock.calls.flat()).not.toContain(file);
+    });
+
+    it('does not repeat a path that can carry a user name', () => {
+        expect(errorsOf(`include: ['token@example.com:a.yaml']\n${WEB}`)[0]).not.toContain('token');
+    });
+
+    it('lists a data path with a variable outside ASCII as resolved by Compose', () => {
+        const { result } = parse({ 'compose.yaml': service("env_file: '$\u017fet.env'") });
+        expect(result.dynamic.map((d) => d.sourcePath)).toEqual(['$\u017fet.env']);
+        expect(byKind(result, 'env_file')).toEqual([]);
     });
 
     it.each([
@@ -1269,7 +1330,6 @@ describe('parseDeclaredInputs value shapes', () => {
         ['include options', `include: [{ path: a.yaml, project_directory: null, env_file: null }]\n${WEB}`],
         ['extends.file', 'services:\n  a: { image: x }\n  web: { extends: { file: null, service: a } }\n'],
         ['additional context', service('build: { additional_contexts: { a: null } }')],
-        ['binary data that is not a path', service(`environment: { A: ${BIN} }`)],
     ])('accepts what names no path: %s', (_name, compose) => {
         expect(errorsOf(compose, { 'a.yaml': 'services: {}\n' })).toEqual([]);
     });
@@ -1284,7 +1344,7 @@ describe('parseDeclaredInputs value shapes', () => {
         expect(errorsOf(compose)).toEqual([]);
     });
 
-    it.each(['---\n', 'null\n', 'web\n', '- web\n', '!!omap [services: {}]\n'])('refuses a file that is not a mapping: %j', (compose) => {
+    it.each(['---\n', 'null\n', 'web\n', '- web\n'])('refuses a file that is not a mapping: %j', (compose) => {
         expect(errorsOf(compose)).toEqual(['Compose file compose.yaml must contain a YAML mapping at its top level']);
     });
 
@@ -1334,6 +1394,7 @@ describe('parseDeclaredInputs value shapes', () => {
 
     it.each([
         ['a line separator in a path', 'include:\n  - "a\u2028    b.yaml"\n'],
+        ['a line separator without indentation', 'x-note: "a\u2028b"\n'],
         ['a paragraph separator in a key', '? "x-\u2029  note"\n: 1\n'],
         ['a second byte order mark', '\ufeff\ufeffx-note: 1\n'],
         ['a byte order mark on a later line', '# note\n\ufeffx-note: 1\n'],
