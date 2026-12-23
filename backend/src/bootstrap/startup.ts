@@ -213,10 +213,12 @@ export function runRecoveryReconcile(): void {
 export function startRecoveryEngine(): void {
   if (DatabaseService.getInstance().getRecoverySchemaOutcome().kind !== 'current') return;
   try {
-    const localNode = DatabaseService.getInstance().getDefaultNode();
-    if (!localNode) return;
-    registerResticEngine(localNode.id);
-    void RecoveryEngineService.getInstance(localNode.id).runBootSequence().catch((err: unknown) => {
+    // This machine's own node, never the default one: an operator can make a
+    // remote node the default, and that node runs its own engine.
+    const localNodeId = NodeRegistry.getInstance().getLocalNodeId();
+    if (localNodeId === null) return;
+    registerResticEngine(localNodeId);
+    void RecoveryEngineService.getInstance(localNodeId).runBootSequence().catch((err: unknown) => {
       console.error('[Startup] Recovery engine boot failed:', err instanceof Error ? err.message : String(err));
     });
   } catch (err) {

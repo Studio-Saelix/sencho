@@ -30,6 +30,7 @@ vi.mock('../services/NodeRegistry', () => ({
     getInstance: () => ({
       getDocker: () => mockDocker,
       getDefaultNodeId: () => 1,
+      getLocalNodeId: () => 1,
     }),
   },
 }));
