@@ -159,7 +159,7 @@ function fanoutSettledNotification(payload: SettledAttemptPayload): void {
   const family = settledNotificationFamily(payload.outcome);
   const meta = SETTLED_FAMILY_NOTIFICATION[family];
   DatabaseService.getInstance().addNotificationHistory(
-    payload.nodeId ?? NodeRegistry.getInstance().getDefaultNodeId(),
+    payload.nodeId ?? NodeRegistry.getInstance().getOwnRecordsNodeId(),
     {
       level: meta.level,
       category: meta.category,
@@ -228,7 +228,7 @@ function fanoutGitOpsEvent(payload: GitOpsEventPayload): void {
   const meta = GITOPS_NOTIFICATION_META[payload.stage];
   const reason = payload.reason ? `: ${payload.reason}` : '';
   DatabaseService.getInstance().addNotificationHistory(
-    payload.nodeId ?? NodeRegistry.getInstance().getDefaultNodeId(),
+    payload.nodeId ?? NodeRegistry.getInstance().getOwnRecordsNodeId(),
     {
       level: meta.level,
       category: meta.category,

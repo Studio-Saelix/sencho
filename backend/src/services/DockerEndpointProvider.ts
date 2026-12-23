@@ -1,6 +1,7 @@
 import dns from 'dns';
 import net from 'net';
 import DockerController from './DockerController';
+import { NodeRegistry } from './NodeRegistry';
 import SelfIdentityService from './SelfIdentityService';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -150,7 +151,9 @@ async function resolveUncached(endpoint: string | undefined): Promise<DockerEndp
 
   let containers: ListedContainer[];
   try {
-    containers = await DockerController.getInstance().getDocker().listContainers() as ListedContainer[];
+    // This machine's daemon, never the default node's: a remote node can be the default.
+    const localNodeId = NodeRegistry.getInstance().getLocalNodeId();
+    containers = await DockerController.getInstance(localNodeId ?? undefined).getDocker().listContainers() as ListedContainer[];
   } catch (error) {
     return { state: 'unresolved', reason: `Could not list containers to find the Docker endpoint: ${getErrorMessage(error, 'list failed')}` };
   }

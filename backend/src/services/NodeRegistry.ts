@@ -119,6 +119,28 @@ export class NodeRegistry extends EventEmitter {
     }
 
     /**
+     * The node id this instance files its own alerts and activity under: its
+     * local node, which is the id its own bell and channel settings are read
+     * with. Without a local node row it is the default node's id.
+     */
+    public getOwnRecordsNodeId(): number {
+        return this.getLocalNodeId() ?? this.getDefaultNodeId();
+    }
+
+    /**
+     * The node ids a notification route can name to mean this instance: its
+     * own, and the default node's. A route saved while a remote node was the
+     * default carries that node's id, and keeps matching for as long as that
+     * node stays the default. Routes are never sent to a remote, so the id has
+     * no other meaning. A mute rule naming a remote is about that remote.
+     */
+    public getOwnRouteNodeIds(): number[] {
+        const own = this.getOwnRecordsNodeId();
+        const defaultId = DatabaseService.getInstance().getDefaultNodeId();
+        return defaultId === null || defaultId === own ? [own] : [own, defaultId];
+    }
+
+    /**
      * Get a node configuration by its ID.
      */
     public getNode(nodeId: number): Node | undefined {

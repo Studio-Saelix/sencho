@@ -12722,6 +12722,44 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
 });
 
 describe('GitSourceService classified plan fingerprint', () => {
+    it('records a failed pull under this instance when a remote node is the default', async () => {
+        const db = DatabaseService.getInstance();
+        const localId = db.getLocalNodeId()!;
+        mockSuccessfulClone({ compose: 'services:\n  web:\n    image: nginx\n', sha: 'eeee0000eeee0000eeee0000eeee0000eeee0000' });
+        const svc = GitSourceService.getInstance();
+        const { FileSystemService } = await import('../services/FileSystemService');
+        await FileSystemService.getInstance().createStack('remote-default-pull');
+        await svc.upsert({
+            stackName: 'remote-default-pull',
+            repoUrl: 'https://github.com/example/repo.git',
+            branch: 'main',
+            composePaths: ['compose.yaml'],
+            contextDir: null,
+            syncEnv: false,
+            envPath: null,
+            authType: 'none',
+            autoApplyOnWebhook: false,
+            autoDeployOnApply: false,
+        });
+        const remoteId = db.addNode({
+            name: 'git-remote-default', type: 'remote', compose_dir: db.getNode(localId)!.compose_dir, is_default: true,
+            api_url: 'https://remote.example.com:1852', api_token: 'tok',
+        });
+        try {
+            vi.spyOn(svc, 'fetchFromGit').mockRejectedValue(new Error('repository unreachable'));
+            await expect(svc.pull('remote-default-pull', { actor: 'alice' })).rejects.toThrow();
+
+            const categories = (nodeId: number) =>
+                db.getStackActivity(nodeId, 'remote-default-pull', { limit: 20 }).map((row) => row.category);
+            expect(categories(localId)).toContain('git_pull_failed');
+            expect(categories(remoteId)).toEqual([]);
+        } finally {
+            vi.restoreAllMocks();
+            db.updateNode(localId, { is_default: true });
+            db.deleteNode(remoteId);
+        }
+    });
+
     it('refuses public apply without a fingerprint and binds the pulled fingerprint', async () => {
         const sha = 'ffff0000ffff0000ffff0000ffff0000ffff0000';
         mockSuccessfulClone({ compose: 'services:\n  web:\n    image: nginx\n', sha });

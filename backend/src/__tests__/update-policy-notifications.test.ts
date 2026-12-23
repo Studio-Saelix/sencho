@@ -66,7 +66,7 @@ beforeEach(async () => {
 });
 
 describe('the routing-key matcher', () => {
-  const baseCtx = { localNodeId: 1, category: 'monitor_alert' as const, level: 'warning' as const, stackLabelIds: [] };
+  const baseCtx = { ownNodeIds: [1], category: 'monitor_alert' as const, level: 'warning' as const, stackLabelIds: [] };
   const rule = {
     node_id: null, stack_patterns: [] as string[], label_ids: null, categories: null, levels: null,
   };
