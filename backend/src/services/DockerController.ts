@@ -5093,7 +5093,10 @@ class DockerController {
    * read from the Engine API alone: no Compose invocation, so it still answers
    * for a stack whose inputs Sencho refuses to hand to Compose. Any state counts
    * (a stopped container is still bound to the stack). Evidence is the same
-   * working-dir or config-file label `smartFallback` trusts, never a name.
+   * working-dir or config-file label `smartFallback` trusts, never a name, plus
+   * a working folder that is this stack's own decrypt overlay. An overlay
+   * container is reported by its short id: its name can carry a project name
+   * from an encrypted value, and callers quote these names.
    * Throws when the engine cannot be listed: callers asking "is anything left
    * behind?" must treat that as unknown, not as none.
    */
@@ -5106,13 +5109,16 @@ class DockerController {
       all: true,
       filters: { label: ['com.docker.compose.project'] },
     });
-    return all
-      .filter((c) => DockerController.containerHasStackDirEvidence(c.Labels, stackDir))
-      .map((c) => ({
+    return all.flatMap((c) => {
+      const workingDir = c.Labels?.['com.docker.compose.project.working_dir'];
+      const fromOverlay = !!workingDir && isStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
+      if (!fromOverlay && !DockerController.containerHasStackDirEvidence(c.Labels, stackDir)) return [];
+      return [{
         Id: c.Id,
-        Name: c.Names?.[0]?.replace(/^\//, '') ?? c.Id,
+        Name: fromOverlay ? c.Id.slice(0, 12) : c.Names?.[0]?.replace(/^\//, '') ?? c.Id,
         State: c.State ?? 'unknown',
-      }));
+      }];
+    });
   }
 
   /** UI listing path: smartFallback, or empty list if it throws. */

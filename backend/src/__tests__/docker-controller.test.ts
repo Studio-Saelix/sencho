@@ -6525,4 +6525,17 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
     expect(await DockerController.getInstance(1)
       .teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true })).toEqual({ safe: true });
   });
+
+  // A delete whose stack folder is gone, or whose Compose inputs are refused,
+  // asks only which containers are still bound to the stack.
+  it('reports containers from the stack\'s own overlay as still bound to it, by id', async () => {
+    mockDocker.listContainers.mockResolvedValue([
+      { ...runningFrom(overlay('1', 'shop'), 'sealed-name'), Id: 'a1b2c3d4e5f6a7b8', Names: ['/sealed-name-web-1'] },
+      { ...runningFrom(overlay('1', 'copy'), 'other'), Id: 'other-stack' },
+      { ...runningFrom(overlay('2', 'shop'), 'elsewhere'), Id: 'other-node' },
+    ]);
+
+    expect(await DockerController.getInstance(1).listContainersBoundToStackDir('shop'))
+      .toEqual([{ Id: 'a1b2c3d4e5f6a7b8', Name: 'a1b2c3d4e5f6', State: 'running' }]);
+  });
 });
