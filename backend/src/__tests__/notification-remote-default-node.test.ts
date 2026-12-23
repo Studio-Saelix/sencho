@@ -6,6 +6,8 @@
  * is about that node and never silences this instance.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import request from 'supertest';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTestDb';
 
@@ -186,6 +188,47 @@ describe('alerts raised by this instance while a remote node is the default', ()
 
     expect(await bell(localId)).toEqual(['filed after']);
     expect(db.getNotificationHistory(remoteId).map((row) => row.message)).toEqual(['filed before']);
+  });
+});
+
+describe('records this instance writes itself while a remote node is the default', () => {
+  it('file a failed image update alert in its own bell', async () => {
+    const { ImageUpdateService } = await import('../services/ImageUpdateService');
+    const capabilities = await import('../helpers/remoteCapabilities');
+    vi.spyOn(capabilities, 'probeRemoteCapability').mockResolvedValue({ kind: 'unsupported' });
+    const stackDir = path.join(process.env.COMPOSE_DIR!, 'web');
+    fs.mkdirSync(stackDir);
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  app:\n    image: nginx:latest\n');
+    const updates = ImageUpdateService.getInstance();
+    vi.spyOn(updates, 'checkImage').mockResolvedValue({ hasUpdate: true });
+    vi.spyOn(NotificationService.getInstance(), 'dispatchAlert').mockRejectedValue(new Error('alert failed'));
+
+    expect(updates.triggerManualRefresh()).toBe(true);
+    await vi.waitFor(() => expect(updates.isChecking()).toBe(false), { timeout: 15_000 });
+
+    expect(await bell(localId)).toEqual(['Failed to notify about image updates for stack "web": alert failed']);
+    expect(DatabaseService.getInstance().getNotificationHistory(remoteId)).toEqual([]);
+  }, 20_000);
+
+  it('have the stack link cleared at startup when they are about Sencho\'s own container', async () => {
+    const { clearSelfContainerNotificationRouting } = await import('../bootstrap/startup');
+    const SelfIdentityService = (await import('../services/SelfIdentityService')).default;
+    vi.spyOn(SelfIdentityService.getInstance(), 'getIdentity').mockReturnValue({
+      containerId: 'a'.repeat(64), containerName: 'sencho', composeProjectName: 'sencho', imageId: null, networkNames: [], volumeNames: [],
+    });
+    const db = DatabaseService.getInstance();
+    for (const nodeId of [localId, remoteId]) {
+      db.addNotificationHistory(nodeId, {
+        level: 'error', category: 'monitor_alert', actor_username: 'system:docker-events',
+        message: 'sencho crashed', timestamp: Date.now(), stack_name: 'sencho', container_name: 'sencho',
+      });
+    }
+
+    clearSelfContainerNotificationRouting();
+
+    const links = (nodeId: number) => db.getNotificationHistory(nodeId).map((row) => row.stack_name ?? null);
+    expect(links(localId)).toEqual([null]);
+    expect(links(remoteId)).toEqual(['sencho']);
   });
 });
 

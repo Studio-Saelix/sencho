@@ -127,7 +127,8 @@ export function reconcilePilotComposeDir(): boolean {
   return true;
 }
 
-function clearSelfContainerNotificationRouting(): void {
+/** Exported so the node it clears is directly testable. */
+export function clearSelfContainerNotificationRouting(): void {
   const identity = SelfIdentityService.getInstance().getIdentity();
   const changed = DatabaseService.getInstance().clearSelfContainerNotificationRouting(
     NodeRegistry.getInstance().getOwnRecordsNodeId(),
