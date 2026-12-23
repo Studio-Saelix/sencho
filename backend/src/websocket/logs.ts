@@ -5,6 +5,7 @@ import { ComposeService } from '../services/ComposeService';
 import { isValidStackName } from '../utils/validation';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
+import { acceptUpgrade } from './accept';
 
 /**
  * Handle `/api/stacks/:stackName/logs` WebSocket upgrades. Streams the
@@ -18,7 +19,7 @@ export function handleLogsWs(
 ): void {
   const { nodeId, stackName } = opts;
   const logsWss = new WebSocketServer({ noServer: true });
-  logsWss.handleUpgrade(req, socket, head, (ws) => {
+  acceptUpgrade(logsWss, req, socket, head, (ws) => {
     // Close the per-connection server immediately after the upgrade completes.
     // The wss instance is only needed to negotiate the handshake; keeping it
     // open accumulates listeners and allocates memory for every connection.

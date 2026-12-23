@@ -566,12 +566,40 @@ export class StackFileRootsService {
 
   /**
    * The cached recovery roots of a stack, or null when none are cached. Never
-   * renders, so a node-wide read can use what other requests already paid for
-   * and fall back to the node-wide check for the rest.
+   * renders, so a node-wide read can use what other requests already paid for.
    */
   peekFsRoots(stackName: string): FsRootListing | null {
     const cached = fsRootsCache.get(this.cacheKey(stackName));
     return cached && cached.expiresAt > Date.now() ? cached.listing : null;
+  }
+
+  /**
+   * What is known of a stack's roots without a render: its source directory. The
+   * binds are unknown, so the outcome is the one a model that will not render has.
+   * A name `listFsRoots` refuses is refused here too, so both answer alike.
+   */
+  async sourceOnlyFsRoots(stackName: string): Promise<FsRootListing> {
+    if (!isValidStackName(stackName)) {
+      throw Object.assign(new Error('Invalid stack name'), { code: 'INVALID_STACK_NAME' });
+    }
+    return { outcome: 'unrenderable', roots: [await this.sourceDeclaration(stackName)] };
+  }
+
+  private async sourceDeclaration(stackName: string): Promise<FsRootDeclaration> {
+    const probed = await probeBindRootAccess(path.join(FileSystemService.getInstance(this.nodeId).getBaseDir(), stackName));
+    return {
+      rootId: STACK_SOURCE_ROOT_ID,
+      role: 'stack_source',
+      senchoPath: probed.canonical,
+      declaredSources: [],
+      mounts: [],
+      label: 'Stack source',
+      accessible: probed.accessible,
+      isDirectory: probed.isDir,
+      dangerous: false,
+      managedSourceOverlap: false,
+      readonly: false,
+    };
   }
 
   /**
@@ -592,20 +620,7 @@ export class StackFileRootsService {
     }
     const baseDir = FileSystemService.getInstance(this.nodeId).getBaseDir();
     const stackDir = path.join(baseDir, stackName);
-    const canonicalStackDir = await probeBindRootAccess(stackDir);
-    const source: FsRootDeclaration = {
-      rootId: STACK_SOURCE_ROOT_ID,
-      role: 'stack_source',
-      senchoPath: canonicalStackDir.canonical,
-      declaredSources: [],
-      mounts: [],
-      label: 'Stack source',
-      accessible: canonicalStackDir.accessible,
-      isDirectory: canonicalStackDir.isDir,
-      dangerous: false,
-      managedSourceOverlap: false,
-      readonly: false,
-    };
+    const source = await this.sourceDeclaration(stackName);
     const model = await renderStackModel(this.nodeId, stackName);
     if (model === 'unrenderable') return { outcome: 'unrenderable', roots: [source] };
     if (model === null) {
@@ -618,7 +633,7 @@ export class StackFileRootsService {
     for (const group of (await this.groupBinds(model, stackDir)).values()) {
       // A bind of the stack directory itself is the stack source root, declared
       // a second time: its declarations are aliases of that root.
-      if (group.canonical === stackDir || group.canonical === canonicalStackDir.canonical) {
+      if (group.canonical === stackDir || group.canonical === source.senchoPath) {
         source.declaredSources.push(...group.declaredSources);
         source.mounts.push(...group.mounts);
         continue;

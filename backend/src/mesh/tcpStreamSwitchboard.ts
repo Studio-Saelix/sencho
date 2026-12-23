@@ -17,6 +17,7 @@ import {
 import { lookupContainerIp } from './containerLookup';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isDebugEnabled } from '../utils/debug';
+import { getErrorMessage } from '../utils/errors';
 
 /**
  * Sencho Mesh TCP stream switchboard.
@@ -260,7 +261,7 @@ export class TcpStreamSwitchboard {
     public handleJsonFrame(frame: JsonFrame): boolean {
         switch (frame.t) {
             case 'tcp_open':
-                void this.onTcpOpen(frame);
+                this.onTcpOpen(frame).catch((err: unknown) => this.onTcpOpenFailed(frame.s, err));
                 return true;
             case 'tcp_open_ack':
                 if (frame.s < AGENT_REVERSE_ID_BASE) return false;
@@ -310,6 +311,20 @@ export class TcpStreamSwitchboard {
         }
         this.refreshIdleTimer(frame.streamId);
         return true;
+    }
+
+    /** Refuse a `tcp_open` whose resolve or dial threw, e.g. on an invalid port. */
+    private onTcpOpenFailed(streamId: number, err: unknown): void {
+        if (isDebugEnabled()) {
+            console.warn(`[${this.logLabel}:diag] tcp_open failed:`, sanitizeForLog(getErrorMessage(err, 'unknown')));
+        }
+        if (this.tcpStreams.get(streamId)?.socket === null) {
+            this.tcpStreams.delete(streamId);
+            this.clearIdleTimer(streamId);
+        }
+        try {
+            this.ctx.ws.send(encodeJsonFrame({ t: 'tcp_open_ack', s: streamId, ok: false, err: 'agent_error' }));
+        } catch { /* ignore */ }
     }
 
     private async onTcpOpen(frame: { s: number; stack: string; service: string; port: number }): Promise<void> {

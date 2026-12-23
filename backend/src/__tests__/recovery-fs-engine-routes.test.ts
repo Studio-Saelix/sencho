@@ -20,7 +20,10 @@ import { setupTestDb, cleanupTestDb, loginAsTestAdmin } from './helpers/setupTes
 import type { HelperRunSpec } from '../services/recovery/restic/helperRunner';
 import type { GitOpsApplicationRow } from '../services/gitops/types';
 
-const models = vi.hoisted(() => ({ byStack: {} as Record<string, Array<{ source: string; target: string; read_only?: boolean }>> }));
+const models = vi.hoisted(() => ({
+  byStack: {} as Record<string, Array<{ source: string; target: string; read_only?: boolean }>>,
+  volumesByStack: {} as Record<string, string[]>,
+}));
 
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
@@ -54,7 +57,7 @@ vi.mock('../services/ComposeService', () => ({
               },
             },
             networks: {},
-            volumes: {},
+            volumes: Object.fromEntries((models.volumesByStack[stackName] ?? []).map((name) => [name, { name }])),
           }),
           stderr: '',
           timedOut: false,
@@ -84,6 +87,8 @@ let daemonView: Record<string, string> = {};
 let nestedMounts: string[] = [];
 let helperRuns: HelperRunSpec[] = [];
 let containers: Array<Record<string, unknown>> = [];
+/** Named volumes that exist on the daemon. */
+let volumes: string[] = [];
 /** Names the work-directory probe reports at a root's top level. */
 let topWorkDirs: string[] = [];
 /** What the daemon says its data root is; undefined when it does not say. */
@@ -94,6 +99,10 @@ function fakeHelper() {
     run: async (spec: HelperRunSpec) => {
       helperRuns.push(spec);
       const source = spec.mounts.source;
+      if (spec.profile === 'probe' && typeof source === 'string') {
+        spec.onStdoutLine?.(JSON.stringify({ dev: 1, ino: 2, uid: 0, gid: 0, mode: 16877 }));
+        return { exitCode: 0, stderrTail: '', aborted: false, killed: false };
+      }
       const hostPath = typeof source === 'object' && source !== null ? source.hostPath : '';
       const real = daemonView[hostPath] ?? hostPath;
       let stat: fs.BigIntStats;
@@ -149,7 +158,12 @@ async function stubDocker(): Promise<void> {
     info: async () => ({ ID: 'engine-fs', ...(dockerRootDir === undefined ? {} : { DockerRootDir: dockerRootDir }) }),
     listVolumes: async () => ({ Volumes: [] }),
     listContainers: async () => containers,
-    getVolume: () => ({ inspect: async () => { throw Object.assign(new Error('no such volume'), { statusCode: 404 }); } }),
+    getVolume: (name: string) => ({
+      inspect: async () => {
+        if (!volumes.includes(name)) throw Object.assign(new Error('no such volume'), { statusCode: 404 });
+        return { Name: name, Driver: 'local', Labels: {}, CreatedAt: '2026-01-01T00:00:00Z' };
+      },
+    }),
     getContainer: (id: string) => ({
       inspect: async () => ({ Name: `/${id}`, State: { Running: true, StartedAt: '2026-01-01T00:00:00Z' }, HostConfig: { RestartPolicy: { Name: 'no' } } }),
     }),
@@ -324,10 +338,12 @@ beforeEach(async () => {
   fs.rmSync(process.env.COMPOSE_DIR as string, { recursive: true, force: true });
   fs.mkdirSync(process.env.COMPOSE_DIR as string, { recursive: true });
   models.byStack = {};
+  models.volumesByStack = {};
   daemonView = {};
   nestedMounts = [];
   helperRuns = [];
   containers = [];
+  volumes = [];
   topWorkDirs = [];
   dockerRootDir = '/var/lib/docker';
   await stubDocker();
@@ -3724,5 +3740,332 @@ describe('reading a directory\'s points', () => {
     const viewer = await editorOf('web');
     expect((await browse(viewer)).status).toBe(403);
     expect((await browse(adminCookie)).status).toBe(400);
+  });
+});
+
+describe('one access rule for a storage, whichever recovery route is asked', () => {
+  const ACCOUNTS = ['administrator', 'operator', 'editor', 'reader'] as const;
+  type Account = typeof ACCOUNTS[number];
+  const EVERYONE: readonly Account[] = ACCOUNTS;
+  const ADMINISTRATOR: readonly Account[] = ['administrator'];
+  const NODE_WIDE: readonly Account[] = ['administrator', 'operator'];
+  const STACK: readonly Account[] = ['administrator', 'operator', 'editor'];
+
+  const HAND_STARTED = {};
+  const OF_WEB = { 'com.docker.compose.project': 'web', 'com.docker.compose.service': 'app' };
+
+  interface Case {
+    kind: 'directory' | 'volume';
+    /** Whether the stack still exists, and the labels of each container that mounts the storage. */
+    stack: boolean;
+    mountedBy: Array<Record<string, string>>;
+    /** False when none of Sencho's own mounts covers the directory. */
+    placed?: false;
+    /** True when the stack's own model declares the storage. */
+    declared?: true;
+    /** True when another stack on the node has a model that does not render. */
+    besideBroken?: true;
+    read: readonly Account[];
+    edit: readonly Account[];
+    /** True when the overwrite stopped a container started by hand that is gone now. */
+    stoppedByHand?: true;
+    /** True when the overwrite recorded a stack that has been deleted since. */
+    recordedDeleted?: true;
+    /** Who may cancel, where it is not `edit`. */
+    cancel?: readonly Account[];
+  }
+  const CASES: Record<string, Case> = {
+    'a directory only a container started by hand binds': { kind: 'directory', stack: false, mountedBy: [HAND_STARTED], read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a directory Sencho cannot place and nothing binds': { kind: 'directory', stack: false, mountedBy: [], placed: false, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a directory nothing uses': { kind: 'directory', stack: false, mountedBy: [], read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume only a container started by hand mounts': { kind: 'volume', stack: false, mountedBy: [HAND_STARTED], read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a directory nothing uses, after its overwrite stopped a container started by hand': { kind: 'directory', stack: false, mountedBy: [], stoppedByHand: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume nothing uses, after its overwrite stopped a container started by hand': { kind: 'volume', stack: false, mountedBy: [], stoppedByHand: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a directory nothing uses, after its overwrite recorded a stack deleted since': { kind: 'directory', stack: false, mountedBy: [], recordedDeleted: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume nothing uses, after its overwrite recorded a stack deleted since': { kind: 'volume', stack: false, mountedBy: [], recordedDeleted: true, stoppedByHand: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume nothing uses': { kind: 'volume', stack: false, mountedBy: [], read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a directory nothing uses, beside a stack that does not render': { kind: 'directory', stack: false, mountedBy: [], besideBroken: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a volume nothing uses, beside a stack that does not render': { kind: 'volume', stack: false, mountedBy: [], besideBroken: true, read: ADMINISTRATOR, edit: ADMINISTRATOR },
+    'a directory a stack\'s container binds, beside a stack that does not render': { kind: 'directory', stack: true, mountedBy: [OF_WEB], besideBroken: true, read: EVERYONE, edit: NODE_WIDE },
+    'a directory a stack without containers declares, beside a stack that does not render': { kind: 'directory', stack: true, mountedBy: [], declared: true, besideBroken: true, read: EVERYONE, edit: NODE_WIDE },
+    'a volume a stack without containers declares, beside a stack that does not render': {
+      kind: 'volume', stack: true, mountedBy: [], declared: true, besideBroken: true, read: EVERYONE, edit: NODE_WIDE,
+      // Cancelling reads the recorded stacks of a volume and renders none.
+      cancel: STACK,
+    },
+    'a directory a stack uses': { kind: 'directory', stack: true, mountedBy: [OF_WEB], read: EVERYONE, edit: STACK },
+    'a directory a stack and a container started by hand use': { kind: 'directory', stack: true, mountedBy: [OF_WEB, HAND_STARTED], read: EVERYONE, edit: NODE_WIDE },
+    'a directory Sencho cannot place and a stack\'s container binds': { kind: 'directory', stack: true, mountedBy: [OF_WEB], placed: false, read: EVERYONE, edit: NODE_WIDE },
+    'a volume a stack uses': { kind: 'volume', stack: true, mountedBy: [OF_WEB], read: EVERYONE, edit: STACK },
+  };
+
+  const cookies = {} as Record<Account, string>;
+  beforeAll(async () => {
+    cookies.administrator = adminCookie;
+    const operator = await loginNewUser('one-rule-operator');
+    DatabaseService.getInstance().updateUser(operator.userId, { role: 'node-admin' });
+    cookies.operator = operator.cookie;
+    const editor = await loginNewUser('one-rule-editor');
+    DatabaseService.getInstance().addRoleAssignment({
+      user_id: editor.userId, role: 'node-admin', resource_type: 'stack', resource_id: 'web', node_id: nodeId,
+    });
+    cookies.editor = editor.cookie;
+    cookies.reader = (await loginNewUser('one-rule-reader')).cookie;
+  });
+
+  /** One finished point of the storage and one overwrite of it that did not settle. */
+  async function world(c: Case): Promise<{ storageId: string; storageKey: string; pointId: string; intentId: string; operationId: string }> {
+    if (c.besideBroken) stackDir('broken');
+    const data = dataDir('web');
+    const locator = c.kind === 'volume' ? 'web_data' : data;
+    if (!c.stack) {
+      fs.rmSync(path.join(process.env.COMPOSE_DIR as string, 'web'), { recursive: true, force: true });
+      StackFileRoots.StackFileRootsService.invalidateNode(nodeId);
+    }
+    if (c.declared && c.kind === 'volume') models.volumesByStack.web = [locator];
+    if (c.declared && c.kind === 'directory') models.byStack.web = [{ source: locator, target: '/data' }];
+    containers = c.mountedBy.map((labels, index) => ({
+      Id: `c${index}`, Names: [`/c${index}`], State: 'running', Labels: labels,
+      Mounts: [c.kind === 'volume' ? { Type: 'volume', Name: locator, RW: true } : { Type: 'bind', Source: locator, RW: true }],
+    }));
+    const DockerController = (await import('../services/DockerController')).default;
+    vi.spyOn(DockerController, 'resolveProjectNameMap').mockResolvedValue(new Map(c.stack ? [['web', 'web']] : []));
+    if (c.placed === false) {
+      const SelfIdentityService = (await import('../services/SelfIdentityService')).default;
+      vi.spyOn(SelfIdentityService.getInstance(), 'getBindMounts').mockResolvedValue([{ source: '/srv/elsewhere', destination: '/app/elsewhere' }]);
+    }
+
+    const ownerNodeKey = 'docker-engine:engine-fs';
+    const storage = identityStore.StorageIdentityStore.getInstance().observe({
+      ownerNodeKey, kind: c.kind === 'volume' ? 'named_volume' : 'bind_root', locator, generationToken: 'g1',
+      dependents: c.stack ? [{ stackName: 'web', serviceName: 'app' }] : [],
+    });
+    const repositoryId = repositories.RecoveryRepositoryStore.getInstance().getActive()!.id;
+    const operationId = randomUUID();
+    recoveryDbModule.recoveryDb().prepare(`INSERT INTO recovery_operations (id, idempotency_key, kind, storage_id, actor, transport, state, error_class, process_epoch, created_at, updated_at)
+      VALUES (?, ?, 'restore', ?, 'admin', 'local', 'completion_unknown', 'interrupted', 'old', 1, 1)`).run(operationId, randomUUID(), storage.id);
+    const point = points.RecoveryPointStore.getInstance().begin({
+      kind: 'root', storageId: storage.id, expectedGenerationToken: 'g1', repositoryId,
+      trigger: 'manual', actor: 'admin', sourceOperationId: operationId, sourceNodeKey: ownerNodeKey, engineId: 'restic',
+    });
+    points.RecoveryPointStore.getInstance().finalize(point.id, {
+      status: 'succeeded',
+      evidence: { snapshotId: 's', capture: { fileCount: 1, byteCount: 1, skippedCount: 0 }, exclusions: [], consistency: 'unknown' },
+    });
+    const intent = intentsStore().recordOverwrite({
+      operationId, pointId: point.id, targetVolume: c.kind === 'volume' ? locator : `fs:${storage.storageKey}`,
+      ...(c.kind === 'volume' ? {} : { targetPaths: { senchoPath: locator, hostPath: locator, aliases: [] } }),
+      actor: 'admin', processEpoch: 'old', stagingVolume: `sencho-recovery-stage-${randomUUID()}`,
+      expectedGenerationToken: 'g1', dependentStacks: c.stack || c.recordedDeleted ? ['web'] : [],
+    });
+    // What the overwrite stopped, as the admission records it: every container
+    // that mounted the storage, and one that has been removed since.
+    const stopped = [
+      ...c.mountedBy.map((labels, index) => ({ containerId: `c${index}`, stackName: labels['com.docker.compose.project'] ?? null })),
+      ...(c.stoppedByHand ? [{ containerId: 'gone', stackName: null }] : []),
+    ];
+    const { RestoreFenceStore } = await import('../services/recovery/restoreFence');
+    RestoreFenceStore.getInstance().recordMembers(intent.id, stopped.map((member) => ({
+      ...member, containerName: member.containerId, projectName: member.stackName, restartPolicy: { Name: 'no' }, wasRunning: true,
+    })));
+    return { storageId: storage.id, storageKey: storage.storageKey, pointId: point.id, intentId: intent.id, operationId };
+  }
+
+  type World = Awaited<ReturnType<typeof world>>;
+  const get = (url: string, who: Account) => request(app).get(url).set('Cookie', cookies[who]);
+  const post = (url: string, who: Account, body: Record<string, unknown>) => request(app).post(url).set('Cookie', cookies[who]).send(body);
+  const ROUTES: Record<string, { access: 'read' | 'edit'; send: (w: World, who: Account) => request.Test }> = {
+    browse: { access: 'read', send: (w, who) => get(`/api/recovery/points/${w.pointId}/browse?path=/db.sqlite`, who) },
+    history: { access: 'read', send: (w, who) => get(`/api/recovery/storage/${w.storageId}/points`, who) },
+    'operation read': { access: 'read', send: (w, who) => get(`/api/recovery/operations/${w.operationId}`, who) },
+    'restore to a new volume': { access: 'edit', send: (w, who) => post(`/api/recovery/points/${w.pointId}/restore`, who, { idempotencyKey: randomUUID(), targetVolumeName: 'restored_all' }) },
+    'restore of one path': { access: 'edit', send: (w, who) => post(`/api/recovery/points/${w.pointId}/restore/path`, who, { idempotencyKey: randomUUID(), targetVolumeName: 'restored_one', path: '/db.sqlite' }) },
+    verify: { access: 'edit', send: (w, who) => post(`/api/recovery/points/${w.pointId}/verify`, who, { idempotencyKey: randomUUID() }) },
+    'overwrite preview': { access: 'edit', send: (w, who) => post(`/api/recovery/points/${w.pointId}/overwrite/preview`, who, {}) },
+    overwrite: {
+      access: 'edit',
+      send: (w, who) => post(`/api/recovery/points/${w.pointId}/overwrite`, who, { idempotencyKey: randomUUID(), confirmationToken: 'a'.repeat(64), confirmVolumeName: 'web_data' }),
+    },
+    'operation cancel': { access: 'edit', send: (w, who) => post(`/api/recovery/operations/${w.operationId}/cancel`, who, {}) },
+    'lock release': { access: 'edit', send: (w, who) => post('/api/recovery/locks/release', who, { scope: 'storage', resourceKey: w.storageKey }) },
+    resolve: { access: 'edit', send: (w, who) => post(`/api/recovery/restores/${w.intentId}/resolve`, who, { action: 'release_fence' }) },
+  };
+
+  it.each(Object.keys(CASES))('holds every route to it for %s', async (name) => {
+    const c = CASES[name];
+    const answers: Record<string, Account[]> = {};
+    const expected: Record<string, Account[]> = {};
+    for (const [route, { access }] of Object.entries(ROUTES)) {
+      answers[route] = [];
+      expected[route] = [...(route === 'operation cancel' && c.cancel ? c.cancel : c[access])];
+    }
+    const w = await world(c);
+    for (const [route, { send }] of Object.entries(ROUTES)) {
+      for (const who of ACCOUNTS) {
+        const before = operationCount();
+        const res = await send(w, who);
+        await service().whenIdleForTests();
+        if (res.status !== 403) {
+          answers[route].push(who);
+          continue;
+        }
+        expect(res.body, `${route} as ${who}`).toMatchObject({ errorClass: 'permission_denied', code: 'PERMISSION_DENIED' });
+        expect(operationCount(), `${route} as ${who}`).toBe(before);
+      }
+    }
+    expect(answers).toEqual(expected);
+  });
+
+  it.each([
+    'a directory only a container started by hand binds',
+    'a directory Sencho cannot place and nothing binds',
+    'a directory a stack and a container started by hand use',
+  ])('lists %s to the accounts that may read its points', async (name) => {
+    const w = await world(CASES[name]);
+    // The node-wide listing reads the stacks from the cache only.
+    if (CASES[name].stack) await listing('web');
+    for (const who of ['administrator', 'operator', 'reader'] as const) {
+      const res = await get('/api/recovery/storage', who);
+      expect(res.status).toBe(200);
+      const listed = (res.body.roots as Array<Record<string, unknown>>).some((root) => root.storageId === w.storageId);
+      expect(listed, who).toBe(CASES[name].read.includes(who));
+    }
+  });
+
+  /** The node-wide listing as an account sees it, and whether it names the storage. */
+  async function listsNodeWide(who: Account, w: World, locator: string): Promise<boolean> {
+    const res = await get('/api/recovery/storage', who);
+    expect(res.status).toBe(200);
+    const named = (res.body.roots as Array<Record<string, unknown>>).some((root) => root.storageId === w.storageId);
+    expect(JSON.stringify(res.body).includes(locator), who).toBe(named);
+    return named;
+  }
+
+  /** A recorded directory outside every stack directory, with one point. */
+  async function sharedDirectory(name: string): Promise<{ w: World; locator: string }> {
+    const w = await world(CASES['a directory nothing uses']);
+    const locator = path.join(shared, name);
+    fs.mkdirSync(locator, { recursive: true });
+    recoveryDbModule.recoveryDb().prepare('UPDATE recovery_storage_identities SET locator = ? WHERE id = ?').run(locator, w.storageId);
+    return { w, locator };
+  }
+
+  it.each(['nothing cached', 'a stack that does not render'])('lists a directory no stack uses to an administrator only, with %s', async (state) => {
+    const { w, locator } = await sharedDirectory('detached');
+    stackDir(state === 'nothing cached' ? 'other' : 'broken');
+    for (const who of ACCOUNTS) {
+      StackFileRoots.StackFileRootsService.invalidateNode(nodeId);
+      const listed = await listsNodeWide(who, w, locator);
+      expect(listed, who).toBe(who === 'administrator');
+      expect((await ROUTES.history.send(w, who)).status, who).toBe(listed ? 200 : 403);
+    }
+  });
+
+  it('lists a directory a stopped stack declares to every account that may read it, with nothing cached', async () => {
+    const { w, locator } = await sharedDirectory('stopped-stack');
+    stackDir('web');
+    models.byStack.web = [{ source: locator, target: '/data' }];
+    for (const who of ACCOUNTS) {
+      StackFileRoots.StackFileRootsService.invalidateNode(nodeId);
+      expect(await listsNodeWide(who, w, locator), who).toBe(true);
+      expect((await ROUTES.history.send(w, who)).status, who).toBe(200);
+    }
+  });
+
+  it('reads the stacks for the node-wide listing only when who may see a directory depends on it', async () => {
+    const { w, locator } = await sharedDirectory('render-cost');
+    // Two directories the cache cannot place, beside a stack that never caches.
+    const second = path.join(shared, 'render-cost-2');
+    fs.mkdirSync(second, { recursive: true });
+    const { id: other } = identityStore.StorageIdentityStore.getInstance().observe({
+      ownerNodeKey: 'docker-engine:engine-fs', kind: 'bind_root', locator: second, generationToken: 'g2', dependents: [],
+    });
+    points.RecoveryPointStore.getInstance().begin({
+      kind: 'root', storageId: other, expectedGenerationToken: 'g2', repositoryId: repositories.RecoveryRepositoryStore.getInstance().getActive()!.id,
+      trigger: 'manual', actor: 'admin', sourceOperationId: w.operationId, sourceNodeKey: 'docker-engine:engine-fs', engineId: 'restic',
+    });
+    stackDir('broken');
+    const read = vi.spyOn(StackFileRoots.StackFileRootsService.prototype, 'listFsRoots');
+    expect(await listsNodeWide('administrator', w, locator)).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+    expect(await listsNodeWide('reader', w, locator)).toBe(false);
+    expect(read).toHaveBeenCalledTimes(1);
+
+    // A stack's own directory, and what is inside it, needs no render to place.
+    read.mockClear();
+    recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_points WHERE storage_id = ?').run(other);
+    const data = dataDir('web');
+    recoveryDbModule.recoveryDb().prepare('UPDATE recovery_storage_identities SET locator = ? WHERE id = ?').run(data, w.storageId);
+    expect(await listsNodeWide('reader', w, data)).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['has a point', true, ADMINISTRATOR],
+    ['has never held a point', false, NODE_WIDE],
+  ] as const)('admits a capture of a volume no stack uses that %s, beside a stack that does not render', async (_name, hasPoint, admitted) => {
+    volumes = ['web_data'];
+    if (hasPoint) await world(CASES['a volume nothing uses, beside a stack that does not render']);
+    else stackDir('broken');
+    recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_restore_intents').run();
+    const captured: Account[] = [];
+    for (const who of [...ACCOUNTS].reverse()) {
+      const before = operationCount();
+      const res = await post('/api/recovery/storage/points', who, { volumeName: 'web_data', idempotencyKey: randomUUID() });
+      await service().whenIdleForTests();
+      expect([202, 403], who).toContain(res.status);
+      expect(operationCount(), who).toBe(before + (res.status === 202 ? 1 : 0));
+      if (res.status === 202) captured.push(who);
+    }
+    // Without a point yet, the first capture makes one: only the first account
+    // that may capture is asked of a volume that has none.
+    expect(captured.at(0)).toBe(admitted.at(-1));
+    expect(captured).not.toContain('reader');
+    expect(captured).not.toContain('editor');
+  });
+
+  it('keeps the points of a stack\'s own directory within reach of the accounts that captured it when its compose file breaks', async () => {
+    stackDir('broken');
+    const rootId = await rootIdOf('broken', 'stack_source');
+    for (const who of ['reader', 'editor'] as const) expect((await capture('broken', rootId, cookies[who])).status, who).toBe(403);
+    for (let round = 0; round < 2; round += 1) {
+      expect((await capture('broken', rootId, cookies.operator)).status).toBe(202);
+      await service().whenIdleForTests();
+    }
+    const row = recoveryDbModule.recoveryDb().prepare(
+      'SELECT p.id AS pointId, p.source_operation_id AS operationId, i.id AS storageId, i.storage_key AS storageKey FROM recovery_points p JOIN recovery_storage_identities i ON i.id = p.storage_id LIMIT 1',
+    ).get() as Omit<World, 'intentId'>;
+    const w: World = { ...row, intentId: '' };
+    const denied: string[] = [];
+    for (const [route, { access, send }] of Object.entries(ROUTES)) {
+      if (route === 'resolve') continue;
+      for (const who of ACCOUNTS) {
+        const allowed = access === 'read' ? EVERYONE : NODE_WIDE;
+        const res = await send(w, who);
+        await service().whenIdleForTests();
+        if ((res.status !== 403) !== allowed.includes(who)) denied.push(`${route} as ${who}: ${res.status}`);
+      }
+    }
+    expect(denied).toEqual([]);
+  });
+
+  it('lets the editor who started an overwrite of a volume read and cancel it when no capture recorded the stack yet', async () => {
+    const w = await world({ ...CASES['a volume a stack uses'], mountedBy: [], declared: true });
+    recoveryDbModule.recoveryDb().prepare('DELETE FROM recovery_storage_dependents').run();
+    expect((await ROUTES['operation read'].send(w, 'editor')).status).toBe(200);
+    expect((await ROUTES['operation cancel'].send(w, 'editor')).status).not.toBe(403);
+  });
+
+  it('keeps refusing to overwrite a directory no stack declares, for an administrator too', async () => {
+    const w = await world(CASES['a directory only a container started by hand binds']);
+    const preview = await ROUTES['overwrite preview'].send(w, 'administrator');
+    expect(preview.status).toBe(200);
+    expect(preview.body.target.eligible).toBe(false);
+    expect(preview.body.confirmation.token).toBeNull();
+    const before = operationCount();
+    const start = await ROUTES.overwrite.send(w, 'administrator');
+    expect(start.status).toBeGreaterThanOrEqual(400);
+    expect(start.status).not.toBe(403);
+    expect(operationCount()).toBe(before);
   });
 });

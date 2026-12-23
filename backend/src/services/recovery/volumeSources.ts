@@ -370,9 +370,9 @@ export type DependentResolution =
   | {
       kind: 'unrenderable';
       stackName: string;
-      /** What is known: recorded dependents, containers and the volume's own label. */
+      /** What is known: recorded dependents, containers and the models that rendered. */
       dependents: StorageDependent[];
-      /** The dependents found now, as in the resolved kind, up to the model that failed. */
+      /** The dependents found now, as in the resolved kind, from every model that rendered. */
       current: StorageDependent[];
       mountedByContainer: boolean;
       unownedContainer?: boolean;
@@ -454,20 +454,18 @@ export async function resolveVolumeDependents(input: {
   // names a project, and a stack that reuses a deleted stack's name would
   // otherwise become a dependent of a volume it never declared, widening access
   // to the recovery points that stack left behind.
+  let unread: string | null = null;
   if (input.render) {
     const rendered = await mapLimited([...input.knownStackNames], RENDER_CONCURRENCY, async (stackName) => {
       const model = await renderStackModel(input.nodeId, stackName);
       return { stackName, model };
     });
     for (const entry of rendered) {
+      // The other models are still read, so what is known does not depend on
+      // the order of the stacks.
       if (entry.model === 'unrenderable') {
-        return {
-          kind: 'unrenderable',
-          stackName: entry.stackName,
-          dependents: [...found.values()],
-          current: [...current.values()],
-          mountedByContainer,
-        };
+        unread ??= entry.stackName;
+        continue;
       }
       if (entry.model === null) continue;
       for (const resource of Object.values(entry.model.volumes)) {
@@ -476,7 +474,8 @@ export async function resolveVolumeDependents(input: {
     }
   }
 
-  return { kind: 'resolved', dependents: [...found.values()], current: [...current.values()], mountedByContainer };
+  const known = { dependents: [...found.values()], current: [...current.values()], mountedByContainer };
+  return unread === null ? { kind: 'resolved', ...known } : { kind: 'unrenderable', stackName: unread, ...known };
 }
 
 export type RenderResult = ReturnType<typeof parseEffectiveModel> | 'unrenderable' | null;
