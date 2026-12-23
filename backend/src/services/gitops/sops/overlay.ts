@@ -145,7 +145,9 @@ export class GitOpsDecryptOverlay {
     await this.destroy(args.binding.nodeId, args.binding.stackName, args.binding.operationId);
 
     // Recorded before the overlay exists, so Compose never runs from a folder
-    // the project-claim guard would not recognize later.
+    // the project-claim guard would not recognize later. Every overlay is
+    // recorded: a deploy, a rollback, a restore, and the validation of a
+    // candidate, which starts no container.
     DatabaseService.getInstance().recordStackDecryptOverlay(
       args.binding.nodeId,
       args.binding.stackName,
@@ -362,6 +364,20 @@ export type DecryptOverlayMatch = 'own' | 'unverified' | 'other';
  */
 export function matchStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): DecryptOverlayMatch {
   return inspectDecryptOverlayPath(candidate, nodeId, stackName).match;
+}
+
+/**
+ * Whether a path reads as a decrypt overlay of any installation, node or stack:
+ * `.../<node>/<stack>/<operation uuid>[/...]`. The folder above is not checked:
+ * `git-secrets` can be a link, and Compose may record the target, whose name
+ * another installation chose. It proves nothing about the owner. The claim
+ * guard uses it to tell when the record decides.
+ */
+export function hasDecryptOverlayForm(candidate: string): boolean {
+  const parts = path.normalize(candidate).split(path.sep);
+  return parts.some((part, at) => /^\d+$/.test(part)
+    && isValidStackName(parts[at + 1] ?? '')
+    && OVERLAY_OPERATION_ID_RE.test(parts[at + 2] ?? ''));
 }
 
 /**

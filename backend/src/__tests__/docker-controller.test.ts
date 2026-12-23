@@ -6545,6 +6545,58 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
       expect(await DockerController.getInstance(1).upProjectClaim('shop', 'shop')).toEqual({ safe: true });
     });
 
+    // A rollback layers an override from the stack folder on top of the files
+    // in the decrypt folder, so the container also names the stack folder.
+    const rolledBackFrom = (dir: string) => {
+      const container = runningFrom(dir);
+      return {
+        ...container,
+        Labels: {
+          ...container.Labels,
+          'com.docker.compose.project.config_files': `${dir}/compose.yaml,/test/compose/shop/.sencho-recovery-1.yml`,
+        },
+      };
+    };
+
+    it('checks the record of a rolled-back container before the files it names', async () => {
+      mockDocker.listContainers.mockResolvedValue([rolledBackFrom(overlay('1', 'shop', UNRECORDED))]);
+      const controller = DockerController.getInstance(1);
+
+      expect(await controller.upProjectClaim('shop', 'shop')).toEqual({ ...refusal, decryptContainerIds: ['c1'] });
+      expect(await controller.teardownProjectClaim('shop', 'shop')).toEqual(refusal);
+      expect(await controller.teardownProjectClaim('shop', 'shop', { requireVolumeAttribution: true })).toEqual(refusal);
+    });
+
+    it('keeps the volumes of a rolled-back container on cleanup', async () => {
+      mockDocker.listContainers.mockResolvedValue([rolledBackFrom(overlay('1', 'shop', UNRECORDED))]);
+      mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'shop_data', Labels: { 'com.docker.compose.project': 'shop' } }] });
+
+      expect(await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop'))
+        .toMatchObject({ removed: 0, remaining: ['shop_data'], reason: 'container-outside-stack' });
+    });
+
+    it.each([
+      ['another data folder', `/srv/elsewhere/git-secrets/1/shop/${UNRECORDED}`],
+      ['another node id', overlay('2', 'shop', UNRECORDED)],
+      ['a context directory in another data folder', `/srv/elsewhere/git-secrets/1/shop/${UNRECORDED}/app`],
+      ['a git-secrets area that is a link to a folder of another name', `/mnt/sealed/1/shop/${UNRECORDED}`],
+    ])('does not accept a rolled-back container from the decrypt folder of %s', async (_label, dir) => {
+      mockDocker.listContainers.mockResolvedValue([rolledBackFrom(dir)]);
+      const controller = DockerController.getInstance(1);
+
+      expect(await controller.upProjectClaim('shop', 'shop')).toMatchObject({ safe: false });
+      expect(await controller.teardownProjectClaim('shop', 'shop')).toMatchObject({ safe: false });
+    });
+
+    it('accepts a rolled-back container whose decrypt folder is recorded', async () => {
+      mockDocker.listContainers.mockResolvedValue([rolledBackFrom(overlay('1', 'shop'))]);
+      const controller = DockerController.getInstance(1);
+
+      expect(await controller.upProjectClaim('shop', 'shop')).toEqual({ safe: true });
+      expect(await controller.teardownProjectClaim('shop', 'shop', { requireVolumeAttribution: true, countOwnDecryptFolders: true }))
+        .toEqual({ safe: true });
+    });
+
     it('still counts it on delete under another project', async () => {
       mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop', UNRECORDED), 'sealed-name')]);
 

@@ -36,7 +36,7 @@ import {
 } from './prunePlan';
 import type { NetworkingNetworkBase } from './network/networkingTypes';
 import { isValidStackName } from '../utils/validation';
-import { claimStackDecryptOverlayPath, decryptOverlayOperationId, isStackDecryptOverlayPath, matchStackDecryptOverlayPath } from './gitops/sops/overlay';
+import { claimStackDecryptOverlayPath, decryptOverlayOperationId, hasDecryptOverlayForm, isStackDecryptOverlayPath, matchStackDecryptOverlayPath } from './gitops/sops/overlay';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, sanitizeForLog } from '../utils/safeLog';
@@ -1710,6 +1710,18 @@ class DockerController {
   private static readonly REMOVED_FOLDER_REMEDY = 'stop or remove that container';
 
   /**
+   * True when a container was started from a decrypt folder that this
+   * installation cannot claim for the stack. A rollback adds an override from
+   * the stack folder to the container's config files, and every installation
+   * with the same compose path writes the same label, so those files are no
+   * evidence for such a container.
+   */
+  private startedFromUnclaimedDecryptFolder(labels: Record<string, string>, stackName: string): boolean {
+    const workingDir = labels['com.docker.compose.project.working_dir'] ?? '';
+    return hasDecryptOverlayForm(workingDir) && !isStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
+  }
+
+  /**
    * Why a container's decrypt folder was not accepted as this stack's
    * own, or null when it was not started from one. The remedy checks ownership
    * first: stopping the stack would also stop another installation's containers
@@ -2222,8 +2234,11 @@ class DockerController {
           reason: 'a container of the Compose project has path labels that disagree',
         };
       }
-      if (paths.stack === stackName) continue;
-      if (paths.stack !== null) {
+      // The files a container names do not make it this stack's when it was
+      // started from a decrypt folder: only the record of that folder does.
+      const needsRecord = this.startedFromUnclaimedDecryptFolder(labels, stackName);
+      if (paths.stack === stackName && !needsRecord) continue;
+      if (paths.stack !== null && paths.stack !== stackName) {
         if (DockerController.isComposeOneOff(labels)) {
           return {
             safe: false,
@@ -2237,7 +2252,7 @@ class DockerController {
           remedy: DockerController.leftoverContainersRemedy(normalizedProject, paths.stack),
         };
       }
-      if (DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
+      if (!needsRecord && DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
       // A container of this project that still records a live folder outside
       // this stack's own is a same-named project running elsewhere. A folder
       // that no longer exists is a moved or renamed stack, which an `up` may
@@ -5287,8 +5302,9 @@ class DockerController {
     if (real !== null && DockerController.pathIsWithin(real, stackDir)) return null;
     // `--project-directory` may point outside the stack folder while `-f`
     // still names the stack's own Compose file. That file is the project's
-    // identity, so the outside project directory is not another live copy.
-    if (DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
+    // identity, so the outside project directory is not another live copy. A
+    // decrypt folder is not such a directory: only its record counts.
+    if (!hasDecryptOverlayForm(workingDir) && DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
     const target = real ?? lexical;
     try {
       const stat = await fs.stat(target);
@@ -5319,12 +5335,13 @@ class DockerController {
     own: { nodeId: number; stackName: string },
   ): Promise<string | null> {
     if (!running || !labels) return null;
-    // `--project-directory` may point elsewhere while the stack's own config
-    // file still defines the project; that is not a removed folder.
-    if (DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
     const workingDir = labels['com.docker.compose.project.working_dir'];
     if (!workingDir || !path.isAbsolute(workingDir)) return null;
     if (isStackDecryptOverlayPath(workingDir, own.nodeId, own.stackName)) return null;
+    // `--project-directory` may point elsewhere while the stack's own config
+    // file still defines the project; that is not a removed folder. For a
+    // decrypt folder only its record counts.
+    if (!hasDecryptOverlayForm(workingDir) && DockerController.containerConfigFilesInStack(labels, stackDir)) return null;
     const lexical = path.resolve(workingDir);
     if (DockerController.pathIsWithin(lexical, stackDir)) return null;
     const real = DockerController.realPathOrNull(lexical);
