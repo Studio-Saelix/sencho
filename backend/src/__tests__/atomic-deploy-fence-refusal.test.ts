@@ -29,6 +29,8 @@ interface FakeChild extends EventEmitter {
 }
 
 const spawned: FakeChild[] = [];
+/** What every spawned command prints: the model, for a `config`. */
+const rendered = { model: '{"services":{}}' };
 
 vi.mock('child_process', async () => {
   const actual = await vi.importActual<typeof import('child_process')>('child_process');
@@ -42,7 +44,7 @@ vi.mock('child_process', async () => {
       child.args = args;
       spawned.push(child);
       setImmediate(() => {
-        child.stdout.emit('data', Buffer.from('{"services":{}}'));
+        child.stdout.emit('data', Buffer.from(rendered.model));
         child.emit('close', 0);
       });
       return child;
@@ -153,6 +155,7 @@ function expectPreviousPointUntouched() {
 
 beforeEach(async () => {
   spawned.length = 0;
+  rendered.model = '{"services":{}}';
   fenced = path.join(composeDir, STACK, 'data');
   stackDir = path.join(composeDir, STACK);
   await fsPromises.rm(stackDir, { recursive: true, force: true });
@@ -250,6 +253,24 @@ describe('an atomic deploy refused before Compose is handed its up leaves the pr
     expectPreviousPointUntouched();
     expect(compensate).not.toHaveBeenCalled();
     expect(begin).not.toHaveBeenCalled();
+  });
+
+  it('refuses an up whose model mounts a directory a restore holds, whichever stack the restore recorded', async () => {
+    const { svc, compensate, begin } = harness();
+    const library = path.join(tmpDir, 'library');
+    await fsPromises.mkdir(library, { recursive: true });
+    holdFence(library);
+    rendered.model = JSON.stringify({
+      name: STACK,
+      services: { web: { image: 'nginx', volumes: [{ type: 'bind', source: library, target: '/data' }] } },
+    });
+    const error = await refusal(svc.deployStack(STACK, undefined, true));
+    expect(m.isDataRestoreFenceError(error), String(error)).toBe(true);
+    expect(composeMutations()).toEqual([]);
+    expectPreviousPointUntouched();
+    expect(compensate).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
   });
 
   it('refuses a deploy a policy block stopped at the verification step, the same way', async () => {

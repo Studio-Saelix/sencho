@@ -151,6 +151,25 @@ describe('POST /api/blueprints/apply-local (node-to-node atomic apply)', () => {
         apply.mockRestore();
     });
 
+    it('returns 409 data_restore with the reason when a data restore holds what the deploy mounts', async () => {
+        const { BlueprintService } = await import('../services/BlueprintService');
+        const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+        const apply = vi.spyOn(BlueprintService.prototype, 'applyLocalUnderLock')
+            .mockRejectedValue(new DataRestoreFenceError('/srv/library', 'stack', 'directory'));
+        const res = await request(app)
+            .post('/api/blueprints/apply-local')
+            .set('Cookie', adminCookie)
+            .send({
+                stackName: 'apply-local-refused',
+                composeContent: 'services:\n  app:\n    image: nginx\n',
+                markerContent: JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 123 }),
+            });
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe('data_restore');
+        expect(res.body.error).toContain('uses the directory "/srv/library"');
+        apply.mockRestore();
+    });
+
     it('rejects a malformed digestPins body', async () => {
         const res = await request(app)
             .post('/api/blueprints/apply-local')

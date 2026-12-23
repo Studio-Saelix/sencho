@@ -40,6 +40,7 @@ import { rollbackCandidatesForApplication } from '../services/gitops/rolloutReco
 import { isValidStackName } from '../utils/validation';
 import { parseIntParam } from '../utils/parseIntParam';
 import { auditActorUsername } from '../helpers/auditActor';
+import { DATA_RESTORE_FENCE_CODE, isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { GitOpsStore } from '../services/gitops/store';
 import { GitOpsTransitionError, GitOpsTransitions } from '../services/gitops/transitions';
 import { newGitOpsId } from '../services/gitops/directApplication';
@@ -648,6 +649,10 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
         if (error instanceof BlueprintOwnershipProbeError) {
             console.error('[Blueprints] apply-local ownership probe failed:', sanitizeForLog(error.message));
             res.status(500).json({ error: error.message });
+            return;
+        }
+        if (isDataRestoreFenceError(error)) {
+            res.status(409).json({ error: error.message, code: DATA_RESTORE_FENCE_CODE });
             return;
         }
         if (refuseGitManagedConflict(res, error)) return;
