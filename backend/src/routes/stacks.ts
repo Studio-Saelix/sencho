@@ -3745,26 +3745,27 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // Compose result rather than swallowing it, so a proven restore can
           // bind its deployed pointer and open a health run.
           //
-          // The supersede is in here rather than around the call for two reasons.
-          // The restore can refuse first, on integrity, policy or missing held
-          // references, and a refusal changes nothing, so it must not cost a live
-          // gate. And once the restore lands it arms its own recovery
-          // observation, so ending the gates after it would end that one too and
-          // the rollback could never be verified healthy.
-          (overridePath, invocation, overlay) => {
-            HealthGateService.getInstance().supersedeForContainerOp(
+          // The supersede is handed to the up as the step it runs once its own
+          // guards have passed, just before Compose is spawned, rather than run
+          // around the call, for two reasons. The restore can refuse first, on
+          // integrity, policy or missing held references, and the up's guards
+          // (another folder's project claim included) can refuse it too; a
+          // refusal changes nothing, so it must not cost a live gate. And once
+          // the restore lands it arms its own recovery observation, so ending
+          // the gates after it would end that one too and the rollback could
+          // never be verified healthy.
+          (overridePath, invocation, overlay) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
+            stackName,
+            overridePath,
+            getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
+            invocation,
+            overlay,
+            () => HealthGateService.getInstance().supersedeForContainerOp(
               req.nodeId,
               stackName,
               'the stack was rolled back during the observation',
-            );
-            return ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
-              stackName,
-              overridePath,
-              getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
-              invocation,
-              overlay,
-            );
-          },
+            ),
+          ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
         );
         if (!compensation.rolledBack) {
@@ -3923,9 +3924,9 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // Compose ran. The backup path puts its restored files back here, and
       // the answer says whether they could be; a generation's restore reverts
       // its own files and rethrows only once they are back (pre_mutation). When
-      // the refusal came at the generation's up, the live gates were already
-      // ended by its callback, as for the Docker endpoint guard's refusal of
-      // the same up; one refused before the restore ended none.
+      // the refusal came as the generation's up was spawned, the live gates
+      // were already ended just before it; a refusal by one of the up's own
+      // guards, or before the restore, ended none.
       let failureClass: 'pre_mutation' | 'post_mutation' = 'pre_mutation';
       if (revertRestore) {
         try {

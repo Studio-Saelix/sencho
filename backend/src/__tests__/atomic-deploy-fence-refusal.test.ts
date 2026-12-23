@@ -360,4 +360,20 @@ describe('a deploy whose handoff cannot complete after its up was admitted', () 
     expect(compensate).toHaveBeenCalledTimes(1);
     expect(m.fsWorkInFlightCountForTests()).toBe(0);
   });
+
+  it('reports a compensation the project claim guard refused as a refused rollback, keeping the deploy\'s own failure', async () => {
+    const { svc, compensate } = harness();
+    vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute').mockResolvedValue(undefined);
+    const recovery = m.StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'markReconciling').mockReturnValue(false);
+    const { ComposeProjectClaimError, ComposeRollbackError } = await import('../services/ComposeService');
+    compensate.mockRejectedValueOnce(new ComposeProjectClaimError(
+      'Sencho cannot run this operation on "x" because the Compose project has a container running from another folder (/srv/other).',
+    ));
+    const error = await refusal(svc.deployStack(STACK, undefined, true));
+    expect(error).toBeInstanceOf(ComposeRollbackError);
+    expect(error).toMatchObject({ rollbackAttempted: true, rolledBack: false });
+    expect(String((error as { originalError?: unknown }).originalError)).toContain('Failed to mark recovery generation as reconciling');
+    expect(String((error as Error).message)).toContain('running from another folder');
+  });
 });
