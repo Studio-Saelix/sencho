@@ -65,6 +65,8 @@ export type EffectiveApproval = 'pending' | 'approved' | 'reapproval_required';
 export interface BlueprintListItem extends Blueprint, GitOpsRevisionCarrier {
     deploymentCounts: Partial<Record<BlueprintDeploymentStatus, number>>;
     deploymentTotal: number;
+    /** Deployments only an Apply puts under full drift checks and repair. Absent from an older backend. */
+    deploymentsAwaitingApply?: number;
     effectiveApproval?: EffectiveApproval;
 }
 
@@ -79,6 +81,11 @@ export interface BlueprintDeployment {
     last_drift_at: number | null;
     drift_summary: string | null;
     last_error: string | null;
+    /**
+     * No deploy has been confirmed on this node, so the image cannot be compared
+     * and nothing is repaired there until the next Apply. Absent from an older backend.
+     */
+    awaitingApply?: boolean;
 }
 
 /** Note the GitOps revision sits on the envelope, a sibling of `blueprint`, not inside it. */
@@ -117,6 +124,7 @@ export type PreviewAction =
     | 'remove'
     | 'check_observe'
     | 'check_enforce'
+    | 'redeploy_unconfirmed'
     | 'await_state_review'
     | 'await_evict_confirm'
     | 'clear_stale_guard'

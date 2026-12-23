@@ -1183,7 +1183,7 @@ describe('BlueprintReconciler drift alert node wording', () => {
             BlueprintService.getInstance(),
         );
 
-        expect(outcome.status).toBe('ok');
+        expect(outcome.status, 'a check that proved nothing is not reported as done').toBe('skipped');
         expect(enforceSpy).not.toHaveBeenCalled();
         const dep = DatabaseService.getInstance().getDeployment(bp.id, nodeId);
         expect(dep?.status).toBe('active');
