@@ -90,15 +90,17 @@ The **Display** group holds layout and log-chip preferences for your account:
 
 - **Density** switches between **Comfortable** (roomy rows, the default) and **Compact** (tighter rows and tiles that fit more on screen for dense dashboards).
 - **Log chip color** controls how service chips are colored in log views on multi-service or multi-container stacks. Single-service, single-container stacks do not show chips. **Unified** uses the accent color for all service chips. **Per service** (the default) assigns each service a stable label color for faster visual scanning when following multiple services at once.
-- **Sidebar layout** chooses how the desktop stacks sidebar is sized: **Resizable** (the default) makes the divider between the sidebar and the workspace draggable, and **Fixed** keeps the sidebar at its standard width. Drag the divider, or focus it and use the arrow keys, to set any width between 248 and 440 pixels; the width is saved when you release the divider, or with each arrow-key press. A window too narrow for the chosen width temporarily clamps it, and the full width returns when the window is wide again. **Reset sidebar layout** returns the sidebar to Resizable at the default width.
+- **Sidebar layout** chooses how the desktop stacks sidebar is sized: **Resizable** (the default) makes the divider between the sidebar and the workspace draggable, and **Fixed** keeps the sidebar at its standard width. Drag the divider, or focus it and use the arrow keys, to set any width between 248 and 440 pixels; the width is saved when you release the divider, or with each arrow-key press. Double-click the divider to return to the default width. A window too narrow for the chosen width temporarily clamps it, and the full width returns when the window is wide again. **Reset sidebar layout** returns the sidebar to Resizable at the default width.
 - **Stack detail layout** applies the same choice to the Anatomy panel on the right side of Stack details. **Resizable** (the default) starts with an even split and lets you drag or keyboard-adjust Anatomy from 320 pixels up to the 4096-pixel preference ceiling, with a viewport clamp that keeps the other pane at least 320 pixels wide. **Fixed** always uses the even split. **Reset Anatomy panel layout** returns to Resizable with the even split.
+
+These defaults apply when your account has no saved layout. A saved layout is kept, including **Fixed** saved before you ever changed the setting, so choose **Resizable** under **Sidebar layout** or **Stack detail layout** to make that divider draggable.
 
 ## Sidebar
 
 The **Sidebar layout** section changes the stacks list on every desktop page, so the workspace gains the room that dense stack names, wide tables, and terminal output need (or gives it back when you want the sidebar compact).
 
 <Frame>
-  <img src="/images/settings/appearance-sidebar-layout.png" alt="The Settings → Appearance page showing the Sidebar layout section with the Fixed and Resizable segmented control set to Resizable, a width slider reading 256px, and the Reset sidebar layout button below, with the stacks sidebar and its resize divider visible at the left edge of the page behind the settings panel." />
+  <img src="/images/settings/appearance-sidebar-layout.png" alt="The Settings → Appearance page showing the Sidebar layout section with the Fixed and Resizable segmented control set to Resizable, a width slider reading 256px, and the Reset sidebar layout button below, with the stacks sidebar and its resize divider visible at the left edge of the page behind the settings panel. The Stack detail layout section follows, with Anatomy panel mode also set to Resizable." />
 </Frame>
 
 <Note>
