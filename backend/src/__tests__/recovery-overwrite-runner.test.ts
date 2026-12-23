@@ -389,6 +389,41 @@ describe('a staged overwrite that succeeds', () => {
   });
 });
 
+describe('a staged overwrite of a container another unsettled restore holds', () => {
+  it.each([
+    ['commits', { state: 'succeeded' }, 'committed'],
+    ['rolls back', { state: 'failed', errorClass: 'node_error' }, 'rolled_back'],
+  ] as const)('leaves it to that restore and starts only its own when it %s', async (how, outcome, phase) => {
+    const shared = container({ Id: 'c1', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const own = container({ Id: 'c2', Mounts: [{ Type: 'volume', Name: VOLUME }] });
+    const fake = fakeDocker({ volumes: [{ name: VOLUME }], containers: [shared, own] });
+    const store = fence.RestoreFenceStore.getInstance();
+    const other = seed({ createdAt: '', members: [shared], directory: { path: '/srv/other', generationToken: 'token' } });
+    await fence.applyRestoreFence(other.intentId, fake.docker, store.listMembers(other.intentId));
+    const seeded = seed({ createdAt: fake.volumes.get(VOLUME)?.createdAt ?? '', members: [shared, own] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const engine = scriptedEngine(how === 'commits' ? {} : {
+      restores: [
+        async () => ({ ok: true as const, evidence: { filesRestored: 4, bytesRestored: 400, verified: true } }),
+        async () => ({ ok: false as const, errorClass: 'node_error' as const }),
+      ],
+    });
+
+    const { outcomes } = await run({ fake, helper: successHelper(), engine, seeded });
+
+    expect(outcomes).toEqual([outcome]);
+    expect(intents.RestoreIntentStore.getInstance().get(seeded.intentId)).toMatchObject({ phase, fenceState: 'released', outcomeClass: null });
+    expect(fake.containers.get('c1')).toMatchObject({ State: 'exited', HostConfig: { RestartPolicy: { Name: 'no' } } });
+    expect(fake.calls).not.toContain('start:c1');
+    expect(fake.containers.get('c2')).toMatchObject({ State: 'running', HostConfig: { RestartPolicy: { Name: 'always' } } });
+    expect(warn.mock.calls.some((call) => String(call[0]).includes('stays stopped') && call.includes(other.intentId))).toBe(true);
+
+    // The last restore to let it go gives it back as it was before either of them.
+    await fence.releaseRestoreFence(other.intentId, fake.docker, { restart: true });
+    expect(fake.containers.get('c1')).toMatchObject({ State: 'running', HostConfig: { RestartPolicy: { Name: 'always' } } });
+  });
+});
+
 describe('a staged overwrite that fails before anything live moves', () => {
   it('fails at staging with the target untouched and no container stopped', async () => {
     const member = container({ Id: 'c1', State: 'running', Mounts: [{ Type: 'volume', Name: VOLUME }] });
