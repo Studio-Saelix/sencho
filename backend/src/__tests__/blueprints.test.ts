@@ -448,6 +448,7 @@ describe('BlueprintService per-stack lock', () => {
 
         const recovery = StackUpdateRecoveryService.getInstance();
         const captureSpy = vi.spyOn(recovery, 'captureCandidate').mockResolvedValue({ id: 'rec-1' } as never);
+        vi.spyOn(recovery, 'recordReplacedCompose').mockResolvedValue(undefined);
         vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
         vi.spyOn(recovery, 'handoff').mockReturnValue(true);
         vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
@@ -494,7 +495,6 @@ describe('BlueprintService per-stack lock', () => {
         compensateSpy: ReturnType<typeof vi.spyOn>;
         handoffSpy: ReturnType<typeof vi.spyOn>;
         revertSpy: ReturnType<typeof vi.spyOn>;
-        writeSpy: ReturnType<typeof vi.spyOn>;
     };
 
     /** A Blueprint apply with capture requested and every primitive mocked. */
@@ -520,7 +520,7 @@ describe('BlueprintService per-stack lock', () => {
             oversized: false,
             binary: false,
         } as never);
-        const writeSpy = vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockResolvedValue(undefined);
+        vi.spyOn(FileSystemService.prototype, 'writeStackFile').mockResolvedValue(undefined);
         vi.spyOn(FileSystemService.prototype, 'removeAlternateRootComposeFiles').mockResolvedValue(undefined);
         const deploySpy = vi.spyOn(ComposeService.prototype, 'deployStack').mockImplementation(async (_stack, _ws, _atomic, ctx) => {
             ctx?.beforeUp?.();
@@ -531,6 +531,7 @@ describe('BlueprintService per-stack lock', () => {
         const abandonSpy = vi.spyOn(recovery, 'abandon').mockResolvedValue(true);
         vi.spyOn(recovery, 'markAcquired').mockReturnValue(true);
         const handoffSpy = vi.spyOn(recovery, 'handoff').mockReturnValue(true);
+        vi.spyOn(recovery, 'recordReplacedCompose').mockResolvedValue(undefined);
         const revertSpy = vi.spyOn(recovery, 'revertToGenerationContent').mockResolvedValue(true);
         vi.spyOn(recovery, 'markReconciling').mockReturnValue(true);
         vi.spyOn(recovery, 'markImmediateVerified').mockReturnValue(true);
@@ -550,7 +551,7 @@ describe('BlueprintService per-stack lock', () => {
                 },
             },
         );
-        return { apply, captureSpy, abandonSpy, deploySpy, compensateSpy, handoffSpy, revertSpy, writeSpy };
+        return { apply, captureSpy, abandonSpy, deploySpy, compensateSpy, handoffSpy, revertSpy };
     }
 
     /** A deploy nothing refused, which then fails with Compose running. */
@@ -635,11 +636,11 @@ describe('BlueprintService per-stack lock', () => {
         }
     });
 
-    it('keeps the point it took as the current one when the previous compose file cannot be put back', async () => {
-        const { apply, deploySpy, compensateSpy, abandonSpy, handoffSpy, revertSpy, writeSpy } = await setupCaptureApply();
+    it('keeps the point it took as the current one when not every captured file can be put back', async () => {
+        const { apply, deploySpy, compensateSpy, abandonSpy, handoffSpy, revertSpy } = await setupCaptureApply();
         deploySpy.mockRejectedValue(new Error('refused before Compose started'));
         revertSpy.mockResolvedValue(false);
-        writeSpy.mockResolvedValueOnce(undefined).mockRejectedValue(new Error('no space left on device'));
+        // The compose file alone is still written back; a sibling the apply removed is not.
         const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
         try {
             await expect(apply()).rejects.toThrow(/refused before Compose started/);

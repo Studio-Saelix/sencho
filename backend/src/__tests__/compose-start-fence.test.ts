@@ -434,6 +434,18 @@ describe('a deploy and a restore that begin together', () => {
     expect(() => admission.admit()).toThrow(/Try again/);
   });
 
+  it('refuses a deploy when a restore takes a volume between its check and its start', async () => {
+    state.model = modelWith([named('data')], { volumes: { data: { name: 'app_data' } } });
+    const unread = await prepareComposeAdmission({ cwd: stackDir, args: UP });
+    volumes = ['app_data'];
+    expect(() => unread.admit()).toThrow(/Try again/);
+    // The same when another restore already had the stack compared.
+    volumes = ['other_data'];
+    const compared = await prepareComposeAdmission({ cwd: stackDir, args: UP });
+    volumes = ['other_data', 'app_data'];
+    expect(() => compared.admit()).toThrow(/Try again/);
+  });
+
   it('refuses a deploy whose files change while they are compared', async () => {
     holdDirectory();
     state.model = modelWith([]);

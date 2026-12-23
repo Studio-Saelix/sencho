@@ -1730,6 +1730,10 @@ export class BlueprintService {
                 }
                 let composeWritten = false;
                 try {
+                    if (recoveryId !== null) {
+                        const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
+                        await StackUpdateRecoveryService.getInstance().recordReplacedCompose(recoveryId, composeContent);
+                    }
                     await fs.writeStackFile(stackName, COMPOSE_FILENAME, composeContent);
                     composeWritten = true;
                     // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
@@ -1850,7 +1854,6 @@ export class BlueprintService {
                     } else if (previousComposeContent !== null) {
                         try {
                             await fs.writeStackFile(stackName, COMPOSE_FILENAME, previousComposeContent);
-                            filesBack = true;
                         } catch (restoreErr) {
                             console.warn(
                                 '[BlueprintService] Failed to restore prior compose for "%s" after apply error: %s',
@@ -1896,9 +1899,9 @@ export class BlueprintService {
     /**
      * Settle the recovery point of an apply that stopped before Compose was
      * handed the up. The runtime is still the one the stack had, so the point is
-     * dropped and the earlier one stays current. If the previous compose file
-     * could not be put back, the point holds the only copy of it and is kept as
-     * the current one instead.
+     * dropped and the earlier one stays current. If not every captured file
+     * could be put back, the point holds the only copy of the rest and is kept
+     * as the current one instead.
      */
     private async settleUnusedRecovery(
         recoveryId: string,

@@ -154,6 +154,7 @@ function expectPreviousPointUntouched() {
 }
 
 beforeEach(async () => {
+  (await import('../services/StackOpLockService')).StackOpLockService.resetForTests();
   spawned.length = 0;
   rendered.model = '{"services":{}}';
   fenced = path.join(composeDir, STACK, 'data');
@@ -501,6 +502,84 @@ describe('a Blueprint apply that took a recovery point and stops before Compose 
     vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockRejectedValue(claimed);
     expect(await refusal(run.apply())).toBe(claimed);
     await expectNothingChanged(run);
+  });
+
+  /** The process stops while the apply waits before its up; only what is on disk and in the database is left. */
+  async function crashBeforeUp() {
+    const run = await blueprintApply();
+    await new Promise<void>((reached) => {
+      vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockImplementation(() => { reached(); return new Promise(() => undefined); });
+      void run.apply();
+    });
+    expect(await read('compose.yaml')).toBe(NEXT);
+    return run;
+  }
+
+  async function restart() {
+    const { StackOpLockService } = await import('../services/StackOpLockService');
+    StackOpLockService.resetForTests();
+    await m.StackUpdateRecoveryService.getInstance().reconcileInterruptedRestoresAtStartup();
+  }
+
+  /** The periodic clean-up, once the lease of the point has lapsed. */
+  async function sweepAfterLease() {
+    db().getDb().prepare('UPDATE stack_update_recovery_generations SET operation_lease_expires_at = 1 WHERE id != ?').run(PREVIOUS);
+    const recovery = m.StackUpdateRecoveryService.getInstance();
+    const live = recovery as unknown as { started: boolean };
+    live.started = true;
+    try { await recovery.reconcileIncomplete(); } finally { live.started = false; }
+  }
+
+  it('puts the files back after a crash before the up, and keeps the earlier rollback point', async () => {
+    const run = await crashBeforeUp();
+    await restart();
+    await sweepAfterLease();
+    await expectNothingChanged(run);
+  });
+
+  it('puts the files back when the crash came while a refused apply was putting them back', async () => {
+    const run = await crashBeforeUp();
+    const recovery = m.StackUpdateRecoveryService.getInstance();
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    const point = db().getDb().prepare('SELECT id FROM stack_update_recovery_generations WHERE id != ?').get(PREVIOUS) as { id: string };
+    // Its files are back but the restore was never closed, as when the process stops there.
+    const commit = vi.spyOn(RollbackGenerationStore, 'commitRestoreTransaction').mockResolvedValue(undefined);
+    await recovery.revertToGenerationContent(point.id);
+    commit.mockRestore();
+    expect(await RollbackGenerationStore.hasPendingRestoreIntent(nodeId, STACK, point.id)).toBe(true);
+    vi.spyOn(RollbackGenerationStore, 'isRestoreInFlight').mockReturnValue(false);
+    await restart();
+    await expectNothingChanged(run);
+  });
+
+  it('keeps the point with its files when a crash is followed by files that cannot be put back', async () => {
+    await crashBeforeUp();
+    const recovery = m.StackUpdateRecoveryService.getInstance();
+    vi.spyOn(recovery, 'revertToGenerationContent').mockResolvedValue(false);
+    await restart();
+    await sweepAfterLease();
+    const kept = db().getCurrentStackUpdateRecovery(nodeId, STACK);
+    expect(kept?.id).not.toBe(PREVIOUS);
+    expect(kept).toMatchObject({ is_current: 1, artifacts_retired: 0 });
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    expect(await RollbackGenerationStore.verifyGenerationContent(nodeId, STACK, kept?.content_path ?? '')).toBe(true);
+  });
+
+  it('leaves a compose file that was edited after the crash as it is', async () => {
+    await crashBeforeUp();
+    const edited = `${NEXT}# edited\n`;
+    await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), edited);
+    await restart();
+    await sweepAfterLease();
+    expect(await read('compose.yaml')).toBe(edited);
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)?.id).toBe(PREVIOUS);
+  });
+
+  it('leaves the point of an apply that is still running alone when its lease lapses', async () => {
+    await crashBeforeUp();
+    await sweepAfterLease();
+    expect(await read('compose.yaml')).toBe(NEXT);
+    expect(takenPoints()).toEqual([{ status: 'candidate', is_current: 0 }]);
   });
 
   it('hands its point off once nothing can refuse the up, and restores from it when the up fails', async () => {

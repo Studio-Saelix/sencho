@@ -59,6 +59,7 @@ import type {
 } from '../types/rollbackGeneration';
 import { getBackupBaseDir, RollbackGenerationStore } from './RollbackGenerationStore';
 import { getErrorMessage } from '../utils/errors';
+import { sha256Hex } from '../utils/hashing';
 import { sanitizeForLog } from '../utils/safeLog';
 import { isValidStackName } from '../utils/validation';
 import { isDockerEndpointProtectedError } from '../helpers/dockerEndpointError';
@@ -337,10 +338,93 @@ export class StackUpdateRecoveryService {
 
   /**
    * Revert any crash-interrupted generation restores (files + Git side state)
-   * before background mutators or HTTP accept traffic.
+   * before background mutators or HTTP accept traffic. Then settle the
+   * candidates whose operation had replaced the compose file: no operation of
+   * an earlier process is still running, and nothing has built on that file yet.
    */
   public async reconcileInterruptedRestoresAtStartup(): Promise<void> {
-    await this.sweepInterruptedRestores(DatabaseService.getInstance());
+    const db = DatabaseService.getInstance();
+    await this.sweepInterruptedRestores(db);
+    for (const row of db.listStaleStackUpdateRecoveryCandidates(Number.MAX_SAFE_INTEGER)) {
+      await this.settleLeftoverCandidate(row, { onlyReplaced: true });
+    }
+  }
+
+  /**
+   * Record that the operation owning this candidate is about to replace the
+   * stack's compose file with `composeContent`, so a candidate it leaves behind
+   * is not dropped before the captured files are back.
+   */
+  public async recordReplacedCompose(id: string, composeContent: string): Promise<void> {
+    const row = this.get(id);
+    if (!row?.content_path) throw new Error('The recovery generation holds no captured files');
+    await RollbackGenerationStore.recordReplacedCompose(
+      row.node_id, row.stack_name, row.content_path, sha256Hex(composeContent),
+    );
+  }
+
+  /**
+   * Settle a candidate no operation settled. When its operation had replaced
+   * the compose file and that file is still in place, the captured files go
+   * back first; if they cannot, the candidate becomes the current point, because
+   * it holds the only copy of them. Returns whether it was dropped. A candidate
+   * whose stack is busy, or that could not be read, is left for the next sweep.
+   */
+  private async settleLeftoverCandidate(
+    row: StackUpdateRecoveryGenerationRow,
+    opts: { onlyReplaced?: boolean } = {},
+  ): Promise<boolean> {
+    try {
+      const replaced = row.content_path
+        ? await RollbackGenerationStore.readReplacedCompose(row.node_id, row.stack_name, row.content_path)
+        : null;
+      if (replaced === null) return opts.onlyReplaced ? false : await this.abandon(row.id);
+      const { StackOpLockService } = await import('./StackOpLockService');
+      const settled = await StackOpLockService.getInstance().runExclusive(
+        row.node_id, row.stack_name, 'rollback', 'system',
+        async () => {
+          if (this.get(row.id)?.status !== 'candidate') return false;
+          if (await this.putBackReplacedFiles(row, replaced)) return this.abandon(row.id);
+          console.warn(
+            '[StackUpdateRecovery] Keeping recovery point %s of %s: its files could not be put back',
+            sanitizeForLog(row.id),
+            sanitizeForLog(row.stack_name),
+          );
+          this.handoff(row.id, row.node_id, row.stack_name);
+          return false;
+        },
+      );
+      return settled.ran && settled.result;
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not settle the leftover candidate %s: %s',
+        sanitizeForLog(row.id),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return false;
+    }
+  }
+
+  /** Put the captured files back over the compose file with digest `replaced`. False when they are not all back. */
+  private async putBackReplacedFiles(row: StackUpdateRecoveryGenerationRow, replaced: string): Promise<boolean> {
+    try {
+      const live = await FileSystemService.getInstance(row.node_id)
+        .readStackFile(row.stack_name, 'compose.yaml')
+        .catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        });
+      // Gone, never written, already put back, or changed by someone since.
+      if (live?.content === undefined || sha256Hex(live.content) !== replaced) return true;
+      return await this.revertToGenerationContent(row.id);
+    } catch (error) {
+      console.warn(
+        '[StackUpdateRecovery] Could not put the captured files of %s back: %s',
+        sanitizeForLog(row.stack_name),
+        sanitizeForLog(getErrorMessage(error, 'unknown')),
+      );
+      return false;
+    }
   }
 
   private async sweepInterruptedRestores(db: DatabaseService): Promise<void> {
@@ -357,7 +441,9 @@ export class StackUpdateRecoveryService {
             row.stack_name,
             row.content_path,
           );
-          if (reverted) {
+          // A candidate was never the current point: it stays one, and is
+          // settled with the other leftovers.
+          if (reverted && row.status !== 'candidate') {
             db.updateStackUpdateRecoveryGeneration(row.id, { status: 'recovery_required' });
           }
           if (await RollbackGenerationStore.hasPendingRestoreIntent(
@@ -1723,7 +1809,7 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Abandon lease-expired candidates, flag stuck post-handoff generations,
+   * Settle lease-expired candidates, flag stuck post-handoff generations,
    * and retire expired abandoned/superseded artifacts.
    */
   public async reconcileIncomplete(): Promise<void> {
@@ -1742,7 +1828,7 @@ export class StackUpdateRecoveryService {
       }
       let abandoned = 0;
       for (const row of db.listStaleStackUpdateRecoveryCandidates(now)) {
-        if (await this.abandon(row.id)) abandoned += 1;
+        if (await this.settleLeftoverCandidate(row)) abandoned += 1;
       }
       let flagged = 0;
       for (const row of db.listStuckStackUpdateRecoveryGenerations(now)) {
