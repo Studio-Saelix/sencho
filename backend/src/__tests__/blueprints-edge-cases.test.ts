@@ -1058,6 +1058,30 @@ describe('BlueprintService reads a remote marker through the node route', () => 
         ).rejects.toThrow(/Cannot verify stack ownership[\s\S]*reconnect it with a node token/);
     });
 
+    it('names the node release to upgrade to when the session guard refuses the node token', async () => {
+        const stand = http.createServer((_req, res) => {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'This action needs a signed-in user.', code: 'SESSION_REQUIRED' }));
+        });
+        await new Promise<void>((resolve) => stand.listen(0, '127.0.0.1', resolve));
+        try {
+            const { remoteNode, bpObj } = await seedRemoteBlueprint();
+            const { NodeRegistry } = await import('../services/NodeRegistry');
+            vi.spyOn(NodeRegistry.getInstance(), 'getProxyTarget').mockReturnValue({
+                apiUrl: `http://127.0.0.1:${(stand.address() as import('net').AddressInfo).port}`,
+                apiToken: 'node-token',
+                trustedLoopback: false,
+            });
+
+            const read = await BlueprintService.getInstance().readMarker(bpObj.name, remoteNode);
+
+            expect(read).toMatchObject({ kind: 'failed', error: expect.stringContaining('upgrade Sencho on the node to 0.100.0 or later') });
+        } finally {
+            stand.closeAllConnections();
+            await new Promise<void>((resolve) => stand.close(() => resolve()));
+        }
+    });
+
     it('does not add the reconnect hint when a node token is refused', async () => {
         const { remoteNode, bpObj } = await seedRemoteBlueprint();
         writeStack(bpObj.name, null);
