@@ -30,6 +30,7 @@ import {
     parseConfirmableActionsBody,
     serializeApprovedBlast,
 } from '../services/blueprintApproval';
+import { keptDeploymentNodeIds } from '../services/gitops/keptDeployments';
 import {
     commitBlueprintCreate,
     commitBlueprintDelete,
@@ -275,10 +276,13 @@ function summarizeBlueprint(blueprintId: number) {
         counts[dep.status] = (counts[dep.status] ?? 0) + 1;
     }
     const auth = evaluateLightweightEffectiveApproval(blueprintId);
+    const kept = keptDeploymentNodeIds(blueprint, deployments);
     const application = GitOpsStore.getInstance().getLiveBlueprintApplication(blueprintId);
     return {
         blueprint,
-        deployments,
+        // `awaitingApply`: running since before deployments were confirmed, so
+        // only partly checked, and never repaired, until the next Apply.
+        deployments: deployments.map((dep) => ({ ...dep, awaitingApply: kept.has(dep.node_id) })),
         statusCounts: counts,
         effectiveApproval: auth?.effectiveApproval ?? 'pending',
         unauthorizedActions: auth?.unauthorizedActions ?? [],
@@ -314,6 +318,7 @@ blueprintsRouter.get('/', (req: Request, res: Response): void => {
                 ...b,
                 deploymentCounts: deploymentStats?.counts ?? {},
                 deploymentTotal: deploymentStats?.total ?? 0,
+                deploymentsAwaitingApply: keptDeploymentNodeIds(b, db.listDeployments(b.id)).size,
                 effectiveApproval: auth?.effectiveApproval ?? 'pending',
                 unauthorizedActions: auth?.unauthorizedActions ?? [],
                 gitopsRevision: projectBlueprintRevision(b.id),

@@ -12,6 +12,11 @@ import {
     type Node,
 } from './DatabaseService';
 import { BlueprintReconciler, type ReconcileDecision } from './BlueprintReconciler';
+import {
+    KEPT_DEPLOYMENT_APPLY_DETAIL,
+    keptDeploymentNodeIds,
+    keptDeploymentNotAppliedDetail,
+} from './gitops/keptDeployments';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
 import { projectBlueprintRevision } from '../helpers/gitopsResponse';
@@ -33,11 +38,13 @@ import {
     type EffectiveApproval,
     type BlueprintApprovalFields,
     actionKind,
+    driftCheckAction,
     isExecutorAction,
     intentFingerprint,
     evaluateEffectiveApproval,
     parseApprovedBlastJson,
     serializeApprovedBlast,
+    unattendedActions,
 } from './blueprintApproval';
 
 export const BLUEPRINT_PREVIEW_PILOT_STALE_MS = 60_000;
@@ -192,18 +199,21 @@ export interface BlueprintPreviewOptions {
     /**
      * Compute the canonical GitOps projection and its evidence fingerprint.
      * Off by default: only a caller that displays or binds that evidence (the
-     * preview and apply routes) needs it.
+     * preview and apply routes) needs it. Those are also the callers an
+     * operator confirms from, so this is when a node whose kept deployment
+     * Apply would redeploy is asked whether it can be.
      */
     gitOps?: boolean;
 }
 
-const HEALTH_NOTE = 'Reachability is from cached node status and mode-specific contact timestamps; preview does not probe remotes.';
+const HEALTH_NOTE = 'Reachability is from cached node status and mode-specific contact timestamps.';
 
 function isMutatingAction(action: PreviewAction): boolean {
     return action === 'create'
         || action === 'update'
         || action === 'remove'
-        || action === 'check_enforce';
+        || action === 'check_enforce'
+        || action === 'redeploy_unconfirmed';
 }
 
 /**
@@ -304,10 +314,6 @@ function applyHealthSeverity(
     // Non-mutating actions: soft-elevate safe→warning only; never promote to blocker.
     if (elevate === 'warning' && base === 'safe') return 'warning';
     return base;
-}
-
-function driftCheckAction(driftMode: Blueprint['drift_mode']): PreviewAction {
-    return driftMode === 'enforce' ? 'check_enforce' : 'check_observe';
 }
 
 function driftCheckSeverity(action: PreviewAction): PreviewSeverity {
@@ -445,6 +451,20 @@ function projectActions(
         out.push({ node, action, severity, detail });
         seen.add(node.id);
     };
+    const kept = keptDeploymentNodeIds(blueprint, deployments);
+    const pushCheck = (node: Node, detail?: string) => {
+        if (kept.has(node.id)) {
+            push(node, 'redeploy_unconfirmed', 'warning', KEPT_DEPLOYMENT_APPLY_DETAIL);
+            return;
+        }
+        const action = driftCheckAction(blueprint.drift_mode);
+        push(
+            node,
+            action,
+            driftCheckSeverity(action),
+            detail ?? (action === 'check_enforce' ? 'Drift check may auto-correct (enforce)' : 'Drift observe/suggest check'),
+        );
+    };
 
     // A severed canonical target is invisible to every automatic action. The
     // decision arrays already refuse it, and marking it seen here keeps the
@@ -519,13 +539,7 @@ function projectActions(
     }
     for (const node of decision.check) {
         if (seen.has(node.id)) continue;
-        const action = driftCheckAction(blueprint.drift_mode);
-        push(
-            node,
-            action,
-            driftCheckSeverity(action),
-            action === 'check_enforce' ? 'Drift check may auto-correct (enforce)' : 'Drift observe/suggest check',
-        );
+        pushCheck(node);
     }
     for (const node of decision.stateReview) {
         if (seen.has(node.id)) continue;
@@ -555,22 +569,19 @@ function projectActions(
             if (status === 'pending_state_review') {
                 push(node, 'await_state_review', 'warning', 'Awaiting state review');
             } else if (status === 'drifted') {
-                const action = driftCheckAction(blueprint.drift_mode);
-                push(node, action, driftCheckSeverity(action), 'Drifted; check pending');
+                pushCheck(node, 'Drifted; check pending');
             } else if (status === 'failed' || status === 'pending') {
                 push(node, 'update', 'safe', 'Retry failed or pending deployment');
             } else if (status === 'withdrawn') {
                 push(node, 'create', 'safe', 'Withdrawn but desired again');
             } else if (status === 'active') {
-                const action = driftCheckAction(blueprint.drift_mode);
-                push(node, action, driftCheckSeverity(action), 'Active deployment check');
+                pushCheck(node, 'Active deployment check');
             } else if (status === 'repair_held') {
                 // A held target is still being checked, and the hold is a state
                 // rather than a latch, so the preview offers the same check an
                 // active row gets. Omitting it would make a target Sencho is
                 // actively declining to repair look untracked.
-                const action = driftCheckAction(blueprint.drift_mode);
-                push(node, action, driftCheckSeverity(action), 'Repair held; recheck pending');
+                pushCheck(node, 'Repair held; recheck pending');
             }
         } else {
             if (status === 'withdrawn') continue;
@@ -635,9 +646,11 @@ export function composeEffectiveApproval(
     approvalAuthority: ApprovalAuthority | null;
     approvalHoldReason: string | null;
 } {
-    if (executorActions.length > 0) {
+    // What a policy may run is what a tick runs, so it is asked about that plan.
+    const unattended = unattendedActions(blueprint.drift_mode, executorActions);
+    if (unattended.length > 0) {
         const policyAuthorized = BlueprintReconciler.getInstance()
-            .policyPlacementAuthorizedActions(blueprint, executorActions);
+            .policyPlacementAuthorizedActions(blueprint, unattended);
         if (policyAuthorized) {
             return {
                 effectiveApproval: 'approved',
@@ -660,7 +673,7 @@ export function composeEffectiveApproval(
     return {
         ...evaluated,
         approvalAuthority: null,
-        approvalHoldReason: enforcePlacementHoldReason(blueprint, executorActions),
+        approvalHoldReason: enforcePlacementHoldReason(blueprint, unattended),
     };
 }
 
@@ -734,6 +747,27 @@ async function applyCreateNameConflictBlockers(
     }
 }
 
+/**
+ * Turn the redeploy of a kept deployment into a check where a redeploy would be
+ * refused, and say what has to be fixed first.
+ *
+ * The node is left out rather than made a blocker: nothing is written to it, so
+ * it is no reason to hold back the other nodes of the plan.
+ */
+async function leaveOutBlockedKeptRedeploys(blueprint: Blueprint, raw: RawAction[], probe: boolean): Promise<void> {
+    const { BlueprintService } = await import('./BlueprintService');
+    const svc = BlueprintService.getInstance();
+    await Promise.all(raw.filter(row => row.action === 'redeploy_unconfirmed').map(async (row) => {
+        const disconnected = contactInfo(row.node).elevateMutating === 'blocker';
+        const obstacle = disconnected
+            ? 'the node is not connected. Apply again once it is back'
+            : probe ? await svc.keptRedeployObstacle(blueprint, row.node) : null;
+        if (!obstacle) return;
+        row.action = 'check_observe';
+        row.detail = keptDeploymentNotAppliedDetail(obstacle);
+    }));
+}
+
 export function buildBlueprintPreview(
     blueprintId: number,
     options: { gitOps: true },
@@ -754,6 +788,7 @@ export async function buildBlueprintPreview(
     const decision = BlueprintReconciler.getInstance().computeDecisionForPreview(blueprint, allNodes);
     const raw = projectActions(blueprint, allNodes, deployments, decision);
     await applyCreateNameConflictBlockers(blueprint.name, blueprint.id, raw);
+    await leaveOutBlockedKeptRedeploys(blueprint, raw, options.gitOps === true);
 
     const changes: PreviewChangeRow[] = [];
     for (const row of raw) {
@@ -833,7 +868,8 @@ export async function buildBlueprintPreview(
     const desiredNodes = BlueprintReconciler.getInstance().listDesiredNodes(blueprint, allNodes);
     const desiredIds = new Set(desiredNodes.map(n => n.id));
     const willDeploy = desiredNodes.filter(n => !deployments.some(d => d.node_id === n.id));
-    const willCheck = desiredNodes.filter(n => deployments.some(d => d.node_id === n.id && d.status === 'active'));
+    const willCheck = desiredNodes.filter(n => deployments.some(d => d.node_id === n.id && d.status === 'active')
+        && !changes.some(c => c.nodeId === n.id && c.action === 'redeploy_unconfirmed'));
     const willEvict = deployments
         .filter(d => !desiredIds.has(d.node_id) && d.status !== 'withdrawn')
         .map(d => d.node_id);
