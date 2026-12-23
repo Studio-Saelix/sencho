@@ -167,7 +167,7 @@ export interface EditorViewProps {
     editingCompose: boolean;
     logsMode: 'structured' | 'raw';
     /** Changes each time the user reloads the stack that is already open. */
-    logReloadKey: number;
+    logReloadKey?: number;
     loadingAction: StackAction | null;
     stackMisconfigScanning: boolean;
 
@@ -495,7 +495,6 @@ export function EditorView(props: EditorViewProps) {
             setLogsMode={setLogsMode}
             showServiceChips={isMultiContainerLayout}
             containerCount={containersLoadStatus === 'success' ? safeContainers.length : null}
-            containersStarting={safeContainers.some(c => c.State === 'created')}
             reloadKey={logReloadKey}
             logsExpanded={logsExpanded}
             onToggleLogsExpand={toggleLogsExpand}

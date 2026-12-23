@@ -32,8 +32,6 @@ class FakeSocket {
   static all: FakeSocket[] = [];
   static open = () => FakeSocket.all.filter((s) => !s.closed).map((s) => s.stack);
   closed = false;
-  onopen?: () => void;
-  onclose?: () => void;
   onmessage?: (e: { data: string }) => void;
   private listeners: ((e: { data: string }) => void)[] = [];
   stack: string;
@@ -75,7 +73,7 @@ const view = (over: Partial<EditorViewProps>) => {
     containersLoadStatus: 'success', stackName: 'duo', activeNode: null, containers: [], containerStats: {}, containerStatsError: null,
     content: '', envContent: '', envFiles: [], selectedEnvFile: '',
     backupInfo: { exists: false, timestamp: null }, gitSourcePendingMap: {}, notifications: [],
-    loadingAction: null, activeTab: 'compose', editingCompose: false, logsMode: 'structured', logReloadKey: 0,
+    loadingAction: null, activeTab: 'compose', editingCompose: false, logsMode: 'structured',
     can: () => true, trivy: { available: false }, setEditingCompose: vi.fn(), hasUnsavedChanges: () => false,
     ...over,
   } as unknown as EditorViewProps;
@@ -180,29 +178,6 @@ describe('EditorView log stream', () => {
     expect(FakeSocket.all).toHaveLength(2);
   });
 
-  // A node on a slow disk lists containers it has not started, and follows only
-  // those that run when it looks.
-  it('waits until every listed container has started, but not forever', () => {
-    vi.useFakeTimers();
-    const partly = [...running('app'), { ...running('proxy')[0], State: 'created' }] as EditorViewProps['containers'];
-    const { rerender } = render(view({ containers: [] }));
-    rerender(view({ containers: partly }));
-    nodeFindsContainers();
-    expect(FakeSocket.all).toHaveLength(1);
-    rerender(view({ containers: running('app', 'proxy') }));
-    expect(FakeSocket.all).toHaveLength(2);
-    nodeFindsContainers();
-
-    rerender(view({ containers: [] }));
-    rerender(view({ containers: partly }));
-    nodeFindsContainers();
-    act(() => { vi.advanceTimersByTime(CONTAINER_LOOKUP_MS - 1); });
-    expect(FakeSocket.all).toHaveLength(2);
-    act(() => { vi.advanceTimersByTime(1); });
-    expect(FakeSocket.all).toHaveLength(3);
-    expect(FakeSocket.open()).toEqual(['duo']);
-  });
-
   it('restarts the stream of a stack that logs nothing after the longest look', () => {
     vi.useFakeTimers();
     const { rerender } = render(view({ containers: [] }));
@@ -257,8 +232,6 @@ describe('EditorView log stream', () => {
     it('closes the stream as soon as the node has found the containers', () => {
       leave();
       const [, restarted] = FakeSocket.all;
-      // The page may leave before the connection is up.
-      restarted.onopen?.();
       expect(restarted.closed).toBe(false);
       restarted.send('\x1b[33m[Sencho] No containers found. Waiting for activity...\x1b[0m\r\n');
       expect(restarted.closed).toBe(false);
@@ -284,19 +257,6 @@ describe('EditorView log stream', () => {
       expect(stream.closed).toBe(false);
       stream.send(LINE);
       expect(stream.closed).toBe(true);
-    });
-
-    it('holds a stream that reconnected by itself', () => {
-      vi.useFakeTimers();
-      const { unmount } = render(view({ containers: running('app') }));
-      nodeFindsContainers();
-      act(() => { FakeSocket.all[0].onclose?.(); });
-      act(() => { vi.advanceTimersByTime(1_000); });
-      expect(FakeSocket.all).toHaveLength(2);
-      unmount();
-      expect(FakeSocket.all[1].closed).toBe(false);
-      nodeFindsContainers();
-      expect(FakeSocket.all[1].closed).toBe(true);
     });
 
     it('closes the stream after a while when nothing is logged', () => {

@@ -39,8 +39,6 @@ describe('StackLogsSection showServiceChips forwarding', () => {
         setLogsMode={vi.fn()}
         showServiceChips
         containerCount={1}
-        containersStarting={false}
-        reloadKey={0}
       />,
     );
     expect(screen.getByTestId('structured-log-viewer')).toBeInTheDocument();
@@ -55,8 +53,6 @@ describe('StackLogsSection showServiceChips forwarding', () => {
         setLogsMode={vi.fn()}
         showServiceChips={false}
         containerCount={1}
-        containersStarting={false}
-        reloadKey={0}
       />,
     );
     expect(screen.getByTestId('structured-log-viewer')).toBeInTheDocument();
@@ -72,8 +68,6 @@ describe('StackLogsSection showServiceChips forwarding', () => {
         setLogsMode={setLogsMode}
         showServiceChips={false}
         containerCount={1}
-        containersStarting={false}
-        reloadKey={0}
       />,
     );
     expect(screen.getByTestId('raw-terminal')).toHaveTextContent('web');

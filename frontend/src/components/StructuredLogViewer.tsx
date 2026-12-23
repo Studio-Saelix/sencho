@@ -196,7 +196,10 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
       if (attempt === 0) setConnectionState('connecting');
 
       ws.onopen = () => {
-        if (closedByCleanup) return;
+        if (closedByCleanup) {
+          try { ws.close(); } catch { /* ignore */ }
+          return;
+        }
         if (attempt > 0) {
           // Recovered from a disconnect. Mark the gap so the operator knows
           // older lines may be missing - docker logs -f has no offset we
@@ -228,8 +231,6 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
 
       ws.onclose = () => {
         if (closedByCleanup) return;
-        // The next connection makes the node look for containers again.
-        lookingRef.current = true;
         const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
         attempt += 1;
         setConnectionState('reconnecting');

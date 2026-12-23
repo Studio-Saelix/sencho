@@ -1155,10 +1155,8 @@ export interface StackLogsSectionProps {
     showServiceChips: boolean;
     /** Containers the stack has, or null while the list is loading or failed. */
     containerCount: number | null;
-    /** True while a listed container has been created but not started yet. */
-    containersStarting: boolean;
     /** Changes each time the user reloads the stack that is already open. */
-    reloadKey: number;
+    reloadKey?: number;
     /** When set, the structured viewer shows an expand control that collapses
      *  the Command Center to give the logs more vertical room. */
     logsExpanded?: boolean;
@@ -1173,8 +1171,6 @@ interface LogStreamState {
     /** A reopen is due, and waits until the node has found the containers. */
     reopen: boolean;
     node: 'new' | 'looking' | 'found';
-    /** The longest wait has passed, so the reopen no longer waits for a container to start. */
-    waited: boolean;
 }
 
 /**
@@ -1184,18 +1180,16 @@ interface LogStreamState {
  * stack grows to several containers from one or none, and when the user reloads
  * the open stack. The first list of a visit, or of a reload, changes nothing.
  *
- * The key changes only after the node has found the containers, which a line from
- * one of them proves, and after every listed container has started, because the
- * node does not follow one that has not. CONTAINER_LOOKUP_MS bounds both waits.
- *
- * Closing a stream while the node looks leaves log followers behind on a 0.99.0
- * node, so nodeLooking tells the viewers to hold that close. It is true for a
- * stream that lost its containers or was reopened, not for one a visit has just
- * opened.
+ * The key changes only after the node has found the containers: a line from one
+ * of them proves it, and for containers that log nothing the longest look has to
+ * pass. Closing a stream while the node looks leaves log followers behind on a
+ * 0.99.0 node, so nodeLooking tells the viewers to hold that close. A stream
+ * just opened by a visit is not held: only one that lost its containers or was
+ * reopened is.
  */
-function useLogStreamKey(stackName: string, containerCount: number | null, starting: boolean, reloadKey: number) {
+function useLogStreamKey(stackName: string, containerCount: number | null, reloadKey: number) {
     const first: LogStreamState = {
-        stackName, reloadKey, containerCount, key: 0, reopen: false, node: containerCount === 0 ? 'looking' : 'new', waited: false,
+        stackName, reloadKey, containerCount, key: 0, reopen: false, node: containerCount === 0 ? 'looking' : 'new',
     };
     const [seen, setSeen] = useState(first);
     if (seen.stackName !== stackName) {
@@ -1204,30 +1198,24 @@ function useLogStreamKey(stackName: string, containerCount: number | null, start
         setSeen({ ...seen, reloadKey, containerCount: null, reopen: true });
     } else if (containerCount !== null && containerCount !== seen.containerCount) {
         const grew = seen.containerCount !== null && seen.containerCount <= 1 && containerCount > 1;
-        setSeen({
-            ...seen,
-            containerCount,
-            reopen: seen.reopen || grew,
-            node: containerCount === 0 ? 'looking' : seen.node,
-            waited: seen.waited && !grew && containerCount > 0,
-        });
-    } else if (seen.reopen && seen.node === 'found' && (!starting || seen.waited)) {
-        setSeen({ ...seen, key: seen.key + 1, reopen: false, node: 'looking', waited: false });
+        setSeen({ ...seen, containerCount, reopen: seen.reopen || grew, node: containerCount === 0 ? 'looking' : seen.node });
+    } else if (seen.reopen && seen.node === 'found') {
+        setSeen({ ...seen, key: seen.key + 1, reopen: false, node: 'looking' });
     }
 
-    const waiting = (seen.containerCount ?? 0) > 0 && (seen.node !== 'found' || (seen.reopen && starting));
+    const mustFind = seen.node !== 'found' && (seen.containerCount ?? 0) > 0;
     const markFound = useCallback(() => setSeen(prev => (prev.node === 'found' ? prev : { ...prev, node: 'found' })), []);
     useEffect(() => {
-        if (!waiting) return;
-        const timer = setTimeout(() => setSeen(prev => ({ ...prev, node: 'found', waited: true })), CONTAINER_LOOKUP_MS);
+        if (!mustFind) return;
+        const timer = setTimeout(markFound, CONTAINER_LOOKUP_MS);
         return () => clearTimeout(timer);
-    }, [waiting, stackName]);
+    }, [mustFind, stackName, markFound]);
     return { streamKey: seen.key, nodeLooking: seen.node === 'looking', markFound };
 }
 
 // Logs pane: structured / raw-terminal toggle + the live viewer.
-export function StackLogsSection({ stackName, logsMode, setLogsMode, showServiceChips, containerCount, containersStarting, reloadKey, logsExpanded, onToggleLogsExpand }: StackLogsSectionProps) {
-    const { streamKey, nodeLooking, markFound } = useLogStreamKey(stackName, containerCount, containersStarting, reloadKey);
+export function StackLogsSection({ stackName, logsMode, setLogsMode, showServiceChips, containerCount, reloadKey = 0, logsExpanded, onToggleLogsExpand }: StackLogsSectionProps) {
+    const { streamKey, nodeLooking, markFound } = useLogStreamKey(stackName, containerCount, reloadKey);
     return (
         <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-hidden">
             <div className="flex items-center justify-between">

@@ -288,7 +288,6 @@ export function MobileStackDetail(props: EditorViewProps) {
                             setLogsMode={setLogsMode}
                             showServiceChips={isMultiContainerLayout}
                             containerCount={props.containersLoadStatus === 'success' ? safeContainers.length : null}
-                            containersStarting={safeContainers.some(c => c.State === 'created')}
                             reloadKey={props.logReloadKey}
                         />
                     )}
