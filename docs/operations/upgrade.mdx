@@ -49,13 +49,15 @@ Sessions belong to the instance that issued them, so a control instance and its 
 This applies when you upgrade from a release before 0.98.0, and also when you already did and have not applied the Blueprint since. Those releases left no record of which image was approved on each node, so Sencho cannot prove what a repair would overwrite. Until you apply the Blueprint once:
 
 - **What runs keeps running.** The upgrade redeploys nothing and changes nothing on the nodes.
-- **Drift is found and reported.** Every pass checks the deployed files and the containers. A removed or stopped container shows as **Drifted**, and Suggest sends its alert.
+- **Drift is found and reported.** While the Blueprint is enabled and its approval is current, each pass checks the deployed files and the containers. A removed or stopped container shows as **Drifted**, and Suggest sends its alert. A Blueprint that is disabled or waits for confirmation is not checked.
 - **Enforce does not repair.** It shows **Repair held** and sends one alert that names **Apply now**.
 - **The Blueprint does not read in sync.** A deployment that passes those checks shows **apply needed**, because its image was not compared.
 
 For each such Blueprint, open **Fleet → Blueprints**, select it, click **Apply now**, review the preview, and click **Confirm Apply**. This redeploys the approved revision on those nodes, and enforcement resumes from there. If the compose file uses a tag that moves, such as `latest`, this Apply may pull a newer image than the one running now, so choose a suitable time or pin the tag first.
 
-Only the control instance needs this release. Local, proxy and Pilot nodes behave the same way.
+**Upgrade remote nodes before that Apply.** The control instance has to read a stack's marker file on the node to know the stack is its own. A proxy or Pilot node on 0.98.7 through 0.99.x refuses that read, so upgrade it to 0.100.0 or later. A node older than 0.92.0 cannot take a Blueprint deployment from this release, so upgrade it as well: there Apply fails, and the deployment is retried until the node is upgraded. A proxy node connected with an API token refuses it from 0.98.7 on, whatever its version: also replace the credential with a node token in **Settings → Nodes**.
+
+The preview names each node that Apply cannot redeploy yet, with what to fix: a marker it cannot read, a stack folder without a valid marker for this Blueprint, or a node that is not connected. Apply leaves such a node unchanged, reports it as not completed, and continues with the other nodes. Nothing is retried later on its own, so apply again once the cause is fixed.
 
 ### Rolling back
 

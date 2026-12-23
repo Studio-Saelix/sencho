@@ -220,9 +220,17 @@ Possible status values:
 
 ### Apply needed
 
-Sencho compares and repairs a deployment against the revision and images that a confirmed deployment recorded on that node. A deployment without that record, such as one [deployed before 0.98.0](/operations/upgrade#blueprints-from-earlier-releases-need-one-apply), is still checked for its files and containers in every drift mode, but its image cannot be compared and nothing is repaired automatically. The status block and the catalog tile say **apply needed** while it runs normally. If it drifts, Observe and Suggest show **Drifted**, and Enforce shows **Repair held**.
+Sencho compares and repairs a deployment against the revision and images that a confirmed deployment recorded on that node. A deployment without that record, such as one [deployed before 0.98.0](/operations/upgrade#blueprints-from-earlier-releases-need-one-apply), still has its files and containers checked in every drift mode while the Blueprint is enabled and approved, but its image cannot be compared and nothing is repaired automatically. The status block and the catalog tile say **apply needed** while it runs normally. If it drifts, Observe and Suggest show **Drifted**, and Enforce shows **Repair held**.
 
 Click **Apply now** and confirm. The preview lists these nodes as `redeploy_unconfirmed`: the approved revision is deployed again, and full drift checks and repair start from there. A moving image tag may pull a newer image at that point.
+
+A node that cannot be redeployed yet is listed as `check_observe` instead, with the reason. Apply changes nothing on it and still redeploys the others:
+
+- **The marker cannot be read.** Upgrade a remote node on 0.98.7 through 0.99.x to 0.100.0 or later. If a proxy node is connected with an API token, replace it with a node token in **Settings → Nodes**.
+- **The stack folder has no valid marker for this Blueprint.** The marker is missing, malformed, or another Blueprint's. Rename or remove that stack on the node.
+- **The node is not connected.** Bring it back online.
+
+Then click **Apply now** again.
 
 ## Lifecycle: status transitions
 
@@ -253,7 +261,7 @@ If the YAML is malformed or larger than 96 KiB, Sencho rejects the save before c
 
 The reconciler runs every minute for Inline Blueprints whose live placement approval still matches the resolved targets. To authorize or re-authorize a placement yourself, click **Apply now** on the detail sheet (or **Re-apply** on a failed row or in the status block). Sencho opens a rollout preview that lists place and remove outcomes, requirements, and health notes. **Confirm Apply** stores that placement approval and runs the confirmed executor actions.
 
-If some nodes fail (for example a remote host is unreachable) or an unmanaged same-name stack blocks placement, Confirm still records approval, but the response and toast report those per-node outcomes instead of a clean success. The same goes for a drift check that could not be completed, for example because the node did not answer: it is reported as not completed, with the reason.
+If some nodes fail (for example a remote host is unreachable) or an unmanaged same-name stack blocks placement, Confirm still records approval, but the response and toast report those per-node outcomes instead of a clean success. The same goes for a drift check that could not be completed, for example because the node did not answer: it is reported as not completed, with the reason. When the files and containers passed and only the image could not be compared, the message says that.
 
 #### What clears your approval
 

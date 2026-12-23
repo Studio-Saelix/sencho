@@ -12,7 +12,11 @@ import {
     type Node,
 } from './DatabaseService';
 import { BlueprintReconciler, type ReconcileDecision } from './BlueprintReconciler';
-import { KEPT_DEPLOYMENT_APPLY_DETAIL, keptDeploymentNodeIds } from './gitops/keptDeployments';
+import {
+    KEPT_DEPLOYMENT_APPLY_DETAIL,
+    keptDeploymentNodeIds,
+    keptDeploymentNotAppliedDetail,
+} from './gitops/keptDeployments';
 import { GitOpsStore } from './gitops/store';
 import { GitOpsTransitions } from './gitops/transitions';
 import { projectBlueprintRevision } from '../helpers/gitopsResponse';
@@ -195,12 +199,14 @@ export interface BlueprintPreviewOptions {
     /**
      * Compute the canonical GitOps projection and its evidence fingerprint.
      * Off by default: only a caller that displays or binds that evidence (the
-     * preview and apply routes) needs it.
+     * preview and apply routes) needs it. Those are also the callers an
+     * operator confirms from, so this is when a node whose kept deployment
+     * Apply would redeploy is asked whether it can be.
      */
     gitOps?: boolean;
 }
 
-const HEALTH_NOTE = 'Reachability is from cached node status and mode-specific contact timestamps; preview does not probe remotes.';
+const HEALTH_NOTE = 'Reachability is from cached node status and mode-specific contact timestamps.';
 
 function isMutatingAction(action: PreviewAction): boolean {
     return action === 'create'
@@ -741,6 +747,27 @@ async function applyCreateNameConflictBlockers(
     }
 }
 
+/**
+ * Turn the redeploy of a kept deployment into a check where a redeploy would be
+ * refused, and say what has to be fixed first.
+ *
+ * The node is left out rather than made a blocker: nothing is written to it, so
+ * it is no reason to hold back the other nodes of the plan.
+ */
+async function leaveOutBlockedKeptRedeploys(blueprint: Blueprint, raw: RawAction[], probe: boolean): Promise<void> {
+    const { BlueprintService } = await import('./BlueprintService');
+    const svc = BlueprintService.getInstance();
+    await Promise.all(raw.filter(row => row.action === 'redeploy_unconfirmed').map(async (row) => {
+        const disconnected = contactInfo(row.node).elevateMutating === 'blocker';
+        const obstacle = disconnected
+            ? 'the node is not connected. Apply again once it is back'
+            : probe ? await svc.keptRedeployObstacle(blueprint, row.node) : null;
+        if (!obstacle) return;
+        row.action = 'check_observe';
+        row.detail = keptDeploymentNotAppliedDetail(obstacle);
+    }));
+}
+
 export function buildBlueprintPreview(
     blueprintId: number,
     options: { gitOps: true },
@@ -761,6 +788,7 @@ export async function buildBlueprintPreview(
     const decision = BlueprintReconciler.getInstance().computeDecisionForPreview(blueprint, allNodes);
     const raw = projectActions(blueprint, allNodes, deployments, decision);
     await applyCreateNameConflictBlockers(blueprint.name, blueprint.id, raw);
+    await leaveOutBlockedKeptRedeploys(blueprint, raw, options.gitOps === true);
 
     const changes: PreviewChangeRow[] = [];
     for (const row of raw) {

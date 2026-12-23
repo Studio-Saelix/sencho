@@ -136,12 +136,12 @@ export function buildBlueprintStatus(input: BlueprintStatusInput): BlueprintStat
         };
         verb = { kind: 'review_state', label: 'Review state', nodeId: review[0].node_id };
     } else if (held.length > 0) {
-        // Applying is what ends this hold, so the line and the verb both say so.
+        // Applying ends this hold unless the node's row or the preview names something to fix first.
         const unconfirmed = held.every(d => d.awaitingApply);
         answer = {
             tone: 'warning', title: 'repair held', status: 'repair_held',
             line: unconfirmed
-                ? `Sencho held its repair on ${namesOf(held)} until you apply this Blueprint once.`
+                ? `Sencho held its repair on ${namesOf(held)} because no confirmed deployment is on record there.`
                 : `Sencho held its repair on ${namesOf(held)} because it could not prove what is running there.`,
         };
         verb = reapplyVerb(unconfirmed ? 'Apply now' : 'Re-apply');

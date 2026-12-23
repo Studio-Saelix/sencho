@@ -6,6 +6,8 @@
  * is written to a node on the strength of a confirmation nobody gave, and that
  * one operator Apply puts it under ordinary enforcement.
  */
+import fs from 'fs';
+import path from 'path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import type { Blueprint, BlueprintDeployment, DriftMode, Node } from '../services/DatabaseService';
@@ -121,10 +123,45 @@ function spyAlerts(): string[][] {
 }
 
 function spyDeploys() {
-  vi.spyOn(BlueprintService.getInstance(), 'hasNameConflict').mockResolvedValue(false);
+  const conflict = vi.spyOn(BlueprintService.getInstance(), 'hasNameConflict').mockResolvedValue(false);
   const local = vi.spyOn(nodeFacing(), 'deployLocal').mockResolvedValue();
   const remote = vi.spyOn(nodeFacing(), 'deployRemote').mockResolvedValue();
-  return { count: () => local.mock.calls.length + remote.mock.calls.length };
+  return { conflict, count: () => local.mock.calls.length + remote.mock.calls.length };
+}
+
+type Marker = Awaited<ReturnType<typeof BlueprintService.prototype.readMarker>>;
+const ownMarker = (b: Blueprint): Marker => ({
+  kind: 'present', marker: { blueprintId: b.id, revision: b.revision, lastApplied: 1_000 },
+} as Marker);
+
+/**
+ * A second node beside the first, both placed by the same approved Blueprint
+ * and both kept by the upgrade.
+ */
+function seedKeptPair(driftMode: DriftMode) {
+  const first = seedNode();
+  const second = seedNode('proxy');
+  setContact(second, 'online');
+  const db = DatabaseService.getInstance();
+  const seeded = seedKept(first, driftMode);
+  db.updateBlueprint(seeded.id, { selector: { type: 'nodes', ids: [first.id, second.id] } });
+  const blueprint = db.getBlueprint(seeded.id)!;
+  db.setBlueprintApproval(blueprint.id, {
+    intentFingerprint: intentFingerprint(blueprint),
+    blastJson: serializeApprovedBlast([{ nodeId: first.id, outcome: 'place' }, { nodeId: second.id, outcome: 'place' }]),
+    approvedBy: 'operator',
+  });
+  db.upsertDeployment({
+    blueprint_id: blueprint.id, node_id: second.id, status: 'active',
+    applied_revision: blueprint.revision, last_deployed_at: 1_000,
+  });
+  return { first, second, blueprint };
+}
+
+function setContact(node: Node, status: 'online' | 'offline') {
+  DatabaseService.getInstance().getDb().prepare(
+    'UPDATE nodes SET status = ?, last_successful_contact = ?, pilot_last_seen = ? WHERE id = ?',
+  ).run(status, Math.floor(Date.now() / 1000), Date.now(), node.id);
 }
 
 const row = (b: Blueprint, n: Node): BlueprintDeployment => DatabaseService.getInstance().getDeployment(b.id, n.id)!;
@@ -319,5 +356,141 @@ describe('Apply on a kept deployment', () => {
     expect(res.body.outcomeSummary).toMatchObject({ ok: 0, skipped: 1 });
     expect(res.body.outcomes[0].error).toContain('remote stack lookup returned HTTP 502');
     expect(res.body.message).toMatch(/not completed/i);
+  });
+
+  it.each<DriftMode>(['observe', 'enforce'])('leaves a node whose marker cannot be read alone in %s, says what to fix, and retries nothing later', async (mode) => {
+    const node = seedNode('proxy');
+    setContact(node, 'online');
+    const blueprint = seedKept(node, mode);
+    const { probe } = stubNode(blueprint, { kind: 'running' });
+    const refusal = 'the node answered HTTP 403: refused. upgrade Sencho on the node to 0.100.0 or later.';
+    const marker = vi.spyOn(BlueprintService.getInstance(), 'readMarker').mockResolvedValue({ kind: 'failed', error: refusal });
+    const deploys = spyDeploys();
+    deploys.conflict.mockRejectedValue(new Error(`Cannot verify stack ownership: ${refusal}`));
+
+    const plan = await preview(blueprint);
+    const res = await applyNow(blueprint);
+
+    expect(plan.summary.blocker).toBe(0);
+    expect(plan.executorActions).toEqual([{ nodeId: node.id, action: 'check_observe' }]);
+    expect(plan.changes[0]).toMatchObject({ severity: 'warning' });
+    expect(plan.changes[0].detail).toMatch(/does not redeploy this node/i);
+    expect(plan.changes[0].detail).toContain('0.100.0 or later');
+    expect(res.status).toBe(200);
+    expect(res.body.outcomes).toEqual([expect.objectContaining({ status: 'skipped', error: expect.stringContaining(refusal) })]);
+    expect(row(blueprint, node)).toMatchObject({ status: 'active', last_error: null, last_deployed_at: 1_000 });
+
+    // The node is upgraded: the marker reads, and still only an Apply redeploys.
+    marker.mockResolvedValue(ownMarker(blueprint));
+    deploys.conflict.mockResolvedValue(false);
+    probe.mockResolvedValue({ kind: 'running' });
+    await tick(blueprint);
+    expect(deploys.count()).toBe(0);
+    await applyNow(blueprint);
+    expect(deploys.count()).toBe(1);
+  });
+
+  it('writes nothing when the marker stops being readable after the preview', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'observe');
+    const deploys = spyDeploys();
+    // Preview for the operator, preview inside Apply, then the deploy's own look.
+    deploys.conflict.mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockRejectedValue(new Error('ETIMEDOUT'));
+
+    const res = await applyNow(blueprint);
+
+    expect(res.body.outcomes).toEqual([expect.objectContaining({ status: 'skipped', error: 'Not redeployed: ETIMEDOUT' })]);
+    expect(row(blueprint, node).status).toBe('active');
+    expect(deploys.count()).toBe(0);
+  });
+
+  it.each<DriftMode>(['observe', 'suggest', 'enforce'])('applies the reachable node in %s and leaves the disconnected one for later', async (mode) => {
+    const { first, second, blueprint } = seedKeptPair(mode);
+    setContact(second, 'offline');
+    stubNode(blueprint, { kind: 'unreachable', detail: 'ECONNREFUSED' });
+    const deploys = spyDeploys();
+
+    const res = await applyNow(blueprint);
+
+    expect(res.status).toBe(200);
+    expect(res.body.outcomes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ nodeId: first.id, status: 'ok' }),
+      expect.objectContaining({ nodeId: second.id, status: 'skipped', error: 'Check not completed: ECONNREFUSED' }),
+    ]));
+    expect(deploys.count()).toBe(1);
+    expect(row(blueprint, second)).toMatchObject({ status: 'active', last_deployed_at: 1_000 });
+  });
+
+  it('says the files and containers were checked when only the image could not be compared', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'observe');
+    stubNode(blueprint, { kind: 'running' });
+    spyDeploys();
+    await applyNow(blueprint);
+    vi.spyOn(BlueprintService.getInstance() as unknown as { observeRuntimeIdentity: () => Promise<null> }, 'observeRuntimeIdentity')
+      .mockResolvedValue(null);
+
+    const res = await applyNow(blueprint);
+
+    expect(res.body.outcomes[0]).toMatchObject({ action: 'check_observe', status: 'skipped' });
+    expect(res.body.outcomes[0].error).toBe(
+      'Files and containers passed their check, but the image was not compared: runtime identity could not be collected',
+    );
+  });
+});
+
+describe('a kept deployment whose stack folder is not this Blueprint\'s', () => {
+  const foreign = [
+    ['has no marker', { kind: 'missing' }],
+    ['carries another Blueprint\'s marker', { kind: 'present', marker: { blueprintId: 999_999, revision: 1, lastApplied: 1 } }],
+  ] as Array<[string, Marker]>;
+
+  it.each(foreign)('names the stack to move, not just Apply, when the folder %s', async (_name, marker) => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    vi.spyOn(BlueprintService.getInstance(), 'readMarker').mockResolvedValue(marker);
+    const alerts = spyAlerts();
+    const deploys = spyDeploys();
+    deploys.conflict.mockResolvedValue(true);
+
+    await tick(blueprint);
+    const plan = await preview(blueprint);
+    const res = await applyNow(blueprint);
+
+    expect(row(blueprint, node).status).toBe('repair_held');
+    expect(row(blueprint, node).drift_summary).toMatch(/rename or remove that stack on the node/i);
+    expect(plan.changes[0].detail).toMatch(/rename or remove that stack on the node/i);
+    expect(res.body.outcomes[0]).toMatchObject({ status: 'skipped', error: expect.stringMatching(/^Not redeployed: .*rename or remove/i) });
+    expect(row(blueprint, node).status, 'Apply leaves the row as it was').toBe('repair_held');
+    expect(alerts).toHaveLength(1);
+    expect(deploys.count()).toBe(0);
+  });
+
+  it('reads a malformed marker on the local disk as one that is not valid', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    const dir = path.join(tmpDir, `compose-${node.id}`, blueprint.name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '.blueprint.json'), 'not json');
+    vi.spyOn(NodeRegistry.getInstance(), 'getComposeDir').mockReturnValue(path.dirname(dir));
+
+    await tick(blueprint);
+
+    expect(row(blueprint, node).drift_summary).toMatch(/no valid marker/i);
+    expect((await preview(blueprint)).changes[0].detail).toMatch(/no valid marker/i);
+  });
+
+  it('offers the redeploy when the folder is gone with its marker', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    vi.spyOn(BlueprintService.getInstance(), 'readMarker').mockResolvedValue({ kind: 'missing' });
+    const deploys = spyDeploys();
+
+    await tick(blueprint);
+    expect(row(blueprint, node).drift_summary).toMatch(/Apply now redeploys/);
+    await applyNow(blueprint);
+
+    expect(deploys.count()).toBe(1);
+    expect(row(blueprint, node).status).toBe('active');
   });
 });

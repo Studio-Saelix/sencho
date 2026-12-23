@@ -40,7 +40,7 @@ describe('buildBlueprintStatus', () => {
 
     it('names Apply now as the way out of a hold that waits for it', () => {
         const m = unconfirmed([[2, 'repair_held', true]]);
-        expect(m.answer).toMatchObject({ title: 'repair held', line: 'Sencho held its repair on beta until you apply this Blueprint once.' });
+        expect(m.answer).toMatchObject({ title: 'repair held', line: 'Sencho held its repair on beta because no confirmed deployment is on record there.' });
         expect(m.verb).toEqual({ kind: 'reapply', label: 'Apply now' });
         expect(unconfirmed([[1, 'repair_held', false], [2, 'repair_held', true]]).verb).toEqual({ kind: 'reapply', label: 'Re-apply' });
     });

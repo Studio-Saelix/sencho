@@ -628,9 +628,13 @@ export class BlueprintReconciler {
             case 'clear_stale_guard':
                 applyClearStaleGuard(blueprint.id, node.id);
                 return { ...base, status: 'ok' };
-            case 'create':
-            case 'update':
             case 'redeploy_unconfirmed': {
+                const obstacle = await svc.keptRedeployObstacle(blueprint, node);
+                if (obstacle) return { ...base, status: 'skipped', error: `Not redeployed: ${obstacle}` };
+                return mapDeployOutcome(base, await svc.deployToNode(blueprint, node));
+            }
+            case 'create':
+            case 'update': {
                 const result = await svc.deployToNode(blueprint, node);
                 return mapDeployOutcome(base, result);
             }
@@ -659,9 +663,17 @@ export class BlueprintReconciler {
                     }
                     if (driftResult.clearsDrift) this.clearSettledDriftState(blueprint.id, node.id);
                     // Not `ok`: an Apply that asked for this check must not hear
-                    // that it was done.
-                    return { ...base, status: 'skipped', error: `Not checked: ${driftResult.reason}` };
+                    // that all of it was done.
+                    const undone = driftResult.imageOnly
+                        ? 'Files and containers passed their check, but the image was not compared'
+                        : 'Check not completed';
+                    return { ...base, status: 'skipped', error: `${undone}: ${driftResult.reason}` };
                 }
+                // An Apply reaches this check for a deployment that awaits one
+                // only when it could not redeploy it, so it must not read as done.
+                const checked: ConfirmedActionOutcome = driftResult.awaitingApply
+                    ? { ...base, status: 'skipped', error: `Not redeployed: ${driftResult.repairBlock?.detail ?? driftResult.reason}` }
+                    : { ...base, status: 'ok' };
                 // One write per tick, and which one depends on whether a repair
                 // would have been attempted. Writing the drift and then the hold
                 // would flip the row between the two states every tick, so
@@ -671,7 +683,7 @@ export class BlueprintReconciler {
                     const block = await this.effectiveRepairBlock(blueprint, node, driftResult.repairBlock);
                     if (block) {
                         this.recordRepairHold(blueprint, node, block);
-                        return { ...base, status: 'ok' };
+                        return checked;
                     }
                 }
                 const reason = driftResult.reason;
@@ -694,7 +706,7 @@ export class BlueprintReconciler {
                 // stateful or unclassifiable workload is never auto-repaired,
                 // and that is decided at the mutation site, inside handleDrift.
                 await this.handleDrift(blueprint, node, reason, driftResult.cause, !episode.inEpisode);
-                return { ...base, status: 'ok' };
+                return checked;
             }
             default:
                 return { ...base, status: 'skipped', error: `Unsupported action ${action}` };

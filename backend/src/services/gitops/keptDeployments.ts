@@ -45,12 +45,20 @@ export function keptDeploymentNodeIds(
 }
 
 /**
+ * The stack folder does not carry this Blueprint's marker, so a deploy would
+ * refuse it as a name conflict and Apply alone is not the way out.
+ */
+export const KEPT_DEPLOYMENT_FOREIGN_STACK =
+  'the stack folder on this node has no valid marker for this Blueprint, so Sencho will not deploy over it. Rename or remove that stack on the node, then use Apply now to deploy the approved revision';
+
+/**
  * Why Enforce leaves a drifted kept deployment alone, and what ends that.
  *
  * Worded by cause rather than by the check's own reason: the text is the key
  * that keeps one hold to one alert, and a container state changes between ticks.
  */
-export function keptDeploymentRepairBlock(cause: DriftCause): RepairBlock {
+export function keptDeploymentRepairBlock(cause: DriftCause, foreignStack: boolean): RepairBlock {
+  if (foreignStack) return { reason: 'evidence_incomplete', detail: KEPT_DEPLOYMENT_FOREIGN_STACK };
   const found = cause === 'container'
     ? 'containers are missing or stopped'
     : 'the files on the node do not match this Blueprint';
@@ -62,8 +70,13 @@ export function keptDeploymentRepairBlock(cause: DriftCause): RepairBlock {
 
 /** The check that passed as far as it could go. It is not a match: nothing records which image was approved. */
 export const KEPT_DEPLOYMENT_UNCOMPARED =
-  'files and containers are as deployed, but the image cannot be compared until this Blueprint is applied once';
+  'no confirmed deployment is on record until this Blueprint is applied once';
 
 /** What the rollout preview says an Apply does to a kept deployment. */
 export const KEPT_DEPLOYMENT_APPLY_DETAIL =
   'No confirmed deployment on record. Apply redeploys the approved revision and starts full drift checks. A moving image tag may pull a newer image';
+
+/** What the rollout preview says when an Apply will check a kept deployment but not redeploy it. */
+export function keptDeploymentNotAppliedDetail(obstacle: string): string {
+  return `No confirmed deployment on record. Apply does not redeploy this node and changes nothing on it: ${obstacle}`;
+}
