@@ -142,7 +142,8 @@ async function renderModel({ input, inputPaths }: StartCommand): Promise<Record<
   const profiles = namesServices(input.args) ? ['--profile', '*'] : [];
   const admission = await prepareFileWorkAdmission(inputPaths ?? [], input.cwd);
   // A stack runs in its own directory or in a decrypt overlay, nowhere else.
-  // One check on every path to the spawn, in its scope: CodeQL credits no other.
+  // CodeQL credits one check on every path, and only outside a callback, so the
+  // options are built right after it.
   const cwd = path.resolve(input.cwd);
   const composeBase = path.resolve(NodeRegistry.getInstance().getComposeDir(localNodeId()));
   const secretsBase = path.resolve(gitSecretsAreaBase());
@@ -150,13 +151,14 @@ async function renderModel({ input, inputPaths }: StartCommand): Promise<Record<
   if (!cwd.startsWith(allowedRoot + path.sep)) {
     throw new Error('the working directory is not one a stack runs in');
   }
-  const child = spawnUnderLease(admission, () => spawn('docker', [...globalFlags, ...profiles, 'config', '--format', 'json'], {
+  const options = {
     cwd,
     env: input.env ?? {
       ...process.env,
       PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
     },
-  }));
+  };
+  const child = spawnUnderLease(admission, () => spawn('docker', [...globalFlags, ...profiles, 'config', '--format', 'json'], options));
   const output = await new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
