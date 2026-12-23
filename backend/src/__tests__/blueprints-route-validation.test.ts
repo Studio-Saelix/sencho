@@ -151,6 +151,50 @@ describe('POST /api/blueprints/apply-local (node-to-node atomic apply)', () => {
         apply.mockRestore();
     });
 
+    it('does not claim pre_mutation when a restore ran after the claim refusal', async () => {
+        const { BlueprintService } = await import('../services/BlueprintService');
+        const { ComposeProjectClaimError } = await import('../services/ComposeService');
+        const refusal = new ComposeProjectClaimError('Refused.');
+        refusal.noteRestoreRan();
+        const apply = vi.spyOn(BlueprintService.prototype, 'applyLocalUnderLock').mockRejectedValue(refusal);
+        try {
+            const res = await request(app)
+                .post('/api/blueprints/apply-local')
+                .set('Cookie', adminCookie)
+                .send({
+                    stackName: 'apply-local-restored',
+                    composeContent: 'services:\n  app:\n    image: nginx\n',
+                    markerContent: JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 123 }),
+                });
+            expect(res.status).toBe(409);
+            expect(res.body).toEqual({ error: refusal.message, code: 'project_claim_conflict' });
+        } finally {
+            apply.mockRestore();
+        }
+    });
+
+    it('returns 409 project_claim_conflict with the reason when the project-claim guard refuses the deploy', async () => {
+        const { BlueprintService } = await import('../services/BlueprintService');
+        const { ComposeProjectClaimError } = await import('../services/ComposeService');
+        const message = 'Sencho cannot run this operation on "apply-local-claimed" because the Compose project has a running container from a folder that no longer exists (gone). Nothing was started or replaced; stop or remove that container, then try again.';
+        const apply = vi.spyOn(BlueprintService.prototype, 'applyLocalUnderLock')
+            .mockRejectedValue(new ComposeProjectClaimError(message));
+        try {
+            const res = await request(app)
+                .post('/api/blueprints/apply-local')
+                .set('Cookie', adminCookie)
+                .send({
+                    stackName: 'apply-local-claimed',
+                    composeContent: 'services:\n  app:\n    image: nginx\n',
+                    markerContent: JSON.stringify({ blueprintId: 1, revision: 1, lastApplied: 123 }),
+                });
+            expect(res.status).toBe(409);
+            expect(res.body).toEqual({ error: message, code: 'project_claim_conflict', failureClass: 'pre_mutation' });
+        } finally {
+            apply.mockRestore();
+        }
+    });
+
     it('rejects a malformed digestPins body', async () => {
         const res = await request(app)
             .post('/api/blueprints/apply-local')

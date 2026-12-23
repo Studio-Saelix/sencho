@@ -5,6 +5,7 @@ import { NotificationMuteMenu } from './NotificationMuteMenu';
 import { createMuteFromNotification } from '@/lib/muteRules';
 import type { NotificationItem } from '@/components/dashboard/types';
 
+vi.mock('@/context/NodeContext', () => ({ useNodes: () => ({ nodes: [] }) }));
 vi.mock('@/lib/muteRules', () => ({ createMuteFromNotification: vi.fn() }));
 
 function notif(overrides: Partial<NotificationItem> = {}): NotificationItem {
@@ -31,7 +32,7 @@ describe('NotificationMuteMenu', () => {
     await openMenu();
     expect(screen.getAllByRole('menuitem')).toHaveLength(1);
     await userEvent.click(screen.getByRole('menuitem'));
-    expect(createMuteFromNotification).toHaveBeenCalledWith(expect.anything(), 'similar');
+    expect(createMuteFromNotification).toHaveBeenCalledWith(expect.anything(), 'similar', null);
   });
 
   it('adds the category and stack presets when the row carries them', async () => {
@@ -40,6 +41,6 @@ describe('NotificationMuteMenu', () => {
     await openMenu();
     expect(screen.getAllByRole('menuitem')).toHaveLength(3);
     await userEvent.click(screen.getByRole('menuitem', { name: /stack/i }));
-    expect(createMuteFromNotification).toHaveBeenCalledWith(row, 'stack');
+    expect(createMuteFromNotification).toHaveBeenCalledWith(row, 'stack', null);
   });
 });

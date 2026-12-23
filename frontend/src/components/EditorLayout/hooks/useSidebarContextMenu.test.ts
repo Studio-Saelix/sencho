@@ -4,7 +4,7 @@ import { useSidebarContextMenu } from './useSidebarContextMenu';
 import type { Node } from '@/context/NodeContext';
 
 vi.mock('@/context/NodeContext', () => ({
-  useNodes: () => ({ hasCapability: () => false }),
+  useNodes: () => ({ nodes: [], hasCapability: () => false }),
 }));
 
 // buildMenuCtx derives canOpenApp from the active node plus the stack's

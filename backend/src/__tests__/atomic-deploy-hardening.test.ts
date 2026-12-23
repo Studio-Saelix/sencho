@@ -199,13 +199,46 @@ describe('Rollback holds the stack lifecycle lock (H-1)', () => {
     }
   });
 
+  it('keeps the gates and answers 409 when the restore up is refused for another folder\'s project claim', async () => {
+    mockTier('paid');
+    insertGeneration({ id: 'gen-claimed' });
+    const supersede = vi.spyOn(HealthGateService.prototype, 'supersedeForContainerOp').mockReturnValue(0);
+    const { ComposeProjectClaimError } = await import('../services/ComposeService');
+    // The up's own guard refuses before it would run the caller's step.
+    mockComposeUpWithRecoveryOverride.mockRejectedValue(new ComposeProjectClaimError(
+      'Sencho cannot run this operation on "web" because the Compose project has a container running from another folder (/srv/other).',
+    ));
+    const compensate = vi.spyOn(StackUpdateRecoveryService.prototype, 'compensateWithCandidateOutcome')
+      .mockImplementation(async (_id, composeUp) => {
+        await composeUp('rollback-override-path', null, undefined);
+        return { rolledBack: true };
+      });
+    try {
+      const res = await request(app).post('/api/stacks/web/rollback').set('Cookie', authCookie);
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'project_claim_conflict', failureClass: 'pre_mutation' });
+      expect(supersede).not.toHaveBeenCalled();
+    } finally {
+      clearGenerations();
+      supersede.mockRestore();
+      compensate.mockRestore();
+      mockComposeUpWithRecoveryOverride.mockReset();
+    }
+  });
+
   it('ends the gates once a rollback is permitted, before its compose up runs', async () => {
     mockTier('paid');
     insertGeneration({ id: 'gen-permitted' });
     const order: string[] = [];
     const supersede = vi.spyOn(HealthGateService.prototype, 'supersedeForContainerOp')
       .mockImplementation(() => { order.push('gates ended'); return 0; });
-    mockComposeUpWithRecoveryOverride.mockImplementation(async () => { order.push('compose up'); return undefined; });
+    // The up runs the caller's step once its own guards pass, just before it
+    // spawns Compose; this stand-in does the same.
+    mockComposeUpWithRecoveryOverride.mockImplementation(async (...args: unknown[]) => {
+      (args[5] as (() => void) | undefined)?.();
+      order.push('compose up');
+      return undefined;
+    });
     // The restore stands in for one that passes every check and reaches its
     // compose up, which is the point at which the runtime is about to change.
     const compensate = vi.spyOn(StackUpdateRecoveryService.prototype, 'compensateWithCandidateOutcome')

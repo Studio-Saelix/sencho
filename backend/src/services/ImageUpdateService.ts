@@ -1406,10 +1406,10 @@ export class ImageUpdateService {
                 } catch (e) {
                     console.error(`[ImageUpdateService] Failed to dispatch update notification for "${stackName}":`, e);
                     // Direct DB write to avoid recursing through dispatchAlert if it is what failed.
-                    // Key on the local default: the iterated `nodeId` may be a remote's id in the
+                    // Key on this instance's own node: the iterated `nodeId` may be a remote's id in the
                     // control plane's DB, and the UI never queries that row (it proxies instead).
                     try {
-                        const localNodeId = NodeRegistry.getInstance().getDefaultNodeId();
+                        const localNodeId = NodeRegistry.getInstance().getOwnRecordsNodeId();
                         db.addNotificationHistory(localNodeId, {
                             level: 'error',
                             category: 'system',

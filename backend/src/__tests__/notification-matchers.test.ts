@@ -8,7 +8,7 @@ import {
 import type { NotificationMatchContext } from '../helpers/notificationMatchers';
 
 const baseCtx: NotificationMatchContext = {
-  localNodeId: 1,
+  ownNodeIds: [1],
   stackName: 'my-app',
   category: 'monitor_alert',
   level: 'error',

@@ -1924,6 +1924,7 @@ export class DatabaseService {
         this.migrateNodeBootstrapTrustHostCase();
         this.migratePublicExposure();
         this.migrateSealedSecrets();
+        this.migrateStackDecryptOverlays();
         this.migrateCommunitySupportPromptIdentity();
         this.migrateEncryptNotificationChannelUrls();
         applyApiTokenNodeAdministrationColumn(this.db);
@@ -1997,6 +1998,41 @@ export class DatabaseService {
                 created_at INTEGER NOT NULL
             );
         `);
+    }
+
+    private migrateStackDecryptOverlays(): void {
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS stack_decrypt_overlays (
+                node_id INTEGER NOT NULL,
+                stack_name TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (node_id, stack_name, operation_id)
+            );
+        `);
+    }
+
+    /**
+     * The decrypt overlays this installation created. A container keeps its
+     * overlay as its Compose working folder for as long as it lives, and the
+     * folder is gone after the deploy, so this record is what tells the stack's
+     * own containers from another installation's. One row per encrypted deploy
+     * or rollback, kept until the stack is deleted.
+     */
+    public recordStackDecryptOverlay(nodeId: number, stackName: string, operationId: string): void {
+        this.db.prepare(
+            'INSERT OR IGNORE INTO stack_decrypt_overlays (node_id, stack_name, operation_id, created_at) VALUES (?, ?, ?, ?)'
+        ).run(nodeId, stackName, operationId, Date.now());
+    }
+
+    public hasStackDecryptOverlay(nodeId: number, stackName: string, operationId: string): boolean {
+        return this.db.prepare(
+            'SELECT 1 FROM stack_decrypt_overlays WHERE node_id = ? AND stack_name = ? AND operation_id = ?'
+        ).get(nodeId, stackName, operationId) !== undefined;
+    }
+
+    public deleteStackDecryptOverlays(nodeId: number, stackName: string): void {
+        this.db.prepare('DELETE FROM stack_decrypt_overlays WHERE node_id = ? AND stack_name = ?').run(nodeId, stackName);
     }
 
     /**
@@ -7139,6 +7175,7 @@ stmt.run('gitops_schema_version', '1');
             ).run(Date.now(), intentId);
             this.deleteStackUpdateRecoveryGenerations(nodeId, stackName);
             this.deleteServiceUpdateRecoveries(nodeId, stackName);
+            this.deleteStackDecryptOverlays(nodeId, stackName);
             return true;
         });
         return run();
@@ -7726,6 +7763,13 @@ stmt.run('gitops_schema_version', '1');
         return row?.id ?? null;
     }
 
+    /** The default node's id, local or remote. Reads the id only and decrypts no row. */
+    public getDefaultNodeId(): number | null {
+        const row = this.db.prepare('SELECT id FROM nodes WHERE is_default = 1 LIMIT 1')
+            .get() as { id: number } | undefined;
+        return row?.id ?? null;
+    }
+
     /** Whether a node row still exists, without decrypting its credentials. */
     public nodeExists(id: number): boolean {
         return this.db.prepare('SELECT 1 FROM nodes WHERE id = ?').get(id) !== undefined;
@@ -7858,6 +7902,7 @@ stmt.run('gitops_schema_version', '1');
             this.db.prepare('DELETE FROM scheduled_task_runs WHERE task_id IN (SELECT id FROM scheduled_tasks WHERE node_id = ?)').run(id);
             this.db.prepare('DELETE FROM scheduled_tasks WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_update_status WHERE node_id = ?').run(id);
+            this.db.prepare('DELETE FROM stack_decrypt_overlays WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_label_assignments WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_labels WHERE node_id = ?').run(id);
             this.db.prepare('DELETE FROM stack_dossiers WHERE node_id = ?').run(id);
