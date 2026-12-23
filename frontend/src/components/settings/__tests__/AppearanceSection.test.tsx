@@ -435,6 +435,24 @@ describe('AppearanceSection Anatomy layout', () => {
         unsub();
     });
 
+    it('stores a slider width that lands on the default as a chosen size', () => {
+        localStorage.setItem(ANATOMY_WIDTH_KEY, String(ANATOMY_WIDTH.default - 4));
+        const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
+
+        fireEvent.keyDown(sliderRoot(container)!, { key: 'ArrowRight' });
+
+        const stored = String(ANATOMY_WIDTH.default + 1);
+        expect(localStorage.getItem(ANATOMY_WIDTH_KEY)).toBe(stored);
+        expect(sliderThumb(container)?.getAttribute('aria-valuenow')).toBe(stored);
+        expect(sliderThumb(container)?.getAttribute('aria-valuetext')).toBeNull();
+        expect(screen.getByText(`${stored} px`)).toBeTruthy();
+    });
+
+    it('announces an unsized Anatomy width as an even split', () => {
+        const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
+        expect(sliderThumb(container)?.getAttribute('aria-valuetext')).toBe('Even split');
+    });
+
     it('resets only the Anatomy layout preferences', () => {
         localStorage.setItem(ANATOMY_MODE_KEY, 'fixed');
         localStorage.setItem(ANATOMY_WIDTH_KEY, '800');

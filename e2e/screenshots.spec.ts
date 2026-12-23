@@ -86,12 +86,15 @@ test('stack detail Anatomy resize', async ({ page }) => {
     }).toBe('resizable');
     const capturePreferences = (await getPreferences(page.request, userId)).preferences.appearance?.data;
     if (!capturePreferences) throw new Error('appearance preferences did not persist');
-    await putDomain(page.request, userId, 'appearance', { ...capturePreferences, anatomyWidth: 720 });
+    await putDomain(page.request, userId, 'appearance', { ...capturePreferences, anatomyWidth: 640 });
     await page.reload();
     await page.locator('[data-testid="stack-row"]').filter({ hasText: stackName }).click();
     const separator = page.getByTestId('anatomy-resize-separator');
     await expect(separator).toBeVisible();
-    await expect(page.getByTestId('anatomy-resize-pane')).toHaveAttribute('style', /width: 720px/);
+    // The default width is unsized, as on a new account: the panes split evenly.
+    const primaryBox = await page.getByTestId('stack-detail-primary-pane').boundingBox();
+    const anatomyBox = await page.getByTestId('anatomy-resize-pane').boundingBox();
+    expect(Math.abs(primaryBox!.width - anatomyBox!.width)).toBeLessThanOrEqual(1);
     await separator.focus();
     await page.screenshot({ path: path.join(DOCS_IMAGES, 'settings', 'appearance-anatomy-layout.png') });
   } catch (error) {

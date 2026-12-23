@@ -8,6 +8,12 @@ export type PaneMode = 'fixed' | 'resizable';
  *  The backend preference schema mirrors this value. */
 export const DEFAULT_PANE_MODE: PaneMode = 'resizable';
 
+/** For a pane whose default width means "never sized": a size the user picked
+ *  must not be stored as that value. */
+export function chosenPaneWidth(width: number, defaultWidth: number): number {
+  return width === defaultWidth ? width + 1 : width;
+}
+
 export interface PaneWidthBounds {
   min: number;
   max: number;

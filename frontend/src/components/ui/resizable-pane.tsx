@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import type { PaneWidthBounds } from '@/hooks/use-pane-layout-preference';
+import { chosenPaneWidth, type PaneWidthBounds } from '@/hooks/use-pane-layout-preference';
 
 export interface ResizablePaneConfig {
   side: 'start' | 'end';
@@ -60,10 +60,8 @@ export function ResizablePane({ width, onCommitWidth, config, children }: Resiza
     : sanitizedWidth;
   const effectiveWidth = Math.min(effectiveMax, Math.max(config.bounds.min, preferredWidth));
 
-  // A size the user picked must not read back as "no chosen width".
   const commitChosenWidth = useCallback((chosen: number): void => {
-    const collides = config.evenSplitAtDefault && chosen === config.bounds.default;
-    onCommitWidth(collides ? chosen + 1 : chosen);
+    onCommitWidth(config.evenSplitAtDefault ? chosenPaneWidth(chosen, config.bounds.default) : chosen);
   }, [config.bounds.default, config.evenSplitAtDefault, onCommitWidth]);
 
   const applyPaneWidth = useCallback((nextWidth: number): void => {

@@ -115,6 +115,8 @@ describe('AnatomyResizePane', () => {
 
   it('double-click returns to the even split instead of saving a measured width', () => {
     const commit = vi.fn();
+    // Narrow enough that the space available (556) is below the default width.
+    containerWidth = 900;
     setup(commit, 480);
 
     fireEvent.doubleClick(screen.getByTestId('anatomy-resize-separator'));

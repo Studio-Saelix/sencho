@@ -9,6 +9,7 @@ import { useDensity } from '@/hooks/use-density';
 import type { Density } from '@/hooks/use-density';
 import { useSidebarLayout, SIDEBAR_WIDTH, type SidebarMode } from '@/hooks/use-sidebar-layout';
 import { useAnatomyLayout, ANATOMY_WIDTH, type AnatomyMode } from '@/hooks/use-anatomy-layout';
+import { chosenPaneWidth } from '@/hooks/use-pane-layout-preference';
 import { useLogChipColorMode, type LogChipColorMode } from '@/hooks/use-log-chip-color-mode';
 import { useTopNavLabels } from '@/hooks/use-top-nav-labels';
 import { useTopNavAlign, type TopNavAlign } from '@/hooks/use-top-nav-align';
@@ -196,6 +197,12 @@ export function AppearanceSection({
         // eslint-disable-next-line react-hooks/set-state-in-effect -- re-sync the draft from the shared preference (reset, hydration, another tab)
         setAnatomyWidthDraft(anatomyWidth);
     }, [anatomyWidth]);
+    const anatomyEvenSplit = anatomyWidth === ANATOMY_WIDTH.default && anatomyWidthDraft === ANATOMY_WIDTH.default;
+    const commitAnatomyWidth = (picked: number): void => {
+        const next = chosenPaneWidth(picked, ANATOMY_WIDTH.default);
+        setAnatomyWidthDraft(next);
+        setAnatomyWidth(next);
+    };
     const [topNavLabels, setTopNavLabels] = useTopNavLabels();
     const [topNavAlign, setTopNavAlign] = useTopNavAlign();
     const [topNavMode, setTopNavMode] = useTopNavMode();
@@ -574,11 +581,12 @@ export function AppearanceSection({
                             step={PANE_WIDTH_STEP}
                             disabled={anatomyMode !== 'resizable'}
                             onValueChange={([v]) => setAnatomyWidthDraft(v)}
-                            onValueCommit={([v]) => setAnatomyWidth(v)}
+                            onValueCommit={([v]) => commitAnatomyWidth(v)}
                             aria-label="Anatomy panel width"
+                            thumbValueText={anatomyEvenSplit ? 'Even split' : undefined}
                         />
                         <span className="w-20 shrink-0 text-right font-mono text-xs tabular-nums text-stat-subtitle">
-                            {anatomyWidthDraft === ANATOMY_WIDTH.default ? 'Even split' : `${anatomyWidthDraft} px`}
+                            {anatomyEvenSplit ? 'Even split' : `${anatomyWidthDraft} px`}
                         </span>
                     </div>
                 </SettingsField>
