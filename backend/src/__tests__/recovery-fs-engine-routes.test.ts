@@ -976,12 +976,33 @@ describe('overwriting a host directory', () => {
     expect(await read(adminCookie)).toEqual({ operation: 200, points: 200 });
   });
 
+  it.each([
+    { how: 'binding it', use: (data: string) => { models.volumeDeviceByStack = {}; models.byStack.media = [{ source: data, target: '/data' }]; } },
+    { how: 'a volume that names it', use: (data: string) => { models.volumeDeviceByStack.media = data; } },
+  ])('refuses the earlier confirmation when a stack it would only close starts using the directory by $how', async ({ use }) => {
+    const { pointId, data } = await capturedPoint();
+    stackDir('media');
+    models.volumeDeviceByStack.media = 'relative/data';
+    const before = await preview(pointId);
+    use(data);
+    const refused = await request(app).post(`/api/recovery/points/${pointId}/overwrite`).set('Cookie', adminCookie)
+      .send({ idempotencyKey: randomUUID(), confirmationToken: before.body.confirmation.token, confirmHostPath: data });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toMatchObject({ errorClass: 'precondition_failed', reason: 'confirmation_mismatch' });
+    // The names are the same; what each stack counts as is what changed.
+    expect((await preview(pointId)).body.dependents.stacks).toEqual(before.body.dependents.stacks);
+  });
+
   /**
    * Admit an overwrite whose point restores into its staging volume, run
    * `onProven` at the first volume listing after that, and return how it ended.
+   * `onStaging` runs earlier, while the point is being restored there.
    */
-  async function endAfterProven(pointId: string, data: string, onProven: () => void) {
-    vi.spyOn(readerEngine, 'restore').mockResolvedValue({ ok: true, evidence: { filesRestored: 1, bytesRestored: 1, verified: true } } as never);
+  async function endAfterProven(pointId: string, data: string, onProven: () => void, onStaging: () => void = () => undefined) {
+    vi.spyOn(readerEngine, 'restore').mockImplementation((async () => {
+      onStaging();
+      return { ok: true, evidence: { filesRestored: 1, bytesRestored: 1, verified: true } };
+    }) as never);
     const docker = (await import('../services/DockerController')).default.getInstance(nodeId).getDocker();
     let staging: Record<string, unknown> | null = null;
     vi.spyOn(docker, 'createVolume').mockImplementation((async (options: Record<string, unknown>) => { staging = options; }) as never);
@@ -1023,6 +1044,18 @@ describe('overwriting a host directory', () => {
     // The volumes are listed before the stacks are read, so this check already sees it.
     expect(await endAfterProven(pointId, data, () => { models.volumeDeviceByStack.media = 'relative/data'; }))
       .toEqual({ reached: 1, operation: { state: 'failed', errorClass: 'dependents_changed' }, phase: 'rolled_back', held: false });
+  });
+
+  it.each([
+    { what: 'the directory', device: (data: string) => data },
+    { what: 'a volume Sencho cannot compare', device: () => 'relative/data' },
+  ])('ends an admitted overwrite when a stack created since declares $what', async ({ device }) => {
+    const { pointId, data } = await capturedPoint();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await endAfterProven(pointId, data, () => undefined, () => {
+      models.volumeDeviceByStack.late = device(data);
+      stackDir('late');
+    })).toEqual({ reached: 1, operation: { state: 'failed', errorClass: 'dependents_changed' }, phase: 'rolled_back', held: false });
   });
 
   it('goes on past a stack it closed at admission', async () => {

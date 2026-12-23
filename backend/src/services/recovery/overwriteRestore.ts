@@ -29,6 +29,7 @@ import {
   describeIneligible,
   generationTokenMatchesVolume,
   inspectVolumeSource,
+  knownStacksFor,
   probeGenerationToken,
   probeVolumeReport,
   resolveVolumeDependents,
@@ -892,7 +893,14 @@ export function confirmationTokenFor(input: {
    * declaring it, or a mount that appears, moves the token. Omitted for a volume,
    * whose token is unchanged.
    */
-  hostDirectory?: { stacks: readonly string[]; hostPath: string; aliases: readonly string[]; nestedMounts: readonly string[] };
+  hostDirectory?: {
+    stacks: readonly string[];
+    /** Named apart as well, so one of them that starts using the directory moves the token. */
+    lockOnlyStacks: readonly string[];
+    hostPath: string;
+    aliases: readonly string[];
+    nestedMounts: readonly string[];
+  };
 }): string {
   // Running state and restart policy are part of what the operator saw: a
   // container that stops or changes policy after the preview would otherwise
@@ -913,6 +921,7 @@ export function confirmationTokenFor(input: {
   if (input.hostDirectory) {
     canonical.push(JSON.stringify({
       stacks: [...input.hostDirectory.stacks].sort(),
+      lockOnlyStacks: [...input.hostDirectory.lockOnlyStacks].sort(),
       hostPath: input.hostDirectory.hostPath,
       aliases: [...input.hostDirectory.aliases].sort(),
       nestedMounts: [...input.hostDirectory.nestedMounts].sort(),
@@ -932,6 +941,7 @@ function tokenForObservation(observed: TargetObservation, generationToken: strin
     hostDirectory: observed.targetPaths
       ? {
         stacks: observed.stacks,
+        lockOnlyStacks: observed.lockOnlyStacks,
         hostPath: observed.targetPaths.hostPath,
         aliases: observed.targetPaths.aliases,
         nestedMounts: observed.nestedMounts,
@@ -2010,7 +2020,8 @@ async function recheckDependents(
   state: PipelineState,
   options: { requireStopped: boolean },
 ): Promise<'ok' | 'changed' | 'unknown'> {
-  const deps = ctx.deps;
+  // The stacks are listed again: one created since admission counts too.
+  const deps = { ...ctx.deps, knownStackNames: await knownStacksFor(ctx.deps.nodeId) };
   const volumeName = state.intent.targetVolume ?? '';
   const target = targetOfIntent(state.intent);
   const source = target.kind === 'named_volume' ? await inspectVolumeSource(deps.docker, volumeName) : null;
