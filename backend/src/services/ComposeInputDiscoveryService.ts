@@ -652,11 +652,8 @@ export class ComposeInputDiscoveryService {
         const ordered: Array<{ path: string; content: string }> = [];
         const base = path.resolve(rootDir);
         const usesFileDiscovery = composeFiles.length === 1 && !contextDir;
-        // Compose reads the first override file it finds and no other.
-        const override = usesFileDiscovery
-            ? COMPOSE_OVERRIDE_FILENAMES.find((name) => fs.existsSync(path.join(base, name)))
-            : undefined;
-        for (const file of override ? [...composeFiles, override] : composeFiles) {
+        const overrides = usesFileDiscovery ? COMPOSE_OVERRIDE_FILENAMES : [];
+        for (const [index, file] of [...composeFiles, ...overrides].entries()) {
             const abs = path.resolve(base, file);
             // Inline barrier at the read sink (CodeQL path-injection).
             if (!abs.startsWith(base + path.sep)) return `Compose path ${file} is outside the project`;
@@ -671,6 +668,7 @@ export class ComposeInputDiscoveryService {
             }
             const content = this.composeText(file, bytes, refusals);
             if (content !== null) ordered.push({ path: file, content });
+            if (index >= composeFiles.length) break; // Compose reads the first override file it finds and no other
         }
         if (usesFileDiscovery) {
             const envRefusal = await this.composeFileVariableRefusal(base, envFiles);
