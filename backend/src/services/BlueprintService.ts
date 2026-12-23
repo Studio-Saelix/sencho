@@ -70,6 +70,13 @@ import {
     type ObservedArtifactIdentity,
     type ServiceArtifactEvidence,
 } from './gitops/json';
+import {
+    KEPT_DEPLOYMENT_FOREIGN_STACK,
+    KEPT_DEPLOYMENT_UNCOMPARED,
+    keptDeploymentNodeIds,
+    settlesKeptDeployment,
+    keptDeploymentRepairBlock,
+} from './gitops/keptDeployments';
 import { GitOpsStore } from './gitops/store';
 import {
     describeRuntimeRepairHold,
@@ -90,6 +97,8 @@ const COMPOSE_FILENAME = 'compose.yaml';
 const REMOTE_HTTP_TIMEOUT_MS = 30_000;
 /** Appended when a node connected with an API token refuses the marker read. */
 export const API_TOKEN_MARKER_READ_HINT = 'This node is connected with an API token, which cannot read the Blueprint marker; reconnect it with a node token in Settings → Nodes.';
+/** Appended when a node's session guard refuses the marker read to a node credential, as those releases do. */
+export const NODE_RELEASE_MARKER_READ_HINT = 'A node on 0.98.7 through 0.99.x refuses this read; upgrade Sencho on the node to 0.100.0 or later.';
 
 /**
  * Artifact qualifications a drift check re-resolves.
@@ -151,8 +160,23 @@ export type RepairBlock = {
 
 export type DriftCheckResult =
     | { kind: 'matched' }
-    | { kind: 'drifted'; reason: string; cause: DriftCause; repairBlock?: RepairBlock }
-    | { kind: 'unverified'; reason: string; repairBlock?: RepairBlock };
+    | {
+        kind: 'drifted';
+        reason: string;
+        cause: DriftCause;
+        repairBlock?: RepairBlock;
+        /** Nothing confirmed this deployment, so only an operator's Apply can redeploy it. */
+        awaitingApply?: boolean;
+    }
+    | {
+        kind: 'unverified';
+        reason: string;
+        repairBlock?: RepairBlock;
+        /** The marker and the containers did pass, so a drift recorded from either is over. */
+        clearsDrift?: boolean;
+        /** The marker and container checks ran and passed; only the image was not compared. */
+        imageOnly?: boolean;
+    };
 
 function isDeveloperModeEnabled(): boolean {
     try {
@@ -683,11 +707,16 @@ export class BlueprintService {
                 const viaApiToken = res.status === 403
                     && !target.trustedLoopback
                     && classifyNodeCredential(target.apiToken) === 'api-token';
+                // The releases that refuse this read to the node credential do it
+                // with the session guard, which carries its own code.
+                const viaOldRelease = res.status === 403
+                    && BlueprintService.extractApiCode(res.data) === 'SESSION_REQUIRED';
+                const hint = viaApiToken
+                    ? API_TOKEN_MARKER_READ_HINT
+                    : viaOldRelease ? NODE_RELEASE_MARKER_READ_HINT : null;
                 return {
                     kind: 'failed',
-                    error: viaApiToken
-                        ? `${answer}${/[.!?]$/.test(answer) ? ' ' : '. '}${API_TOKEN_MARKER_READ_HINT}`
-                        : answer,
+                    error: hint ? `${answer}${/[.!?]$/.test(answer) ? ' ' : '. '}${hint}` : answer,
                 };
             }
             const body = res.data;
@@ -705,7 +734,9 @@ export class BlueprintService {
             // corrupt-file case is close to unreachable anyway; the ambiguous one
             // is the response, and it is the response that must not authorize a
             // write.
-            return marker ? { kind: 'present', marker } : { kind: 'failed', error: 'the marker file could not be parsed' };
+            return marker
+                ? { kind: 'present', marker }
+                : { kind: 'failed', error: 'the marker file could not be parsed. If it is damaged on the node, rename or remove that stack there' };
         } catch (err) {
             return { kind: 'failed', error: BlueprintService.formatError(err) };
         }
@@ -806,6 +837,22 @@ export class BlueprintService {
             throw BlueprintService.ownershipProbeError(blueprintName, markerRead.error);
         }
         return markerRead.kind === 'missing' || markerRead.marker.blueprintId !== blueprintId;
+    }
+
+    /**
+     * Why an Apply would not redeploy a kept deployment on this node, or null
+     * when it can. Reads the node and writes nothing.
+     *
+     * Asked before the deploy starts because a deploy that fails here records
+     * `failed`, and a failed row is retried by the tick: the redeploy the
+     * operator confirmed would then happen whenever the node becomes readable.
+     */
+    async keptRedeployObstacle(blueprint: Blueprint, node: Node): Promise<string | null> {
+        try {
+            return await this.hasNameConflict(blueprint.name, node, blueprint.id) ? KEPT_DEPLOYMENT_FOREIGN_STACK : null;
+        } catch (err) {
+            return BlueprintService.formatError(err);
+        }
     }
 
     /** Read and parse a local on-disk marker without going through the remote HTTP path. */
@@ -976,6 +1023,10 @@ export class BlueprintService {
      * merely fails to prove the repair authority is not one, because nothing
      * would have attempted a repair anyway.
      *
+     * A deployment an upgrade kept has no acknowledged target. Its marker and containers
+     * are checked like any other, but nothing acknowledged what it runs, so a
+     * drift there always carries a block and a pass is never `matched`.
+     *
      * Drift is detected even when the repair is blocked. A legacy marker or a
      * superseded rollout says Sencho may not overwrite what is running; it does
      * not say the workload is fine.
@@ -1002,14 +1053,24 @@ export class BlueprintService {
         // a transport failure is exactly the case where a hold must survive.
         let bindingBlock: RepairBlock | undefined;
         let markerBlock: RepairBlock | undefined;
+        let kept = false;
+        let foreignStack = false;
+        let containersPassed = false;
         const drifted = (reason: string, cause: DriftCause): DriftCheckResult => {
-            const block = bindingBlock ?? markerBlock;
-            return { kind: 'drifted', reason, cause, ...(block ? { repairBlock: block } : {}) };
+            const block = kept ? keptDeploymentRepairBlock(cause, foreignStack) : bindingBlock ?? markerBlock;
+            return {
+                kind: 'drifted',
+                reason,
+                cause,
+                ...(block ? { repairBlock: block } : {}),
+                ...(kept ? { awaitingApply: true } : {}),
+            };
         };
-        const unverified = (reason: string): DriftCheckResult => ({
+        const unverified = (reason: string): Extract<DriftCheckResult, { kind: 'unverified' }> => ({
             kind: 'unverified',
             reason,
             ...(bindingBlock ? { repairBlock: bindingBlock } : {}),
+            ...(containersPassed ? { imageOnly: true } : {}),
         });
         try {
             const store = GitOpsStore.getInstance();
@@ -1019,15 +1080,21 @@ export class BlueprintService {
             }
 
             const target = store.getTarget(app.id, node.id);
-            // A Blueprint with no target row has no runtime to speak about, so
-            // this check cannot classify anything. That is missing evidence, not
-            // a decision to decline a repair.
-            if (!target) return { kind: 'unverified', reason: 'no GitOps target for this node' };
+            if (!target || !settlesKeptDeployment(target)) {
+                const deployment = DatabaseService.getInstance().getDeployment(blueprint.id, node.id);
+                kept = !!deployment && keptDeploymentNodeIds(blueprint, [deployment]).has(node.id);
+            }
+            // With neither a target nor a deployment to check there is no
+            // runtime to speak about. That is missing evidence, not a decision
+            // to decline a repair.
+            if (!target && !kept) return { kind: 'unverified', reason: 'no GitOps target for this node' };
 
             // Resolved first so the rest of the check can carry the block, not
-            // stop on it.
+            // stop on it. A kept deployment is not announced as held while it is
+            // healthy: nothing was going to repair it, so its block is raised
+            // only by a drift.
             const binding = resolveRuntimeRepairBinding(store, app, target);
-            if (binding.kind === 'hold') {
+            if (binding.kind === 'hold' && !kept) {
                 bindingBlock = { reason: binding.reason, detail: describeRuntimeRepairHold(binding.reason) };
             }
 
@@ -1041,10 +1108,14 @@ export class BlueprintService {
                 return unverified(`marker file could not be read: ${markerRead.error}`);
             }
             if (markerRead.kind === 'missing') {
+                // With the folder gone too, a deploy can put it back. With the
+                // folder there, a deploy refuses it, so the hold has to say so.
+                if (kept) foreignStack = await this.hasNameConflict(blueprint.name, node, blueprint.id);
                 return drifted('marker file missing on node', 'revision');
             }
             const marker = markerRead.marker;
             if (marker.blueprintId !== blueprint.id) {
+                foreignStack = true;
                 return drifted('marker references a different blueprint', 'revision');
             }
             // A marker that names no generation, or a different one than the
@@ -1080,6 +1151,8 @@ export class BlueprintService {
             if (containerState.kind === 'not_running') {
                 return drifted(containerState.detail, 'container');
             }
+            containersPassed = true;
+            if (kept) return { ...unverified(KEPT_DEPLOYMENT_UNCOMPARED), clearsDrift: true };
 
             const observed = await this.observeRuntimeIdentity(blueprint.name, node);
             if (!observed) {

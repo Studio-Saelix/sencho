@@ -825,6 +825,7 @@ describe('the runtime drift policy holds what it must not repair', () => {
       ...emptyTargetRow(appId, node.id, Date.now()),
       target_status: 'active',
       desired_generation_id: generationId,
+      applied_generation_id: generationId,
       expected_artifact_set_id: artifactSetId,
       latest_artifact_set_id: artifactSetId,
       // A recovery owns this target, so no repair may be attempted.
