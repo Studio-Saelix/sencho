@@ -67,7 +67,7 @@ test('stack detail Anatomy resize', async ({ page }) => {
   if (!originalAppearance.data && originalAppearance.schemaVersion !== 0) {
     throw new Error('appearance preferences are corrupt');
   }
-  const originalMode = originalAppearance.data?.anatomyMode === 'resizable' ? 'resizable' : 'fixed';
+  const originalMode = originalAppearance.data?.anatomyMode === 'fixed' ? 'fixed' : 'resizable';
   let preferenceMutationStarted = false;
   let primaryError: unknown;
   try {
@@ -86,12 +86,12 @@ test('stack detail Anatomy resize', async ({ page }) => {
     }).toBe('resizable');
     const capturePreferences = (await getPreferences(page.request, userId)).preferences.appearance?.data;
     if (!capturePreferences) throw new Error('appearance preferences did not persist');
-    await putDomain(page.request, userId, 'appearance', { ...capturePreferences, anatomyWidth: 640 });
+    await putDomain(page.request, userId, 'appearance', { ...capturePreferences, anatomyWidth: 720 });
     await page.reload();
     await page.locator('[data-testid="stack-row"]').filter({ hasText: stackName }).click();
     const separator = page.getByTestId('anatomy-resize-separator');
     await expect(separator).toBeVisible();
-    await expect(page.getByTestId('anatomy-resize-pane')).toHaveAttribute('style', /width: 640px/);
+    await expect(page.getByTestId('anatomy-resize-pane')).toHaveAttribute('style', /width: 720px/);
     await separator.focus();
     await page.screenshot({ path: path.join(DOCS_IMAGES, 'settings', 'appearance-anatomy-layout.png') });
   } catch (error) {

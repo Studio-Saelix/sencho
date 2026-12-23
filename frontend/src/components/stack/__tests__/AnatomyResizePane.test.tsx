@@ -91,10 +91,44 @@ describe('AnatomyResizePane', () => {
     document.body.style.userSelect = '';
   });
 
-  it('renders the preferred width and vertical separator semantics', async () => {
+  it('splits the space evenly until a width has been chosen', async () => {
     setup();
-    await waitFor(() => expect(screen.getByTestId('anatomy-resize-pane')).toHaveStyle({ width: '640px' }));
-    expect(screen.getByRole('separator', { name: 'Resize Anatomy panel' })).toHaveAttribute('aria-valuenow', '640');
+    await waitFor(() => expect(screen.getByTestId('anatomy-resize-pane')).toHaveStyle({ width: '588px' }));
+    expect(screen.getByRole('separator', { name: 'Resize Anatomy panel' })).toHaveAttribute('aria-valuenow', '588');
+  });
+
+  it('renders a chosen width as saved', async () => {
+    setup(vi.fn(), 480);
+    await waitFor(() => expect(screen.getByTestId('anatomy-resize-pane')).toHaveStyle({ width: '480px' }));
+  });
+
+  it('a click on the handle that never moves it saves nothing', () => {
+    const commit = vi.fn();
+    setup(commit);
+    const separator = screen.getByTestId('anatomy-resize-separator');
+
+    fireEvent.pointerDown(separator, { button: 0, pointerId: 1, clientX: 700 });
+    fireEvent.pointerUp(separator, { pointerId: 1, clientX: 700 });
+
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('double-click returns to the even split instead of saving a measured width', () => {
+    const commit = vi.fn();
+    setup(commit, 480);
+
+    fireEvent.doubleClick(screen.getByTestId('anatomy-resize-separator'));
+
+    expect(commit.mock.calls).toEqual([[ANATOMY_WIDTH.default]]);
+  });
+
+  it('a chosen size that equals the default width is not read back as an even split', () => {
+    const commit = vi.fn();
+    setup(commit, 632);
+
+    fireEvent.keyDown(screen.getByTestId('anatomy-resize-separator'), { key: 'ArrowLeft' });
+
+    expect(commit.mock.calls).toEqual([[ANATOMY_WIDTH.default + 1]]);
   });
 
   it('dragging left widens the right-hand Anatomy pane and commits only on release', () => {
@@ -104,10 +138,10 @@ describe('AnatomyResizePane', () => {
 
     fireEvent.pointerDown(separator, { button: 0, pointerId: 1, clientX: 700 });
     fireEvent.pointerMove(separator, { pointerId: 1, clientX: 620 });
-    expect(screen.getByTestId('anatomy-resize-pane')).toHaveStyle({ width: '720px' });
+    expect(screen.getByTestId('anatomy-resize-pane')).toHaveStyle({ width: '668px' });
     expect(commit).not.toHaveBeenCalled();
     fireEvent.pointerUp(separator, { pointerId: 1, clientX: 620 });
-    expect(commit).toHaveBeenCalledWith(720);
+    expect(commit).toHaveBeenCalledWith(668);
   });
 
   it('keyboard direction follows the right-hand pane', async () => {
@@ -122,7 +156,7 @@ describe('AnatomyResizePane', () => {
     await user.keyboard('{ArrowLeft}');
     await user.keyboard('{ArrowRight}');
 
-    expect(commit.mock.calls).toEqual([[648], [640]]);
+    expect(commit.mock.calls).toEqual([[596], [588]]);
   });
 
   it('temporarily clamps to preserve the left pane without committing', async () => {

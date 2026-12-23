@@ -727,9 +727,9 @@ describe('user-preferences validation', () => {
       .set('Cookie', viewer.cookie).set(HEADER, String(viewer.userId))
       .send({ absent: true, ...LEGACY_APPEARANCE_DOC });
     expect(put.status).toBe(200);
-    expect(put.body.data.sidebarMode).toBe('fixed');
+    expect(put.body.data.sidebarMode).toBe('resizable');
     expect(put.body.data.sidebarWidth).toBe(256);
-    expect(put.body.data.anatomyMode).toBe('fixed');
+    expect(put.body.data.anatomyMode).toBe('resizable');
     expect(put.body.data.anatomyWidth).toBe(640);
     expect(put.body.data.fleetTabLayout).toBe('flat');
   });
@@ -763,9 +763,9 @@ describe('user-preferences validation', () => {
       .set('Cookie', viewer.cookie).set(HEADER, String(viewer.userId))
       .send({ expectedRevision: mig.body.row.revision, ...LEGACY_APPEARANCE_DOC });
     expect(repair.status).toBe(200);
-    expect(repair.body.data.sidebarMode).toBe('fixed');
+    expect(repair.body.data.sidebarMode).toBe('resizable');
     expect(repair.body.data.sidebarWidth).toBe(256);
-    expect(repair.body.data.anatomyMode).toBe('fixed');
+    expect(repair.body.data.anatomyMode).toBe('resizable');
     expect(repair.body.data.anatomyWidth).toBe(640);
   });
 

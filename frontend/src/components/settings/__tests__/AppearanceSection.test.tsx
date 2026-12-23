@@ -102,14 +102,14 @@ describe('AppearanceSection', () => {
 
     it('readability locks the header + chart controls and disables the glow slider', () => {
         const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
-        // Fixed mode leaves the pane width sliders unapplied; the
-        // readability-gated controls are all active.
+        // Both panes default to Resizable, so their width sliders are unlocked,
+        // as are the readability-gated controls.
         const glowLocked = () => !!container.querySelector('[aria-label="Ambient glow"][data-disabled]');
         const sidebarLocked = () => !!container.querySelector('[aria-label="Sidebar width"][data-disabled]');
         const anatomyLocked = () => !!container.querySelector('[aria-label="Anatomy panel width"][data-disabled]');
         expect(glowLocked()).toBe(false);
-        expect(sidebarLocked()).toBe(true);
-        expect(anatomyLocked()).toBe(true);
+        expect(sidebarLocked()).toBe(false);
+        expect(anatomyLocked()).toBe(false);
         expect(screen.getByRole('radiogroup', { name: 'Header style' }).getAttribute('aria-disabled')).toBeNull();
 
         fireEvent.click(screen.getByRole('switch', { name: 'Readability mode' }));
@@ -263,20 +263,21 @@ describe('AppearanceSection sidebar layout', () => {
     const sliderThumb = (container: HTMLElement) =>
         sliderRoot(container)?.querySelector<HTMLElement>('[role="slider"]');
 
-    it('renders the sidebar layout rows with Fixed as the default and the width slider locked', () => {
+    it('renders the sidebar layout rows with Resizable as the default', () => {
         const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
         expect(screen.getByText('Sidebar layout')).toBeTruthy();
         const modeGroup = screen.getByRole('radiogroup', { name: 'Sidebar mode' });
-        expect(within(modeGroup).getByRole('radio', { name: 'Fixed' }).getAttribute('aria-checked')).toBe('true');
-        expect(within(modeGroup).getByRole('radio', { name: 'Resizable' }).getAttribute('aria-checked')).toBe('false');
-        // Fixed mode leaves the width preference unapplied, so the slider locks.
-        expect(sliderRoot(container)?.getAttribute('data-disabled')).not.toBeNull();
+        expect(within(modeGroup).getByRole('radio', { name: 'Resizable' }).getAttribute('aria-checked')).toBe('true');
+        expect(within(modeGroup).getByRole('radio', { name: 'Fixed' }).getAttribute('aria-checked')).toBe('false');
+        expect(sliderRoot(container)?.getAttribute('data-disabled')).toBeNull();
         expect(sliderThumb(container)?.getAttribute('aria-valuenow')).toBe('256');
     });
 
     it('switching to Resizable unlocks the width slider without writing the width field', () => {
+        localStorage.setItem(SIDEBAR_MODE_KEY, 'fixed');
         localStorage.setItem(SIDEBAR_WIDTH_KEY, '340');
         const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
+        expect(sliderRoot(container)?.getAttribute('data-disabled')).not.toBeNull();
         const notify = vi.fn();
         const unsub = subscribeToPreferenceWrites(notify);
 
@@ -308,19 +309,19 @@ describe('AppearanceSection sidebar layout', () => {
         unsub();
     });
 
-    it('a targeted sidebar reset restores Fixed and the default width, leaving other fields untouched', () => {
-        localStorage.setItem(SIDEBAR_MODE_KEY, 'resizable');
+    it('a targeted sidebar reset restores Resizable and the default width, leaving other fields untouched', () => {
+        localStorage.setItem(SIDEBAR_MODE_KEY, 'fixed');
         localStorage.setItem(SIDEBAR_WIDTH_KEY, '400');
         localStorage.setItem('sencho.appearance.density', 'compact');
         const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
 
         fireEvent.click(screen.getByRole('button', { name: 'Reset sidebar layout' }));
-        expect(localStorage.getItem(SIDEBAR_MODE_KEY)).toBe('fixed');
+        expect(localStorage.getItem(SIDEBAR_MODE_KEY)).toBe('resizable');
         expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe(String(SIDEBAR_WIDTH.default));
         // Unrelated appearance fields survive the targeted reset.
         expect(localStorage.getItem('sencho.appearance.density')).toBe('compact');
-        // The slider re-locks and the thumb lands on the default width.
-        expect(sliderRoot(container)?.getAttribute('data-disabled')).not.toBeNull();
+        // The slider unlocks and the thumb lands on the default width.
+        expect(sliderRoot(container)?.getAttribute('data-disabled')).toBeNull();
         expect(sliderThumb(container)?.getAttribute('aria-valuenow')).toBe(String(SIDEBAR_WIDTH.default));
     });
 
@@ -405,6 +406,7 @@ describe('AppearanceSection Anatomy layout', () => {
         sliderRoot(container)?.querySelector<HTMLElement>('[role="slider"]');
 
     it('keeps the Anatomy width inactive in Fixed mode and unlocks it in Resizable mode', () => {
+        localStorage.setItem(ANATOMY_MODE_KEY, 'fixed');
         const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
         const modeGroup = screen.getByRole('radiogroup', { name: 'Anatomy panel mode' });
         expect(within(modeGroup).getByRole('radio', { name: 'Fixed' }).getAttribute('aria-checked')).toBe('true');
@@ -434,17 +436,18 @@ describe('AppearanceSection Anatomy layout', () => {
     });
 
     it('resets only the Anatomy layout preferences', () => {
-        localStorage.setItem(ANATOMY_MODE_KEY, 'resizable');
+        localStorage.setItem(ANATOMY_MODE_KEY, 'fixed');
         localStorage.setItem(ANATOMY_WIDTH_KEY, '800');
         localStorage.setItem(SIDEBAR_WIDTH_KEY, '400');
         const { container } = render(<AppearanceSection onResetAppearance={() => {}} onResetNavigation={() => {}} />);
 
         fireEvent.click(screen.getByRole('button', { name: 'Reset Anatomy panel layout' }));
 
-        expect(localStorage.getItem(ANATOMY_MODE_KEY)).toBe('fixed');
+        expect(localStorage.getItem(ANATOMY_MODE_KEY)).toBe('resizable');
         expect(localStorage.getItem(ANATOMY_WIDTH_KEY)).toBe(String(ANATOMY_WIDTH.default));
+        expect(screen.getByText('Even split')).toBeTruthy();
         expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe('400');
-        expect(sliderRoot(container)?.getAttribute('data-disabled')).not.toBeNull();
+        expect(sliderRoot(container)?.getAttribute('data-disabled')).toBeNull();
         expect(sliderThumb(container)?.getAttribute('aria-valuenow')).toBe(String(ANATOMY_WIDTH.default));
     });
 });
