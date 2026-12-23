@@ -212,6 +212,37 @@ describe('RolloutPreviewDialog', () => {
         expect(toast.success).not.toHaveBeenCalled();
     });
 
+    it.each([
+        ['two nodes were left out', 'Some not completed', 'approved', { pending: 0, failed: 0 }],
+        ['another node is still in progress', 'Some in progress', 'approved', { pending: 1, failed: 0 }],
+        ['another node failed', 'Some failed', 'approved', { pending: 0, failed: 1 }],
+        ['the approval is no longer current', 'Approval is stale', 'pending', { pending: 0, failed: 0 }],
+    ])('accounts for every node Apply left out when %s', async (_name, message, effectiveApproval, counts) => {
+        const user = userEvent.setup();
+        vi.mocked(previewBlueprint).mockResolvedValue(previewFixture(confirmablePreview()));
+        vi.mocked(applyBlueprint).mockResolvedValue({
+            message,
+            blueprintId: 1,
+            effectiveApproval,
+            outcomes: [
+                { nodeId: 1, nodeName: 'edge', action: 'check_observe', status: 'skipped', error: 'Check not completed: offline' },
+                { nodeId: 2, nodeName: 'lab', action: 'check_observe', status: 'skipped', error: 'Check not completed: refused' },
+            ],
+            outcomeSummary: { total: 3, ok: 0, skipped: 2, ...counts },
+        });
+        vi.mocked(toast.info).mockClear();
+
+        render(
+            <RolloutPreviewDialog blueprintId={1} blueprintName="web" open onOpenChange={() => {}} onApplied={() => {}} />,
+        );
+        await user.click(await screen.findByRole('button', { name: 'Confirm Apply' }));
+
+        await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(
+            `${message}. Not completed on edge and lab. edge: Check not completed: offline`,
+        ));
+        expect(toast.info).not.toHaveBeenCalled();
+    });
+
     it('confirms with the evidence fingerprint the preview was reviewed against', async () => {
         const user = userEvent.setup();
         vi.mocked(previewBlueprint).mockResolvedValue(previewFixture(confirmablePreview()));
@@ -283,6 +314,24 @@ describe('RolloutPreviewDialog', () => {
         // which is false the moment a policy has approved the plan on its own.
         expect(screen.queryByText(/need this confirmation before the reconciler mutates/i)).toBeNull();
         expect(screen.getByText(/placement policy already approves this plan/i)).toBeInTheDocument();
+    });
+
+    it('does not attribute the redeploy of an unconfirmed deployment to the policy', async () => {
+        const base = confirmablePreview();
+        vi.mocked(previewBlueprint).mockResolvedValue(previewFixture({
+            ...base,
+            effectiveApproval: 'approved',
+            approvalAuthority: 'configured_policy',
+            changes: [...base.changes!, { ...base.changes![0], nodeId: 3, nodeName: 'lab', action: 'redeploy_unconfirmed' }],
+        }));
+
+        render(
+            <RolloutPreviewDialog blueprintId={1} blueprintName="web" open onOpenChange={() => {}} onApplied={() => {}} />,
+        );
+
+        expect(await screen.findByText(/policy does not cover redeploying the nodes listed as redeploy_unconfirmed\. Confirming approves that redeploy/i)).toBeInTheDocument();
+        expect(screen.getByText('placement policy: approved except redeploys')).toBeInTheDocument();
+        expect(screen.queryByText(/already approves this plan/i)).toBeNull();
     });
 
     it('states why an Enforce plan the policy approved is waiting', async () => {

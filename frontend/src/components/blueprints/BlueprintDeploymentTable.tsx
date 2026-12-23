@@ -140,7 +140,7 @@ export function BlueprintDeploymentTable({
                                     ) : dep.drift_summary ? (
                                         <span className="break-words font-mono text-[10px] leading-relaxed">{dep.drift_summary}</span>
                                     ) : applyNeeded ? (
-                                        <span className="break-words">Image not checked until you apply this Blueprint once.</span>
+                                        <span className="break-words">Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.</span>
                                     ) : dep.status === 'failed' ? (
                                         <span className="text-muted-foreground">No error output recorded</span>
                                     ) : (

@@ -53,10 +53,10 @@ describe('a held repair is visible in the deployment table', () => {
     expect(screen.getByText(/superseded/)).toBeDefined();
   });
 
-  it('says what was not checked on a running row that waits for an Apply', () => {
+  it('does not claim any check ran on an active row that waits for an Apply', () => {
     const { container } = renderTable([deployment({ status: 'active', drift_summary: null, awaitingApply: true })]);
 
-    expect(screen.getByText(/Image not checked until you apply/)).toBeDefined();
+    expect(screen.getByText('Not fully checked until this Blueprint is applied on this node. The preview names anything to fix first.')).toBeDefined();
     expect(container.querySelector('.bg-success')).toBeNull();
   });
 

@@ -116,21 +116,27 @@ export function summarizeConfirmedOutcomes(outcomes: ConfirmedActionOutcome[]): 
 }
 
 export function messageForConfirmedOutcomes(summary: ConfirmedOutcomeSummary): string {
-    if (summary.failed > 0) return 'Rollout confirmed with node failures';
-    if (summary.pending > 0) return 'Rollout confirmed; some actions are still in progress';
-    if (summary.skipped > 0) return 'Rollout confirmed; some actions or checks were not completed';
+    const skipped = summary.skipped > 0;
+    if (summary.failed > 0) {
+        return `Rollout confirmed with node failures${skipped ? '; some actions or checks were not completed' : ''}`;
+    }
+    if (summary.pending > 0) {
+        return `Rollout confirmed; some actions are still in progress${skipped ? ' and others were not completed' : ''}`;
+    }
+    if (skipped) return 'Rollout confirmed; some actions or checks were not completed';
     return 'Rollout confirmed';
 }
 
 /** Apply finished a confirmed snapshot, but live approval is no longer current. */
 export function messageForSnapshotFinishedWithStaleApproval(summary: ConfirmedOutcomeSummary): string {
+    const skipped = summary.skipped > 0;
     if (summary.failed > 0) {
-        return 'Confirmed snapshot finished with node failures; approval is no longer current';
+        return `Confirmed snapshot finished with node failures${skipped ? ' and actions or checks not completed' : ''}; approval is no longer current`;
     }
     if (summary.pending > 0) {
-        return 'Confirmed snapshot finished with actions still in progress; approval is no longer current';
+        return `Confirmed snapshot finished with actions still in progress${skipped ? ' and others not completed' : ''}; approval is no longer current`;
     }
-    if (summary.skipped > 0) {
+    if (skipped) {
         return 'Confirmed snapshot finished with actions or checks not completed; approval is no longer current';
     }
     return 'Confirmed snapshot finished; approval is no longer current';
@@ -665,7 +671,7 @@ export class BlueprintReconciler {
                     // Not `ok`: an Apply that asked for this check must not hear
                     // that all of it was done.
                     const undone = driftResult.imageOnly
-                        ? 'Files and containers passed their check, but the image was not compared'
+                        ? 'Marker and containers passed their check, but the image was not compared'
                         : 'Check not completed';
                     return { ...base, status: 'skipped', error: `${undone}: ${driftResult.reason}` };
                 }

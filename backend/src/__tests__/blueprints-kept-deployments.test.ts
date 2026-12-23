@@ -12,6 +12,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import request from 'supertest';
 import type { Blueprint, BlueprintDeployment, DriftMode, Node } from '../services/DatabaseService';
 import { cleanupTestDb, loginAsTestAdmin, setupTestDb } from './helpers/setupTestDb';
+import { messageForConfirmedOutcomes, messageForSnapshotFinishedWithStaleApproval } from '../services/BlueprintReconciler';
 import { intentFingerprint, serializeApprovedBlast } from '../services/blueprintApproval';
 import { GitOpsStore } from '../services/gitops/store';
 import { migrateInlineBlueprints } from '../services/gitops/migrate';
@@ -224,6 +225,8 @@ describe('checking a deployment kept by an upgrade', () => {
 
     expect(row(blueprint, node).status).toBe('repair_held');
     expect(row(blueprint, node).drift_summary).toContain('Apply now');
+    // A stateful Blueprint stays held after the Apply, so no row may promise a repair.
+    expect(row(blueprint, node).drift_summary).not.toMatch(/resumes repair/);
     expect(alerts.map(([category]) => category), 'one hold is one alert').toEqual(['blueprint_drift_repair_held']);
     expect(deploys.count()).toBe(0);
     expect(targetOf(blueprint, node), 'no confirmation is invented').toBeUndefined();
@@ -421,7 +424,7 @@ describe('Apply on a kept deployment', () => {
     expect(row(blueprint, second)).toMatchObject({ status: 'active', last_deployed_at: 1_000 });
   });
 
-  it('says the files and containers were checked when only the image could not be compared', async () => {
+  it('says the marker and containers were checked when only the image could not be compared', async () => {
     const node = seedNode();
     const blueprint = seedKept(node, 'observe');
     stubNode(blueprint, { kind: 'running' });
@@ -434,8 +437,21 @@ describe('Apply on a kept deployment', () => {
 
     expect(res.body.outcomes[0]).toMatchObject({ action: 'check_observe', status: 'skipped' });
     expect(res.body.outcomes[0].error).toBe(
-      'Files and containers passed their check, but the image was not compared: runtime identity could not be collected',
+      'Marker and containers passed their check, but the image was not compared: runtime identity could not be collected',
     );
+  });
+});
+
+describe('the Apply message', () => {
+  it.each([
+    ['failed', { failed: 1, pending: 0 }],
+    ['pending', { failed: 0, pending: 1 }],
+    ['neither', { failed: 0, pending: 0 }],
+  ])('mentions what was not completed beside a %s node', (_name, counts) => {
+    const summary = { total: 2, ok: 0, skipped: 1, ...counts };
+    expect(messageForConfirmedOutcomes(summary)).toMatch(/not completed/);
+    expect(messageForSnapshotFinishedWithStaleApproval(summary)).toMatch(/not completed.*approval is no longer current/);
+    expect(messageForConfirmedOutcomes({ ...summary, skipped: 0 })).not.toMatch(/not completed/);
   });
 });
 

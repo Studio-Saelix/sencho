@@ -67,7 +67,7 @@ Any selector edit the policy does not cover clears the approval you confirmed, s
 
 ## The catalog
 
-The Blueprints tab opens on a catalog of every blueprint configured on this instance. Each tile shows the name, an optional description, the classification chip (stateless, stateful, or unknown), an Inline or Git-managed badge, the active-vs-targeted node count with its dominant non-active state (for example failed, drifted, repair held or deploying), and the current drift mode. Filter chips at the top break the catalog down by drift mode, and **Needs attention** isolates every tile with a failed, conflicting, drifted, held, blocked or awaiting row, or one that needs its rollout reconfirmed. The catalog stays on screen while it refreshes; a failed refresh shows a notice and keeps the last list.
+The Blueprints tab opens on a catalog of every blueprint configured on this instance. Each tile shows the name, an optional description, the classification chip (stateless, stateful, or unknown), an Inline or Git-managed badge, the active-vs-targeted node count with its dominant non-active state (for example failed, drifted, repair held or deploying), and the current drift mode. Filter chips at the top break the catalog down by drift mode, and **Needs attention** isolates every tile with a failed, conflicting, drifted, held, blocked or awaiting row, one that needs its rollout reconfirmed, or one with a deployment that needs an Apply. The catalog stays on screen while it refreshes; a failed refresh shows a notice and keeps the last list.
 
 <Frame caption="Catalog tiles. Each tile carries the classification chip, an Inline or Git-managed badge, the active-over-targeted count, the selector summary, and the drift mode. The filter chips above the grid pivot the view.">
   <img src="/images/blueprint-model/catalog.png" alt="Blueprints tab catalog with classification chips and filter chips" />
@@ -170,10 +170,13 @@ A repair is held when:
 - **Sencho cannot prove what the node is running.** The on-node marker names no generation, or names a different one than the target acknowledged.
 - **The target's own evidence is not usable.** It is unreachable, its connectivity evidence is stale, an earlier change to it was interrupted, or a recovery or rollback owns it.
 - **The generation and its approved image identity disagree.** The rollout froze a different pair than the target expects, so neither can be called current.
+- **No confirmed deployment is on record for the node.** Sencho has no approved image to restore. See [Apply needed](#apply-needed).
 
 Most holds are a state rather than a block. Sencho keeps checking the target, so once the cause clears, for example a node comes back, the next reconciliation repairs the drift normally. To resolve one sooner, deploy explicitly as you would for any other target.
 
 A hold whose cause is the rollout moving on is the exception: it stays until a later rollout covers that target. Superseding does not reverse, so Sencho will not reopen that rollout by itself, and a Git-managed Blueprint has no manual redeploy to fall back on, so the rollout is the only way out.
+
+A hold because no confirmed deployment is on record is never repaired automatically either. It clears if the containers run again, and **Apply now** is what lets repairs start on a stateless Blueprint.
 
 ### Digest drift
 
@@ -204,7 +207,7 @@ Possible status values:
 | **Pending** | The reconciler has acquired the deployment lock and is about to start. |
 | **Awaiting confirmation** | A stateful blueprint reached a new node. The reconciler refuses to deploy until you click **Confirm deploy** in the action column. |
 | **Deploying** | The compose action is in flight on this node. |
-| **Active** | The deployment is placed and its containers are running for this blueprint revision. Exact image identity is a separate GitOps / Drift proof; a row can read Active while Drift shows runtime artifact disagreement. A row that says its image is not checked has no confirmed deployment on record; see [Apply needed](#apply-needed). |
+| **Active** | The deployment is placed and its containers are running for this blueprint revision. Exact image identity is a separate GitOps / Drift proof; a row can read Active while Drift shows runtime artifact disagreement. A row that says it is not fully checked has no confirmed deployment on record, and it keeps its last status when Sencho cannot check the node; see [Apply needed](#apply-needed). |
 | **Drifted** | The reconciler detected a difference between the live state and the desired one (marker, revision, container health, or frozen image digest). Under **Enforce** the next tick tries to repair it, and tries again for as long as the row stays in this state. Drift that is held or blocked instead does not come back here, because **Repair held** and **Name conflict** are waiting on you, not on the reconciler. |
 | **Correcting** | An Enforce-mode auto-fix is in flight. An attempt that reports back without finishing leaves the row on **Drifted** with the reason in the notes column, for the next tick to try again. A row that stays here means the attempt never reported back at all, which a restart during a repair can cause, and it will not pick itself up. |
 | **Repair held** | Drift was found and auto-fix was declined, with the reason on the row. Nothing was changed. |
@@ -220,13 +223,13 @@ Possible status values:
 
 ### Apply needed
 
-Sencho compares and repairs a deployment against the revision and images that a confirmed deployment recorded on that node. A deployment without that record, such as one [deployed before 0.98.0](/operations/upgrade#blueprints-from-earlier-releases-need-one-apply), still has its files and containers checked in every drift mode while the Blueprint is enabled and approved, but its image cannot be compared and nothing is repaired automatically. The status block and the catalog tile say **apply needed** while it runs normally. If it drifts, Observe and Suggest show **Drifted**, and Enforce shows **Repair held**.
+This applies to Inline Blueprints. Sencho compares and repairs a deployment against the revision and images that a confirmed deployment recorded on that node. A deployment without that record, such as one [kept by an upgrade from a release before 0.98.0](/operations/upgrade#blueprints-from-earlier-releases-need-one-apply), still has its marker file and containers checked in every drift mode while the Blueprint is enabled and approved, but its image cannot be compared and nothing is repaired automatically. The status block and the catalog tile say **apply needed** while no drift is recorded, which includes a node Sencho could not check: one that is not connected, or whose marker cannot be read. If drift is found, Observe and Suggest show **Drifted**, and Enforce shows **Repair held**.
 
-Click **Apply now** and confirm. The preview lists these nodes as `redeploy_unconfirmed`: the approved revision is deployed again, and full drift checks and repair start from there. A moving image tag may pull a newer image at that point.
+Click **Apply now** and confirm. The preview lists these nodes as `redeploy_unconfirmed`: the approved revision is deployed again, and full drift checks start from there. Enforce then repairs a stateless Blueprint; it still holds repairs on a stateful or unknown one. A moving image tag may pull a newer image at that point.
 
 A node that cannot be redeployed yet is listed as `check_observe` instead, with the reason. Apply changes nothing on it and still redeploys the others:
 
-- **The marker cannot be read.** Upgrade a remote node on 0.98.7 through 0.99.x to 0.100.0 or later. If a proxy node is connected with an API token, replace it with a node token in **Settings → Nodes**.
+- **The marker cannot be read.** Upgrade a remote node on 0.98.7 through 0.99.x to 0.100.0 or later. If a proxy node is connected with an API token, replace that with a node token in **Settings → Nodes**.
 - **The stack folder has no valid marker for this Blueprint.** The marker is missing, malformed, or another Blueprint's. Rename or remove that stack on the node.
 - **The node is not connected.** Bring it back online.
 
@@ -261,7 +264,7 @@ If the YAML is malformed or larger than 96 KiB, Sencho rejects the save before c
 
 The reconciler runs every minute for Inline Blueprints whose live placement approval still matches the resolved targets. To authorize or re-authorize a placement yourself, click **Apply now** on the detail sheet (or **Re-apply** on a failed row or in the status block). Sencho opens a rollout preview that lists place and remove outcomes, requirements, and health notes. **Confirm Apply** stores that placement approval and runs the confirmed executor actions.
 
-If some nodes fail (for example a remote host is unreachable) or an unmanaged same-name stack blocks placement, Confirm still records approval, but the response and toast report those per-node outcomes instead of a clean success. The same goes for a drift check that could not be completed, for example because the node did not answer: it is reported as not completed, with the reason. When the files and containers passed and only the image could not be compared, the message says that.
+If some nodes fail (for example a remote host is unreachable) or an unmanaged same-name stack blocks placement, Confirm still records approval, but the response and toast report those per-node outcomes instead of a clean success. The same goes for a drift check that could not be completed, for example because the node did not answer: it is reported as not completed, with the reason. When the marker and containers passed and only the image could not be compared, the message says that.
 
 #### What clears your approval
 
@@ -444,6 +447,8 @@ Sencho's compose-native lane does not include automatic volume shipping. **Snaps
     Confirm the drift policy is **Enforce** and that **Reconciler enabled** is on. Open the detail sheet to check the row's status and the most recent drift summary. If the row is sitting in **Awaiting confirmation** instead of **Drifted**, that is expected: a compose edit on a stateful or state-unknown blueprint never auto-corrects under any drift mode, including Enforce. It always waits for an explicit **Confirm deploy** so a human signs off before the new revision touches that node's data. Enforce's auto-fix applies to container-level drift (a stopped or crashed container) and to frozen image-digest disagreement on a deployment that is already **Active**. Unreachable nodes and missing digest evidence stay unverified and never auto-correct.
 
     When an auto-fix cannot finish, the row returns to **Drifted** with the reason in the notes column and the next tick tries again, so the reason there is what to fix: an unreachable node, a node running a Sencho release too old to honor digest pins, or a registry that cannot resolve the approved image. A row left reading **Correcting** is different: it means the attempt never reported back at all, which a restart in the middle of a repair can cause. Such a row does not retry on its own and Confirm does not act on it either, so treat it as needing your decision rather than as work in progress.
+
+    If the row reads **Repair held** because no confirmed deployment is on record, use **Apply now**; see [Apply needed](#apply-needed).
   </Accordion>
   <Accordion title="'Apply now' is greyed out">
     **Apply now** requires the blueprint to be enabled and Inline. Open the detail sheet, click **Enable** to flip the reconciler back on, then click **Apply now**. The button is also disabled while the detail sheet is in edit mode; save or cancel the edit first. Git-managed Blueprints do not offer Apply now: content comes from Git, and place runs from an authorized accepted generation rather than from the editor or the detach snapshot. Use **Detach Git** if you need Inline editing and Confirm Apply again.

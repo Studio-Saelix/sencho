@@ -171,9 +171,9 @@ export type DriftCheckResult =
         kind: 'unverified';
         reason: string;
         repairBlock?: RepairBlock;
-        /** The files and containers did pass, so a drift recorded from either is over. */
+        /** The marker and the containers did pass, so a drift recorded from either is over. */
         clearsDrift?: boolean;
-        /** The file and container checks ran and passed; only the image was not compared. */
+        /** The marker and container checks ran and passed; only the image was not compared. */
         imageOnly?: boolean;
     };
 
@@ -1021,7 +1021,7 @@ export class BlueprintService {
      * merely fails to prove the repair authority is not one, because nothing
      * would have attempted a repair anyway.
      *
-     * A deployment an upgrade kept has no target row. Its files and containers
+     * A deployment an upgrade kept has no target row. Its marker and containers
      * are checked like any other, but nothing acknowledged what it runs, so a
      * drift there always carries a block and a pass is never `matched`.
      *

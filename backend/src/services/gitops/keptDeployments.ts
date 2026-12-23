@@ -61,10 +61,10 @@ export function keptDeploymentRepairBlock(cause: DriftCause, foreignStack: boole
   if (foreignStack) return { reason: 'evidence_incomplete', detail: KEPT_DEPLOYMENT_FOREIGN_STACK };
   const found = cause === 'container'
     ? 'containers are missing or stopped'
-    : 'the files on the node do not match this Blueprint';
+    : 'the marker on the node is missing or names another revision';
   return {
     reason: 'evidence_incomplete',
-    detail: `${found}; no confirmed deployment is on record here. Apply now redeploys the approved revision and resumes repair`,
+    detail: `${found}; no confirmed deployment is on record here. Apply now redeploys the approved revision and starts full drift checks`,
   };
 }
 

@@ -32,7 +32,7 @@ describe('buildBlueprintStatus', () => {
         const m = unconfirmed([[1, 'active', false], [2, 'active', true]]);
         expect(m.answer).toMatchObject({
             tone: 'warning', title: 'apply needed',
-            line: 'Sencho cannot fully check beta until you apply this Blueprint once.',
+            line: 'beta is not fully checked until this Blueprint is applied there. The preview names anything to fix first.',
         });
         expect(m.verb).toEqual({ kind: 'reapply', label: 'Apply now' });
         expect(m.stages.find(s => s.id === 'nodes')).toMatchObject({ tone: 'warning', word: '2/2 active' });
