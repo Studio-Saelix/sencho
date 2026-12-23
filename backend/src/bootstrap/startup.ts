@@ -153,7 +153,7 @@ export async function sweepLeftoverDecryptOverlays(): Promise<void> {
   try {
     const result = await GitOpsDecryptOverlay.getInstance().sweepLeftovers();
     if (result.status === 'in_use') {
-      console.warn('[GitOpsSops] Another Sencho process on this data folder is using decrypted files, so leftover ones were kept. They are removed at the next start.');
+      console.warn('[GitOpsSops] Another Sencho process on this data folder is using or removing decrypted files, so this start removed none. Any left over are removed at the next start.');
     } else if (result.removed > 0) {
       console.log(`[GitOpsSops] Removed ${result.removed} leftover decrypt folder(s)`);
     }

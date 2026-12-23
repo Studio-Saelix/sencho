@@ -21,6 +21,7 @@ let DeployedStackDeletionService: typeof import('../services/DeployedStackDeleti
 let ComposeService: typeof import('../services/ComposeService').ComposeService;
 let DockerController: typeof import('../services/DockerController').default;
 let MeshService: typeof import('../services/MeshService').MeshService;
+let DatabaseService: typeof import('../services/DatabaseService').DatabaseService;
 
 const children: ChildProcess[] = [];
 
@@ -32,6 +33,7 @@ beforeAll(async () => {
   ({ ComposeService } = await import('../services/ComposeService'));
   ({ default: DockerController } = await import('../services/DockerController'));
   ({ MeshService } = await import('../services/MeshService'));
+  ({ DatabaseService } = await import('../services/DatabaseService'));
   const { NodeRegistry } = await import('../services/NodeRegistry');
   nodeId = NodeRegistry.getInstance().getDefaultNodeId();
 });
@@ -96,6 +98,20 @@ function processHoldingOverlay(stackName: string): Promise<{ child: ChildProcess
     });
     child.once('exit', (code) => reject(new Error(`holder exited ${code}: ${err}`)));
   });
+}
+
+async function kill(child: ChildProcess): Promise<void> {
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  child.kill('SIGKILL');
+  await closed;
+}
+
+const lockFile = () => path.join(secretsRoot, '.sencho-overlay.lock');
+
+/** Overwrite the lock file in place, as a damaged disk block would. */
+function damageLockFile(): void {
+  fs.mkdirSync(secretsRoot, { recursive: true });
+  fs.writeFileSync(lockFile(), 'not a database '.repeat(400));
 }
 
 describe('startup cleanup', () => {
@@ -165,6 +181,21 @@ describe('startup cleanup', () => {
     expect(warn).toHaveBeenCalled();
   });
 
+  it('keeps going past a node folder it cannot read', async () => {
+    leaveOverlay('demo', { node: 1 });
+    const next = leaveOverlay('demo', { node: 2 });
+    const realReaddir = fs.promises.readdir.bind(fs.promises) as (...args: unknown[]) => Promise<never>;
+    vi.spyOn(fs.promises, 'readdir').mockImplementation(async (...args: unknown[]) => {
+      if (args[0] === path.join(secretsRoot, '1')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return realReaddir(...args);
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    expect(await overlays().sweepLeftovers()).toEqual({ status: 'swept', removed: 1, failed: 1 });
+    expect(fs.existsSync(next)).toBe(false);
+    expect(warn).toHaveBeenCalled();
+  });
+
   it('leaves the files of an operation running in this process', async () => {
     const running = await buildOverlay('demo');
 
@@ -181,9 +212,7 @@ describe('startup cleanup', () => {
     expect((await overlays().sweepLeftovers()).status).toBe('in_use');
     expect(fs.existsSync(path.join(overlayDir, '.env'))).toBe(true);
 
-    const exited = new Promise((resolve) => child.once('close', resolve));
-    child.kill('SIGKILL');
-    await exited;
+    await kill(child);
     expect(fs.existsSync(path.join(overlayDir, '.env'))).toBe(true);
 
     expect((await overlays().sweepLeftovers()).status).toBe('swept');
@@ -212,7 +241,60 @@ describe('startup cleanup', () => {
   });
 });
 
+describe('a damaged lock file', () => {
+  it('does not stop the startup cleanup', async () => {
+    const leftover = leaveOverlay('demo');
+    damageLockFile();
+
+    expect(await overlays().sweepLeftovers()).toEqual({ status: 'swept', removed: 1, failed: 0 });
+    expect(fs.existsSync(leftover)).toBe(false);
+  });
+
+  it('does not stop a build', async () => {
+    damageLockFile();
+
+    const running = await buildOverlay('demo');
+    expect(fs.existsSync(path.join(running.overlayDir, '.env'))).toBe(true);
+    await overlays().destroy(nodeId, 'demo', running.binding.operationId);
+  });
+
+  it('is reset without taking the lock from another live process', async () => {
+    const { child, overlayDir } = await processHoldingOverlay('demo');
+    damageLockFile();
+
+    expect((await overlays().sweepLeftovers()).status).toBe('in_use');
+    expect(fs.existsSync(path.join(overlayDir, '.env'))).toBe(true);
+
+    await kill(child);
+    expect((await overlays().sweepLeftovers()).status).toBe('swept');
+    expect(fs.existsSync(overlayDir)).toBe(false);
+  }, 60_000);
+
+  it('is never reset through a link', async () => {
+    const outside = path.join(dataDir, 'outside-lock');
+    fs.writeFileSync(outside, 'not a database '.repeat(400));
+    fs.mkdirSync(secretsRoot, { recursive: true });
+    fs.symlinkSync(outside, lockFile());
+
+    await expect(overlays().sweepLeftovers()).rejects.toThrow('git-secrets/.sencho-overlay.lock');
+    expect(fs.readFileSync(outside, 'utf8')).toContain('not a database');
+  });
+});
+
 describe('a build that fails', () => {
+  it('reports the build error when its files cannot be removed either', async () => {
+    vi.spyOn(fs.promises, 'copyFile').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }));
+    const realRm = fs.promises.rm.bind(fs.promises);
+    // The first removal is the one before the build.
+    vi.spyOn(fs.promises, 'rm').mockImplementationOnce(realRm)
+      .mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(buildOverlay('demo', LEFT_OP)).rejects.toThrow('full');
+    expect(warn).toHaveBeenCalled();
+    expect(await overlays().sweepLeftovers()).toEqual({ status: 'swept', removed: 1, failed: 0 });
+  });
+
   it('leaves nothing behind when copying the files fails', async () => {
     vi.spyOn(fs.promises, 'copyFile').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }));
 
@@ -261,14 +343,48 @@ describe('deleting a stack', () => {
     expect(fs.existsSync(leftover)).toBe(false);
   });
 
-  it('leaves an overlay a validation of that stack is still reading', async () => {
+  it('waits for a run in this process, then removes the leftovers', async () => {
     const running = await buildOverlay('demo');
     const leftover = leaveOverlay('demo', { node: nodeId });
 
     expect(await deleteStack('demo')).toMatchObject({ ok: true });
-    expect(fs.existsSync(leftover)).toBe(false);
     expect(fs.existsSync(path.join(running.overlayDir, '.env'))).toBe(true);
+
     await overlays().destroy(nodeId, 'demo', running.binding.operationId);
+    expect(fs.existsSync(leftover)).toBe(false);
+    expect(fs.existsSync(path.dirname(leftover))).toBe(false);
+  });
+
+  it('leaves the files of another live process, and the next start removes them once it is gone', async () => {
+    const { child, overlayDir } = await processHoldingOverlay('demo');
+    const leftover = leaveOverlay('demo', { node: nodeId });
+
+    expect(await deleteStack('demo')).toMatchObject({ ok: true });
+    expect(fs.existsSync(path.join(overlayDir, '.env'))).toBe(true);
+
+    await kill(child);
+    expect(await overlays().sweepLeftovers()).toEqual({ status: 'swept', removed: 2, failed: 0 });
+    expect(fs.existsSync(leftover)).toBe(false);
+  }, 60_000);
+
+  it('succeeds when the decrypt area cannot be locked', async () => {
+    stackSource('demo');
+    leaveOverlay('demo', { node: nodeId });
+    fs.mkdirSync(lockFile());
+
+    expect(await deleteStack('demo')).toMatchObject({ ok: true });
+  });
+
+  it.each(['prepared', 'ready'] as const)('removes them when a restart resumes a %s deletion whose stack folder is gone', async (status) => {
+    const leftover = leaveOverlay('resumed', { node: nodeId });
+    DatabaseService.getInstance().insertCleanupPending({
+      id: `resume-${status}`, node_id: nodeId, stack_name: 'resumed', status, target_kind: 'local_socket',
+      rollback_tags_json: '[]', override_paths_json: '[]', prune_volumes_requested: 0,
+      required_blueprint_id: null, created_at: Date.now(), updated_at: Date.now(),
+    });
+
+    await DeployedStackDeletionService.getInstance().reconcileAtStartup();
+    expect(fs.existsSync(leftover)).toBe(false);
   });
 
   it('does not follow a link out of the decrypt area', async () => {
