@@ -120,6 +120,7 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, showServ
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const lastScrollTopRef = useRef(0);
+  const lastPaneHeightRef = useRef(0);
   const followingRef = useRef(true);
   const rowIdRef = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
@@ -255,12 +256,17 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, showServ
 
   const errCount = useMemo(() => rows.reduce((n, r) => r.level === 'err' ? n + 1 : n, 0), [rows]);
 
+  const rememberPosition = useCallback((el: HTMLElement) => {
+    lastScrollTopRef.current = el.scrollTop;
+    lastPaneHeightRef.current = el.clientHeight;
+  }, []);
+
   const scrollToEnd = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-    lastScrollTopRef.current = el.scrollTop;
-  }, []);
+    rememberPosition(el);
+  }, [rememberPosition]);
 
   // Auto-scroll to bottom when following.
   useLayoutEffect(() => {
@@ -271,28 +277,33 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, showServ
   // for example when the container list above it loads.
   useEffect(() => {
     const observer = new ResizeObserver(() => {
+      const el = scrollRef.current;
       if (followingRef.current) scrollToEnd();
+      else if (el && el.clientHeight !== lastPaneHeightRef.current) rememberPosition(el);
     });
     if (scrollRef.current) observer.observe(scrollRef.current);
     if (contentRef.current) observer.observe(contentRef.current);
     return () => observer.disconnect();
-  }, [scrollToEnd]);
+  }, [scrollToEnd, rememberPosition]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const top = el.scrollTop;
     const lastTop = lastScrollTopRef.current;
-    lastScrollTopRef.current = top;
+    const resized = el.clientHeight !== lastPaneHeightRef.current;
+    rememberPosition(el);
     const distanceFromBottom = el.scrollHeight - top - el.clientHeight;
     // Any move up away from the end is the user leaving, however small. Nothing
     // else is: scroll events arrive late, so newer rows or a resize may already
     // have moved the end away from where auto-scroll left it. Only moving down to
-    // the end resumes: a smooth scroll up can start with a single pixel.
+    // the end resumes: a smooth scroll up can start with a single pixel. A resize
+    // is not such a move: the resume control makes the header taller, and the
+    // browser then shifts a pane at its end down to the new end.
     if (top < lastTop && distanceFromBottom > 1) {
       followingRef.current = false;
       setFollowing(false);
-    } else if (top > lastTop && distanceFromBottom < 24) {
+    } else if (top > lastTop && !resized && distanceFromBottom < 24) {
       followingRef.current = true;
       setFollowing(true);
     } else if (followingRef.current) {

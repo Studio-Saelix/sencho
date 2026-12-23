@@ -180,6 +180,35 @@ describe('StructuredLogViewer auto-follow', () => {
     expect(pane.el.scrollTop).toBe(reading);
   });
 
+  it.each([['at once', false], ['after the resize is reported', true]])(
+    'stays paused when pausing makes the pane shorter and the browser follows its end %s', (_label, reported) => {
+      const pane = openPane(200);
+      pane.log(100);
+      fireEvent.keyDown(pane.el, { key: 'ArrowUp' });
+      pane.setHeight(198);
+      if (reported) {
+        pane.el.scrollTop += 2;
+        pane.notifyResize();
+        pane.scrollEvent();
+      } else {
+        pane.scrollBy(2);
+      }
+      const reading = pane.el.scrollTop;
+      pane.log(1);
+      expect(isFollowing()).toBe(false);
+      expect(pane.el.scrollTop).toBe(reading);
+    });
+
+  it('resumes from one jump to the end after the pane was resized while paused', () => {
+    const pane = openPane(200);
+    pane.log(100);
+    pane.scrollBy(-600);
+    pane.setHeight(160);
+    pane.notifyResize();
+    pane.scrollBy(10_000);
+    expect(isFollowing()).toBe(true);
+  });
+
   it.each(['ArrowDown', 'PageDown', 'End', ' ', 'Tab', 'a'])('keeps following on the "%s" key', (key) => {
     const pane = openPane(200);
     pane.log(100);
