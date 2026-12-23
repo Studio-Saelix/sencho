@@ -20,6 +20,7 @@ import { looksLikeApiToken } from '../utils/apiTokenFormat';
 import { PROXY_ROLE_HEADER, hasRelayedCallMarker } from '../services/license-headers';
 import { validateApiToken, resolveApiTokenPrincipal, touchApiTokenLastUsed } from '../utils/apiTokenAuth';
 import { isDebugEnabled } from '../utils/debug';
+import { sanitizeForLog } from '../utils/safeLog';
 import { API_TOKEN_ACTOR_ROLE_CAPABILITY, HOST_CONSOLE_COMMUNITY_CAPABILITY } from '../services/CapabilityRegistry';
 import { probeTargetCapability, relayNeedsTokenNarrowing, remoteAdvertisesCapability } from '../helpers/remoteCapabilities';
 import { isUserSessionNodeCredential, userSessionNodeCredentialMessage } from '../helpers/nodeCredential';
@@ -162,6 +163,14 @@ export function attachUpgrade(
   attachGenericConnectionHandlers(wss);
 
   server.on('upgrade', async (req, socket, head) => {
+    // Node hands the socket over without listeners, so socket errors are ours
+    // from here on. Listen before any await, and for every path below. Node
+    // destroys the socket itself, and the `close` event that follows is what
+    // releases the remote leg and the session entry.
+    socket.on('error', (err) => {
+      if (isDebugEnabled()) console.debug('[WS:diag] Client connection error:', sanitizeForLog(err.message));
+    });
+
     // Pilot-agent tunnel ingress: machine credentials, no cookies. Runs its
     // own auth before the shared cookie/Bearer pipeline because the
     // credential is not a user session and would fail the shared

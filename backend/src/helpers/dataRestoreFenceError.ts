@@ -13,7 +13,7 @@ export const DATA_RESTORE_FENCE_CODE = 'data_restore';
  * opened, a start was refused because a directory was fenced while its mounts
  * were being checked (`recheck`), not because it mounts that directory, or
  * Sencho could not prove that what was asked stays clear of a fenced directory
- * (`unproven`): its own mounts could not be read, or the directory could not be.
+ * (`unproven`): its own mounts, the node's volumes or the directory could not be read.
  * `files_recheck` is the file routes' `recheck`: a directory fenced while a file
  * operation was being admitted, or between the items of one that was running.
  */
@@ -43,7 +43,7 @@ export class DataRestoreFenceError extends Error {
           + 'Try again: it is checked against that restore first.'
         : subject === 'unproven'
         ? `A data restore is overwriting the directory "${volumeName}", and Sencho cannot prove this stays clear of it `
-          + '(it could not read its own mounts, or that directory). Try again shortly.'
+          + '(it could not read its own mounts, the volumes of this node, or that directory). Try again shortly.'
         : subject === 'browse'
         ? target === 'directory'
           ? `This location overlaps the directory "${volumeName}", which a data restore is overwriting. `

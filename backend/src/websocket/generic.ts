@@ -6,6 +6,7 @@ import { resolveUserSession } from '../helpers/userSession';
 import { NodeRegistry } from '../services/NodeRegistry';
 import { isDebugEnabled } from '../utils/debug';
 import { rejectUpgrade as reject } from './reject';
+import { acceptUpgrade } from './accept';
 
 /**
  * Scoped JWTs allowed on the generic `/ws` upgrade after the upgrade handler's
@@ -97,7 +98,7 @@ export function handleGenericWs(
       scope: decoded.scope || 'user-session',
     });
   }
-  wss.handleUpgrade(req, socket, head, (ws) => {
+  acceptUpgrade(wss, req, socket, head, (ws) => {
     wss.emit('connection', ws, req);
   });
 }
