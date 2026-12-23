@@ -1474,6 +1474,7 @@ describe('ComposeService - same-named Compose project', () => {
     mockUpProjectClaim.mockImplementation(async (_stack: string, project: string) => (project === 'sealed-name'
       ? {
         safe: false,
+        decryptFolder: 'unrecorded',
         reason: 'the Compose project has a running container from a decrypt folder this installation has no record of creating (11111111-2222-4333-8444-555555555555)',
         remedy: 'not shown here',
         decryptContainerIds: ['a1b2c3d4e5f6', 'f6e5d4c3b2a1'],
@@ -1489,6 +1490,47 @@ describe('ComposeService - same-named Compose project', () => {
     } finally {
       render.mockRestore();
     }
+  });
+
+  // Removing a container does not repair a folder Sencho cannot inspect.
+  it('tells a hidden-name deploy to repair a decrypt folder it cannot inspect, not to remove containers', async () => {
+    const svc = ComposeService.getInstance(1);
+    const render = vi.spyOn(svc, 'renderConfig').mockResolvedValue(
+      { rendered: JSON.stringify({ name: 'sealed-name', services: {} }), stderr: '', code: 0, timedOut: false },
+    );
+    mockReadComposeProjectIdentity.mockResolvedValue({ project: 'encaes256_gcmdata', unknown: false });
+    mockUpProjectClaim.mockImplementation(async (_stack: string, project: string) => (project === 'sealed-name'
+      ? {
+        safe: false,
+        decryptFolder: 'unverified',
+        reason: 'the Compose project has a running container from this stack\'s decrypt folder, which Sencho could not inspect (op-id)',
+        remedy: 'repair the git-secrets area of the data folder',
+      }
+      : { safe: true }));
+    try {
+      const overlayDir = path.join(gitSecretsAreaBase(), '1', 'my-stack', 'op-1');
+      const error = await svc.deployStack('my-stack', undefined, false, { source: 'git_apply', overlayDir })
+        .then(() => null, (e: Error) => e);
+
+      expect(error?.message).toContain('could not inspect (op-id). Nothing was started or replaced; repair the git-secrets area of the data folder');
+      expect(error?.message).not.toContain('docker rm');
+      expect(error?.message).not.toContain('sealed-name');
+    } finally {
+      render.mockRestore();
+    }
+  });
+
+  it('lists the container ids of an unrecorded folder under a visible project name', async () => {
+    mockUpProjectClaim.mockResolvedValue({
+      safe: false,
+      decryptFolder: 'unrecorded',
+      reason: 'the Compose project has a running container from a decrypt folder this installation has no record of creating (op-id)',
+      remedy: 'remove it',
+      decryptContainerIds: ['a1b2c3d4e5f6'],
+    });
+
+    await expect(ComposeService.getInstance(1).deployStack('my-stack'))
+      .rejects.toThrow('no record of creating (op-id) (container ids: a1b2c3d4e5f6). Nothing was started or replaced; remove it, then try again.');
   });
 
   it('still refuses an overlay deploy on the live project when the rendered one is free', async () => {

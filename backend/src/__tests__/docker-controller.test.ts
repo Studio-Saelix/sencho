@@ -6500,6 +6500,7 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
     const UNRECORDED = '11111111-2222-4333-8444-555555555555';
     const refusal = {
       safe: false,
+      decryptFolder: 'unrecorded',
       reason: `the Compose project has a running container from a decrypt folder this installation has no record of creating (${UNRECORDED})`,
       remedy: 'check that it does not belong to a second Sencho installation on this Docker host with a stack named "shop", and if it is this stack\'s own, stop the stack and take it down once (named volumes are kept), or remove the container on the host if Sencho cannot',
     };

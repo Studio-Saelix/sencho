@@ -968,15 +968,24 @@ export class ComposeService {
   private async assertProjectClaimForUp(stackName: string, project: string, hideDetails = false): Promise<void> {
     const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, project);
     if (!claim.safe) {
-      // A decrypt folder refusal names no project or folder path, so the cause
-      // can be told even when the name has to stay hidden.
-      if (hideDetails && claim.decryptContainerIds) {
+      const ids = claim.decryptContainerIds ? ` (container ids: ${claim.decryptContainerIds.join(', ')})` : '';
+      // A decrypt folder refusal names no project or folder path, so its cause
+      // can be told even when the name has to stay hidden. Only a missing
+      // record is cleared by removing containers.
+      if (hideDetails && claim.decryptFolder === 'unrecorded') {
         throw new ComposeProjectClaimError(
-          `Sencho cannot run this operation on "${stackName}" because ${claim.reason} (container ids: ${claim.decryptContainerIds.join(', ')}). `
+          `Sencho cannot run this operation on "${stackName}" because ${claim.reason}${ids}. `
           + `Nothing was started or replaced; check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}", `
           + 'and if they are this stack\'s own, remove them on the host with `docker rm -f <container id>` (named volumes are kept), '
           + 'because Stop and Take down cannot reach a project name that comes from an encrypted value, then try again. '
           + 'The name is not shown for that reason.',
+        );
+      }
+      if (hideDetails && claim.decryptFolder === 'unverified') {
+        throw new ComposeProjectClaimError(
+          `Sencho cannot run this operation on "${stackName}" because ${claim.reason}. `
+          + `Nothing was started or replaced; ${claim.remedy}, then try again. `
+          + 'The project name is not shown because it can come from encrypted values.',
         );
       }
       if (hideDetails) {
@@ -987,7 +996,7 @@ export class ComposeService {
         );
       }
       throw new ComposeProjectClaimError(
-        `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
+        `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}${ids}. `
         + `Nothing was started or replaced; ${claim.remedy ?? 'fix that'}, then try again.`,
       );
     }

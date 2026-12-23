@@ -1719,7 +1719,7 @@ class DockerController {
     labels: Record<string, string>,
     stackName: string,
     folderPresent = false,
-  ): { reason: string; remedy: string } | null {
+  ): { reason: string; remedy: string; decryptFolder: 'unrecorded' | 'unverified' } | null {
     const workingDir = labels['com.docker.compose.project.working_dir'] ?? '';
     const claim = claimStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
     // Stopping alone is not enough: the next deploy would start the same
@@ -1730,12 +1730,14 @@ class DockerController {
     const operationId = decryptOverlayOperationId(workingDir, this.nodeId, stackName);
     if (claim === 'unrecorded') {
       return {
+        decryptFolder: claim,
         reason: `the Compose project has ${container} from a decrypt folder this installation has no record of creating (${operationId})`,
         remedy: `check that it does not belong to a second Sencho installation on this Docker host with a stack named "${stackName}", and if it is this stack's own, ${folderPresent ? 'remove it' : wayOut}`,
       };
     }
     if (claim === 'unverified') {
       return {
+        decryptFolder: claim,
         reason: `the Compose project has ${container} from this stack's decrypt folder, which Sencho could not inspect (${operationId})`,
         remedy: 'repair the git-secrets area of the data folder (permissions, links or stray files)',
       };
@@ -1745,10 +1747,10 @@ class DockerController {
 
   /**
    * The short ids of the project's containers started from a decrypt folder of
-   * this stack that is not accepted. All states: a stopped one is started again
+   * this stack that has no record. All states: a stopped one is started again
    * by the next `up` and would then refuse the action after it.
    */
-  private unacceptedDecryptContainerIds(
+  private unrecordedContainerIds(
     containers: ReadonlyArray<{ Id?: string; Labels?: Record<string, string> }>,
     stackName: string,
     project: string,
@@ -1758,7 +1760,7 @@ class DockerController {
       if (!claimed || normalizeComposeProjectName(claimed) !== project) return [];
       const workingDir = container.Labels?.['com.docker.compose.project.working_dir'] ?? '';
       const claim = claimStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
-      return claim === 'unrecorded' || claim === 'unverified' ? [String(container.Id ?? '').slice(0, 12)] : [];
+      return claim === 'unrecorded' ? [String(container.Id ?? '').slice(0, 12)] : [];
     });
   }
 
@@ -2166,7 +2168,15 @@ class DockerController {
   public async upProjectClaim(
     stackName: string,
     project: string,
-  ): Promise<{ safe: boolean; reason?: string; remedy?: string; decryptContainerIds?: string[] }> {
+  ): Promise<{
+    safe: boolean;
+    reason?: string;
+    remedy?: string;
+    /** Set for a decrypt folder refusal, whose reason and remedy name no project or folder path. */
+    decryptFolder?: 'unrecorded' | 'unverified';
+    /** The containers to remove, when the folder has no record. */
+    decryptContainerIds?: string[];
+  }> {
     let stackNames: string[];
     try {
       stackNames = await FileSystemService.getInstance(this.nodeId).getStacks();
@@ -2245,7 +2255,12 @@ class DockerController {
         return {
           safe: false,
           ...(decrypt
-            ? { ...decrypt, decryptContainerIds: this.unacceptedDecryptContainerIds(containers, stackName, normalizedProject) }
+            ? {
+              ...decrypt,
+              ...(decrypt.decryptFolder === 'unrecorded'
+                ? { decryptContainerIds: this.unrecordedContainerIds(containers, stackName, normalizedProject) }
+                : {}),
+            }
             : {
               reason: `the Compose project has a container running from another folder (${foreignWorkingDir})`,
               remedy: DockerController.foreignFolderRemedy(project, foreignWorkingDir),
@@ -2263,7 +2278,12 @@ class DockerController {
         return {
           safe: false,
           ...(decrypt
-            ? { ...decrypt, decryptContainerIds: this.unacceptedDecryptContainerIds(containers, stackName, normalizedProject) }
+            ? {
+              ...decrypt,
+              ...(decrypt.decryptFolder === 'unrecorded'
+                ? { decryptContainerIds: this.unrecordedContainerIds(containers, stackName, normalizedProject) }
+                : {}),
+            }
             : {
               reason: `the Compose project has a running container from a folder that no longer exists (${path.basename(removedFolder)})`,
               remedy: DockerController.REMOVED_FOLDER_REMEDY,
