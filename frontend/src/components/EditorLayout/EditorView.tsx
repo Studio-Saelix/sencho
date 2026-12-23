@@ -491,6 +491,7 @@ export function EditorView(props: EditorViewProps) {
             logsMode={logsMode}
             setLogsMode={setLogsMode}
             showServiceChips={isMultiContainerLayout}
+            containerCount={containersLoadStatus === 'success' ? safeContainers.length : null}
             logsExpanded={logsExpanded}
             onToggleLogsExpand={toggleLogsExpand}
         />

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type WheelEvent } from 'react';
 import { Button } from './ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
 import { Download, RefreshCw, Maximize2, Minimize2 } from 'lucide-react';
@@ -112,6 +112,8 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
   const [connectionState, setConnectionState] = useState<'connecting' | 'open' | 'reconnecting'>('connecting');
   const [chipColorMode] = useLogChipColorMode();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const lastScrollTopRef = useRef(0);
   const followingRef = useRef(true);
   const rowIdRef = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
@@ -238,30 +240,62 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
 
   const errCount = useMemo(() => rows.reduce((n, r) => r.level === 'err' ? n + 1 : n, 0), [rows]);
 
-  // Auto-scroll to bottom when following.
-  useEffect(() => {
-    if (!followingRef.current) return;
+  const scrollToEnd = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [filtered]);
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  // Auto-scroll to bottom when following.
+  useLayoutEffect(() => {
+    if (followingRef.current) scrollToEnd();
+  }, [filtered, scrollToEnd]);
+
+  // The end also moves when the pane or its rows change size without new lines,
+  // for example when the container list above it loads.
+  useEffect(() => {
+    const observer = new ResizeObserver(() => {
+      if (followingRef.current) scrollToEnd();
+    });
+    if (scrollRef.current) observer.observe(scrollRef.current);
+    if (contentRef.current) observer.observe(contentRef.current);
+    return () => observer.disconnect();
+  }, [scrollToEnd]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distanceFromBottom < 24;
-    if (atBottom !== followingRef.current) {
-      followingRef.current = atBottom;
-      setFollowing(atBottom);
+    const top = el.scrollTop;
+    const lastTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = top;
+    const distanceFromBottom = el.scrollHeight - top - el.clientHeight;
+    // Any move up away from the end is the user leaving, however small. Nothing
+    // else is: scroll events arrive late, so newer rows or a resize may already
+    // have moved the end away from where auto-scroll left it.
+    if (top < lastTop && distanceFromBottom > 1) {
+      followingRef.current = false;
+      setFollowing(false);
+    } else if (top !== lastTop && distanceFromBottom < 24) {
+      followingRef.current = true;
+      setFollowing(true);
+    } else if (followingRef.current) {
+      scrollToEnd();
     }
+  };
+
+  // Auto-scroll on a busy log can cancel a wheel scroll before the pane moves,
+  // and then no scroll event reports it. Pause on the wheel itself.
+  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+    if (event.deltaY >= 0 || event.ctrlKey || event.currentTarget.scrollTop <= 0) return;
+    followingRef.current = false;
+    setFollowing(false);
   };
 
   const resumeFollow = () => {
     setFollowing(true);
     followingRef.current = true;
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    scrollToEnd();
   };
 
   const downloadLogs = () => {
@@ -357,39 +391,42 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onWheel={handleWheel}
         className="flex-1 min-h-0 overflow-y-auto font-mono text-xs leading-[1.5]"
       >
-        {filtered.length === 0 ? (
-          <div className="px-3 py-2 text-stat-subtitle">Waiting for log output…</div>
-        ) : (
-          filtered.map(row => (
-            <div
-              key={row.id}
-              className={cn(
-                'grid grid-cols-[64px_44px_1fr] items-start gap-2 border-l-2 border-transparent px-3 py-0.5',
-                row.level === 'err' && 'border-destructive bg-destructive/[0.04]',
-                row.level === 'warn' && 'bg-warning/[0.04]',
-                row.synthetic && 'opacity-70',
-              )}
-            >
-              <span className="text-stat-subtitle">{formatTs(row.ts)}</span>
-              <span className={cn(
-                'font-mono text-[9px] uppercase tracking-wide',
-                row.level === 'err' && 'text-destructive',
-                row.level === 'warn' && 'text-warning',
-                row.level === 'info' && 'text-success/80',
-              )}>
-                {row.level}
-              </span>
-              <span className="whitespace-pre-wrap break-all text-foreground/90">
-                {showServiceChips && row.containerName && (
-                  <LogServiceChip name={row.containerName} colorMode={chipColorMode} />
+        <div ref={contentRef}>
+          {filtered.length === 0 ? (
+            <div className="px-3 py-2 text-stat-subtitle">Waiting for log output…</div>
+          ) : (
+            filtered.map(row => (
+              <div
+                key={row.id}
+                className={cn(
+                  'grid grid-cols-[64px_44px_1fr] items-start gap-2 border-l-2 border-transparent px-3 py-0.5',
+                  row.level === 'err' && 'border-destructive bg-destructive/[0.04]',
+                  row.level === 'warn' && 'bg-warning/[0.04]',
+                  row.synthetic && 'opacity-70',
                 )}
-                {row.message}
-              </span>
-            </div>
-          ))
-        )}
+              >
+                <span className="text-stat-subtitle">{formatTs(row.ts)}</span>
+                <span className={cn(
+                  'font-mono text-[9px] uppercase tracking-wide',
+                  row.level === 'err' && 'text-destructive',
+                  row.level === 'warn' && 'text-warning',
+                  row.level === 'info' && 'text-success/80',
+                )}>
+                  {row.level}
+                </span>
+                <span className="whitespace-pre-wrap break-all text-foreground/90">
+                  {showServiceChips && row.containerName && (
+                    <LogServiceChip name={row.containerName} colorMode={chipColorMode} />
+                  )}
+                  {row.message}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );

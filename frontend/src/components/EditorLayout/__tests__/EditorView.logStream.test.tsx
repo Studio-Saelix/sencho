@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render } from '@testing-library/react';
+import { useEffect } from 'react';
 import type { ReactNode } from 'react';
 import { EditorView } from '../EditorView';
 import type { EditorViewProps } from '../EditorView';
@@ -21,7 +22,9 @@ vi.mock('@/components/stack/AnatomyResizePane', () => ({
   AnatomyResizePane: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
 vi.mock('../StackOperationBanner', () => ({ StackOperationBanner: () => null }));
-vi.mock('@/hooks/use-is-mobile', () => ({ useIsMobile: () => false }));
+const { layout } = vi.hoisted(() => ({ layout: { mobile: false } }));
+vi.mock('@/hooks/use-is-mobile', () => ({ useIsMobile: () => layout.mobile }));
+vi.mock('../../Terminal', () => ({ default: RawTerminal }));
 vi.mock('../../files/StackFileExplorer', () => ({ StackFileExplorer: () => null }));
 
 class FakeSocket {
@@ -36,13 +39,22 @@ class FakeSocket {
   close() { this.closed = true; }
 }
 
+/** Stands in for the xterm view, which also holds one stream while mounted. */
+function RawTerminal({ stackName }: { stackName: string }) {
+  useEffect(() => {
+    const socket = new FakeSocket(`/api/stacks/${stackName}/logs`);
+    return () => socket.close();
+  }, [stackName]);
+  return null;
+}
+
 const running = (...ids: string[]) => ids.map((id) => ({
   Id: id, Names: [`/${id}`], Service: id, State: 'running', Status: 'Up', Image: 'img',
 })) as unknown as EditorViewProps['containers'];
 
 const view = (over: Partial<EditorViewProps>) => {
   const props = {
-    stackName: 'duo', activeNode: null, containers: [], containerStats: {}, containerStatsError: null,
+    containersLoadStatus: 'success', stackName: 'duo', activeNode: null, containers: [], containerStats: {}, containerStatsError: null,
     content: '', envContent: '', envFiles: [], selectedEnvFile: '',
     backupInfo: { exists: false, timestamp: null }, gitSourcePendingMap: {}, notifications: [],
     loadingAction: null, activeTab: 'compose', editingCompose: false, logsMode: 'structured',
@@ -52,9 +64,13 @@ const view = (over: Partial<EditorViewProps>) => {
   return <EditorView {...props} />;
 };
 
+// A stack opens with an empty list that is still loading, not a known-empty one.
+const loading: Partial<EditorViewProps> = { containers: [], containersLoadStatus: 'loading' };
+
 describe('EditorView log stream', () => {
   beforeEach(() => {
     FakeSocket.all = [];
+    layout.mobile = false;
     vi.stubGlobal('WebSocket', FakeSocket);
   });
   afterEach(() => {
@@ -70,7 +86,7 @@ describe('EditorView log stream', () => {
       effectiveServices: [{ service: 'app' }, { service: 'proxy' }] as unknown as EditorViewProps['effectiveServices'],
     }],
   ])('opens one stream per visit when the list arrives with %s', (_label, loaded) => {
-    const { rerender, unmount } = render(view({}));
+    const { rerender, unmount } = render(view(loading));
     rerender(view(loaded));
     expect(FakeSocket.all.map((s) => s.stack)).toEqual(['duo']);
     expect(FakeSocket.open()).toEqual(['duo']);
@@ -79,18 +95,47 @@ describe('EditorView log stream', () => {
     expect(FakeSocket.open()).toEqual([]);
   });
 
-  it('keeps the stream while a container of the stack goes away and comes back', () => {
+  it('keeps the stream while the containers of a stack are reloaded', () => {
     const { rerender } = render(view({ containers: running('app', 'proxy') }));
-    rerender(view({ containers: running('app') }));
+    rerender(view(loading));
     rerender(view({ containers: running('app', 'proxy') }));
+    rerender(view({ containers: running('app', 'proxy', 'db') }));
     expect(FakeSocket.all).toHaveLength(1);
   });
 
-  it('opens one stream per stack when switching between multi-container stacks', () => {
-    const { rerender } = render(view({ containers: running('app', 'proxy') }));
-    // The list clears before the next stack is shown, then fills again.
+  // The node lists the containers when the stream starts and does not look again
+  // while one of them is still logging.
+  it.each([
+    ['structured', false], ['raw', false], ['structured', true],
+  ] as const)('restarts the stream once when an open stack gains a second container (%s, phone: %s)', (logsMode, mobile) => {
+    layout.mobile = mobile;
+    const { rerender } = render(view({ ...loading, logsMode }));
+    rerender(view({ logsMode, containers: running('app') }));
+    expect(FakeSocket.all).toHaveLength(1);
+
+    rerender(view({ ...loading, logsMode }));
+    rerender(view({ logsMode, containers: running('app', 'extra') }));
+    rerender(view({ logsMode, containers: running('app', 'extra') }));
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(FakeSocket.open()).toEqual(['duo']);
+  });
+
+  it('restarts the stream once when a stopped stack comes up with several containers', () => {
+    const { rerender } = render(view(loading));
     rerender(view({ containers: [] }));
-    rerender(view({ stackName: 'quad', containers: [] }));
+    rerender(view({ containers: running('app', 'proxy') }));
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(FakeSocket.open()).toEqual(['duo']);
+  });
+
+  it.each([
+    ['single', running('app')],
+    ['multi', running('app', 'proxy')],
+  ])('opens one stream per stack when switching from a %s-container stack', (_label, first) => {
+    const { rerender } = render(view({ containers: first }));
+    // The list clears before the next stack is shown, then fills again.
+    rerender(view(loading));
+    rerender(view({ ...loading, stackName: 'quad' }));
     rerender(view({ stackName: 'quad', containers: running('a', 'b', 'c', 'd') }));
     expect(FakeSocket.all.map((s) => s.stack)).toEqual(['duo', 'quad']);
     expect(FakeSocket.open()).toEqual(['quad']);
