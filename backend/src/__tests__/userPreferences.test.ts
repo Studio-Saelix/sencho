@@ -18,7 +18,8 @@
  *     conditional PUT
  *   - Validation: full enum membership, bounds, unknown keys, quick-link
  *     id set / duplicates / cap, legacy 'classic' rejected 400
- *   - Account deletion removes preference rows (FK cascade is off)
+ *   - Account deletion removes preference rows (deleted explicitly; they
+ *     also cascade from users)
  *   - Hub-only proxy boundary: remote nodeId on any preference path -> 403
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
@@ -820,7 +821,7 @@ describe('user-preferences isolation and deletion', () => {
     expect(nav.body.preferences.appearance.revision).toBe(appPut.body.revision);
   });
 
-  it('deleteUser removes preference rows (FK cascade is off)', async () => {
+  it('deleteUser removes preference rows', async () => {
     const doomed = await seedUser('pref-doomed', 'viewer');
     await request(app).post('/api/user-preferences/appearance/migrate')
       .set('Cookie', doomed.cookie).set(HEADER, String(doomed.userId))
