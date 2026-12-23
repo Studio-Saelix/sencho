@@ -93,7 +93,7 @@ describe('POST /api/stacks/:name/down removeVolumes', () => {
       .set('Cookie', authCookie);
 
     expect(res.status).toBe(200);
-    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: false }, undefined);
+    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: false, confirmContainers: [] }, undefined);
   });
 
   it('dispatches stack_taken_down activity on plain down success', async () => {
@@ -136,7 +136,7 @@ describe('POST /api/stacks/:name/down removeVolumes', () => {
       .set('Cookie', authCookie);
 
     expect(res.status).toBe(200);
-    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: false }, undefined);
+    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: false, confirmContainers: [] }, undefined);
   });
 
   it('does not enable volumes when removeVolumes=1 (only exact true)', async () => {
@@ -145,7 +145,7 @@ describe('POST /api/stacks/:name/down removeVolumes', () => {
       .set('Cookie', authCookie);
 
     expect(res.status).toBe(200);
-    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: false }, undefined);
+    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: false, confirmContainers: [] }, undefined);
   });
 
   it('returns 400 when removeVolumes=true but capability is absent locally', async () => {
@@ -166,7 +166,7 @@ describe('POST /api/stacks/:name/down removeVolumes', () => {
       .set('Cookie', authCookie);
 
     expect(res.status).toBe(200);
-    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: true }, undefined);
+    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: true, confirmContainers: [] }, undefined);
   });
 
   it('answers 423 with the recovery code when the node refuses to remove a recovery repository volume', async () => {
@@ -193,6 +193,6 @@ describe('POST /api/stacks/:name/down removeVolumes', () => {
 
     expect(res.body.code).not.toBe('SCOPE_DENIED');
     expect(res.status).toBe(200);
-    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: true }, undefined);
+    expect(mockRunDown).toHaveBeenCalledWith('web', { removeVolumes: true, confirmContainers: [] }, undefined);
   });
 });
