@@ -78,8 +78,7 @@ describe('rollback capture with inputs outside the stack', () => {
     await fsPromises.rm(dataDir, { recursive: true, force: true });
   });
 
-  // A stack that is already on this machine may use any form Compose runs. The
-  // shape rules of a Git source must not make its deploys lose their rollback.
+  // The shape rules of a Git source do not apply to a local stack.
   const ENV = '    env_file: app.env\n';
   it.each<[string, string | Buffer, string[]]>([
     ['a line separator in a quoted label', `services:\n  web:\n    image: nginx\n    labels: { note: "a\u2028b" }\n${ENV}`, ['app.env']],

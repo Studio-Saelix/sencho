@@ -139,8 +139,6 @@ export interface ParseOptions {
      * project it cannot enumerate completely must not be materialized.
      *
      * Unset also applies the shape rules of a Git source (composeFileShape.ts).
-     * A stack already on this machine may use any form Compose runs, so capture
-     * reads it without them.
      */
     reportUnenumerable?: boolean;
 }
@@ -184,8 +182,7 @@ export function isDynamicPath(p: string): boolean {
     return /\$[A-Za-z_][A-Za-z0-9_]*/.test(p);
 }
 
-// Compose matches variable names without regard to case, which also accepts the
-// two non-ASCII letters that fold to `s` and `k`.
+// A Compose variable name; case is ignored.
 const COMPOSE_VARIABLE = /\$[_a-z]/iu;
 
 /** Absolute (POSIX, Windows drive/UNC, drive-relative, root-relative) or home-relative host path. */
@@ -883,7 +880,6 @@ function emitFileRelative(
     baseDir: DeclaredInput['baseDir'] = 'repo-root',
 ): { source: string | null; materialized: string | null } {
     const isRemoteOrHost = isHostAbsolutePath(raw) || isUrl(raw);
-    // Compose expands a variable in every form, so `$` is checked first.
     const checksPath = refs.strict && kind !== 'include-env' && (!isRemoteOrHost || raw.includes('$'));
     const pathError = checksPath ? repositoryPathError(raw) : null;
     if (pathError !== null) {
@@ -957,9 +953,8 @@ function parseFile(
 }
 
 /**
- * Identity of one read of a file. The project directory decides what the file's
- * relative paths mean, so a file read under another one declares other inputs.
- * Rollback capture reads each file once.
+ * Identity of one read of a file: once per project directory for a Git source,
+ * once in all for rollback capture.
  */
 function visitKeyOf(refs: ComposeRefs, ctx: FileContext): string {
     if (!refs.strict) return normalizeRepoPath(ctx.repoPath);
@@ -970,7 +965,7 @@ function normalizeRepoPath(p: string): string {
     return path.posix.normalize(p.replace(/\\/g, '/')).replace(/^\/+/, '');
 }
 
-/** True when only the line separators of a file keep it from being parsed. */
+/** True when a file parses once its line separators are replaced. */
 function parsesWithoutSeparators(content: string): boolean {
     const text = withoutSeparators(content);
     if (text === null) return false;
@@ -1019,8 +1014,7 @@ function parseFileInner(
         pushParseError(refs, `Cannot parse compose file ${normalized}: ${e instanceof Error ? e.message : String(e)}`);
         return;
     }
-    // Compose accepts an override or included file that is empty or holds only
-    // comments, and reports a project that declares nothing itself.
+    // An override or included file may be empty or hold only comments.
     if (refs.strict && isBlankYaml(text)) return;
     if (!isMapping(root)) {
         pushShapeError(refs, `Compose file ${normalized} must contain a YAML mapping at its top level`);
@@ -1064,7 +1058,7 @@ function parseFileInner(
     }
 
     // Per-file service walk (keeps declaring-file provenance for relative refs).
-    // Compose loads a job definition the way it loads a service.
+    // A job is declared like a service.
     for (const section of refs.strict ? ['services', 'jobs'] as const : ['services'] as const) {
         const definitions = root[section];
         if (!isMapping(definitions)) continue;
@@ -1135,7 +1129,7 @@ function processIncludeEntry(
     // so its default .env is never probed.
     const interpolate = map?.interpolation !== false;
     const projectDirText = pathText(refs, map?.project_directory, 'include project_directory', fromFile);
-    // Compose reads an empty project_directory as one that is not set.
+    // An empty project_directory counts as not set.
     const projectDir = refs.strict ? projectDirText || undefined : projectDirText;
     let childProjectBase: string | null;
     let childRuntimeProjectBase: string | null;
@@ -1212,8 +1206,7 @@ function readAndRecurse(
 ): void {
     // Host/URL/escape paths emit with both sides null; the classifier decides.
     if (resolved.source === null || resolved.materialized === null) return;
-    // In a Git source a null base in the override is the project root, not a
-    // missing value; rollback capture falls back to the file's own directory.
+    // A null base in the override is the project root for a Git source.
     const childBase = (base: 'projectBase' | 'runtimeProjectBase', file: string): string | null =>
         childOverride && (refs.strict || childOverride[base] !== null) ? childOverride[base] : dirOf(file);
     const childCtx: FileContext = {

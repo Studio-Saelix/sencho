@@ -1258,9 +1258,9 @@ describe('parseDeclaredInputs value shapes', () => {
         ['a binary key', `!!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!binary'],
         ['a binary key under a tag handle', `%TAG !e! tag:yaml.org,2002:\n---\n!e!binary aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!binary'],
         ['a binary value', service('environment: { A: !!binary eA== }'), '!!binary'],
-        ['a full tag name with an escape', `!<tag:yaml.org,2002:bin%61ry> aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!bin%61ry'],
-        ['a tag handle with an escape', `%TAG !e! tag:yaml.org,2002:bin%61\n---\n!e!ry aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!bin%61ry'],
-        ['an escape in the short form', `!!bin%61ry aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!binary'],
+        ['a full tag name', `!<tag:yaml.org,2002:bin%61ry> aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!bin%61ry'],
+        ['a second tag handle', `%TAG !e! tag:yaml.org,2002:bin%61\n---\n!e!ry aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!bin%61ry'],
+        ['a short tag name', `!!bin%61ry aW5jbHVkZQ==: [a.yaml]\n${WEB}`, '!!binary'],
         ['a tag of its own', service('command: !shell x'), '!shell'],
         ['an empty tag', service('command: ! x'), '!'],
         ['an ordered map', '!!omap [services: {}]\n', '!!omap'],
@@ -1277,7 +1277,7 @@ describe('parseDeclaredInputs value shapes', () => {
         ['a merged service', 'x-a: &a { extends: { file: a.yaml, service: a } }\nservices:\n  web:\n    <<: *a\n    extends: !reset\n'],
         ['merged services', 'x-a: &a { web: { image: nginx } }\nservices:\n  <<: *a\n  web: !reset\n'],
         ['a merged top level', `<<: { include: [a.yaml] }\ninclude: !reset []\n${WEB}`],
-        ['a merged include entry', `include:\n  - <<: { path: a.yaml }\n    path: !reset b.yaml\n${WEB}`],
+        ['a merged entry', `include:\n  - <<: { path: a.yaml }\n    path: !reset b.yaml\n${WEB}`],
         ['a reset through an alias', 'x-r: &r !reset {}\nx-a: &a { extends: { file: a.yaml, service: a } }\nservices:\n  web:\n    <<: *a\n    extends: *r\n'],
         ['an alias as a key', 'x-k: &k extends\nservices:\n  web:\n    image: nginx\n    extends: { file: a.yaml, service: a }\n    *k : !reset {}\n'],
     ])('refuses a reset beside a merge or alias key: %s', (_name, compose) => {
@@ -1287,6 +1287,39 @@ describe('parseDeclaredInputs value shapes', () => {
 
     it('accepts a reset in a mapping without a merge', () => {
         expect(errorsOf('x-a: &a { restart: always }\nservices:\n  web:\n    <<: *a\n    image: nginx\n  db:\n    image: nginx\n    ports: !reset []\n')).toEqual([]);
+    });
+
+    it.each([
+        ['!reset', `include: [{ path: s/a.yaml, project_directory: !reset d }]\n${WEB}`],
+        ['!reset', `include: [{ path: [!reset d/ok.yaml, s/a.yaml] }]\n${WEB}`],
+        ['!reset', `x-r: &r !reset d/ok.yaml\ninclude: [{ path: [*r, s/a.yaml] }]\n${WEB}`],
+        ['!reset', `x-i: &i { path: s/a.yaml, project_directory: !reset d }\ninclude: [*i]\n${WEB}`],
+        ['!reset', `x-k: &k include\n*k : [!reset d/ok.yaml]\n${WEB}`],
+        ['!override', `include: !override [s/a.yaml]\n${WEB}`],
+        ['!!int', `include: [{ path: s/a.yaml, project_directory: !!int 010 }]\n${WEB}`],
+        ['!!null', `include: [{ path: s/a.yaml, project_directory: !!null null }]\n${WEB}`],
+    ])('refuses the tag %s inside include', (tag, compose) => {
+        expect(errorsOf(compose, { 's/a.yaml': 'services: {}\n', 'd/ok.yaml': 'services: {}\n' }))
+            .toEqual([`Compose file compose.yaml uses the YAML tag ${tag} inside include, which a Git source does not accept`]);
+    });
+
+    it('refuses an alias as a key inside include', () => {
+        expect(errorsOf(`x-k: &k project_directory\ninclude: [{ path: a.yaml, *k : d }]\n${WEB}`, { 'a.yaml': 'services: {}\n' }))
+            .toEqual(['Compose file compose.yaml has an alias as a key inside include']);
+    });
+
+    const directoryErrors = (dir: string) => [
+        `include: [{ path: s/a.yaml, project_directory: ${dir} }]\n${WEB}`,
+        `x-d: &d ${dir}\ninclude: [{ path: s/a.yaml, project_directory: *d }]\n${WEB}`,
+    ].map((compose) => errorsOf(compose, { 's/a.yaml': 'services: {}\n' }));
+
+    it.each(['010', '-010', '1_0', '+1_0', '0b11', '0x1_0', '9007199254740993', '1e3', '.5', '.5_0', '.inf', '2020-01-01', '8d'])('refuses the unquoted project_directory %s', (dir) => {
+        const refused = ['Compose file compose.yaml has an include project_directory that must be in quotes'];
+        expect(directoryErrors(dir)).toEqual([refused, refused]);
+    });
+
+    it.each(['"010"', "'1_0'", '!!str 0b11', 'd', './8', '.', '.config', '_d', 'd8/e', 'null', '""'])('accepts the project_directory %s', (dir) => {
+        expect(directoryErrors(dir)).toEqual([[], []]);
     });
 
     const pathForms: Array<[string, RegExp]> = [
@@ -1326,7 +1359,7 @@ describe('parseDeclaredInputs value shapes', () => {
         }
     });
 
-    it('lists a data path with a variable outside ASCII as resolved by Compose', () => {
+    it('lists a data path with a variable as dynamic', () => {
         const { result } = parse({ 'compose.yaml': service("env_file: '$\u017fet.env'") });
         expect(result.dynamic.map((d) => d.sourcePath)).toEqual(['$\u017fet.env']);
         expect(byKind(result, 'env_file')).toEqual([]);

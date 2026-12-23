@@ -176,6 +176,7 @@ Compose files from a repository follow these rules:
 - They are UTF-8 text with a YAML mapping at the top level, and every path in them is plain text. An override or included file that is empty or holds only comments is accepted.
 - The only YAML tags are `!reset`, `!override`, `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!map` and `!!seq`.
 - `!reset` is not used in a mapping that also has a merge key (`<<`) or an alias as a key.
+- Inside `include`, the only tags are `!!str`, `!!map` and `!!seq`, and no key is an alias. Quote a `project_directory` that does not start with a letter, `_`, `.` or `/`, or that is a number.
 - The paths of `include`, `extends.file` and `project_directory` are written out, with `/` between folders and without `$`, `\` or `:`. An `include` or `extends.file` path does not start with `github.com/`, and `project_directory` names a directory inside the project.
 - For a stack with one compose file and no project directory, the `.env` file from the repository does not set `COMPOSE_FILE`. List every compose file in the Git source instead.
 

@@ -119,12 +119,22 @@ describe('Git source compose file shape', () => {
             message: /compose\.yaml uses !reset in a mapping that also has a merge key/,
         },
         {
-            name: 'an include path with a doubled dollar sign',
+            name: 'a reset inside include',
+            tree: { 'compose.yaml': `include: [{ path: s/part.yaml, project_directory: !reset d }]\n${WEB}`, 's/part.yaml': 'services: {}\n' },
+            message: /compose\.yaml uses the YAML tag !reset inside include/,
+        },
+        {
+            name: 'an unquoted number as include project_directory',
+            tree: { 'compose.yaml': `include: [{ path: s/part.yaml, project_directory: 010 }]\n${WEB}`, 's/part.yaml': 'services: {}\n' },
+            message: /compose\.yaml has an include project_directory that must be in quotes/,
+        },
+        {
+            name: 'an include path that holds $',
             tree: { 'compose.yaml': `include: [pa$$rt.yaml]\n${WEB}`, 'pa$$rt.yaml': WEB },
             message: /include path pa\$\$rt\.yaml in compose\.yaml holds a \$/,
         },
         {
-            name: 'an extends file with a variable outside ASCII',
+            name: 'an extends file that holds $',
             tree: { 'compose.yaml': extendsFile('$\u017fub.yaml'), '$\u017fub.yaml': 'services:\n  part: { image: nginx }\n', '.env': 'SUB=part\n' },
             message: /extends path \$\u017fub\.yaml in compose\.yaml holds a \$/,
         },
@@ -134,17 +144,17 @@ describe('Git source compose file shape', () => {
             message: /include path s\\part\.yaml in compose\.yaml holds a backslash/,
         },
         {
-            name: 'an include path that names a remote location',
+            name: 'an include path that is not a repository path',
             tree: { 'compose.yaml': `include: [github.com/example/part.yaml]\n${WEB}`, 'github.com/example/part.yaml': 'services: {}\n' },
             message: /include path github\.com\/example\/part\.yaml in compose\.yaml names a remote location/,
         },
         {
-            name: 'an .env that selects the compose files',
+            name: 'an .env that sets COMPOSE_FILE',
             tree: { 'compose.yaml': WEB, 'other.yaml': WEB, '.env': 'TAG=1\nexport COMPOSE_FILE=other.yaml\n' },
             message: /\.env sets COMPOSE_FILE; remove it and list the compose files in the Git source/,
         },
         {
-            name: 'an include of a missing file after a carriage return',
+            name: 'an include of a missing file',
             tree: { 'compose.yaml': `# web\rinclude: [part.yaml]\n${WEB}` },
             message: /part\.yaml/,
         },
@@ -222,7 +232,7 @@ describe('Git source compose file shape', () => {
             await fsp.writeFile(path.join(dir, 'compose.yaml'), WEB);
         });
 
-        it('reads only the override file Compose reads', async () => {
+        it('reads one override file', async () => {
             await fsp.writeFile(path.join(dir, 'compose.override.yml'), WEB);
             await fsp.writeFile(path.join(dir, 'compose.override.yaml'), utf16le(WEB));
             expect(await refusal()).toBeNull();
@@ -247,7 +257,7 @@ describe('Git source compose file shape', () => {
             }
         });
 
-        it('refuses an .env whose values grow past the env file limits', async () => {
+        it('refuses an .env past the env file limits', async () => {
             const doubling = Array.from({ length: 40 }, (_, i) => `A${i + 1}=\${A${i}}\${A${i}}\n`).join('');
             await fsp.writeFile(path.join(dir, '.env'), `A0=xxxxxxxx\n${doubling}COMPOSE_FILE=other.yaml\n`);
             expect(await refusal()).toMatch(/^\.env mentions COMPOSE_FILE and cannot be read/);
@@ -280,8 +290,7 @@ describe('Git source compose file shape', () => {
         commit({ 'compose.yaml': WEB });
         await create('shape-apply');
         const live = path.join(process.env.COMPOSE_DIR!, 'shape-apply', 'compose.yaml');
-        // Stage a pull without the fetch-time check, so the apply makes the
-        // only one.
+        // Only the apply runs the check here.
         const sha = commit({ 'compose.yaml': extendsFile('true') });
         const discovery = ComposeInputDiscoveryService.getInstance();
         const real = discovery.discoverFromClone.bind(discovery);

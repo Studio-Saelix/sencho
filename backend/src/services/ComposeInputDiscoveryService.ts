@@ -668,7 +668,7 @@ export class ComposeInputDiscoveryService {
             }
             const content = this.composeText(file, bytes, refusals);
             if (content !== null) ordered.push({ path: file, content });
-            if (index >= composeFiles.length) break; // Compose reads the first override file it finds and no other
+            if (index >= composeFiles.length) break; // one override file applies
         }
         if (usesFileDiscovery) {
             const envRefusal = await this.composeFileVariableRefusal(base, envFiles);
@@ -688,10 +688,8 @@ export class ComposeInputDiscoveryService {
     }
 
     /**
-     * Why an env file of a single-file project is refused, or null. Such a
-     * project runs with Compose's own file discovery, where `COMPOSE_FILE`
-     * replaces the compose file the source selected. A project with several
-     * files or a project directory names its files on the command line instead.
+     * Why an env file of a single-file project is refused, or null. The compose
+     * files are listed in the Git source, not in `COMPOSE_FILE`.
      */
     private async composeFileVariableRefusal(base: string, envFiles: string[]): Promise<string | null> {
         // Env file arguments carry resolved paths, so both sides are resolved.
