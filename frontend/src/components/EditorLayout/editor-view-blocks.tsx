@@ -1187,12 +1187,11 @@ interface LogStreamState {
  * The key changes only after the node has found the containers, which a line from
  * one of them proves, and after every listed container has started, because the
  * node does not follow one that has not. CONTAINER_LOOKUP_MS bounds both waits.
- * A reload reopens before its new list is known, so it waits only for the node.
  *
  * Closing a stream while the node looks leaves log followers behind on a 0.99.0
  * node, so nodeLooking tells the viewers to hold that close. It is true for a
- * stream that was reopened or whose stack has no containers, not for one a visit
- * has just opened on a stack that has some.
+ * stream that lost its containers or was reopened, not for one a visit has just
+ * opened.
  */
 function useLogStreamKey(stackName: string, containerCount: number | null, starting: boolean, reloadKey: number) {
     const first: LogStreamState = {
@@ -1222,7 +1221,7 @@ function useLogStreamKey(stackName: string, containerCount: number | null, start
         if (!waiting) return;
         const timer = setTimeout(() => setSeen(prev => ({ ...prev, node: 'found', waited: true })), CONTAINER_LOOKUP_MS);
         return () => clearTimeout(timer);
-    }, [waiting, stackName, seen.key]);
+    }, [waiting, stackName]);
     return { streamKey: seen.key, nodeLooking: seen.node === 'looking', markFound };
 }
 
