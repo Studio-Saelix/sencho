@@ -139,7 +139,9 @@ The rollout can also react to health outcomes on its own; see [Health rollout po
 
 Every Git-managed rollout deploy captures the node's previous project as a recovery generation before it applies anything. **Roll back rollout** lists the application's earlier generations, newest first, and asks for a scope: one target, the targets recorded as failed, unreachable, or stale, or every changed target. A target already running the selected generation is skipped.
 
-Each node in the scope must hold a recovery generation that names the selected application generation. A node keeps the generation captured immediately before its latest rollout, so an older selection has nothing to restore from and is reported as a failed target; the rollout then reads as a partially failed rollback, not a completion.
+Each node in the scope must hold a recovery generation that names the selected application generation. A node keeps one: the generation captured before the latest rollout that changed something on it. An older selection has nothing to restore from and is reported as a failed target; the rollout then reads as a partially failed rollback, not a completion.
+
+A rollout can bring a node the version it already runs, because you authorized that version again or because Sencho sent a rollout again after a restart. The node then keeps the recovery generation it has, so the previous version stays available. It takes a new one only when the rollout replaces the project's Compose file or one of its containers, for example after someone edited the Compose file or an env file on the node.
 
 - A target refused before the restore changes anything stays failed on its own row but does not hold the application. The next successful deploy to that target retires the stale failure.
 - Only a rollback that may have changed a target holds automated work.
