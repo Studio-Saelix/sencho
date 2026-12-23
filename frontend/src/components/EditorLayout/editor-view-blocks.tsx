@@ -23,7 +23,7 @@ import {
     HeartPulse,
     Eye,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Button } from '../ui/button';
 import { Skeleton } from '../ui/skeleton';
 import { CardTitle } from '../ui/card';
@@ -58,6 +58,7 @@ import { serviceUpdateButtonState } from './serviceUpdatePolicy';
 import { isServiceStoppable, type StackRuntimeMode } from './stackRuntimeMode';
 import { hitTarget } from '@/lib/hit-target';
 import { cardActionLabel } from '@/lib/a11yLabels';
+import { CONTAINER_LOOKUP_MS } from '@/lib/logStream';
 
 const extractUptime = (status: string | undefined): string | null => {
     if (!status) return null;
@@ -1154,33 +1155,67 @@ export interface StackLogsSectionProps {
     showServiceChips: boolean;
     /** Containers the stack has, or null while the list is loading or failed. */
     containerCount: number | null;
+    /** Changes each time the user reloads the stack that is already open. */
+    reloadKey?: number;
     /** When set, the structured viewer shows an expand control that collapses
      *  the Command Center to give the logs more vertical room. */
     logsExpanded?: boolean;
     onToggleLogsExpand?: () => void;
 }
 
+interface LogStreamState {
+    stackName: string;
+    reloadKey: number;
+    containerCount: number | null;
+    key: number;
+    /** A reopen is due, and waits until the node has found the containers. */
+    reopen: boolean;
+    node: 'new' | 'looking' | 'found';
+}
+
 /**
- * A key that changes when the open stack grows from one container to several.
- * The node does not look for new containers while one is still logging, so the
- * stream has to reopen to include them. The first list of a visit never changes
- * the key, and neither does growing from none: the node keeps looking for
- * containers by itself until it finds some.
+ * A key that changes when the stream of the open stack has to reopen. The node
+ * lists the containers once and does not look again while one of them logs, so
+ * containers it missed appear only on a new stream. That is needed when the
+ * stack grows to several containers from one or none, and when the user reloads
+ * the open stack. The first list of a visit, or of a reload, changes nothing.
+ *
+ * The key changes only after the node has found the containers: a line from one
+ * of them proves it, and for containers that log nothing the longest look has to
+ * pass. Closing a stream while the node looks leaves log followers behind on a
+ * 0.99.0 node, so nodeLooking tells the viewers to hold that close. A stream
+ * just opened by a visit is not held: only one that lost its containers or was
+ * reopened is.
  */
-function useLogStreamKey(stackName: string, containerCount: number | null): number {
-    const [seen, setSeen] = useState({ stackName, containerCount, key: 0 });
+function useLogStreamKey(stackName: string, containerCount: number | null, reloadKey: number) {
+    const first: LogStreamState = {
+        stackName, reloadKey, containerCount, key: 0, reopen: false, node: containerCount === 0 ? 'looking' : 'new',
+    };
+    const [seen, setSeen] = useState(first);
     if (seen.stackName !== stackName) {
-        setSeen({ stackName, containerCount, key: seen.key });
+        setSeen(first);
+    } else if (seen.reloadKey !== reloadKey) {
+        setSeen({ ...seen, reloadKey, containerCount: null, reopen: true });
     } else if (containerCount !== null && containerCount !== seen.containerCount) {
-        const grew = seen.containerCount === 1 && containerCount > 1;
-        setSeen({ stackName, containerCount, key: grew ? seen.key + 1 : seen.key });
+        const grew = seen.containerCount !== null && seen.containerCount <= 1 && containerCount > 1;
+        setSeen({ ...seen, containerCount, reopen: seen.reopen || grew, node: containerCount === 0 ? 'looking' : seen.node });
+    } else if (seen.reopen && seen.node === 'found') {
+        setSeen({ ...seen, key: seen.key + 1, reopen: false, node: 'looking' });
     }
-    return seen.key;
+
+    const mustFind = seen.node !== 'found' && (seen.containerCount ?? 0) > 0;
+    const markFound = useCallback(() => setSeen(prev => (prev.node === 'found' ? prev : { ...prev, node: 'found' })), []);
+    useEffect(() => {
+        if (!mustFind) return;
+        const timer = setTimeout(markFound, CONTAINER_LOOKUP_MS);
+        return () => clearTimeout(timer);
+    }, [mustFind, stackName, markFound]);
+    return { streamKey: seen.key, nodeLooking: seen.node === 'looking', markFound };
 }
 
 // Logs pane: structured / raw-terminal toggle + the live viewer.
-export function StackLogsSection({ stackName, logsMode, setLogsMode, showServiceChips, containerCount, logsExpanded, onToggleLogsExpand }: StackLogsSectionProps) {
-    const streamKey = useLogStreamKey(stackName, containerCount);
+export function StackLogsSection({ stackName, logsMode, setLogsMode, showServiceChips, containerCount, reloadKey = 0, logsExpanded, onToggleLogsExpand }: StackLogsSectionProps) {
+    const { streamKey, nodeLooking, markFound } = useLogStreamKey(stackName, containerCount, reloadKey);
     return (
         <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-hidden">
             <div className="flex items-center justify-between">
@@ -1210,13 +1245,13 @@ export function StackLogsSection({ stackName, logsMode, setLogsMode, showService
             </div>
             {logsMode === 'structured' ? (
                 <ErrorBoundary>
-                    <StructuredLogViewer streamKey={streamKey} stackName={stackName} showServiceChips={showServiceChips} expanded={logsExpanded} onToggleExpand={onToggleLogsExpand} />
+                    <StructuredLogViewer streamKey={streamKey} nodeLooking={nodeLooking} onContainerLine={markFound} stackName={stackName} showServiceChips={showServiceChips} expanded={logsExpanded} onToggleExpand={onToggleLogsExpand} />
                 </ErrorBoundary>
             ) : (
                 <div className="flex-1 rounded-xl overflow-hidden border border-muted bg-black p-3 shadow-[inset_0_2px_4px_0_oklch(0_0_0/0.4)]">
                     <div className="h-full">
                         <ErrorBoundary>
-                            <TerminalComponent key={streamKey} stackName={stackName} />
+                            <TerminalComponent key={streamKey} stackName={stackName} nodeLooking={nodeLooking} onContainerLine={markFound} />
                         </ErrorBoundary>
                     </div>
                 </div>

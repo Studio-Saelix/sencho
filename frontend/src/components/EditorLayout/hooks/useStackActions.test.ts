@@ -21,6 +21,7 @@ vi.mock('@/components/ui/toast-store', () => ({
 
 import { apiFetch } from '@/lib/api';
 import type { ServiceUrlEntry } from '@/lib/serviceUrlResolve';
+import type { Node } from '@/context/NodeContext';
 import { sha256Hex } from '@/lib/sha256';
 import { ENV_READ_FAILED_NOTICE } from '../envNotice';
 import {
@@ -69,6 +70,7 @@ function makeEditorState(over: Partial<EditorState> = {}): EditorState {
     containersLoadError: null as string | null,
     setContainersLoadStatus: vi.fn(),
     setContainersLoadError: vi.fn(),
+    setLogReloadKey: vi.fn(),
     setEnvFiles: vi.fn(),
     setSelectedEnvFile: vi.fn(),
     setEnvExists: vi.fn(),
@@ -671,6 +673,33 @@ describe('useStackActions.saveFile', () => {
     });
     await next.result.current.loadFile('other.yml');
     expect(onStackFilesChanged).not.toHaveBeenCalled();
+  });
+
+  it('reopens the log stream only when the user reloads the open stack', async () => {
+    vi.mocked(apiFetch).mockImplementation((url: string) => Promise.resolve(
+      String(url).includes('/containers') ? new Response('[]', { status: 200 }) : new Response('{}', { status: 200 }),
+    ));
+    const node = { id: 1, name: 'Local', type: 'local' } as Node;
+    const other = { id: 2, name: 'other', type: 'local' } as Node;
+    const { result, editorState } = setup({
+      editorState: { content: 'same', originalContent: 'same' },
+      nodes: [node, other],
+    });
+    const actions = result.current;
+    const reloads = vi.mocked(editorState.setLogReloadKey);
+
+    // Sidebar, command palette and notification all end in the same load.
+    await actions.loadFile('web.yml');
+    await actions.loadFileOnNode(node, 'web.yml');
+    await act(async () => { actions.navigateToNotification({ stack_name: 'web.yml' } as never); });
+    expect(reloads).toHaveBeenCalledTimes(3);
+
+    reloads.mockClear();
+    await actions.refreshSelectedContainers('web', 'web.yml');
+    await actions.retryContainersLoad();
+    await actions.loadFile('other.yml');
+    await actions.loadFileOnNode(other, 'web.yml');
+    expect(reloads).not.toHaveBeenCalled();
   });
 
   it('treats an unreadable env file content as unknown, not empty', async () => {
