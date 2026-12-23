@@ -182,7 +182,8 @@ describe('EditorView log stream', () => {
 
   // A node on a slow disk lists containers it has not started, and follows only
   // those that run when it looks.
-  it('waits until every listed container has started, but not forever', () => {
+  it.each([false, true])('waits until every listed container has started, but not forever (phone: %s)', (mobile) => {
+    layout.mobile = mobile;
     vi.useFakeTimers();
     const partly = [...running('app'), { ...running('proxy')[0], State: 'created' }] as EditorViewProps['containers'];
     const { rerender } = render(view({ containers: [] }));
@@ -216,6 +217,17 @@ describe('EditorView log stream', () => {
     act(() => { vi.advanceTimersByTime(LEFT_STREAM_MS); });
     expect(FakeSocket.all).toHaveLength(2);
     expect(FakeSocket.open()).toEqual(['duo']);
+  });
+
+  it('restarts the stream of a stack that logs nothing each time it grows', () => {
+    vi.useFakeTimers();
+    const { rerender } = render(view({ containers: running('app') }));
+    for (const streams of [2, 3]) {
+      rerender(view({ containers: running('app') }));
+      rerender(view({ containers: running('app', 'proxy') }));
+      act(() => { vi.advanceTimersByTime(CONTAINER_LOOKUP_MS); });
+      expect(FakeSocket.all).toHaveLength(streams);
+    }
   });
 
   it.each([
