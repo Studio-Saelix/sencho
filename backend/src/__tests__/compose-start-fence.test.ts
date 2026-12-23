@@ -66,6 +66,7 @@ vi.mock('../services/NodeRegistry', () => ({
       // always this instance's own.
       getDefaultNodeId: () => 2,
       getLocalNodeId: () => 1,
+      getComposeDir: () => path.join(root, 'compose'),
       getNode: (id: number) => ({ id, type: id === 1 ? 'local' : 'remote' }),
       getDocker: (id: number) => {
         if (id !== 1) throw new Error('a remote node has no Docker client');
@@ -247,6 +248,13 @@ describe('what cannot be read or compared', () => {
     holdDirectory();
     state.model = null;
     expect(await refusalOf()).toContain('cannot tell what this stack mounts');
+  });
+
+  it('refuses a command that runs outside the directories a stack runs in', async () => {
+    holdDirectory();
+    stackDir = path.join(root, 'elsewhere');
+    expect(await refusalOf()).toMatch(/cannot tell what this stack mounts/);
+    expect(state.spawned).toHaveLength(0);
   });
 
   it('refuses a named volume when Docker does not list the volumes', async () => {

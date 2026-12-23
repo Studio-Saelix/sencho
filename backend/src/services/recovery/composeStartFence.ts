@@ -1,7 +1,8 @@
 import { spawn } from 'child_process';
 import { promises as fsPromises } from 'fs';
-import type Docker from 'dockerode';
+import path from 'path';
 import { NodeRegistry } from '../NodeRegistry';
+import { gitSecretsAreaBase } from '../gitops/managedPaths';
 import { parseEffectiveModel, type EffectiveModel } from '../preflight/effectiveModel';
 import { MAX_COMPOSE_INPUT_BYTES } from '../../helpers/composeExpansionGuard';
 import { readComposeInputWithinCap } from '../../helpers/composeInputReadSink';
@@ -123,6 +124,13 @@ function namesServices(args: readonly string[]): boolean {
   return false;
 }
 
+/** The node Compose runs on: this instance's own. The default node can be a remote one. */
+function localNodeId(): number {
+  const nodeId = NodeRegistry.getInstance().getLocalNodeId();
+  if (nodeId === null) throw new Error('this instance has no local node');
+  return nodeId;
+}
+
 /**
  * The model Compose would act on: `config` with the global flags, working
  * directory and environment of the command. The render opens the command's
@@ -133,14 +141,22 @@ async function renderModel({ input, inputPaths }: StartCommand): Promise<Record<
   const globalFlags = input.args.slice(0, composeActionIndex(input.args));
   const profiles = namesServices(input.args) ? ['--profile', '*'] : [];
   const admission = await prepareFileWorkAdmission(inputPaths ?? [], input.cwd);
+  // A stack runs in its own directory or in a decrypt overlay, nowhere else.
+  // Inline, in the scope of the spawn: CodeQL credits the check only there.
+  const cwd = path.resolve(input.cwd);
+  const composeBase = path.resolve(NodeRegistry.getInstance().getComposeDir(localNodeId()));
+  const secretsBase = path.resolve(gitSecretsAreaBase());
+  if (!cwd.startsWith(composeBase + path.sep)) {
+    if (!cwd.startsWith(secretsBase + path.sep)) throw new Error('the working directory is not one a stack runs in');
+  }
+  const child = spawnUnderLease(admission, () => spawn('docker', [...globalFlags, ...profiles, 'config', '--format', 'json'], {
+    cwd,
+    env: input.env ?? {
+      ...process.env,
+      PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    },
+  }));
   const output = await new Promise<string>((resolve, reject) => {
-    const child = spawnUnderLease(admission, () => spawn('docker', [...globalFlags, ...profiles, 'config', '--format', 'json'], {
-      cwd: input.cwd,
-      env: input.env ?? {
-        ...process.env,
-        PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-      },
-    }));
     const chunks: Buffer[] = [];
     let size = 0;
     const giveUp = (reason: string): void => {
@@ -227,13 +243,6 @@ function withDeclaredVolumes(listed: VolumeBindSources, model: EffectiveModel): 
   return volumes;
 }
 
-function localDocker(): Docker {
-  // The daemon Compose talks to is this instance's own. The default node can be a remote one.
-  const nodeId = NodeRegistry.getInstance().getLocalNodeId();
-  if (nodeId === null) throw new Error('this instance has no local node');
-  return NodeRegistry.getInstance().getDocker(nodeId);
-}
-
 /** What the containers a command starts would mount. Throws when that cannot be read. */
 async function readStartMounts(
   command: StartCommand,
@@ -242,7 +251,7 @@ async function readStartMounts(
   const { args } = command.input;
   const root = await renderModel(command);
   const model = parseEffectiveModel(root, '');
-  const docker = localDocker();
+  const docker = NodeRegistry.getInstance().getDocker(localNodeId());
   let mounts: ContainerMount[];
   if (EXISTING_CONTAINER_ACTIONS.has(args[composeActionIndex(args)])) {
     if (!model.projectName) throw new Error('the rendered model names no project');
