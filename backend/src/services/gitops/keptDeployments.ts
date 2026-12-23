@@ -42,15 +42,16 @@ export function isSameCheckedDeployment(
  * Whether this target rules out a kept deployment.
  *
  * A deploy creates the target when it starts, and only an acknowledgement
- * records the intent and the generation, so a target whose one deploy failed
- * confirms nothing. Either one settles it: a restore records a generation
- * without an intent. So does a severed target, whose placement was ended on
- * purpose.
+ * records the intent, so a target whose one deploy failed confirms nothing. A
+ * completed restore settles it too, and records the applied generation without
+ * an intent. The desired generation says nothing here: accepting a revision
+ * writes it to every active target, including one whose deploy failed. A
+ * severed target settles it, because its placement was ended on purpose.
  */
 export function settlesKeptDeployment(target: GitOpsTargetCurrentRow): boolean {
   return target.target_status !== 'active'
     || target.intent_revision_id !== null
-    || target.desired_generation_id !== null;
+    || target.applied_generation_id !== null;
 }
 
 /**

@@ -14,7 +14,8 @@ import type { Blueprint, BlueprintDeployment, DriftMode, Node } from '../service
 import { cleanupTestDb, loginAsTestAdmin, setupTestDb } from './helpers/setupTestDb';
 import { messageForConfirmedOutcomes, messageForSnapshotFinishedWithStaleApproval } from '../services/BlueprintReconciler';
 import { intentFingerprint, serializeApprovedBlast } from '../services/blueprintApproval';
-import { GitOpsStore } from '../services/gitops/store';
+import { emptyTargetRow, GitOpsStore } from '../services/gitops/store';
+import type { GitOpsTargetCurrentRow } from '../services/gitops/types';
 import { migrateInlineBlueprints } from '../services/gitops/migrate';
 
 let tmpDir: string;
@@ -139,12 +140,12 @@ const ownMarker = (b: Blueprint): Marker => ({
  * A second node beside the first, both placed by the same approved Blueprint
  * and both kept by the upgrade.
  */
-function seedKeptPair(driftMode: DriftMode) {
+function seedKeptPair(driftMode: DriftMode, classification: Blueprint['classification'] = 'stateless') {
   const first = seedNode();
   const second = seedNode('proxy');
   setContact(second, 'online');
   const db = DatabaseService.getInstance();
-  const seeded = seedKept(first, driftMode);
+  const seeded = seedKept(first, driftMode, classification);
   db.updateBlueprint(seeded.id, { selector: { type: 'nodes', ids: [first.id, second.id] } });
   const blueprint = db.getBlueprint(seeded.id)!;
   db.setBlueprintApproval(blueprint.id, {
@@ -550,6 +551,65 @@ describe('which deployments count as kept', () => {
     expect(deploys.count() - before).toBe(1);
     probe.mockResolvedValue({ kind: 'running' });
     expect(await awaitingApply(blueprint)).not.toContain(true);
+  });
+
+  it('still counts it when the same Apply succeeded on another node', async () => {
+    const { first, second, blueprint } = seedKeptPair('enforce', 'stateful');
+    stubNode(blueprint, GONE);
+    spyAlerts();
+    const deploys = spyDeploys();
+    vi.spyOn(nodeFacing(), 'deployLocal').mockRejectedValueOnce(new Error('policy blocked'));
+    await applyNow(blueprint);
+    expect(row(blueprint, first).status).toBe('failed');
+    expect(row(blueprint, second).status).toBe('active');
+    expect(targetOf(blueprint, first), 'accepting the revision names it on every node').toMatchObject({
+      intent_revision_id: null, desired_generation_id: expect.any(String), applied_generation_id: null,
+    });
+
+    const retarget = async (...to: Node[]) => {
+      DatabaseService.getInstance().updateBlueprint(blueprint.id, { selector: { type: 'nodes', ids: to.map((n) => n.id) } });
+      await applyNow(blueprint);
+    };
+    await retarget(second);
+    expect(row(blueprint, first).status).toBe('evict_blocked');
+    await retarget(first, second);
+    expect(row(blueprint, first).status).toBe('active');
+
+    expect((await preview(blueprint)).executorActions).toContainEqual({ nodeId: first.id, action: 'redeploy_unconfirmed' });
+    const before = deploys.count();
+    await applyNow(blueprint);
+    expect(deploys.count() - before, 'only the node that was never confirmed').toBe(1);
+    expect(targetOf(blueprint, first)?.intent_revision_id).not.toBeNull();
+    expect(await awaitingApply(blueprint)).toEqual([false, false]);
+  });
+
+  /** A target beside the kept row, holding nothing but what the case gives it. */
+  function seedTarget(blueprint: Blueprint, node: Node, fields: Partial<GitOpsTargetCurrentRow>) {
+    const store = GitOpsStore.getInstance();
+    const live = store.getLiveBlueprintApplication(blueprint.id)!;
+    store.upsertTarget({ ...emptyTargetRow(live.id, node.id, Date.now()), target_status: 'active', ...fields });
+  }
+
+  it('does not count one whose placement was ended on purpose', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    seedTarget(blueprint, node, {});
+    expect(await awaitingApply(blueprint), 'the target alone confirms nothing').toEqual([true]);
+
+    seedTarget(blueprint, node, { target_status: 'tombstoned' });
+
+    expect(await awaitingApply(blueprint)).toEqual([false]);
+  });
+
+  it('does not count one a deploy confirmed before the revision was accepted', async () => {
+    const node = seedNode();
+    const blueprint = seedKept(node, 'enforce');
+    const live = GitOpsStore.getInstance().getLiveBlueprintApplication(blueprint.id)!;
+    expect(live.intent_revision_id).not.toBeNull();
+
+    seedTarget(blueprint, node, { intent_revision_id: live.intent_revision_id });
+
+    expect(await awaitingApply(blueprint)).toEqual([false]);
   });
 
   it.each(['failed', 'pending', 'evict_blocked', 'name_conflict'] as const)('does not count one that reads %s', async (status) => {
