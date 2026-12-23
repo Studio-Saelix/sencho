@@ -209,7 +209,8 @@ describe('reconciliation before the swap', () => {
 });
 
 describe('reconciliation at the journal', () => {
-  for (const status of ['planned', 'moving_originals', 'moving_incoming'] as const) {
+  // `rolled_back`: every original is back, and only the work directory is left to remove.
+  for (const status of ['planned', 'moving_originals', 'moving_incoming', 'rolled_back'] as const) {
     it(`rolls back when the journal says ${status}`, async () => {
       const { seeded, fake } = await seed({ phase: 'swapping', createdAt: new Date().toISOString(), fenced: true });
       // The status answer comes first in this script.

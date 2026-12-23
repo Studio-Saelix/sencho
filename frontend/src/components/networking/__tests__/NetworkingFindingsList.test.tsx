@@ -72,12 +72,81 @@ describe('NetworkingFindingsList', () => {
 
   it('respects node-scoped stack:edit for the primary action', () => {
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={[exposureFinding()]} loading={false} controls={controls({ isAdmin: false, nodeId: 7, canEditStack: () => true })} />);
-    expect(screen.getByRole('button', { name: 'Set exposure intent' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Set exposure intent/ })).toBeInTheDocument();
   });
 
   it('hides the primary action when the node scope does not match', () => {
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={[exposureFinding()]} loading={false} controls={controls({ isAdmin: false, nodeId: 7, canEditStack: () => false })} />);
-    expect(screen.queryByRole('button', { name: 'Set exposure intent' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Set exposure intent/ })).not.toBeInTheDocument();
+  });
+
+  // The backend's titles are fixed text per rule, so two rows of one rule share theirs.
+  it.each([
+    ['stack', { stack: 'shop', service: 'web' }, { stack: 'blog', service: 'web' }, ['web, shop', 'web, blog']],
+    ['service', { stack: 'shop', service: 'web' }, { stack: 'shop', service: 'api' }, ['web, shop', 'api, shop']],
+  ])('names both buttons apart for two rows of one rule that differ by %s', (_part, first, second, identities) => {
+    const title = 'Publishing without exposure intent';
+    const rows = [first, second].map((identity, index) => ({ ...exposureFinding(), ...identity, id: `row-${index}`, title }));
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls({ isAdmin: true })} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label'));
+    for (const action of ['Set exposure intent', 'Dismiss options']) {
+      expect(names.filter(name => name?.startsWith(action))).toEqual(identities.map(identity => `${action} for ${identity}, ${title}`));
+    }
+  });
+
+  it('names every button apart for two rows of one rule whose verb opens another page', () => {
+    const rows = ['shop', 'blog'].map(stack => finding({
+      id: stack,
+      kind: 'declared-network-unused',
+      title: 'Declared network unused',
+      stack,
+      network: 'backend',
+      recommendedActions: [{ kind: 'open-stack-editor', label: 'Open stack editor', stack }],
+    }));
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls()} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(Boolean);
+    expect(names).toHaveLength(8);
+    expect(new Set(names).size).toBe(8);
+    expect(names).toContain('Open stack editor for shop, backend, Declared network unused');
+  });
+
+  it('tells two duplicated names on one network apart by the name in the finding id', () => {
+    const rows = ['db', 'redis'].map(name => finding({
+      id: `service-name-collision|||backend|${name}`,
+      kind: 'service-name-collision',
+      title: 'Duplicate service name on shared network',
+      network: 'backend',
+      recommendedActions: [],
+    }));
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls()} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith('Dismiss options'));
+    expect(names).toEqual([
+      'Dismiss options for backend, db, Duplicate service name on shared network',
+      'Dismiss options for backend, redis, Duplicate service name on shared network',
+    ]);
+  });
+
+  it('keeps the whole identity in a long name, so rows that differ late stay apart', () => {
+    const rows = ['one', 'two'].map(suffix => finding({
+      id: suffix,
+      title: 'Undeclared network attachment',
+      service: 'document-management-webserver',
+      stack: `document-management-system-production-${suffix}`,
+      recommendedActions: [],
+    }));
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls()} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith('Dismiss options'));
+    expect(new Set(names).size).toBe(2);
+  });
+
+  it('names the dismiss-only phone menu per row when a row has no secondary verbs', () => {
+    const rows = [
+      finding({ id: 'a', title: 'First finding', recommendedActions: [] }),
+      finding({ id: 'b', title: 'Second finding', recommendedActions: [] }),
+    ];
+    render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={rows} loading={false} controls={controls()} />);
+    const names = screen.getAllByRole('button').map(b => b.getAttribute('aria-label')).filter(l => l?.startsWith('Dismiss options'));
+    expect(names).toEqual(['Dismiss options for First finding', 'Dismiss options for Second finding']);
   });
 
   it('shows the merged source label for a card found by both engines', () => {
@@ -101,7 +170,7 @@ describe('NetworkingFindingsList', () => {
       recommendedActions: [{ kind: 'open-stack-editor', label: 'Open stack editor', stack: 'web' }],
     });
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={[drift]} loading={false} controls={controls({ onAction })} />);
-    await userEvent.click(screen.getByRole('button', { name: 'Open stack editor' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Open stack editor/ }));
     expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ kind: 'open-stack-editor', stack: 'web' }));
   });
 
@@ -115,7 +184,7 @@ describe('NetworkingFindingsList', () => {
       ],
     });
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={[missing]} loading={false} controls={controls()} />);
-    expect(screen.getByRole('button', { name: 'Create network' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Create network/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Copy Docker command' })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: /More actions/ }));
     expect(await screen.findByRole('menuitem', { name: 'Copy Docker command' })).toBeInTheDocument();
@@ -130,8 +199,8 @@ describe('NetworkingFindingsList', () => {
       ],
     });
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={[missing]} loading={false} controls={controls({ isAdmin: false })} />);
-    expect(screen.queryByRole('button', { name: 'Create network' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Open stack editor' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Create network/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Open stack editor/ })).toBeInTheDocument();
   });
 
   it('dismisses in one click and offers no Dismiss to an account that may not', async () => {
@@ -154,7 +223,7 @@ describe('NetworkingFindingsList', () => {
     });
     render(<NetworkingFindingsList onOpenDismissed={() => {}} findings={[doctorOnly]} loading={false} controls={controls({ onAcknowledge })} />);
     expect(screen.queryByRole('button', { name: /^Dismiss/ })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: 'Acknowledge in Doctor' }));
+    await userEvent.click(screen.getByRole('button', { name: /^Acknowledge in Doctor/ }));
     expect(onAcknowledge).toHaveBeenCalledWith(doctorOnly);
   });
 

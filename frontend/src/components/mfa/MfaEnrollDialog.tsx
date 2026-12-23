@@ -196,7 +196,7 @@ export function MfaEnrollDialog({ open, onOpenChange, onEnrolled }: MfaEnrollDia
                 <code className="min-w-0 flex-1 truncate rounded-md border border-card-border bg-background/60 px-3 py-2 font-mono text-xs tabular-nums tracking-[0.2em] text-stat-value shadow-[inset_0_2px_4px_0_oklch(0_0_0/0.25)]">
                   {formatSecret(secret) || '...'}
                 </code>
-                <Button type="button" size="icon" variant="outline" onClick={handleCopySecret} disabled={!secret}>
+                <Button aria-label="Copy secret" type="button" size="icon" variant="outline" onClick={handleCopySecret} disabled={!secret}>
                   <Copy className="h-4 w-4" strokeWidth={1.5} />
                 </Button>
               </div>

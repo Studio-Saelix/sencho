@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import type { ClientRequest, IncomingMessage } from 'http';
 import WebSocket from 'ws';
 import { MAX_FRAME_SIZE_BYTES } from '../pilot/protocol';
 import { PilotTunnelBridge, type MeshTunnelHandle } from './PilotTunnelBridge';
@@ -7,6 +8,7 @@ import { NodeRegistry } from './NodeRegistry';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { httpUrlToWs } from '../utils/wsUrl';
 import { isDebugEnabled } from '../utils/debug';
+import { logWsError } from '../utils/wsErrorLog';
 import { PilotMetrics } from './PilotMetrics';
 import type { MeshActivityType } from './MeshService';
 import { LicenseService } from './LicenseService';
@@ -320,6 +322,9 @@ export class MeshProxyTunnelDialer extends EventEmitter {
                 handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
                 maxPayload: MAX_FRAME_SIZE_BYTES,
             });
+            // Stays for the life of the socket: `awaitOpen` and the bridge
+            // only listen for the part of it they own.
+            ws.on('error', (err) => logWsError('MeshProxyDialer', err));
         } catch (err) {
             const failure = classifyDialError(err);
             this.recordFailure(nodeId, failure.code, failure.message);
@@ -329,11 +334,6 @@ export class MeshProxyTunnelDialer extends EventEmitter {
         try {
             await this.awaitOpen(ws);
         } catch (err) {
-            // `awaitOpen` removes the 'error' listener on reject; calling
-            // `close()` on a still-CONNECTING socket emits a tail 'error'
-            // ('WebSocket was closed before the connection was established')
-            // that would otherwise propagate as an unhandled exception.
-            ws.on('error', () => { /* swallow tail error */ });
             try { ws.close(); } catch { /* ignore */ }
             const failure = classifyDialError(err);
             this.recordFailure(nodeId, failure.code, failure.message);
@@ -396,21 +396,24 @@ export class MeshProxyTunnelDialer extends EventEmitter {
 
     private awaitOpen(ws: WebSocket): Promise<void> {
         return new Promise<void>((resolve, reject) => {
-            const cleanup = () => {
-                ws.removeAllListeners('open');
-                ws.removeAllListeners('error');
-                ws.removeAllListeners('unexpected-response');
-            };
-            ws.once('open', () => { cleanup(); resolve(); });
-            ws.once('error', (err) => { cleanup(); reject(err); });
-            ws.once('unexpected-response', (_req, res) => {
+            const onOpen = () => { cleanup(); resolve(); };
+            const onError = (err: Error) => { cleanup(); reject(err); };
+            const onUnexpectedResponse = (_req: ClientRequest, res: IncomingMessage) => {
                 cleanup();
                 const err = new Error(`upgrade failed: HTTP ${res.statusCode}`) as UpgradeFailure;
                 err.httpStatus = res.statusCode ?? 0;
                 err.httpHeaders = res.headers;
                 try { res.resume(); } catch { /* ignore */ }
                 reject(err);
-            });
+            };
+            const cleanup = () => {
+                ws.off('open', onOpen);
+                ws.off('error', onError);
+                ws.off('unexpected-response', onUnexpectedResponse);
+            };
+            ws.once('open', onOpen);
+            ws.once('error', onError);
+            ws.once('unexpected-response', onUnexpectedResponse);
         });
     }
 

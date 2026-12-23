@@ -8,6 +8,7 @@ import {
 import { SettingsSection } from '@/components/settings/SettingsSection';
 import { SettingsField } from '@/components/settings/SettingsField';
 import { SettingsSecondaryButton } from '@/components/settings/SettingsActions';
+import { hitTarget } from '@/lib/hit-target';
 
 function statusCopy(
   state: CommunitySupportState | null,
@@ -72,7 +73,7 @@ export function CommunitySupportSettings() {
           target="_blank"
           rel="noopener noreferrer"
           onClick={() => void recordOpen()}
-          className="inline-flex items-center gap-1.5 text-sm text-brand hover:underline"
+          className={hitTarget('grow', 'inline-flex items-center gap-1.5 text-sm text-brand hover:underline')}
         >
           Open Sencho on GitHub
           <ExternalLink className="h-3.5 w-3.5" aria-hidden />

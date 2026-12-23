@@ -17,6 +17,8 @@ import { SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
 import { labelMuteAllDraft, type MuteRuleDraft } from '@/lib/muteRules';
 import { useCanMuteNotifications } from '@/hooks/useMuteRuleActions';
+import { rowLabel } from '@/lib/a11yLabels';
+import { ColorSwatch } from '@/components/ui/color-swatch';
 
 interface LabelsSectionProps {
     onLabelsChanged?: () => void;
@@ -530,6 +532,7 @@ function LabelsSectionContent({
                                             variant="ghost"
                                             size="icon"
                                             className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
+                                            aria-label={rowLabel('Mute notifications for label', label.name)}
                                             title="Mute notifications for this label"
                                             onClick={() => onOpenMuteRulesWithPrefill(labelMuteAllDraft(label.id, label.name, nodeState.nodeId))}
                                         >
@@ -601,13 +604,14 @@ function LabelsSectionContent({
                     <div>
                         <div className="text-xs text-muted-foreground mb-2">Color</div>
                         <div className="flex flex-wrap gap-2">
-                            {LABEL_COLORS.map(c => (
-                                <button
+                            {LABEL_COLORS.map((c, i) => (
+                                <ColorSwatch
                                     key={c}
-                                    type="button"
-                                    className={`w-7 h-7 rounded-full border-2 transition-colors ${c === formColor ? 'border-foreground scale-110' : 'border-transparent hover:border-muted-foreground/30'}`}
-                                    style={{ backgroundColor: `var(--label-${c})` }}
-                                    onClick={() => setFormColor(c)}
+                                    color={c}
+                                    index={i}
+                                    total={LABEL_COLORS.length}
+                                    selected={c === formColor}
+                                    onSelect={() => setFormColor(c)}
                                 />
                             ))}
                         </div>

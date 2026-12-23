@@ -18,6 +18,7 @@ import { UpdateStatusBadge } from './UpdateStatusBadge';
 import { PinnedUpdateBadge } from './PinnedUpdateBadge';
 import { reapplyUnavailableSentence } from './reapplyUnavailableCopy';
 import type { NodeUpdateStatus } from './types';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface NodeUpdatesSheetProps {
     open: boolean;
@@ -425,6 +426,7 @@ export function NodeUpdatesSheet({
                                         {s.updateStatus && (
                                             <UpdateStatusBadge
                                                 status={s.updateStatus}
+                                                nodeName={s.name}
                                                 error={s.error}
                                                 operationKind={s.operationKind}
                                                 onRetry={isAdmin ? () => (
@@ -492,7 +494,7 @@ export function NodeUpdatesSheet({
                                                             className="h-6 w-6 p-0 shrink-0 text-muted-foreground hover:text-stat-value"
                                                             onClick={() => triggerNodeReapply(s.nodeId)}
                                                             disabled={updatingNodeId === s.nodeId}
-                                                            aria-label={updatingNodeId === s.nodeId ? 'Reapplying configuration' : 'Reapply configuration'}
+                                                            aria-label={cardActionLabel(updatingNodeId === s.nodeId ? 'Reapplying configuration' : 'Reapply configuration', s.name)}
                                                         >
                                                             {updatingNodeId === s.nodeId ? (
                                                                 <Loader2 className="w-3 h-3 animate-spin" />

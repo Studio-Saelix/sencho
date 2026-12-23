@@ -185,11 +185,11 @@ describe('AutoUpdateReadinessView table view', () => {
     expect(screen.queryByTestId('readiness-row-detail')).toBeNull();
     expect(screen.queryByTestId('update-changelog-link')).toBeNull();
 
-    const toggle = screen.getByRole('button', { name: 'Show details for multi' });
+    const toggle = screen.getByRole('button', { name: 'Show details for multi on Local' });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await act(async () => { fireEvent.click(toggle); });
 
-    expect(screen.getByRole('button', { name: 'Hide details for multi' })).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: 'Hide details for multi on Local' })).toHaveAttribute('aria-expanded', 'true');
     const detail = screen.getByTestId('readiness-row-detail');
     const links = within(detail).getAllByTestId('update-changelog-link');
     expect(links).toHaveLength(2);
@@ -213,7 +213,7 @@ describe('AutoUpdateReadinessView table view', () => {
     render(<AutoUpdateReadinessView />);
     await screen.findByTestId('readiness-table');
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show details for solo' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show details for solo on Local' })); });
     const detail = screen.getByTestId('readiness-row-detail');
     expect(within(detail).getByTestId('update-changelog-link')).toHaveAttribute('href', 'https://example.com/solo');
     expect(within(detail).queryByRole('button', { name: /^Apply$/ })).toBeNull();
@@ -308,7 +308,7 @@ describe('AutoUpdateReadinessView table view', () => {
     expect(applyBtn).toBeDisabled();
     expect(applyBtn).toHaveAttribute('title', expect.stringMatching(/Another image in this stack failed digest verification/));
 
-    await act(async () => { fireEvent.click(within(row).getByRole('button', { name: 'Show details for mixed' })); });
+    await act(async () => { fireEvent.click(within(row).getByRole('button', { name: 'Show details for mixed on Local' })); });
     expect(screen.getByTestId('readiness-verification-warning')).toHaveTextContent('Registry unreachable');
   });
 
@@ -317,13 +317,13 @@ describe('AutoUpdateReadinessView table view', () => {
     render(<AutoUpdateReadinessView />);
     await screen.findByTestId('readiness-table');
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show details for bare' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show details for bare on Local' })); });
     expect(screen.getByTestId('readiness-row-detail')).toBeInTheDocument();
     expect(screen.queryByText(/changelog/i)).toBeNull();
     expect(screen.queryByTestId('update-service-notes')).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide details for bare' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide details for bare on Local' })); });
     expect(screen.queryByTestId('readiness-row-detail')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Show details for bare' })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('button', { name: 'Show details for bare on Local' })).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('shows a distinct failed state, without Apply or a detail toggle, when the preview fetch fails', async () => {

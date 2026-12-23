@@ -41,7 +41,7 @@ const contexts: ImageExposureContextRef[] = [
 describe('NetworkExposedControl with tunnel contexts', () => {
   it('lists the tunnel path under each tunnel-exposed service', async () => {
     render(<NetworkExposedControl contexts={contexts} imageRef="exp:1" nodeId={1} onIntentSaved={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button', { name: 'View networking contexts' }));
+    fireEvent.click(screen.getByRole('button', { name: 'View networking contexts for exp:1' }));
     expect(await screen.findByText('via Cloudflare Tunnel (cloudflared), routing unverified')).toBeInTheDocument();
     expect(screen.getByText('via Tailscale (tailscale)')).toBeInTheDocument();
     expect(screen.getByText('Intent mismatch')).toBeInTheDocument();
@@ -78,7 +78,7 @@ describe('NetworkExposedControl with a reverse-proxy context', () => {
 
   it('shows the provider under the service in a multi-context list', async () => {
     render(<NetworkExposedControl contexts={[proxy, contexts[2]!]} imageRef="exp:1" nodeId={1} onIntentSaved={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button', { name: 'View networking contexts' }));
+    fireEvent.click(screen.getByRole('button', { name: 'View networking contexts for exp:1' }));
     expect(await screen.findByText('via Traefik')).toBeInTheDocument();
   });
 });
@@ -125,7 +125,7 @@ describe('exposure intent in place', () => {
   it('puts a verb on each row of the list and leaves the name as the navigation', async () => {
     auth.can.mockReturnValue(true);
     render(<NetworkExposedControl contexts={[unset, conflict]} imageRef="exp:1" nodeId={3} onIntentSaved={vi.fn()} />);
-    await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service for exp:1' }));
     expect(await screen.findByRole('button', { name: 'Set intent for web/app' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Change intent for vpn/admin' })).toBeInTheDocument();
   });
@@ -203,8 +203,8 @@ describe('phone touch targets', () => {
   });
 
   it.each([
-    ['the rows carry a verb', true, 'Network exposed: choose a service'],
-    ['no row can set an intent', false, 'View networking contexts'],
+    ['the rows carry a verb', true, 'Network exposed: choose a service for exp:1'],
+    ['no row can set an intent', false, 'View networking contexts for exp:1'],
   ])('gives the multi-context badge the phone height when %s', (_name, canEdit, label) => {
     auth.can.mockReturnValue(canEdit);
     render(<NetworkExposedControl contexts={[a, b]} imageRef="exp:1" nodeId={3} onIntentSaved={vi.fn()} />);
@@ -221,7 +221,7 @@ describe('phone touch targets', () => {
   it('gives the popover footer link and the list-row navigation the phone height', async () => {
     auth.can.mockReturnValue(true);
     render(<NetworkExposedControl contexts={[a, b]} imageRef="exp:1" nodeId={3} onIntentSaved={vi.fn()} />);
-    await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Network exposed: choose a service for exp:1' }));
     const rowNav = (await screen.findAllByTitle('Open stack networking'))[0]!;
     expect(rowNav.className).toMatch(PHONE);
     await userEvent.click(await screen.findByRole('button', { name: 'Set intent for web/app' }));

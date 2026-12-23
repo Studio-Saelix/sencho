@@ -260,6 +260,12 @@
   --tracking-normal: 0em;
   --spacing: 0.25rem;
 
+  /* The 44px touch target. Spacing step 11 (min-h-11, h-11, w-11) resolves to this,
+     so a phone target written in the usual utilities stays 44 CSS px at every Text
+     size; rem would shrink it with the root font size. Desktop keeps 2.75rem, the
+     same value the step computes to. */
+  --touch-target: 2.75rem;
+
   /* Density: comfortable defaults. Overridden under .density-compact. */
   --density-scale: 1;
   --density-row-y: 0.75rem;
@@ -511,6 +517,7 @@ html[data-effects="reduced"] .masthead-rail-shimmer {
    TAILWIND THEME MAPPING
 ───────────────────────────────────────────────────────────── */
 @theme inline {
+  --spacing-11: var(--touch-target);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -845,4 +852,20 @@ body {
 ───────────────────────────────────────────────────────────── */
 .xterm {
   padding: 0;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   REACT FLOW CONTROLS (phone hit target)
+   The zoom and fit buttons ship at 26px. Below md they grow to the 44px
+   touch target; in px so the Text size setting cannot shrink them.
+───────────────────────────────────────────────────────────── */
+@media (max-width: 767.98px) {
+  :root {
+    --touch-target: 44px;
+  }
+
+  .react-flow__controls-button {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }

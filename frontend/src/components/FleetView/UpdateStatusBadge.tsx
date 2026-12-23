@@ -2,16 +2,19 @@ import { RotateCcw, X, Loader2, Check } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import type { NodeUpdateStatus } from './types';
+import { cardActionLabel } from '@/lib/a11yLabels';
 
 interface UpdateStatusBadgeProps {
     status: NodeUpdateStatus['updateStatus'];
+    /** Names the Dismiss button, which repeats on every node's card. */
+    nodeName: string;
     error?: string | null;
     onRetry?: () => void;
     onDismiss?: () => void;
     operationKind?: NodeUpdateStatus['operationKind'];
 }
 
-export function UpdateStatusBadge({ status, error, onRetry, onDismiss, operationKind }: UpdateStatusBadgeProps) {
+export function UpdateStatusBadge({ status, nodeName, error, onRetry, onDismiss, operationKind }: UpdateStatusBadgeProps) {
     const isReapply = operationKind === 'reapply_configuration';
     if (status === 'updating') return (
         <Badge variant="brand" size="compact">
@@ -49,7 +52,7 @@ export function UpdateStatusBadge({ status, error, onRetry, onDismiss, operation
                             onClick={(e) => { e.stopPropagation(); onDismiss(); }}
                             className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground max-md:h-11 max-md:w-11"
                             title="Dismiss"
-                            aria-label="Dismiss"
+                            aria-label={cardActionLabel('Dismiss', nodeName)}
                         >
                             <X className="w-3 h-3" strokeWidth={1.5} />
                         </button>

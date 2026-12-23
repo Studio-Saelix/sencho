@@ -350,8 +350,8 @@ func TestCleanupKeepsTheJournalUntilTheBulkIsGone(t *testing.T) {
 	if _, err := swapCleanup(request); err == nil {
 		t.Fatal("cleanup survived a failed removal of the work directory")
 	}
-	if len(removed) != 3 || removed[2] != workDir {
-		t.Fatalf("removal order = %v, want the originals and the incoming copy before the work directory", removed)
+	if len(removed) != 4 || removed[3] != workDir {
+		t.Fatalf("removal order = %v, want everything but the journal removed before the work directory", removed)
 	}
 	if _, err := os.Stat(originalDir); !os.IsNotExist(err) {
 		t.Fatalf("the originals are still on disk: %v", err)

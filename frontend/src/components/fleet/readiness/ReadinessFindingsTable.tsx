@@ -279,6 +279,8 @@ function FindingRow({ finding, nodeName, action, onOpen, verb, canDismiss, dismi
   const DomainIcon = domain.icon;
   const remediation = codeRemediation(finding.code);
   const stackAndDomain = [finding.stack, domain.label].filter(Boolean).join(' / ');
+  // The title is per code, so a row's button names lead with where the row is.
+  const subject = [finding.stack, nodeName, domain.label, codeCopy(finding.code)].filter(Boolean).join(', ');
 
   return (
     <TableRow className={cn('transition-colors hover:bg-muted/30', TONE_ROW[state.tone])}>
@@ -326,7 +328,7 @@ function FindingRow({ finding, nodeName, action, onOpen, verb, canDismiss, dismi
           dismissPolicy={finding.dismissPolicy ?? 'none'}
           canDismiss={canDismiss}
           pending={dismissing}
-          subject={codeCopy(finding.code)}
+          subject={subject}
           onDismiss={(mode, days) => onDismiss(finding, mode, days)}
         >
           {verb ? (
@@ -335,7 +337,7 @@ function FindingRow({ finding, nodeName, action, onOpen, verb, canDismiss, dismi
               size="sm"
               className={cn(PRIMARY_ACTION, 'text-brand hover:text-brand')}
               pending={verb.busy}
-              aria-label={`${verb.label}: ${codeCopy(finding.code)}`}
+              aria-label={`${verb.label}: ${subject}`}
               onClick={verb.run}
             >
               {verb.label}
@@ -345,7 +347,7 @@ function FindingRow({ finding, nodeName, action, onOpen, verb, canDismiss, dismi
               variant="ghost"
               size="sm"
               className={cn(PRIMARY_ACTION, 'text-stat-subtitle hover:text-stat-value')}
-              aria-label={`${action}: ${codeCopy(finding.code)}`}
+              aria-label={`${action}: ${subject}`}
               onClick={() => onOpen(finding)}
             >
               {action}

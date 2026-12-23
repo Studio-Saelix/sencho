@@ -16,6 +16,7 @@ import { SettingsField } from './SettingsField';
 import { SettingsActions, SettingsPrimaryButton } from './SettingsActions';
 import { useMastheadStats } from './MastheadStatsContext';
 import { ConfirmModal } from '@/components/ui/modal';
+import { hitTarget } from '@/lib/hit-target';
 
 const PRICING_URL = 'https://sencho.io/pricing';
 const SOURCE_URL = 'https://github.com/Studio-Saelix/sencho';
@@ -234,7 +235,7 @@ export function LicenseSection() {
 
                 {!isPaid ? (
                     <SettingsField label="License" helper="Sencho Community is released under AGPLv3.">
-                        <a href={SOURCE_URL} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-sm text-brand hover:underline">
+                        <a href={SOURCE_URL} target="_blank" rel="noopener noreferrer" className={hitTarget('grow', 'inline-flex items-center gap-1.5 text-sm text-brand hover:underline')}>
                             View source
                             <ExternalLink className="h-3.5 w-3.5" />
                         </a>

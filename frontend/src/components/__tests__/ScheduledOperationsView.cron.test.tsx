@@ -179,7 +179,7 @@ describe('ScheduledOperationsView cron field', () => {
   it('sends the trimmed expression when updating a stored task', async () => {
     const { screen, waitFor, userEvent, apiFetch } = await setup('ok', [{ ...STORED_TASK, cron_expression: '*/15 * * * *' }]);
     await userEvent.click(await screen.findByRole('radio', { name: /All tasks/ }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Edit: / }));
 
     const input = await screen.findByPlaceholderText('0 3 * * *');
     await userEvent.clear(input);

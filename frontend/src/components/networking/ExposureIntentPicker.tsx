@@ -21,7 +21,7 @@ interface ExposureIntentPickerProps {
 export function ExposureIntentPicker({ value, inherited, canEdit, disabled = false, autoLabel, onChange }: ExposureIntentPickerProps) {
   const locked = !canEdit || disabled;
   const pill = (active: boolean) => cn(
-    'rounded px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide border transition-colors max-md:min-h-11 max-md:px-2.5',
+    'rounded px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide border transition-colors max-md:min-h-11 max-md:min-w-11 max-md:px-2.5',
     active ? 'border-brand/50 bg-brand/15 text-brand' : 'border-muted bg-card/40 text-stat-subtitle',
     locked ? 'cursor-default opacity-90' : 'hover:border-brand/40',
   );

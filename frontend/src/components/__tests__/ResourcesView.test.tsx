@@ -891,6 +891,7 @@ describe('ResourcesView', () => {
     render(<ResourcesView />);
     await screen.findByText('nginx:1.25');
     expect(screen.getByText('Rollback protected')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Rollback protected, show rollback generations for nginx:1.25' })).toBeInTheDocument();
     expect(screen.getByText('Unused')).toBeInTheDocument();
   });
 

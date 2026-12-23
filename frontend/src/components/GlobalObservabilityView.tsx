@@ -13,6 +13,7 @@ import { useNodes } from '@/context/NodeContext';
 import { useIsMobile } from '@/hooks/use-is-mobile';
 import { Masthead } from '@/components/mobile/mobile-ui';
 import { cn } from '@/lib/utils';
+import { hitTarget } from '@/lib/hit-target';
 
 const MAX_LOG_ENTRIES = 2000;
 const MAX_DISPLAY_ROWS = 300;
@@ -586,7 +587,7 @@ export function GlobalObservabilityView({ headerActions }: GlobalObservabilityVi
                             type="button"
                             onClick={() => setFabOpen(true)}
                             aria-label="Log actions"
-                            className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full border border-glass-border bg-popover/95 text-stat-value shadow-md backdrop-blur-[10px] backdrop-saturate-[1.15]"
+                            className={hitTarget('grow', 'pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full border border-glass-border bg-popover/95 text-stat-value shadow-md backdrop-blur-[10px] backdrop-saturate-[1.15]')}
                             data-sn-glass="panel"
                         >
                             {isPaused ? <Play className="h-5 w-5" strokeWidth={1.5} /> : <SlidersHorizontal className="h-5 w-5" strokeWidth={1.5} />}

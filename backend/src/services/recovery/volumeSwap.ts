@@ -29,6 +29,8 @@ export type SwapStatus =
   // Every entry moved but the journal does not record the commit yet, so the root
   // metadata is not proven. Only a completed `commit` may answer `swapped`.
   | 'metadata_pending'
+  // From `status`: every original is back, and only the work directory is left to
+  // remove. A repeated `rollback` finishes that and moves nothing.
   | 'rolled_back'
   | 'cleaned'
   | 'inconsistent';
