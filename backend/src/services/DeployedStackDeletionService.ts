@@ -44,6 +44,18 @@ import { StorageIdentityStore } from './recovery/storageIdentity';
  * Stack-scoped intents are limited to `<composeDir>/<stackName>/`;
  * node-wide intents (null stack) use the whole compose root.
  */
+type BoundContainer = Awaited<ReturnType<DockerController['listContainersBoundToStackDir']>>[number];
+
+/** What to check before removing a container found through the decrypt folder. */
+function decryptFolderCaution(bound: BoundContainer[], stackName: string): string {
+  if (!bound.some((c) => c.decrypt)) return '';
+  const unverified = bound.some((c) => c.decrypt === 'unverified')
+    ? ' Sencho could not inspect the decrypt folder they were started from.'
+    : '';
+  return `${unverified} Containers listed by id were started from encrypted Git inputs: before removing any, `
+    + `check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}".`;
+}
+
 export function overrideDeletionContainmentBase(
   composeDir: string,
   stackName: string | null,
@@ -489,7 +501,7 @@ export class DeployedStackDeletionService {
     nodeId: number,
     stackName: string,
   ): Promise<string | null> {
-    let bound: Array<{ Name: string; State: string }>;
+    let bound: BoundContainer[];
     try {
       bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
     } catch (lookupErr) {
@@ -503,7 +515,7 @@ export class DeployedStackDeletionService {
     if (bound.length === 0) return null;
     const names = bound.slice(0, 5).map((c) => c.Name).join(', ');
     const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
-    return `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.`;
+    return `The stack directory for "${stackName}" is gone, but ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack (${names}${more}) still exist. Remove them before deleting the stack record, or restore the directory and delete again.${decryptFolderCaution(bound, stackName)}`;
   }
 
   /**
@@ -518,7 +530,7 @@ export class DeployedStackDeletionService {
     stackName: string,
     refusal: ComposeExpansionRefusal,
   ): Promise<string | null> {
-    let bound: Array<{ Name: string; State: string }>;
+    let bound: BoundContainer[];
     try {
       bound = await DockerController.getInstance(nodeId).listContainersBoundToStackDir(stackName);
     } catch (lookupErr) {
@@ -534,7 +546,7 @@ export class DeployedStackDeletionService {
     const more = bound.length > 5 ? ` and ${bound.length - 5} more` : '';
     return `${refusal.message} ${bound.length} container${bound.length === 1 ? '' : 's'} of this stack ` +
       `(${names}${more}) would be left behind without it, so nothing was deleted. ` +
-      'Fix the refused input and delete again, or remove those containers first.';
+      `Fix the refused input and delete again, or remove those containers first.${decryptFolderCaution(bound, stackName)}`;
   }
 
   /** Ready transaction, secondary DB/RBAC cleanup, mesh opt-out, sweep, invalidate. */

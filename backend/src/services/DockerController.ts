@@ -36,7 +36,7 @@ import {
 } from './prunePlan';
 import type { NetworkingNetworkBase } from './network/networkingTypes';
 import { isValidStackName } from '../utils/validation';
-import { isStackDecryptOverlayPath } from './gitops/sops/overlay';
+import { isStackDecryptOverlayPath, matchStackDecryptOverlayPath } from './gitops/sops/overlay';
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, sanitizeForLog } from '../utils/safeLog';
@@ -1955,21 +1955,27 @@ class DockerController {
       }
     }
     if (options.countOwnDecryptFolders) {
-      const leftBehind = allContainers.filter((container) => {
+      const leftBehind = allContainers.flatMap((container) => {
         const boundProject = container.Labels?.['com.docker.compose.project'];
         const workingDir = container.Labels?.['com.docker.compose.project.working_dir'];
-        return !!boundProject && !!workingDir
-          && normalizeComposeProjectName(boundProject) !== project
-          && isStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
+        if (!boundProject || !workingDir || normalizeComposeProjectName(boundProject) === project) return [];
+        const match = matchStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
+        return match === 'other' ? [] : [{ id: String(container.Id ?? '').slice(0, 12), match }];
       });
       if (leftBehind.length > 0) {
         // Ids only: the project name, and the container names built from it,
         // may come from an encrypted value.
-        const ids = leftBehind.map((container) => String(container.Id ?? '').slice(0, 12)).join(', ');
+        const ids = leftBehind.map((container) => container.id).join(', ');
+        const unverified = leftBehind.some((container) => container.match === 'unverified');
+        const confirm = `check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}" before removing those containers, and any of their volumes you no longer need`;
         return {
           safe: false,
-          reason: `containers this stack started from encrypted Git inputs run under another Compose project, which this delete would leave behind (container ids: ${ids})`,
-          remedy: 'remove those containers, and any of their volumes you no longer need',
+          reason: unverified
+            ? `containers recorded under this stack's decrypt folder run under another Compose project, and Sencho could not inspect that folder (container ids: ${ids})`
+            : `containers this stack started from encrypted Git inputs run under another Compose project, which this delete would leave behind (container ids: ${ids})`,
+          remedy: unverified
+            ? `repair the git-secrets area of the data folder (permissions, links or stray files), and ${confirm}`
+            : confirm,
         };
       }
     }
@@ -5094,13 +5100,14 @@ class DockerController {
    * for a stack whose inputs Sencho refuses to hand to Compose. Any state counts
    * (a stopped container is still bound to the stack). Evidence is the same
    * working-dir or config-file label `smartFallback` trusts, never a name, plus
-   * a working folder that is this stack's own decrypt overlay. An overlay
-   * container is reported by its short id: its name can carry a project name
-   * from an encrypted value, and callers quote these names.
+   * a working folder that is this stack's own decrypt overlay, or one that
+   * cannot be ruled out (`decrypt: 'unverified'`). Such a container is reported
+   * by its short id: its name can carry a project name from an encrypted value,
+   * and callers quote these names.
    * Throws when the engine cannot be listed: callers asking "is anything left
    * behind?" must treat that as unknown, not as none.
    */
-  public async listContainersBoundToStackDir(stackName: string): Promise<Array<{ Id: string; Name: string; State: string }>> {
+  public async listContainersBoundToStackDir(stackName: string): Promise<Array<{ Id: string; Name: string; State: string; decrypt?: 'own' | 'unverified' }>> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
     }
@@ -5111,12 +5118,13 @@ class DockerController {
     });
     return all.flatMap((c) => {
       const workingDir = c.Labels?.['com.docker.compose.project.working_dir'];
-      const fromOverlay = !!workingDir && isStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
-      if (!fromOverlay && !DockerController.containerHasStackDirEvidence(c.Labels, stackDir)) return [];
+      const match = workingDir ? matchStackDecryptOverlayPath(workingDir, this.nodeId, stackName) : 'other';
+      if (match === 'other' && !DockerController.containerHasStackDirEvidence(c.Labels, stackDir)) return [];
       return [{
         Id: c.Id,
-        Name: fromOverlay ? c.Id.slice(0, 12) : c.Names?.[0]?.replace(/^\//, '') ?? c.Id,
+        Name: match === 'other' ? c.Names?.[0]?.replace(/^\//, '') ?? c.Id : c.Id.slice(0, 12),
         State: c.State ?? 'unknown',
+        ...(match === 'other' ? {} : { decrypt: match }),
       }];
     });
   }

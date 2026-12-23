@@ -90,6 +90,18 @@ describe('absent stack directory deletion', () => {
     expect(MeshService.getInstance().optOutStack).not.toHaveBeenCalled();
   });
 
+  it('asks for the second-installation check before removing containers found by the decrypt folder', async () => {
+    vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir').mockResolvedValue([
+      { Id: 'a1b2c3d4e5f6a7b8', Name: 'a1b2c3d4e5f6', State: 'running', decrypt: 'unverified' },
+    ]);
+
+    const res = await request(app).delete('/api/stacks/ghost').set('Cookie', adminCookie);
+
+    expect(res.body.error).toContain('could not inspect the decrypt folder');
+    expect(res.body.error).toContain('second Sencho installation on this Docker host with a stack named "ghost"');
+    expect(FileSystemService.prototype.deleteStack).not.toHaveBeenCalled();
+  });
+
   it('refuses when Docker evidence for the absent directory cannot be read', async () => {
     vi.spyOn(DockerController.prototype, 'listContainersBoundToStackDir')
       .mockRejectedValue(new Error('docker socket unavailable'));

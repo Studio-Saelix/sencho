@@ -321,10 +321,26 @@ export class GitOpsDecryptOverlay {
  * rather than a link; a part that cannot be inspected fails closed.
  */
 export function isStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): boolean {
-  if (!Number.isInteger(nodeId) || nodeId <= 0 || !isValidStackName(stackName)) return false;
-  if (!path.isAbsolute(candidate) || path.normalize(candidate) !== candidate || candidate.endsWith(path.sep)) return false;
+  return matchStackDecryptOverlayPath(candidate, nodeId, stackName) === 'own';
+}
+
+/**
+ * `unverified`: the path names this stack's overlay, or may, but the folders
+ * could not be checked (unreadable, or a link or a file in the path).
+ */
+export type DecryptOverlayMatch = 'own' | 'unverified' | 'other';
+
+/**
+ * The same match with "could not check" kept apart from "not this stack's".
+ * The claim guard treats both as foreign. A delete asking what it would leave
+ * behind must not, or it reports success past containers it could not place.
+ */
+export function matchStackDecryptOverlayPath(candidate: string, nodeId: number, stackName: string): DecryptOverlayMatch {
+  if (!Number.isInteger(nodeId) || nodeId <= 0 || !isValidStackName(stackName)) return 'other';
+  if (!path.isAbsolute(candidate) || path.normalize(candidate) !== candidate || candidate.endsWith(path.sep)) return 'other';
   const configured = path.resolve(gitSecretsAreaBase());
   const bases = [configured];
+  let resolvedFormUnknown = false;
   try {
     const real = fs.realpathSync(configured);
     if (real !== configured) bases.push(real);
@@ -333,6 +349,7 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
     // stands. Any other failure leaves only the configured form to match, so
     // an own overlay recorded under the resolved form is refused; say why.
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      resolvedFormUnknown = true;
       console.warn('[GitOpsDecryptOverlay] Could not resolve the git-secrets area: %s', sanitizeForLog((err as Error).message));
     }
   }
@@ -344,7 +361,15 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
       && operation !== undefined
       && OVERLAY_OPERATION_ID_RE.test(operation);
   });
-  if (base === undefined) return false;
+  if (base === undefined) {
+    // Compose may have recorded the resolved form of an area that cannot be
+    // resolved now, so the same tail under a git-secrets folder is not ruled out.
+    const tail = candidate.split(path.sep);
+    const at = tail.lastIndexOf('git-secrets');
+    const sameTail = at >= 0 && tail[at + 1] === nodeSegment && tail[at + 2] === stackName
+      && OVERLAY_OPERATION_ID_RE.test(tail[at + 3] ?? '');
+    return resolvedFormUnknown && sameTail ? 'unverified' : 'other';
+  }
   let part = base;
   for (const segment of path.relative(base, candidate).split(path.sep)) {
     part = path.join(part, segment);
@@ -354,7 +379,7 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
     } catch (err) {
       // The overlay is gone after its deploy; that is the case this answers.
       // A missing part means nothing below it exists, so the walk stops here.
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'own';
       // Anything else fails closed, so the guard refuses the claim; the log
       // names the real cause the refusal message cannot.
       console.warn(
@@ -362,13 +387,13 @@ export function isStackDecryptOverlayPath(candidate: string, nodeId: number, sta
         sanitizeForLog(stackName),
         sanitizeForLog((err as Error).message),
       );
-      return false;
+      return 'unverified';
     }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return 'unverified';
   }
   // The overlay still exists (its deploy is running, or a crash left it) and
   // every part of it below the base is a real directory.
-  return true;
+  return 'own';
 }
 
 export function scrubOverlayPaths(message: string, dataDir: string): string {

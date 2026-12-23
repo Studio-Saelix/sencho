@@ -6508,7 +6508,7 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
     expect(claim).toEqual({
       safe: false,
       reason: 'containers this stack started from encrypted Git inputs run under another Compose project, which this delete would leave behind (container ids: a1b2c3d4e5f6, f6e5d4c3b2a1)',
-      remedy: 'remove those containers, and any of their volumes you no longer need',
+      remedy: 'check that they do not belong to a second Sencho installation on this Docker host with a stack named "shop" before removing those containers, and any of their volumes you no longer need',
     });
     // Take down, stop and restart do not ask for this.
     expect(await DockerController.getInstance(1).teardownProjectClaim('shop', rendered)).toEqual({ safe: true });
@@ -6536,6 +6536,41 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
     ]);
 
     expect(await DockerController.getInstance(1).listContainersBoundToStackDir('shop'))
-      .toEqual([{ Id: 'a1b2c3d4e5f6a7b8', Name: 'a1b2c3d4e5f6', State: 'running' }]);
+      .toEqual([{ Id: 'a1b2c3d4e5f6a7b8', Name: 'a1b2c3d4e5f6', State: 'running', decrypt: 'own' }]);
+  });
+
+  // "Could not check" is not "not this stack's" for a delete. The claim guard
+  // still treats it as foreign.
+  it.skipIf(process.getuid?.() === 0).each([
+    ['an unreadable folder', (stackDir: string, realFs: typeof import('fs')) => realFs.chmodSync(stackDir, 0o000)],
+    ['a link in the path', (stackDir: string, realFs: typeof import('fs')) => {
+      realFs.renameSync(stackDir, `${stackDir}-moved`);
+      realFs.symlinkSync(`${stackDir}-moved`, stackDir);
+    }],
+    ['a file in the path', (stackDir: string, realFs: typeof import('fs')) => {
+      realFs.rmSync(stackDir, { recursive: true });
+      realFs.writeFileSync(stackDir, 'x');
+    }],
+  ])('refuses a delete, and still counts the container as bound, with %s', async (_label, damage) => {
+    const realFs = await import('fs');
+    const dataDir = realFs.realpathSync(realFs.mkdtempSync(path.join(os.tmpdir(), 'claim-unverified-')));
+    process.env.DATA_DIR = dataDir;
+    const stackDir = `${dataDir}/git-secrets/1/shop`;
+    realFs.mkdirSync(stackDir, { recursive: true });
+    damage(stackDir, realFs);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mockDocker.listContainers.mockResolvedValue([
+      { ...runningFrom(`${stackDir}/${OP}`, 'sealed-name'), Id: 'a1b2c3d4e5f6a7b8' },
+    ]);
+    try {
+      expect(await DockerController.getInstance(1)
+        .teardownProjectClaim('shop', 'shop', { countOwnDecryptFolders: true }))
+        .toMatchObject({ safe: false, reason: expect.stringContaining('could not inspect that folder (container ids: a1b2c3d4e5f6)') });
+      expect(await DockerController.getInstance(1).listContainersBoundToStackDir('shop'))
+        .toMatchObject([{ Name: 'a1b2c3d4e5f6', decrypt: 'unverified' }]);
+    } finally {
+      if (!realFs.lstatSync(stackDir).isSymbolicLink()) realFs.chmodSync(stackDir, 0o700);
+      realFs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });
