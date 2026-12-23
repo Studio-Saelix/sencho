@@ -17,7 +17,34 @@ function status(
     });
 }
 
+/** Rows no deploy has confirmed, which only an Apply puts under full checks. */
+function unconfirmed(rows: Array<[number, BlueprintDeploymentStatus, boolean]>) {
+    return buildBlueprintStatus({
+        enabled: true,
+        approval: 'approved',
+        deployments: rows.map(([node_id, s, awaitingApply]) => ({ node_id, status: s, last_error: null, awaitingApply })),
+        nodeName,
+    });
+}
+
 describe('buildBlueprintStatus', () => {
+    it('never reads in sync while a running deployment is waiting for its first confirmed Apply', () => {
+        const m = unconfirmed([[1, 'active', false], [2, 'active', true]]);
+        expect(m.answer).toMatchObject({
+            tone: 'warning', title: 'apply needed',
+            line: 'Sencho cannot fully check beta until you apply this Blueprint once.',
+        });
+        expect(m.verb).toEqual({ kind: 'reapply', label: 'Apply now' });
+        expect(m.stages.find(s => s.id === 'nodes')).toMatchObject({ tone: 'warning', word: '2/2 active' });
+    });
+
+    it('names Apply now as the way out of a hold that waits for it', () => {
+        const m = unconfirmed([[2, 'repair_held', true]]);
+        expect(m.answer).toMatchObject({ title: 'repair held', line: 'Sencho held its repair on beta until you apply this Blueprint once.' });
+        expect(m.verb).toEqual({ kind: 'reapply', label: 'Apply now' });
+        expect(unconfirmed([[1, 'repair_held', false], [2, 'repair_held', true]]).verb).toEqual({ kind: 'reapply', label: 'Re-apply' });
+    });
+
     it('is quiet and green when every node runs the confirmed revision', () => {
         const m = status([[1, 'active'], [2, 'active']]);
         expect(m.answer).toMatchObject({ tone: 'success', title: 'in sync', line: '2 nodes running the current revision.' });

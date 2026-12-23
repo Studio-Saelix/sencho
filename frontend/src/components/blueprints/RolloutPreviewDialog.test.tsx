@@ -23,6 +23,7 @@ vi.mock('@/components/ui/toast-store', () => ({
     toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn(), info: vi.fn(), loading: vi.fn(), dismiss: vi.fn() },
 }));
 
+import { toast } from '@/components/ui/toast-store';
 import { previewBlueprint, applyBlueprint } from '@/lib/blueprintsApi';
 import { approveGitOpsPlacement } from '@/lib/gitopsAuthorityApi';
 import { RolloutPreviewDialog } from './RolloutPreviewDialog';
@@ -186,6 +187,29 @@ describe('RolloutPreviewDialog', () => {
         expect(screen.queryByTestId('gitops-source')).toBeNull();
         expect(screen.queryByTestId('gitops-artifact')).toBeNull();
         expect(screen.getByText('deadbeef')).toBeInTheDocument();
+    });
+
+    it('does not report success for a check that was not done', async () => {
+        const user = userEvent.setup();
+        vi.mocked(previewBlueprint).mockResolvedValue(previewFixture(confirmablePreview()));
+        vi.mocked(applyBlueprint).mockResolvedValue({
+            message: 'Rollout confirmed; some actions or checks were not completed',
+            blueprintId: 1,
+            effectiveApproval: 'approved',
+            outcomes: [{ nodeId: 1, nodeName: 'edge', action: 'check_observe', status: 'skipped', error: 'Not checked: node unreachable' }],
+            outcomeSummary: { total: 1, ok: 0, failed: 0, pending: 0, skipped: 1 },
+        });
+        vi.mocked(toast.success).mockClear();
+
+        render(
+            <RolloutPreviewDialog blueprintId={1} blueprintName="web" open onOpenChange={() => {}} onApplied={() => {}} />,
+        );
+        await user.click(await screen.findByRole('button', { name: 'Confirm Apply' }));
+
+        await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(
+            'Rollout confirmed; some actions or checks were not completed. edge: Not checked: node unreachable',
+        ));
+        expect(toast.success).not.toHaveBeenCalled();
     });
 
     it('confirms with the evidence fingerprint the preview was reviewed against', async () => {

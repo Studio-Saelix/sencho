@@ -42,6 +42,14 @@ describe('the catalog shows a held repair as something to act on', () => {
         expect(chip.textContent, 'a held target is drift the operator has to resolve').toMatch(/1/);
     });
 
+    it('counts a running Blueprint that still needs an Apply, and does not show it green', () => {
+        const { container } = renderCatalog([blueprint({ deploymentCounts: { active: 2 }, deploymentTotal: 2, deploymentsAwaitingApply: 1 })]);
+
+        expect(screen.getByRole('button', { name: /needs attention/i }).textContent).toMatch(/1/);
+        expect(screen.getByText('apply needed')).toBeDefined();
+        expect(container.querySelector('.bg-warning')).not.toBeNull();
+    });
+
     it('reports zero when nothing is drifted or held', () => {
         renderCatalog([blueprint({ deploymentCounts: { active: 1 } })]);
 

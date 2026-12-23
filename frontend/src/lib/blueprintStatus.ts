@@ -10,7 +10,7 @@ import type { BlueprintDeployment, BlueprintDeploymentStatus, EffectiveApproval 
 import type { StatusTone } from './statusTone';
 
 export type BlueprintVerb =
-    | { kind: 'reapply'; label: 'Re-apply' | 'Review rollout' }
+    | { kind: 'reapply'; label: 'Re-apply' | 'Review rollout' | 'Apply now' }
     | { kind: 'review_state'; label: 'Review state'; nodeId: number }
     | { kind: 'evict'; label: 'Evict'; nodeId: number }
     | { kind: 'enable'; label: 'Enable' };
@@ -31,7 +31,7 @@ export interface BlueprintStatusModel {
 export interface BlueprintStatusInput {
     enabled: boolean;
     approval: EffectiveApproval;
-    deployments: readonly Pick<BlueprintDeployment, 'node_id' | 'status' | 'last_error'>[];
+    deployments: readonly Pick<BlueprintDeployment, 'node_id' | 'status' | 'last_error' | 'awaitingApply'>[];
     nodeName: (nodeId: number) => string;
 }
 
@@ -100,6 +100,7 @@ export function buildBlueprintStatus(input: BlueprintStatusInput): BlueprintStat
     const drifted = byStatus('drifted');
     const inFlight = live.filter(d => d.status === 'deploying' || d.status === 'correcting' || d.status === 'withdrawing' || d.status === 'pending');
     const active = byStatus('active');
+    const activeUnconfirmed = active.filter(d => d.awaitingApply);
     const unrecognized = live.filter(d => !KNOWN_STATUS.has(d.status));
 
     let answer: BlueprintStatusModel['answer'];
@@ -107,7 +108,7 @@ export function buildBlueprintStatus(input: BlueprintStatusInput): BlueprintStat
     // Applying a disabled Blueprint is refused, so the way out is to turn it on; the
     // reconciler then retries by itself. Per-node verbs pick the first affected node,
     // and are simply not offered when the session may not act on it.
-    const reapplyVerb = (label: 'Re-apply' | 'Review rollout'): BlueprintVerb =>
+    const reapplyVerb = (label: 'Re-apply' | 'Review rollout' | 'Apply now'): BlueprintVerb =>
         input.enabled ? { kind: 'reapply', label } : { kind: 'enable', label: 'Enable' };
 
     if (failed.length > 0) {
@@ -135,11 +136,15 @@ export function buildBlueprintStatus(input: BlueprintStatusInput): BlueprintStat
         };
         verb = { kind: 'review_state', label: 'Review state', nodeId: review[0].node_id };
     } else if (held.length > 0) {
+        // Applying is what ends this hold, so the line and the verb both say so.
+        const unconfirmed = held.every(d => d.awaitingApply);
         answer = {
             tone: 'warning', title: 'repair held', status: 'repair_held',
-            line: `Sencho held its repair on ${namesOf(held)} because it could not prove what is running there.`,
+            line: unconfirmed
+                ? `Sencho held its repair on ${namesOf(held)} until you apply this Blueprint once.`
+                : `Sencho held its repair on ${namesOf(held)} because it could not prove what is running there.`,
         };
-        verb = reapplyVerb('Re-apply');
+        verb = reapplyVerb(unconfirmed ? 'Apply now' : 'Re-apply');
     } else if (drifted.length > 0) {
         answer = {
             tone: 'warning', title: 'drifted', status: 'drifted',
@@ -173,6 +178,12 @@ export function buildBlueprintStatus(input: BlueprintStatusInput): BlueprintStat
             ? { tone: 'neutral', title: 'not deployed', status: 'not_deployed', line: 'Review the rollout to put this Blueprint on its nodes.' }
             : { tone: 'warning', title: 'needs confirmation', status: 'approval_pending', line: 'Saved changes are not confirmed yet.' };
         verb = reapplyVerb('Review rollout');
+    } else if (activeUnconfirmed.length > 0) {
+        answer = {
+            tone: 'warning', title: 'apply needed', status: 'apply_needed',
+            line: `Sencho cannot fully check ${namesOf(activeUnconfirmed)} until you apply this Blueprint once.`,
+        };
+        verb = reapplyVerb('Apply now');
     } else if (active.length > 0) {
         answer = {
             tone: 'success', title: 'in sync', status: 'in_sync',
@@ -184,7 +195,8 @@ export function buildBlueprintStatus(input: BlueprintStatusInput): BlueprintStat
 
     const stages: BlueprintStatusStage[] = [{ id: 'approval', label: 'approval', ...APPROVAL_STAGE[approval] }];
     if (live.length > 0) {
-        const nodesTone = active.length === live.length ? 'success' : answer.tone;
+        const unconfirmedTone = activeUnconfirmed.length > 0 ? 'warning' : 'success';
+        const nodesTone = active.length === live.length ? unconfirmedTone : answer.tone;
         stages.push({ id: 'nodes', label: 'nodes', tone: nodesTone, word: `${active.length}/${live.length} active` });
     }
     if (!input.enabled) stages.push({ id: 'reconciler', label: 'reconciler', tone: 'neutral', word: 'off' });

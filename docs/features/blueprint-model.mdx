@@ -185,7 +185,7 @@ A compose file names images by tag, and a tag is a promise rather than an identi
 
 ## The detail sheet
 
-Click any tile in the catalog to open the blueprint detail sheet on the right. The sheet header shows the name, the meta line (`<selector> · <drift mode> · rev <n>`), and the action bar. For an Inline Blueprint, one status block answers whether the Blueprint is in sync and, when it is not, names the nodes and offers the verb that resolves it (**Re-apply**, **Review rollout**, **Review state**, **Evict**, or **Enable**). A quiet row under it shows approval and how many nodes are active.
+Click any tile in the catalog to open the blueprint detail sheet on the right. The sheet header shows the name, the meta line (`<selector> · <drift mode> · rev <n>`), and the action bar. For an Inline Blueprint, one status block answers whether the Blueprint is in sync and, when it is not, names the nodes and offers the verb that resolves it (**Re-apply**, **Apply now**, **Review rollout**, **Review state**, **Evict**, or **Enable**). A quiet row under it shows approval and how many nodes are active.
 
 After the status come the Inline or Git-managed badge with its conversion actions, the pin note when the Blueprint is pinned, the description, the deployment table, and a collapsible compose source. The action bar offers **Apply now**, **Edit**, **Disable** (or **Enable**), and **Delete**. **Convert to Git** sits beside the Inline badge. **Open in GitOps portfolio** under the status block opens the Blueprint's application in the [portfolio](/features/gitops-portfolio), and the placement policy and rollout authorization policy controls sit beside it in the next-authority-step row.
 
@@ -204,7 +204,7 @@ Possible status values:
 | **Pending** | The reconciler has acquired the deployment lock and is about to start. |
 | **Awaiting confirmation** | A stateful blueprint reached a new node. The reconciler refuses to deploy until you click **Confirm deploy** in the action column. |
 | **Deploying** | The compose action is in flight on this node. |
-| **Active** | The deployment is placed and its containers are running for this blueprint revision. Exact image identity is a separate GitOps / Drift proof; a row can read Active while Drift shows runtime artifact disagreement. |
+| **Active** | The deployment is placed and its containers are running for this blueprint revision. Exact image identity is a separate GitOps / Drift proof; a row can read Active while Drift shows runtime artifact disagreement. A row that says its image is not checked has no confirmed deployment on record; see [Apply needed](#apply-needed). |
 | **Drifted** | The reconciler detected a difference between the live state and the desired one (marker, revision, container health, or frozen image digest). Under **Enforce** the next tick tries to repair it, and tries again for as long as the row stays in this state. Drift that is held or blocked instead does not come back here, because **Repair held** and **Name conflict** are waiting on you, not on the reconciler. |
 | **Correcting** | An Enforce-mode auto-fix is in flight. An attempt that reports back without finishing leaves the row on **Drifted** with the reason in the notes column, for the next tick to try again. A row that stays here means the attempt never reported back at all, which a restart during a repair can cause, and it will not pick itself up. |
 | **Repair held** | Drift was found and auto-fix was declined, with the reason on the row. Nothing was changed. |
@@ -217,6 +217,12 @@ Possible status values:
 <Frame caption="A deployment row in Awaiting confirmation. The Confirm deploy action sits at the right; the notes column explains why the reconciler is waiting on the operator.">
   <img src="/images/blueprint-model/detail-state-review.png" alt="Blueprint detail sheet with a deployment row in Awaiting confirmation state" />
 </Frame>
+
+### Apply needed
+
+Sencho compares and repairs a deployment against the revision and images that a confirmed deployment recorded on that node. A deployment without that record, such as one [deployed before 0.98.0](/operations/upgrade#blueprints-from-earlier-releases-need-one-apply), is still checked for its files and containers in every drift mode, but its image cannot be compared and nothing is repaired automatically. The status block and the catalog tile say **apply needed** while it runs normally. If it drifts, Observe and Suggest show **Drifted**, and Enforce shows **Repair held**.
+
+Click **Apply now** and confirm. The preview lists these nodes as `redeploy_unconfirmed`: the approved revision is deployed again, and full drift checks and repair start from there. A moving image tag may pull a newer image at that point.
 
 ## Lifecycle: status transitions
 
@@ -247,7 +253,7 @@ If the YAML is malformed or larger than 96 KiB, Sencho rejects the save before c
 
 The reconciler runs every minute for Inline Blueprints whose live placement approval still matches the resolved targets. To authorize or re-authorize a placement yourself, click **Apply now** on the detail sheet (or **Re-apply** on a failed row or in the status block). Sencho opens a rollout preview that lists place and remove outcomes, requirements, and health notes. **Confirm Apply** stores that placement approval and runs the confirmed executor actions.
 
-If some nodes fail (for example a remote host is unreachable) or an unmanaged same-name stack blocks placement, Confirm still records approval, but the response and toast report those per-node outcomes instead of a clean success.
+If some nodes fail (for example a remote host is unreachable) or an unmanaged same-name stack blocks placement, Confirm still records approval, but the response and toast report those per-node outcomes instead of a clean success. The same goes for a drift check that could not be completed, for example because the node did not answer: it is reported as not completed, with the reason.
 
 #### What clears your approval
 

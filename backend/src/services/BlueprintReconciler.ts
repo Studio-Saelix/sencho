@@ -17,6 +17,7 @@ import {
     intentFingerprint,
     outcomeForConfirmableAction,
     parseApprovedBlastJson,
+    unattendedActions,
 } from './blueprintApproval';
 import {
     applyClearReversedEvict,
@@ -117,6 +118,7 @@ export function summarizeConfirmedOutcomes(outcomes: ConfirmedActionOutcome[]): 
 export function messageForConfirmedOutcomes(summary: ConfirmedOutcomeSummary): string {
     if (summary.failed > 0) return 'Rollout confirmed with node failures';
     if (summary.pending > 0) return 'Rollout confirmed; some actions are still in progress';
+    if (summary.skipped > 0) return 'Rollout confirmed; some actions or checks were not completed';
     return 'Rollout confirmed';
 }
 
@@ -127,6 +129,9 @@ export function messageForSnapshotFinishedWithStaleApproval(summary: ConfirmedOu
     }
     if (summary.pending > 0) {
         return 'Confirmed snapshot finished with actions still in progress; approval is no longer current';
+    }
+    if (summary.skipped > 0) {
+        return 'Confirmed snapshot finished with actions or checks not completed; approval is no longer current';
     }
     return 'Confirmed snapshot finished; approval is no longer current';
 }
@@ -376,6 +381,7 @@ export class BlueprintReconciler {
         }
         const preview = await buildBlueprintPreview(blueprint.id);
         if (!preview) return;
+        const planned = unattendedActions(blueprint.drift_mode, preview.executorActions);
 
         const parsed = parseApprovedBlastJson(blueprint.approved_blast_json);
         const legacyApprovalEffective = blueprint.approval_status === 'approved'
@@ -392,11 +398,11 @@ export class BlueprintReconciler {
         // action), the operator's own approval still drives the checks,
         // repairs, and retries it authorized rather than suspending the tick.
         let authorized: ConfirmableActionRef[];
-        const policyAuthorized = this.policyPlacementAuthorizedActions(blueprint, preview.executorActions);
+        const policyAuthorized = this.policyPlacementAuthorizedActions(blueprint, planned);
         if (policyAuthorized) {
             authorized = policyAuthorized;
         } else if (legacyApprovalEffective) {
-            const gitopsGate = this.authorizeAgainstGitOpsPlacement(blueprint, parsed.entries, preview.executorActions);
+            const gitopsGate = this.authorizeAgainstGitOpsPlacement(blueprint, parsed.entries, planned);
             if (!gitopsGate.ok) {
                 // Clear so the tick does not keep retrying a refused live placement.
                 diagnosticLog('reconcile skipped: GitOps placement gate refused; clearing stale approval', {
@@ -623,7 +629,8 @@ export class BlueprintReconciler {
                 applyClearStaleGuard(blueprint.id, node.id);
                 return { ...base, status: 'ok' };
             case 'create':
-            case 'update': {
+            case 'update':
+            case 'redeploy_unconfirmed': {
                 const result = await svc.deployToNode(blueprint, node);
                 return mapDeployOutcome(base, result);
             }
@@ -650,7 +657,10 @@ export class BlueprintReconciler {
                     if (driftResult.repairBlock && blueprint.drift_mode === 'enforce') {
                         this.recordRepairHold(blueprint, node, driftResult.repairBlock);
                     }
-                    return { ...base, status: 'ok' };
+                    if (driftResult.clearsDrift) this.clearSettledDriftState(blueprint.id, node.id);
+                    // Not `ok`: an Apply that asked for this check must not hear
+                    // that it was done.
+                    return { ...base, status: 'skipped', error: `Not checked: ${driftResult.reason}` };
                 }
                 // One write per tick, and which one depends on whether a repair
                 // would have been attempted. Writing the drift and then the hold

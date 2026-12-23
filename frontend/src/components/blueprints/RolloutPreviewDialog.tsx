@@ -161,13 +161,17 @@ export function RolloutPreviewDialog({
                 gitopsFingerprint: preview.gitopsFingerprint,
                 actions: preview.confirmableActions,
             });
-            const { failed = 0, pending = 0 } = result.outcomeSummary ?? {};
+            const { failed = 0, pending = 0, skipped = 0 } = result.outcomeSummary ?? {};
             if (failed > 0) {
                 toast.warning(result.message || 'Rollout confirmed with node failures');
             } else if (result.effectiveApproval !== 'approved') {
                 toast.warning(result.message || 'Confirmed snapshot finished; approval is no longer current');
             } else if (pending > 0) {
                 toast.info(result.message || 'Rollout confirmed; some actions are still in progress');
+            } else if (skipped > 0) {
+                const reason = result.outcomes?.find(o => o.status === 'skipped' && o.error);
+                const message = result.message || 'Rollout confirmed; some actions or checks were not completed';
+                toast.warning(reason ? `${message}. ${reason.nodeName}: ${reason.error}` : message);
             } else {
                 toast.success(result.message || 'Rollout confirmed');
             }

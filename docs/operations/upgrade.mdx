@@ -24,7 +24,7 @@ docker stop sencho && docker rm sencho
   Sencho is also mirrored on GitHub Container Registry at `ghcr.io/studio-saelix/sencho:latest` with the same tags and digests as Docker Hub. Pull from whichever registry your environment prefers.
 </Tip>
 
-Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes and asks every user to sign in once, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
+Sencho applies any necessary database migrations automatically on startup. Database upgrades need no manual steps. Version 0.100.0 delivers hub operator key retirements to proxy nodes, asks every user to sign in once, and needs one Apply for each Blueprint deployed before 0.98.0, version 0.99.0 changes how API callers retire hub operator keys and encrypts additional secrets at rest in the database, version 0.98.7 adds an explicit, default-off node-administration grant for API tokens, version 0.98.6 changes how machine credentials and remote administration are enforced, and version 0.98.5 changes how roles and node credentials are enforced. Each has operator steps or defaults worth knowing; see [Upgrading to 0.100.0](#upgrading-to-01000), [Upgrading to 0.99.0](#upgrading-to-0990), [Upgrading to 0.98.7](#upgrading-to-0987), [Upgrading to 0.98.6](#upgrading-to-0986) and [Upgrading to 0.98.5](#upgrading-to-0985).
 
 <Note>
   Remote nodes can be updated directly from the Fleet View without dropping to a shell. See [Remote Updates](/features/remote-updates) for details. Admiral **Hardened Build** installs use a different, entitlement-gated update path instead of the manual steps above; see [Updating the local (gateway) node](/features/remote-updates#updating-the-local-gateway-node) for that flow.
@@ -43,6 +43,19 @@ The hub stores its delivery records in two new tables. They are additive, and a 
 Signing out now ends the session on the server. Each sign-in is recorded on the instance that issued it, and the session cookie names that record. Session cookies issued by earlier releases name no record, so they are refused after the upgrade and every user signs in once, including browsers left open on a wall screen. Node tokens, API tokens and Pilot credentials are not session cookies and keep working with no step.
 
 Sessions belong to the instance that issued them, so a control instance and its nodes can be upgraded in either order. Signing in to the control instance and working on a node through it is unaffected by the node's version.
+
+### Blueprints from earlier releases need one Apply
+
+This applies when you upgrade from a release before 0.98.0, and also when you already did and have not applied the Blueprint since. Those releases left no record of which image was approved on each node, so Sencho cannot prove what a repair would overwrite. Until you apply the Blueprint once:
+
+- **What runs keeps running.** The upgrade redeploys nothing and changes nothing on the nodes.
+- **Drift is found and reported.** Every pass checks the deployed files and the containers. A removed or stopped container shows as **Drifted**, and Suggest sends its alert.
+- **Enforce does not repair.** It shows **Repair held** and sends one alert that names **Apply now**.
+- **The Blueprint does not read in sync.** A deployment that passes those checks shows **apply needed**, because its image was not compared.
+
+For each such Blueprint, open **Fleet → Blueprints**, select it, click **Apply now**, review the preview, and click **Confirm Apply**. This redeploys the approved revision on those nodes, and enforcement resumes from there. If the compose file uses a tag that moves, such as `latest`, this Apply may pull a newer image than the one running now, so choose a suitable time or pin the tag first.
+
+Only the control instance needs this release. Local, proxy and Pilot nodes behave the same way.
 
 ### Rolling back
 

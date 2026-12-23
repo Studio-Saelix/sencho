@@ -70,6 +70,7 @@ import {
     type ObservedArtifactIdentity,
     type ServiceArtifactEvidence,
 } from './gitops/json';
+import { KEPT_DEPLOYMENT_UNCOMPARED, keptDeploymentNodeIds, keptDeploymentRepairBlock } from './gitops/keptDeployments';
 import { GitOpsStore } from './gitops/store';
 import {
     describeRuntimeRepairHold,
@@ -152,7 +153,13 @@ export type RepairBlock = {
 export type DriftCheckResult =
     | { kind: 'matched' }
     | { kind: 'drifted'; reason: string; cause: DriftCause; repairBlock?: RepairBlock }
-    | { kind: 'unverified'; reason: string; repairBlock?: RepairBlock };
+    | {
+        kind: 'unverified';
+        reason: string;
+        repairBlock?: RepairBlock;
+        /** The files and containers did pass, so a drift recorded from either is over. */
+        clearsDrift?: boolean;
+    };
 
 function isDeveloperModeEnabled(): boolean {
     try {
@@ -975,6 +982,10 @@ export class BlueprintService {
      * merely fails to prove the repair authority is not one, because nothing
      * would have attempted a repair anyway.
      *
+     * A deployment an upgrade kept has no target row. Its files and containers
+     * are checked like any other, but nothing acknowledged what it runs, so a
+     * drift there always carries a block and a pass is never `matched`.
+     *
      * Drift is detected even when the repair is blocked. A legacy marker or a
      * superseded rollout says Sencho may not overwrite what is running; it does
      * not say the workload is fine.
@@ -1001,8 +1012,9 @@ export class BlueprintService {
         // a transport failure is exactly the case where a hold must survive.
         let bindingBlock: RepairBlock | undefined;
         let markerBlock: RepairBlock | undefined;
+        let kept = false;
         const drifted = (reason: string, cause: DriftCause): DriftCheckResult => {
-            const block = bindingBlock ?? markerBlock;
+            const block = kept ? keptDeploymentRepairBlock(cause) : bindingBlock ?? markerBlock;
             return { kind: 'drifted', reason, cause, ...(block ? { repairBlock: block } : {}) };
         };
         const unverified = (reason: string): DriftCheckResult => ({
@@ -1018,15 +1030,21 @@ export class BlueprintService {
             }
 
             const target = store.getTarget(app.id, node.id);
-            // A Blueprint with no target row has no runtime to speak about, so
-            // this check cannot classify anything. That is missing evidence, not
-            // a decision to decline a repair.
-            if (!target) return { kind: 'unverified', reason: 'no GitOps target for this node' };
+            if (!target) {
+                const deployment = DatabaseService.getInstance().getDeployment(blueprint.id, node.id);
+                kept = !!deployment && keptDeploymentNodeIds(blueprint, [deployment]).has(node.id);
+                // With neither a target nor a deployment to check there is no
+                // runtime to speak about. That is missing evidence, not a
+                // decision to decline a repair.
+                if (!kept) return { kind: 'unverified', reason: 'no GitOps target for this node' };
+            }
 
             // Resolved first so the rest of the check can carry the block, not
-            // stop on it.
+            // stop on it. A kept deployment is not announced as held while it is
+            // healthy: nothing was going to repair it, so its block is raised
+            // only by a drift.
             const binding = resolveRuntimeRepairBinding(store, app, target);
-            if (binding.kind === 'hold') {
+            if (binding.kind === 'hold' && !kept) {
                 bindingBlock = { reason: binding.reason, detail: describeRuntimeRepairHold(binding.reason) };
             }
 
@@ -1079,6 +1097,7 @@ export class BlueprintService {
             if (containerState.kind === 'not_running') {
                 return drifted(containerState.detail, 'container');
             }
+            if (kept) return { kind: 'unverified', reason: KEPT_DEPLOYMENT_UNCOMPARED, clearsDrift: true };
 
             const observed = await this.observeRuntimeIdentity(blueprint.name, node);
             if (!observed) {
