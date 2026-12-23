@@ -855,7 +855,7 @@ export class ComposeService {
   }
 
   /**
-   * Refuse an `up` that would replace another stack's running container. The
+   * Refuse an `up` that would replace another stack's container. The
    * project is the one Compose resolves from the authored invocation, and the
    * containers it belongs to are identified by the project plus working-dir and
    * config-file labels, never by the authored name alone. An identity Sencho
@@ -976,7 +976,7 @@ export class ComposeService {
         throw new ComposeProjectClaimError(
           `Sencho cannot run this operation on "${stackName}" because ${claim.reason}${ids}. `
           + `Nothing was started or replaced; check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}", `
-          + 'and if they are this stack\'s own, remove them on the host with `docker rm -f <container id>` (named volumes are kept), '
+          + 'and if they are this stack\'s own, remove them on the host with `docker rm -f <container id>` (named volumes are kept; data inside the containers and in anonymous volumes is lost), '
           + 'because Stop and Take down cannot reach a project name that comes from an encrypted value, then try again. '
           + 'The name is not shown for that reason.',
         );
@@ -4549,7 +4549,7 @@ export class ComposeService {
       const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
         stackName,
         project,
-        { requireVolumeAttribution: options?.removeVolumes === true, countOwnDecryptFolders: true },
+        { requireVolumeAttribution: options?.removeVolumes === true, forDelete: true },
       );
       if (!claim.safe) {
         const nextStep = claim.remedy ?? 'fix the cause';

@@ -1485,7 +1485,7 @@ describe('ComposeService - same-named Compose project', () => {
 
       expect(error).toMatchObject({ code: 'project_claim_conflict' });
       expect(error?.message).toContain('no record of creating (11111111-2222-4333-8444-555555555555) (container ids: a1b2c3d4e5f6, f6e5d4c3b2a1)');
-      expect(error?.message).toContain('remove them on the host with `docker rm -f <container id>`');
+      expect(error?.message).toContain('remove them on the host with `docker rm -f <container id>` (named volumes are kept; data inside the containers and in anonymous volumes is lost)');
       expect(error?.message).not.toContain('sealed-name');
     } finally {
       render.mockRestore();
@@ -1642,17 +1642,17 @@ describe('ComposeService - same-named Compose project', () => {
       expect((error as Error).message).not.toContain('stop the other stack');
     });
 
-    it('tells an up refused for a removed folder to stop or remove the container', async () => {
+    it('tells an up refused for a removed folder to check its owner and take it down once', async () => {
       mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
       mockUpProjectClaim.mockResolvedValue({
         safe: false,
-        reason: 'the Compose project has a running container from a folder that no longer exists (old-shop)',
-        remedy: 'stop or remove that container',
+        reason: 'the Compose project has a stopped container (shop-web-1) from a folder that no longer exists (old-shop)',
+        remedy: 'check that it does not belong to another project. If it is this stack\'s own, take it down once',
       });
 
       await expect(ComposeService.getInstance(1).updateStack('my-stack', undefined, true)).rejects.toMatchObject({
         code: 'project_claim_conflict',
-        message: 'Sencho cannot run this operation on "my-stack" because the Compose project has a running container from a folder that no longer exists (old-shop). Nothing was started or replaced; stop or remove that container, then try again.',
+        message: 'Sencho cannot run this operation on "my-stack" because the Compose project has a stopped container (shop-web-1) from a folder that no longer exists (old-shop). Nothing was started or replaced; check that it does not belong to another project. If it is this stack\'s own, take it down once, then try again.',
       });
     });
 
@@ -4136,7 +4136,7 @@ describe('ComposeService - downStack', () => {
     expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
       'my-stack',
       'my-stack',
-      { requireVolumeAttribution: true, countOwnDecryptFolders: true },
+      { requireVolumeAttribution: true, forDelete: true },
     );
   });
 
@@ -4150,7 +4150,7 @@ describe('ComposeService - downStack', () => {
     expect(mockTeardownProjectClaim).toHaveBeenCalledWith(
       'my-stack',
       'my-stack',
-      { requireVolumeAttribution: false, countOwnDecryptFolders: true },
+      { requireVolumeAttribution: false, forDelete: true },
     );
   });
 

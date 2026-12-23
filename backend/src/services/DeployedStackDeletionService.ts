@@ -431,7 +431,7 @@ export class DeployedStackDeletionService {
                 ? `the stack folder "${unreadableStack}" cannot be read; fix or remove it and retry`
                 : 'another unreadable stack may claim its Compose project';
             case 'roster-unreadable': return 'the stack roster could not be read';
-            case 'container-outside-stack': return detail ?? 'a running container of its Compose project was started from a folder that no longer exists';
+            case 'container-outside-stack': return detail ?? 'a container of its Compose project was started from a folder that is not this stack\'s';
             case 'volume-before-stack': return 'a volume of its Compose project was created before this stack folder and may belong to another stack';
             case 'volume-list-unreadable': return 'the volumes on this node could not be listed';
             case 'daemon-refused': return 'the daemon refused a volume removal';
