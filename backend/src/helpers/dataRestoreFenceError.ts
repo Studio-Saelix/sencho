@@ -17,8 +17,8 @@ export const DATA_RESTORE_FENCE_CODE = 'data_restore';
  * `files_recheck` is the file routes' `recheck`: a directory fenced while a file
  * operation was being admitted, or between the items of one that was running.
  * `stack` is a Compose command that would start a stack's containers,
- * `stack_recheck` the same command when a restore began while it was being
- * checked, and `stack_unread` one whose mounts could not be read.
+ * `stack_recheck` the same command when a restore began, or its files changed,
+ * while it was being checked, and `stack_unread` one whose mounts could not be read.
  */
 export type FenceSubject = 'container' | 'browse' | 'recheck' | 'files_recheck' | 'unproven' | 'stack' | 'stack_recheck' | 'stack_unread';
 
@@ -45,8 +45,8 @@ export class DataRestoreFenceError extends Error {
         ? 'A data restore started overwriting a directory while this file operation was being checked or was running. '
           + 'Try again: it is checked against that restore first.'
         : subject === 'stack_recheck'
-        ? 'A data restore started while Sencho was checking what this stack mounts. '
-          + 'Try again: the stack is checked against that restore first.'
+        ? 'A data restore started, or the files of this stack changed, while Sencho was checking what the stack mounts. '
+          + 'Try again: the stack is checked again first.'
         : subject === 'stack_unread'
         ? `A data restore is overwriting the ${noun} "${volumeName}", and Sencho cannot tell what this stack mounts `
           + '(its Compose files did not render, or Docker did not answer). '

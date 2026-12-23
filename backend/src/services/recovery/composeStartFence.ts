@@ -95,6 +95,22 @@ async function fileState(paths: readonly string[]): Promise<string> {
   return states.join('\n');
 }
 
+/**
+ * Whether any of the files may bring in others by `include` or `extends`. Those
+ * are not among the files `fileState` follows. A comment that says either word
+ * counts too, and so does a file that cannot be read.
+ */
+async function mayReadOtherFiles(paths: readonly string[]): Promise<boolean> {
+  const found = await Promise.all(paths.map(async (file) => {
+    try {
+      return /include|extends/.test(await fsPromises.readFile(file, 'utf8'));
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  }));
+  return found.includes(true);
+}
+
 /** Whether an action names services. Compose then starts them whatever profile they are in. */
 function namesServices(args: readonly string[]): boolean {
   for (let i = composeActionIndex(args) + 1; i < args.length; i += 1) {
@@ -278,6 +294,13 @@ async function matchStart(command: StartCommand, held: HeldData): Promise<StartM
   return answer(null);
 }
 
+/** The refusal that asks for another try, for the first thing held. */
+function recheckRefusal(held: HeldData): DataRestoreFenceError {
+  return held.directories.length > 0
+    ? new DataRestoreFenceError(held.directories[0].hostPath, 'stack_recheck', 'directory')
+    : new DataRestoreFenceError(held.volumes[0], 'stack_recheck');
+}
+
 /** The refusal for data that became held after a command was compared, or null. */
 function heldSince({ mounts, clearOf }: StartMatch): DataRestoreFenceError | null {
   const held = heldNow();
@@ -318,6 +341,8 @@ export async function prepareComposeStart(input: ComposeProcessInput, inputPaths
   const nothingHeld = held.volumes.length === 0 && held.directories.length === 0;
   const match = nothingHeld ? NOT_READ : await matchStart(command, held);
   if (match.refusal) throw match.refusal;
+  // Edited meanwhile: what was compared may not be what Compose will read.
+  if (!nothingHeld && await fileState(inputPaths ?? []) !== command.inputState) throw recheckRefusal(held);
   return {
     admit: () => {
       const late = heldSince(match);
@@ -339,12 +364,15 @@ export async function prepareComposeStart(input: ComposeProcessInput, inputPaths
 /**
  * Whether a running command may reach what a restore has just taken. Its model
  * is rendered now, so it only answers for the command while the files are the
- * ones it was started with.
+ * ones it was started with. A command that may read files other than those it
+ * was started with counts as reaching it.
  */
 async function mayReach(command: StartCommand, held: HeldData): Promise<boolean> {
   if (command.inputPaths === null) return true;
   const { refusal } = await matchStart(command, held);
-  return refusal !== null || await fileState(command.inputPaths) !== command.inputState;
+  return refusal !== null
+    || await mayReadOtherFiles(command.inputPaths)
+    || await fileState(command.inputPaths) !== command.inputState;
 }
 
 /**

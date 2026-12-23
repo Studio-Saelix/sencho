@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import path from 'path';
 import os from 'os';
-import { promises as fsPromises } from 'fs';
+import { promises as fsPromises, writeFileSync } from 'fs';
 
 interface FakeChild extends EventEmitter {
   stdout: EventEmitter;
@@ -26,6 +26,8 @@ const state = {
   spawned: [] as FakeChild[],
   /** What `docker compose config` prints, or null for a render that fails. */
   model: { services: {} } as Record<string, unknown> | null,
+  /** Runs while a render is in progress. */
+  onRender: null as (() => void) | null,
   volumes: [] as Array<{ Name: string; Driver?: string; Options?: Record<string, string> | null }> | null,
   containers: [] as Array<{ Id: string; Labels: Record<string, string>; Mounts: Array<Record<string, unknown>> }>,
   inspect: {} as Record<string, Array<Record<string, unknown>>>,
@@ -47,6 +49,7 @@ vi.mock('child_process', async () => {
       if (isRender(args)) {
         const model = state.model;
         setImmediate(() => {
+          state.onRender?.();
           if (model !== null) child.stdout.emit('data', Buffer.from(JSON.stringify(model)));
           child.emit('close', model === null ? 1 : 0);
         });
@@ -149,6 +152,7 @@ beforeEach(async () => {
   await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: nginx\n');
   state.spawned.length = 0;
   state.model = { services: {} };
+  state.onRender = null;
   state.volumes = [];
   state.containers = [];
   state.inspect = {};
@@ -317,6 +321,15 @@ describe('a deploy and a restore that begin together', () => {
     expect(() => admission.admit()).toThrow(/Try again/);
   });
 
+  it('refuses a deploy whose files change while they are compared', async () => {
+    holdDirectory();
+    state.model = modelWith([]);
+    state.onRender = () => writeFileSync(path.join(stackDir, 'compose.yaml'), 'services: {}\n# edited\n');
+    expect(await refusalOf()).toMatch(/Try again/);
+    state.onRender = null;
+    expect(await refusalOf()).toBeNull();
+  });
+
   it('makes the restore wait for a deploy that was already running on the directory', async () => {
     state.model = modelWith([bind(held)]);
     const lease = await admitUp();
@@ -366,4 +379,17 @@ describe('a deploy and a restore that begin together', () => {
     expect(await waitForWorkBeforeFence(target())).toBe('deploy');
     lease.release();
   });
+
+  it.each(['include:\n  - other.yaml\n', 'services:\n  web:\n    extends:\n      file: other.yaml\n      service: web\n'])(
+    'waits for a running deploy that reads files its own Compose file names: %j',
+    async (content) => {
+      setStartDrainTimeoutForTests(50);
+      await fsPromises.writeFile(path.join(stackDir, 'compose.yaml'), content);
+      state.model = modelWith([]);
+      const lease = await admitUp();
+      holdDirectory();
+      expect(await waitForWorkBeforeFence(target())).toBe('deploy');
+      lease.release();
+    },
+  );
 });
