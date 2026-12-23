@@ -40,7 +40,8 @@ class MockWS {
   readyState = 1; // OPEN
   send = vi.fn();
   close = vi.fn();
-  constructor() { MockWS.instances.push(this); }
+  url: string;
+  constructor(url: string) { this.url = url; MockWS.instances.push(this); }
   static reset() { MockWS.instances = []; }
 }
 
@@ -989,5 +990,68 @@ describe('useNotifications', () => {
     );
     expect(result.current.unreportedNodeIds).toBeNull();
     await waitFor(() => expect([...(result.current.unreportedNodeIds ?? [])]).toEqual([1]));
+  });
+
+  describe('when a remote node is the default', () => {
+    const own: Node = { ...localNode, is_default: false };
+    const remoteDefault = makeRemoteNode('online', { is_default: true });
+    const options = (nodes: Node[]) => ({ nodes, onStateInvalidate: vi.fn(), onImageUpdatesChange: vi.fn(), onGitOpsChange: vi.fn() });
+    const ownSockets = () => MockWS.instances.filter((ws) => !ws.url.endsWith('nodeId=2'));
+
+    it('asks this instance for its own feed by id, over HTTP and the live socket', async () => {
+      (apiFetch as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: true, json: async () => [makeNotif({ id: 5, message: 'own' })] });
+      (fetchForNode as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: true, json: async () => [makeNotif({ id: 5, message: 'remote' })] });
+
+      const stable = options([own, remoteDefault]);
+      const { result } = renderHook(() => useNotifications(stable));
+
+      await waitFor(() => expect(nodeMessageKeys(result.current.notifications)).toEqual(['1:own', '2:remote']));
+      expect(apiFetch).toHaveBeenCalledWith('/notifications', { nodeId: 1 });
+      expect(ownSockets().map((ws) => ws.url)).toEqual([expect.stringMatching(/\/ws\/notifications\?nodeId=1$/)]);
+    });
+
+    it('marks, deletes and clears its own rows on this instance', async () => {
+      (apiFetch as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: true, json: async () => [makeNotif({ id: 5 })] });
+      const stable = options([own, remoteDefault]);
+      const { result } = renderHook(() => useNotifications(stable));
+      await waitFor(() => expect(result.current.notifications).toHaveLength(1));
+      const row = result.current.notifications[0];
+
+      await act(async () => { await result.current.markRead(row); });
+      await act(async () => { await result.current.markAllRead(); });
+      await act(async () => { await result.current.deleteNotification(row); });
+      await waitFor(() => expect(result.current.notifications).toHaveLength(0));
+      await act(async () => {
+        ownSockets()[0].onmessage?.({ data: JSON.stringify({ type: 'notification', payload: makeNotif({ id: 6 }) }) });
+      });
+      await act(async () => { await result.current.clearAllNotifications(); });
+
+      expect(apiFetch).toHaveBeenCalledWith('/notifications/5/read', { method: 'POST', nodeId: 1 });
+      expect(apiFetch).toHaveBeenCalledWith('/notifications/5', { method: 'DELETE', nodeId: 1 });
+      expect(apiFetch).toHaveBeenCalledWith('/notifications', { method: 'DELETE', nodeId: 1 });
+      for (const [, target] of (apiFetch as ReturnType<typeof vi.fn>).mock.calls) {
+        expect(target).toMatchObject({ nodeId: 1 });
+      }
+    });
+
+    it('moves the live socket to this instance once the default is known, and stays connected', () => {
+      const { result, rerender } = renderHook((props) => useNotifications(props), { initialProps: options([]) });
+      const first = MockWS.instances[0];
+      expect(first.url).toMatch(/\/ws\/notifications$/);
+
+      rerender(options([own, remoteDefault]));
+      expect(first.close).toHaveBeenCalled();
+      const second = ownSockets()[1];
+      expect(second.url).toMatch(/nodeId=1$/);
+      act(() => { second.onopen?.(); });
+      act(() => { first.onclose?.({ code: 1000 }); });
+      expect(result.current.tickerConnected).toBe(true);
+    });
+
+    it('keeps one unnamed socket when the local node is the default', () => {
+      const { rerender } = renderHook((props) => useNotifications(props), { initialProps: options([]) });
+      rerender(options([localNode, makeRemoteNode('online')]));
+      expect(ownSockets().map((ws) => ws.url)).toEqual([expect.stringMatching(/\/ws\/notifications$/)]);
+    });
   });
 });

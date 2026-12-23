@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { apiFetch, fetchForNode } from '@/lib/api';
+import { apiFetch, fetchForNode, type ApiFetchOptions } from '@/lib/api';
 import { beginSpan, endSpan, markMilestone } from '@/lib/hydrationTiming';
 import { announceNotificationsConnection } from '@/lib/notificationsConnection';
 import { toast } from '@/components/ui/toast-store';
@@ -18,6 +18,16 @@ interface UseNotificationsOptions {
    * several transitions in a row.
    */
   onGitOpsChange: () => void;
+}
+
+/**
+ * The id this instance's own feed must be asked for by name, or null when a
+ * request that names no node already reaches it. Such a request goes to the
+ * default node, so with a remote default it would answer with that node's feed.
+ */
+function namedOwnNodeId(nodes: Node[]): number | null {
+  if (!nodes.some(n => n.is_default && n.type === 'remote')) return null;
+  return nodes.find(n => n.type === 'local')?.id ?? null;
 }
 
 /** Local stack-updated and preview-reconcile clears both refresh the update map. */
@@ -41,6 +51,11 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
   // without needing them in the zero-dep effect dependency arrays.
   const nodesRef = useRef<Node[]>([]);
   nodesRef.current = nodes;
+  const ownNodeId = namedOwnNodeId(nodes);
+  const ownNodeTarget = (): Pick<ApiFetchOptions, 'localOnly' | 'nodeId'> => {
+    const nodeId = namedOwnNodeId(nodesRef.current);
+    return nodeId === null ? { localOnly: true } : { nodeId };
+  };
   const remoteNotifWsRef = useRef<Map<number, () => void>>(new Map());
   const onStateInvalidateRef = useRef(onStateInvalidate);
   onStateInvalidateRef.current = onStateInvalidate;
@@ -66,7 +81,7 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
 
       // Launch every request concurrently, but settle the local one first so the
       // notifications_ready milestone is not held back by the slowest remote.
-      const localPromise = apiFetch('/notifications', { localOnly: true } as Parameters<typeof apiFetch>[1]);
+      const localPromise = apiFetch('/notifications', ownNodeTarget());
       const remotePromises = remoteNodes.map(n => fetchForNode('/notifications', n.id));
 
       // Only successful legs replace their node slice. A failed/non-OK/decode-failed
@@ -181,7 +196,8 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
   const reconcileNotificationsInvalidateRef = useRef(reconcileNotificationsInvalidate);
   reconcileNotificationsInvalidateRef.current = reconcileNotificationsInvalidate;
 
-  // Local notification WebSocket with exponential-backoff reconnect.
+  // Local notification WebSocket with exponential-backoff reconnect. Reopened
+  // only when the id it has to name changes, which a local default never does.
   useEffect(() => {
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsBase = `${wsProtocol}//${window.location.host}`;
@@ -193,7 +209,7 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
 
     const connect = () => {
       if (!isMounted) return;
-      ws = new WebSocket(`${wsBase}/ws/notifications`);
+      ws = new WebSocket(`${wsBase}/ws/notifications${ownNodeId === null ? '' : `?nodeId=${ownNodeId}`}`);
 
       ws.onopen = () => {
         if (!isMounted) { ws?.close(); return; }
@@ -235,9 +251,9 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
       };
 
       ws.onclose = (event) => {
-        setTickerConnected(false);
-        // An unmounted hook has nothing that will reconnect, so its close is not an outage.
+        // A socket closed by this effect's cleanup was replaced or the hook unmounted, so its close is not an outage.
         if (!isMounted) return;
+        setTickerConnected(false);
         announceNotificationsConnection(false);
         const delay = Math.min(1000 * Math.pow(2, retryCount), MAX_RETRY_DELAY_MS);
         retryCount++;
@@ -255,7 +271,7 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ownNodeId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Re-fetch all notifications when the nodes list changes.
   useEffect(() => {
@@ -372,7 +388,7 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
 
       const results = await Promise.allSettled(unreadNodeIds.map(nodeId =>
         nodeId === localNode?.id
-          ? apiFetch('/notifications/read', { method: 'POST', localOnly: true })
+          ? apiFetch('/notifications/read', { method: 'POST', ...ownNodeTarget() })
           : fetchForNode('/notifications/read', nodeId, { method: 'POST' }),
       ));
 
@@ -416,7 +432,7 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
       const localNode = nodesRef.current.find(n => n.type === 'local');
       const path = `/notifications/${notif.id}/read`;
       const res = notif.nodeId === localNode?.id
-        ? await apiFetch(path, { method: 'POST', localOnly: true })
+        ? await apiFetch(path, { method: 'POST', ...ownNodeTarget() })
         : await fetchForNode(path, notif.nodeId, { method: 'POST' });
       if (!res.ok) {
         toast.error('Could not mark the notification as read');
@@ -437,7 +453,7 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
     try {
       const localNode = nodesRef.current.find(n => n.type === 'local');
       if (notif.nodeId === localNode?.id) {
-        await apiFetch(`/notifications/${notif.id}`, { method: 'DELETE', localOnly: true } as Parameters<typeof apiFetch>[1]);
+        await apiFetch(`/notifications/${notif.id}`, { method: 'DELETE', ...ownNodeTarget() });
       } else if (notif.nodeId != null) {
         await fetchForNode(`/notifications/${notif.id}`, notif.nodeId, { method: 'DELETE' });
       }
@@ -454,7 +470,7 @@ export function useNotifications({ nodes, onStateInvalidate, onImageUpdatesChang
       const uniqueNodeIds = [...new Set(notifications.filter(n => n.nodeId != null).map(n => n.nodeId as number))];
       await Promise.allSettled(uniqueNodeIds.map(nodeId =>
         nodeId === localNode?.id
-          ? apiFetch('/notifications', { method: 'DELETE', localOnly: true } as Parameters<typeof apiFetch>[1])
+          ? apiFetch('/notifications', { method: 'DELETE', ...ownNodeTarget() })
           : fetchForNode('/notifications', nodeId, { method: 'DELETE' }),
       ));
       setNotifications([]);

@@ -267,10 +267,10 @@ export class NotificationService {
         // Callers that gate cooldowns on history use `persisted` (true only after the row write).
         let wroteHistory = false;
         try {
-            // Internal writes use the middleware default so they share a row key
-            // with user-initiated requests; otherwise the UI and monitors split
-            // between different node_id buckets.
-            const localNodeId = NodeRegistry.getInstance().getDefaultNodeId();
+            // Internal writes use this instance's own node id, the key its bell
+            // and channel settings are read with. The default node can be a
+            // remote, whose id those requests never read here: they are proxied.
+            const localNodeId = NodeRegistry.getInstance().getOwnRecordsNodeId();
             // Use the full resolution chain (node.compose_dir, env, default)
             // so messages mentioning a per-node compose override get collapsed.
             const sanitized = sanitizeNotificationMessage(message, {
@@ -318,7 +318,7 @@ export class NotificationService {
                 ? this.dbService.getStackLabelIds(localNodeId, stackName!)
                 : [];
             const matchCtx = {
-                localNodeId,
+                ownNodeIds: NodeRegistry.getInstance().getOwnRuleNodeIds(),
                 stackName,
                 category,
                 level,
@@ -391,7 +391,7 @@ export class NotificationService {
                 return { persisted: wroteHistory };
             }
 
-            // 4. Fall back to this instance's agents (keyed by this instance's default node id).
+            // 4. Fall back to this instance's agents (keyed by this instance's own node id).
             const agents = this.dbService.getEnabledAgents(localNodeId);
             if (agents.length === 0) {
                 if (isDebugEnabled()) console.log('[Notify:diag] No routes or agents matched; skipping external dispatch');

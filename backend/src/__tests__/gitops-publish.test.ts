@@ -554,6 +554,41 @@ describe('gitops transition announcements', () => {
     expect(replayRows.n).toBe(1);
   });
 
+  it('files an event that names no node under this instance, not under a remote default node', () => {
+    const service = DatabaseService.getInstance();
+    const localId = service.getLocalNodeId()!;
+    const remoteId = service.addNode({
+      name: 'publish-remote-default', type: 'remote', compose_dir: '/srv/remote', is_default: true,
+      api_url: 'https://remote.example.com:1852', api_token: 'tok',
+    });
+    try {
+      const { application } = seedBlueprintApplication('bp-notify-remote-default');
+      const historyId = insertHistory(db(), {
+        application,
+        nodeId: null,
+        dedupeTarget: 'app',
+        operationId: `op-bp-remote-default-${application.id}`,
+        stage: 'rollout_paused',
+        outcome: 'committed',
+        trigger: 'manual',
+        actor: 'operator-1',
+        before: {},
+        after: { pauseReason: 'window' },
+        at: 4242,
+      });
+      if (!historyId) throw new Error('expected event history insert');
+      resetGitOpsPublicationsForTests();
+      repairGitOpsOutbox();
+
+      expect(service.getDefaultNode()?.id).toBe(remoteId);
+      expect(db().prepare('SELECT node_id FROM notification_history WHERE dedupe_key = ?')
+        .get(gitOpsEventNotificationDedupeKey(historyId))).toEqual({ node_id: localId });
+    } finally {
+      service.updateNode(localId, { is_default: true });
+      service.deleteNode(remoteId);
+    }
+  });
+
   it('names the Blueprint when a Git-managed application has no stack name', () => {
     const { application, blueprintName } = seedBlueprintApplication('bp-notify-label');
     const historyId = insertHistory(db(), {

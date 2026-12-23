@@ -7726,6 +7726,13 @@ stmt.run('gitops_schema_version', '1');
         return row?.id ?? null;
     }
 
+    /** The default node's id, local or remote. Reads the id only and decrypts no row. */
+    public getDefaultNodeId(): number | null {
+        const row = this.db.prepare('SELECT id FROM nodes WHERE is_default = 1 LIMIT 1')
+            .get() as { id: number } | undefined;
+        return row?.id ?? null;
+    }
+
     /** Whether a node row still exists, without decrypting its credentials. */
     public nodeExists(id: number): boolean {
         return this.db.prepare('SELECT 1 FROM nodes WHERE id = ?').get(id) !== undefined;

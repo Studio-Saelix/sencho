@@ -130,7 +130,7 @@ export function reconcilePilotComposeDir(): boolean {
 function clearSelfContainerNotificationRouting(): void {
   const identity = SelfIdentityService.getInstance().getIdentity();
   const changed = DatabaseService.getInstance().clearSelfContainerNotificationRouting(
-    NodeRegistry.getInstance().getDefaultNodeId(),
+    NodeRegistry.getInstance().getOwnRecordsNodeId(),
     {
       containerName: identity.containerName,
       composeProjectName: identity.composeProjectName,

@@ -184,6 +184,7 @@ vi.mock('../services/NodeRegistry', () => ({
     getInstance: () => ({
       getComposeDir: () => '/tmp/compose',
       getDefaultNodeId: () => 1,
+      getOwnRecordsNodeId: () => 1,
     }),
   },
 }));

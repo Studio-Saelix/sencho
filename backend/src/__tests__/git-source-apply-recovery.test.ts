@@ -112,6 +112,7 @@ vi.mock('../services/NodeRegistry', () => ({
   NodeRegistry: {
     getInstance: () => ({
       getDefaultNodeId: () => 1,
+      getOwnRecordsNodeId: () => 1,
     }),
   },
 }));
