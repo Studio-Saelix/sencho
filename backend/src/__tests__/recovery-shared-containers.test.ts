@@ -412,6 +412,23 @@ describe('a fence that goes up while another restore releases', () => {
     expect(fake.calls.filter((call) => call === 'start:c1')).toHaveLength(1);
   });
 
+  it('also gives back a container that is handed to it while it releases another', async () => {
+    const fake = daemon({ c1: ['volume-a', 'volume-b'], c3: ['volume-b'] });
+    const a = await heldRestore(fake, 'volume-a', ['c1'], 'swapping');
+    // This one has no record of c1, and learns of it only when the other restore lets go.
+    const b = await heldRestore(fake, 'volume-b', ['c3'], 'swapping');
+    const hold = gate();
+    const entered = gate();
+    delayContainerCall(fake, 'start', 'c3', hold.promise, entered.open);
+    const first = fence.releaseRestoreFence(b, fake.docker, { restart: true });
+    await entered.promise;
+    await fence.releaseRestoreFence(a, fake.docker, { restart: true });
+    expect(seen(fake, 'c1')).toEqual(STOPPED);
+    hold.open();
+    await first;
+    expect([seen(fake, 'c1'), seen(fake, 'c3')]).toEqual([RUNNING, RUNNING]);
+  });
+
   it('keeps a claim that arrives while its own release reads what the container mounts', async () => {
     const fake = daemon({ c1: ['volume-a', 'volume-b'], c2: ['volume-c'] });
     const settled = await heldRestore(fake, 'volume-a', ['c1'], 'rolled_back');
