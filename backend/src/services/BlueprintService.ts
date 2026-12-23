@@ -1697,6 +1697,7 @@ export class BlueprintService {
                 // rollback to offer.
                 let recoveryId: string | null = null;
                 let handedOff = false;
+                let tookUpUnstarted = false;
                 let handOffRecovery: (() => void) | undefined;
                 if (options.captureRecovery === true && !createdStack) {
                     const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
@@ -1712,6 +1713,7 @@ export class BlueprintService {
                         handOffRecovery = () => {
                             recoveryId = unstarted.id;
                             handedOff = true;
+                            tookUpUnstarted = true;
                             if (!recoverySvc.resumeUnstarted(unstarted.id)) {
                                 throw new Error('Failed to mark the recovery generation reconciling for this Blueprint apply');
                             }
@@ -1831,6 +1833,9 @@ export class BlueprintService {
                                         .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
                                 },
                             );
+                            // The compose file this apply found is not the
+                            // one a taken-up point has just put back.
+                            if (recovered && tookUpUnstarted) previousComposeContent = null;
                             if (!recovered) {
                                 console.warn(
                                     '[BlueprintService] Recovery compensation did not complete for "%s"',

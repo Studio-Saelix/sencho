@@ -425,7 +425,8 @@ export class StackUpdateRecoveryService {
    * The current point, when an apply took it, replaced the files and ended
    * before Compose started. The stack still runs what the point describes, so
    * an apply that would record the same application generation keeps it: a new
-   * capture would hold files that never ran, and would supersede it.
+   * capture would hold files that never ran, and would supersede it. Refuses
+   * while a restore of the stack is still open, as a capture does.
    */
   public async getUnstartedCurrent(
     nodeId: number,
@@ -435,7 +436,9 @@ export class StackUpdateRecoveryService {
     const current = this.getCurrent(nodeId, stackName);
     if (!current?.content_path || current.phase !== 'handoff_committed') return null;
     if ((current.gitops_generation_id ?? null) !== gitopsGenerationId) return null;
-    return await RollbackGenerationStore.hasFilesReplaced(nodeId, stackName, current.content_path) ? current : null;
+    if (!await RollbackGenerationStore.hasFilesReplaced(nodeId, stackName, current.content_path)) return null;
+    await this.assertNoBlockingRestoreIntent(nodeId, stackName);
+    return current;
   }
 
   /** Take up a point `getUnstartedCurrent` returned, for the apply that now starts Compose. */

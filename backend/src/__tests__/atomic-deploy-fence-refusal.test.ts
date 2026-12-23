@@ -648,6 +648,8 @@ describe('a Blueprint apply that took a recovery point and stops before Compose 
     const run = await crashBeforeUp();
     const point = takenId();
     await restart();
+    // The restore puts the real files back; only its containers are left out.
+    run.compensate.mockImplementation((id) => m.StackUpdateRecoveryService.getInstance().revertToGenerationContent(id));
     vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockResolvedValue(undefined);
     vi.spyOn(run.svc as unknown as { execute: (c: string, a: string[]) => Promise<void> }, 'execute')
       .mockImplementation(async (_c, args) => { if (args.includes('up')) throw new Error('up failed'); });
@@ -655,7 +657,21 @@ describe('a Blueprint apply that took a recovery point and stops before Compose 
     expect(run.compensate).toHaveBeenCalledWith(point, expect.any(Function));
     expect(takenPoints()).toHaveLength(1);
     expect(rowOf(point)).toMatchObject({ status: 'active', phase: 'reconciling' });
+    expect(await read('compose.yaml')).toBe(LIVE);
     await expectPreviousFilesOffered(point);
+  });
+
+  it('refuses the next apply before it writes a file while a restore of the kept point is still open', async () => {
+    const run = await crashBeforeUp();
+    const point = takenId();
+    await restart();
+    await crashDuringPutBack(point);
+    await fsPromises.writeFile(livePath(), 'services: {}\n');
+    vi.spyOn(run.inner, 'assertUpProjectClaimSafe').mockResolvedValue(undefined);
+    expect(await refusal(run.apply())).toMatchObject({ code: 'RESTORE_INTENT_BLOCKING' });
+    expect(composeMutations()).toEqual([]);
+    expect(await read('compose.yaml')).toBe('services: {}\n');
+    expect(db().getCurrentStackUpdateRecovery(nodeId, STACK)?.id).toBe(point);
   });
 
   it('keeps the point through a next apply that is refused, and leaves the files that apply found', async () => {
