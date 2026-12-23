@@ -11,7 +11,7 @@ import multer from 'multer';
 import { FileSystemService, isComposeBasename } from '../services/FileSystemService';
 import { StackFileRootsService, STACK_SOURCE_ROOT_ID, stackSourceFileRoot, type StackFileRoot } from '../services/StackFileRootsService';
 import { FileRootGateway } from '../services/FileRootGateway';
-import { ComposeService, ComposeProjectClaimError, getComposeRollbackInfo } from '../services/ComposeService';
+import { ComposeService, ComposeProjectClaimError, PROJECT_CLAIM_CONFLICT_CODE, getComposeRollbackInfo } from '../services/ComposeService';
 import { StackUpdateOrchestrator, shortImageId, type OrchestratorResult } from '../services/StackUpdateOrchestrator';
 import {
   resolveUpdatePolicy,
@@ -2769,6 +2769,16 @@ stacksRouter.post('/:stackName/pull-images', async (req: Request, res: Response)
   }
 });
 
+const MAX_CONFIRM_CONTAINERS = 500;
+
+/** The container ids a take down confirms: [] when none are sent, null when the value is not usable. */
+function parseConfirmContainers(body: unknown): string[] | null {
+  const value = (body as { confirmContainers?: unknown } | undefined)?.confirmContainers;
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_CONFIRM_CONTAINERS) return null;
+  return value.every((id): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id)) ? value : null;
+}
+
 stacksRouter.post('/:stackName/down', async (req: Request, res: Response) => {
   const stackName = req.params.stackName as string;
   if (!requirePermission(req, res, 'stack:deploy', 'stack', stackName)) return;
@@ -2781,12 +2791,17 @@ stacksRouter.post('/:stackName/down', async (req: Request, res: Response) => {
   let ok = false;
   const removeVolumes = req.query.removeVolumes === 'true';
   try {
+    const confirmContainers = parseConfirmContainers(req.body);
+    if (confirmContainers === null) {
+      res.status(400).json({ error: 'confirmContainers must be a list of full container ids', code: 'invalid_confirm_containers' });
+      return;
+    }
     if (removeVolumes && !getActiveCapabilities().includes(STACK_DOWN_REMOVE_VOLUMES_CAPABILITY)) {
       res.status(400).json({ error: 'Volume removal is not supported on this node' });
       return;
     }
     if (isDebugEnabled()) console.debug(`[Stacks:debug] Down starting`, { stackName: sanitizeForLog(stackName), nodeId: req.nodeId, removeVolumes });
-    await ComposeService.getInstance(req.nodeId).runDown(stackName, { removeVolumes }, getTerminalWs(req.get(DEPLOY_SESSION_HEADER)));
+    await ComposeService.getInstance(req.nodeId).runDown(stackName, { removeVolumes, confirmContainers }, getTerminalWs(req.get(DEPLOY_SESSION_HEADER)));
     invalidateNodeCaches(req.nodeId);
     // runDown ends the gates it invalidated, so a gate on a stack the operator
     // just took down cannot report the removal as a failed update.
@@ -2808,8 +2823,16 @@ stacksRouter.post('/:stackName/down', async (req: Request, res: Response) => {
     // the failure feed.
     if (sendIfComposeInputsRefused(res, error)) return;
     // The project is claimed by another stack, so no container was stopped.
+    // `confirmContainers` lists what the operator can confirm as this stack's.
     if (error instanceof ComposeProjectClaimError) {
-      if (!res.headersSent) res.status(409).json({ error: error.message, code: error.code, failureClass: 'pre_mutation' });
+      if (!res.headersSent) {
+        res.status(409).json({
+          error: error.message,
+          code: error.code,
+          failureClass: 'pre_mutation',
+          ...(error.confirmContainers ? { confirmContainers: error.confirmContainers } : {}),
+        });
+      }
       return;
     }
     notifyActionFailure('down', stackName, error, req.user?.username ?? 'system');
@@ -3092,6 +3115,7 @@ function serviceFailureStatus(code: string): number {
     case 'recovery_not_restorable':
     case 'recovery_claim_failed':
     case DOCKER_ENDPOINT_PROTECTED_CODE:
+    case PROJECT_CLAIM_CONFLICT_CODE:
       return 409;
     case SECRET_VOLUME_PROTECTED_CODE:
       return 423;
@@ -3231,7 +3255,9 @@ async function handleServiceScopedMutation(
         action: 'stack-updated',
         ts: Date.now(),
       });
-    } else if (result.kind === 'service_failed') {
+    } else if (result.kind === 'service_failed' && result.code !== PROJECT_CLAIM_CONFLICT_CODE) {
+      // A project claim refusal replaced nothing, so it stays out of the
+      // failure feed, as it does for a stack update.
       notifyActionFailure(
         options.notifyFailureAction,
         stackName,

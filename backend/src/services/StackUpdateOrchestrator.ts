@@ -3,7 +3,7 @@ import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import DockerController from './DockerController';
-import { ComposeService } from './ComposeService';
+import { ComposeProjectClaimError, ComposeService } from './ComposeService';
 import { FileSystemService } from './FileSystemService';
 import { HealthGateService } from './HealthGateService';
 import { AutoHealService } from './AutoHealService';
@@ -304,6 +304,8 @@ export class StackUpdateOrchestrator {
     if (updateRefusal) {
       return serviceFailed(DOCKER_ENDPOINT_PROTECTED_CODE, updateRefusal.message, { serviceName });
     }
+    const updateClaim = await this.projectClaimRefusal(nodeId, stackName);
+    if (updateClaim) return serviceFailed(updateClaim.code, updateClaim.message, { serviceName });
 
     AutoHealService.getInstance().suppress(nodeId, stackName, serviceName);
     let observing = false;
@@ -388,6 +390,9 @@ export class StackUpdateOrchestrator {
             composeError.message,
             { serviceName, mutationStage: 'policy', recoveryId },
           );
+        }
+        if (composeError instanceof ComposeProjectClaimError) {
+          return serviceFailed(composeError.code, composeError.message, { serviceName, recoveryId });
         }
         if (isDockerEndpointProtectedError(composeError) || isSecretVolumeProtectedError(composeError)) {
           return serviceFailed(
@@ -499,6 +504,8 @@ export class StackUpdateOrchestrator {
     if (restoreRefusal) {
       return serviceFailed(DOCKER_ENDPOINT_PROTECTED_CODE, restoreRefusal.message, { serviceName, recoveryId });
     }
+    const restoreClaim = await this.projectClaimRefusal(nodeId, stackName);
+    if (restoreClaim) return serviceFailed(restoreClaim.code, restoreClaim.message, { serviceName, recoveryId });
 
     AutoHealService.getInstance().suppress(nodeId, stackName, serviceName);
     let observing = false;
@@ -574,6 +581,9 @@ export class StackUpdateOrchestrator {
         }
         // As for a service update: the fence's refusal is not a failed restore.
         if (isDataRestoreFenceError(composeError)) throw composeError;
+        if (composeError instanceof ComposeProjectClaimError) {
+          return serviceFailed(composeError.code, composeError.message, { serviceName, recoveryId });
+        }
         if (isDockerEndpointProtectedError(composeError) || isSecretVolumeProtectedError(composeError)) {
           return serviceFailed(
             composeError.code,
@@ -640,6 +650,20 @@ export class StackUpdateOrchestrator {
       if (!observing) {
         AutoHealService.getInstance().clearSuppress(nodeId, stackName, serviceName);
       }
+    }
+  }
+
+  /**
+   * The project claim, asked before the recovery row, the gate or the retag
+   * exist, so a refusal leaves nothing behind. The recreate asks it again.
+   */
+  private async projectClaimRefusal(nodeId: number, stackName: string): Promise<ComposeProjectClaimError | null> {
+    try {
+      await ComposeService.getInstance(nodeId).assertUpProjectClaimSafe(stackName);
+      return null;
+    } catch (error) {
+      if (error instanceof ComposeProjectClaimError) return error;
+      throw error;
     }
   }
 

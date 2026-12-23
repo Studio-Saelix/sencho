@@ -162,6 +162,8 @@ beforeEach(async () => {
   await fsPromises.writeFile(path.join(fenced, 'compose.override.yml'), 'services: {}\n');
   await fsPromises.symlink(path.join('data', 'compose.override.yml'), path.join(stackDir, 'compose.override.yml'));
   fences = [];
+  // Whose containers the project holds is not what these tests are about.
+  vi.spyOn(m.DockerController.prototype, 'upProjectClaim').mockResolvedValue({ safe: true });
   vi.spyOn(m.SelfIdentityService.getInstance(), 'getBindMounts').mockResolvedValue(null);
   vi.spyOn(m.RestoreFenceStore.getInstance(), 'liveFencedFsTargets').mockImplementation(() => fences);
 
@@ -368,12 +370,12 @@ describe('a deploy whose handoff cannot complete after its up was admitted', () 
     vi.spyOn(recovery, 'markReconciling').mockReturnValue(false);
     const { ComposeProjectClaimError, ComposeRollbackError } = await import('../services/ComposeService');
     compensate.mockRejectedValueOnce(new ComposeProjectClaimError(
-      'Sencho cannot run this operation on "x" because the Compose project has a container running from another folder (/srv/other).',
+      'Sencho cannot run this operation on "x" because the Compose project has a running container (web-1) from another folder (/srv/other).',
     ));
     const error = await refusal(svc.deployStack(STACK, undefined, true));
     expect(error).toBeInstanceOf(ComposeRollbackError);
     expect(error).toMatchObject({ rollbackAttempted: true, rolledBack: false });
     expect(String((error as { originalError?: unknown }).originalError)).toContain('Failed to mark recovery generation as reconciling');
-    expect(String((error as Error).message)).toContain('running from another folder');
+    expect(String((error as Error).message)).toContain('from another folder');
   });
 });

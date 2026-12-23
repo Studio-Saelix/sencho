@@ -93,7 +93,7 @@ describe('ComposeService - take down with another folder\'s one-off', () => {
 
     await expect(
       ComposeService.getInstance(1).assertStackActionProjectClaimSafe('shop', 'take down'),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual([]);
   });
 
   it('names the running one-off whose project the take down would stop', async () => {

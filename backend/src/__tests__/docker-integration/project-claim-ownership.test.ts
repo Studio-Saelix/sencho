@@ -71,9 +71,28 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
   const readData = (project: string) => docker('run', '--rm', '--network', 'none', '-v', `${project}_data:/data`, IMAGE, 'cat', '/data/f');
   const volumeExists = (project: string) => docker('volume', 'ls', '-q', '--filter', `name=^${project}_data$`) !== '';
 
-  const call = async (method: 'post' | 'delete', url: string) => {
+  const call = async (method: 'post' | 'delete', url: string, body?: object) => {
     CacheService.getInstance().flush();
-    return request(app)[method](`/api/stacks/${url}`).set('Cookie', cookie);
+    return request(app)[method](`/api/stacks/${url}`).set('Cookie', cookie).send(body);
+  };
+  // What the operator does: Take down lists the containers it needs an answer
+  // about and touches nothing, then removes exactly the confirmed ones.
+  const takeDownConfirming = async (stack: string, expected: string[]) => {
+    const asked = await call('post', `${stack}/down`);
+    expect(asked.status, JSON.stringify(asked.body)).toBe(409);
+    expect(asked.body.code).toBe('project_claim_conflict');
+    const listed = asked.body.confirmContainers.map((c: { id: string }) => c.id);
+    expect(listed.sort()).toEqual([...expected].sort());
+    for (const id of expected) expect(docker('inspect', '-f', '{{.State.Running}}', id)).toBe('false');
+    const down = await call('post', `${stack}/down`, { confirmContainers: listed });
+    expect(down.status, JSON.stringify(down.body)).toBe(200);
+  };
+  // Another project under the same name, from a folder Sencho cannot see.
+  const startElsewhere = (project: string, yaml: string) => {
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'elsewhere-'));
+    fs.writeFileSync(path.join(elsewhere, 'compose.yaml'), yaml);
+    docker('compose', '--project-directory', elsewhere, '-p', project, 'up', '-d');
+    fs.rmSync(elsewhere, { recursive: true });
   };
   const newProject = (prefix: string) => {
     const name = `${prefix}${randomUUID().slice(0, 8)}`;
@@ -125,22 +144,22 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     fs.mkdirSync(stackDir);
     fs.writeFileSync(path.join(stackDir, 'compose.yaml'), compose('mine'));
 
-    // Another project under the same name, from a folder Sencho cannot see.
-    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'elsewhere-'));
-    fs.writeFileSync(path.join(elsewhere, 'compose.yaml'), compose('theirs'));
-    docker('compose', '--project-directory', elsewhere, '-p', stack, 'up', '-d');
-    fs.rmSync(elsewhere, { recursive: true });
+    startElsewhere(stack, compose('theirs'));
     const theirs = only(stack);
     writeData(theirs, 'theirs');
     docker('stop', '-t', '1', theirs);
 
-    await expectRefused(stack, /a stopped container \(.+-web-1\) from a folder that no longer exists .* check that it does not belong to another project.*data inside the container and in anonymous volumes is lost/);
+    await expectRefused(stack, /a stopped container \(.+-web-1\) from a folder that no longer exists .* \(container ids: [0-9a-f]{12}\)\. .*check that it does not belong to another project.*data inside the containers and in anonymous volumes is lost/);
     expect(only(stack)).toBe(theirs);
     expect(readData(stack)).toBe('theirs');
 
+    // A take down nobody confirmed (a schedule runs both of these) leaves it.
+    expect((await call('post', `${stack}/down`)).status).toBe(409);
+    await expect(ComposeService.getInstance(nodeId).runCommand(stack, 'down')).rejects.toThrow(/a stopped container/);
+    expect(only(stack)).toBe(theirs);
+
     // Once its owner is confirmed, a take down lets go of it and keeps the volume.
-    const down = await call('post', `${stack}/down`);
-    expect(down.status, JSON.stringify(down.body)).toBe(200);
+    await takeDownConfirming(stack, [theirs]);
     expect((await call('post', `${stack}/deploy`)).status).toBe(200);
     expect(only(stack)).not.toBe(theirs);
     expect(readData(stack)).toBe('theirs');
@@ -165,11 +184,82 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect((await call('post', `${after}/deploy`)).status).toBe(409);
     expect((await call('delete', after)).status).toBe(409);
 
-    const down = await call('post', `${after}/down`);
-    expect(down.status, JSON.stringify(down.body)).toBe(200);
+    await takeDownConfirming(after, [old]);
     expect((await call('post', `${after}/deploy`)).status).toBe(200);
     expect(only(before)).not.toBe(old);
     expect(readData(before)).toBe('mine');
+  });
+
+  it('clears one-off containers and services the file no longer declares, then deploys', async () => {
+    const before = newProject('claimleft');
+    const after = `${before}-new`;
+    const yaml = `name: ${before}\n${compose('mine')}`;
+    fs.mkdirSync(path.join(composeDir, before));
+    fs.writeFileSync(path.join(composeDir, before, 'compose.yaml'), yaml);
+    expect((await call('post', `${before}/deploy`)).status).toBe(200);
+    const web = only(before);
+    writeData(web, 'mine');
+    docker('compose', '--project-directory', path.join(composeDir, before), 'run', '-d', '--name', `${before}-job`, 'web');
+    const left = ids(before);
+    expect(left).toHaveLength(2);
+
+    // The folder moves and its only service is renamed.
+    fs.renameSync(path.join(composeDir, before), path.join(composeDir, after));
+    fs.writeFileSync(path.join(composeDir, after, 'compose.yaml'), yaml.replace('  web:', '  app:'));
+    expect((await call('post', `${after}/deploy`)).status).toBe(409);
+    expect((await call('post', `${after}/stop`)).status).toBe(200);
+
+    // Confirming one of them is not an answer for the other.
+    const partial = await call('post', `${after}/down`, { confirmContainers: [web] });
+    expect(partial.status, JSON.stringify(partial.body)).toBe(409);
+    expect(ids(before).sort()).toEqual([...left].sort());
+
+    await takeDownConfirming(after, left);
+    expect(ids(before)).toEqual([]);
+    const deployed = await call('post', `${after}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    expect(readData(before)).toBe('mine');
+  });
+
+  it('leaves the same-named container of another project alone on a service update and restore', async () => {
+    const stack = newProject('claimsvc');
+    fs.mkdirSync(path.join(composeDir, stack));
+    const two = compose('mine').replace('volumes:\n  data:', `  side:\n    image: ${IMAGE}\n    command: ["sleep", "600"]\nvolumes:\n  data:`);
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), two);
+    startElsewhere(stack, compose('theirs'));
+    const theirs = only(stack);
+    writeData(theirs, 'theirs');
+
+    const res = await call('post', `${stack}/services/web/update`);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.code).toBe('project_claim_conflict');
+    await expect(ComposeService.getInstance(nodeId).recreateServiceFromLocal(stack, 'web')).rejects.toThrow(/a running container/);
+    expect(only(stack)).toBe(theirs);
+    expect(docker('inspect', '-f', '{{.State.Running}}', theirs)).toBe('true');
+  });
+
+  it('uses the project name Compose resolves when COMPOSE_PROJECT_NAME is empty', async () => {
+    const stack = newProject('claimempty');
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine'));
+    fs.writeFileSync(path.join(composeDir, stack, '.env'), 'COMPOSE_PROJECT_NAME=\n');
+    startElsewhere(stack, compose('theirs'));
+    const theirs = only(stack);
+
+    for (const action of ['deploy', 'update']) {
+      const res = await call('post', `${stack}/${action}`);
+      expect(res.status, `${action}: ${JSON.stringify(res.body)}`).toBe(409);
+      expect(res.body.code).toBe('project_claim_conflict');
+    }
+    expect(only(stack)).toBe(theirs);
+
+    // The way out the message names works for this stack too.
+    docker('stop', '-t', '1', theirs);
+    await takeDownConfirming(stack, [theirs]);
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    // A stack whose name Sencho cannot read stands in the way of other deletes.
+    expect((await call('delete', stack)).status).toBe(200);
   });
 
   it('takes a stack through stop, deploy, take down and delete with its own containers', async () => {
@@ -260,7 +350,7 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     }
 
     // Once its owner is confirmed: take down, then the next apply runs.
-    expect((await call('post', `${stack}/down`)).status).toBe(200);
+    await takeDownConfirming(stack, [kept]);
     await apply('four');
     expect(value()).toBe('four');
     expect(readData(stack)).toBe('data');

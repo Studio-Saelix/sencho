@@ -384,7 +384,7 @@ describe('StackUpdateRecoveryService', () => {
           if (opts.fence) throw new DataRestoreFenceError('/srv/data', 'browse', 'directory');
           if (opts.claim) {
             const { ComposeProjectClaimError } = await import('../services/ComposeService');
-            throw new ComposeProjectClaimError('Sencho cannot run this operation on "my-stack" because the Compose project has a container running from another folder (/srv/other).');
+            throw new ComposeProjectClaimError('Sencho cannot run this operation on "my-stack" because the Compose project has a running container (web-1) from another folder (/srv/other).');
           }
           throw new DockerEndpointProtectedError({ reason: 'provider', service: 'socket-proxy', message: 'carries the Docker connection' });
         },

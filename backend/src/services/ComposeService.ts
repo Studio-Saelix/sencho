@@ -5,7 +5,7 @@ import path from 'path';
 import type Docker from 'dockerode';
 import { parse as parseYaml } from 'yaml';
 import WebSocket from 'ws';
-import DockerController from './DockerController';
+import DockerController, { type TakeDownConfirmation } from './DockerController';
 import { DatabaseService } from './DatabaseService';
 import { FileSystemService } from './FileSystemService';
 import { MeshService } from './MeshService';
@@ -30,7 +30,7 @@ import {
 import { deriveStackExposure } from './preflight/exposure';
 import { assertPolicyAllows, type UpdatePolicyResult } from './updatePolicy';
 import { withStackComposeLock } from '../helpers/stackComposeLock';
-import { normalizeComposeProjectName, readComposeProjectIdentity, type ComposeIdentity } from './composeIdentity';
+import { normalizeComposeProjectName, readComposeProjectIdentity } from './composeIdentity';
 
 import { isDebugEnabled } from '../utils/debug';
 import { getErrorMessage } from '../utils/errors';
@@ -164,12 +164,20 @@ export class ComposeDownFailedError extends Error {
   }
 }
 
+export const PROJECT_CLAIM_CONFLICT_CODE = 'project_claim_conflict' as const;
+
+/** The ids an operator needs to check or remove the containers a refusal is about. */
+function containerIdsNote(ids?: readonly string[]): string {
+  return ids ? ` (container ids: ${ids.join(', ')})` : '';
+}
+
 /** A stack action refused because its Compose project is claimed by another stack. */
 export class ComposeProjectClaimError extends Error {
-  readonly code = 'project_claim_conflict' as const;
+  readonly code = PROJECT_CLAIM_CONFLICT_CODE;
   /** An automatic restore of the previous version ran after this refusal. */
   restoreRan = false;
-  constructor(message: string) {
+  /** `confirmContainers`: a take down runs once the operator confirms these. */
+  constructor(message: string, readonly confirmContainers?: TakeDownConfirmation[]) {
     super(message);
     this.name = 'ComposeProjectClaimError';
   }
@@ -858,19 +866,39 @@ export class ComposeService {
    * Refuse an `up` that would replace another stack's container. The
    * project is the one Compose resolves from the authored invocation, and the
    * containers it belongs to are identified by the project plus working-dir and
-   * config-file labels, never by the authored name alone. An identity Sencho
-   * cannot establish is left to the Docker endpoint guard, which already refused
-   * the operation before this ran.
+   * config-file labels, never by the authored name alone. A name Sencho cannot
+   * work out from the files is read from the render, and an `up` with neither is
+   * refused: Compose would still choose a project.
    */
-  private async assertUpProjectClaimSafe(stackName: string): Promise<void> {
-    let identity: ComposeIdentity;
+  public async assertUpProjectClaimSafe(
+    stackName: string,
+    render: SharedRender = this.sharedRender(stackName),
+  ): Promise<void> {
+    const project = await this.claimedProjectName(stackName, render);
+    if (!project) throw this.unreadableProjectRefusal(stackName);
+    await this.assertProjectClaimForUp(stackName, project);
+  }
+
+  /** The project the stack's live files select, or null when Sencho cannot work it out. */
+  private async authoredProjectName(stackName: string): Promise<string | null> {
     try {
-      identity = await readComposeProjectIdentity(stackName, this.nodeId);
+      const identity = await readComposeProjectIdentity(stackName, this.nodeId);
+      return identity.unknown ? null : identity.project;
     } catch {
-      return;
+      return null;
     }
-    if (identity.unknown || !identity.project) return;
-    await this.assertProjectClaimForUp(stackName, identity.project);
+  }
+
+  /** The project the stack's live files select, or else the one Compose renders. */
+  private async claimedProjectName(stackName: string, render: SharedRender): Promise<string | null> {
+    return await this.authoredProjectName(stackName) ?? this.renderedProjectName(stackName, render);
+  }
+
+  private unreadableProjectRefusal(stackName: string): ComposeProjectClaimError {
+    return new ComposeProjectClaimError(
+      `Sencho cannot run this operation on "${stackName}" because it could not read which Compose project these files select. `
+      + 'Nothing was started or replaced; check that the files render, then try again.',
+    );
   }
 
   /**
@@ -888,13 +916,8 @@ export class ComposeService {
   ): Promise<void> {
     const project = await this.renderedProjectName(stackName, render);
     if (!project) {
-      if (overlayDir !== undefined) {
-        throw new ComposeProjectClaimError(
-          `Sencho cannot run this operation on "${stackName}" because it could not read which Compose project these files select. `
-          + 'Nothing was started or replaced; check that the files render, then try again.',
-        );
-      }
-      await this.assertUpProjectClaimSafe(stackName);
+      if (overlayDir !== undefined) throw this.unreadableProjectRefusal(stackName);
+      await this.assertUpProjectClaimSafe(stackName, render);
       return;
     }
     const hideDetails = overlayDir !== undefined && !(await this.isPublicProjectName(stackName, project));
@@ -922,12 +945,8 @@ export class ComposeService {
   /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
   private async isPublicProjectName(stackName: string, project: string): Promise<boolean> {
     if (project === normalizeComposeProjectName(stackName)) return true;
-    try {
-      const identity = await readComposeProjectIdentity(stackName, this.nodeId);
-      return !!identity.project && normalizeComposeProjectName(identity.project) === project;
-    } catch {
-      return false;
-    }
+    const authored = await this.authoredProjectName(stackName);
+    return !!authored && normalizeComposeProjectName(authored) === project;
   }
 
   /** The normalized project name a render of the invocation pins, or null when it cannot be read. */
@@ -968,13 +987,12 @@ export class ComposeService {
   private async assertProjectClaimForUp(stackName: string, project: string, hideDetails = false): Promise<void> {
     const claim = await DockerController.getInstance(this.nodeId).upProjectClaim(stackName, project);
     if (!claim.safe) {
-      const ids = claim.decryptContainerIds ? ` (container ids: ${claim.decryptContainerIds.join(', ')})` : '';
       // A decrypt folder refusal names no project or folder path, so its cause
       // can be told even when the name has to stay hidden. Only a missing
       // record is cleared by removing containers.
       if (hideDetails && claim.decryptFolder === 'unrecorded') {
         throw new ComposeProjectClaimError(
-          `Sencho cannot run this operation on "${stackName}" because ${claim.reason}${ids}. `
+          `Sencho cannot run this operation on "${stackName}" because ${claim.reason}${containerIdsNote(claim.containerIds)}. `
           + `Nothing was started or replaced; check that they do not belong to a second Sencho installation on this Docker host with a stack named "${stackName}", `
           + 'and if they are this stack\'s own, remove them on the host with `docker rm -f <container id>` (named volumes are kept; data inside the containers and in anonymous volumes is lost), '
           + 'because Stop and Take down cannot reach a project name that comes from an encrypted value, then try again. '
@@ -996,7 +1014,7 @@ export class ComposeService {
         );
       }
       throw new ComposeProjectClaimError(
-        `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}${ids}. `
+        `Sencho cannot run this operation on "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. `
         + `Nothing was started or replaced; ${claim.remedy ?? 'fix that'}, then try again.`,
       );
     }
@@ -1009,23 +1027,21 @@ export class ComposeService {
    * containers wherever they run. The check resolves the project from the same
    * authored invocation Compose uses and applies the teardown claim rule.
    *
-   * A stack whose identity cannot be read is refused rather than guessed: an
+   * A stack whose project neither the files nor the render give is refused: an
    * unknown project cannot be shown to exclude another stack's containers.
    * `requireVolumeAttribution` adds the volume-bearing rule for a take down
    * that removes volumes, so the refusal happens before anything is stopped.
+   * `confirmed` is the operator's answer for a take down (see
+   * `teardownProjectClaim`); the confirmed containers of the project are returned.
    */
   public async assertStackActionProjectClaimSafe(
     stackName: string,
     action: 'take down' | 'restart' | 'stop',
-    options: { requireVolumeAttribution?: boolean } = {},
-  ): Promise<void> {
-    let identity: ComposeIdentity;
-    try {
-      identity = await readComposeProjectIdentity(stackName, this.nodeId);
-    } catch {
-      identity = { project: null, unknown: true };
-    }
-    if (identity.unknown || !identity.project) {
+    options: { requireVolumeAttribution?: boolean; confirmed?: ReadonlySet<string> } = {},
+    render: SharedRender = this.sharedRender(stackName),
+  ): Promise<string[]> {
+    const project = await this.claimedProjectName(stackName, render);
+    if (!project) {
       throw new ComposeProjectClaimError(
         `Sencho cannot ${action} "${stackName}" because its Compose identity could not be read. `
         + 'Nothing was stopped; fix the stack\'s Compose file and .env, then try again.',
@@ -1033,16 +1049,18 @@ export class ComposeService {
     }
     const claim = await DockerController.getInstance(this.nodeId).teardownProjectClaim(
       stackName,
-      identity.project,
+      project,
       options,
     );
     if (!claim.safe) {
       const nextStep = claim.remedy ?? 'fix the cause';
       throw new ComposeProjectClaimError(
-        `Sencho cannot ${action} "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}. `
+        `Sencho cannot ${action} "${stackName}" because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. `
         + `Nothing was stopped; ${nextStep}, then try again.`,
+        claim.confirm,
       );
     }
+    return claim.accepted ?? [];
   }
 
   /**
@@ -2087,6 +2105,8 @@ export class ComposeService {
       await this.assertStackActionProjectClaimSafe(
         stackName,
         action === 'down' ? 'take down' : action,
+        {},
+        render,
       );
     }
     // Before the command, not after: compose stops containers one at a time
@@ -2102,8 +2122,16 @@ export class ComposeService {
     await this.execute('docker', args, stackDir, ws);
   }
 
-  /** Interactive compose down (Take down UI / POST /down). Plain `down` by default. */
-  async runDown(stackName: string, options?: { removeVolumes?: boolean }, ws?: WebSocket): Promise<void> {
+  /**
+   * Interactive compose down (Take down UI / POST /down). Plain `down` by default.
+   * `confirmContainers` names, by full id, the stopped containers the operator
+   * confirmed as this stack's own although nothing ties them to it.
+   */
+  async runDown(
+    stackName: string,
+    options?: { removeVolumes?: boolean; confirmContainers?: readonly string[] },
+    ws?: WebSocket,
+  ): Promise<void> {
     // Hold the compose-file lock from before the guard render until the child
     // exits: a Sencho compose save cannot then change the authored model the
     // guard checked and the command loads.
@@ -2130,10 +2158,15 @@ export class ComposeService {
       // folders declare would stop the other folder's containers, so refuse
       // before anything is stopped. A volume-bearing take down also applies the
       // volume attribution rule here, not after the containers are gone.
-      await this.assertStackActionProjectClaimSafe(stackName, 'take down', {
+      const confirmed = await this.assertStackActionProjectClaimSafe(stackName, 'take down', {
         requireVolumeAttribution: options?.removeVolumes === true,
-      });
+        confirmed: new Set(options?.confirmContainers ?? []),
+      }, render);
       await this.supersedeGatesForContainerOp(stackName, 'the stack was taken down during the observation');
+      // By id and before the down: a plain `down` leaves one-off containers and
+      // services the file no longer declares, and the next deploy would be
+      // refused for them again.
+      if (confirmed.length > 0) await DockerController.getInstance(this.nodeId).removeConfirmedContainers(confirmed);
       await this.execute('docker', composeArgs, stackDir, ws);
     });
   }
@@ -2721,14 +2754,18 @@ export class ComposeService {
     // An `up` matches containers by project label, so a project another folder
     // also claims would have its container replaced by this one. Refuse before
     // any network, image, or container is touched. The live files of an overlay
-    // deploy hold ciphertext, so it also checks what its own up would run.
-    await this.assertUpProjectClaimSafe(stackName);
+    // deploy hold ciphertext, so a name they do not give is not looked for in
+    // their render: the check of what its own up would run decides.
     if (ctx?.overlayDir) {
+      const authored = await this.authoredProjectName(stackName);
+      if (authored) await this.assertProjectClaimForUp(stackName, authored);
       await this.assertOverlayUpProjectClaimSafe(
         stackName,
         ctx.overlayDir,
         Object.keys(ctx.digestPins ?? {}).length > 0,
       );
+    } else {
+      await this.assertUpProjectClaimSafe(stackName, render);
     }
     const stackDir = this.resolveStackDir(stackName, ctx);
     // The overlay is the project this deploy will actually run, so the guard
@@ -3891,7 +3928,7 @@ export class ComposeService {
     // The update's `up --remove-orphans` acts on the whole Compose project, so
     // a same-named project running from another folder would be replaced while
     // this stack's images are pulled. Refuse before the capture and the pulls.
-    await this.assertUpProjectClaimSafe(stackName);
+    await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const debug = isDebugEnabled();
@@ -4272,6 +4309,9 @@ export class ComposeService {
     // The up names one service with --no-deps --force-recreate, so Compose
     // visits only that service and purges its retained hook containers.
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
+    // The up replaces the containers of this service under the project name,
+    // whichever folder started them.
+    await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -4321,6 +4361,9 @@ export class ComposeService {
     // The up names one service with --no-deps --force-recreate, so Compose
     // visits only that service and purges its retained hook containers.
     await this.assertNoHookVolumeCleanup(stackName, { kind: 'up', services: new Set([serviceName]) }, render);
+    // The up replaces the containers of this service under the project name,
+    // whichever folder started them.
+    await this.assertUpProjectClaimSafe(stackName, render);
     await this.assertSafePilotBindMapping(stackName);
     const stackDir = path.join(this.baseDir, stackName);
     const sendOutput = (data: string) => {
@@ -4554,7 +4597,7 @@ export class ComposeService {
       if (!claim.safe) {
         const nextStep = claim.remedy ?? 'fix the cause';
         throw new ComposeProjectClaimError(
-          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}. Nothing was stopped; ${nextStep}, then try again.`,
+          `Sencho cannot take "${stackName}" down because ${claim.reason ?? 'its Compose project is not established'}${containerIdsNote(claim.containerIds)}. Nothing was stopped; ${nextStep}, then try again.`,
         );
       }
       const snapshot = await this.materializeTeardownSnapshot(result.rendered);

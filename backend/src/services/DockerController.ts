@@ -171,6 +171,35 @@ interface ClaimContainer {
   Labels?: Record<string, string>;
 }
 
+/** A stopped container a take down removes only once the operator confirms it by id. */
+export interface TakeDownConfirmation {
+  id: string;
+  /** Null when it can come from a decrypted value. */
+  name: string | null;
+  service: string | null;
+  /** The folder that started it, or the operation id of a decrypt folder. */
+  folder: string;
+  oneOff: boolean;
+}
+
+/** Why a container is not this stack's to act on. */
+interface ForeignContainerRefusal {
+  reason: string;
+  remedy: string;
+  decryptFolder?: 'unrecorded' | 'unverified';
+}
+
+/** A container nothing ties to the stack, with what a refusal says about it. */
+interface ForeignContainer {
+  container: ClaimContainer;
+  refusal: ForeignContainerRefusal;
+  onDisk: boolean;
+  stopped: boolean;
+}
+
+/** How many container ids a refusal repeats; the take down dialog lists them all. */
+const MAX_REFUSAL_CONTAINER_IDS = 20;
+
 /**
  * Node-wide ownership evidence used by every attribution path. An unknown stack
  * makes the claim set incomplete; a destructive caller refuses rather than
@@ -1632,8 +1661,8 @@ class DockerController {
       if (!claimed || normalizeComposeProjectName(claimed) !== project) continue;
       // `teardownProjectClaim` decides about a leftover one-off.
       if (DockerController.isComposeOneOff(container.Labels) && DockerController.isStoppedContainer(container)) continue;
-      const foreign = await this.foreignContainerRefusal(container, stackName, project);
-      if (foreign) return { safe: false, reason: 'container-outside-stack', container: foreign };
+      const foreign = await this.foreignContainer(container, stackName, project);
+      if (foreign) return { safe: false, reason: 'container-outside-stack', container: foreign.refusal };
     }
     const index = await DockerController.buildOwnershipIndex(roster.stacks, baseDir, this.nodeId);
     if (index.ambiguousProjects.has(project)) {
@@ -1707,9 +1736,12 @@ class DockerController {
   /**
    * How a stack lets go of its own containers. Stopping alone is not enough:
    * the next deploy would start the same container again, still recording the
-   * folder it came from.
+   * folder it came from. The take down removes only what is confirmed in it, so
+   * it reaches one-off containers and services the file no longer declares,
+   * which a Compose `down` leaves behind.
    */
-  private static readonly TAKE_DOWN_ONCE = 'stop the stack and take it down once (named volumes are kept; data inside the container and in anonymous volumes is lost)';
+  private static readonly TAKE_DOWN_ONCE = 'stop the stack, then take it down with volumes kept and confirm the containers it lists, '
+    + 'or remove them on the host with `docker rm -f <container id>` (named volumes are kept; data inside the containers and in anonymous volumes is lost)';
 
   /**
    * What to do about a container whose folder is not on disk. The labels of a
@@ -1748,7 +1780,7 @@ class DockerController {
     // included, so only removing it helps there.
     const wayOut = container === 'a container'
       ? 'remove it'
-      : `${DockerController.TAKE_DOWN_ONCE}, or remove the container on the host if Sencho cannot`;
+      : DockerController.TAKE_DOWN_ONCE;
     const operationId = decryptOverlayOperationId(workingDir, this.nodeId, stackName);
     if (claim === 'unrecorded') {
       return {
@@ -1768,21 +1800,16 @@ class DockerController {
   }
 
   /**
-   * Why a container that carries this stack's project is not this stack's to
-   * act on, or null when it is. Its state does not matter: a stopped container
-   * is as much its owner's as a running one, and an `up` or a `down` replaces
-   * or removes both.
-   *
-   * `acceptStopped` is for a take down that keeps volumes. A stack whose folder
-   * moved, or that was deployed before its decrypt folders were recorded, has no
-   * other way in Sencho to let go of its old containers.
+   * The container with the reason it is not this stack's to act on, or null
+   * when it is this stack's. Its state does not matter: a stopped container is
+   * as much its owner's as a running one, and an `up` or a `down` replaces or
+   * removes both.
    */
-  private async foreignContainerRefusal(
+  private async foreignContainer(
     container: ClaimContainer,
     stackName: string,
     project: string,
-    options: { acceptStopped?: boolean } = {},
-  ): Promise<{ reason: string; remedy: string; decryptFolder?: 'unrecorded' | 'unverified' } | null> {
+  ): Promise<ForeignContainer | null> {
     const labels = container.Labels ?? {};
     const folder = await DockerController.foreignWorkingDir(
       labels,
@@ -1790,38 +1817,53 @@ class DockerController {
       { nodeId: this.nodeId, stackName },
     );
     if (folder === null) return null;
-    if (folder.onDisk) {
-      return this.decryptFolderRefusal(labels, stackName, 'a container') ?? {
-        reason: `the Compose project has a container running from another folder (${folder.dir})`,
-        remedy: DockerController.foreignFolderRemedy(project, folder.dir),
-      };
-    }
     const stopped = DockerController.isStoppedContainer(container);
-    if (stopped && options.acceptStopped) return null;
     const state = stopped ? 'stopped' : 'running';
-    return this.decryptFolderRefusal(labels, stackName, `a ${state} container`) ?? {
-      reason: `the Compose project has a ${state} container (${DockerController.containerDisplayName(container)}) from a folder that no longer exists (${path.basename(folder.dir)})`,
-      remedy: DockerController.REMOVED_FOLDER_REMEDY,
-    };
+    const name = DockerController.containerDisplayName(container);
+    const refusal = this.decryptFolderRefusal(labels, stackName, folder.onDisk ? 'a container' : `a ${state} container`)
+      ?? (folder.onDisk
+        ? {
+          reason: `the Compose project has a ${state} container (${name}) from another folder (${folder.dir})`,
+          remedy: DockerController.foreignFolderRemedy(project, folder.dir),
+        }
+        : {
+          reason: `the Compose project has a ${state} container (${name}) from a folder that no longer exists (${path.basename(folder.dir)})`,
+          remedy: DockerController.REMOVED_FOLDER_REMEDY,
+        });
+    return { container, refusal, onDisk: folder.onDisk, stopped };
   }
 
   /**
-   * The short ids of the project's containers started from a decrypt folder of
-   * this stack that has no record. All states: a stopped one is started again
-   * by the next `up` and would then refuse the action after it.
+   * One refusal for all of a project's foreign containers. It leads with the
+   * one that takes the most to clear (a folder still on disk, then a running
+   * container), and lists every id, so what the operator checks is what the
+   * action would reach.
    */
-  private unrecordedContainerIds(
-    containers: ReadonlyArray<{ Id?: string; Labels?: Record<string, string> }>,
-    stackName: string,
-    project: string,
-  ): string[] {
-    return containers.flatMap((container) => {
-      const claimed = container.Labels?.['com.docker.compose.project'];
-      if (!claimed || normalizeComposeProjectName(claimed) !== project) return [];
-      const workingDir = container.Labels?.['com.docker.compose.project.working_dir'] ?? '';
-      const claim = claimStackDecryptOverlayPath(workingDir, this.nodeId, stackName);
-      return claim === 'unrecorded' ? [String(container.Id ?? '').slice(0, 12)] : [];
-    });
+  private static foreignContainersRefusal(
+    foreign: readonly ForeignContainer[],
+  ): ForeignContainerRefusal & { containerIds?: string[] } {
+    const lead = foreign.find((entry) => entry.onDisk) ?? foreign.find((entry) => !entry.stopped) ?? foreign[0];
+    const ids = foreign.map((entry) => String(entry.container.Id ?? '').slice(0, 12)).filter(Boolean);
+    const shown = ids.slice(0, MAX_REFUSAL_CONTAINER_IDS);
+    if (ids.length > shown.length) shown.push(`and ${ids.length - shown.length} more`);
+    return { ...lead.refusal, ...(shown.length > 0 ? { containerIds: shown } : {}) };
+  }
+
+  /** What the take down dialog shows for a container it asks about. */
+  private takeDownConfirmation(container: ClaimContainer, stackName: string): TakeDownConfirmation {
+    const labels = container.Labels ?? {};
+    const workingDir = labels['com.docker.compose.project.working_dir'] ?? '';
+    // A container started from decrypted files can carry a decrypted name.
+    const decrypted = hasDecryptOverlayForm(workingDir);
+    return {
+      id: String(container.Id ?? ''),
+      name: decrypted ? null : DockerController.containerDisplayName(container),
+      service: labels['com.docker.compose.service'] ?? null,
+      folder: decrypted
+        ? decryptOverlayOperationId(workingDir, this.nodeId, stackName) || path.basename(workingDir)
+        : workingDir,
+      oneOff: DockerController.isComposeOneOff(labels),
+    };
   }
 
   /** The remedy that matches the cause of a refused volume cleanup claim, when one applies. */
@@ -2023,15 +2065,27 @@ class DockerController {
    * live files may render another project than the one they run under, so the
    * delete counts that stack's own overlays as it counts the stack folder.
    *
-   * A delete, and any teardown that removes volumes, is refused for a stopped
-   * container it cannot tie to this stack. A plain take down accepts one (see
-   * `foreignContainerRefusal`).
+   * Any action is refused for a container it cannot tie to this stack, running
+   * or stopped. `confirmed` holds the full ids an operator confirmed for a take
+   * down that keeps volumes: a stopped container in it is accepted and returned
+   * in `accepted`. A container that is not in it refuses the whole take down,
+   * and `confirm` lists what is left to answer when nothing else stands in the
+   * way. Nobody confirms for a schedule or a webhook, so they pass none.
    */
   public async teardownProjectClaim(
     stackName: string,
     project: string,
-    options: { requireVolumeAttribution?: boolean; forDelete?: boolean } = {},
-  ): Promise<{ safe: boolean; reason?: string; remedy?: string }> {
+    options: { requireVolumeAttribution?: boolean; forDelete?: boolean; confirmed?: ReadonlySet<string> } = {},
+  ): Promise<{
+    safe: boolean;
+    reason?: string;
+    remedy?: string;
+    containerIds?: string[];
+    /** Set when confirming these containers is all a take down needs. */
+    confirm?: TakeDownConfirmation[];
+    /** Confirmed containers of the project that the take down removes itself. */
+    accepted?: string[];
+  }> {
     const renameRemedy = DockerController.renameProjectRemedy(project);
     let roster: { stacks: string[]; unreadable: string[] };
     try {
@@ -2053,7 +2107,7 @@ class DockerController {
     // the strongest evidence that the project is in use elsewhere. It covers
     // broken or unreadable Compose text, where parsing can miss a form. A path
     // that names no stack (a moved or renamed folder, a symlink, or a folder
-    // Sencho cannot see) is judged by `foreignContainerRefusal` below.
+    // Sencho cannot see) is judged by `foreignContainer` below.
     const absDirToStack = DockerController.buildAbsDirMap(allStackNames, baseDirForProject);
     const allContainers = await this.docker.listContainers({ all: true }) as ClaimContainer[];
     // A container started from this stack folder under a different project
@@ -2098,7 +2152,9 @@ class DockerController {
         };
       }
     }
-    const acceptStopped = !options.forDelete && !options.requireVolumeAttribution;
+    const canConfirm = !options.forDelete && !options.requireVolumeAttribution;
+    const accepted: string[] = [];
+    const unplaced: ForeignContainer[] = [];
     for (const container of allContainers) {
       const labels = container.Labels ?? {};
       const claimed = labels['com.docker.compose.project'];
@@ -2139,8 +2195,27 @@ class DockerController {
           };
         }
       }
-      const foreign = await this.foreignContainerRefusal(container, stackName, project, { acceptStopped });
-      if (foreign) return { safe: false, ...foreign };
+      const foreign = await this.foreignContainer(container, stackName, project);
+      if (!foreign) continue;
+      const id = String(container.Id ?? '');
+      if (canConfirm && foreign.stopped && !foreign.onDisk && options.confirmed?.has(id)) accepted.push(id);
+      else unplaced.push(foreign);
+    }
+    if (unplaced.length > 0) {
+      const confirmable = canConfirm && unplaced.every((entry) => entry.stopped && !entry.onDisk);
+      return {
+        safe: false,
+        ...DockerController.foreignContainersRefusal(unplaced),
+        ...(confirmable
+          ? {
+            // The confirmed ones stay in the list: one answer covers them all.
+            confirm: allContainers
+              .filter((container) => accepted.includes(String(container.Id ?? ''))
+                || unplaced.some((entry) => entry.container === container))
+              .map((container) => this.takeDownConfirmation(container, stackName)),
+          }
+          : {}),
+      };
     }
     // An unreadable entry whose own name is the project may be the original.
     for (const folder of roster.unreadable) {
@@ -2170,7 +2245,7 @@ class DockerController {
         };
       }
     }
-    return { safe: true };
+    return { safe: true, ...(accepted.length > 0 ? { accepted } : {}) };
   }
 
   /**
@@ -2195,8 +2270,8 @@ class DockerController {
     remedy?: string;
     /** Set for a decrypt folder refusal, whose reason and remedy name no project or folder path. */
     decryptFolder?: 'unrecorded' | 'unverified';
-    /** The containers to remove, when the folder has no record. */
-    decryptContainerIds?: string[];
+    /** The project's containers that nothing ties to this stack. */
+    containerIds?: string[];
   }> {
     let stackNames: string[];
     try {
@@ -2227,6 +2302,7 @@ class DockerController {
     } catch {
       return { safe: false, reason: 'the containers on this node could not be listed' };
     }
+    const unplaced: ForeignContainer[] = [];
     for (const container of containers) {
       const labels = container.Labels ?? {};
       const claimed = labels['com.docker.compose.project'];
@@ -2257,17 +2333,10 @@ class DockerController {
         };
       }
       if (!needsRecord && DockerController.containerHasStackDirEvidence(labels, ownDir)) continue;
-      const foreign = await this.foreignContainerRefusal(container, stackName, normalizedProject);
-      if (foreign) {
-        return {
-          safe: false,
-          ...foreign,
-          ...(foreign.decryptFolder === 'unrecorded'
-            ? { decryptContainerIds: this.unrecordedContainerIds(containers, stackName, normalizedProject) }
-            : {}),
-        };
-      }
+      const foreign = await this.foreignContainer(container, stackName, normalizedProject);
+      if (foreign) unplaced.push(foreign);
     }
+    if (unplaced.length > 0) return { safe: false, ...DockerController.foreignContainersRefusal(unplaced) };
     return { safe: true };
   }
 
@@ -5631,6 +5700,23 @@ class DockerController {
     });
 
     return orphans;
+  }
+
+  /**
+   * Remove containers an operator confirmed for a take down. Never forced: a
+   * container that was started again after the confirmation is refused by
+   * Docker, and no volume is removed with it.
+   */
+  public async removeConfirmedContainers(containerIds: readonly string[]): Promise<void> {
+    for (const id of containerIds) {
+      await this.assertNotDockerEndpointContainer(id, 'stop');
+      try {
+        await this.docker.getContainer(id).remove({ force: false, v: false });
+      } catch (error) {
+        if ((error as { statusCode?: number }).statusCode === 404) continue;
+        throw error;
+      }
+    }
   }
 
   public async removeContainers(containerIds: string[]) {
