@@ -232,6 +232,26 @@ describe('checking a deployment kept by an upgrade', () => {
     expect(targetOf(blueprint, node), 'no confirmation is invented').toBeUndefined();
   });
 
+  it.each<[DriftMode, string]>([
+    ['suggest', 'blueprint_drift_detected'],
+    ['enforce', 'blueprint_drift_repair_held'],
+  ])('files its %s alert under this instance when a remote node is the default', async (mode, category) => {
+    const db = DatabaseService.getInstance().getDb();
+    const localId = DatabaseService.getInstance().getLocalNodeId()!;
+    const node = seedNode('proxy');
+    const blueprint = seedKept(node, mode);
+    stubNode(blueprint, GONE);
+    db.prepare('UPDATE nodes SET is_default = (id = ?)').run(node.id);
+    try {
+      await tick(blueprint);
+      await vi.waitFor(() => expect(db.prepare(
+        'SELECT node_id FROM notification_history WHERE stack_name = ? AND category = ?',
+      ).all(blueprint.name, category)).toEqual([{ node_id: localId }]));
+    } finally {
+      db.prepare('UPDATE nodes SET is_default = (id = ?)').run(localId);
+    }
+  });
+
   it('answers unverified, with no hold, when the node cannot be reached', async () => {
     const node = seedNode('proxy');
     const blueprint = seedKept(node, 'enforce');
