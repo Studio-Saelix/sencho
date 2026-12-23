@@ -120,9 +120,20 @@ describe('EditorView log stream', () => {
     expect(FakeSocket.open()).toEqual(['duo']);
   });
 
-  it('restarts the stream once when a stopped stack comes up with several containers', () => {
+  // With no container to follow, the node keeps looking until it finds some.
+  it('keeps the stream when a stopped stack comes up with several containers', () => {
     const { rerender } = render(view(loading));
     rerender(view({ containers: [] }));
+    rerender(view({ containers: running('app', 'proxy') }));
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(FakeSocket.open()).toEqual(['duo']);
+  });
+
+  // Losing a container needs nothing. The one that comes back is new to the node.
+  it('restarts the stream once when a container goes away and comes back', () => {
+    const { rerender } = render(view({ containers: running('app', 'proxy') }));
+    rerender(view({ containers: running('app') }));
+    expect(FakeSocket.all).toHaveLength(1);
     rerender(view({ containers: running('app', 'proxy') }));
     expect(FakeSocket.all).toHaveLength(2);
     expect(FakeSocket.open()).toEqual(['duo']);

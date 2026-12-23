@@ -1161,17 +1161,18 @@ export interface StackLogsSectionProps {
 }
 
 /**
- * A key that changes when the open stack grows to several containers. The node
- * lists the containers once per stream, so the stream has to restart to include
- * the new ones. The first list of a visit never changes the key: the stream that
- * is already open covers it.
+ * A key that changes when the open stack grows from one container to several.
+ * The node does not look for new containers while one is still logging, so the
+ * stream has to reopen to include them. The first list of a visit never changes
+ * the key, and neither does growing from none: the node keeps looking for
+ * containers by itself until it finds some.
  */
 function useLogStreamKey(stackName: string, containerCount: number | null): number {
     const [seen, setSeen] = useState({ stackName, containerCount, key: 0 });
     if (seen.stackName !== stackName) {
         setSeen({ stackName, containerCount, key: seen.key });
     } else if (containerCount !== null && containerCount !== seen.containerCount) {
-        const grew = seen.containerCount !== null && seen.containerCount <= 1 && containerCount > 1;
+        const grew = seen.containerCount === 1 && containerCount > 1;
         setSeen({ stackName, containerCount, key: grew ? seen.key + 1 : seen.key });
     }
     return seen.key;
@@ -1209,7 +1210,7 @@ export function StackLogsSection({ stackName, logsMode, setLogsMode, showService
             </div>
             {logsMode === 'structured' ? (
                 <ErrorBoundary>
-                    <StructuredLogViewer key={streamKey} stackName={stackName} showServiceChips={showServiceChips} expanded={logsExpanded} onToggleExpand={onToggleLogsExpand} />
+                    <StructuredLogViewer streamKey={streamKey} stackName={stackName} showServiceChips={showServiceChips} expanded={logsExpanded} onToggleExpand={onToggleLogsExpand} />
                 </ErrorBoundary>
             ) : (
                 <div className="flex-1 rounded-xl overflow-hidden border border-muted bg-black p-3 shadow-[inset_0_2px_4px_0_oklch(0_0_0/0.4)]">

@@ -31,7 +31,7 @@ class FakeResizeObserver {
 }
 
 function openPane(initialHeight: number) {
-  const { container } = render(<StructuredLogViewer stackName="quad" />);
+  const { container, rerender } = render(<StructuredLogViewer stackName="quad" />);
   const el = container.querySelector<HTMLElement>('.overflow-y-auto')!;
   let height = initialHeight;
   let rowHeight = ROW;
@@ -53,6 +53,11 @@ function openPane(initialHeight: number) {
     log: (count: number) => act(() => {
       FakeSocket.last.onmessage?.({ data: Array.from({ length: count }, (_, i) => `line ${i}`).join('\n') });
     }),
+    /** One line as a node sends it; the same id is the same line. */
+    line: (name: string, id: number, level = 'INFO') => act(() => {
+      FakeSocket.last.onmessage?.({ data: `${name} | 2026-01-01T10:00:${String(id).padStart(2, '0')}.000000000Z ${level} ${name}-${id}` });
+    }),
+    restart: () => { rerender(<StructuredLogViewer stackName="quad" streamKey={1} />); },
     scrollEvent: () => { fireEvent.scroll(el); },
     scrollBy: (delta: number) => { el.scrollTop += delta; fireEvent.scroll(el); },
     /** Change the pane height without telling the viewer yet. */
@@ -150,6 +155,27 @@ describe('StructuredLogViewer auto-follow', () => {
     expect(isFollowing()).toBe(true);
   });
 
+  it.each([
+    ['ArrowUp', {}], ['PageUp', {}], ['Home', {}], [' ', { shiftKey: true }],
+  ])('pauses on the "%s" key even when auto-scroll cancels the movement', (key, modifiers) => {
+    const pane = openPane(200);
+    pane.log(100);
+    act(() => { pane.el.focus(); });
+    expect(pane.el).toHaveFocus();
+    fireEvent.keyDown(pane.el, { key, ...modifiers });
+    const reading = pane.el.scrollTop;
+    pane.log(10);
+    expect(isFollowing()).toBe(false);
+    expect(pane.el.scrollTop).toBe(reading);
+  });
+
+  it.each(['ArrowDown', 'PageDown', 'End', ' ', 'Tab', 'a'])('keeps following on the "%s" key', (key) => {
+    const pane = openPane(200);
+    pane.log(100);
+    fireEvent.keyDown(pane.el, { key });
+    expect(isFollowing()).toBe(true);
+  });
+
   it('stays paused while the user scrolls down through older lines', () => {
     const pane = openPane(200);
     pane.log(100);
@@ -171,6 +197,38 @@ describe('StructuredLogViewer auto-follow', () => {
     pane.scrollBy(300);
     expect(isFollowing()).toBe(true);
     pane.log(30);
+    expect(pane.gap()).toBe(0);
+  });
+
+  it('keeps the lines, level filter and paused position when the stream reopens', () => {
+    const pane = openPane(60);
+    for (let id = 1; id <= 20; id++) pane.line('app', id, id % 2 ? 'WARN' : 'INFO');
+    fireEvent.click(screen.getByRole('button', { name: 'warn' }));
+    pane.scrollBy(-80);
+    const reading = pane.el.scrollTop;
+    const first = FakeSocket.last;
+
+    pane.restart();
+    expect(first.close).toHaveBeenCalled();
+    expect(FakeSocket.last).not.toBe(first);
+    // The new stream repeats recent lines, then brings the new container.
+    pane.line('app', 19, 'WARN');
+    pane.line('extra', 19, 'WARN');
+    pane.line('extra', 20, 'INFO');
+
+    expect(isFollowing()).toBe(false);
+    expect(pane.el.scrollTop).toBe(reading);
+    expect(screen.getAllByText('WARN app-19')).toHaveLength(1);
+    expect(screen.getByText('WARN extra-19')).toBeInTheDocument();
+    expect(screen.queryByText('INFO extra-20')).toBeNull();
+  });
+
+  it('keeps following when the stream reopens', () => {
+    const pane = openPane(60);
+    for (let id = 1; id <= 20; id++) pane.line('app', id);
+    pane.restart();
+    pane.line('extra', 21);
+    expect(isFollowing()).toBe(true);
     expect(pane.gap()).toBe(0);
   });
 

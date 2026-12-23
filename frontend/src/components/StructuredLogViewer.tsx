@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type WheelEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type WheelEvent } from 'react';
 import { Button } from './ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
 import { Download, RefreshCw, Maximize2, Minimize2 } from 'lucide-react';
@@ -9,6 +9,8 @@ import { hitTarget } from '@/lib/hit-target';
 
 interface StructuredLogViewerProps {
   stackName: string;
+  /** Change it to reopen the stream of the same stack; the lines, filter and paused state stay. */
+  streamKey?: number;
   /**
    * When true, render a service chip on prefixed log rows.
    * Pass true only for multi-service or multi-container stacks; defaults to
@@ -66,6 +68,10 @@ function parseLine(raw: string): Omit<LogRow, 'id'> {
   return { ts, level, message: body, containerName };
 }
 
+function rowIdentity({ containerName, ts, message }: Pick<LogRow, 'containerName' | 'ts' | 'message'>): string {
+  return `${containerName}|${ts}|${message}`;
+}
+
 function formatTs(iso: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -105,7 +111,7 @@ function LogServiceChip({ name, colorMode }: { name: string; colorMode: LogChipC
   );
 }
 
-export default function StructuredLogViewer({ stackName, showServiceChips = false, expanded, onToggleExpand }: StructuredLogViewerProps) {
+export default function StructuredLogViewer({ stackName, streamKey = 0, showServiceChips = false, expanded, onToggleExpand }: StructuredLogViewerProps) {
   const [rows, setRows] = useState<LogRow[]>([]);
   const [filter, setFilter] = useState<Filter>('all');
   const [following, setFollowing] = useState(true);
@@ -118,16 +124,25 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
   const rowIdRef = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
   const pendingRef = useRef<LogRow[]>([]);
+  const rowsRef = useRef<LogRow[]>(rows);
+  const shownStackRef = useRef<string | null>(null);
 
   useEffect(() => { followingRef.current = following; }, [following]);
+  useEffect(() => { rowsRef.current = rows; }, [rows]);
 
   useEffect(() => {
-    // Reset state accumulated from the previous stack before connecting.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setRows([]);
-    rowIdRef.current = 0;
-    setFollowing(true);
-    followingRef.current = true;
+    // A new stream first repeats the latest lines, so skip those already shown.
+    const shown = new Set<string>();
+    if (shownStackRef.current === stackName) {
+      for (const row of rowsRef.current) if (row.ts) shown.add(rowIdentity(row));
+    } else {
+      // Reset state accumulated from the previous stack before connecting.
+      shownStackRef.current = stackName;
+      setRows([]);
+      rowIdRef.current = 0;
+      setFollowing(true);
+      followingRef.current = true;
+    }
 
     const cleanStackName = stackDisplayName(stackName);
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -194,7 +209,7 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
         for (const line of text.split(/\r?\n/)) {
           if (!line) continue;
           const parsed = parseLine(line);
-          if (!parsed.message) continue;
+          if (!parsed.message || shown.has(rowIdentity(parsed))) continue;
           rowIdRef.current += 1;
           pendingRef.current.push({ id: rowIdRef.current, ...parsed });
         }
@@ -231,7 +246,7 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
       wsRef.current = null;
       pendingRef.current = [];
     };
-  }, [stackName]);
+  }, [stackName, streamKey]);
 
   const filtered = useMemo(() => {
     if (filter === 'all') return rows;
@@ -284,12 +299,19 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
     }
   };
 
-  // Auto-scroll on a busy log can cancel a wheel scroll before the pane moves,
-  // and then no scroll event reports it. Pause on the wheel itself.
-  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
-    if (event.deltaY >= 0 || event.ctrlKey || event.currentTarget.scrollTop <= 0) return;
+  // Auto-scroll on a busy log can cancel a scroll before the pane moves, and
+  // then no scroll event reports it. Pause on the wheel or key itself.
+  const pauseIfScrollable = (el: HTMLElement) => {
+    if (el.scrollTop <= 0) return;
     followingRef.current = false;
     setFollowing(false);
+  };
+  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+    if (event.deltaY < 0 && !event.ctrlKey) pauseIfScrollable(event.currentTarget);
+  };
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const scrollsUp = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey);
+    if (scrollsUp) pauseIfScrollable(event.currentTarget);
   };
 
   const resumeFollow = () => {
@@ -392,7 +414,12 @@ export default function StructuredLogViewer({ stackName, showServiceChips = fals
         ref={scrollRef}
         onScroll={handleScroll}
         onWheel={handleWheel}
-        className="flex-1 min-h-0 overflow-y-auto font-mono text-xs leading-[1.5]"
+        onKeyDown={handleKeyDown}
+        // Focusable so a click or Tab lets the keyboard scroll it.
+        tabIndex={0}
+        role="region"
+        aria-label={label}
+        className="flex-1 min-h-0 overflow-y-auto font-mono text-xs leading-[1.5] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
       >
         <div ref={contentRef}>
           {filtered.length === 0 ? (
