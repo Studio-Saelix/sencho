@@ -1,9 +1,9 @@
 import type Docker from 'dockerode';
 import { AsyncLocalStorage } from 'async_hooks';
 import { errorMessageForLog, sanitizeForLog } from '../../utils/safeLog';
-import { DataRestoreFenceError, type FenceSubject } from '../../helpers/dataRestoreFenceError';
+import { DataRestoreFenceError, isDataRestoreFenceError, type FenceSubject } from '../../helpers/dataRestoreFenceError';
 import { recoveryDb } from './recoveryDb';
-import { parseFsTargetPaths, type FsTargetPaths } from './fsTargets';
+import { isFsTargetKey, parseFsTargetPaths, type FsTargetPaths } from './fsTargets';
 import { RecoveryError } from './redaction';
 import type { RestoreFenceState } from './restoreIntents';
 import type { OwnMounts } from './fsRoots';
@@ -66,6 +66,18 @@ interface FenceRow {
   restart_policy_json: string;
   was_running: number;
   released_at: number | null;
+}
+
+/** An unsettled overwrite whose fence is held: its containers have to stay stopped. */
+interface HoldingRestore {
+  id: string;
+  targetVolume: string | null;
+  targetPaths: FsTargetPaths | null;
+}
+
+/** The policy a fence pins every container to, and the one Docker gives a container that has none. */
+function isPinnedPolicy(policy: RestartPolicy): boolean {
+  return !policy.Name || policy.Name === 'no';
 }
 
 function toMember(row: FenceRow): FenceMember {
@@ -134,8 +146,28 @@ export function runAsFenceOwner<T>(intentId: string, work: () => Promise<T>): Pr
   return fenceOwnerScope.run(intentId, work);
 }
 
+/**
+ * The facts of one container two restores recorded. The later one saw it already
+ * stopped and pinned by the earlier, so whatever is not that is what it had before.
+ */
+function mergedFacts(
+  one: Pick<FenceMemberInput, 'restartPolicy' | 'wasRunning'>,
+  other: Pick<FenceMemberInput, 'restartPolicy' | 'wasRunning'>,
+): Pick<FenceMemberInput, 'restartPolicy' | 'wasRunning'> {
+  return {
+    restartPolicy: isPinnedPolicy(other.restartPolicy) ? one.restartPolicy : other.restartPolicy,
+    wasRunning: one.wasRunning || other.wasRunning,
+  };
+}
+
 export class RestoreFenceStore {
   private static instance: RestoreFenceStore;
+  /**
+   * Containers another restore handed over in this process, as `intent\0container`.
+   * Only a restore whose pipeline runs in this process refreshes its rows, so a
+   * restart needs no trace of it.
+   */
+  private readonly handedOver = new Set<string>();
 
   static getInstance(): RestoreFenceStore {
     if (!RestoreFenceStore.instance) RestoreFenceStore.instance = new RestoreFenceStore();
@@ -168,7 +200,8 @@ export class RestoreFenceStore {
         was_running = excluded.was_running
     `);
     db.transaction(() => {
-      for (const member of members) {
+      for (const observed of members) {
+        const member = this.withHandedOverFacts(intentId, observed);
         insert.run(
           intentId,
           member.containerId,
@@ -188,6 +221,117 @@ export class RestoreFenceStore {
       'SELECT * FROM recovery_restore_fence_members WHERE intent_id = ? ORDER BY rowid',
     ).all(intentId) as FenceRow[];
     return rows.map(toMember);
+  }
+
+  getMember(intentId: string, containerId: string): FenceMember | null {
+    const row = recoveryDb().prepare(
+      'SELECT * FROM recovery_restore_fence_members WHERE intent_id = ? AND container_id = ?',
+    ).get(intentId, containerId) as FenceRow | undefined;
+    return row ? toMember(row) : null;
+  }
+
+  /**
+   * What a refresh records for a container another restore handed over: Docker
+   * shows it stopped and pinned by that restore, so the handed over facts stand.
+   */
+  private withHandedOverFacts(intentId: string, observed: FenceMemberInput): FenceMemberInput {
+    if (!this.handedOver.has(`${intentId}\0${observed.containerId}`)) return observed;
+    const recorded = this.getMember(intentId, observed.containerId);
+    if (!recorded) return observed;
+    return { ...observed, ...mergedFacts(recorded, observed) };
+  }
+
+  /** Whether another restore handed this one a container, in this process. */
+  wasHandedOver(intentId: string, containerId: string): boolean {
+    return this.handedOver.has(`${intentId}\0${containerId}`);
+  }
+
+  /**
+   * The other overwrites that still need their containers stopped: unsettled,
+   * with a live fence. One that settled and only owes a release needs nothing
+   * stopped, so it is not one of them.
+   */
+  otherHoldingRestores(intentId: string): HoldingRestore[] {
+    const rows = recoveryDb().prepare(`
+      SELECT id, target_volume AS volume, target_paths_json AS paths FROM recovery_restore_intents
+      WHERE target_mode = 'staged_overwrite'
+        AND fence_state IN ${LIVE_FENCE_STATE}
+        AND phase NOT IN ('committed','rolled_back')
+        AND id != ?
+      ORDER BY rowid
+    `).all(intentId) as Array<{ id: string; volume: string | null; paths: string | null }>;
+    return rows.map((row) => ({ id: row.id, targetVolume: row.volume, targetPaths: parseFsTargetPaths(row.paths) }));
+  }
+
+  /**
+   * How a restore stands to a container by its own record: it `holds` it, it is
+   * `done` with it, or it has `no_record` of it.
+   */
+  memberStanding(intentId: string, containerId: string): 'holds' | 'done' | 'no_record' {
+    const member = this.getMember(intentId, containerId);
+    if (!member) return 'no_record';
+    return member.releasedAt === null ? 'holds' : 'done';
+  }
+
+  /**
+   * Leave a container to another restore that still needs it stopped, and settle
+   * this one's claim on it, in one transaction. The other restore's release then
+   * puts back the policy the container had before either of them, and starts it
+   * when `start` and it was running then. False, and nothing written, when the
+   * other restore stopped holding it since the caller looked.
+   */
+  handOver(member: FenceMember, holderId: string, start: boolean, now = Date.now()): boolean {
+    const db = recoveryDb();
+    return db.transaction((): boolean => {
+      const holds = this.otherHoldingRestores(member.intentId).some((other) => other.id === holderId);
+      const theirs = this.getMember(holderId, member.containerId);
+      if (!holds || (theirs !== null && theirs.releasedAt !== null)) return false;
+      const mine = { ...member, wasRunning: start && member.wasRunning };
+      this.recordMembers(holderId, [{ ...(theirs ?? mine), ...(theirs ? mergedFacts(mine, theirs) : {}) }], now);
+      this.handedOver.add(`${holderId}\0${member.containerId}`);
+      this.markMemberReleased(member.intentId, member.containerId, now);
+      return true;
+    })();
+  }
+
+  /**
+   * Bring every record of a container in line just before a release gives it back.
+   *
+   * A settled restore that only owes its release has nothing left to protect, so
+   * this release takes its claim over and gives the container back once, with the
+   * policy it had before any restore. A restore admitted while the container was
+   * already stopped learns that policy too. With `start` false the claim to a
+   * start stays with the restore that has it.
+   */
+  mergeOpenRecords(member: FenceMember, start: boolean, now = Date.now()): FenceMember {
+    const db = recoveryDb();
+    const write = db.prepare(`
+      UPDATE recovery_restore_fence_members SET restart_policy_json = ?, was_running = ?
+      WHERE intent_id = ? AND container_id = ?
+    `);
+    return db.transaction((): FenceMember => {
+      const rows = db.prepare(`
+        SELECT m.*, i.phase IN ('committed','rolled_back') AS settled
+        FROM recovery_restore_fence_members m
+        JOIN recovery_restore_intents i ON i.id = m.intent_id
+        WHERE m.container_id = ? AND m.intent_id != ? AND m.released_at IS NULL
+          AND i.target_mode = 'staged_overwrite'
+          AND (i.phase NOT IN ('committed','rolled_back') OR i.fence_state IN ${LIVE_FENCE_STATE})
+      `).all(member.containerId, member.intentId) as Array<FenceRow & { settled: number }>;
+      let merged = member;
+      for (const row of rows.filter((entry) => entry.settled === 1)) {
+        const owed = toMember(row);
+        const facts = mergedFacts(merged, owed);
+        merged = { ...merged, restartPolicy: facts.restartPolicy, wasRunning: start ? facts.wasRunning : merged.wasRunning };
+        if (start) this.markMemberReleased(owed.intentId, owed.containerId, now);
+      }
+      write.run(JSON.stringify(merged.restartPolicy), merged.wasRunning ? 1 : 0, member.intentId, member.containerId);
+      for (const row of rows.filter((entry) => entry.settled === 0)) {
+        const facts = mergedFacts({ ...merged, wasRunning: start && merged.wasRunning }, toMember(row));
+        write.run(JSON.stringify(facts.restartPolicy), facts.wasRunning ? 1 : 0, row.intent_id, row.container_id);
+      }
+      return merged;
+    })();
   }
 
   markMemberReleased(intentId: string, containerId: string, now = Date.now()): void {
@@ -329,13 +473,15 @@ export class RestoreFenceStore {
 
 // --- Docker side ------------------------------------------------------------
 
+type ContainerMounts = Array<{ Type?: string; Name?: string; Source?: string; RW?: boolean }>;
+
 interface InspectableContainer {
   inspect(): Promise<{
     Id?: string;
     Name?: string;
     State?: { Running?: boolean };
     HostConfig?: { RestartPolicy?: RestartPolicy };
-    Mounts?: Array<{ Type?: string; Name?: string; Source?: string; RW?: boolean }>;
+    Mounts?: ContainerMounts;
   }>;
   update(options: { RestartPolicy: RestartPolicy }): Promise<unknown>;
   stop(options?: { t?: number }): Promise<unknown>;
@@ -392,33 +538,154 @@ export async function applyRestoreFence(
   }
 }
 
+/** Whether a container's mounts reach what a restore overwrites. What cannot be told counts as reaching it. */
+async function mountsReachRestore(mounts: ContainerMounts, restore: HoldingRestore): Promise<boolean> {
+  if (restore.targetVolume === null) return true;
+  if (!isFsTargetKey(restore.targetVolume)) {
+    return mounts.some((mount) => mount.Type === 'volume' && mount.Name === restore.targetVolume);
+  }
+  if (!mounts.some((mount) => mount.Type === 'bind')) return false;
+  if (!restore.targetPaths) return true;
+  const { matchContainerToRoot, readOwnMounts } = await import('./fsRoots');
+  const ownMounts = await readOwnMounts().catch(() => 'unreadable' as const);
+  if (ownMounts === 'unreadable') return true;
+  const match = await matchContainerToRoot({ Mounts: mounts }, restore.targetPaths, ownMounts);
+  return match.depends || match.unproven;
+}
+
+/**
+ * Another unsettled restore that still needs this container stopped, and the
+ * restores its mounts were found clear of. A restore's own record decides; one
+ * that has none (the container was created after its fence) is compared by what
+ * the container mounts.
+ */
+async function findHolder(
+  intentId: string,
+  container: InspectableContainer,
+  containerId: string,
+): Promise<{ holderId: string | null; clear: ReadonlySet<string> }> {
+  const store = RestoreFenceStore.getInstance();
+  const clear = new Set<string>();
+  const others = store.otherHoldingRestores(intentId);
+  const recorded = others.find((other) => store.memberStanding(other.id, containerId) === 'holds');
+  if (recorded) return { holderId: recorded.id, clear };
+  const unrecorded = others.filter((other) => store.memberStanding(other.id, containerId) === 'no_record');
+  if (unrecorded.length === 0) return { holderId: null, clear };
+  const mounts = (await container.inspect()).Mounts ?? [];
+  for (const other of unrecorded) {
+    if (await mountsReachRestore(mounts, other)) return { holderId: other.id, clear };
+    clear.add(other.id);
+  }
+  return { holderId: null, clear };
+}
+
+/**
+ * Give one container back: its restart policy, and a start when it was running.
+ * While another unsettled restore needs it stopped it gets neither (a policy can
+ * start it too, when Docker restarts) and is left to that restore instead, so the
+ * last restore that holds a container is the one that starts it.
+ *
+ * The two Docker calls are registered as one start: a fence that goes up while
+ * they run waits for them, and one that went up first is seen by `heldSince`. The
+ * member is then left as it is, and the caller, which reads it again, repeats this.
+ */
+async function releaseMember(
+  docker: FenceDocker,
+  intentId: string,
+  containerId: string,
+  restart: boolean,
+  now: number,
+): Promise<void> {
+  const store = RestoreFenceStore.getInstance();
+  const recorded = store.getMember(intentId, containerId);
+  // Another release took this claim over while this one waited for its turn.
+  if (!recorded || recorded.releasedAt !== null) return;
+  const container = docker.getContainer(containerId) as unknown as InspectableContainer;
+  const { holderId, clear } = await findHolder(intentId, container, containerId);
+  if (holderId !== null) {
+    if (store.handOver(recorded, holderId, restart, now)) {
+      console.warn(
+        '[Recovery] Container %s stays stopped: restore %s still holds it, and gives it back when it is resolved.',
+        sanitizeForLog(recorded.containerName),
+        sanitizeForLog(holderId),
+      );
+    }
+    return;
+  }
+  const heldSince = (): DataRestoreFenceError | null => {
+    const holder = store.otherHoldingRestores(intentId).find((other) => {
+      const standing = store.memberStanding(other.id, containerId);
+      return standing === 'holds' || (standing === 'no_record' && !clear.has(other.id));
+    });
+    return holder ? new DataRestoreFenceError(holder.targetVolume ?? '', 'recheck') : null;
+  };
+  const member = store.mergeOpenRecords(recorded, restart, now);
+  try {
+    await startUnderFence([], async () => {
+      // `no` is what a fence sets, so a recorded `no` leaves nothing to put back: the
+      // container has it, or this fence never reached it and its own policy stands.
+      if (!isPinnedPolicy(member.restartPolicy)) await container.update({ RestartPolicy: member.restartPolicy });
+      if (!restart || !member.wasRunning) return;
+      try {
+        await container.start();
+      } catch (err) {
+        if (!isNotModified(err)) throw err;
+      }
+    }, 'container', heldSince);
+  } catch (err) {
+    if (isDataRestoreFenceError(err)) return;
+    throw err;
+  }
+  store.markMemberReleased(intentId, containerId, now);
+}
+
+/** The last release of each container that is still under way. */
+const releasesUnderWay = new Map<string, Promise<void>>();
+
+/**
+ * Run one release of a container after any other of the same container, so each
+ * one reads what the release before it recorded.
+ */
+async function inTurnFor(containerId: string, release: () => Promise<void>): Promise<void> {
+  const run = (releasesUnderWay.get(containerId) ?? Promise.resolve()).then(release);
+  const ended = run.catch(() => undefined);
+  releasesUnderWay.set(containerId, ended);
+  try {
+    await run;
+  } finally {
+    if (releasesUnderWay.get(containerId) === ended) releasesUnderWay.delete(containerId);
+  }
+}
+
 /**
  * Restore every recorded restart policy. `restart` starts only the containers
  * that were running when the fence was taken; a container that was stopped stays
  * stopped, and its policy is still put back exactly as it was.
+ *
+ * A container another unsettled restore still needs stopped is left to that
+ * restore (see `releaseMember`). Every release goes through here, so the rule is
+ * the same however a restore is settled.
  */
 export async function releaseRestoreFence(
   intentId: string,
   docker: FenceDocker,
-  members: readonly FenceMember[],
   options: { restart: boolean },
   now = Date.now(),
 ): Promise<void> {
   const store = RestoreFenceStore.getInstance();
-  let failed = false;
-  for (const member of members) {
-    if (member.releasedAt !== null) continue;
-    const container = docker.getContainer(member.containerId) as unknown as InspectableContainer;
+  // A release that starts nothing accepts the data as it is, and a container it lets go
+  // can run from then on. That is recorded before the first one: until the release ends
+  // it reads as unfinished, so it can be sent again and no later step moves the data.
+  if (!options.restart) store.setFenceState(intentId, 'release_failed', now);
+  const failed = new Set<string>();
+  // Read again for each one: another restore may hand a container over meanwhile.
+  // The last read and the state below are one synchronous step, so none is missed.
+  const next = (): FenceMember | undefined => store.listMembers(intentId)
+    .find((member) => member.releasedAt === null && !failed.has(member.containerId));
+  for (let member = next(); member; member = next()) {
     try {
-      await container.update({ RestartPolicy: member.restartPolicy ?? { Name: 'no' } });
-      if (options.restart && member.wasRunning) {
-        try {
-          await container.start();
-        } catch (err) {
-          if (!isNotModified(err)) throw err;
-        }
-      }
-      store.markMemberReleased(intentId, member.containerId, now);
+      const { containerId } = member;
+      await inTurnFor(containerId, () => releaseMember(docker, intentId, containerId, options.restart, now));
     } catch (err) {
       if ((err as { statusCode?: number }).statusCode === 404) {
         // The container is gone (removed or recreated since the fence): there is
@@ -428,7 +695,7 @@ export async function releaseRestoreFence(
         store.markMemberReleased(intentId, member.containerId, now);
         continue;
       }
-      failed = true;
+      failed.add(member.containerId);
       console.warn(
         '[Recovery] Could not release the fence on container %s:',
         sanitizeForLog(member.containerName),
@@ -436,8 +703,27 @@ export async function releaseRestoreFence(
       );
     }
   }
-  store.setFenceState(intentId, failed ? 'release_failed' : 'released', now);
-  if (failed) throw new RecoveryError('fence_unavailable');
+  store.setFenceState(intentId, failed.size > 0 ? 'release_failed' : 'released', now);
+  if (failed.size > 0) throw new RecoveryError('fence_unavailable');
+}
+
+/**
+ * Give up a fence that was recorded and has stopped nothing yet, so a release
+ * does not act on facts from admission. What another restore handed over in the
+ * meantime is stopped, and stays this restore's to release: the fence is then
+ * kept for those containers alone.
+ */
+export function abandonRestoreFence(intentId: string, now = Date.now()): void {
+  const store = RestoreFenceStore.getInstance();
+  const members = store.listMembers(intentId);
+  const owed = members.filter((member) => member.releasedAt === null && store.wasHandedOver(intentId, member.containerId));
+  if (owed.length === 0) {
+    store.setFenceState(intentId, 'none', now);
+    return;
+  }
+  for (const member of members) {
+    if (!owed.includes(member)) store.markMemberReleased(intentId, member.containerId, now);
+  }
 }
 
 /**
@@ -473,10 +759,13 @@ export function setStartDrainTimeoutForTests(ms: number, hungAfterMs = 10 * 60_0
  * either sees the fence and is refused, or is registered before the fence exists
  * and is waited for by `applyRestoreFence`. There is no third order. It guards the
  * starts Sencho makes of a single container (the start and restart of
- * `DockerController`) and the Files & Volumes helper container; `subject` words
- * the refusal for whichever asked. A fence's own
- * release and the recovery helper's containers start without it on purpose, and
- * a Compose lifecycle is held by the stack lock instead.
+ * `DockerController`), the Files & Volumes helper container, and the starts of a
+ * fence's own release, which names no volume because its own fence is still up and
+ * checks the other restores itself (`releaseMember`). The recovery helper's
+ * containers start without it on purpose, and a Compose lifecycle is held by the
+ * stack lock instead.
+ *
+ * `subject` words the refusal for whichever asked.
  */
 export function startUnderFence<T>(
   volumeNames: readonly string[],

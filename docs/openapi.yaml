@@ -9218,7 +9218,13 @@ paths:
         nothing. When the journal proves the swap committed, it removes the hidden directory
         that holds the originals and settles the restore `committed`; if that removal fails,
         the fence is still released but the restore stays open with `cleanup_failed`. In every
-        other case it leaves the restore `completion_unknown`. A restore that never stopped a
+        other case it leaves the restore `completion_unknown`. One that did not finish releasing the
+        containers can be sent again; `retry` no longer rolls the data back once it has begun.
+        A container that another unsettled restore also stopped is not started by either action, and
+        keeps the restart policy `no`: it is left to that restore, and this one settles without it.
+        The last restore to let it go restores its policy, and starts it if it was running. When one
+        of them was accepted with `release_fence` it can stay stopped, because that starts nothing.
+        A restore that never stopped a
         workload has no fence to release (`400 invalid_request`, `reason: no_fence`), and one
         whose fence is already released cannot be accepted again (`reason: fence_released`).
         `release_fence` on a restore that already settled answers a plain `400 invalid_request`,

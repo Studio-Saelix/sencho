@@ -10,6 +10,7 @@ import {
   type RestoreIntentRecord,
 } from './restoreIntents';
 import {
+  abandonRestoreFence,
   applyRestoreFence,
   fenceIdentityFor,
   releaseRestoreFence,
@@ -1414,7 +1415,7 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
       unfinished === 'start' ? 'container start' : 'file operation on the directory',
       sanitizeForLog(state.intent.id),
     );
-    deps.fence.setFenceState(state.intent.id, 'none');
+    abandonRestoreFence(state.intent.id);
     await settleRollback(ctx, state, 'fence_unavailable');
     return false;
   }
@@ -1423,13 +1424,13 @@ async function fenceWorkloads(ctx: OverwriteRunContext, state: PipelineState): P
     current = await listMountingContainers(deps, targetOfIntent(state.intent));
   } catch (err) {
     logEngineThrow(state, 'Listing the containers that use the target', err);
-    deps.fence.setFenceState(state.intent.id, 'none');
+    abandonRestoreFence(state.intent.id);
     await settleRollback(ctx, state, classifyRecoveryError(err));
     return false;
   }
   const recorded = new Set(state.members.map((member) => member.containerId));
   if (current.length !== state.members.length || current.some((container) => !recorded.has(container.id))) {
-    deps.fence.setFenceState(state.intent.id, 'none');
+    abandonRestoreFence(state.intent.id);
     await settleRollback(ctx, state, 'dependents_changed');
     return false;
   }
@@ -1791,9 +1792,8 @@ async function readSwapStatus(
 }
 
 async function releaseAfterCommit(ctx: OverwriteRunContext, state: PipelineState): Promise<boolean> {
-  const members = ctx.deps.fence.listMembers(state.intent.id);
   try {
-    await releaseRestoreFence(state.intent.id, ctx.deps.docker, members, { restart: true });
+    await releaseRestoreFence(state.intent.id, ctx.deps.docker, { restart: true });
     return true;
   } catch (err) {
     console.warn(
@@ -1937,15 +1937,8 @@ async function releaseFence(deps: OverwriteDeps, intentId: string, restart: bool
   const intent = deps.intents.get(intentId);
   if (!intent) return false;
   if (intent.fenceState === 'none' || intent.fenceState === 'released') return true;
-  const members = deps.fence.listMembers(intentId);
-  if (members.length === 0) {
-    // Nothing to restart, but the fence itself has to leave `held`, or every
-    // later overwrite of this volume is refused by a fence no one owns.
-    deps.intents.setFenceState(intentId, 'released');
-    return true;
-  }
   try {
-    await releaseRestoreFence(intentId, deps.docker, members, { restart });
+    await releaseRestoreFence(intentId, deps.docker, { restart });
     return true;
   } catch (err) {
     console.warn('[Recovery] Could not release the restore fence on intent %s:', sanitizeForLog(intentId), errorMessageForLog(err));
