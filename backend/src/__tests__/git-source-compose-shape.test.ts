@@ -183,6 +183,13 @@ describe('Git source compose file shape', () => {
         );
     });
 
+    it.each(['https://token@example.com/$X.yaml', 'token@example.com:$X.yaml'])('does not repeat the include path %s', async (file) => {
+        commit({ 'compose.yaml': `include: ['${file}']\n${WEB}` });
+        const error = await create(`shape-${counter}`).then(() => '', (e: Error) => e.message);
+        expect(error).toMatch(/include path in compose\.yaml holds a \$/);
+        expect(error).not.toContain('token');
+    });
+
     it.each<{ name: string; tree: Tree; opts: Parameters<typeof create>[1] }>([
         { name: 'a commented COMPOSE_FILE', tree: { 'compose.yaml': WEB, '.env': '# COMPOSE_FILE=other.yaml\nTAG=1\n' }, opts: {} },
         {

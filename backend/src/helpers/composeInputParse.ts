@@ -888,7 +888,8 @@ function emitFileRelative(
     const pathError = checksPath ? repositoryPathError(raw) : null;
     if (pathError !== null) {
         pushParseError(refs, `${kind} path${shownPath(raw)} in ${fromFile} ${pathError}`);
-        if (isDynamicPath(raw)) emitInput(refs, raw, raw, null, kind, role, fromFile, baseDir);
+        // Listed as dynamic too, unless the entry would repeat a path the message leaves out.
+        if (isDynamicPath(raw) && shownPath(raw) !== '') emitInput(refs, raw, raw, null, kind, role, fromFile, baseDir);
         return NOT_FOLLOWED;
     }
     if (isHostAbsolutePath(raw)) {
