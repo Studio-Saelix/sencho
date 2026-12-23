@@ -32,7 +32,6 @@ vi.mock('@/lib/xtermLoader', () => {
 vi.mock('@/lib/terminalTheme', () => ({ buildXtermTheme: () => ({}) }));
 
 import TerminalComponent from '../Terminal';
-import { CONTAINER_LOOKUP_MS } from '@/lib/logStream';
 
 class MockWS {
   static instances: MockWS[] = [];
@@ -126,27 +125,6 @@ describe('TerminalComponent leaving a stack log stream', () => {
     const [, onMessage] = socket.addEventListener.mock.calls[0];
     onMessage({ data: LINE });
     expect(socket.close).toHaveBeenCalled();
-  });
-});
-
-describe('TerminalComponent leaving after the longest look', () => {
-  it.each([
-    ['closes a silent stream at once', false],
-    ['holds a stream whose node began to look again', true],
-  ])('%s', async (_label, looksAgain) => {
-    const { rerender, unmount } = render(<TerminalComponent stackName="web" nodeLooking />);
-    await waitFor(() => expect(MockWS.instances.length).toBeGreaterThan(0));
-    const [socket] = MockWS.instances;
-    const later = Date.now() + CONTAINER_LOOKUP_MS;
-    const now = vi.spyOn(Date, 'now').mockReturnValue(later);
-    try {
-      if (looksAgain) socket.onmessage?.({ data: '\x1b[33m[Sencho] Log stream ended. Waiting for container activity...\x1b[0m\r\n' });
-      rerender(<TerminalComponent stackName="web" nodeLooking={false} />);
-      unmount();
-      expect(socket.close).toHaveBeenCalledTimes(looksAgain ? 0 : 1);
-    } finally {
-      now.mockRestore();
-    }
   });
 });
 

@@ -6,7 +6,7 @@ import { cn } from '@/lib/utils';
 import { useLogChipColorMode, type LogChipColorMode } from '@/hooks/use-log-chip-color-mode';
 import { hashLabel } from '@/lib/label-colors';
 import { hitTarget } from '@/lib/hit-target';
-import { CONTAINER_LOOKUP_MS, closeOnceFound, hasContainerLine } from '@/lib/logStream';
+import { closeOnceFound, hasContainerLine } from '@/lib/logStream';
 
 interface StructuredLogViewerProps {
   stackName: string;
@@ -132,7 +132,7 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
   const pendingRef = useRef<LogRow[]>([]);
   const rowsRef = useRef<LogRow[]>(rows);
   const shownStackRef = useRef<string | null>(null);
-  const lookingSinceRef = useRef<number | null>(null);
+  const lookingRef = useRef(false);
 
   useEffect(() => { followingRef.current = following; }, [following]);
   useEffect(() => { rowsRef.current = rows; }, [rows]);
@@ -157,7 +157,7 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
     const wsUrl = `${wsProtocol}//${window.location.host}/api/stacks/${cleanStackName}/logs${activeNodeId ? `?nodeId=${activeNodeId}` : ''}`;
 
     let closedByCleanup = false;
-    lookingSinceRef.current = null;
+    lookingRef.current = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
     let rafId = 0;
@@ -212,8 +212,8 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
         const text = typeof event.data === 'string' ? event.data : '';
         if (!text) return;
         // The node's own notices mean that it is looking for containers again.
-        lookingSinceRef.current = hasContainerLine(text) ? null : Date.now();
-        if (lookingSinceRef.current === null) onContainerLine?.();
+        lookingRef.current = !hasContainerLine(text);
+        if (!lookingRef.current) onContainerLine?.();
         for (const line of text.split(/\r?\n/)) {
           if (!line) continue;
           const parsed = parseLine(line);
@@ -229,7 +229,7 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
       ws.onclose = () => {
         if (closedByCleanup) return;
         // The next connection makes the node look for containers again.
-        lookingSinceRef.current = Date.now();
+        lookingRef.current = true;
         const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
         attempt += 1;
         setConnectionState('reconnecting');
@@ -251,7 +251,7 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
       }
       const ws = wsRef.current;
       if (ws) {
-        if (lookingSinceRef.current !== null) closeOnceFound(ws);
+        if (lookingRef.current) closeOnceFound(ws);
         else try { ws.close(); } catch { /* ignore */ }
       }
       wsRef.current = null;
@@ -260,11 +260,7 @@ export default function StructuredLogViewer({ stackName, streamKey = 0, nodeLook
   }, [stackName, streamKey, onContainerLine]);
 
   // After the stream effect, so it applies to the stream that one just opened.
-  // When the longest look has passed, a look the stream began later still counts.
-  useEffect(() => {
-    if (nodeLooking) lookingSinceRef.current ??= Date.now();
-    else if (lookingSinceRef.current !== null && Date.now() - lookingSinceRef.current >= CONTAINER_LOOKUP_MS) lookingSinceRef.current = null;
-  }, [nodeLooking, stackName, streamKey]);
+  useEffect(() => { if (nodeLooking) lookingRef.current = true; }, [nodeLooking, stackName, streamKey]);
 
   const filtered = useMemo(() => {
     if (filter === 'all') return rows;

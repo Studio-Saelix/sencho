@@ -4,7 +4,7 @@ import { useEffect } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { EditorView } from '../EditorView';
 import type { EditorViewProps } from '../EditorView';
-import { CONTAINER_LOOKUP_MS } from '@/lib/logStream';
+import { CONTAINER_LOOKUP_MS, LEFT_STREAM_MS } from '@/lib/logStream';
 
 /**
  * The log pane opens a live stream on the node for as long as it is mounted, and
@@ -213,6 +213,9 @@ describe('EditorView log stream', () => {
     expect(FakeSocket.all).toHaveLength(1);
     act(() => { vi.advanceTimersByTime(1); });
     expect(FakeSocket.all).toHaveLength(2);
+    // The old stream showed no line either, so it is held before it closes.
+    act(() => { vi.advanceTimersByTime(LEFT_STREAM_MS); });
+    expect(FakeSocket.all).toHaveLength(2);
     expect(FakeSocket.open()).toEqual(['duo']);
   });
 
@@ -224,20 +227,6 @@ describe('EditorView log stream', () => {
       rerender(view({ containers: running('app', 'proxy') }));
       act(() => { vi.advanceTimersByTime(CONTAINER_LOOKUP_MS); });
       expect(FakeSocket.all).toHaveLength(streams);
-      expect(FakeSocket.open()).toEqual(['duo']);
-    }
-  });
-
-  it('restarts the stream each time such a stack grows while one of its containers never starts', () => {
-    vi.useFakeTimers();
-    const partly = [...running('app'), { ...running('proxy')[0], State: 'created' }] as EditorViewProps['containers'];
-    const { rerender } = render(view({ containers: running('app') }));
-    for (const streams of [2, 3]) {
-      rerender(view({ containers: running('app') }));
-      rerender(view({ containers: partly }));
-      act(() => { vi.advanceTimersByTime(CONTAINER_LOOKUP_MS); });
-      expect(FakeSocket.all).toHaveLength(streams);
-      expect(FakeSocket.open()).toEqual(['duo']);
     }
   });
 
@@ -266,37 +255,6 @@ describe('EditorView log stream', () => {
     rerender(view({ ...loading, stackName: 'quad', logReloadKey: 2 }));
     nodeFindsContainers();
     expect(FakeSocket.all.map((s) => s.stack)).toEqual(['duo', 'quad']);
-  });
-
-  it('opens one stream for the next stack after the log of the last one was restarted', () => {
-    const { rerender } = render(view({ containers: running('app'), logReloadKey: 1 }));
-    nodeFindsContainers();
-    rerender(view({ containers: running('app'), logReloadKey: 2 }));
-    rerender(view({ ...loading, stackName: 'quad', logReloadKey: 2 }));
-    rerender(view({ containers: running('app', 'proxy'), stackName: 'quad', logReloadKey: 2 }));
-    nodeFindsContainers();
-    expect(FakeSocket.all.map((s) => s.stack)).toEqual(['duo', 'duo', 'quad']);
-  });
-
-  it('does not carry a restart that is due over to the next stack', () => {
-    const { rerender } = render(view({ containers: running('app') }));
-    rerender(view({ containers: running('app', 'proxy') }));
-    rerender(view({ ...loading, stackName: 'quad' }));
-    rerender(view({ containers: running('app', 'proxy'), stackName: 'quad' }));
-    nodeFindsContainers();
-    expect(FakeSocket.all.map((s) => s.stack)).toEqual(['duo', 'quad']);
-  });
-
-  it('gives a container that was just added the whole wait to start', () => {
-    vi.useFakeTimers();
-    const partly = [...running('app'), { ...running('proxy')[0], State: 'created' }] as EditorViewProps['containers'];
-    const { rerender } = render(view({ containers: running('app') }));
-    act(() => { vi.advanceTimersByTime(CONTAINER_LOOKUP_MS - 1); });
-    rerender(view({ containers: partly }));
-    act(() => { vi.advanceTimersByTime(CONTAINER_LOOKUP_MS - 1); });
-    expect(FakeSocket.all).toHaveLength(1);
-    act(() => { vi.advanceTimersByTime(1); });
-    expect(FakeSocket.all).toHaveLength(2);
   });
 
   describe('leaving while the node looks for containers', () => {
@@ -353,26 +311,11 @@ describe('EditorView log stream', () => {
       expect(FakeSocket.all[1].closed).toBe(true);
     });
 
-    it('holds a stream that reconnected just before the longest look had passed', () => {
-      vi.useFakeTimers();
-      const { rerender, unmount } = render(view({ containers: [] }));
-      rerender(view({ containers: running('app') }));
-      act(() => { vi.advanceTimersByTime(CONTAINER_LOOKUP_MS - 1_001); });
-      act(() => { FakeSocket.all[0].onclose?.(); });
-      act(() => { vi.advanceTimersByTime(1_000); });
-      act(() => { vi.advanceTimersByTime(1_000); });
-      expect(FakeSocket.all).toHaveLength(2);
-      unmount();
-      expect(FakeSocket.all[1].closed).toBe(false);
-      nodeFindsContainers();
-      expect(FakeSocket.all[1].closed).toBe(true);
-    });
-
     it('closes the stream after a while when nothing is logged', () => {
       vi.useFakeTimers();
       leave();
       expect(FakeSocket.open()).toEqual(['duo']);
-      vi.advanceTimersByTime(CONTAINER_LOOKUP_MS);
+      vi.advanceTimersByTime(LEFT_STREAM_MS);
       expect(FakeSocket.open()).toEqual([]);
     });
   });

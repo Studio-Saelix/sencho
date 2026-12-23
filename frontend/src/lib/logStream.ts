@@ -1,8 +1,7 @@
-/**
- * The longest a node is given to find the containers. It looks every two
- * seconds, and a look can take several seconds on a slow disk.
- */
-export const CONTAINER_LOOKUP_MS = 15_000;
+/** Longer than a node takes between two looks for containers, plus one look. */
+export const CONTAINER_LOOKUP_MS = 5_000;
+/** How long a stream that was left stays open for a look on a slow node. */
+export const LEFT_STREAM_MS = 15_000;
 
 // eslint-disable-next-line no-control-regex
 const COLOR_REGEX = /\x1b\[[0-9;]*m/g;
@@ -17,14 +16,14 @@ export function hasContainerLine(data: unknown): boolean {
 /**
  * Close a log stream once its node has found the containers. A node on 0.99.0
  * leaves its log followers running when the stream closes while it is still
- * looking. Without a line from a container it closes after CONTAINER_LOOKUP_MS.
+ * looking. Without a line from a container it closes after LEFT_STREAM_MS.
  */
 export function closeOnceFound(ws: WebSocket): void {
   const close = () => {
     clearTimeout(timer);
     ws.close();
   };
-  const timer = setTimeout(close, CONTAINER_LOOKUP_MS);
+  const timer = setTimeout(close, LEFT_STREAM_MS);
   ws.addEventListener('message', (event) => {
     if (hasContainerLine(event.data)) close();
   });
