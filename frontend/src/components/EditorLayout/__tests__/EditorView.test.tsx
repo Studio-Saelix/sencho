@@ -96,6 +96,7 @@ function makeProps(over: Partial<EditorViewProps> = {}): EditorViewProps {
     isEditing: false,
     editingCompose: false,
     logsMode: 'structured',
+    logReloadKey: 0,
     can: () => true,
     isAdmin: false,
     trivy: { available: false },
