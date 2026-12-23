@@ -3328,18 +3328,15 @@ export class ComposeService {
       // is spawned, as a deploy and an update do. Its fallback reads the live
       // files, so it comes after the env-file check above.
       await this.assertRenderedUpProjectClaimSafe(stackName, render, overlay?.overlayDir);
-      // Every check above can refuse; the caller's step for a restore that is
-      // going ahead runs only once none did.
-      beforeUp?.();
-      await this.execute(
-        'docker',
-        args,
-        stackDir,
-        ws,
-        true,
-        env,
-        getComposeStallTimeoutMs(),
-      );
+      // Every check above can refuse, and so can the admission; the caller's
+      // step for a restore that is going ahead runs only once none did.
+      const lease = await admitComposeProcess({ cwd: stackDir, args, env });
+      try {
+        beforeUp?.();
+        await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
+      } finally {
+        lease.release();
+      }
     }, sendOutput);
     return { mutatedByCompose: true };
   }

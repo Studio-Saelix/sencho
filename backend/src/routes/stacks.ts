@@ -3923,10 +3923,9 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
       // under a data restore's fence after the pre-check: refused before
       // Compose ran. The backup path puts its restored files back here, and
       // the answer says whether they could be; a generation's restore reverts
-      // its own files and rethrows only once they are back (pre_mutation). When
-      // the refusal came as the generation's up was spawned, the live gates
-      // were already ended just before it; a refusal by one of the up's own
-      // guards, or before the restore, ended none.
+      // its own files and rethrows only once they are back (pre_mutation). The
+      // refusal ended none of the live gates: a generation's up ends them only
+      // once it is admitted.
       let failureClass: 'pre_mutation' | 'post_mutation' = 'pre_mutation';
       if (revertRestore) {
         try {

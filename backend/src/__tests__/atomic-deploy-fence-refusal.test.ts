@@ -398,3 +398,33 @@ describe('a deploy whose handoff cannot complete after its up was admitted', () 
     expect(String((error as Error).message)).toContain('running from another folder');
   });
 });
+
+describe('a recovery up refused by what it mounts', () => {
+  it('does not run the step of a restore that is going ahead', async () => {
+    const { svc } = harness();
+    const library = path.join(tmpDir, 'recovery-library');
+    await fsPromises.mkdir(library, { recursive: true });
+    holdFence(library);
+    const override = path.join(tmpDir, 'recovery-override.yml');
+    await fsPromises.writeFile(override, 'services: {}\n');
+    const modelOn = (source: string) => JSON.stringify({
+      name: STACK,
+      services: { web: { image: 'nginx', volumes: [{ type: 'bind', source, target: '/data' }] } },
+    });
+    const beforeUp = vi.fn();
+    const recover = () => svc.composeUpWithRecoveryOverride(STACK, override, undefined, undefined, undefined, beforeUp);
+
+    rendered.model = modelOn(library);
+    const error = await refusal(recover());
+    expect(m.isDataRestoreFenceError(error), String(error)).toBe(true);
+    expect(composeMutations()).toEqual([]);
+    expect(beforeUp).not.toHaveBeenCalled();
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
+
+    rendered.model = modelOn(path.join(tmpDir, 'elsewhere'));
+    await recover();
+    expect(beforeUp).toHaveBeenCalledTimes(1);
+    expect(composeMutations()).toHaveLength(1);
+    expect(m.fsWorkInFlightCountForTests()).toBe(0);
+  });
+});

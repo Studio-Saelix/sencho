@@ -31,6 +31,8 @@ const state = {
   volumes: [] as Array<{ Name: string; Driver?: string; Options?: Record<string, string> | null }> | null,
   containers: [] as Array<{ Id: string; Labels: Record<string, string>; Mounts: Array<Record<string, unknown>> }>,
   inspect: {} as Record<string, Array<Record<string, unknown>>>,
+  /** The paths each local image declares as a VOLUME. An image not here is not on the node. */
+  images: {} as Record<string, string[]>,
 };
 
 const isRender = (args: readonly string[]): boolean => args.includes('config');
@@ -83,6 +85,12 @@ vi.mock('../services/NodeRegistry', () => ({
             inspect: async () => {
               if (!state.inspect[name]) throw Object.assign(new Error('no such container'), { statusCode: 404 });
               return { Mounts: state.inspect[name] };
+            },
+          }),
+          getImage: (name: string) => ({
+            inspect: async () => {
+              if (!state.images[name]) throw Object.assign(new Error('no such image'), { statusCode: 404 });
+              return { Config: { Volumes: Object.fromEntries(state.images[name].map((target) => [target, {}])) } };
             },
           }),
         };
@@ -157,6 +165,7 @@ beforeEach(async () => {
   state.volumes = [];
   state.containers = [];
   state.inspect = {};
+  state.images = { nginx: [] };
   directories = [];
   volumes = [];
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -194,6 +203,24 @@ describe('a deploy is matched by what its model mounts', () => {
     expect(await refusalOf()).toContain(held);
   });
 
+  it('refuses a link into the directory while the restore has moved its target aside', async () => {
+    holdDirectory();
+    const link = path.join(root, 'link');
+    await fsPromises.symlink(path.join(held, 'inside'), link);
+    await fsPromises.mkdir(path.join(held, '.sencho-restore-work'));
+    await fsPromises.rename(path.join(held, 'inside'), path.join(held, '.sencho-restore-work', 'inside'));
+    state.model = modelWith([bind(link)]);
+    expect(await refusalOf()).toContain(`uses the directory "${held}"`);
+  });
+
+  it('refuses a chain of links that grows too long to compare', async () => {
+    holdDirectory();
+    const link = path.join(root, 'grows');
+    await fsPromises.symlink(path.join('grows', 'x'.repeat(200)), link);
+    state.model = modelWith([bind(link)]);
+    expect(await refusalOf()).toContain('cannot prove');
+  });
+
   it('refuses a named volume that mounts the directory, by its declaration before it exists', async () => {
     holdDirectory();
     state.model = modelWith([named('media')], {
@@ -213,6 +240,7 @@ describe('a deploy is matched by what its model mounts', () => {
     holdDirectory();
     for (const kind of ['secrets', 'configs']) {
       state.model = {
+        name: 'fresh',
         services: { web: { image: 'nginx', [kind]: [{ source: 'token', target: '/run/token' }] } },
         [kind]: { token: { name: 'fresh_token', file: path.join(held, 'token.txt') } },
       };
@@ -222,7 +250,7 @@ describe('a deploy is matched by what its model mounts', () => {
 
   it('refuses a service that takes its volumes from a container on the directory', async () => {
     holdDirectory();
-    state.model = { services: { web: { image: 'nginx', volumes_from: ['container:library:ro'] } } };
+    state.model = { name: 'fresh', services: { web: { image: 'nginx', volumes_from: ['container:library:ro'] } } };
     state.inspect = { library: [{ Type: 'bind', Source: held, RW: true }] };
     expect(await refusalOf()).toContain(held);
   });
@@ -240,6 +268,67 @@ describe('a deploy is matched by what its model mounts', () => {
     state.model = modelWith([bind(root, true), bind(path.join(root, 'elsewhere')), named('media'), named('plain')], {
       volumes: { media: { name: 'fresh_media' }, plain: { name: 'fresh_plain' } },
     });
+    expect(await refusalOf()).toBeNull();
+  });
+});
+
+describe('a mount Compose carries from the container it replaces', () => {
+  const elsewhere = () => path.join(root, 'elsewhere');
+
+  /** The project's container of `service`, with the held directory at `/data`. */
+  const existing = (service = 'web', mount: Record<string, unknown> = { Type: 'bind', Source: held }) => {
+    state.containers = [{
+      Id: 'c1',
+      Labels: { 'com.docker.compose.project': 'fresh', 'com.docker.compose.service': service },
+      Mounts: [{ Destination: '/data', RW: true, ...mount }],
+    }];
+  };
+
+  beforeEach(() => {
+    holdDirectory();
+    existing();
+  });
+
+  it('refuses an up and a create when the image declares a volume at its path', async () => {
+    state.images = { nginx: ['/data'] };
+    state.model = modelWith([]);
+    for (const args of [UP, ['compose', 'create']]) expect(await refusalOf(args), args[1]).toContain(`uses the directory "${held}"`);
+  });
+
+  it('refuses when the service declares an unnamed volume at its path', async () => {
+    state.model = modelWith([{ type: 'volume', target: '/data' }]);
+    expect(await refusalOf()).toContain(`uses the directory "${held}"`);
+  });
+
+  it('refuses a held volume the same way', async () => {
+    directories = [];
+    volumes = ['0a1b'];
+    existing('web', { Type: 'volume', Name: '0a1b' });
+    state.model = modelWith([{ type: 'volume', target: '/data' }]);
+    expect(await refusalOf()).toContain('uses the volume "0a1b"');
+  });
+
+  it('refuses when the image cannot be read, or the command may fetch another one', async () => {
+    state.images = {};
+    state.model = modelWith([]);
+    expect(await refusalOf()).toContain(held);
+    state.images = { nginx: [] };
+    state.model = { name: 'fresh', services: { web: { image: 'nginx', pull_policy: 'always' } } };
+    expect(await refusalOf()).toContain(held);
+    expect(await refusalOf([...UP, '--pull', 'never'])).toBeNull();
+  });
+
+  it('admits a stack whose new containers do not take the mount over', async () => {
+    // Nothing is declared at the path any more.
+    state.model = modelWith([]);
+    expect(await refusalOf()).toBeNull();
+    // The model mounts something else there, which replaces it.
+    state.images = { nginx: ['/data'] };
+    state.model = modelWith([bind(elsewhere())]);
+    expect(await refusalOf()).toBeNull();
+    // The container is of a service the model no longer has.
+    existing('removed');
+    state.model = modelWith([]);
     expect(await refusalOf()).toBeNull();
   });
 });

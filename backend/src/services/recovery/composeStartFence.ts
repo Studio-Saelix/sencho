@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 import { promises as fsPromises } from 'fs';
 import path from 'path';
+import type Docker from 'dockerode';
 import { NodeRegistry } from '../NodeRegistry';
 import { gitSecretsAreaBase } from '../gitops/managedPaths';
 import { parseEffectiveModel, type EffectiveModel } from '../preflight/effectiveModel';
@@ -29,7 +30,8 @@ import { mapLimited, RENDER_CONCURRENCY } from './volumeSources';
  * This refuses by what a command would mount, whichever stack it belongs to:
  * the model of the exact invocation, with every layer Sencho adds to it, is
  * compared with what each live restore holds, by the rule a single container
- * start is compared by (`matchContainerToRoot`). While nothing is held nothing
+ * start is compared by (`matchContainerToRoot`). So is what Compose would carry
+ * into a new container from the one it replaces. While nothing is held nothing
  * is rendered and Docker is not asked.
  *
  * A command and a fence cannot miss each other. `ComposeStart.admit` checks what
@@ -44,6 +46,9 @@ const START_ACTIONS: ReadonlySet<string> = new Set(['up', 'create', 'run', 'star
 const EXISTING_CONTAINER_ACTIONS: ReadonlySet<string> = new Set(['start', 'restart']);
 /** Flags of those actions whose value is the next argument, so it is not read as a service name. */
 const ACTION_VALUE_FLAGS: ReadonlySet<string> = new Set(['--pull', '--scale', '--timeout', '-t', '--wait-timeout']);
+
+/** The pull policies under which Compose runs the image the node has. */
+const KEEPS_LOCAL_IMAGE: ReadonlySet<string> = new Set(['missing', 'if_not_present', 'never']);
 
 const RENDER_TIMEOUT_MS = 20_000;
 const MAX_RENDER_BYTES = 5 * 1024 * 1024;
@@ -215,6 +220,9 @@ function secretAndConfigMounts(root: Record<string, unknown>): ContainerMount[] 
   return mounts;
 }
 
+/** A path in a container, in the one form it is compared in. */
+const mountPoint = (target: string): string => path.posix.resolve('/', target);
+
 /** The name a volume's declaration is compared under. Docker allows no colon in a volume name. */
 const declaredName = (key: string): string => `declared:${key}`;
 
@@ -246,6 +254,59 @@ function withDeclaredVolumes(listed: VolumeBindSources, model: EffectiveModel): 
   return volumes;
 }
 
+/**
+ * The paths the image of a service declares as a VOLUME, or null when they
+ * cannot be told: the image is not on the node, or the command may fetch or
+ * build another one first.
+ */
+async function imageVolumeTargets(
+  docker: Docker,
+  image: string,
+  pullPolicy: unknown,
+  args: readonly string[],
+): Promise<ReadonlySet<string> | null> {
+  const keepsImage = args[args.indexOf('--pull') + 1] === 'never'
+    || pullPolicy === undefined || KEEPS_LOCAL_IMAGE.has(String(pullPolicy));
+  if (!keepsImage) return null;
+  try {
+    const { Config } = await docker.getImage(image).inspect();
+    return new Set(Object.keys(Config?.Volumes ?? {}).map(mountPoint));
+  } catch (err) {
+    console.warn('[Recovery] Could not read the volumes of image %s: %s', sanitizeForLog(image), errorMessageForLog(err));
+    return null;
+  }
+}
+
+/**
+ * The mounts Compose carries from a project's containers into the ones that
+ * replace them. It keeps what the old container has at a path where the image
+ * declares a volume, or the service one without a source, unless the service
+ * mounts something of its own there. A path whose image cannot be told counts.
+ */
+async function carriedMounts(
+  docker: Docker,
+  containers: readonly Docker.ContainerInfo[],
+  root: Record<string, unknown>,
+  model: EffectiveModel,
+  args: readonly string[],
+): Promise<ContainerMount[]> {
+  const carried = await Promise.all(model.services.map(async (service) => {
+    const replaced = new Set(service.storageMounts.filter((mount) => mount.source !== undefined).map((mount) => mountPoint(mount.target)));
+    const kept = containers
+      .filter((container) => container.Labels['com.docker.compose.service'] === service.name)
+      .flatMap((container) => container.Mounts ?? [])
+      .filter((mount) => !replaced.has(mountPoint(mount.Destination)));
+    if (kept.length === 0) return [];
+    const unnamed = new Set(service.storageMounts.filter((mount) => mount.source === undefined).map((mount) => mountPoint(mount.target)));
+    const pullPolicy = recordOf(recordOf(root.services)[service.name]).pull_policy;
+    const declared = await imageVolumeTargets(docker, service.image ?? `${model.projectName}-${service.name}`, pullPolicy, args);
+    return kept.filter(({ Destination }) => (
+      declared === null || declared.has(mountPoint(Destination)) || unnamed.has(mountPoint(Destination))
+    ));
+  }));
+  return carried.flat();
+}
+
 /** What the containers a command starts would mount. Throws when that cannot be read. */
 async function readStartMounts(
   command: StartCommand,
@@ -255,18 +316,19 @@ async function readStartMounts(
   const root = await renderModel(command);
   const model = parseEffectiveModel(root, '');
   const docker = NodeRegistry.getInstance().getDocker(localNodeId());
+  if (!model.projectName) throw new Error('the rendered model names no project');
+  const containers = await docker.listContainers({
+    all: true,
+    filters: { label: [`com.docker.compose.project=${model.projectName}`] },
+  });
   let mounts: ContainerMount[];
   if (EXISTING_CONTAINER_ACTIONS.has(args[composeActionIndex(args)])) {
-    if (!model.projectName) throw new Error('the rendered model names no project');
-    const containers = await docker.listContainers({
-      all: true,
-      filters: { label: [`com.docker.compose.project=${model.projectName}`] },
-    });
     mounts = containers.flatMap((container) => container.Mounts ?? []);
   } else {
     const donors = new Set(model.services.flatMap((service) => service.volumesFromContainers ?? []));
     const donated = await Promise.all([...donors].map(async (name) => (await docker.getContainer(name).inspect()).Mounts ?? []));
-    mounts = [...serviceMounts(model), ...secretAndConfigMounts(root), ...donated.flat()];
+    const carried = await carriedMounts(docker, containers, root, model, args);
+    mounts = [...serviceMounts(model), ...secretAndConfigMounts(root), ...donated.flat(), ...carried];
   }
   const hasVolumes = mounts.some((mount) => mount.Type === 'volume');
   const listed = listVolumes && hasVolumes ? await readVolumeBindSources(docker) : 'unreadable';
