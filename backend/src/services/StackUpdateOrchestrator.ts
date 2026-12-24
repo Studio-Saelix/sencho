@@ -3,10 +3,10 @@ import { DOCKER_ENDPOINT_PROTECTED_CODE, isDockerEndpointProtectedError } from '
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSecretVolumeProtectedError } from '../helpers/secretVolume';
 import DockerController from './DockerController';
-import { capturedImageScanTarget } from './capturedImageTarget';
 import { ComposeService } from './ComposeService';
 import { FileSystemService } from './FileSystemService';
 import { HealthGateService } from './HealthGateService';
+import { capturedImageScanTarget } from './capturedImageTarget';
 import { AutoHealService } from './AutoHealService';
 import { ImageUpdateService } from './ImageUpdateService';
 import {
