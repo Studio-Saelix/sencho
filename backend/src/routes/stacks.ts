@@ -60,6 +60,7 @@ import {
   type DriftFindingFacts,
 } from '../services/driftDismissals';
 import { MAX_TARGET_COUNT, readDismissalMode } from '../helpers/dismissalMode';
+import { leftOutComposeError, runAsGitProject } from '../helpers/gitComposeOutput';
 import { ComposeDoctorService } from '../services/ComposeDoctorService';
 import { RULE_IDS, isPreflightNoteFinding } from '../services/preflight/rules';
 import { parseServiceImages, isPreflightAckActive } from '../utils/preflight-ack-filter';
@@ -80,6 +81,7 @@ import { StackUpdateRecoveryService } from '../services/StackUpdateRecoveryServi
 import { stoppedServicesOf, unsettledPointReason } from '../services/recoveryServicesJson';
 import { UNCERTAIN_BACKUP_CODE } from '../helpers/uncertainBackupError';
 import { classifyFailure } from '../services/updateGuard/failureClassifier';
+import type { FailureClassification } from '../services/updateGuard/types';
 import { requirePermission, checkPermission } from '../middleware/permissions';
 import { requireAdmin, requireUserSession } from '../middleware/tierGates';
 import { NotificationService, type NotificationCategory } from '../services/NotificationService';
@@ -1578,6 +1580,14 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
     let deployError: string | undefined;
     let allowedEvidence: { policyEvidence?: AllowedPolicyEvidence } = {};
     if (deploy_now === true) {
+      try {
+        await GitSourceService.getInstance().assertDeployFilesReadable(stack_name, req.nodeId);
+      } catch (e) {
+        deployError = getErrorMessage(e, 'Deploy failed');
+        console.error(`[Stacks] Deploy after create-from-git failed for ${sanitizeForLog(stack_name)}:`, deployError);
+      }
+    }
+    if (deploy_now === true && deployError === undefined) {
       const gate = await enforcePolicyPreDeploy(
         stack_name,
         req.nodeId,
@@ -2680,7 +2690,7 @@ stacksRouter.post('/:stackName/deploy', async (req: Request, res: Response) => {
     }
     const message = getErrorMessage(error, 'Failed to deploy stack');
     // ComposeRollbackError already carries the cause's message; see classifyFailure.
-    const failure = classifyFailure(message, { dockerUnavailable: isDockerUnavailableError(error) });
+    const failure = classifyOperationFailure(error, message);
     notifyActionFailure('deploy', stackName, error, req.user?.username ?? 'system');
     if (!res.headersSent) {
       if (isDockerUnavailableError(error)) {
@@ -2860,6 +2870,11 @@ export type ContainerActionOutcome =
   | { kind: 'compose-refused'; message: string }
   | { kind: 'error'; message: string };
 
+/** The kind of a failed deploy or update, also when the output of Docker Compose is left out of its message. */
+function classifyOperationFailure(error: unknown, message: string): FailureClassification {
+  return leftOutComposeError(error)?.failure ?? classifyFailure(message, { dockerUnavailable: isDockerUnavailableError(error) });
+}
+
 /**
  * Returns true when the error looks like a Docker-engine reachability
  * failure (socket gone, daemon down, connection refused). The string match
@@ -2870,6 +2885,7 @@ export type ContainerActionOutcome =
  */
 export function isDockerUnavailableError(error: unknown): boolean {
   if (!error) return false;
+  if (leftOutComposeError(error)?.failure.reason === 'node_unreachable') return true;
   const err = error as NodeJS.ErrnoException & { errno?: number };
   if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT' && /docker\.sock/i.test(err.message ?? '')) {
     return true;
@@ -3648,7 +3664,7 @@ stacksRouter.post('/:stackName/update', async (req: Request, res: Response) => {
     if (!res.headersSent) {
       const message = getErrorMessage(error, 'Failed to update');
       // ComposeRollbackError already carries the cause's message; see classifyFailure.
-      const failure = classifyFailure(message, { dockerUnavailable: isDockerUnavailableError(error) });
+      const failure = classifyOperationFailure(error, message);
       if (isDockerUnavailableError(error)) {
         res.status(503).json({ error: message, code: 'docker_unavailable', rolledBack, failure });
       } else {
@@ -3685,10 +3701,13 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
   // The live root and overrides are asked here, never a COMPOSE_FILE
   // selection.
   let recoveryUp = false;
+  let fromRollout = false;
   try {
     const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
     // `getCurrent` answers undefined, not null, when no generation is current.
-    recoveryUp = Boolean(StackUpdateRecoveryService.getInstance().getCurrent(req.nodeId, stackName));
+    const current = StackUpdateRecoveryService.getInstance().getCurrent(req.nodeId, stackName);
+    recoveryUp = Boolean(current);
+    fromRollout = Boolean(current?.gitops_generation_id);
     await FileSystemService.getInstance(req.nodeId).refuseIfComposeFenced(stackName, { pinsComposeFiles: recoveryUp });
   } catch (error) {
     if (isDataRestoreFenceError(error)) {
@@ -3699,7 +3718,9 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
     res.status(500).json({ error: getErrorMessage(error, 'Rollback failed.'), failureClass: 'pre_mutation' });
     return;
   }
-  if (await refuseIfDockerEndpoint(req, res, stackName, { kind: 'update' }, { pinsComposeFiles: recoveryUp })) return;
+  if (await runAsGitProject(fromRollout, stackName, () => (
+    refuseIfDockerEndpoint(req, res, stackName, { kind: 'update' }, { pinsComposeFiles: recoveryUp })
+  ))) return;
   // Rollback restores files and re-deploys, so it must hold the same per-stack
   // lock deploy/update use. Without it a rollback racing an in-flight deploy
   // would mutate the compose files and run a second `docker compose up` against

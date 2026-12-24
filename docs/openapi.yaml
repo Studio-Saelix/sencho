@@ -378,6 +378,9 @@ components:
         labels:
           type: array
           items: { $ref: "#/components/schemas/LabelValue" }
+        labelsLeftOut:
+          type: boolean
+          description: Present when labels are left out because they can come from a file outside the repository of the stack.
 
     StackLabelReplica:
       type: object
@@ -399,6 +402,9 @@ components:
         inspectFailed:
           type: boolean
           description: Runtime labels could not be read for this replica; reconciliation was skipped.
+        labelsLeftOut:
+          type: boolean
+          description: Present when labels are left out because they can come from a file outside the repository of the stack.
 
     StackServiceLabelRow:
       type: object
@@ -417,6 +423,10 @@ components:
             Authored origin by label key, for labels declared in Compose. Absent on nodes
             that predate the source model. Never carries a label value.
           additionalProperties: { $ref: "#/components/schemas/LabelAuthoredOrigin" }
+        outsideLabelFiles:
+          type: array
+          items: { type: string }
+          description: The label files outside the repository that the service names. Their labels are left out.
 
     LabelAuthoredOrigin:
       type: object
@@ -3643,6 +3653,9 @@ paths:
                           type: array
                           items:
                             type: string
+                        outsideRepository:
+                          type: boolean
+                          description: Present when the file is outside the repository of the stack. Its variables are left out.
                   summary:
                     type: object
                     properties:

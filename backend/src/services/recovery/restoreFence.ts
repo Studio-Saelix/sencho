@@ -483,6 +483,7 @@ interface InspectableContainer {
     State?: { Running?: boolean };
     HostConfig?: { RestartPolicy?: RestartPolicy };
     Mounts?: ContainerMounts;
+    Config?: { Labels?: Record<string, string> };
   }>;
   update(options: { RestartPolicy: RestartPolicy }): Promise<unknown>;
   stop(options?: { t?: number }): Promise<unknown>;
@@ -667,7 +668,8 @@ async function inTurnFor(containerId: string, release: () => Promise<void>): Pro
 /**
  * Restore every recorded restart policy. `restart` starts only the containers
  * that were running when the fence was taken; a container that was stopped stays
- * stopped, and its policy is still put back exactly as it was.
+ * stopped, and its policy is still put back exactly as it was. `nodeId` is the
+ * node of the containers, so an error of Docker is logged only as far as it can be shown.
  *
  * A container another unsettled restore still needs stopped is left to that
  * restore (see `releaseMember`). Every release goes through here, so the rule is
@@ -676,7 +678,7 @@ async function inTurnFor(containerId: string, release: () => Promise<void>): Pro
 export async function releaseRestoreFence(
   intentId: string,
   docker: ReleaseDocker,
-  options: { restart: boolean },
+  options: { restart: boolean; nodeId?: number },
   now = Date.now(),
 ): Promise<void> {
   const store = RestoreFenceStore.getInstance();
@@ -703,10 +705,14 @@ export async function releaseRestoreFence(
         continue;
       }
       failed.add(member.containerId);
+      const { containerId } = member;
+      const { shownStartError } = await import('../shownRuntimeLabels');
+      const shown = options.nodeId === undefined ? err : await shownStartError(options.nodeId, err, () =>
+        (docker.getContainer(containerId) as unknown as InspectableContainer).inspect());
       console.warn(
         '[Recovery] Could not release the fence on container %s:',
         sanitizeForLog(member.containerName),
-        errorMessageForLog(err),
+        errorMessageForLog(shown),
       );
     }
   }

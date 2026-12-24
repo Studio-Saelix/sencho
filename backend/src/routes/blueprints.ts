@@ -628,6 +628,7 @@ blueprintsRouter.post('/apply-local', async (req: Request, res: Response): Promi
             '/api/blueprints/apply-local',
             {
                 allowGitManaged,
+                fromGit: body.allowGitManagedContent === true,
                 digestPins,
                 captureRecovery,
                 recoveryBinding: recoveryBinding ?? undefined,

@@ -1,6 +1,6 @@
 import type { PreflightStatus } from '../preflight/types';
 import type { AssuranceCoverage } from '../assurance/types';
-import { describeCoverageGaps } from '../assurance/coverage';
+import { canCloseCoverageGap, describeCoverageGaps } from '../assurance/coverage';
 import type { UpdatePreviewImage, UpdatePreviewSummary } from '../UpdatePreviewService';
 import type { ResolvedRollbackInventory, RollbackGenerationManifest } from '../../types/rollbackGeneration';
 import { describeComposeVersionSkew, type ComposeVersionSkew } from '../../helpers/composeVersionSkew';
@@ -69,7 +69,7 @@ export function preflightSignal(
       if (gap) {
         return {
           ...base, status: 'unknown', affectsVerdict: false,
-          detail: `${lead} ${gap}. Run preflight again to confirm every check ran.`,
+          detail: `${lead} ${gap}.${canCloseCoverageGap(coverage) ? ' Run preflight again to confirm every check ran.' : ''}`,
         };
       }
       return { ...base, status: 'ok', affectsVerdict: true, detail: 'The last preflight passed.' };

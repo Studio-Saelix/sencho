@@ -38,6 +38,7 @@ export type EvidenceRequirement =
   | 'source' // ctx.sourceReadable
   | 'effective-model' // ctx.model !== null
   | 'env-context' // ctx.envContextAvailable
+  | 'env-file-variables' // ctx.envFileVariablesChecked; a rule without it still runs, on the compose files
   | 'node-state' // ctx.nodeStateAvailable
   | 'exposure-context' // ctx.exposureAvailable
   | 'compose-version'; // ctx.composeVersionSkew !== null
@@ -226,6 +227,7 @@ export const EVIDENCE_REQUIREMENTS: readonly EvidenceRequirement[] = [
   'source',
   'effective-model',
   'env-context',
+  'env-file-variables',
   'node-state',
   'exposure-context',
   'compose-version',
@@ -236,6 +238,7 @@ export const REQUIREMENT_LAYER: Record<EvidenceRequirement, EvidenceLayer> = {
   source: 'authored',
   'effective-model': 'effective',
   'env-context': 'authored',
+  'env-file-variables': 'authored',
   'node-state': 'runtime',
   'exposure-context': 'authored',
   'compose-version': 'runtime',

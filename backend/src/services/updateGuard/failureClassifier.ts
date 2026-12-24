@@ -108,6 +108,13 @@ const RULES: ClassifierRule[] = [
   },
 ];
 
+/** Whether the output of a command says that an image is not on the node and cannot be pulled, one that Sencho holds for a recovery included. */
+export function namesMissingImage(output: string): boolean {
+  if (/no such image/i.test(output)) return true;
+  return /sencho-rb\//i.test(output)
+    && /manifest unknown|repository does not exist|failed to resolve reference|pull access denied/i.test(output);
+}
+
 const UNKNOWN_FAILURE: FailureClassification = {
   reason: 'unknown',
   label: 'Unclassified failure',

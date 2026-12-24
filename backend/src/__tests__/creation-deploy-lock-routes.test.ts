@@ -23,7 +23,7 @@ vi.mock('../services/GitSourceService', async () => {
   const actual = await vi.importActual<typeof import('../services/GitSourceService')>('../services/GitSourceService');
   return {
     ...actual,
-    GitSourceService: { getInstance: () => ({ createStackFromGit: mockCreateStackFromGit }) },
+    GitSourceService: { getInstance: () => ({ createStackFromGit: mockCreateStackFromGit, assertDeployFilesReadable: async () => undefined }) },
   };
 });
 
