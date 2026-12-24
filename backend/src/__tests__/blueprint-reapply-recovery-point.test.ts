@@ -609,6 +609,54 @@ describe('a repeat apply that fails or is cut short', () => {
     expect(world.containers).toMatchObject([{ image: old.image, state: 'running' }]);
   });
 
+  it('starts again what the cut-short apply stopped when the next one fails', async () => {
+    await applies(apply, 'B', 'A');
+    const [old] = world.containers;
+    await stopDuringUp(apply, 'B', 'B');
+    old.state = 'exited';
+    world.up = async () => { throw new Error('up failed'); };
+    expect((await apply('B', 'B')).ok).toBe(false);
+    expect(world.containers).toMatchObject([{ image: old.image, state: 'running' }]);
+  });
+
+  it('does not go on with the point it left once a newer version has been applied', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'B', 'B');
+    await applies(apply, 'C', 'B');
+    await editFile('.env', 'MODE=two\n');
+    await applies(apply, 'C', 'C');
+    expect(await rollBackTo('C')).toEqual({ status: 200, code: undefined, compose: compose('C') });
+  });
+
+  it('refuses to go on with the point it left while a file restore of the stack is still open', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'B', 'B');
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    vi.spyOn(RollbackGenerationStore, 'hasPendingRestoreIntent').mockResolvedValue(true);
+    expect((await apply('B', 'B')).error).toMatch(/interrupted restore in progress/);
+  });
+
+  it('takes a new point when the one it left is no longer complete', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'B', 'B');
+    const [left] = candidates();
+    const { RollbackGenerationStore } = await import('../services/RollbackGenerationStore');
+    await fsPromises.rm(path.join(RollbackGenerationStore.getGenerationDir(nodeId, STACK, left.id), 'files', 'compose.yaml'));
+    await editFile('.env', 'MODE=two\n');
+    await applies(apply, 'B', 'B');
+    expect(current()?.id).not.toBe(left.id);
+    expect(await rollBackTo('B')).toEqual({ status: 200, code: undefined, compose: compose('B') });
+  });
+
+  it('still holds the point it left when it is cut short a second time, long after the first', async () => {
+    await applies(apply, 'B', 'A');
+    await stopDuringUp(apply, 'B', 'B');
+    const [left] = candidates();
+    db.updateStackUpdateRecoveryGeneration(left.id, { operation_lease_expires_at: 1 });
+    await stopDuringUp(apply, 'B', 'B');
+    expect(candidates()).toMatchObject([{ id: left.id }]);
+  });
+
   it('drops the point it left once its operation is long over and nothing has changed', async () => {
     await applies(apply, 'B', 'A');
     const point = current()!.id;
