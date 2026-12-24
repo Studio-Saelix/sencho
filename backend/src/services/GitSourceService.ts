@@ -2342,6 +2342,11 @@ export class GitSourceService {
         }
     }
 
+    /** Whether the stack folder names an env or label file, or cannot be read to tell. */
+    async namesServiceFiles(stackName: string, nodeId: number): Promise<boolean> {
+        return (await this.liveServiceFileKeys(stackName, nodeId)).length > 0;
+    }
+
     /**
      * Check the stack folder with the invocation a rollback capture and a
      * deploy use, when it names env or label files. Those steps report what

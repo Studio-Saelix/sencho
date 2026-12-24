@@ -660,7 +660,10 @@ function emitProjectRelative(
     service: string | null = null,
     required = true,
 ): void {
-    if (isHostAbsolutePath(raw)) {
+    // Compose on Linux reads a backslash as part of a name, and the two paths
+    // resolved below read it as a separator, so such a path is a host path.
+    const readByCompose = kind === 'env_file' || kind === 'label_file';
+    if (isHostAbsolutePath(raw) || (refs.strict && readByCompose && raw.includes('\\'))) {
         emitInput(refs, raw, raw, null, kind, role, fromFile, 'host', service, required);
         return;
     }

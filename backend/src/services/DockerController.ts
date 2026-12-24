@@ -6,6 +6,7 @@ import { isIP } from 'node:net';
 import { DockerEndpointProtectedError } from '../helpers/dockerEndpointError';
 import { isSecretVolume, isSecretVolumeRef, SecretVolumeProtectedError, secretVolumeAccessMessage } from '../helpers/secretVolume';
 import { parseComposeYaml } from '../helpers/composeInputParse';
+import { composeSpawnArgs } from '../helpers/composeWarnings';
 import WebSocket from 'ws';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -4889,11 +4890,12 @@ class DockerController {
     // `compose ps` loads the project's files, so a data restore's directory
     // fence refuses it or waits for it, as for every Compose process.
     const { prepareComposeAdmission } = await import('../helpers/composeArgvFence');
+    const spawnArgs = await composeSpawnArgs(psArgs, stackName, this.nodeId);
     const lease = (await prepareComposeAdmission({ cwd: stackDir, args: psArgs })).admit();
     let stdout: string;
     let stderr: string;
     try {
-      ({ stdout, stderr } = await execFileAsync('docker', psArgs, {
+      ({ stdout, stderr } = await execFileAsync('docker', spawnArgs, {
         cwd: stackDir,
         env: {
           ...process.env,

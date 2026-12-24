@@ -49,6 +49,7 @@ import {
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
+import { composeSpawnArgs } from '../helpers/composeWarnings';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { randomUUID } from 'crypto';
 import { GitOpsStore } from './gitops/store';
@@ -1727,6 +1728,10 @@ export class ComposeService {
       throw new Error('OPERATION_ABORTED: client disconnected');
     }
 
+    const spawnArgs = command === 'docker'
+      ? await composeSpawnArgs(args, path.basename(cwd), this.nodeId)
+      : args;
+
     // The files this command opens are matched against a data restore's
     // directory fences here, whatever its caller asked earlier, and admitted
     // in the same synchronous step as the spawn below (the Promise executor
@@ -1742,7 +1747,7 @@ export class ComposeService {
     }
     const lease: FsWorkLeaseLike | null = ready ? ready.admit() : null;
     const run = new Promise<void>((resolve, reject) => {
-      const child = spawn(command, args, {
+      const child = spawn(command, spawnArgs, {
         cwd,
         env: env ?? {
           ...process.env,

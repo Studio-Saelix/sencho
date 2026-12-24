@@ -28,6 +28,7 @@ import { getRegistryDeliveryLockContext } from '../helpers/registryDeliveryConte
 import { probeRemoteCapability } from '../helpers/remoteCapabilities';
 import { removeStackMuteRules } from '../helpers/notificationSuppressionSync';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
+import { runWithoutComposeWarnings } from '../helpers/composeWarnings';
 import { BLUEPRINT_DIGEST_PINS_V1_CAPABILITY } from './CapabilityRegistry';
 import { enforcePolicyForImageRefs } from './PolicyEnforcement';
 import type { AllowedPolicyEvidence } from './allowedPolicyEvidence';
@@ -444,6 +445,7 @@ export class BlueprintService {
                     args.auditPath,
                     {
                         allowGitManaged: true,
+                        fromGit: true,
                         digestPins: args.digestPins,
                         captureRecovery: args.captureRecovery,
                         recoveryBinding: args.recoveryBinding,
@@ -1645,6 +1647,12 @@ export class BlueprintService {
         auditPath: string,
         options: {
             allowGitManaged?: boolean;
+            /**
+             * The content is one the hub authorized, as in a Git rollout. Its env and label files are on
+             * this node, so this node checks them, and an error quotes no
+             * text of theirs.
+             */
+            fromGit?: boolean;
             digestPins?: DigestPinsMap;
             /** Capture a recovery generation of the pre-deploy state (atomic deploy). */
             captureRecovery?: boolean;
@@ -1660,6 +1668,7 @@ export class BlueprintService {
             throwIfGitManagedDeploy(DatabaseService.getInstance().getBlueprint(expected.blueprintId));
         }
         const fs = FileSystemService.getInstance(nodeId);
+        const gitSources = options.fromGit ? (await import('./GitSourceService')).GitSourceService.getInstance() : null;
         let policyEvidence: AllowedPolicyEvidence | undefined;
         const lock = await StackOpLockService.getInstance().runExclusive(
             nodeId, stackName, 'deploy', 'system',
@@ -1719,6 +1728,9 @@ export class BlueprintService {
                             }
                         };
                     } else {
+                        // The capture reports what Compose says about the
+                        // project it finds, so that project is checked first.
+                        await gitSources?.assertDeployFilesReadable(stackName, nodeId);
                         const candidate = await recoverySvc.captureCandidate({
                             nodeId,
                             stackName,
@@ -1757,6 +1769,7 @@ export class BlueprintService {
                     composeWritten = true;
                     // Clear lower-priority compose siblings so discovery cannot shadow compose.yaml.
                     await fs.removeAlternateRootComposeFiles(stackName);
+                    await gitSources?.assertDeployFilesReadable(stackName, nodeId);
                     if (options.digestPins) {
                         const model = await buildEffectiveServiceModel(nodeId, stackName);
                         if (!model.renderable) {
@@ -1780,7 +1793,7 @@ export class BlueprintService {
                     });
                     const applyGate = await assertPolicyGateAllows(stackName, nodeId, applyPolicyOptions);
                     ({ policyEvidence } = applyGate);
-                    await ComposeService.getInstance(nodeId).deployStack(
+                    const deploy = () => ComposeService.getInstance(nodeId).deployStack(
                         stackName,
                         undefined,
                         false,
@@ -1799,6 +1812,7 @@ export class BlueprintService {
                             applyGate.noPullOnUp,
                         ),
                     );
+                    await (await gitSources?.namesServiceFiles(stackName, nodeId) ? runWithoutComposeWarnings(deploy) : deploy());
                     if (recoveryId !== null) {
                         const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                         if (!StackUpdateRecoveryService.getInstance().markImmediateVerified(recoveryId)) {
@@ -1829,8 +1843,10 @@ export class BlueprintService {
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
                                 async (overridePath, invocation, overlay) => {
-                                    await ComposeService.getInstance(nodeId)
+                                    const up = () => ComposeService.getInstance(nodeId)
                                         .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
+                                    // The restored project can name other files than the new one.
+                                    await (options.fromGit ? runWithoutComposeWarnings(up) : up());
                                 },
                             );
                             // The compose file this apply found is not the

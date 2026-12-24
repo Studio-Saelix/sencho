@@ -56,7 +56,7 @@ Sencho fetches the compose files, validates the merged result with `docker compo
 |-----------|--------------|
 | Stack name already exists | Sencho returns **409** with "Stack already exists" and changes nothing. Pick a different name or remove the existing stack. |
 | Repository unreachable or auth failed | The fetch fails before anything is created. The form stays open with an error describing the cause. |
-| Fetched compose fails validation | No stack directory and no Git source row are created. The error shows the `docker compose config` message. |
+| Fetched compose fails validation | No stack directory and no Git source row are created. The error gives the reason: a rule from [What a pull materializes](#what-a-pull-materializes), or what `docker compose config` reported when Sencho can show it. |
 | Fetch and validation succeed, optional deploy fails | The stack and source are kept. The toast reads "Stack created, but deploy failed: ..." and you retry the deploy from the editor. |
 
 ## Configure a source
@@ -167,7 +167,7 @@ Creating a stack with **Deploy now** also holds the stack operation lock from be
 
 Every repository-local input the project needs is materialized: the ordered compose files, implicit `compose.override.*` files, recursive `include:` and `extends.file` dependencies, service env files, file-backed configs and secrets, label files, and build contexts with `.dockerignore` semantics. The set is recorded in a versioned managed-project manifest, and each pull stages a candidate validated with the exact deployment invocation before anything on disk changes.
 
-Inputs that cannot be reproduced safely fail the pull with a message that gives the reason and names the path or the compose file that declares it: URL includes, Git LFS pointers, submodule contents, symbolic links, oversized build contexts, and `include` or `extends` declarations, or an `env_file` in an `include` entry, that point outside the repository or use dynamic `${VAR}` paths. Nothing is applied until the declaration is fixed. Absolute host paths, host bind mounts, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
+Inputs that cannot be reproduced safely fail the pull with a message that gives the reason. It also names the path or the compose file that declares it, except that a URL and the path of an env, label, config or secret file appear as `[redacted]`: URL includes, Git LFS pointers, submodule contents, symbolic links, oversized build contexts, and `include` or `extends` declarations, or an `env_file` in an `include` entry, that point outside the repository or use dynamic `${VAR}` paths. Nothing is applied until the declaration is fixed. Absolute host paths, host bind mounts, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
 
 The project is bounded by file count, total bytes, per-file size, path depth, and build-context size, each adjustable with a `GITSOURCE_*` variable (see [Configuration](/getting-started/configuration)). Crossing a bound refuses the pull with the counts so far. Which Git features are supported at all is listed in [Git transport support](/features/git-transport-support).
 
@@ -176,14 +176,19 @@ Compose files from a repository follow these rules:
 - They are UTF-8 text with a YAML mapping at the top level, and every path in them is plain text. An override or included file that is empty or holds only comments is accepted.
 - The only YAML tags are `!reset`, `!override`, `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!map` and `!!seq`.
 - `!reset` is not used in a mapping that also has a merge key (`<<`) or an alias as a key.
-- Inside `include`, the only tags are `!!str`, `!!map` and `!!seq`, and no key is an alias. An entry has only the keys `path`, `project_directory`, `env_file` and `interpolation`, in lower case. Quote a `project_directory` that does not start with a letter, `_`, `.` or `/`, or that is a number.
+- Inside `include`, the only tags are `!!str`, `!!map` and `!!seq`, and no key is an alias. An entry has only the keys `path`, `project_directory`, `env_file` and `interpolation`, in lower case. Quote a `project_directory` that is a number, or that does not start with a letter, `_`, `./` or `../`, or with a dot and then a letter or `_`.
 - The paths of `include`, `extends.file` and `project_directory`, and of an `env_file` in an `include` entry, are written out, with `/` between folders and without `$`, `\` or `:`. They do not start with `github.com/`, and all but `project_directory` end in a file name.
 - `project_directory` names a directory inside the project, and an `env_file` in an `include` entry names a file inside it.
-- For a stack with one compose file and no project directory, the `.env` file from the repository does not set `COMPOSE_FILE`. List every compose file in the Git source instead.
+- A merge key (`<<`) does not bring in `services`, `jobs`, `include`, `configs` or `secrets`, whole entries of those sections, or a service's `env_file`, `label_file`, `build`, `volumes` or `extends`. Write those out where they are used. Merging other keys, such as `restart` or `logging`, is accepted.
+- For a stack with one compose file and no project directory, the `.env` file from the repository, and any project env file it holds, does not set `COMPOSE_FILE`. List every compose file in the Git source instead.
 
 A pull that was fetched earlier is checked again when you apply it. For a source with [encrypted files](/features/git-secrets), the message can ask you to pull again, and the new pull shows the reason.
 
-A service's `env_file` or `label_file` can be an absolute path on the host. When Docker Compose does not accept a project that names one, the message says what to check and leaves out the text from Docker Compose, because that text can quote the file. To see it, run `docker compose config` in a checkout of the repository on that host.
+A service's `env_file` or `label_file` can be an absolute path on the host. A path that contains `\` counts as one too. Sencho must be able to read the file at that same path, so when Sencho runs in a container, mount its folder at the same path inside the container.
+
+If Docker Compose does not accept a project that names a host `label_file`, or cannot read a host `env_file`, the message says what to check and leaves out the text from Docker Compose. During an apply, and in a deploy that follows an apply or a create, the same goes for every `env_file` and `label_file` of the stack. For any other error in a project that names only `env_file`, the message shows the text from Docker Compose. To see the full text, check out the repository on that host and run `docker compose -f <compose file> config --quiet`, with one `-f` for each file in the source's list, and `--project-directory` if the source sets one. If that command succeeds, check that Sencho can read the file at that path.
+
+When a stack from Git names an `env_file` or a `label_file`, its deploy output and deploy errors also leave out the warnings of Docker Compose, such as the one for a variable that is not set. The error that stopped the deploy, such as `pull access denied`, is still shown.
 
 ## Failure, rollback, and detach
 
@@ -232,11 +237,11 @@ Some read-only views, such as the dependency graph, drift snapshot, and networki
   </Accordion>
 
   <Accordion title="Compose validation failed">
-    Sencho runs `docker compose config` against the incoming content before letting you apply. Common causes: unresolved `${VAR}` interpolation (commit a `.env` next to the compose file and enable sibling `.env` sync), invalid `include:` paths, a repository `.env` that sets `COMPOSE_FILE`, or schema issues from a recent change. When the candidate includes a decrypted secret file, the banner shows a fixed message instead of the Compose diagnostic. Validation has a 10-second budget, so an unusually large compose may need splitting.
+    Sencho runs `docker compose config` against the incoming content before letting you apply. Common causes: unresolved `${VAR}` interpolation (commit a `.env` next to the compose file and enable sibling `.env` sync), invalid `include:` paths, a repository `.env` that sets `COMPOSE_FILE`, or schema issues from a recent change. When the candidate includes a decrypted secret file, the banner shows a fixed message instead of the Compose diagnostic. Validation has a 30-second budget, so an unusually large compose may need splitting.
   </Accordion>
 
   <Accordion title="Cannot materialize the complete project">
-    The create or pull stopped before anything on disk changed, and the message names the compose file and the reason. Common causes: a compose file saved in an encoding other than UTF-8, a YAML tag outside the accepted list, or an `include` or `extends.file` path that holds `$` or `\`. Fix the file in the repository, then pull again. The full list of rules is in [What a pull materializes](#what-a-pull-materializes).
+    The create or pull stopped before anything on disk changed, and the message gives the reason. For a compose file rule, it also names the compose file. Common causes: a compose file saved in an encoding other than UTF-8, a YAML tag outside the accepted list, or an `include` or `extends.file` path that holds `$` or `\`. Fix the file in the repository, then pull again. The main rules are in [What a pull materializes](#what-a-pull-materializes).
   </Accordion>
 
   <Accordion title="Local conflicts block apply">

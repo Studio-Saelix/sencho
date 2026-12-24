@@ -452,6 +452,16 @@ describe('Git source compose file shape', () => {
         ];
         const cases: Array<{ name: string; key: Key; tree: Tree }> = [
             ...spellings.flatMap(({ name, tree }) => (['env_file', 'label_file'] as const).map((key) => ({ name: `${key}, ${name}`, key, tree: tree(key) }))),
+            ...(['env_file', 'label_file'] as const).map((key) => ({
+                name: `${key}, a path with a backslash that also names a repository file`,
+                key,
+                tree: { 'compose.yaml': service(`    ${key}: 'a\\b/../../outside.env'\n`), 'outside.env': 'A=1\n' } as Tree,
+            })),
+            {
+                name: 'env_file, an optional path with a backslash',
+                key: 'env_file',
+                tree: { 'compose.yaml': service("    env_file: [{ path: 'a\\b/../../outside.env', required: false }]\n") },
+            },
             { name: 'env_file, the long form', key: 'env_file', tree: { 'compose.yaml': service(`    env_file: [{ path: ${OUTSIDE}, required: false, format: raw }]\n`) } },
         ];
 
@@ -575,6 +585,62 @@ describe('Git source compose file shape', () => {
                 const error = await applyOver(WEB, (dir) => fsp.writeFile(path.join(dir, '.env'), 'COMPOSE_FILE=other.yaml\n'));
                 expect(error).toContain(messages.UNREADABLE_PROJECT);
                 expectNothingKept();
+            });
+
+            it('treats a folder it refuses like one that names both kinds of file', async () => {
+                const stackName = `shape-refused-${counter}`;
+                commit({ 'compose.yaml': WEB });
+                await create(stackName);
+                await fsp.writeFile(path.join(process.env.COMPOSE_DIR!, stackName, 'compose.yaml'), utf16le(WEB));
+                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
+                await expect(GitSourceService.getInstance().assertDeployFilesReadable(stackName, NodeRegistry.getInstance().getDefaultNodeId()))
+                    .rejects.toThrow(messages.UNREADABLE_PROJECT);
+            });
+
+            it('reads every compose file of the applied project', async () => {
+                const stackName = `shape-files-${counter}`;
+                commit({ 'compose.yaml': WEB, 'extra.yaml': `services:\n  web:\n    label_file: ${OUTSIDE}\n` });
+                await create(stackName, { composePaths: ['compose.yaml', 'extra.yaml'] });
+                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
+                await expect(GitSourceService.getInstance().assertDeployFilesReadable(stackName, NodeRegistry.getInstance().getDefaultNodeId()))
+                    .rejects.toThrow(messages.UNREADABLE_PROJECT);
+            });
+
+            it('checks no project that deploys from decrypted files', async () => {
+                const stackName = `shape-encrypted-${counter}`;
+                commit({ 'compose.yaml': service(`    label_file: ${OUTSIDE}\n`) });
+                await create(stackName);
+                const exact = vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error('refused'));
+                const check = () => GitSourceService.getInstance().assertDeployFilesReadable(stackName, NodeRegistry.getInstance().getDefaultNodeId());
+                await expect(check()).rejects.toThrow(messages.UNREADABLE_PROJECT);
+                exact.mockClear();
+                const { GitProjectManifestService } = await import('../services/GitProjectManifestService');
+                const manifests = GitProjectManifestService.getInstance();
+                const { repo_url, branch } = DatabaseService.getInstance().getGitSource(stackName)!;
+                const manifest = await manifests.readManifest(stackName, repo_url, branch);
+                if (manifest === null || 'corrupt' in manifest) throw new Error('no manifest');
+                const [input] = manifest.inputs;
+                vi.spyOn(manifests, 'readManifest').mockResolvedValue({ ...manifest, inputs: [{ ...input, encryption: 'sops-age' }] });
+                await check();
+                expect(exact).not.toHaveBeenCalled();
+            });
+
+            it('gives the reason of a refusal that Sencho wrote, and no cause with its own message', async () => {
+                const stackName = `shape-reasons-${counter}`;
+                commit({ 'compose.yaml': service(`    label_file: ${OUTSIDE}\n`) });
+                await create(stackName);
+                const { DataRestoreFenceError } = await import('../helpers/dataRestoreFenceError');
+                const exact = vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation');
+                const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+                const refusal = () => GitSourceService.getInstance().assertDeployFilesReadable(stackName, nodeId).then(() => null, (e: Error) => e);
+                for (const own of [new DataRestoreFenceError('data'), new expansionGuard.ComposeExpansionRefusal('too large')]) {
+                    exact.mockRejectedValue(own);
+                    expect(await refusal()).toBe(own);
+                }
+                exact.mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
+                const error = await refusal();
+                expect(error?.message).toBe(messages.UNREADABLE_PROJECT);
+                expect(error?.cause).toBeUndefined();
             });
 
             it('runs no check of its own when no service names a file', async () => {
