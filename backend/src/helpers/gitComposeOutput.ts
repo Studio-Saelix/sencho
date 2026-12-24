@@ -3,6 +3,7 @@ import { spawn } from 'child_process';
 import { promises as fsPromises } from 'fs';
 import path from 'path';
 import type { ServiceFileKey } from '../services/ComposeInputDiscoveryService';
+import type { RunInput } from '../types/gitProjectManifest';
 import { DatabaseService } from '../services/DatabaseService';
 import { gitSecretsAreaBase } from '../services/gitops/managedPaths';
 import { NodeRegistry } from '../services/NodeRegistry';
@@ -13,18 +14,26 @@ import { actionServices, composeActionIndex } from './composeInvocation';
 /**
  * What Sencho keeps of the output of Docker Compose for a project from Git.
  *
- * Compose quotes an env or label file in two ways: in a warning about a
- * variable the file names, and in the error for a file it cannot parse. The
- * wording plays no part here:
+ * The project can name files that the repository does not hold, and Compose can
+ * quote them. The wording of a message plays no part here. What counts is when
+ * Compose opens the file:
  *
- * - warnings are not written, because Compose is asked for errors only;
- * - the output of a command is left out when Compose does not accept the
- *   project, which a run of `config --quiet` tells before the command, and
- *   Sencho says what to check instead.
+ * - An env or label file is read with the project. Compose quotes it in a
+ *   warning about a variable the file names, and in the error for a file it
+ *   cannot parse. Warnings are not written, because Compose is asked for errors
+ *   only. The output of a command is left out when Compose does not accept the
+ *   project, which a run of `config --quiet` tells before the command. Once the
+ *   project is accepted, Compose has read these files and does not quote them.
+ * - A build input or a seccomp profile is opened only while Compose runs the
+ *   command, so `config` accepts the project whatever the file holds, and a
+ *   build prints lines of it even when it succeeds. Docker also quotes the
+ *   profile, and what a Dockerfile says of the user and the command, each time
+ *   it cannot start a container. When the project can name one outside the
+ *   stack folder, the output of each command that builds, creates or starts is
+ *   always left out.
  *
- * Once the project is accepted, the files have been read, and an error has
- * another cause. It is shown as it is. A project that names no such file, or
- * that does not come from Git, is not affected.
+ * In both cases Sencho says what to check instead. Any other output is shown as
+ * it is. A project that does not come from Git is not affected.
  */
 
 /** Compose accepts the project once it leaves the service env files unread. */
@@ -37,13 +46,32 @@ export const UNREADABLE_PROJECT = 'Docker Compose did not accept this project. '
   + 'Check that each env_file and label_file exists and that each line in it is KEY=value, then check the compose files. '
   + 'The message from Docker Compose is left out, because it can quote one of those files.';
 
+/** The check whether Compose accepts the project did not finish, so nothing is known about the project. */
+export const UNCHECKED_PROJECT = 'Docker Compose failed, and Sencho could not finish its check of this project. '
+  + 'Run "docker compose config" in the stack folder on the host to see whether the project is accepted. '
+  + 'The message from Docker Compose is left out, because it can quote an env_file or label_file of the project.';
+
+/** A command failed that can open a build input or a seccomp profile outside the repository. */
+export const RUN_INPUT_FAILURE = 'Docker Compose failed. '
+  + 'Its message is left out, because this project can use a build input or a seccomp profile from outside the repository, and the message can quote it. '
+  + 'Run the same action with Docker Compose in the stack folder on the host to see why.';
+
+/** Docker did not start a container that can hold text from outside the repository. */
+export const CONTAINER_START_FAILURE = 'Docker could not start the container. '
+  + 'Its message is left out, because the container can use a build input or a seccomp profile from outside the repository, and the message can quote it. '
+  + 'Run "docker start" with the name of the container on the host to see why.';
+
 /** A helper container ran Compose on the project of Sencho itself, and that project is from Git. */
 export const OWN_PROJECT_FAILURE = 'Docker Compose failed for the project that runs Sencho. '
-  + 'Run "docker compose config" in its folder on the host to see why. '
-  + 'The message from Docker Compose is left out, because it can quote an env or label file of the project.';
+  + 'Run "docker compose config" in its folder on the host to check the project, then run the update there to see why it fails. '
+  + 'The message from Docker Compose is left out, because it can quote a file that the project names.';
 
-/** Sent once in place of the output of a command on a project Compose does not accept. */
-export const LEFT_OUT_STREAM = '=== The output of Docker Compose is left out, because it can quote an env or label file of this project ===\n';
+/** Sent once in place of the output of a command, by why it is left out. */
+export const LEFT_OUT_STREAM: Readonly<Record<LeftOutReason, string>> = {
+  'refused': '=== The output of Docker Compose is left out, because it can quote an env or label file of this project ===\n',
+  'unchecked': '=== The output of Docker Compose is left out, because it can quote an env or label file of this project ===\n',
+  'run-input': '=== The output of Docker Compose is left out, because it can quote a build input or a seccomp profile from outside the repository ===\n',
+};
 
 /**
  * What to say when Compose does not accept a project that can read env or label
@@ -88,35 +116,100 @@ export async function isGitProject(stackName: string, nodeId: number): Promise<b
   return deployedByGitRollout(path.resolve(composeDir, stackName), composeDir);
 }
 
-/**
- * The service keys that name a file in the project of `stackName`, when it is
- * from Git. Empty when what Compose writes about it can be shown as it is.
- */
-export async function gitServiceFileKeys(stackName: string, nodeId: number): Promise<readonly ServiceFileKey[]> {
-  if (!await isGitProject(stackName, nodeId)) return [];
+/** The files a project names that Compose can quote. */
+export interface ProjectReads {
+  /** The service keys that name a file, in the stack folder or not. */
+  fileKeys: readonly ServiceFileKey[];
+  /** Those that can name one outside the stack folder. */
+  hostFileKeys: readonly ServiceFileKey[];
+  /** What Compose can open outside the stack folder only while it runs a command. */
+  runInputs: readonly RunInput[];
+}
+
+/** A project that names no such file. */
+const NO_READS: ProjectReads = { fileKeys: [], hostFileKeys: [], runInputs: [] };
+
+/** The files that the project of `stackName` names, when it is from Git. None for any other project. */
+export async function gitProjectReads(stackName: string, nodeId: number): Promise<ProjectReads> {
+  if (!await isGitProject(stackName, nodeId)) return NO_READS;
   const { GitSourceService } = await import('../services/GitSourceService');
-  return GitSourceService.getInstance().liveServiceFileKeys(stackName, nodeId);
+  const reads = await GitSourceService.getInstance().liveProjectReads(stackName, nodeId);
+  rememberOutsideInputs(stackName, nodeId, reads);
+  return reads;
+}
+
+/** An input outside the stack folder whose text a container or an image keeps. */
+export type OutsideInput = 'label_file' | RunInput;
+
+const outsideInputsKey = (stackName: string, nodeId: number): string => `git_outside_inputs:${nodeId}:${stackName}`;
+
+function parseOutsideInputs(stored: string | null): Set<OutsideInput> {
+  const inputs = stored?.split(',') ?? [];
+  return new Set((['label_file', 'build', 'seccomp'] as const).filter((input) => inputs.includes(input)));
+}
+
+function rememberedOutsideInputs(stackName: string, nodeId: number): Set<OutsideInput> {
+  return parseOutsideInputs(DatabaseService.getInstance().getSystemState(outsideInputsKey(stackName, nodeId)));
+}
+
+/**
+ * Remember that the project names such an input. A container and an image
+ * outlive the compose files they were made from, and neither says which files
+ * those were.
+ */
+function rememberOutsideInputs(stackName: string, nodeId: number, reads: ProjectReads): void {
+  const known = rememberedOutsideInputs(stackName, nodeId);
+  const before = known.size;
+  if (reads.hostFileKeys.includes('label_file')) known.add('label_file');
+  for (const input of reads.runInputs) known.add(input);
+  if (known.size > before) DatabaseService.getInstance().setSystemState(outsideInputsKey(stackName, nodeId), [...known].join(','));
+}
+
+/** What the containers and images of a stack from Git can hold from outside its folder. Empty for any other stack. */
+export async function deployedOutsideInputs(stackName: string, nodeId: number): Promise<ReadonlySet<OutsideInput>> {
+  if (!await isGitProject(stackName, nodeId)) return new Set();
+  await gitProjectReads(stackName, nodeId);
+  return rememberedOutsideInputs(stackName, nodeId);
+}
+
+/** Whether any stack from Git on the node, a deleted one too, can have used such an input from outside its folder. */
+export function anyRunInput(nodeId: number, input: RunInput): boolean {
+  return DatabaseService.getInstance().listSystemState(outsideInputsKey('', nodeId)).some((stored) => parseOutsideInputs(stored).has(input));
 }
 
 /** How to run one Compose command and what to keep of its output. */
 export interface GitComposeCommand {
   /** The arguments to spawn `docker` with. */
   spawnArgs: string[];
-  /** The keys that name a file this command may read and quote. Empty when its output is shown as it is. */
+  /** The keys that name a file this command may read and quote. */
   fileKeys: readonly ServiceFileKey[];
+  /** What this command can quote from outside the stack folder. */
+  runInputs: readonly RunInput[];
+}
+
+/** The actions that can write text of each input. An image and a container keep it, so a start without a build can too. */
+const QUOTED_BY: Readonly<Record<RunInput, ReadonlySet<string>>> = {
+  build: new Set(['build', 'create', 'restart', 'run', 'start', 'up']),
+  seccomp: new Set(['create', 'restart', 'run', 'start', 'up']),
+};
+
+function quotedRunInputs(args: readonly string[], runInputs: readonly RunInput[]): RunInput[] {
+  const action = args[composeActionIndex(args)];
+  return runInputs.filter((input) => QUOTED_BY[input].has(action));
 }
 
 /** The rule for `args`, a `docker` command that runs in `cwd`. */
 export async function gitComposeCommand(args: string[], cwd: string, nodeId: number): Promise<GitComposeCommand> {
-  const plain: GitComposeCommand = { spawnArgs: args, fileKeys: [] };
+  const plain: GitComposeCommand = { spawnArgs: args, fileKeys: [], runInputs: [] };
   if (args[0] !== 'compose' || args[composeActionIndex(args)] === 'version') return plain;
   const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
   const stackDir = path.resolve(cwd);
   if (path.dirname(stackDir) !== composeDir) return plain;
-  const named = await gitServiceFileKeys(path.basename(stackDir), nodeId);
+  const reads = await gitProjectReads(path.basename(stackDir), nodeId);
+  const runInputs = quotedRunInputs(args, reads.runInputs);
   // This flag leaves the env files unread. A label file is still read.
-  const fileKeys = args.includes('--no-env-resolution') ? named.filter((key) => key !== 'env_file') : named;
-  return fileKeys.length === 0 ? plain : { spawnArgs: ['--log-level', 'error', ...args], fileKeys };
+  const fileKeys = args.includes('--no-env-resolution') ? reads.fileKeys.filter((key) => key !== 'env_file') : reads.fileKeys;
+  return { spawnArgs: fileKeys.length === 0 ? args : ['--log-level', 'error', ...args], fileKeys, runInputs };
 }
 
 /** The command a check stands for. */
@@ -168,41 +261,56 @@ async function checkProject(command: ComposeCommandContext, flags: readonly stri
 }
 
 /**
- * Whether what a command writes can hold the text of an env or label file:
- * Compose does not accept its project, or the check for that cannot run. A
- * `config` is that check, so what it writes when it fails always can.
+ * Why the output of a command is left out: Compose does not accept the project,
+ * the check for that did not finish, or the command can quote a file outside the
+ * stack folder that no check covers.
  */
-export async function canQuoteServiceFile(command: ComposeCommandContext, { fileKeys }: GitComposeCommand): Promise<boolean> {
-  if (fileKeys.length === 0) return false;
-  if (command.args[composeActionIndex(command.args)] === 'config') return true;
-  try {
-    return await checkProject(command, []) !== null;
-  } catch {
-    // The command itself reports what stops it, a missing Docker CLI for example.
-    return true;
+export type LeftOutReason = 'refused' | 'unchecked' | 'run-input';
+
+/**
+ * Why what a command writes can hold the text of a file the project names, or
+ * null when it cannot. A `config` is itself the check whether Compose accepts
+ * the project, so what it writes when it fails always can.
+ */
+export async function leftOutReason(command: ComposeCommandContext, rule: GitComposeCommand): Promise<LeftOutReason | null> {
+  if (rule.fileKeys.length > 0) {
+    if (command.args[composeActionIndex(command.args)] === 'config') return 'refused';
+    try {
+      if (await checkProject(command, []) !== null) return 'refused';
+    } catch {
+      // The command itself reports what stops it, a missing Docker CLI for example.
+      return 'unchecked';
+    }
   }
+  return rule.runInputs.length > 0 ? 'run-input' : null;
 }
 
-/** What to say for a command that failed on a project Compose does not accept. */
-export async function unacceptedProjectMessage(
+/** What to say for a command that failed and whose output is left out. */
+export async function leftOutMessage(
   command: ComposeCommandContext,
   { fileKeys }: GitComposeCommand,
+  reason: LeftOutReason,
 ): Promise<string> {
+  if (reason === 'unchecked') return UNCHECKED_PROJECT;
   try {
-    return await hostFileFailure(fileKeys, () => checkProject(command, ['--no-env-resolution']));
+    if (reason === 'refused') return await hostFileFailure(fileKeys, () => checkProject(command, ['--no-env-resolution']));
+    // The check opens no build input, so what it says about the project can be shown.
+    const refusal = fileKeys.length === 0 ? await checkProject(command, []) : null;
+    return refusal ?? RUN_INPUT_FAILURE;
   } catch {
-    return UNREADABLE_PROJECT;
+    return reason === 'refused' ? UNCHECKED_PROJECT : RUN_INPUT_FAILURE;
   }
 }
 
 /**
  * What to show for a command that failed: `message`, the words of Compose, or
- * Sencho's own when those can quote an env or label file.
+ * Sencho's own when those can quote a file the project names.
  */
 export async function shownComposeFailure(
   command: ComposeCommandContext,
   rule: GitComposeCommand,
   message: string,
 ): Promise<string> {
-  return await canQuoteServiceFile(command, rule) ? unacceptedProjectMessage(command, rule) : message;
+  const reason = await leftOutReason(command, rule);
+  return reason === null ? message : leftOutMessage(command, rule, reason);
 }

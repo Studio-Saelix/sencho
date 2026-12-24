@@ -27,6 +27,8 @@ export interface EnvFileInfo {
   isInterpolationSource: boolean;
   isInjectionSource: boolean;
   declaringServices: string[];
+  /** The file is outside the repository, so its variables are not listed. Absent on older nodes. */
+  outsideRepository?: boolean;
 }
 
 export interface EnvInventory {

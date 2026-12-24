@@ -18,7 +18,7 @@ import { isDebugEnabled } from '../utils/debug';
 import { redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { isPathWithinBase, isValidRelativeStackPath } from '../utils/validation';
 import { gitSourceLocalComposeFiles, PRIMARY_COMPOSE_FILENAME } from '../utils/gitComposeFiles';
-import { ComposeInputDiscoveryService, type ContextCopyPlan, type ServiceFileKey } from './ComposeInputDiscoveryService';
+import { ComposeInputDiscoveryService, type ContextCopyPlan } from './ComposeInputDiscoveryService';
 import { GitProjectManifestService, PromoteGenerationError } from './GitProjectManifestService';
 import { GitChangePlanService } from './GitChangePlanService';
 import { DriftLedgerService } from './DriftLedgerService';
@@ -94,7 +94,7 @@ import { managedAreaBase } from './gitops/managedPaths';
 import { getRegistryDeliveryContext, getRegistryDeliveryLockContext } from '../helpers/registryDeliveryContext';
 import { copyPreparedPayloadDirectory } from '../helpers/registryDeliveryMaterialize';
 import { runDockerCompose as spawnDockerCompose } from '../helpers/dockerComposeRunner';
-import { hostFileFailure } from '../helpers/gitComposeOutput';
+import { gitProjectReads, hostFileFailure, type ProjectReads } from '../helpers/gitComposeOutput';
 import { prepareComposeAdmission, type FsWorkLeaseLike } from '../helpers/composeArgvFence';
 import { getErrorMessage } from '../utils/errors';
 import {
@@ -2156,12 +2156,13 @@ export class GitSourceService {
         }
         const result = await this.runDockerCompose(args, candidateAbs, 30_000);
         if (result.code === 0) return { ok: true };
-        const timeoutHint = result.stderr.includes('Validation timed out') ? ' (docker compose config timed out after 30s)' : '';
+        const timedOut = result.stderr.includes('Validation timed out');
+        const timeoutHint = timedOut ? ' (docker compose config timed out after 30s)' : '';
         const messageOf = (run: typeof result) => publicComposeValidationError(run.stderr, run.code, candidateAbs, dataDir);
         // A run that was not admitted never started Compose.
         const error = hostFileKeys.length === 0 || result.notAdmitted
             ? messageOf(result)
-            : await hostFileFailure(hostFileKeys, async () => {
+            : timedOut ? 'Docker Compose did not finish its check of this project' : await hostFileFailure(hostFileKeys, async () => {
                 const rerun = await this.runDockerCompose([...args, '--no-env-resolution'], candidateAbs, 30_000);
                 return rerun.code === 0 ? null : messageOf(rerun);
             });
@@ -2287,17 +2288,19 @@ export class GitSourceService {
     }
 
     /**
-     * The service keys in the stack folder that name a file. Any of these files
-     * can be one the repository does not hold, an optional one for example. Both
-     * keys are returned for a folder that cannot be read the way Compose reads it.
+     * The files that the project in the stack folder names and Compose can quote.
+     * An env or label file inside the folder counts too: the repository need not
+     * hold it, an optional one for example. Everything is returned for a folder
+     * that cannot be read the way Compose reads it.
      */
-    async liveServiceFileKeys(stackName: string, nodeId: number): Promise<readonly ServiceFileKey[]> {
+    async liveProjectReads(stackName: string, nodeId: number): Promise<ProjectReads> {
         const both = ['env_file', 'label_file'] as const;
+        const everything: ProjectReads = { fileKeys: both, hostFileKeys: both, runInputs: ['build', 'seccomp'] };
         try {
             const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
             // The name as the compose folder lists it, not as the caller spells it.
             const folder = (await fsPromises.readdir(composeDir)).find((name) => name === stackName);
-            if (folder === undefined) return both;
+            if (folder === undefined) return everything;
             const stackDir = path.resolve(composeDir, folder);
             const spec = DatabaseService.getInstance().getGitSource(stackName)?.applied_deploy_spec;
             const files = spec?.files.length ? spec.files : [PRIMARY_COMPOSE_FILENAME];
@@ -2306,18 +2309,18 @@ export class GitSourceService {
             const discovery = ComposeInputDiscoveryService.getInstance();
             const primary = path.resolve(stackDir, files[0]);
             // Inline barriers at the access sink (CodeQL path-injection).
-            if (!stackDir.startsWith(composeDir + path.sep) || !primary.startsWith(composeDir + path.sep)) return both;
+            if (!stackDir.startsWith(composeDir + path.sep) || !primary.startsWith(composeDir + path.sep)) return everything;
             await fsPromises.access(primary);
-            if (await discovery.composeFileVariableRefusal(stackDir, files, contextDir, envFiles) !== null) return both;
-            const { refusal, fileKeys } = await discovery.checkStagedProject(stackDir, files, contextDir);
-            return refusal === null ? fileKeys : both;
+            if (await discovery.composeFileVariableRefusal(stackDir, files, contextDir, envFiles) !== null) return everything;
+            const { refusal, ...reads } = await discovery.checkStagedProject(stackDir, files, contextDir);
+            return refusal === null ? reads : everything;
         } catch (err) {
             console.warn(
-                '[GitSource] Could not list the env and label files of %s: %s',
+                '[GitSource] Could not list the files that the project of %s names: %s',
                 sanitizeForLog(stackName),
                 sanitizeForLog(getErrorMessage(err, 'unknown')),
             );
-            return both;
+            return everything;
         }
     }
 
@@ -2327,7 +2330,7 @@ export class GitSourceService {
      * does not accept stops before them.
      */
     private async assertServiceFilesReadable(stackName: string, nodeId: number): Promise<void> {
-        if ((await this.liveServiceFileKeys(stackName, nodeId)).length === 0) return;
+        if ((await this.liveProjectReads(stackName, nodeId)).fileKeys.length === 0) return;
         await ComposeService.getInstance(nodeId).validateExactComposeInvocation(stackName);
     }
 
@@ -2337,6 +2340,8 @@ export class GitSourceService {
      * no Compose output, so there is nothing to check for it.
      */
     async assertDeployFilesReadable(stackName: string, nodeId: number): Promise<void> {
+        // Notes what the containers will hold; no Compose command does for an overlay.
+        await gitProjectReads(stackName, nodeId);
         const src = DatabaseService.getInstance().getGitSource(stackName);
         const manifest = src
             ? await GitProjectManifestService.getInstance().readManifest(stackName, src.repo_url, src.branch)

@@ -45,6 +45,7 @@ import type {
     ManifestBounds,
     ParsedDeclaredInputs,
     RefusalInfo,
+    RunInput,
 } from '../types/gitProjectManifest';
 
 // COMPOSE_OVERRIDE_FILENAMES holds the override filenames docker compose can
@@ -166,6 +167,8 @@ export interface StagedProjectCheck {
     fileKeys: ServiceFileKey[];
     /** Those that name one outside it: a host path, or a path that holds a variable. */
     hostFileKeys: ServiceFileKey[];
+    /** What it can open outside the project only while Compose runs a command. */
+    runInputs: RunInput[];
 }
 
 /** Kinds whose declared paths must be treated as sensitive. */
@@ -664,7 +667,7 @@ export class ComposeInputDiscoveryService {
         composeFiles: string[],
         contextDir: string | null,
     ): Promise<StagedProjectCheck> {
-        const refused = (refusal: string): StagedProjectCheck => ({ refusal, fileKeys: [], hostFileKeys: [] });
+        const refused = (refusal: string): StagedProjectCheck => ({ refusal, fileKeys: [], hostFileKeys: [], runInputs: [] });
         const refusals: RefusalInfo[] = [];
         const ordered: Array<{ path: string; content: string }> = [];
         const base = path.resolve(rootDir);
@@ -705,6 +708,7 @@ export class ComposeInputDiscoveryService {
             refusal: null,
             fileKeys: [...new Set(kinds.filter(isServiceFileKey))],
             hostFileKeys: [...new Set(hostKinds.filter(isServiceFileKey))],
+            runInputs: parsed.runInputs,
         };
     }
 

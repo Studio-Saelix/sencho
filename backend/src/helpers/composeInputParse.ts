@@ -52,6 +52,7 @@ import type {
     InputDependencyKind,
     InputRole,
     ParsedDeclaredInputs,
+    RunInput,
 } from '../types/gitProjectManifest';
 import { composeShapeError, foldLineBreaks, isBlankYaml, repositoryFileError, repositoryPathError, SEPARATOR_ERROR, withoutSeparators } from './composeFileShape';
 
@@ -158,6 +159,18 @@ interface ComposeRefs {
     walkedChars: number;
     /** Set once the project reaches a read limit; no further file is read. */
     walkStopped: boolean;
+    /** What the project opens outside itself only while Compose runs a command. */
+    runInputs: Set<RunInput>;
+    /** The build folders and climbing Dockerfiles of each service, across all files. */
+    buildPaths: Map<string, BuildPaths>;
+    /** Set once a service extends another, so a build can combine two services. */
+    hasExtends: boolean;
+}
+
+/** One service's build folders and Dockerfile paths that climb with `..`. */
+interface BuildPaths {
+    contexts: Set<string>;
+    climbing: Set<string>;
 }
 
 /**
@@ -772,12 +785,81 @@ function collectBindMounts(volumes: unknown, fromFile: string, refs: ComposeRefs
     }
 }
 
+/** A build folder that is always fetched. */
+const FETCHED_CONTEXT = /^(?:https?|git|ssh):\/\//;
+/** A build folder that is fetched, or that an image, a service or a target supplies, unless its text is also a path. */
+const NAMED_CONTEXT = /^(?:docker-image:\/\/|git@|github\.com\/|service:|target:)/;
+
+/**
+ * Whether a build folder is none of the host. A named one with `..` is read as
+ * a path by some versions of Compose and the builder.
+ */
+function isSuppliedContext(folder: string): boolean {
+    return FETCHED_CONTEXT.test(folder)
+        || (NAMED_CONTEXT.test(folder) && !folder.includes('..') && !isUnplaced(folder));
+}
+
+/**
+ * Whether a path cannot be placed in the stack folder from its text: a host
+ * path, one with a variable, or one with a backslash, which Compose on Linux
+ * reads as part of a name.
+ */
+function isUnplaced(raw: string): boolean {
+    return isHostAbsolutePath(raw) || COMPOSE_VARIABLE.test(raw) || isDynamicPath(raw) || raw.includes('\\');
+}
+
+/** Whether a path that Compose opens while it runs a command can be outside the stack folder. */
+function canBeOutside(raw: string, base: string | null): boolean {
+    return isUnplaced(raw) || isUrl(raw) || resolveWithinBase(base, raw) === null;
+}
+
+/** Note what a build reads outside the stack folder. The builder prints lines of it. */
+function noteBuildInputs(build: unknown, additional: readonly string[], service: string, refs: ComposeRefs, ctx: FileContext): void {
+    const record: Record<string, unknown> = isMapping(build) ? build : { context: build };
+    const context = asString(record.context) ?? '.';
+    const folders = [context, ...additional].filter((folder) => !isSuppliedContext(folder));
+    if (folders.some((folder) => canBeOutside(folder, ctx.runtimeProjectBase))) refs.runInputs.add('build');
+    // A build secret is a file or a variable of the host, which a build step can print.
+    if (Array.isArray(record.secrets) && record.secrets.length > 0) refs.runInputs.add('build');
+
+    const paths = refs.buildPaths.get(service) ?? { contexts: new Set(), climbing: new Set() };
+    refs.buildPaths.set(service, paths);
+    const folder = isSuppliedContext(context) ? '' : resolveWithinBase(ctx.runtimeProjectBase, context);
+    if (folder !== null) paths.contexts.add(folder === '.' ? '' : folder);
+    const dockerfile = asString(record.dockerfile);
+    if (dockerfile === undefined) return;
+    if (isUnplaced(dockerfile)) refs.runInputs.add('build');
+    else if (resolveWithinBase(null, dockerfile) === null) paths.climbing.add(dockerfile);
+}
+
+/**
+ * Whether a Dockerfile path that climbs with `..` leaves the stack folder. The
+ * build folder can come from another file of the project, or from the service
+ * that this one extends.
+ */
+function climbsOutside(refs: ComposeRefs): boolean {
+    const services = [...refs.buildPaths.values()];
+    const groups: BuildPaths[] = refs.hasExtends
+        ? [{
+            contexts: new Set(services.flatMap(({ contexts }) => [...contexts])),
+            climbing: new Set(services.flatMap(({ climbing }) => [...climbing])),
+        }]
+        : services;
+    return groups.some(({ contexts, climbing }) => {
+        // The folder with the fewest levels is the first one a path climbs out of.
+        const levels = (folder: string): number => (folder === '' ? 0 : folder.split('/').length);
+        const shallowest = [...contexts].reduce((a, b) => (levels(b) < levels(a) ? b : a), [...contexts][0] ?? '');
+        return [...climbing].some((dockerfile) => resolveWithinBase(shallowest, dockerfile) === null);
+    });
+}
+
 /** Collect build declarations (context, dockerfile, secrets, additional contexts). */
-function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: FileContext, service: string | null): void {
+function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: FileContext, service: string): void {
     if (!isMapping(build)) {
         const shortContext = stringText(refs, build, 'build', fromFile);
         if (shortContext !== undefined) {
             emitProjectRelative(refs, shortContext, 'build-context', 'build-context', fromFile, ctx, 'compose-file-dir', service);
+            noteBuildInputs(shortContext, [], service, refs, ctx);
         }
         return;
     }
@@ -819,6 +901,7 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
             }
         }
     }
+    noteBuildInputs(build, additional.map(([, value]) => asString(value) ?? ''), service, refs, ctx);
     for (const [, value] of additional) {
         const p = pathText(refs, value, 'build.additional_contexts', fromFile);
         if (p === undefined) continue;
@@ -828,6 +911,16 @@ function collectBuild(build: unknown, fromFile: string, refs: ComposeRefs, ctx: 
             emitProjectRelative(refs, p, 'build-additional-context', 'build-additional-context', fromFile, ctx, 'compose-file-dir', service);
         }
     }
+}
+
+/** Whether a `security_opt` list names a seccomp profile outside the stack folder. Docker can quote its text. */
+function namesOutsideProfile(options: unknown, ctx: FileContext): boolean {
+    return (Array.isArray(options) ? options : []).some((option) => {
+        const text = asString(option) ?? '';
+        const profile = /^seccomp[:=](.*)$/s.exec(text)?.[1];
+        if (profile === undefined) return COMPOSE_VARIABLE.test(text) || isDynamicPath(text);
+        return profile !== 'unconfined' && profile !== 'builtin' && canBeOutside(profile, ctx.runtimeProjectBase);
+    });
 }
 
 /** Walk one service definition for file-backed inputs. */
@@ -858,6 +951,8 @@ function walkService(serviceName: string, service: unknown, fromFile: string, re
 
     if (record.build !== undefined) collectBuild(record.build, fromFile, refs, ctx, serviceName);
     collectBindMounts(record.volumes, fromFile, refs, ctx);
+    if (record.extends !== undefined) refs.hasExtends = true;
+    if (namesOutsideProfile(record.security_opt, ctx)) refs.runInputs.add('seccomp');
 
     // Per-service configs/secrets references are keys into the top-level
     // maps, which the top-level walk emits; nothing to record here.
@@ -1265,7 +1360,7 @@ export function parseDeclaredInputs(
     orderedContents: Array<{ path: string; content: string }>,
     opts: ParseOptions,
 ): ParsedDeclaredInputs {
-    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false };
+    const refs: ComposeRefs = { strict: !opts.reportUnenumerable, inputs: [], dynamic: [], parseErrors: [], capReached: false, walkedChars: 0, walkStopped: false, runInputs: new Set(), buildPaths: new Map(), hasExtends: false };
     const visited = new Set<string>();
     const stack = new Set<string>();
     // Merged (-f) files share the TOP project's bases: the context dir, or
@@ -1297,5 +1392,6 @@ export function parseDeclaredInputs(
     const interpPath = interpRoot ? `${interpRoot}/.env` : '.env';
     emitInput(refs, interpPath, interpPath, interpPath, 'interpolation-env', 'env', '<project>', 'project-root');
 
-    return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors };
+    if (climbsOutside(refs)) refs.runInputs.add('build');
+    return { inputs: refs.inputs, dynamic: refs.dynamic, parseErrors: refs.parseErrors, runInputs: [...refs.runInputs] };
 }

@@ -301,4 +301,13 @@ describe('EnvironmentPanel', () => {
     render(<EnvironmentPanel stackName="demo" />);
     await screen.findByText(/no environment variables are referenced/i);
   });
+
+  it('names an env file outside the repository and says that its variables are not listed', async () => {
+    const outside = { rawPaths: ['/srv/app/web.env'], existence: 'unverifiable', required: true, isInterpolationSource: false, isInjectionSource: true, declaringServices: ['web'], outsideRepository: true };
+    mockedFetch.mockResolvedValue({ ok: true, json: async () => ({ ...INVENTORY, items: [], envFiles: [outside] }) });
+    render(<EnvironmentPanel stackName="demo" />);
+    expect(await screen.findByText('/srv/app/web.env')).toBeInTheDocument();
+    expect(screen.getByText('Its variables are not listed, because the file is outside the repository.')).toBeInTheDocument();
+    expect(screen.getByText('The repository references or defines no environment variables for this stack.')).toBeInTheDocument();
+  });
 });

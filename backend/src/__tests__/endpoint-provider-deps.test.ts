@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ProviderReplacePlan } from '../helpers/endpointProviderReplace';
 import type { HandoffFileSystem } from '../helpers/handoffFile';
 
-const { dockerOptions } = vi.hoisted(() => ({ dockerOptions: vi.fn() }));
+const { dockerOptions, containerStart } = vi.hoisted(() => ({ dockerOptions: vi.fn(), containerStart: vi.fn() }));
 
 vi.mock('child_process', async (original) => ({
   ...(await original<typeof import('child_process')>()),
@@ -14,6 +14,9 @@ vi.mock('dockerode', () => ({
   default: class {
     constructor(options: unknown) {
       dockerOptions(options);
+    }
+    getContainer() {
+      return { start: containerStart };
     }
   },
 }));
@@ -58,6 +61,13 @@ describe('helper Docker client', () => {
     const run = (composeFailureText?: string) => buildDeps({ ...plan, composeFailureText }, null, handoffFs, 1000).compose(['config']);
     expect(await run()).toEqual({ ok: false, output: 'zorp' });
     expect(await run('left out')).toEqual({ ok: false, output: 'left out' });
+  });
+
+  it('says what the plan holds when Docker does not start the container, else what Docker said', async () => {
+    const start = (composeFailureText?: string) => buildDeps({ ...plan, composeFailureText }, null, handoffFs, 1000).docker.start('id');
+    containerStart.mockRejectedValue(new Error('zorp'));
+    await expect(start()).rejects.toThrow('zorp');
+    await expect(start('left out')).rejects.toThrow(/^left out$/);
   });
 
   it('exposes no image prune to the provider helper', () => {

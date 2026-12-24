@@ -15,7 +15,7 @@ import {
 } from '../helpers/selfUpdateEligibility';
 import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './DockerEndpointProvider';
 import { isDebugEnabled } from '../utils/debug';
-import { gitServiceFileKeys, OWN_PROJECT_FAILURE } from '../helpers/gitComposeOutput';
+import { gitProjectReads, OWN_PROJECT_FAILURE } from '../helpers/gitComposeOutput';
 import { NodeRegistry } from './NodeRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -1617,8 +1617,8 @@ class SelfUpdateService {
 
   /**
    * What to say when Compose fails for Sencho's own project, or undefined when
-   * its message can be shown: it can quote an env or label file, and for a
-   * project from Git Sencho does not repeat such a file. That project is on the
+   * its message can be shown: it can quote a file that the project names, and
+   * for a project from Git Sencho does not repeat it. That project is on the
    * local node, which is not always the default one. When it cannot be looked
    * up, the message is left out.
    */
@@ -1628,7 +1628,8 @@ class SelfUpdateService {
       const nodeId = NodeRegistry.getInstance().getLocalNodeId();
       if (nodeId === null) return OWN_PROJECT_FAILURE;
       for (const stackName of new Set([path.basename(workingDir), ...(project ? [project] : [])])) {
-        if ((await gitServiceFileKeys(stackName, nodeId)).length > 0) return OWN_PROJECT_FAILURE;
+        const { fileKeys, runInputs } = await gitProjectReads(stackName, nodeId);
+        if (fileKeys.length > 0 || runInputs.length > 0) return OWN_PROJECT_FAILURE;
       }
       return undefined;
     } catch (error) {

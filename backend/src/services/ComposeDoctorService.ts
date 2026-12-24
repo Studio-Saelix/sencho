@@ -38,6 +38,8 @@ import { getErrorMessage } from '../utils/errors';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { parseUnsetEnvVars, parseMissingRequiredVars, readEnvFileKeys } from '../helpers/envVarParse';
 import { resolveStackEnvSources, type StackEnvSources } from '../helpers/envFileResolution';
+import { shownModel } from './shownModel';
+import { showProxyRoutes } from '../helpers/outsideServiceFiles';
 import { isDataRestoreFenceError } from '../helpers/dataRestoreFenceError';
 import { isSelfStack } from '../helpers/selfStackGuard';
 import { classifyUnsetEnvVars, type LiteralDollarWarning } from '../helpers/unsetEnvClassification';
@@ -459,7 +461,10 @@ export class ComposeDoctorService {
           literalDollarWarnings = rawUnset.length > 0 ? [{ likelySecret: false }] : [];
         }
         try {
-          model = parseEffectiveModel(JSON.parse(result.rendered), stackName);
+          const shown = await shownModel(nodeId, stackName, result.rendered);
+          const parsedModel = parseEffectiveModel(shown.full, stackName);
+          showProxyRoutes(parsedModel, shown);
+          model = parsedModel;
           renderable = true;
         } catch (parseErr) {
           // A V8 parse error can quote a short source excerpt of the rendered

@@ -50,11 +50,11 @@ import {
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import {
-  canQuoteServiceFile,
   gitComposeCommand,
   LEFT_OUT_STREAM,
+  leftOutMessage,
+  leftOutReason,
   shownComposeFailure,
-  unacceptedProjectMessage,
 } from '../helpers/gitComposeOutput';
 import { errorMessageForLog, redactSensitiveText, sanitizeForLog } from '../utils/safeLog';
 import { randomUUID } from 'crypto';
@@ -1744,7 +1744,7 @@ export class ComposeService {
     // The output goes to the progress stream as it comes, so whether it can be
     // shown is known before the command starts. The command runs either way: not
     // every action reads the files that Compose does not accept.
-    const leaveOut = !withholdOutput && await canQuoteServiceFile(inProject, rule);
+    const leaveOut = withholdOutput ? null : await leftOutReason(inProject, rule);
 
     // The files this command opens are matched against a data restore's
     // directory fences here, whatever its caller asked earlier, and admitted
@@ -1789,7 +1789,7 @@ export class ComposeService {
       const sendWithheldNotice = () => {
         if (withheldNoticeSent) return;
         withheldNoticeSent = true;
-        sendOutput(leaveOut ? LEFT_OUT_STREAM : WITHHELD_DECRYPTED_COMPOSE_STREAM);
+        sendOutput(leaveOut ? LEFT_OUT_STREAM[leaveOut] : WITHHELD_DECRYPTED_COMPOSE_STREAM);
       };
 
       const terminateChild = (error: Error) => {
@@ -1902,7 +1902,7 @@ export class ComposeService {
           }
           if (code === 0) resolve();
           else if (throwOnError && leaveOut) {
-            void unacceptedProjectMessage(inProject, rule).then((text) => {
+            void leftOutMessage(inProject, rule, leaveOut).then((text) => {
               const message = redactSensitiveText(text);
               sendOutput(`${message}\n`);
               reject(new Error(message));
@@ -4889,6 +4889,8 @@ export class ComposeService {
        * missing env_file makes the authored render impossible and the caller
        * only needs the teardown model. */
       noEnvResolution?: boolean;
+      /** One more Compose file, by its absolute path, merged after the files of the stack. */
+      overrideFile?: string;
     },
   ): Promise<RenderOutcome> {
     if (!isValidStackName(stackName)) {
@@ -4948,6 +4950,10 @@ export class ComposeService {
       // disabled profile. A declaration-complete observation needs them.
       const composeIndex = composeArgs.indexOf('compose');
       composeArgs.splice(composeIndex >= 0 ? composeIndex + 1 : 0, 0, '--profile', '*');
+    }
+    if (opts?.overrideFile) {
+      await this.ensureExplicitComposeFiles(stackName, composeArgs, true);
+      composeArgs.push('-f', opts.overrideFile);
     }
     composeArgs.push('config');
     if (opts?.noEnvResolution) composeArgs.push('--no-env-resolution');

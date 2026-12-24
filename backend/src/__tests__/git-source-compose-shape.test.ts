@@ -355,7 +355,7 @@ describe('Git source compose file shape', () => {
         const discovery = ComposeInputDiscoveryService.getInstance();
         const real = discovery.discoverFromClone.bind(discovery);
         vi.spyOn(discovery, 'discoverFromClone').mockImplementation(async (params) => ({ ...(await real(params)), refusals: [] }));
-        const staged = vi.spyOn(discovery, 'checkStagedProject').mockResolvedValueOnce({ refusal: null, fileKeys: [], hostFileKeys: [] });
+        const staged = vi.spyOn(discovery, 'checkStagedProject').mockResolvedValueOnce({ refusal: null, fileKeys: [], hostFileKeys: [], runInputs: [] });
         await GitSourceService.getInstance().pull(stackName);
         staged.mockRestore();
         limits.mockRestore();
@@ -488,6 +488,14 @@ describe('Git source compose file shape', () => {
             const compose = composeAnswers();
             expect(await createError()).toContain(`YAML merge key hides declaration "${key}"`);
             expect(compose).not.toHaveBeenCalled();
+        });
+
+        it.each(['env_file', 'label_file'])('says that the check did not finish, not that %s is wrong, when it takes too long', async (key) => {
+            commit({ 'compose.yaml': service(`    ${key}: ${OUTSIDE}\n`) });
+            const compose = composeAnswers(() => ({ code: -1, stderr: `zorp <<${QUOTED}>>\nValidation timed out.` }));
+            expect(await createError()).toContain('Docker Compose did not finish its check of this project (docker compose config timed out after 30s)');
+            expect(compose).toHaveBeenCalledTimes(1);
+            expectNothingKept();
         });
 
         it('shows what Docker Compose says once the env files are left unread', async () => {

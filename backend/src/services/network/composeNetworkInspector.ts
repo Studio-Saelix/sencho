@@ -13,9 +13,11 @@
  */
 import DockerController, { type DependencyContainer, type DependencySnapshot } from '../DockerController';
 import { ComposeService } from '../ComposeService';
+import { shownModel } from '../shownModel';
 import { FileSystemService } from '../FileSystemService';
 import { parseEffectiveModel, type EffectiveModel } from '../preflight/effectiveModel';
 import { parseMissingRequiredVars } from '../../helpers/envVarParse';
+import { outsideLabelFiles, showProxyRoutes, type ShownModel } from '../../helpers/outsideServiceFiles';
 import {
   compareStackNetworks, fromEffectiveModel, isAllInterfaces, isLoopback,
 } from './normalize';
@@ -155,11 +157,14 @@ export async function buildStackNetworkFacts(
 
   let model: EffectiveModel | null = null;
   let renderError: string | null = null;
+  let shown: ShownModel | null = null;
   try {
     const result = await ComposeService.getInstance(nodeId).renderConfig(stackName);
     if (result.rendered !== null) {
       try {
-        model = parseEffectiveModel(JSON.parse(result.rendered), stackName);
+        shown = await shownModel(nodeId, stackName, result.rendered);
+        model = parseEffectiveModel(shown.full, stackName);
+        showProxyRoutes(model, shown);
       } catch (parseErr) {
         console.warn('[NetworkInspector] Effective model parse failed for %s:',
           sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(parseErr, 'unknown')));
@@ -196,5 +201,10 @@ export async function buildStackNetworkFacts(
   const managedNetworkAttachment = snapshot && model
     ? await resolveManagedMeshAttachment(nodeId, stackName, meshManaged)
     : undefined;
-  return assembleStackNetworkFacts(stackName, model, renderError, snapshot, managedNetworkAttachment, meshManaged);
+  const facts = assembleStackNetworkFacts(stackName, model, renderError, snapshot, managedNetworkAttachment, meshManaged);
+  for (const service of facts.services) {
+    const files = shown ? outsideLabelFiles(shown, service.name) : [];
+    if (files.length > 0) service.outsideLabelFiles = files;
+  }
+  return facts;
 }

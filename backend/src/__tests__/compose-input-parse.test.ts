@@ -1569,3 +1569,94 @@ describe('parseDeclaredInputs value shapes', () => {
         expect(errorsOf(`include:\n${entries}${WEB}`, { 's/a.yaml': 'services: {}\n' })[0]).toContain('reads more than 512 compose files');
     });
 });
+
+describe('parseDeclaredInputs run inputs', () => {
+    const service = (definition: object) => JSON.stringify({ services: { web: definition } });
+    const runInputs = (files: Record<string, string>, projectRoot: string | null = null) => parse(files, projectRoot).result.runInputs;
+    const build = (value: unknown, projectRoot: string | null = null) => runInputs({ 'compose.yaml': service({ build: value }) }, projectRoot);
+
+    it.each<[string, unknown]>([
+        ['a host context in short form', '/srv/app'],
+        ['a host context', { context: '/srv/app' }],
+        ['a context in the home folder', { context: '~/app' }],
+        ['a context above the project', { context: '../app' }],
+        ['a context with a variable', { context: '${SRC}' }],
+        ['a context with a variable without braces', { context: '$SRC' }],
+        ['a context with a backslash', { context: 'a\\b/../../app' }],
+        ['a context with an unknown scheme', { context: 'oci-layout:///srv/app' }],
+        ...['target:x', 'service:x', 'git@x', 'github.com', 'docker-image://x'].map((name): [string, unknown] =>
+            [`a context that starts like a supplied one, ${name}`, { context: `${name}/../../../srv/app` }]),
+        ['a supplied context with a variable', { context: '.', additional_contexts: ['conf=target:${CONF}'] }],
+        ['a host Dockerfile', { context: '.', dockerfile: '/srv/app/Dockerfile' }],
+        ['a Dockerfile above the project', { context: '.', dockerfile: '../Dockerfile' }],
+        ['a Dockerfile above a folder of the project', { context: './app', dockerfile: '../../Dockerfile' }],
+        ['a Dockerfile above a remote context', { context: 'https://example.com/app.git', dockerfile: '../Dockerfile' }],
+        ['a Dockerfile with a variable', { context: '.', dockerfile: '${DOCKERFILE:-Dockerfile}' }],
+        ['a Dockerfile with a backslash', { context: '.', dockerfile: 'a\\b/../../Dockerfile' }],
+        ['a host additional context', { context: '.', additional_contexts: { conf: '/srv/conf' } }],
+        ['a host additional context in a list', { context: '.', additional_contexts: ['conf=/srv/conf'] }],
+        ['an additional context above the project', { context: '.', additional_contexts: { conf: '../conf' } }],
+        ['an additional context with a variable', { context: '.', additional_contexts: ['conf=${CONF}'] }],
+        ['a build secret', { context: '.', secrets: ['token'] }],
+    ])('counts %s', (_name, value) => {
+        expect(build(value)).toEqual(['build']);
+    });
+
+    it.each<[string, unknown]>([
+        ['the project folder', '.'],
+        ['a folder of the project', { context: './app', dockerfile: 'docker/Dockerfile' }],
+        ['a Dockerfile that stays in the project', { context: './app', dockerfile: '../Dockerfile' }],
+        ['an inline Dockerfile', { dockerfile_inline: 'FROM nginx' }],
+        ['a remote context', { context: 'https://example.com/app.git#main:web' }],
+        ['a remote context over SSH', { context: 'git@example.com:team/app.git' }],
+        ['supplied additional contexts', { context: '.', additional_contexts: ['base=docker-image://nginx', 'api=service:api', 'conf=./conf'] }],
+    ])('does not count %s', (_name, value) => {
+        expect(build(value)).toEqual([]);
+    });
+
+    it('takes a context from the folder of the project', () => {
+        const files = (context: string) => ({ 'deploy/compose.yaml': service({ build: { context } }) });
+        expect(runInputs(files('../app'), 'deploy')).toEqual([]);
+        expect(runInputs(files('../../app'), 'deploy')).toEqual(['build']);
+    });
+
+    it.each<[string, Record<string, string>]>([
+        ['an included file', {
+            'compose.yaml': JSON.stringify({ include: ['inc.yaml'] }),
+            'inc.yaml': service({ build: { context: '/srv/app' } }),
+        }],
+        ['a file a service extends', {
+            'compose.yaml': service({ extends: { file: 'base.yaml', service: 'web' } }),
+            'base.yaml': service({ build: { dockerfile: '/srv/app/Dockerfile' } }),
+        }],
+        ['a Dockerfile of an extended service, from the context of the service that extends it', {
+            'compose.yaml': service({ extends: { file: 'base.yaml', service: 'base' }, build: { context: './a' } }),
+            'base.yaml': JSON.stringify({ services: { base: { build: { context: './a/b/c', dockerfile: '../../Dockerfile' } } } }),
+        }],
+        ['a job', { 'compose.yaml': JSON.stringify({ jobs: { web: { triggers: [], build: { context: '/srv/app' } } } }) }],
+    ])('counts a build input in %s', (_name, files) => {
+        expect(runInputs(files)).toEqual(['build']);
+    });
+
+    it('reads a Dockerfile path of one file with the context of another', () => {
+        const result = parseDeclaredInputs([
+            { path: 'compose.yaml', content: service({ build: { context: './a/b' } }) },
+            { path: 'compose.prod.yaml', content: service({ build: { dockerfile: '../../../Dockerfile' } }) },
+        ], { projectRoot: null, read: () => null });
+        expect(result.runInputs).toEqual(['build']);
+    });
+
+    it.each<[string, string[]]>([
+        ['seccomp:/srv/profile.json', ['seccomp']],
+        ['seccomp=/srv/profile.json', ['seccomp']],
+        ['seccomp:../profile.json', ['seccomp']],
+        ['seccomp:${PROFILE}', ['seccomp']],
+        ['${SECURITY}', ['seccomp']],
+        ['seccomp:./profile.json', []],
+        ['seccomp:unconfined', []],
+        ['no-new-privileges:true', []],
+        ['apparmor:docker-default', []],
+    ])('reads the security option %s', (option, expected) => {
+        expect(runInputs({ 'compose.yaml': service({ image: 'nginx', security_opt: [option] }) })).toEqual(expected);
+    });
+});

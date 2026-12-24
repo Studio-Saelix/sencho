@@ -41,7 +41,7 @@ vi.mock('../services/DatabaseService', () => ({
 vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 1 }) } }));
 vi.mock('../helpers/gitComposeOutput', async (original) => ({
   ...(await original<typeof import('../helpers/gitComposeOutput')>()),
-  gitServiceFileKeys: async () => [],
+  gitProjectReads: async () => ({ fileKeys: [], hostFileKeys: [], runInputs: [] }),
 }));
 
 import SelfUpdateService from '../services/SelfUpdateService';

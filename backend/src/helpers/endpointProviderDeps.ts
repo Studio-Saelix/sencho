@@ -61,7 +61,14 @@ export function buildDeps(
       connect: async (network, id, endpoint) => {
         await docker.getNetwork(network).connect({ Container: id, EndpointConfig: endpoint });
       },
-      start: async (id) => { await docker.getContainer(id).start(); },
+      start: async (id) => {
+        try {
+          await docker.getContainer(id).start();
+        } catch (error) {
+          // Docker can quote what the image and the seccomp profile say.
+          throw plan.composeFailureText === undefined ? error : new Error(plan.composeFailureText);
+        }
+      },
     },
     compose: (args) => new Promise(resolve => {
       execFile('docker', ['compose', ...projectFlags, ...args], {

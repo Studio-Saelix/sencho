@@ -12185,7 +12185,7 @@ describe('GitSourceService sync-env stacks with a repo .env (audit C-2)', () => 
     ])('$name when the source has encrypted inputs', async ({ values, stagedReason, error }) => {
         const stackName = `sync-env-sops-refusal-${stagedReason === null}`;
         const { ComposeInputDiscoveryService } = await import('../services/ComposeInputDiscoveryService');
-        const stagedSpy = vi.spyOn(ComposeInputDiscoveryService.getInstance(), 'checkStagedProject').mockResolvedValue({ refusal: stagedReason, fileKeys: [], hostFileKeys: [] });
+        const stagedSpy = vi.spyOn(ComposeInputDiscoveryService.getInstance(), 'checkStagedProject').mockResolvedValue({ refusal: stagedReason, fileKeys: [], hostFileKeys: [], runInputs: [] });
         try {
             const { svc } = await stageSopsSyncEnv(
                 stackName,

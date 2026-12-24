@@ -10,6 +10,7 @@ import http from 'http';
 import type { AddressInfo } from 'net';
 import jwt from 'jsonwebtoken';
 import path from 'path';
+import { inspect } from 'util';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
@@ -40,11 +41,15 @@ vi.mock('../services/gitops/preflight', async (original) => ({
 const NAME = 'name_in_the_file';
 const OTHER_NAME = 'name_in_the_project';
 const REASON = 'pull access denied for nginx';
+/** A line of a build input or a seccomp profile, which Compose prints while it runs the command. */
+const RUN_TEXT = 'text_of_the_input';
 const DOCKER = `#!/bin/sh
 warn=yes
 if [ "$1" = --log-level ]; then [ "$2" = error ] && warn=no; shift 2; fi
 bin=$(dirname "$0")
 echo "$*" >> "$bin/argv"
+case " $* " in *" config --quiet"*) kind=check ;; *" config "*json*) kind=render ;; *) kind=other ;; esac
+if grep -qs $kind "$bin/hangs"; then echo "zorp <<${NAME}>>" >&2; exec sleep 20; fi
 reads=no
 grep -qs label_file: compose.yaml && reads=yes
 if grep -qs env_file: compose.yaml; then
@@ -60,6 +65,14 @@ if [ $reads = yes ] && [ -e "$bin/unreadable" ]; then echo "zorp <<${NAME}>>" >&
 name=${OTHER_NAME}
 [ $reads = yes ] && name=${NAME}
 [ $warn = yes ] && echo "level=warning msg=\\"The \\\\\\"$name\\\\\\" variable is not set. Defaulting to a blank string.\\"" >&2
+case " $* " in *" pull "*|*" ps "*) [ -e "$bin/pulls" ] && exit 0 ;; esac
+# These are opened by the command itself, so a check accepts the project. A start without a build quotes the image.
+if grep -qsE 'build:|seccomp' compose.yaml; then
+  case " $* " in
+    *" config "*|*" pull "*|*" ps "*) ;;
+    *) echo "#1 RUN cat ${RUN_TEXT}"; echo "${RUN_TEXT}" >&2; [ -e "$bin/succeeds" ] && exit 0 ;;
+  esac
+fi
 case " $* " in
   *" config "*json*) echo '{"name":"p","services":{"web":{"image":"nginx"}}}' ;;
   *" config "*) ;;
@@ -111,7 +124,7 @@ describe('the output of Docker Compose for a Git project', () => {
     beforeEach(() => {
         logged = [];
         for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
-            vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+            vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { logged.push(args.map((arg) => (typeof arg === 'string' ? arg : inspect(arg))).join(' ')); });
         }
     });
 
@@ -141,9 +154,14 @@ describe('the output of Docker Compose for a Git project', () => {
     }
 
     /** Run `fn` while Compose cannot parse the env and label files. */
-    async function unreadable<T>(fn: () => Promise<T>, when: 'always' | 'late' = 'always'): Promise<T> {
-        const flag = path.join(tmpDir, 'bin', 'unreadable');
-        await fsp.writeFile(flag, when);
+    function unreadable<T>(fn: () => Promise<T>, when: 'always' | 'late' = 'always'): Promise<T> {
+        return withFlag('unreadable', when, fn);
+    }
+
+    /** Run `fn` while the script finds this file next to it. */
+    async function withFlag<T>(name: string, content: string, fn: () => Promise<T>): Promise<T> {
+        const flag = path.join(tmpDir, 'bin', name);
+        await fsp.writeFile(flag, content);
         try {
             return await fn();
         } finally {
@@ -342,7 +360,7 @@ describe('the output of Docker Compose for a Git project', () => {
         const ws = { readyState: WebSocket.OPEN, send: (text: string) => { sent.push(text); } } as unknown as WebSocket;
         await unreadable(() => expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(unreadableMessage(key)), 'late');
         const stream = sent.join('');
-        expect(stream.split(messages.LEFT_OUT_STREAM)).toHaveLength(2);
+        expect(stream.split(messages.LEFT_OUT_STREAM.refused)).toHaveLength(2);
         expect(stream).toContain(unreadableMessage(key));
         expect(stream).not.toContain(NAME);
     });
@@ -443,6 +461,124 @@ describe('the output of Docker Compose for a Git project', () => {
             }
         });
         expect(kept()).not.toContain(NAME);
+    });
+
+    /** A progress stream that keeps what it is sent. */
+    function progress(): { ws: WebSocket; text: () => string } {
+        const sent: string[] = [];
+        const ws = { readyState: WebSocket.OPEN, send: (text: string) => { sent.push(text); } } as unknown as WebSocket;
+        return { ws, text: () => sent.join('') };
+    }
+
+    const building = (build: string) => `services:\n  web:\n    image: nginx\n    build: ${build}\n`;
+    const HOST_BUILD = building('{ context: ., dockerfile: /srv/app/Dockerfile }');
+    const outsideInputs: Array<[string, string]> = [
+        ['a host context', building('/srv/app')],
+        ['a host Dockerfile', HOST_BUILD],
+        ['a host additional context', building('{ context: ., additional_contexts: { conf: /srv/conf } }')],
+        ['a build path with a variable', building('{ context: "${SRC:-.}" }')],
+        ['a build path with a backslash', building(`{ context: '..\\\\app' }`)],
+        ['a host seccomp profile', `${WEB}    security_opt: [ "seccomp:/srv/profile.json" ]\n`],
+    ];
+
+    it.each(outsideInputs)('leaves out the output of a deploy that opens %s', async (_name, compose) => {
+        const { stackName, result } = await applied(compose);
+        const retried = await GitSourceService.getInstance().retry(stackName, { actor: 'test' });
+        const deploy = await call('post', stackName, 'deploy');
+        for (const text of [JSON.stringify(result), JSON.stringify(retried), deploy.text]) {
+            expect(text).toContain(messages.RUN_INPUT_FAILURE);
+            expect(text).not.toContain(RUN_TEXT);
+        }
+        const { ws, text } = progress();
+        await expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws)).rejects.toThrow(messages.RUN_INPUT_FAILURE);
+        expect(text().split(messages.LEFT_OUT_STREAM['run-input'])).toHaveLength(2);
+        expect(text() + kept()).not.toContain(RUN_TEXT);
+    });
+
+    it('leaves out the output of a build that works', async () => {
+        const { stackName } = await applied(HOST_BUILD);
+        const { ws, text } = progress();
+        await withFlag('succeeds', '', async () => {
+            await ComposeService.getInstance(nodeId).deployStack(stackName, ws);
+            expect(text()).toContain(messages.LEFT_OUT_STREAM['run-input']);
+            expect(text() + kept()).not.toContain(RUN_TEXT);
+        });
+    });
+
+    it('leaves out the output of a build when a stack is created with a deploy, updated, or rolled out', async () => {
+        commit(HOST_BUILD);
+        const token = signTestSession({ username: TEST_USERNAME, role: 'admin' }, TEST_JWT_SECRET, { expiresIn: '5m' });
+        const created = await request(app).post('/api/stacks/from-git').set('Authorization', `Bearer ${token}`).send({
+            stack_name: `warn-new-${counter}`, repo_url: 'https://github.com/example/repo.git', branch: 'main',
+            compose_path: 'compose.yaml', auth_type: 'none', deploy_now: true, skip_scan: true,
+        });
+        expect(created.body.deployError).toContain(messages.RUN_INPUT_FAILURE);
+        const { stackName } = await applied(HOST_BUILD);
+        const updates = await withFlag('pulls', '', async () => [
+            (await call('post', stackName, 'update')).text,
+            await ComposeService.getInstance(nodeId).updateService(stackName, 'web', false).then(() => '', (e: Error) => e.message),
+        ]);
+        const answers = [
+            created.text,
+            ...updates,
+            JSON.stringify(await blueprintOutcome(HOST_BUILD)),
+            (await applyLocal(`warn-remote-${counter}`, HOST_BUILD, { allowGitManagedContent: true })).text,
+        ];
+        for (const answer of answers) expect(answer).toContain(messages.RUN_INPUT_FAILURE);
+        expect(answers.join('') + kept()).not.toContain(RUN_TEXT);
+    });
+
+    it('leaves out the output of a build when a failed rollout brings back the project before it', async () => {
+        const { stackName, dir } = await earlierRollout();
+        await fsp.writeFile(path.join(dir, 'compose.yaml'), HOST_BUILD);
+        const remote = await applyLocal(stackName, WEB, { allowGitManagedContent: true, captureRecovery: true });
+        expect(remote.body.error).toContain(REASON);
+        expect(logged.join('\n')).toContain('Compensation failed');
+        expect(kept()).not.toContain(RUN_TEXT);
+    });
+
+    it('shows the output of a build that stays in the repository, and of an action that opens no build input', async () => {
+        const own = await applied(building('{ context: ., dockerfile: docker/Dockerfile }'));
+        expect(JSON.stringify(own.result)).toContain(REASON);
+        const { ws, text } = progress();
+        await expect(ComposeService.getInstance(nodeId).deployStack(own.stackName, ws)).rejects.toThrow(REASON);
+        expect(text()).toContain(RUN_TEXT);
+
+        const { stackName } = await applied(HOST_BUILD);
+        expect((await call('post', stackName, 'pull-images')).text).toContain(REASON);
+    });
+
+    it('shows the output of a build of a stack that is not from Git', async () => {
+        const { ws, text } = progress();
+        await expect(ComposeService.getInstance(nodeId).deployStack(await localStack(HOST_BUILD), ws)).rejects.toThrow(REASON);
+        expect(text()).toContain(RUN_TEXT);
+    });
+
+    /** Run `fn` while each check or render hangs, with its time limit cut short. */
+    function hanging<T>(kind: 'check' | 'render', fn: () => Promise<T>): Promise<T> {
+        const limit = kind === 'check' ? 30_000 : 20_000;
+        const wait = globalThis.setTimeout;
+        const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number, ...rest: []) =>
+            wait(callback, ms === limit ? 300 : ms, ...rest)) as typeof setTimeout);
+        return withFlag('hangs', kind, fn).finally(() => timer.mockRestore());
+    }
+
+    it.each(keys)('says that the check did not finish when it cannot tell whether a host %s is readable', async (key) => {
+        const { stackName } = await applied(naming(key));
+        const { ws, text } = progress();
+        await hanging('check', () => expect(ComposeService.getInstance(nodeId).deployStack(stackName, ws))
+            .rejects.toThrow(messages.UNCHECKED_PROJECT));
+        expect(text()).toContain(messages.LEFT_OUT_STREAM.unchecked);
+        expect(text()).not.toContain(REASON);
+        expect(text()).not.toContain(NAME);
+    });
+
+    it.each(keys)('leaves out what Compose wrote before a render of a project with a host %s took too long', async (key) => {
+        const { stackName } = await applied(naming(key));
+        const render = await hanging('render', () => ComposeService.getInstance(nodeId).renderConfig(stackName));
+        expect(render).toMatchObject({ rendered: null, timedOut: true, stderr: 'docker compose config timed out' });
+        const local = await localStack(naming(key));
+        expect((await hanging('render', () => ComposeService.getInstance(nodeId).renderConfig(local))).stderr).toContain(NAME);
     });
 
     it('knows a finished rollout by its marker', async () => {

@@ -488,6 +488,8 @@ export interface SocketInventoryContainerRow {
   composeProject: string | null;
   composeWorkingDir: string | null;
   labels: Record<string, string>;
+  /** The labels to return, when some of `labels` are left out. */
+  shownLabels?: Record<string, string>;
   inspectFailed: boolean;
   health: string | null;
   mounts: SocketInventoryMountRow[];
@@ -5528,7 +5530,6 @@ class DockerController {
         Service: service,
         State: c.State,
         Status: c.Status,
-        Labels: c.Labels,
         Ports
       };
     });
@@ -5596,10 +5597,17 @@ class DockerController {
    * directory the container mounts. The fence is checked and the start registered in one
    * step, so a start cannot slip between the check and a fence being installed
    * (see `startUnderFence`). Docker is asked only when a fence is live.
+   *
+   * A start that Docker refuses fails with the error that can be shown.
    */
   private async startUnderFence<T>(containerId: string, start: () => Promise<T>): Promise<T> {
     const { startContainerUnderFence } = await import('./recovery/restoreFence');
-    return startContainerUnderFence(this.docker, containerId, start);
+    try {
+      return await startContainerUnderFence(this.docker, containerId, start);
+    } catch (error) {
+      const { shownStartError } = await import('./shownRuntimeLabels');
+      throw await shownStartError(this.nodeId, error, async () => (await this.docker.getContainer(containerId).inspect()).Config?.Labels);
+    }
   }
 
   // State-safe: silently ignores 304 "already started" errors

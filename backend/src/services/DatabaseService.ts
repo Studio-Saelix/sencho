@@ -5824,6 +5824,12 @@ stmt.run('gitops_schema_version', '1');
         return row?.value ?? null;
     }
 
+    /** The values of every key that starts with `prefix`. */
+    public listSystemState(prefix: string): string[] {
+        const rows = this.db.prepare('SELECT value FROM system_state WHERE substr(key, 1, length(?)) = ?').all(prefix, prefix) as Array<{ value: string }>;
+        return rows.map(({ value }) => value);
+    }
+
     public setSystemState(key: string, value: string): void {
         this.db.prepare('INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)').run(key, value);
     }

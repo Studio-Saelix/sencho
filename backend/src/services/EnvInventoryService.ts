@@ -10,18 +10,24 @@
  *  - `${VAR:?err}` fails when unset OR empty, so the unset/missing signal comes
  *    from Compose's own stderr (authoritative), not a key-only guess.
  *
+ * For a project from Git, the names in an env file outside its folder are not
+ * listed; the file is.
+ *
  * Injected keys come from the merge-correct effective model; interpolation refs
  * and inline-vs-env-file provenance come from the authored source. `process.env`
  * is consulted ONLY to resolve interpolation refs the stack already references, so
  * unrelated host/system env names never appear as inventory rows.
  */
 
+import path from 'path';
 import { ComposeService } from './ComposeService';
+import { shownModel } from './shownModel';
 import { parseEffectiveModel } from './preflight/effectiveModel';
 import { resolveStackEnvSources, type EnvFileExistence } from '../helpers/envFileResolution';
 import { parseUnsetEnvVars, parseMissingRequiredVars, readEnvFileKeys } from '../helpers/envVarParse';
 import { classifyUnsetEnvVars } from '../helpers/unsetEnvClassification';
 import { isLikelySecretKey } from '../helpers/secretClassification';
+import type { OutsideServiceFile } from '../helpers/outsideServiceFiles';
 
 export type EnvSource = 'compose-inline' | 'env-file' | 'dotenv' | 'process-env' | 'compose-ref';
 export type EnvItemStatus = 'present' | 'missing' | 'unused' | 'duplicate' | 'unpersisted';
@@ -47,6 +53,8 @@ export interface EnvFileInfo {
   isInterpolationSource: boolean;
   isInjectionSource: boolean;
   declaringServices: string[];
+  /** The file is outside the repository, so its variables are not listed. */
+  outsideRepository?: true;
 }
 
 export interface EnvInventory {
@@ -78,6 +86,7 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
   let renderable = false;
   let warningsRead = false;
   let unsetVars = new Set<string>();
+  let outsideEnvFiles: OutsideServiceFile[] = [];
   const effectiveKeys = new Set<string>();
   const effectiveKeysByService = new Map<string, Set<string>>();
   if (result.rendered !== null) {
@@ -92,7 +101,9 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
     }
     unsetVars = new Set(classifyUnsetEnvVars(rawUnset, sources, envFileKeys).intentional);
     try {
-      const model = parseEffectiveModel(JSON.parse(result.rendered), stackName);
+      const shown = await shownModel(nodeId, stackName, result.rendered);
+      outsideEnvFiles = shown.outsideFiles.filter(({ key }) => key === 'env_file');
+      const model = parseEffectiveModel(shown.parsed, stackName);
       for (const svc of model.services) {
         const svcKeys = new Set(svc.envKeys);
         effectiveKeysByService.set(svc.name, svcKeys);
@@ -223,6 +234,23 @@ export async function buildEnvInventory(nodeId: number, stackName: string): Prom
     isInjectionSource: f.isInjectionSource,
     declaringServices: f.declaringServices,
   }));
+  for (const { path: file, service } of outsideEnvFiles) {
+    const named = envFiles.find(({ rawPaths }) => rawPaths.some((raw) => path.resolve(sources.stackDir, raw) === file));
+    if (named) {
+      named.outsideRepository = true;
+      if (!named.declaringServices.includes(service)) named.declaringServices.push(service);
+      continue;
+    }
+    envFiles.push({
+      rawPaths: [file],
+      existence: 'unverifiable',
+      required: false,
+      isInterpolationSource: false,
+      isInjectionSource: true,
+      declaringServices: [service],
+      outsideRepository: true,
+    });
+  }
 
   return {
     stackName,

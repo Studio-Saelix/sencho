@@ -9,14 +9,17 @@ import os from 'os';
 import path from 'path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DockerEndpointProvider } from '../services/DockerEndpointProvider';
+import type { ProjectReads } from '../helpers/gitComposeOutput';
 
-const { mockExecFile, mockExecFileAsync, mockFileKeys, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
+const { mockExecFile, mockExecFileAsync, mockReads, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
   mockExecFile: vi.fn(),
   mockExecFileAsync: vi.fn(),
-  mockFileKeys: vi.fn(),
+  mockReads: vi.fn(),
   mockLocalNodeId: vi.fn(),
   mockResolveProvider: vi.fn(),
 }));
+
+const reads = (fileKeys: ProjectReads['fileKeys'], runInputs: ProjectReads['runInputs'] = []): ProjectReads => ({ fileKeys, hostFileKeys: [], runInputs });
 
 vi.mock('child_process', () => ({ exec: vi.fn(), execFile: mockExecFile }));
 vi.mock('util', () => ({ promisify: () => mockExecFileAsync }));
@@ -26,7 +29,7 @@ vi.mock('../services/DatabaseService', () => ({
 vi.mock('../services/NodeRegistry', () => ({ NodeRegistry: { getInstance: () => ({ getDefaultNodeId: () => 2, getLocalNodeId: mockLocalNodeId }) } }));
 vi.mock('../helpers/gitComposeOutput', async (original) => ({
   ...(await original<typeof import('../helpers/gitComposeOutput')>()),
-  gitServiceFileKeys: mockFileKeys,
+  gitProjectReads: mockReads,
 }));
 vi.mock('../services/DockerEndpointProvider', () => ({ resolveDockerEndpointProvider: mockResolveProvider }));
 
@@ -81,7 +84,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   fs.rmSync(handoffDir, { recursive: true, force: true });
   mockResolveProvider.mockResolvedValue(resolved());
-  mockFileKeys.mockResolvedValue([]);
+  mockReads.mockResolvedValue(reads([]));
   mockLocalNodeId.mockReturnValue(1);
 });
 
@@ -343,7 +346,7 @@ describe('triggerComposeReapply with the Docker endpoint', () => {
   });
 
   it.each(['reapply', 'endpoint'])('leaves out what Compose says of a project from Git that names an env or label file: %s', async (kind) => {
-    mockFileKeys.mockImplementation(async (stackName: string) => (stackName === 'stack' ? ['env_file'] : []));
+    mockReads.mockImplementation(async (stackName: string) => reads(stackName === 'stack' ? ['env_file'] : []));
     mockExecFileAsync.mockRejectedValue(Object.assign(new Error('exit 1'), { stderr: 'zorp <<line-of-the-file>>' }));
     const instance = service();
     await instance.triggerComposeReapply(kind === 'endpoint' ? { endpointProvider: request } : {});
@@ -352,9 +355,10 @@ describe('triggerComposeReapply with the Docker endpoint', () => {
   });
 
   it.each<[string, () => void]>([
-    ['is on the local node while a remote node is the default', () => mockFileKeys.mockImplementation(async (_stack: string, nodeId: number) => (nodeId === 1 ? ['env_file'] : []))],
+    ['is on the local node while a remote node is the default', () => mockReads.mockImplementation(async (_stack: string, nodeId: number) => reads(nodeId === 1 ? ['env_file'] : []))],
     ['has no local node to be looked up on', () => mockLocalNodeId.mockReturnValue(null)],
-    ['cannot be looked up', () => mockFileKeys.mockRejectedValue(new Error('no database'))],
+    ['cannot be looked up', () => mockReads.mockRejectedValue(new Error('no database'))],
+    ['builds with a file outside the repository', () => mockReads.mockResolvedValue(reads([], ['build']))],
   ])('leaves out what Compose says of the project of Sencho when it %s', async (_label, arrange) => {
     arrange();
     mockExecFileAsync.mockRejectedValue(Object.assign(new Error('exit 1'), { stderr: 'zorp <<line-of-the-file>>' }));
@@ -364,7 +368,7 @@ describe('triggerComposeReapply with the Docker endpoint', () => {
   });
 
   it('hands both helpers the text to say in place of what Compose writes', async () => {
-    mockFileKeys.mockResolvedValue(['env_file']);
+    mockReads.mockResolvedValue(reads(['env_file']));
     mockExecFileAsync.mockImplementation(async (_cmd: string, args: string[]) => {
       if (args.includes('stage')) return { stdout: JSON.stringify({ ok: true, providerImage: 'p:2', previousImageId: 'sha256:old', previousImageRef: 'p:1' }), stderr: '' };
       return { stdout: '', stderr: '' };

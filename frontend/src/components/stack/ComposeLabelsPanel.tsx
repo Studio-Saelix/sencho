@@ -27,6 +27,8 @@ import {
   withReadBehaviors,
   type LabelAuthoredOrigin,
   type LabelSource,
+  LABELS_LEFT_OUT_COPY,
+  outsideLabelFilesCopy,
   type LabelValue,
   type NodeLabelEvaluation,
   type StackLabelInventory,
@@ -506,6 +508,9 @@ export default function ComposeLabelsPanel({
       {serviceViews.map(({ svc, declaredVisible, replicas, noRunning, hasContent }) => (
         <div key={svc.service} className={CARD_CLASS} data-testid="compose-label-service">
           <p className={LABEL_CLASS}>{svc.service}</p>
+          {svc.outsideLabelFiles && svc.outsideLabelFiles.length > 0 && (
+            <p className="mt-2 text-xs text-stat-subtitle break-words" data-testid="outside-label-files">{outsideLabelFilesCopy(svc.outsideLabelFiles)}</p>
+          )}
 
           {declaredVisible.length > 0 && (
             <div className="mt-3">
@@ -548,8 +553,9 @@ export default function ComposeLabelsPanel({
                       <LabelRow key={`rt-${label.key}`} label={label} labelEvaluation={labelEvaluation} onReveal={isAdmin && !revealSecrets ? handleReveal : undefined} />
                     ))
                   ) : (
-                    !filtersActive && <p className="text-xs text-stat-subtitle">No runtime labels on this container.</p>
+                    !filtersActive && !rep.labelsLeftOut && <p className="text-xs text-stat-subtitle">No runtime labels on this container.</p>
                   )}
+                  {rep.labelsLeftOut && <p className="mt-1 text-xs text-stat-subtitle">{LABELS_LEFT_OUT_COPY}</p>}
                 </>
               )}
             </div>
