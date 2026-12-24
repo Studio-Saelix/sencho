@@ -68,10 +68,12 @@ vi.mock('../services/StackUpdateRecoveryService', () => ({
 }));
 
 const mockDeployStack = vi.fn();
+const mockValidateExact = vi.fn();
 vi.mock('../services/ComposeService', () => ({
   ComposeService: {
     getInstance: () => ({
       deployStack: mockDeployStack,
+      validateExactComposeInvocation: mockValidateExact,
     }),
   },
 }));
@@ -212,6 +214,7 @@ vi.mock('fs', async () => {
 describe('git-source apply recovery (R1)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockValidateExact.mockReset().mockResolvedValue(undefined);
     setEvaluateRegistryReadinessForTests(async (input) => buildPreflightEvidence({
       artifactSetId: input.artifactSetId,
       targets: input.requiredNodeIds.map((nodeId) => ({
@@ -358,6 +361,19 @@ describe('git-source apply recovery (R1)', () => {
     expect(result.deployError).toContain('carries the Docker connection');
     expect(mockCompensate).not.toHaveBeenCalled();
     expect(mockAbandon).not.toHaveBeenCalled();
+  });
+
+  it('does not repeat what Compose says of the applied files when it does not accept them', async () => {
+    // The check before the capture passes; the one before the deploy fails.
+    mockValidateExact.mockResolvedValueOnce(undefined).mockRejectedValue(new Error('zorp <<line-of-the-file>>'));
+    const { GitSourceService, UNREADABLE_PROJECT } = await import('../services/GitSourceService');
+    const svc = GitSourceService.getInstance();
+    stubApplyPath(svc as never);
+
+    const result = await svc.apply('app', 'abc1234deadbeef', { deploy: true, actor: 'tester', requirePlanFingerprint: false });
+
+    expect(result).toMatchObject({ applied: true, deployed: false, deployError: UNREADABLE_PROJECT });
+    expect(mockDeployStack).not.toHaveBeenCalled();
   });
 
   it('hands the caller\'s decision callback to the deploy gate, so a manual apply can report it', async () => {

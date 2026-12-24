@@ -151,6 +151,23 @@ function submoduleOwner(relPath: string, submodules: string[]): string | undefin
     return submodules.find((s) => relPath === s || relPath.startsWith(`${s}/`));
 }
 
+/** The service keys that name a file Compose reads while it validates a project. */
+export type ServiceFileKey = 'env_file' | 'label_file';
+
+function isServiceFileKey(kind: InputDependencyKind): kind is ServiceFileKey {
+    return kind === 'env_file' || kind === 'label_file';
+}
+
+/** What a check of a staged project found. */
+export interface StagedProjectCheck {
+    /** Why the project is refused, or null. */
+    refusal: string | null;
+    /** The service keys that name a file, inside the project or not. */
+    fileKeys: ServiceFileKey[];
+    /** Those that name one outside it: a host path, or a path that holds a variable. */
+    hostFileKeys: ServiceFileKey[];
+}
+
 /** Kinds whose declared paths must be treated as sensitive. */
 function isSensitiveKind(kind: InputDependencyKind): boolean {
     return kind === 'config' || kind === 'secret' || kind === 'env_file' || kind === 'include-env'
@@ -639,14 +656,15 @@ export class ComposeInputDiscoveryService {
 
     /**
      * Check the compose files of a staged project in the layout Compose runs
-     * them from. Returns why it is refused, or null. A staged project can be
-     * applied long after it was fetched, so the shape checks run on it too.
+     * them from. A staged project can be applied long after it was fetched, so
+     * the shape checks run on it too.
      */
-    async stagedProjectRefusal(
+    async checkStagedProject(
         rootDir: string,
         composeFiles: string[],
         contextDir: string | null,
-    ): Promise<string | null> {
+    ): Promise<StagedProjectCheck> {
+        const refused = (refusal: string): StagedProjectCheck => ({ refusal, fileKeys: [], hostFileKeys: [] });
         const refusals: RefusalInfo[] = [];
         const ordered: Array<{ path: string; content: string }> = [];
         const base = path.resolve(rootDir);
@@ -654,14 +672,14 @@ export class ComposeInputDiscoveryService {
         for (const [index, file] of [...composeFiles, ...overrides].entries()) {
             const abs = path.resolve(base, file);
             // Inline barrier at the read sink (CodeQL path-injection).
-            if (!abs.startsWith(base + path.sep)) return `Compose path ${file} is outside the project`;
+            if (!abs.startsWith(base + path.sep)) return refused(`Compose path ${file} is outside the project`);
             let bytes: Buffer;
             try {
                 bytes = await fs.promises.readFile(abs);
             } catch (e) {
                 const { code } = e as NodeJS.ErrnoException;
                 if (code === 'ENOENT') continue; // reported by the Compose validation that follows
-                if (code === 'EISDIR') return `Compose path ${file} is a folder, not a file`;
+                if (code === 'EISDIR') return refused(`Compose path ${file} is a folder, not a file`);
                 throw e;
             }
             const content = this.composeText(file, bytes, refusals);
@@ -669,16 +687,25 @@ export class ComposeInputDiscoveryService {
             if (index >= composeFiles.length) break; // one override file applies
         }
         const parsed = this.parseProject(rootDir, ordered, contextDir, refusals);
-        if (refusals.length > 0) return refusals[0].reason;
+        if (refusals.length > 0) return refused(refusals[0].reason);
         if (parsed.dynamic.some(({ kind }) => kind === 'include' || kind === 'extends')) {
-            return 'An include or extends path holds a variable; write the path out';
+            return refused('An include or extends path holds a variable; write the path out');
         }
         for (const { kind, sourcePath, baseDir, fromFile } of parsed.inputs) {
             if (kind !== 'include' && kind !== 'extends') continue;
-            if (sourcePath !== null && isUrl(sourcePath)) return `An ${kind} path in ${fromFile} is a URL; remote files are not fetched`;
-            if (sourcePath === null || baseDir === 'host') return `${kind} path ${sourcePath} in ${fromFile} is not a file of the repository`;
+            if (sourcePath !== null && isUrl(sourcePath)) return refused(`An ${kind} path in ${fromFile} is a URL; remote files are not fetched`);
+            if (sourcePath === null || baseDir === 'host') return refused(`${kind} path ${sourcePath} in ${fromFile} is not a file of the repository`);
         }
-        return null;
+        const hostKinds = [
+            ...parsed.inputs.filter((input) => input.materializedPath === null),
+            ...parsed.dynamic,
+        ].map((input) => input.kind);
+        const kinds = [...parsed.inputs.map((input) => input.kind), ...hostKinds];
+        return {
+            refusal: null,
+            fileKeys: [...new Set(kinds.filter(isServiceFileKey))],
+            hostFileKeys: [...new Set(hostKinds.filter(isServiceFileKey))],
+        };
     }
 
     /**

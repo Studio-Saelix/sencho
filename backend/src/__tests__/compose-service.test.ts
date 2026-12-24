@@ -3104,6 +3104,17 @@ describe('ComposeService - alias-expansion guard on mutating invocations', () =>
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('validates the invocation with the env files unread: %s', async (withoutEnvFiles) => {
+    mockSpawn.mockClear();
+    setupAutoCloseSpawn();
+    const run = ComposeService.getInstance(1).validateExactComposeInvocation('my-stack', { withoutEnvFiles });
+    await vi.advanceTimersByTimeAsync(100);
+    await run;
+    const args = mockSpawn.mock.calls[0][1] as string[];
+    expect(args).toEqual(expect.arrayContaining(['config', '--quiet']));
+    expect(args.includes('--no-env-resolution')).toBe(withoutEnvFiles);
+  });
+
   it('refuses a captured recovery invocation, which bypasses the authored prefix', async () => {
     mockSpawn.mockClear();
     mockAssertComposeInputs.mockRejectedValueOnce(

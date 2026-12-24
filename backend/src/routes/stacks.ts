@@ -1576,6 +1576,14 @@ stacksRouter.post('/from-git', async (req: Request, res: Response) => {
     let deployError: string | undefined;
     let allowedEvidence: { policyEvidence?: AllowedPolicyEvidence } = {};
     if (deploy_now === true) {
+      try {
+        await GitSourceService.getInstance().assertDeployFilesReadable(stack_name, req.nodeId);
+      } catch (e) {
+        deployError = getErrorMessage(e, 'Deploy failed');
+        console.error(`[Stacks] Deploy after create-from-git failed for ${sanitizeForLog(stack_name)}:`, deployError);
+      }
+    }
+    if (deploy_now === true && deployError === undefined) {
       const gate = await enforcePolicyPreDeploy(
         stack_name,
         req.nodeId,

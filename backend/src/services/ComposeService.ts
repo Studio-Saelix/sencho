@@ -1431,8 +1431,9 @@ export class ComposeService {
   /**
    * Render/validate the exact Compose invocation used by mutating operations
    * (authored files, env pins, and generated Mesh override) before capture.
+   * `withoutEnvFiles` leaves the service env files unread.
    */
-  public async validateExactComposeInvocation(stackName: string): Promise<void> {
+  public async validateExactComposeInvocation(stackName: string, opts: { withoutEnvFiles?: boolean } = {}): Promise<void> {
     if (!isValidStackName(stackName)) {
       throw new Error('Invalid stack path');
     }
@@ -1441,7 +1442,8 @@ export class ComposeService {
     if (!stackDir.startsWith(baseResolved + path.sep)) {
       throw new Error('Invalid stack path');
     }
-    const args = await this.authoredComposeArgs(stackName, ['config', '--quiet']);
+    const action = ['config', '--quiet', ...(opts.withoutEnvFiles ? ['--no-env-resolution'] : [])];
+    const args = await this.authoredComposeArgs(stackName, action);
     await this.execute('docker', args, stackDir, undefined, true);
   }
 

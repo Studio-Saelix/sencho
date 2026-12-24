@@ -266,7 +266,7 @@ describe('Git source compose file shape', () => {
         const refusal = async (root = dir, envFiles: string[] = []) => {
             const discovery = ComposeInputDiscoveryService.getInstance();
             return await discovery.composeFileVariableRefusal(root, ['compose.yaml'], null, envFiles)
-                ?? discovery.stagedProjectRefusal(root, ['compose.yaml'], null);
+                ?? (await discovery.checkStagedProject(root, ['compose.yaml'], null)).refusal;
         };
 
         beforeEach(async () => {
@@ -355,7 +355,7 @@ describe('Git source compose file shape', () => {
         const discovery = ComposeInputDiscoveryService.getInstance();
         const real = discovery.discoverFromClone.bind(discovery);
         vi.spyOn(discovery, 'discoverFromClone').mockImplementation(async (params) => ({ ...(await real(params)), refusals: [] }));
-        const staged = vi.spyOn(discovery, 'stagedProjectRefusal').mockResolvedValueOnce(null);
+        const staged = vi.spyOn(discovery, 'checkStagedProject').mockResolvedValueOnce({ refusal: null, fileKeys: [], hostFileKeys: [] });
         await GitSourceService.getInstance().pull(stackName);
         staged.mockRestore();
         limits.mockRestore();
@@ -386,5 +386,204 @@ describe('Git source compose file shape', () => {
         });
         const result = await create(`shape-${counter}`);
         expect(result.source.manifest_state).toBe('active');
+    });
+
+    describe('an env or label file outside the repository', () => {
+        const OUTSIDE = '/srv/app/outside.env';
+        const QUOTED = 'line-of-the-outside-file';
+        type Run = { code: number; stdout: string; stderr: string; notAdmitted?: boolean };
+        type Key = 'env_file' | 'label_file';
+        const service = (body: string) => `services:\n  web:\n    image: nginx\n${body}`;
+        const envFilesUnread = (args: string[]) => args.includes('--no-env-resolution');
+        let messages: typeof import('../services/GitSourceService');
+        let logged: string[];
+
+        beforeAll(async () => {
+            messages = await import('../services/GitSourceService');
+        });
+
+        beforeEach(() => {
+            DatabaseService.getInstance().updateGlobalSetting('developer_mode', '1');
+            logged = [];
+            for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+                vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+            }
+        });
+
+        afterEach(() => {
+            DatabaseService.getInstance().updateGlobalSetting('developer_mode', '0');
+        });
+
+        /** Compose fails, in words of its own, and quotes the file unless `answer` says otherwise. */
+        function composeAnswers(answer: (args: string[]) => Partial<Run> = () => ({})) {
+            return vi.spyOn(
+                GitSourceService.getInstance() as unknown as { runDockerCompose: (args: string[]) => Promise<Run> },
+                'runDockerCompose',
+            ).mockImplementation(async (args) => ({ code: 1, stdout: '', stderr: `zorp <<${QUOTED}>>`, ...answer(args) }));
+        }
+        const readableWithoutEnvFiles = (args: string[]) => (envFilesUnread(args) ? { code: 0, stderr: '' } : {});
+        const createError = () => create(`shape-${counter}`).then(() => '', (e: Error) => e.message);
+
+        function expectNothingKept() {
+            const db = DatabaseService.getInstance().getDb();
+            const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
+            expect(JSON.stringify(tables.map(({ name }) => db.prepare(`SELECT * FROM "${name}"`).all()))).not.toContain(QUOTED);
+            expect(logged.join('\n')).not.toContain(QUOTED);
+        }
+
+        const spellings: Array<{ name: string; tree: (key: Key) => Tree }> = [
+            { name: 'a string', tree: (key) => ({ 'compose.yaml': service(`    ${key}: ${OUTSIDE}\n`) }) },
+            { name: 'a list', tree: (key) => ({ 'compose.yaml': service(`    ${key}: [${OUTSIDE}]\n`) }) },
+            { name: 'a home path', tree: (key) => ({ 'compose.yaml': service(`    ${key}: ~/outside.env\n`) }) },
+            { name: 'a path with a variable', tree: (key) => ({ 'compose.yaml': service(`    ${key}: \${DIR}/outside.env\n`) }) },
+            { name: 'an alias', tree: (key) => ({ 'compose.yaml': `x-file: &file ${OUTSIDE}\n${service(`    ${key}: *file\n`)}` }) },
+            {
+                name: 'an extended service',
+                tree: (key) => ({
+                    'compose.yaml': extendsFile('part.yaml'),
+                    'part.yaml': `services:\n  part:\n    image: nginx\n    ${key}: ${OUTSIDE}\n`,
+                }),
+            },
+            { name: 'an override file', tree: (key) => ({ 'compose.yaml': WEB, 'compose.override.yaml': `services:\n  web:\n    ${key}: ${OUTSIDE}\n` }) },
+            {
+                name: 'an included file',
+                tree: (key) => ({ 'compose.yaml': `include: [part.yaml]\n${WEB}`, 'part.yaml': `services:\n  part:\n    image: nginx\n    ${key}: ${OUTSIDE}\n` }),
+            },
+        ];
+        const cases: Array<{ name: string; key: Key; tree: Tree }> = [
+            ...spellings.flatMap(({ name, tree }) => (['env_file', 'label_file'] as const).map((key) => ({ name: `${key}, ${name}`, key, tree: tree(key) }))),
+            { name: 'env_file, the long form', key: 'env_file', tree: { 'compose.yaml': service(`    env_file: [{ path: ${OUTSIDE}, required: false, format: raw }]\n`) } },
+        ];
+
+        it.each(cases)('keeps the message of Docker Compose out of create, pull and apply: $name', async ({ key, tree }) => {
+            const message = key === 'env_file' ? messages.UNREADABLE_ENV_FILE : messages.UNREADABLE_PROJECT;
+            const svc = GitSourceService.getInstance();
+            const stackName = `shape-outside-${counter}`;
+            commit({ 'compose.yaml': WEB });
+            await create(stackName);
+            const sha = commit(tree);
+            await svc.pull(stackName);
+
+            composeAnswers(readableWithoutEnvFiles);
+            await expect(svc.apply(stackName, sha, { requirePlanFingerprint: false, deploy: false })).rejects.toThrow(message);
+            const pulled = await svc.pull(stackName);
+            expect(pulled.validation).toEqual({ ok: false, error: message });
+            expect(JSON.stringify(pulled)).not.toContain(QUOTED);
+            expect(await createError()).toContain(message);
+            expectNothingKept();
+        });
+
+        it.each(['env_file', 'label_file'])('refuses %s in a merged mapping before Docker Compose runs', async (key) => {
+            commit({ 'compose.yaml': `x-part: &part { ${key}: ${OUTSIDE} }\n${service('    <<: *part\n')}` });
+            const compose = composeAnswers();
+            expect(await createError()).toContain(`YAML merge key hides declaration "${key}"`);
+            expect(compose).not.toHaveBeenCalled();
+        });
+
+        it('shows what Docker Compose says once the env files are left unread', async () => {
+            commit({ 'compose.yaml': service(`    env_file: ${OUTSIDE}\n`) });
+            composeAnswers((args) => (envFilesUnread(args) ? { stderr: 'services.web.ports: invalid value' } : {}));
+            expect(await createError()).toContain('services.web.ports: invalid value');
+            expectNothingKept();
+        });
+
+        it('says nothing of what Docker Compose reports when a label file is outside too', async () => {
+            commit({ 'compose.yaml': service(`    env_file: ${OUTSIDE}\n    label_file: ${OUTSIDE}\n`) });
+            composeAnswers();
+            expect(await createError()).toContain(messages.UNREADABLE_PROJECT);
+            expectNothingKept();
+        });
+
+        it('gives the reason when Docker Compose was not started', async () => {
+            commit({ 'compose.yaml': service(`    label_file: ${OUTSIDE}\n`) });
+            composeAnswers(() => ({ code: -1, stderr: 'A restore is in progress', notAdmitted: true }));
+            expect(await createError()).toContain('A restore is in progress');
+        });
+
+        it('says when the check took too long', async () => {
+            commit({ 'compose.yaml': service(`    label_file: ${OUTSIDE}\n`) });
+            composeAnswers(() => ({ code: -1, stderr: `Validation timed out ${QUOTED}` }));
+            expect(await createError()).toContain('timed out after 30s');
+            expectNothingKept();
+        });
+
+        it.each(['env_file', 'label_file'])('shows the message of Docker Compose when each %s is a file of the repository', async (key) => {
+            commit({ 'compose.yaml': service(`    ${key}: app.env\n`), 'app.env': 'A=1\n' });
+            composeAnswers(() => ({ stderr: 'services.web.ports: invalid value' }));
+            expect(await createError()).toContain('services.web.ports: invalid value');
+        });
+
+        it.each(['env_file', 'label_file'])('accepts a project with a readable %s outside the repository', async (key) => {
+            commit({ 'compose.yaml': service(`    ${key}: ${OUTSIDE}\n`) });
+            expect((await create(`shape-${counter}`)).source.manifest_state).toBe('active');
+        });
+
+        describe('in the stack folder', () => {
+            let ComposeService: typeof import('../services/ComposeService').ComposeService;
+
+            beforeAll(async () => {
+                ({ ComposeService } = await import('../services/ComposeService'));
+            });
+
+            /** An apply over a stack that runs `applied`. */
+            async function applyOver(applied: string, change?: (stackDir: string) => Promise<void>) {
+                const stackName = `shape-applied-${counter}`;
+                commit({ 'compose.yaml': applied });
+                await create(stackName);
+                await change?.(path.join(process.env.COMPOSE_DIR!, stackName));
+                const sha = commit({ 'compose.yaml': `# next\n${WEB}` });
+                await GitSourceService.getInstance().pull(stackName);
+                return GitSourceService.getInstance().apply(stackName, sha, { requirePlanFingerprint: false, deploy: true })
+                    .then(() => '', (e: Error) => e.message);
+            }
+
+            it.each([
+                { name: 'an env_file on the host', applied: service(`    env_file: ${OUTSIDE}\n`), message: 'UNREADABLE_ENV_FILE' as const },
+                { name: 'a label_file on the host', applied: service(`    label_file: ${OUTSIDE}\n`), message: 'UNREADABLE_PROJECT' as const },
+                {
+                    name: 'an optional env_file the repository does not hold',
+                    applied: service('    env_file: [{ path: local.env, required: false }]\n'),
+                    message: 'UNREADABLE_ENV_FILE' as const,
+                },
+            ])('keeps the message of Docker Compose out of the rollback capture: $name', async ({ applied, message }) => {
+                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockImplementation(async (_stack, opts) => {
+                    if (!opts?.withoutEnvFiles) throw new Error(`zorp <<${QUOTED}>>`);
+                });
+                expect(await applyOver(applied)).toContain(messages[message]);
+                expectNothingKept();
+            });
+
+            it('keeps the message out of a deploy that reads an override file', async () => {
+                const stackName = `shape-deploy-${counter}`;
+                commit({ 'compose.yaml': WEB, 'compose.override.yaml': `services:\n  web:\n    env_file: ${OUTSIDE}\n` });
+                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockImplementation(async (_stack, opts) => {
+                    if (!opts?.withoutEnvFiles) throw new Error(`zorp <<${QUOTED}>>`);
+                });
+                vi.spyOn(ComposeService.prototype, 'renderConfig').mockResolvedValue({
+                    rendered: null, stderr: 'required variable NAME_IN_THE_FILE is missing a value', code: 1, timedOut: false,
+                });
+                await create(stackName);
+                expect(logged.join('\n')).toContain('Composed model not renderable');
+                expect(logged.join('\n')).not.toContain('NAME_IN_THE_FILE');
+                const nodeId = NodeRegistry.getInstance().getDefaultNodeId();
+                await expect(GitSourceService.getInstance().assertDeployFilesReadable(stackName, nodeId))
+                    .rejects.toThrow(messages.UNREADABLE_ENV_FILE);
+            });
+
+            it('treats a folder it cannot read like one that names both kinds of file', async () => {
+                vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation').mockRejectedValue(new Error(`zorp <<${QUOTED}>>`));
+                const error = await applyOver(WEB, (dir) => fsp.writeFile(path.join(dir, '.env'), 'COMPOSE_FILE=other.yaml\n'));
+                expect(error).toContain(messages.UNREADABLE_PROJECT);
+                expectNothingKept();
+            });
+
+            it('runs no check of its own when no service names a file', async () => {
+                const { StackUpdateRecoveryService } = await import('../services/StackUpdateRecoveryService');
+                vi.spyOn(StackUpdateRecoveryService.getInstance(), 'captureCandidate').mockRejectedValue(new Error('the capture was reached'));
+                const exact = vi.spyOn(ComposeService.prototype, 'validateExactComposeInvocation');
+                expect(await applyOver(WEB)).toContain('the capture was reached');
+                expect(exact).not.toHaveBeenCalled();
+            });
+        });
     });
 });

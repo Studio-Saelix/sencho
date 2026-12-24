@@ -167,7 +167,7 @@ Creating a stack with **Deploy now** also holds the stack operation lock from be
 
 Every repository-local input the project needs is materialized: the ordered compose files, implicit `compose.override.*` files, recursive `include:` and `extends.file` dependencies, service env files, file-backed configs and secrets, label files, and build contexts with `.dockerignore` semantics. The set is recorded in a versioned managed-project manifest, and each pull stages a candidate validated with the exact deployment invocation before anything on disk changes.
 
-Inputs that cannot be reproduced safely fail the pull with a message naming the path and the reason: URL includes, Git LFS pointers, submodule contents, symbolic links, oversized build contexts, and `include` or `extends` declarations, or an `env_file` in an `include` entry, that point outside the repository or use dynamic `${VAR}` paths. Nothing is applied until the declaration is fixed. Absolute host paths, host bind mounts, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
+Inputs that cannot be reproduced safely fail the pull with a message that gives the reason and names the path or the compose file that declares it: URL includes, Git LFS pointers, submodule contents, symbolic links, oversized build contexts, and `include` or `extends` declarations, or an `env_file` in an `include` entry, that point outside the repository or use dynamic `${VAR}` paths. Nothing is applied until the declaration is fixed. Absolute host paths, host bind mounts, external resources, and dynamic `${VAR}` data paths are recorded as unmanaged, never claimed as covered.
 
 The project is bounded by file count, total bytes, per-file size, path depth, and build-context size, each adjustable with a `GITSOURCE_*` variable (see [Configuration](/getting-started/configuration)). Crossing a bound refuses the pull with the counts so far. Which Git features are supported at all is listed in [Git transport support](/features/git-transport-support).
 
@@ -181,7 +181,9 @@ Compose files from a repository follow these rules:
 - `project_directory` names a directory inside the project, and an `env_file` in an `include` entry names a file inside it.
 - For a stack with one compose file and no project directory, the `.env` file from the repository does not set `COMPOSE_FILE`. List every compose file in the Git source instead.
 
-A pull that was fetched earlier is checked again when you apply it.
+A pull that was fetched earlier is checked again when you apply it. For a source with [encrypted files](/features/git-secrets), the message can ask you to pull again, and the new pull shows the reason.
+
+A service's `env_file` or `label_file` can be an absolute path on the host. When Docker Compose does not accept a project that names one, the message says what to check and leaves out the text from Docker Compose, because that text can quote the file. To see it, run `docker compose config` in a checkout of the repository on that host.
 
 ## Failure, rollback, and detach
 
