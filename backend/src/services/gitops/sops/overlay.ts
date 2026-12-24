@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import { promises as fsPromises } from 'fs';
 import path from 'path';
+import Database from 'better-sqlite3';
 import type { ComposeInputEntry } from '../../../types/gitProjectManifest';
 import type { OverlayBinding } from './types';
 import { decryptSopsAgeDocument, SopsDecryptError } from './decode';
@@ -35,6 +36,26 @@ function validatedOperationSegment(operationId: string): string {
   return safe;
 }
 
+/** Held while an overlay is in use; see `GitOpsDecryptOverlay.claim`. */
+const USE_LOCK_FILE = '.sencho-overlay.lock';
+const USE_LOCK_WAIT_MS = 5000;
+
+type RemovalCount = { removed: number; failed: number };
+
+export type OverlaySweepResult =
+  | ({ status: 'swept' } & RemovalCount)
+  /** An operation, in this process or another one on the data folder, is using an overlay. */
+  | { status: 'in_use' };
+
+function errorCode(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException | undefined)?.code;
+}
+
+function isDamagedDatabase(err: unknown): boolean {
+  const code = errorCode(err);
+  return code === 'SQLITE_NOTADB' || code?.startsWith('SQLITE_CORRUPT') === true;
+}
+
 function assertBindingFields(binding: OverlayBinding): void {
   assertSafeNodeId(binding.nodeId);
   validatedStackSegment(binding.stackName);
@@ -44,12 +65,19 @@ function assertBindingFields(binding: OverlayBinding): void {
 export class GitOpsDecryptOverlay {
   private static instance: GitOpsDecryptOverlay | null = null;
 
+  /** Overlay directories an operation of this process is using. */
+  private readonly inUse = new Set<string>();
+  /** Deleted stacks whose leftovers wait until this process uses no overlay. */
+  private readonly deferred = new Map<string, { nodeId: number; stackName: string }>();
+  private useLock: Database.Database | null = null;
+
   static getInstance(): GitOpsDecryptOverlay {
     if (!this.instance) this.instance = new GitOpsDecryptOverlay();
     return this.instance;
   }
 
   static resetForTests(): void {
+    this.instance?.useLock?.close();
     GitOpsDecryptOverlay.instance = null;
   }
 
@@ -83,6 +111,121 @@ export class GitOpsDecryptOverlay {
       }
     }
     throw new Error('Overlay source root is not an allowed stack tree');
+  }
+
+  /**
+   * Mark an overlay as in use until `release`.
+   *
+   * While any overlay of this process is in use, the process holds a shared
+   * lock on a file in the decrypt area, and the startup sweep needs that lock
+   * exclusively. The kernel drops the lock when a process ends, however it
+   * ends, so a held lock means an operation is running in some process on this
+   * data folder, and a free one means every overlay belongs to a stopped one.
+   * SQLite provides the lock because Node has no file lock of its own; the file
+   * never holds data.
+   */
+  private claim(overlayDir: string): void {
+    if (!this.useLock) {
+      try {
+        this.useLock = this.takeLock('shared', USE_LOCK_WAIT_MS);
+      } catch (err) {
+        if (errorCode(err) !== 'SQLITE_BUSY') throw err;
+        throw new Error(
+          'Another Sencho process on this data folder is removing leftover decrypted files. Try again in a moment.',
+          { cause: err },
+        );
+      }
+    }
+    this.inUse.add(overlayDir);
+  }
+
+  private release(overlayDir: string): void {
+    this.inUse.delete(overlayDir);
+    if (this.inUse.size > 0) return;
+    this.useLock?.close();
+    this.useLock = null;
+  }
+
+  /**
+   * Lock the decrypt area; closing the returned handle releases it. Throws
+   * SQLITE_BUSY when another process holds it.
+   *
+   * Only call this while the process holds no lock on the file: closing the
+   * descriptor `emptyLockFile` opens would drop it.
+   */
+  private takeLock(mode: 'shared' | 'exclusive', timeout: number): Database.Database {
+    const secretsRoot = path.resolve(this.rootDir());
+    const lockPath = path.join(secretsRoot, USE_LOCK_FILE);
+    const attempt = (): Database.Database => {
+      const lock = new Database(lockPath, { timeout });
+      try {
+        lock.exec(mode === 'exclusive' ? 'BEGIN EXCLUSIVE' : 'BEGIN');
+        // A read inside an open transaction keeps the shared lock.
+        lock.prepare('SELECT count(*) FROM sqlite_master').get();
+        return lock;
+      } catch (err) {
+        lock.close();
+        throw err;
+      }
+    };
+    fs.mkdirSync(secretsRoot, { recursive: true, mode: 0o700 });
+    try {
+      try {
+        return attempt();
+      } catch (err) {
+        if (!isDamagedDatabase(err)) throw err;
+        this.emptyLockFile(lockPath);
+        return attempt();
+      }
+    } catch (err) {
+      if (errorCode(err) === 'SQLITE_BUSY') throw err;
+      throw new Error(
+        `Could not lock the decrypt folders (${GIT_SECRETS_ROOT_NAME}/${USE_LOCK_FILE}): ${(err as Error).message}`,
+        { cause: err },
+      );
+    }
+  }
+
+  /** The exclusive lock, or null while an operation in any process uses an overlay. */
+  private takeExclusiveLock(): Database.Database | null {
+    if (this.inUse.size > 0) return null;
+    try {
+      return this.takeLock('exclusive', 0);
+    } catch (err) {
+      if (errorCode(err) === 'SQLITE_BUSY') return null;
+      throw err;
+    }
+  }
+
+  /**
+   * Reset a lock file whose content is not a database. An empty file is a valid
+   * one. It is emptied in place because locks belong to the file itself: a
+   * replacement would leave a running process holding a lock nobody checks.
+   */
+  private emptyLockFile(lockPath: string): void {
+    const fd = fs.openSync(lockPath, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+    try {
+      fs.ftruncateSync(fd, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /**
+   * Refuse an overlay whose node or stack folder is a link: its files would be
+   * written, and later removed, outside the decrypt area.
+   */
+  private async assertNotLinked(overlayDir: string): Promise<void> {
+    const stackDir = path.dirname(overlayDir);
+    for (const dir of [path.dirname(stackDir), stackDir]) {
+      const stat = await fsPromises.lstat(dir).catch((err: unknown) => {
+        if (errorCode(err) === 'ENOENT') return null;
+        throw err;
+      });
+      if (stat && !stat.isDirectory()) {
+        throw new Error('Overlay folder is a link or not a directory');
+      }
+    }
   }
 
   overlayPath(nodeId: number, stackName: string, operationId: string): string {
@@ -143,15 +286,36 @@ export class GitOpsDecryptOverlay {
     }
 
     await this.destroy(args.binding.nodeId, args.binding.stackName, args.binding.operationId);
+    this.claim(overlayDir);
+    try {
+      // Recorded before the overlay exists, so Compose never runs from a folder
+      // the project-claim guard would not recognize later.
+      DatabaseService.getInstance().recordStackDecryptOverlay(
+        args.binding.nodeId,
+        args.binding.stackName,
+        args.binding.operationId,
+      );
+      return await this.populate(args, overlayDir, sourceRoot);
+    } catch (err) {
+      try {
+        await this.destroy(args.binding.nodeId, args.binding.stackName, args.binding.operationId);
+      } catch (destroyErr) {
+        // The build error is the one to report; the next start removes the files.
+        this.warnNotRemoved(args.binding.stackName, destroyErr);
+      }
+      throw err;
+    }
+  }
 
-    // Recorded before the overlay exists, so Compose never runs from a folder
-    // the project-claim guard would not recognize later.
-    DatabaseService.getInstance().recordStackDecryptOverlay(
-      args.binding.nodeId,
-      args.binding.stackName,
-      args.binding.operationId,
-    );
-
+  private async populate(
+    args: {
+      binding: OverlayBinding;
+      inputs: ComposeInputEntry[];
+      identityByRecipient: Map<string, string>;
+    },
+    overlayDir: string,
+    sourceRoot: string,
+  ): Promise<string> {
     const secretsRoot = path.resolve(this.rootDir());
     const overlayResolved = path.resolve(overlayDir);
     if (!overlayResolved.startsWith(secretsRoot + path.sep)) {
@@ -183,47 +347,42 @@ export class GitOpsDecryptOverlay {
     };
     await fsPromises.writeFile(metaResolved, JSON.stringify(meta), { mode: 0o600 });
 
-    try {
-      for (const input of args.inputs) {
-        if (input.encryption !== 'sops-age' || !input.materializedPath) continue;
-        const rel = input.materializedPath.replace(/\\/g, '/');
-        if (!isValidRelativeStackPath(rel)) {
-          throw new Error('Invalid overlay materialized path');
-        }
-        const target = path.resolve(overlayResolved, rel);
-        if (!target.startsWith(overlayResolved + path.sep)) {
-          throw new Error('Invalid overlay materialized path');
-        }
-        const ciphertext = await fsPromises.readFile(target, 'utf8');
-        const recipients = input.sopsRecipients ?? [];
-        let decrypted: string | null = null;
-        let lastErr: unknown = null;
-        for (const recipient of recipients) {
-          const identity = args.identityByRecipient.get(recipient);
-          if (!identity) continue;
-          try {
-            decrypted = await decryptSopsAgeDocument(
-              ciphertext,
-              identity,
-              input.role === 'env' ? 'compose-env' : 'sops',
-            );
-            break;
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        if (decrypted === null) {
-          if (lastErr instanceof SopsDecryptError) throw lastErr;
-          throw new SopsDecryptError('wrong_identity', 'No age identity matches the encrypted input');
-        }
-        await fsPromises.writeFile(target, decrypted, { mode: 0o600 });
+    for (const input of args.inputs) {
+      if (input.encryption !== 'sops-age' || !input.materializedPath) continue;
+      const rel = input.materializedPath.replace(/\\/g, '/');
+      if (!isValidRelativeStackPath(rel)) {
+        throw new Error('Invalid overlay materialized path');
       }
-
-      return overlayResolved;
-    } catch (err) {
-      await this.destroy(args.binding.nodeId, args.binding.stackName, args.binding.operationId);
-      throw err;
+      const target = path.resolve(overlayResolved, rel);
+      if (!target.startsWith(overlayResolved + path.sep)) {
+        throw new Error('Invalid overlay materialized path');
+      }
+      const ciphertext = await fsPromises.readFile(target, 'utf8');
+      const recipients = input.sopsRecipients ?? [];
+      let decrypted: string | null = null;
+      let lastErr: unknown = null;
+      for (const recipient of recipients) {
+        const identity = args.identityByRecipient.get(recipient);
+        if (!identity) continue;
+        try {
+          decrypted = await decryptSopsAgeDocument(
+            ciphertext,
+            identity,
+            input.role === 'env' ? 'compose-env' : 'sops',
+          );
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (decrypted === null) {
+        if (lastErr instanceof SopsDecryptError) throw lastErr;
+        throw new SopsDecryptError('wrong_identity', 'No age identity matches the encrypted input');
+      }
+      await fsPromises.writeFile(target, decrypted, { mode: 0o600 });
     }
+
+    return overlayResolved;
   }
 
   async destroy(nodeId: number, stackName: string, operationId: string): Promise<void> {
@@ -233,41 +392,161 @@ export class GitOpsDecryptOverlay {
     if (!overlayResolved.startsWith(secretsRoot + path.sep)) {
       throw new Error('Overlay path escapes the git-secrets root');
     }
-    await fsPromises.rm(overlayResolved, { recursive: true, force: true });
+    try {
+      await this.assertNotLinked(overlayResolved);
+      await fsPromises.rm(overlayResolved, { recursive: true, force: true });
+    } finally {
+      this.release(overlayResolved);
+      await this.removeDeferred();
+    }
   }
 
-  async sweepStale(maxAgeMs = 24 * 60 * 60 * 1000): Promise<number> {
+  /**
+   * Remove every overlay a stopped process left, whatever its age.
+   *
+   * Runs at startup, before anything can build one. The exclusive lock is held
+   * for the whole removal, so an overlay in use by another process on this data
+   * folder is never removed, and that process cannot start one meanwhile.
+   */
+  async sweepLeftovers(): Promise<OverlaySweepResult> {
     const secretsRoot = path.resolve(this.rootDir());
-    if (!fs.existsSync(secretsRoot)) return 0;
-    const cutoff = Date.now() - maxAgeMs;
-    let removed = 0;
-    const walk = async (dir: string): Promise<void> => {
-      const resolvedDir = path.resolve(dir);
-      if (!resolvedDir.startsWith(secretsRoot + path.sep) && resolvedDir !== secretsRoot) return;
-      const entries = await fsPromises.readdir(resolvedDir, { withFileTypes: true });
-      for (const entry of entries) {
-        const safeName = path.basename(entry.name);
-        if (safeName !== entry.name) continue;
-        const full = path.join(resolvedDir, safeName);
-        const fullResolved = path.resolve(full);
-        if (!fullResolved.startsWith(secretsRoot + path.sep)) continue;
-        if (entry.isDirectory()) {
-          const metaPath = path.join(fullResolved, '.sencho-overlay.json');
-          const metaResolved = path.resolve(metaPath);
-          if (metaResolved.startsWith(fullResolved + path.sep) && fs.existsSync(metaResolved)) {
-            const stat = await fsPromises.stat(fullResolved);
-            if (stat.mtimeMs < cutoff) {
-              await fsPromises.rm(fullResolved, { recursive: true, force: true });
-              removed += 1;
-              continue;
-            }
-          }
-          await walk(fullResolved);
-        }
+    if (!fs.existsSync(secretsRoot)) return { status: 'swept', removed: 0, failed: 0 };
+    const lock = this.takeExclusiveLock();
+    if (!lock) return { status: 'in_use' };
+    try {
+      const total = { removed: 0, failed: 0 };
+      for (const node of await fsPromises.readdir(secretsRoot, { withFileTypes: true })) {
+        // Links are not directories here, so one is never entered.
+        if (!node.isDirectory() || !/^[1-9]\d*$/.test(node.name)) continue;
+        const result = await this.removeNodeLeftovers(node.name);
+        total.removed += result.removed;
+        total.failed += result.failed;
       }
-    };
-    await walk(secretsRoot);
-    return removed;
+      return { status: 'swept', ...total };
+    } finally {
+      lock.close();
+    }
+  }
+
+  private async removeNodeLeftovers(nodeSegment: string): Promise<RemovalCount> {
+    const total = { removed: 0, failed: 0 };
+    let stacks: fs.Dirent[];
+    try {
+      stacks = await fsPromises.readdir(path.join(path.resolve(this.rootDir()), nodeSegment), { withFileTypes: true });
+    } catch (err) {
+      this.warnNotRemoved(`node ${nodeSegment}`, err);
+      return { removed: 0, failed: 1 };
+    }
+    for (const stack of stacks) {
+      if (!stack.isDirectory()) continue;
+      try {
+        const names = await this.listLeftovers(nodeSegment, stack.name);
+        const result = await this.removeLeftovers(nodeSegment, stack.name, names);
+        total.removed += result.removed;
+        total.failed += result.failed;
+      } catch (err) {
+        total.failed += 1;
+        this.warnNotRemoved(stack.name, err);
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Remove the overlays a deleted stack left.
+   *
+   * With `in_use` nothing was removed, because the lock cannot tell which
+   * overlay a running operation reads. If the operation is in this process the
+   * removal follows when it ends; otherwise the next start does it.
+   */
+  async destroyStackLeftovers(nodeId: number, stackName: string): Promise<OverlaySweepResult> {
+    assertSafeNodeId(nodeId);
+    const nodeSegment = String(nodeId);
+    const stackSegment = validatedStackSegment(stackName);
+    const names = await this.listLeftovers(nodeSegment, stackSegment);
+    if (names.length > 0) {
+      const lock = this.takeExclusiveLock();
+      if (!lock) {
+        if (this.inUse.size > 0) this.deferred.set(`${nodeSegment}/${stackSegment}`, { nodeId, stackName });
+        return { status: 'in_use' };
+      }
+      // Every operation claims the lock before it creates its own new folder, so
+      // the folders listed above have none, and never will. Holding the lock
+      // during the removal would only make other stacks' deploys wait.
+      lock.close();
+    }
+    return { status: 'swept', ...await this.removeLeftovers(nodeSegment, stackSegment, names) };
+  }
+
+  private async removeDeferred(): Promise<void> {
+    if (this.inUse.size > 0) return;
+    const stacks = [...this.deferred.values()];
+    this.deferred.clear();
+    for (const { nodeId, stackName } of stacks) {
+      try {
+        await this.destroyStackLeftovers(nodeId, stackName);
+      } catch (err) {
+        this.warnNotRemoved(stackName, err);
+      }
+    }
+  }
+
+  private resolveStackDir(nodeSegment: string, stackSegment: string): string {
+    const secretsRoot = path.resolve(this.rootDir());
+    const stackDir = path.resolve(secretsRoot, nodeSegment, stackSegment);
+    // Inline js/path-injection barrier before the filesystem sinks.
+    if (!stackDir.startsWith(secretsRoot + path.sep)) {
+      throw new Error('Overlay path escapes the git-secrets root');
+    }
+    return stackDir;
+  }
+
+  /** What is in a stack's decrypt folder, except overlays this process is using. */
+  private async listLeftovers(nodeSegment: string, stackSegment: string): Promise<string[]> {
+    const stackDir = this.resolveStackDir(nodeSegment, stackSegment);
+    await this.assertNotLinked(path.join(stackDir, 'overlay'));
+    try {
+      const names = await fsPromises.readdir(stackDir);
+      return names.filter((name) => !this.inUse.has(path.resolve(stackDir, name)));
+    } catch (err) {
+      if (errorCode(err) === 'ENOENT') return [];
+      throw err;
+    }
+  }
+
+  private async removeLeftovers(nodeSegment: string, stackSegment: string, names: string[]): Promise<RemovalCount> {
+    const result = { removed: 0, failed: 0 };
+    const stackDir = this.resolveStackDir(nodeSegment, stackSegment);
+    for (const name of names) {
+      const leftover = path.resolve(stackDir, name);
+      if (!leftover.startsWith(stackDir + path.sep)) continue;
+      try {
+        // Removes a link itself, never what it points to.
+        await fsPromises.rm(leftover, { recursive: true, force: true });
+        result.removed += 1;
+      } catch (err) {
+        result.failed += 1;
+        this.warnNotRemoved(stackSegment, err);
+      }
+    }
+    try {
+      await fsPromises.rmdir(stackDir);
+    } catch (err) {
+      // Nothing was there, or an overlay in use or not removable is still inside.
+      if (errorCode(err) !== 'ENOENT' && errorCode(err) !== 'ENOTEMPTY') {
+        result.failed += 1;
+        this.warnNotRemoved(stackSegment, err);
+      }
+    }
+    return result;
+  }
+
+  private warnNotRemoved(owner: string, err: unknown): void {
+    console.warn(
+      '[GitOpsSops] Could not remove a leftover decrypt folder of "%s": %s',
+      sanitizeForLog(owner),
+      sanitizeForLog(errorCode(err) ?? (err as Error).message),
+    );
   }
 
   private async copyTree(srcRoot: string, destRoot: string): Promise<void> {
