@@ -137,7 +137,13 @@ function makeProps(over: Partial<EditorViewProps> = {}): EditorViewProps {
 describe('EditorView Anatomy layout', () => {
   afterEach(() => localStorage.clear());
 
+  it('is resizable when no mode has been saved', () => {
+    render(<EditorView {...makeProps()} />);
+    expect(screen.getByTestId('anatomy-resize-wrapper')).toContainElement(screen.getByText('anatomy-pane'));
+  });
+
   it('keeps the existing equal-pane layout in Fixed mode', () => {
+    localStorage.setItem('sencho.appearance.anatomyMode', 'fixed');
     render(<EditorView {...makeProps()} />);
     expect(screen.getByText('anatomy-pane').parentElement).toHaveClass('lg:grid-cols-2');
     expect(screen.queryByTestId('anatomy-resize-wrapper')).not.toBeInTheDocument();

@@ -54,6 +54,8 @@ test('resources', async ({ page }) => {
 });
 
 test('stack detail Anatomy resize', async ({ page }) => {
+  // The deploy may have to pull the image first.
+  test.setTimeout(240_000);
   await page.setViewportSize({ width: 1920, height: 1080 });
   await loginAs(page);
   const stackName = 'docs-pane-layout';
@@ -67,11 +69,13 @@ test('stack detail Anatomy resize', async ({ page }) => {
   if (!originalAppearance.data && originalAppearance.schemaVersion !== 0) {
     throw new Error('appearance preferences are corrupt');
   }
-  const originalMode = originalAppearance.data?.anatomyMode === 'resizable' ? 'resizable' : 'fixed';
+  const originalMode = originalAppearance.data?.anatomyMode === 'fixed' ? 'fixed' : 'resizable';
   let preferenceMutationStarted = false;
   let primaryError: unknown;
   try {
     await createStack(page, stackName);
+    const deploy = await page.request.post(`/api/stacks/${stackName}/deploy`, { timeout: 180_000 });
+    if (!deploy.ok()) throw new Error(`deploy ${stackName} failed with ${deploy.status()}`);
     await page.getByRole('button', { name: /profile/i }).click();
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('button', { name: 'Appearance', exact: true }).click();
@@ -91,8 +95,16 @@ test('stack detail Anatomy resize', async ({ page }) => {
     await page.locator('[data-testid="stack-row"]').filter({ hasText: stackName }).click();
     const separator = page.getByTestId('anatomy-resize-separator');
     await expect(separator).toBeVisible();
-    await expect(page.getByTestId('anatomy-resize-pane')).toHaveAttribute('style', /width: 640px/);
-    await separator.focus();
+    // The default width is unsized, as on a new account: the panes split evenly.
+    const primaryBox = await page.getByTestId('stack-detail-primary-pane').boundingBox();
+    const anatomyBox = await page.getByTestId('anatomy-resize-pane').boundingBox();
+    expect(Math.abs(primaryBox!.width - anatomyBox!.width)).toBeLessThanOrEqual(1);
+    await expect(page.getByText(`${stackName}-app-1`)).toBeVisible();
+    await expect(page.getByText('Waiting for log output')).toBeHidden({ timeout: 15_000 });
+    // Let the usage charts collect a few samples.
+    await page.waitForTimeout(8_000);
+    await separator.hover();
+    await page.waitForTimeout(500);
     await page.screenshot({ path: path.join(DOCS_IMAGES, 'settings', 'appearance-anatomy-layout.png') });
   } catch (error) {
     primaryError = error;
