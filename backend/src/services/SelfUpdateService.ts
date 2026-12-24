@@ -15,7 +15,7 @@ import {
 } from '../helpers/selfUpdateEligibility';
 import { resolveDockerEndpointProvider, type DockerEndpointContainer } from './DockerEndpointProvider';
 import { isDebugEnabled } from '../utils/debug';
-import { isGitProject, modelHasProvider, namesQuotableFile, OWN_PROJECT_FAILURE, OWN_PROJECT_UNREAD_REFUSAL, PROVIDER_REFUSAL } from '../helpers/gitComposeOutput';
+import { isGitProject, isUnreadGitProject, modelHasProvider, namesQuotableFile, OWN_PROJECT_FAILURE, OWN_PROJECT_UNREAD_REFUSAL, PROVIDER_REFUSAL } from '../helpers/gitComposeOutput';
 import { NodeRegistry } from './NodeRegistry';
 import { getErrorMessage } from '../utils/errors';
 import { sanitizeForLog } from '../utils/safeLog';
@@ -1288,7 +1288,7 @@ class SelfUpdateService {
       if (debug) console.debug('[SelfUpdate:debug] Pull completed in', Math.round((Date.now() - pullStart) / 1000) + 's');
     } catch (error) {
       const stderr = (error as { stderr?: Buffer | string })?.stderr?.toString().trim();
-      this.lastUpdateError = stderr || (error as Error).message;
+      this.lastUpdateError = await this.pullFailureText() ?? (stderr || (error as Error).message);
       console.error('[SelfUpdate] Pull failed:', this.lastUpdateError);
       return;
     }
@@ -1504,6 +1504,7 @@ class SelfUpdateService {
       providerReadySeconds: PROVIDER_READY_SECONDS,
       ackSeconds: PROVIDER_ACK_SECONDS,
       composeFailureText: await this.composeFailureText(),
+      pullFailureText: await this.pullFailureText(),
     };
 
     try {
@@ -1685,12 +1686,25 @@ class SelfUpdateService {
    * local node, which is not always the default one. When it cannot be looked
    * up, the message is left out.
    */
-  private async composeFailureText(): Promise<string | undefined> {
+  private composeFailureText(): Promise<string | undefined> {
+    return this.ownProjectFailureText(namesQuotableFile);
+  }
+
+  /**
+   * The same for a failed image pull. Its message names only the image, which
+   * can come from outside the repository when Sencho cannot read the project.
+   */
+  private pullFailureText(): Promise<string | undefined> {
+    return this.ownProjectFailureText(isUnreadGitProject);
+  }
+
+  /** The general message when `leavesOut` says so of Sencho's own project, or when that cannot be told. */
+  private async ownProjectFailureText(leavesOut: (stackName: string, nodeId: number) => Promise<boolean>): Promise<string | undefined> {
     try {
       const nodeId = NodeRegistry.getInstance().getLocalNodeId();
       if (nodeId === null) return OWN_PROJECT_FAILURE;
       for (const stackName of await this.ownStackNames(nodeId)) {
-        if (await namesQuotableFile(stackName, nodeId)) return OWN_PROJECT_FAILURE;
+        if (await leavesOut(stackName, nodeId)) return OWN_PROJECT_FAILURE;
       }
       return undefined;
     } catch (error) {

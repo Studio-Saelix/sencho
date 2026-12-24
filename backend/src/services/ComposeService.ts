@@ -50,12 +50,14 @@ import {
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
 import { parseMissingRequiredVars } from '../helpers/envVarParse';
 import {
+  forgetUnread,
   gitComposeCommand,
-  isUnreadGitProject,
+  hidesPulls,
   LEFT_OUT_STREAM,
   LeftOutComposeError,
   leftOutMessage,
   leftOutReason,
+  noteUnreadProject,
   refuseProvider,
   shownComposeFailure,
 } from '../helpers/gitComposeOutput';
@@ -1459,6 +1461,8 @@ export class ComposeService {
     }
     const args = await this.authoredComposeArgs(stackName, ['config', '--quiet']);
     await this.execute('docker', args, stackDir, undefined, true);
+    // Each caller goes on to replace the files or the containers.
+    await noteUnreadProject(stackName, { args, cwd: stackDir, nodeId: this.nodeId });
   }
 
   private resolveStackDir(stackName: string, ctx?: DeployInvocationContext): string {
@@ -1905,8 +1909,10 @@ export class ComposeService {
             else resolve();
             return;
           }
-          if (code === 0) resolve();
-          else if (throwOnError && leaveOut) {
+          if (code === 0) {
+            if (rule.replaces) this.forgetReplacedContainers(rule.replaces);
+            resolve();
+          } else if (throwOnError && leaveOut) {
             void leftOutMessage(inProject, rule, leaveOut).then((text) => {
               const message = redactSensitiveText(text);
               sendOutput(`${message}\n`);
@@ -1944,6 +1950,15 @@ export class ComposeService {
     // the lease is released then too (release is idempotent).
     run.catch(() => lease?.release());
     return run;
+  }
+
+  /** The output of the next commands can be shown again. The command that ends this has worked, whatever happens here. */
+  private forgetReplacedContainers(stackName: string): void {
+    try {
+      forgetUnread(stackName, this.nodeId);
+    } catch (error) {
+      console.error('[ComposeService] Could not note that the containers of %s were replaced: %s', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+    }
   }
 
   private async withRegistryAuth<T>(
@@ -2866,7 +2881,7 @@ export class ComposeService {
                 stackDir, ws, true, env, getComposeStallTimeoutMs(),
               );
             }
-            const hidesRefs = verification.pullRefs.length > 0 && await isUnreadGitProject(stackName, this.nodeId);
+            const hidesRefs = verification.pullRefs.length > 0 && await hidesPulls(stackName, this.nodeId);
             for (const ref of verification.pullRefs) {
               sendOutput(hidesRefs ? '=== Pulling an image ===\n' : `=== Pulling ${ref} ===\n`);
               await this.execute(

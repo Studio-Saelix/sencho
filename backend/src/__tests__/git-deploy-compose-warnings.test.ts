@@ -585,11 +585,17 @@ describe('the output of Docker Compose for a Git project', () => {
         const { runWithDecryptedComposeOutput } = await import('../helpers/decryptedComposeOutput');
         const message = await (folder === 'decrypted' ? runWithDecryptedComposeOutput({ stackName, nodeId }, deploy) : deploy());
         expect(message).not.toContain(RUN_TEXT);
-        expect(recorded(stackName)).toBe('label_file,build');
+        expect(recorded(stackName)).toBe('label_file,build,unread');
         // The containers hold what the project named, also after it changes.
         await write(stackName, WEB);
         await fsp.rm(path.join(stackDir(stackName), 'model.json'));
-        await withFlag('kept', '', async () => expect(await deploy()).toContain(messages.RUN_INPUT_FAILURE));
+        await withFlag('kept', '', async () => {
+            expect(await deploy()).toContain(messages.WAS_UNREAD_FAILURE);
+            await withFlag('succeeds', '', () => folder === 'decrypted' ? runWithDecryptedComposeOutput({ stackName, nodeId }, deploy) : deploy());
+            // The image that the project built is still there.
+            expect(recorded(stackName)).toBe('label_file,build');
+            expect(await deploy()).toContain(messages.RUN_INPUT_FAILURE);
+        });
         expect(kept()).not.toContain(RUN_TEXT);
     });
 
@@ -630,8 +636,8 @@ describe('the output of Docker Compose for a Git project', () => {
         for (const shown of [...answers, text(), pulled, kept()]) {
             for (const left of [NAME, RUN_TEXT]) expect(shown).not.toContain(left);
         }
-        // The model names no input, so nothing is remembered.
-        expect(recorded(stackName)).toBeNull();
+        // The model names no input, so only the project itself is remembered.
+        expect(recorded(stackName)).toBe('unread');
     });
 
     it('asks Compose nothing about a pull by name in the folder for decrypted files, whose output is never shown', async () => {
@@ -651,7 +657,7 @@ describe('the output of Docker Compose for a Git project', () => {
         await write(stackName, JSON.stringify({ services: { web: { image: 'nginx', pre_start: [hook] } } }));
         await fsp.writeFile(path.join(stackDir(stackName), 'model.json'), JSON.stringify({ services: { web: { image: 'nginx', pre_start: [hook] } } }));
         await withFlag('kept', '', async () => expect((await call('post', stackName, 'deploy')).text).toContain(messages.UNREAD_PROJECT_FAILURE));
-        expect(recorded(stackName)).toBe('seccomp');
+        expect(recorded(stackName)).toBe('seccomp,unread');
         expect(kept()).not.toContain(RUN_TEXT);
     });
 
@@ -738,7 +744,7 @@ describe('the output of Docker Compose for a Git project', () => {
         for (const file of ['model.json', 'own-model.json']) await fsp.writeFile(path.join(stackDir(stackName), file), '[]');
         await expect(rule()).rejects.toThrow(messages.UNREAD_PROVIDER_REFUSAL);
         await hanging('check', () => expect(rule()).rejects.toThrow(messages.UNREAD_PROVIDER_REFUSAL));
-        expect(recorded(stackName)).toBeNull();
+        expect(recorded(stackName)).toBe('unread');
     });
 
     describe('with a service that names a program', () => {
@@ -878,12 +884,95 @@ describe('the output of Docker Compose for a Git project', () => {
         expect(recorded(stackName)).toBeNull();
     });
 
-    it('shows the output of a project that only Compose could read again once Sencho can', async () => {
+    /** A stack whose applied project counts as one that only Compose can read, until a pull replaces it. */
+    async function appliedUnread(): Promise<string> {
+        const mark = '# only Compose can read this';
+        const { stackName } = await applied(`${mark}\n${WEB}`);
+        const read = GitSourceService.prototype.liveProjectReads;
+        vi.spyOn(GitSourceService.prototype, 'liveProjectReads').mockImplementation(async function (this: import('../services/GitSourceService').GitSourceService, name, node) {
+            return (await fsp.readFile(path.join(stackDir(name), 'compose.yaml'), 'utf8')).includes(mark) ? messages.UNREAD_PROJECT : read.call(this, name, node);
+        });
+        expect(recorded(stackName)).toBeNull();
+        return stackName;
+    }
+    /** Run `fn` while Compose writes the name of a container that is there already. */
+    const saysContainer = <T>(fn: () => Promise<T>) => withFlag('kept', '', () => withFlag('says', `Container n-${NAME} Recreate`, fn));
+
+    it.each(['a pull', 'an edit after a deploy'])('leaves out the names of the containers after %s corrects a project that only Compose could read, until a deploy replaces them', async (how) => {
+        const compose = ComposeService.getInstance(nodeId);
+        const { ws, text } = progress();
+        const shown: string[] = [];
+        let stackName: string;
+        if (how === 'a pull') {
+            stackName = await appliedUnread();
+            const sha = commit(WEB);
+            expect((await GitSourceService.getInstance().pull(stackName)).validation).toEqual({ ok: true });
+            shown.push(JSON.stringify(await saysContainer(() => GitSourceService.getInstance().apply(stackName, sha, { requirePlanFingerprint: false, deploy: true, actor: 'test' }))));
+        } else {
+            stackName = await unreadStack();
+            await saysContainer(() => call('post', stackName, 'deploy'));
+            await write(stackName, WEB);
+            shown.push((await saysContainer(() => call('post', stackName, 'deploy'))).text);
+        }
+        expect(shown[0]).toContain(messages.WAS_UNREAD_FAILURE);
+        expect(await messages.isUnreadGitProject(stackName, nodeId)).toBe(false);
+        // A command outside Sencho can write the names too.
+        expect(await messages.namesQuotableFile(stackName, nodeId)).toBe(true);
+
+        await saysContainer(async () => {
+            const failing: Array<[string, () => Promise<unknown>]> = [
+                ['deploy', () => compose.deployStack(stackName, ws)],
+                ['atomic deploy', () => compose.deployStack(stackName, ws, true)],
+                ['update', () => withFlag('pulls', '', () => compose.updateStack(stackName, ws))],
+                ['service update', () => withFlag('pulls', '', () => compose.updateService(stackName, 'web', false, ws))],
+                ['stop', () => compose.runCommand(stackName, 'stop', ws)],
+                ['restart', () => compose.runCommand(stackName, 'restart', ws)],
+                ['down', () => compose.runCommand(stackName, 'down', ws)],
+                ['pull', () => compose.deployStack(stackName, ws, false, undefined, { pullServices: [], pullRefs: [`nginx:${NAME}`] })],
+            ];
+            for (const [name, run] of failing) {
+                const error = await run().then(() => null, (e: Error) => e);
+                expect(error?.message, name).toContain(messages.WAS_UNREAD_FAILURE);
+            }
+            for (const route of ['deploy', 'update', 'rollback']) shown.push((await call('post', stackName, route)).text);
+        });
+        expect(text()).toContain(messages.LEFT_OUT_STREAM['was-unread']);
+        for (const out of [...shown, text(), kept()]) expect(out).not.toContain(NAME);
+
+        // One service is not the whole stack.
+        await withFlag('kept', '', () => withFlag('succeeds', '', () => withFlag('pulls', '', () => compose.updateService(stackName, 'web', false).catch(() => undefined))));
+        expect(recorded(stackName)).toBe('unread');
+        await withFlag('kept', '', () => withFlag('succeeds', '', () => compose.deployStack(stackName)));
+        expect(recorded(stackName)).toBeNull();
+        const after = progress();
+        await saysContainer(() => expect(compose.deployStack(stackName, after.ws)).rejects.toThrow(`n-${NAME}`));
+        expect(after.text()).toContain(`n-${NAME}`);
+        expect(await pullByName(stackName)).toContain(`=== Pulling nginx:${NAME} ===`);
+    });
+
+    it('still says what Compose does not accept about a corrected project', async () => {
         const stackName = await unreadStack();
-        expect((await call('post', stackName, 'deploy')).text).toContain(messages.UNREAD_PROJECT_FAILURE);
+        await call('post', stackName, 'deploy');
+        await write(stackName, WEB);
+        expect(recorded(stackName)).toBe('unread');
+        const command = { args: ['compose', 'up', '-d'], cwd: stackDir(stackName), nodeId };
+        const rule = await messages.gitComposeCommand(command.args, command.cwd, nodeId);
+        expect(await messages.leftOutMessage(command, rule, 'was-unread')).toBe(messages.WAS_UNREAD_FAILURE);
+        await write(stackName, 'services: [\n');
+        expect(await messages.leftOutMessage(command, rule, 'was-unread')).toContain('yaml: not a mapping');
+        // A command that only reads says nothing about the containers.
+        await write(stackName, WEB);
+        expect((await messages.gitComposeCommand(['compose', 'config'], command.cwd, nodeId)).wasUnread).toBeUndefined();
+    });
+
+    it('remembers no project from before its Git source was applied', async () => {
+        const stackName = await unreadStack();
+        DatabaseService.getInstance().getDb().prepare('UPDATE stack_git_sources SET last_applied_commit_sha = NULL WHERE stack_name = ?').run(stackName);
+        await ComposeService.getInstance(nodeId).validateExactComposeInvocation(stackName);
+        await expect(ComposeService.getInstance(nodeId).deployStack(stackName)).rejects.toThrow(messages.UNREAD_PROJECT_FAILURE);
+        expect(recorded(stackName)).toBeNull();
         await write(stackName, OWN_BUILD);
         await expectVisibleError(stackName);
-        expect(await pullByName(stackName)).toContain(`=== Pulling nginx:${NAME} ===`);
     });
 
     it('shows the output again once a mistake in the compose file is fixed', async () => {

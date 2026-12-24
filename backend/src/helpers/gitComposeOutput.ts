@@ -44,7 +44,9 @@ import { readRenderedModel, type RenderedReads } from './renderedRunInputs';
  *
  * A project that Sencho cannot read the way Compose does can take any text from
  * such a file, an image name for example, and its model does not say where a
- * text came from. All output of the commands that run on it is left out.
+ * text came from. All output of the commands that run on it is left out. Once
+ * the project is corrected, a command can still write the names of the
+ * containers made before, so this stays so until Compose has replaced them.
  *
  * In each case Sencho says what to check instead. Any other output is shown as
  * it is. A project that does not come from Git is not affected.
@@ -75,6 +77,12 @@ export const UNREAD_PROJECT_FAILURE = 'Docker Compose failed. '
   + 'Its message is left out, because Sencho could not read the compose files of this stack the way Docker Compose does, and the message can quote a file from outside the repository. '
   + 'Correct the compose files in the repository and pull the change, or run the same action with Docker Compose in the stack folder on the host to see why.';
 
+/** A command failed while the containers of the stack can be from a version of the project that Sencho could not read. */
+export const WAS_UNREAD_FAILURE = 'Docker Compose failed. '
+  + 'Its message is left out, because Sencho could not read an earlier version of the compose files of this stack, and the message can quote what the containers took from it. '
+  + 'Messages are shown again after a deploy of the whole stack succeeds. '
+  + 'To see why this one failed, run the same action with Docker Compose in the stack folder on the host.';
+
 /** Docker did not start a container that can hold text from outside the repository. */
 export const CONTAINER_START_FAILURE = 'Docker could not start the container. '
   + 'Its message is left out, because the container can use a build input or a seccomp profile from outside the repository, and the message can quote it. '
@@ -90,6 +98,7 @@ export const LEFT_OUT_STREAM: Readonly<Record<LeftOutReason, string>> = {
   'refused': '=== The output of Docker Compose is left out, because it can quote an env or label file of this project ===\n',
   'unchecked': '=== The output of Docker Compose is left out, because it can quote an env or label file of this project ===\n',
   'unread': '=== The output of Docker Compose is left out, because Sencho could not read the compose files of this stack and the output can quote a file from outside the repository ===\n',
+  'was-unread': '=== The output of Docker Compose is left out until a deploy of the whole stack succeeds, because it can quote what the containers took from compose files that Sencho could not read ===\n',
   'run-input': '=== The output of Docker Compose is left out, because it can quote a build input or a seccomp profile from outside the repository ===\n',
 };
 
@@ -153,6 +162,8 @@ export interface ProjectReads {
    * nothing is quoted meanwhile, but none of them is known to be named.
    */
   unread?: true;
+  /** Set when the project can be read now, and its containers can be from a version that could not. */
+  wasUnread?: true;
 }
 
 const RUN_INPUTS: readonly RunInput[] = ['build', 'seccomp'];
@@ -175,7 +186,11 @@ export async function gitProjectReads(stackName: string, nodeId: number): Promis
   const reads = await GitSourceService.getInstance().liveProjectReads(stackName, nodeId);
   if (reads.unread) return reads;
   const outside = rememberOutsideInputs(stackName, nodeId, reads);
-  return { ...reads, runInputs: RUN_INPUTS.filter((input) => outside.has(input)) };
+  return {
+    ...reads,
+    runInputs: RUN_INPUTS.filter((input) => outside.has(input)),
+    ...(outside.has('unread') ? { wasUnread: true } : {}),
+  };
 }
 
 /** Whether the project of `stackName` is from Git and Sencho cannot read it the way Compose does. */
@@ -183,8 +198,18 @@ export async function isUnreadGitProject(stackName: string, nodeId: number): Pro
   return (await gitProjectReads(stackName, nodeId)).unread === true;
 }
 
-/** An input outside the stack folder whose text a container or an image keeps. */
-export type OutsideInput = 'label_file' | RunInput;
+/** Whether nothing that Docker writes about the images of `stackName` is shown. */
+export async function hidesPulls(stackName: string, nodeId: number): Promise<boolean> {
+  const { unread, wasUnread } = await gitProjectReads(stackName, nodeId);
+  return unread === true || wasUnread === true;
+}
+
+/**
+ * An input outside the stack folder whose text a container or an image keeps.
+ * `unread` stands for any text: the containers are from a project that Sencho
+ * could not read.
+ */
+export type OutsideInput = 'label_file' | RunInput | 'unread';
 
 const outsideInputsKey = (stackName: string, nodeId: number): string => `git_outside_inputs:${nodeId}:${stackName}`;
 /** When a stack was deleted that can have left images behind. */
@@ -192,11 +217,16 @@ const leftImagesKey = (stackName: string, nodeId: number): string => `git_outsid
 
 function parseOutsideInputs(stored: string | null): Set<OutsideInput> {
   const inputs = stored?.split(',') ?? [];
-  return new Set((['label_file', ...RUN_INPUTS] as const).filter((input) => inputs.includes(input)));
+  return new Set((['label_file', ...RUN_INPUTS, 'unread'] as const).filter((input) => inputs.includes(input)));
 }
 
 function rememberedOutsideInputs(stackName: string, nodeId: number): Set<OutsideInput> {
   return parseOutsideInputs(DatabaseService.getInstance().getSystemState(outsideInputsKey(stackName, nodeId)));
+}
+
+/** Whether the containers of a stack are from before its Git source was connected, not from the repository. */
+function isNotAppliedYet(stackName: string): boolean {
+  return DatabaseService.getInstance().getGitSource(stackName)?.last_applied_commit_sha === null;
 }
 
 /**
@@ -209,8 +239,18 @@ function rememberOutsideInputs(stackName: string, nodeId: number, reads: Project
   const before = known.size;
   if (reads.hostFileKeys.includes('label_file')) known.add('label_file');
   for (const input of reads.runInputs) known.add(input);
+  if (reads.unread && !isNotAppliedYet(stackName)) known.add('unread');
   if (known.size > before) DatabaseService.getInstance().setSystemState(outsideInputsKey(stackName, nodeId), [...known].join(','));
   return known;
+}
+
+/** Compose has replaced the containers that were made from a project that Sencho could not read. */
+export function forgetUnread(stackName: string, nodeId: number): void {
+  const known = rememberedOutsideInputs(stackName, nodeId);
+  if (!known.delete('unread')) return;
+  const db = DatabaseService.getInstance();
+  if (known.size > 0) db.setSystemState(outsideInputsKey(stackName, nodeId), [...known].join(','));
+  else db.deleteSystemState(outsideInputsKey(stackName, nodeId));
 }
 
 /**
@@ -258,6 +298,10 @@ export interface GitComposeCommand {
   runInputs: readonly RunInput[];
   /** Set when Sencho cannot read the project, so anything the command writes can be text from outside the stack folder. */
   unread?: true;
+  /** Set when anything the command writes can be about containers from a version of the project that Sencho could not read. */
+  wasUnread?: true;
+  /** The stack whose containers are all from the project as it is now once this command succeeds. Set only when that ends `wasUnread`. */
+  replaces?: string;
 }
 
 /** The actions that can write text of each input. An image and a container keep it, so a start without a build can too. */
@@ -275,6 +319,12 @@ const READ_ONLY: ReadonlySet<string> = new Set(['config', 'images', 'logs', 'ps'
 function quotedRunInputs(args: readonly string[], runInputs: readonly RunInput[]): RunInput[] {
   const action = args[composeActionIndex(args)];
   return runInputs.filter((input) => QUOTED_BY[input].has(action));
+}
+
+/** What a command on this project does to the note that its containers are from one that Sencho could not read. */
+function replacedBy(args: readonly string[], stackName: string, reads: ProjectReads): Pick<GitComposeCommand, 'replaces'> {
+  const wholeStack = args[composeActionIndex(args)] === 'up' && actionServices(args).length === 0;
+  return reads.wasUnread && wholeStack ? { replaces: stackName } : {};
 }
 
 /**
@@ -295,16 +345,22 @@ export async function gitComposeCommand(
   // Compose runs in a folder of its own then, and none of its output is shown.
   const decrypted = decryptedComposeOperation();
   if (decrypted) {
-    if (args[0] === 'compose' && !READ_ONLY.has(action)) await commandReads(decrypted.stackName, command);
-    return plain;
+    if (args[0] !== 'compose' || READ_ONLY.has(action)) return plain;
+    return { ...plain, ...replacedBy(args, decrypted.stackName, await commandReads(decrypted.stackName, command)) };
   }
   const composeDir = path.resolve(NodeRegistry.getInstance().getComposeDir(nodeId));
   const stackDir = path.resolve(cwd);
   if (path.dirname(stackDir) !== composeDir) return plain;
   const stackName = path.basename(stackDir);
   // The project says what another `docker` command works on, the image to pull for example.
-  if (args[0] !== 'compose') return await isUnreadGitProject(stackName, nodeId) ? { ...plain, unread: true } : plain;
-  const reads = await (READ_ONLY.has(action) ? gitProjectReads(stackName, nodeId) : commandReads(stackName, command));
+  const readOnly = args[0] === 'compose' && READ_ONLY.has(action);
+  const reads = await (args[0] !== 'compose' || readOnly ? gitProjectReads(stackName, nodeId) : commandReads(stackName, command));
+  const hidden = {
+    ...(reads.unread ? { unread: true as const } : {}),
+    // A command that only reads works on the project, not on its containers.
+    ...(reads.wasUnread && !readOnly ? { wasUnread: true as const } : {}),
+  };
+  if (args[0] !== 'compose') return { ...plain, ...hidden };
   const runInputs = quotedRunInputs(args, reads.runInputs);
   // This flag leaves the env files unread. A label file is still read.
   const fileKeys = args.includes('--no-env-resolution') ? reads.fileKeys.filter((key) => key !== 'env_file') : reads.fileKeys;
@@ -312,7 +368,8 @@ export async function gitComposeCommand(
     spawnArgs: fileKeys.length === 0 ? args : ['--log-level', 'error', ...args],
     fileKeys,
     runInputs,
-    ...(reads.unread ? { unread: true } : {}),
+    ...hidden,
+    ...replacedBy(args, stackName, reads),
   };
 }
 
@@ -431,12 +488,13 @@ export function modelHasProvider(rendered: string): boolean | null {
 
 /**
  * Whether Compose can quote a file of this project when a command runs on it
- * outside Sencho. True when the project cannot be read.
+ * outside Sencho. True when the project cannot be read, or could not when its
+ * containers were made.
  */
 export async function namesQuotableFile(stackName: string, nodeId: number): Promise<boolean> {
   if (!await isGitProject(stackName, nodeId)) return false;
-  const { fileKeys, runInputs } = await gitProjectReads(stackName, nodeId);
-  if (fileKeys.length > 0 || runInputs.length > 0) return true;
+  const { fileKeys, runInputs, wasUnread } = await gitProjectReads(stackName, nodeId);
+  if (fileKeys.length > 0 || runInputs.length > 0 || wasUnread) return true;
   const { ComposeService } = await import('../services/ComposeService');
   const render = (allProfiles: boolean) => ComposeService.getInstance(nodeId).renderConfig(stackName, { allProfiles, noEnvResolution: true });
   const rendered = (await render(true)).rendered ?? (await render(false)).rendered;
@@ -472,6 +530,23 @@ async function canStillRun(command: ComposeCommandContext): Promise<boolean> {
   }
 }
 
+/** What the model says that a project names which Sencho could not read. */
+function namedByModel(reads: ProjectReads, model: RenderedReads | null): ProjectReads {
+  return { ...reads, hostFileKeys: model?.hostLabelFile ? ['label_file'] : [], runInputs: model?.runInputs ?? [] };
+}
+
+/**
+ * Remember a project that Compose accepts and Sencho cannot read, before the
+ * files in its folder are replaced: its containers stay. `command` is one that
+ * Compose ran on it.
+ */
+export async function noteUnreadProject(stackName: string, command: ComposeCommandContext): Promise<void> {
+  const reads = await gitProjectReads(stackName, command.nodeId);
+  if (!reads.unread || isNotAppliedYet(stackName)) return;
+  const model = await commandModel(stackName, command, 'every-profile') ?? await commandModel(stackName, command, 'command');
+  rememberOutsideInputs(stackName, command.nodeId, namedByModel(reads, model));
+}
+
 /**
  * What the project of a command names: what its compose files say and what
  * Compose makes of them. Both are remembered, and an input of a project that
@@ -493,22 +568,26 @@ async function commandReads(stackName: string, command: ComposeCommandContext): 
   if (model !== null) {
     // Of a project that Sencho could not read, only the model says what it names.
     return remembered(reads.unread
-      ? { ...reads, hostFileKeys: model.hostLabelFile ? ['label_file'] : [], runInputs: model.runInputs }
+      ? namedByModel(reads, model)
       : { ...reads, runInputs: [...reads.runInputs, ...model.runInputs] });
   }
   // Compose does not run the command for a project that it refuses.
   if (!await canStillRun(command)) return reads;
-  if (reads.unread) throw new ComposeExpansionRefusal(UNREAD_PROVIDER_REFUSAL);
+  if (reads.unread) {
+    remembered(namedByModel(reads, null));
+    throw new ComposeExpansionRefusal(UNREAD_PROVIDER_REFUSAL);
+  }
   const everything = { ...reads, runInputs: RUN_INPUTS };
   return KEPT_BY.has(command.args[composeActionIndex(command.args)]) ? remembered(everything) : everything;
 }
 
 /**
  * Why the output of a command is left out: Compose does not accept the project,
- * the check for that did not finish, Sencho cannot read the project, or the
- * command can quote a file outside the stack folder that no check covers.
+ * the check for that did not finish, Sencho cannot read the project, or could
+ * not when its containers were made, or the command can quote a file outside
+ * the stack folder that no check covers.
  */
-export type LeftOutReason = 'refused' | 'unchecked' | 'unread' | 'run-input';
+export type LeftOutReason = 'refused' | 'unchecked' | 'unread' | 'was-unread' | 'run-input';
 
 /**
  * Why what a command writes can hold the text of a file the project names, or
@@ -526,6 +605,7 @@ export async function leftOutReason(command: ComposeCommandContext, rule: GitCom
     }
   }
   if (rule.unread) return 'unread';
+  if (rule.wasUnread) return 'was-unread';
   return rule.runInputs.length > 0 ? 'run-input' : null;
 }
 
@@ -537,13 +617,14 @@ export async function leftOutMessage(
 ): Promise<string> {
   if (reason === 'unchecked') return UNCHECKED_PROJECT;
   if (reason === 'unread') return UNREAD_PROJECT_FAILURE;
+  const unchecked = reason === 'was-unread' ? WAS_UNREAD_FAILURE : RUN_INPUT_FAILURE;
   try {
     if (reason === 'refused') return await hostFileFailure(fileKeys, () => checkProject(command, ['--no-env-resolution']));
-    // The check opens no build input, so what it says about the project can be shown.
+    // The check opens no build input and no container, so what it says about the project can be shown.
     const refusal = fileKeys.length === 0 ? await checkProject(command, []) : null;
-    return refusal ?? RUN_INPUT_FAILURE;
+    return refusal ?? unchecked;
   } catch {
-    return reason === 'refused' ? UNCHECKED_PROJECT : RUN_INPUT_FAILURE;
+    return reason === 'refused' ? UNCHECKED_PROJECT : unchecked;
   }
 }
 

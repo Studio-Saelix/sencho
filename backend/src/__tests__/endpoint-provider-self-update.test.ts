@@ -10,11 +10,12 @@ import path from 'path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DockerEndpointProvider } from '../services/DockerEndpointProvider';
 
-const { mockExecFile, mockExecFileAsync, mockFromGit, mockQuotable, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
+const { mockExecFile, mockExecFileAsync, mockFromGit, mockQuotable, mockUnread, mockLocalNodeId, mockResolveProvider } = vi.hoisted(() => ({
   mockExecFile: vi.fn(),
   mockExecFileAsync: vi.fn(),
   mockFromGit: vi.fn(),
   mockQuotable: vi.fn(),
+  mockUnread: vi.fn(),
   mockLocalNodeId: vi.fn(),
   mockResolveProvider: vi.fn(),
 }));
@@ -30,6 +31,7 @@ vi.mock('../helpers/gitComposeOutput', async (original) => ({
   ...(await original<typeof import('../helpers/gitComposeOutput')>()),
   isGitProject: mockFromGit,
   namesQuotableFile: mockQuotable,
+  isUnreadGitProject: mockUnread,
 }));
 vi.mock('../services/DockerEndpointProvider', () => ({ resolveDockerEndpointProvider: mockResolveProvider }));
 
@@ -86,6 +88,7 @@ beforeEach(() => {
   mockResolveProvider.mockResolvedValue(resolved());
   mockFromGit.mockResolvedValue(false);
   mockQuotable.mockResolvedValue(false);
+  mockUnread.mockResolvedValue(false);
   mockLocalNodeId.mockReturnValue(1);
 });
 
@@ -703,6 +706,33 @@ describe('triggerUpdate with the Docker endpoint', () => {
     await instance.triggerUpdate({ endpointProvider: { operationId: OP, service: 'socket-proxy', scope: 'stack', handoffDir, planFile } });
     expect(instance.getLastError()).toBe('manifest unknown');
     expect(mockExecFileAsync.mock.calls.some(call => (call[1] as string[]).includes('stage'))).toBe(false);
+  });
+
+  it('names the image of a failed pull only when the project of Sencho can be read', async () => {
+    const said = 'failed to resolve reference "localhost:5055/sencho:tag_of_the_file": not found';
+    mockQuotable.mockResolvedValue(true);
+    mockExecFileAsync.mockRejectedValue(Object.assign(new Error(`Command failed: docker pull ${said}`), { stderr: said }));
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const instance = service();
+    await instance.triggerUpdate();
+    expect(instance.getLastError()).toBe(said);
+
+    logged.mockClear();
+    mockUnread.mockImplementation(async (stackName: string, nodeId: number) => stackName === 'stack' && nodeId === 1);
+    await instance.triggerUpdate();
+    expect(instance.getLastError()).toBe(OWN_PROJECT_FAILURE);
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('tag_of_the_file');
+    logged.mockRestore();
+  });
+
+  it('tells the staging helper what to say of a failed pull when the project of Sencho cannot be read', async () => {
+    mockExecFileAsync.mockResolvedValue({ stdout: JSON.stringify({ ok: true, providerImage: 'p:2', previousImageId: 'sha256:old', previousImageRef: 'p:1' }), stderr: '' });
+    const endpointProvider = { operationId: OP, service: 'socket-proxy', scope: 'stack' as const, handoffDir, planFile };
+    await service().triggerComposeReapply({ endpointProvider });
+    expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).pullFailureText).toBeUndefined();
+    mockUnread.mockResolvedValue(true);
+    await service().triggerComposeReapply({ endpointProvider });
+    expect(JSON.parse(fs.readFileSync(planFile, 'utf8')).pullFailureText).toBe(OWN_PROJECT_FAILURE);
   });
 });
 
