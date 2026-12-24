@@ -4522,7 +4522,7 @@ paths:
                     type: array
                     items:
                       type: string
-                    description: Services left stopped because they were stopped when the recovery generation was captured. Omitted when there are none.
+                    description: Services left stopped because they were not running when the recovery generation was captured. Omitted when there are none.
               example:
                 message: 'Stack rolled back from recovery generation. Not running when captured, so left stopped: worker.'
                 note: 'The restored files are the ones captured, including edits made on the node before the capture.'

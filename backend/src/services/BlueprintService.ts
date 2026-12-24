@@ -1752,7 +1752,17 @@ export class BlueprintService {
                             // A capture refuses this too: the files may be half restored.
                             if (keptPointId !== null) await recoverySvc.assertNoBlockingRestoreIntent(nodeId, stackName);
                         }
-                        if (keptPointId === null) {
+                        // The capture an earlier, cut-short apply of this
+                        // version took before its up. Refused before the up,
+                        // this apply leaves it for the next one.
+                        const leftover = reapplies ? await recoverySvc.getLeftoverReapplied(nodeId, stackName) : null;
+                        if (leftover) {
+                            handOffRecovery = () => {
+                                upStarted = true;
+                                recoveryId = leftover.id;
+                                recoverySvc.resumeReapplied(leftover.id);
+                            };
+                        } else if (keptPointId === null) {
                             const candidate = await recoverySvc.captureCandidate({
                                 nodeId,
                                 stackName,

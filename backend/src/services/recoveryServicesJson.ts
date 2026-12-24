@@ -11,6 +11,12 @@ export interface StackRecoveryReplicaCapture {
   repoDigest: string | null;
   state: 'running' | 'stopped' | 'none';
   rollbackTag: string | null;
+  /**
+   * Set when the replica did not run although nobody had stopped it: its
+   * container never started or kept restarting, or it was stopped for a
+   * successor that had not started. Absent on points of earlier releases.
+   */
+  unsettled?: true;
 }
 
 export interface StackRecoveryServiceCapture {
@@ -66,6 +72,7 @@ function parseReplicaCapture(raw: unknown): StackRecoveryReplicaCapture | null {
     repoDigest: asNullableString(r.repoDigest),
     state,
     rollbackTag: asNullableString(r.rollbackTag),
+    ...(r.unsettled === true ? { unsettled: true as const } : {}),
   };
 }
 

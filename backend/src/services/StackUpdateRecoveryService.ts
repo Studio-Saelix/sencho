@@ -85,6 +85,17 @@ function isComposeOneOff(labels: Record<string, string> | undefined): boolean {
   return typeof value === 'string' && value.toLowerCase() === 'true';
 }
 
+/**
+ * Which of its service's replicas a container is. Compose gives the container
+ * that replaces another one the same number.
+ */
+function replicaSlot(info: { Id: string; Labels?: Record<string, string> }): string {
+  return info.Labels?.['com.docker.compose.container-number'] ?? info.Id;
+}
+
+/** States of a container that does not run although nobody stopped it. */
+const UNSETTLED_STATES: ReadonlySet<string> = new Set(['created', 'restarting', 'removing']);
+
 function isHeldRecoveryImageMissing(error: unknown): boolean {
   const message = getErrorMessage(error, '');
   if (/no such image/i.test(message)) return true;
@@ -377,7 +388,8 @@ export class StackUpdateRecoveryService {
   /**
    * Record that the operation owning this candidate applies the version the
    * stack already has and replaces no file, so a candidate it leaves behind is
-   * kept only if Compose replaced a container it captured.
+   * kept only if Compose replaced a container it captured, and the next apply of
+   * the same version goes on with it.
    */
   public async markReapplied(id: string): Promise<void> {
     await this.writeMark(id, 'reapplied');
@@ -390,19 +402,21 @@ export class StackUpdateRecoveryService {
   }
 
   /**
-   * Settle the candidate of an apply that replaced no file. What ran before it
-   * is still in place while every container the candidate captured still exists,
-   * so the candidate is dropped and the earlier point stays current. Once one
-   * was replaced or removed, or when that cannot be read, the candidate is the
-   * way back to it and becomes the current point. `afterFailure` also counts a
-   * captured container that no longer runs. Returns whether it was kept.
+   * Settle the candidate of an apply that replaced no file, once its up is over.
+   * What ran before it is still in place while every container the candidate
+   * captured still exists, so the candidate is dropped and the earlier point
+   * stays current. Once one was replaced or removed, or when that cannot be
+   * read, the candidate is the way back to it and becomes the current point.
+   * `afterFailure` also counts a captured container that no longer runs.
+   * Returns whether it was kept.
    */
   public async keepIfContainersReplaced(id: string, opts: { afterFailure?: boolean } = {}): Promise<boolean> {
     const row = this.get(id);
     if (!row) throw new Error('The recovery generation no longer exists');
     let replaced = true;
     try {
-      replaced = await this.capturedContainersReplaced(row, opts.afterFailure ? 'always' : 'never');
+      const now = await this.capturedContainers(row);
+      replaced = now === 'replaced' || (opts.afterFailure === true && now === 'stopped');
     } catch (error) {
       console.warn(
         '[StackUpdateRecovery] Could not check the containers of %s, so its new recovery point is kept: %s',
@@ -410,52 +424,93 @@ export class StackUpdateRecoveryService {
         sanitizeForLog(getErrorMessage(error, 'unknown')),
       );
     }
-    return this.settleReapplied(row, replaced);
+    if (replaced) this.keepReapplied(row);
+    else await this.abandon(row.id);
+    return replaced;
   }
 
-  private async settleReapplied(row: StackUpdateRecoveryGenerationRow, replaced: boolean): Promise<boolean> {
-    if (!replaced) {
-      await this.abandon(row.id);
-      return false;
-    }
+  private keepReapplied(row: StackUpdateRecoveryGenerationRow): void {
     if (!this.handoff(row.id, row.node_id, row.stack_name) || !this.markReconciling(row.id)) {
       throw new Error('The recovery generation could not be handed off');
     }
-    return true;
   }
 
   /**
-   * Whether a container the generation captured is gone. `countStopped` says
-   * when one captured as running that no longer runs counts too: with a
-   * successor, only if its service has a container the generation does not know,
-   * which is what an up leaves that was cut short between stopping the old
-   * container and removing it. A restart of the machine stops containers and
-   * makes no new one.
+   * What became of the containers the generation captured. `replaced`: one is
+   * gone, or has a successor in its place, which Compose creates before it stops
+   * the old one. `stopped`: all exist, and one that ran does not any more. A
+   * container that was not running although nobody had stopped it is no loss.
    */
-  private async capturedContainersReplaced(
+  private async capturedContainers(
     row: StackUpdateRecoveryGenerationRow,
-    countStopped: 'never' | 'with-successor' | 'always',
-  ): Promise<boolean> {
+  ): Promise<'replaced' | 'stopped' | 'unchanged'> {
     const captured = parseServicesJsonStrict(row.services_json);
-    if (!captured.ok) return true;
+    if (!captured.ok) return 'replaced';
     const listed = await DockerController.getInstance(row.node_id).getDocker().listContainers({ all: true });
-    const stateById = new Map(listed.map((info) => [info.Id, info.State]));
-    return captured.services.some((service) => {
+    const byId = new Map(listed.map((info) => [info.Id, info]));
+    let stopped = false;
+    for (const service of captured.services) {
       const known = new Set(service.replicas.map((replica) => replica.containerId));
-      const hasSuccessor = () => listed.some((info) => (
-        !known.has(info.Id)
-        && info.Labels?.['com.docker.compose.project'] === row.stack_name
-        && info.Labels?.['com.docker.compose.service'] === service.serviceName
-        && !isComposeOneOff(info.Labels)
-      ));
-      return service.replicas.some((replica) => {
-        if (!replica.containerId) return false;
-        const state = stateById.get(replica.containerId);
-        if (state === undefined) return true;
-        if (replica.state !== 'running' || state === 'running' || state === 'restarting') return false;
-        return countStopped === 'always' || (countStopped === 'with-successor' && hasSuccessor());
-      });
-    });
+      for (const replica of service.replicas) {
+        if (!replica.containerId || replica.unsettled) continue;
+        const own = byId.get(replica.containerId);
+        if (!own) return 'replaced';
+        if (replica.state !== 'running') continue;
+        const hasSuccessor = listed.some((info) => (
+          !known.has(info.Id)
+          && info.Labels?.['com.docker.compose.project'] === row.stack_name
+          && info.Labels?.['com.docker.compose.service'] === service.serviceName
+          && !isComposeOneOff(info.Labels)
+          && replicaSlot(info) === replicaSlot(own)
+        ));
+        if (hasSuccessor) return 'replaced';
+        if (own.State !== 'running' && own.State !== 'restarting') stopped = true;
+      }
+    }
+    return stopped ? 'stopped' : 'unchanged';
+  }
+
+  /**
+   * The candidate a repeat apply left when it was cut short, while nothing has
+   * settled it. It was captured before that apply started Compose, which may
+   * have stopped containers since, also after Sencho was back. So it, and not
+   * what Docker shows now, says how the version ran, and the apply that is sent
+   * again goes on with it instead of taking another. Refuses while a restore of
+   * the stack is still open, as a capture does.
+   */
+  public async getLeftoverReapplied(
+    nodeId: number,
+    stackName: string,
+  ): Promise<StackUpdateRecoveryGenerationRow | null> {
+    const leftover = await this.findLeftoverReapplied(nodeId, stackName);
+    if (!leftover?.content_path) return null;
+    if (!await RollbackGenerationStore.verifyGenerationContent(nodeId, stackName, leftover.content_path)) return null;
+    await this.assertNoBlockingRestoreIntent(nodeId, stackName);
+    return leftover;
+  }
+
+  private async findLeftoverReapplied(
+    nodeId: number,
+    stackName: string,
+  ): Promise<StackUpdateRecoveryGenerationRow | null> {
+    // Every operation that captures holds the stack's lock, so a candidate
+    // another one finds has been left behind.
+    for (const row of DatabaseService.getInstance().listStackUpdateRecoveryForStack(nodeId, stackName)) {
+      if (row.status === 'candidate' && row.phase === 'acquired'
+        && await this.hasMark(row, 'reapplied') && !await this.isOvertaken(row)) return row;
+    }
+    return null;
+  }
+
+  /**
+   * Whether the candidate of a repeat apply must not become the current point:
+   * the stack has a newer one, or its point was restored since, or that restore
+   * did not finish. The restore replaced the containers.
+   */
+  private async isOvertaken(row: StackUpdateRecoveryGenerationRow): Promise<boolean> {
+    return this.hasNewerPoint(row)
+      || this.lastPoint(row.node_id, row.stack_name)?.status === 'restored_current'
+      || await this.getHalfRestoredCurrent(row.node_id, row.stack_name) !== null;
   }
 
   /**
@@ -463,11 +518,13 @@ export class StackUpdateRecoveryService {
    * the stack's files may hold the only copy of them, so it becomes the current
    * point and a rollback offers them; the live files are neither read nor
    * written. It is dropped only when the stack has a newer point, which it must
-   * not supersede. One whose operation replaced no file is kept only if a
-   * container it captured was replaced, and never over a point that was
-   * restored since, or whose restore did not finish: that restore replaced the
-   * containers. Returns whether it was dropped. A candidate whose stack is busy,
-   * or that could not be settled, is left for the next sweep.
+   * not supersede. One whose operation replaced no file becomes the current
+   * point once a container it captured was replaced. Until then it is left for
+   * the apply that is sent again: Docker may still be stopping containers for
+   * the one that was cut short. It is dropped when its operation is long over
+   * and all it saw running still runs. Returns whether it was dropped. A
+   * candidate whose stack is busy, or that could not be settled, is left for the
+   * next sweep.
    */
   private async settleLeftoverCandidate(
     row: StackUpdateRecoveryGenerationRow,
@@ -484,15 +541,17 @@ export class StackUpdateRecoveryService {
         row.node_id, row.stack_name, 'rollback', 'system',
         async () => {
           if (this.get(row.id)?.status !== 'candidate') return false;
-          const restoredSince = reapplied
-            && (this.getCurrent(row.node_id, row.stack_name)?.status === 'restored_current'
-              || await this.getHalfRestoredCurrent(row.node_id, row.stack_name) !== null);
-          if (restoredSince || this.hasNewerPoint(row)) {
+          if (reapplied ? await this.isOvertaken(row) : this.hasNewerPoint(row)) {
             // An open restore still needs what this generation holds.
             if (await RollbackGenerationStore.hasPendingRestoreIntent(row.node_id, row.stack_name, contentPath)) return false;
             return this.abandon(row.id);
           }
-          if (reapplied) return !await this.settleReapplied(row, await this.capturedContainersReplaced(row, 'with-successor'));
+          if (reapplied) {
+            const now = await this.capturedContainers(row);
+            if (now === 'replaced') this.keepReapplied(row);
+            const operationOver = (row.operation_lease_expires_at ?? 0) <= Date.now();
+            return now === 'unchanged' && operationOver && this.abandon(row.id);
+          }
           if (!this.handoff(row.id, row.node_id, row.stack_name)) {
             throw new Error('The recovery generation could not be handed off');
           }
@@ -573,6 +632,13 @@ export class StackUpdateRecoveryService {
    */
   public settleHalfRestored(id: string): void {
     DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, { status: 'active' });
+  }
+
+  /** Take up a candidate `getLeftoverReapplied` returned, for the apply that now starts Compose. */
+  public resumeReapplied(id: string): void {
+    DatabaseService.getInstance().updateStackUpdateRecoveryGeneration(id, {
+      operation_lease_expires_at: Date.now() + getComposeCommandTimeoutMs() + RECOVERY_TTL_BUFFER_MS,
+    });
   }
 
   /** Take up a point `getUnfinishedCurrent` returned, for the apply that now starts Compose. */
@@ -727,6 +793,8 @@ export class StackUpdateRecoveryService {
         });
 
         const replicas: StackRecoveryReplicaCapture[] = [];
+        const statesBySlot = new Map<string, Set<string>>();
+        const slots: string[] = [];
         for (const info of listed) {
           const labels = (info.Labels ?? {}) as Record<string, string>;
           if (isComposeOneOff(labels)) continue;
@@ -763,11 +831,19 @@ export class StackUpdateRecoveryService {
               state,
               rollbackTag: null,
             });
+            const slot = replicaSlot(info);
+            slots.push(slot);
+            statesBySlot.set(slot, (statesBySlot.get(slot) ?? new Set()).add(status ?? ''));
           } catch (error) {
             if ((error as { statusCode?: number })?.statusCode === 404) continue;
             throw error;
           }
         }
+
+        replicas.forEach((replica, index) => {
+          const states = statesBySlot.get(slots[index])!;
+          if (!states.has('running') && [...states].some((state) => UNSETTLED_STATES.has(state))) replica.unsettled = true;
+        });
 
         const runningCount = replicas.filter((r) => r.state === 'running').length;
         services.push({
@@ -832,7 +908,7 @@ export class StackUpdateRecoveryService {
 
       overridePath = await this.writeRecoveryOverride(nodeId, stackName, generationId, services);
 
-      const { binding, markerOutdated } = await this.bindingOnNode(stackName, nodeId, input.gitopsBinding);
+      const { binding, markerOutdated } = await this.bindingOnNode(stackName, nodeId, input.gitopsBinding, services);
       if (markerOutdated) await RollbackGenerationStore.writeMark(nodeId, stackName, generationId, 'marker-outdated');
 
       const now = Date.now();
@@ -900,12 +976,15 @@ export class StackUpdateRecoveryService {
    * an apply is unfinished, and from a rollback until the next apply; the last
    * recovery point tells which. A version nothing on the node proves is not
    * named: a rollback to it is then refused rather than answered with another
-   * version.
+   * version. Nor is one whose services are not as they ran, because the rollback
+   * would leave stopped what nobody had stopped. That does not outdate the
+   * marker.
    */
   private async bindingOnNode(
     stackName: string,
     nodeId: number,
     named: GitOpsRecoveryCapture | undefined,
+    services: StackRecoveryServiceCapture[],
   ): Promise<{ binding: GitOpsRecoveryCapture; markerOutdated: boolean }> {
     const known = named ?? this.bindingFromGitOpsRows(stackName, nodeId);
     try {
@@ -919,13 +998,36 @@ export class StackUpdateRecoveryService {
       }
       const binding = await this.bindingBesideMarker(marker, known, last);
       return {
-        binding,
+        binding: await this.areAsTheyRan(nodeId, stackName, services) ? binding : { ...EMPTY_GITOPS_RECOVERY_CAPTURE },
         markerOutdated: binding.gitops_generation_id !== (marker.generationId ?? null),
       };
     } catch (error) {
       this.warnUnbound(stackName, error);
       return { binding: { ...EMPTY_GITOPS_RECOVERY_CAPTURE }, markerOutdated: true };
     }
+  }
+
+  /**
+   * Whether what these services do now is what the version did, or what someone
+   * decided since. It is neither while a replica does not run although nobody
+   * stopped it, or once a container that ran before an apply that was cut short
+   * does not run any more. A container that only exited counts as stopped by
+   * someone: Docker does not say who did it.
+   */
+  private async areAsTheyRan(
+    nodeId: number,
+    stackName: string,
+    services: StackRecoveryServiceCapture[],
+  ): Promise<boolean> {
+    const replicas = services.flatMap((service) => service.replicas);
+    if (replicas.some((replica) => replica.unsettled)) return false;
+    const leftover = await this.findLeftoverReapplied(nodeId, stackName);
+    if (!leftover) return true;
+    const before = parseServicesJsonStrict(leftover.services_json);
+    const running = new Set(replicas.filter((replica) => replica.state === 'running').map((replica) => replica.containerId));
+    return before.ok && before.services.every((service) => service.replicas.every((replica) => (
+      replica.state !== 'running' || running.has(replica.containerId)
+    )));
   }
 
   private bindingFromGitOpsRows(stackName: string, nodeId: number): GitOpsRecoveryCapture {
