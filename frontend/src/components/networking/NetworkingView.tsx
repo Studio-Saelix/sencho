@@ -634,7 +634,7 @@ export function NetworkingView({ headerActions }: NetworkingViewProps) {
               {recentActivity.slice(0, 5).map((activity) => (
                 <li key={activity.id}>
                   {activity.stack_name ? (
-                    <button type="button" className={hitTarget('grow', 'text-left hover:underline')} onClick={() => openStack(activity.stack_name!)}>
+                    <button type="button" className={hitTarget('grow', 'max-md:text-left hover:underline')} onClick={() => openStack(activity.stack_name!)}>
                       {activity.message}
                     </button>
                   ) : activity.message}

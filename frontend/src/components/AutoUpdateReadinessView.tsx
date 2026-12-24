@@ -1187,7 +1187,8 @@ export function MobileReadinessCard({
           );
         } else if (p.summary.update_kind === 'digest') {
           headline = (
-            <div className="flex items-baseline gap-2 font-mono text-[13px]">
+            // The header's "Digest rebuild" chip can sit right above this hint: keep their 44px areas apart.
+            <div className={cn('flex items-baseline gap-2 font-mono text-[13px]', bump === 'unknown' && 'mt-[15px]')}>
               <span className="text-stat-subtitle">{p.summary.current_tag}</span>
               <DigestRebuildHint className="text-[10px] uppercase tracking-[0.12em] text-brand">
                 Rebuild available

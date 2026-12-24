@@ -20,8 +20,8 @@ export function SidebarBulkBar({ selectedCount, onAction, onClear, actionsReady 
         <button
           type="button"
           onClick={onClear}
-          // The margin keeps the 44px hit area inside the screen edge.
-          className={hitTarget('extend', 'text-stat-icon hover:text-foreground transition-colors max-md:mr-[6px]')}
+          // The margin keeps the 44px hit area inside the screen edge; it leans down, off the filter toggle above.
+          className={hitTarget('extend', 'text-stat-icon hover:text-foreground transition-colors max-md:mr-[6px] max-md:after:top-[calc(50%_-_18px)] max-md:after:bottom-[calc(50%_-_26px)]')}
           aria-label="Clear selection"
         >
           <X className="w-3.5 h-3.5" />

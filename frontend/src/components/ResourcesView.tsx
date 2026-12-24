@@ -223,7 +223,7 @@ function ManagedBadge({ status, managedBy, usedByStacks, onOpenStack }: {
             : (managedBy ? [managedBy] : []);
         const cls = "inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-success/25 bg-success/8 text-success text-[10px] font-medium";
         return (
-            <span className="inline-flex items-center gap-1 flex-wrap max-md:gap-y-6">
+            <span className="inline-flex items-center gap-1 flex-wrap max-md:min-w-[92px] max-md:gap-y-[27px]">
                 {stacks.map((stack) => {
                     const inner = (<><span className="w-1.5 h-1.5 rounded-full bg-success shrink-0" />{stack}</>);
                     if (onOpenStack) {
@@ -231,7 +231,7 @@ function ManagedBadge({ status, managedBy, usedByStacks, onOpenStack }: {
                             <TooltipProvider key={stack}>
                                 <Tooltip>
                                     <TooltipTrigger asChild>
-                                        <button type="button" className={hitTarget('extend', `${cls} hover:bg-success/15 transition-colors`)} onClick={() => onOpenStack(stack)}>
+                                        <button type="button" className={hitTarget('extend', `${cls} hover:bg-success/15 transition-colors max-md:min-w-[44px] max-md:justify-center`)} onClick={() => onOpenStack(stack)}>
                                             {inner}
                                         </button>
                                     </TooltipTrigger>
@@ -1046,7 +1046,7 @@ export default function ResourcesView({ headerActions }: ResourcesViewProps = {}
                                             <TableCell className="font-medium">{img.RepoTags?.[0] || '<none>:<none>'}</TableCell>
                                             <TableCell className="font-mono text-xs tabular-nums">{formatBytes(img.Size)}</TableCell>
                                             <TableCell>
-                                                <div className="flex items-center gap-1.5 flex-wrap max-md:gap-y-6 max-md:py-1">
+                                                <div className="flex items-center gap-1.5 flex-wrap max-md:gap-y-[27px] max-md:py-1">
                                                     <Badge variant={img.Containers > 0 ? "default" : "secondary"} className="text-[10px] h-5">
                                                         {img.Containers > 0 ? "In Use" : "Unused"}
                                                     </Badge>
