@@ -18,7 +18,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { setupTestDb, cleanupTestDb, loginAsTestAdmin, TEST_USERNAME } from './helpers/setupTestDb';
 import { attachUpgrade } from '../websocket/upgradeHandler';
 import { decodeJsonFrame } from '../pilot/protocol';
-import { PilotTunnelManager } from '../services/PilotTunnelManager';
+import { PilotTunnelCapacityError, PilotTunnelManager } from '../services/PilotTunnelManager';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 import { NodeOperatorKeyring, RETIRED_KEY_GRACE_MS } from '../services/operatorAssertion/nodeIdentity';
 import { buildNodeKeyringReport, buildOperatorKeyringPayload, installOperatorKeyring } from '../services/operatorAssertion/distribution';
@@ -134,7 +134,7 @@ async function connectAs(headers: Record<string, string>, persisted: () => boole
     ws.once('error', reject);
   });
   await vi.waitFor(() => expect(PilotTunnelManager.getInstance().hasActiveTunnel(tunnelNodeId)).toBe(true), { timeout: 3000 });
-  // The report is written once the tunnel registers.
+  // The report is written before the tunnel registers.
   await vi.waitFor(() => expect(persisted()).toBe(true), { timeout: 3000 });
   ws.close();
   await closed;
@@ -224,6 +224,189 @@ describe('what a Pilot connect says about retirement', () => {
     expect(before).not.toBeNull();
     expect(stateOf(await listedNodes(oldKid), tunnelNodeId)).toBe('unknown');
   }, 20_000);
+});
+
+describe('a key the hub hands over on the connect that reported', () => {
+  // The headers say what the agent held before the hub sent it the keyring on
+  // the same connect, so the report alone never names the key just delivered.
+  const oldAgent = (kids: string) => ({
+    'x-sencho-supports-operator-assertion': '1',
+    'x-sencho-keyring-kids': kids,
+  });
+  const currentAgent = (kids: string, retired = '') => ({
+    ...oldAgent(kids),
+    'x-sencho-keyring-retired-kids': retired,
+  });
+
+  beforeEach(() => {
+    setRetirementTransportForTest({ probeCapability: async () => 'unsupported', push: async () => { throw new Error('unused'); } });
+  });
+
+  async function identity(): Promise<{ state: string; retiredKeys: Array<{ kid: string; state: string }> }> {
+    const res = await request(app).get(`/api/nodes/${tunnelNodeId}/operator-identity`).set('Cookie', adminCookie);
+    expect(res.status).toBe(200);
+    return res.body;
+  }
+
+  it.each([
+    { agent: 'older than 0.98.7', headers: oldAgent, state: 'cannot_enforce' },
+    { agent: '0.98.7 or later', headers: (kids: string) => currentAgent(kids), state: 'pending' },
+  ])('counts it as still accepted on an agent $agent', async ({ headers, state }) => {
+    const { oldKid, newKid: delivered } = rolloverOnHub();
+    await connectAs(headers(oldKid), reportedWith(oldKid));
+    HubOperatorKeyService.getInstance().rotate();
+
+    // The gate names the node before the key is retired.
+    const gate = await request(app).get(`/api/operator-trust/hub-key/${delivered}/enforcement`).set('Cookie', adminCookie);
+    expect(gate.body.nodesNotEnforcing).toContainEqual(expect.objectContaining({ nodeId: tunnelNodeId, state }));
+    const refused = await retire(delivered);
+    expect(refused.status).toBe(409);
+    expect(refused.body.code).toBe('UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT');
+
+    expect((await retire(delivered, { confirm: true, acknowledgeUnenforcedNodes: true })).status).toBe(200);
+    expect(stateOf(await listedNodes(delivered), tunnelNodeId)).toBe(state);
+    expect((await identity()).retiredKeys).toEqual([{ kid: delivered, state }]);
+  }, 20_000);
+
+  it('follows a mixed-version Pilot from an older agent through its upgrade', async () => {
+    const service = HubOperatorKeyService.getInstance();
+    const { oldKid, newKid } = rolloverOnHub();
+    const old = service.listAllPublicKeys().find((key) => key.kid === oldKid)!;
+    const agent = new LegacyPilotKeyringV0986();
+    agent.pin({ kid: old.kid, publicKeyPem: old.publicKeyPem, hubInstanceId: old.instanceId });
+    await connectAs(agent.connectHeaders(), reportedWith(oldKid));
+    agent.receiveKeyringFrame(buildOperatorKeyringPayload());
+
+    // Retired while the tunnel is up: the agent keeps accepting the key, now
+    // and after every later connect.
+    service.retire(oldKid);
+    expect(agent.acceptsKey(oldKid)).toBe(true);
+    expect(await identity()).toMatchObject({ retiredKeys: [{ kid: oldKid, state: 'cannot_enforce' }] });
+    await connectAs(agent.connectHeaders(), reportedWith(`${oldKid},${newKid}`));
+    agent.receiveKeyringFrame(buildOperatorKeyringPayload());
+    expect(agent.acceptsKey(oldKid)).toBe(true);
+    expect(await identity()).toMatchObject({ retiredKeys: [{ kid: oldKid, state: 'cannot_enforce' }] });
+
+    // Upgraded: the first connect delivers the retirement, the next proves it.
+    await connectAs(currentAgent(`${oldKid},${newKid}`), () => DatabaseService.getInstance().getNode(tunnelNodeId)!.operator_reported_retired_key_ids === '');
+    expect(await identity()).toMatchObject({ retiredKeys: [{ kid: oldKid, state: 'pending' }] });
+    await connectAs(currentAgent(newKid, oldKid), reportedWith(newKid));
+    expect(await identity()).toMatchObject({ retiredKeys: [{ kid: oldKid, state: 'enforced' }] });
+  }, 20_000);
+
+  it('does not count a key that was already retired when the agent connected', async () => {
+    const { oldKid, newKid } = rolloverOnHub();
+    HubOperatorKeyService.getInstance().retire(oldKid);
+    await connectAs(oldAgent(newKid), reportedWith(newKid));
+    expect(stateOf(await listedNodes(oldKid), tunnelNodeId)).toBe('enforced');
+  }, 20_000);
+
+  it('keeps the node on its current key when the older key it reported is retired later', async () => {
+    const { oldKid } = rolloverOnHub();
+    DatabaseService.getInstance().bindNodeOperatorIdentity(tunnelNodeId, 'retirement-tunnel-installation');
+    await connectAs(currentAgent(oldKid), reportedWith(oldKid));
+    HubOperatorKeyService.getInstance().retire(oldKid);
+    expect((await identity()).state).toBe('pinned');
+  }, 20_000);
+
+  it('asks for a re-pin when the current key was made after the node last connected', async () => {
+    const service = HubOperatorKeyService.getInstance();
+    const only = service.getActiveKeyId();
+    await connectAs(currentAgent(only), reportedWith(only));
+    service.rotate();
+    service.retire(only);
+    expect((await identity()).state).toBe('retired');
+  }, 20_000);
+
+  it.each([
+    {
+      why: 'the tunnel is refused',
+      closes: 1013,
+      fail: () => vi.spyOn(PilotTunnelManager.getInstance(), 'registerTunnel').mockRejectedValue(new PilotTunnelCapacityError(256)),
+    },
+    {
+      why: 'the next frame cannot be built',
+      closes: 1011,
+      // Only the handshake, which follows the keyring, needs the signing key.
+      fail: () => vi.spyOn(HubOperatorKeyService.getInstance(), 'getSigningMaterial').mockImplementation(() => { throw new Error('unreadable'); }),
+    },
+  ])('counts a key that was sent even when $why', async ({ closes, fail }) => {
+    const { oldKid, newKid: delivered } = rolloverOnHub();
+    const active = HubOperatorKeyService.getInstance().rotate().kid;
+    const spy = fail();
+    const sent: string[] = [];
+    let closeCode: number;
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/pilot/tunnel`, {
+        headers: { Authorization: `Bearer ${mintEnrollToken()}`, ...currentAgent(`${oldKid},${active}`) },
+      });
+      ws.on('message', (data) => {
+        const frame = decodeJsonFrame(data.toString());
+        if (frame.t === 'ctrl') sent.push(frame.op);
+      });
+      closeCode = await new Promise<number>((resolve, reject) => {
+        ws.once('close', resolve);
+        ws.once('error', reject);
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(closeCode).toBe(closes);
+    expect(sent).toContain('operator_keyring');
+
+    expect((await retire(delivered)).body).toMatchObject({
+      code: 'UNENFORCED_NODES_NEED_ACKNOWLEDGEMENT',
+      nodesNotEnforcing: [{ nodeId: tunnelNodeId, state: 'pending' }],
+    });
+  }, 20_000);
+
+  it('counts a key retired at the very moment the agent connected', async () => {
+    const service = HubOperatorKeyService.getInstance();
+    const { oldKid, newKid: delivered } = rolloverOnHub();
+    await connectAs(currentAgent(oldKid), reportedWith(oldKid));
+    service.rotate();
+    service.retire(delivered, DatabaseService.getInstance().getNode(tunnelNodeId)!.operator_reported_at!);
+    expect(stateOf(await listedNodes(delivered), tunnelNodeId)).toBe('pending');
+  }, 20_000);
+
+  it('does not read a key made while the tunnel was registering as delivered', async () => {
+    const service = HubOperatorKeyService.getInstance();
+    const only = service.getActiveKeyId();
+    const manager = PilotTunnelManager.getInstance();
+    const register = manager.registerTunnel.bind(manager);
+    const spy = vi.spyOn(manager, 'registerTunnel').mockImplementation(async (...args) => {
+      // Past the frame build, before the tunnel is up.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      service.rotate();
+      return register(...args);
+    });
+    try {
+      await connectAs(currentAgent(only), reportedWith(only));
+    } finally {
+      spy.mockRestore();
+    }
+    service.retire(only);
+    expect((await identity()).state).toBe('retired');
+  }, 20_000);
+});
+
+it('keeps the key report a node made when the node is edited', async () => {
+  const { oldKid, newKid } = rolloverOnHub();
+  const id = pilotThatReported('retire-edited', [oldKid, newKid], null);
+  const before = DatabaseService.getInstance().getNode(id)!;
+  const res = await request(app).put(`/api/nodes/${id}`).set('Cookie', adminCookie).send({
+    name: 'retire-edited-renamed',
+    operator_reported_key_ids: newKid,
+    operator_reported_at: 1,
+    operator_reported_retired_key_ids: oldKid,
+  });
+  expect(res.status).toBe(200);
+  expect(DatabaseService.getInstance().getNode(id)).toMatchObject({
+    name: 'retire-edited-renamed',
+    operator_reported_key_ids: before.operator_reported_key_ids,
+    operator_reported_at: before.operator_reported_at,
+    operator_reported_retired_key_ids: null,
+  });
 });
 
 describe('retiring a key while nodes may still accept it', () => {

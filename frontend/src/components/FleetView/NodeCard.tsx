@@ -29,6 +29,7 @@ import { UpdateStatusBadge } from './UpdateStatusBadge';
 import { PinnedUpdateBadge } from './PinnedUpdateBadge';
 import { NodeConnectionPin } from './NodeConnectionPin';
 import { OperatorTrustIndicator } from './OperatorTrustIndicator';
+import { trustReadKey } from './pilotAttention';
 import { StackSection } from './NodeCardStackList';
 import { openGitOpsWorkplace } from '@/components/gitops/portfolio/portfolioNavigation';
 import type { Label as StackLabel } from '../label-types';
@@ -58,6 +59,8 @@ export interface NodeCardProps {
     onOpenDetails?: (nodeId: number) => void;
     /** Opens the remote-administration trust panel. Only supplied where node:manage can use it. */
     onOpenRemoteAdministration?: (nodeId: number) => void;
+    /** Bumped when the operator refreshes Fleet or closes a panel that can change trust. */
+    trustRefreshKey?: number;
 }
 
 // --- Sub-Components ---
@@ -75,7 +78,7 @@ function UsageBar({ percent, color }: { percent: number; color: string }) {
 
 // --- Main Export ---
 
-export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateStatus, onUpdate, updatingNodeId, onRetryUpdate, onDismissUpdate, onCordonChange, onEdit, onDelete, onOpenMuteRulesWithPrefill, onOpenDetails, onOpenRemoteAdministration }: NodeCardProps) {
+export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateStatus, onUpdate, updatingNodeId, onRetryUpdate, onDismissUpdate, onCordonChange, onEdit, onDelete, onOpenMuteRulesWithPrefill, onOpenDetails, onOpenRemoteAdministration, trustRefreshKey = 0 }: NodeCardProps) {
     const [expanded, setExpanded] = useState(false);
     const [stacks, setStacks] = useState<string[] | null>(node.stacks);
     const [loadingStacks, setLoadingStacks] = useState(false);
@@ -197,7 +200,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                 </div>
                 <div className="flex items-center justify-between mb-3">
                     <div className="flex items-center gap-2.5 min-w-0">
-                        <div className={`flex items-center justify-center w-8 h-8 rounded-lg ${isOnline ? 'bg-success-muted' : 'bg-muted'}`}>
+                        <div className={`flex shrink-0 items-center justify-center w-8 h-8 rounded-lg ${isOnline ? 'bg-success-muted' : 'bg-muted'}`}>
                             <Server className={`w-4 h-4 ${isOnline ? 'text-success' : 'text-muted-foreground'}`} />
                         </div>
                         <div className="min-w-0">
@@ -225,6 +228,7 @@ export function NodeCard({ node, onNavigate, gitopsAttention, labelMap, updateSt
                                             ? () => { void refreshNodeMeta(node.id); }
                                             : undefined}
                                         onOpen={onOpenRemoteAdministration}
+                                        refreshKey={trustReadKey(node, trustRefreshKey)}
                                     />
                                 )}
                                 {updateStatus?.updateStatus && (

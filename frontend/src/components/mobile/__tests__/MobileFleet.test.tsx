@@ -228,7 +228,7 @@ describe('MobileFleet node identity', () => {
           reportedKeyIds: [], reportedAt: null,
           activeKid: 'hk_0123456789abcdef0123456789abcdef',
           activeFingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-          retiredKids: [], state: 'unpinned',
+          retiredKids: [], retiredKeys: [], state: 'unpinned',
         });
       }
       return okJson({});
@@ -243,6 +243,32 @@ describe('MobileFleet node identity', () => {
     expect(cardButton.contains(chip)).toBe(false);
 
     fireEvent.click(chip);
+    expect(await screen.findByText('Remote administration')).toBeInTheDocument();
+  });
+
+  it('shows the retired key status beside the trust chip of a Pilot that cannot enforce one, and opens the panel', async () => {
+    const pilot = edge({ id: 2, name: 'Edge', mode: 'pilot_agent', pilot_last_seen: 100 });
+    useNodesMock.mockReturnValue({
+      nodes: [pilot], activeNode: null, nodeMeta: new Map(), refreshNodeMeta: vi.fn(), hasCapability: vi.fn(() => false),
+    });
+    const kid = 'hk_0123456789abcdef0123456789abcdef';
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url === '/fleet/overview') return okJson([pilot]);
+      if (url === '/fleet/update-status') return okJson({ nodes: [] });
+      if (url === '/nodes/2/operator-identity') {
+        return okJson({
+          bound: 'installation-1', boundAt: 1, pending: null, pendingAt: null,
+          reportedKeyIds: [kid], reportedAt: 1, activeKid: kid, activeFingerprint: 'SHA256:AAAA',
+          retiredKids: [kid], retiredKeys: [{ kid, state: 'cannot_enforce' }], state: 'pinned',
+        });
+      }
+      return okJson({});
+    });
+    render(<MobileFleet headerActions={null} onInspectNode={vi.fn()} onInspectStack={vi.fn()} />);
+
+    const status = await screen.findByTestId('retirement-unenforced-chip');
+    expect(screen.getByTestId('mobile-trust-chip')).toContainElement(status);
+    fireEvent.click(status);
     expect(await screen.findByText('Remote administration')).toBeInTheDocument();
   });
 

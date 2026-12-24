@@ -12,6 +12,7 @@ vi.mock('@/lib/nodesApi', () => ({ cordonNode: vi.fn(), uncordonNode: vi.fn() })
 vi.mock('@/components/ui/toast-store', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 import { NodeCard } from '../NodeCard';
+import { apiFetch } from '@/lib/api';
 import { GITOPS_PORTFOLIO_SCOPE_EVENT } from '@/components/gitops/portfolio/portfolioNavigation';
 import type { FleetNode } from '../types';
 
@@ -129,6 +130,19 @@ describe('NodeCard', () => {
     await userEvent.click(screen.getByRole('button', { name: /^Node actions: / }));
     await userEvent.click(await screen.findByText('Remote administration'));
     expect(onOpenRemoteAdministration).toHaveBeenCalledWith(2);
+  });
+
+  it('reads the trust state again when the Pilot reconnects or a refresh is asked for', async () => {
+    const pilot = (seen: number): FleetNode => ({ ...onlineNode(), mode: 'pilot_agent', pilot_last_seen: seen });
+    const props = { onOpenRemoteAdministration: vi.fn() };
+    const { rerender } = render(<NodeCard {...baseProps(pilot(100))} {...props} />);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    rerender(<NodeCard {...baseProps(pilot(100))} {...props} />);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    rerender(<NodeCard {...baseProps(pilot(160))} {...props} />);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    rerender(<NodeCard {...baseProps(pilot(160))} {...props} trustRefreshKey={1} />);
+    expect(apiFetch).toHaveBeenCalledTimes(3);
   });
 
   it('hides Remote administration from a user lacking node:manage', async () => {

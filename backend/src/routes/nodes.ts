@@ -33,7 +33,13 @@ import { assertSafeOutboundUrl, safeRemoteFetch, UnsafeOutboundTargetError } fro
 import { mintPilotEnrollment as mintPilotEnrollmentForNode, mintPilotEnrollmentToken, pilotEnrollmentHubKey } from '../helpers/pilotEnrollment';
 import { buildHubOperatorEnv } from '../helpers/pilotEnrollmentCompose';
 import { assessOperatorPinRequest, buildOperatorPinBlockResponse } from '../helpers/operatorPinBlock';
-import { deriveOperatorPinState, type OperatorPinKeyView } from '../services/operatorAssertion/pinStatus';
+import {
+  deriveOperatorPinState,
+  deriveRetirementState,
+  type OperatorPinKeyView,
+  type RetirementState,
+} from '../services/operatorAssertion/pinStatus';
+import { readRetirementDeliveryEvidence } from '../services/operatorAssertion/retirementDelivery';
 import { HubOperatorKeyService } from '../services/operatorAssertion/hubKey';
 import { readPilotMigration, armPilotMigration } from '../services/PilotMigrationService';
 import { resolvePrimaryUrl } from '../helpers/primaryUrl';
@@ -674,6 +680,7 @@ function operatorPinReading(
   return {
     state: deriveOperatorPinState({
       reportedKeyIds: operatorReportedKeyIds(node),
+      reportedAt: node.operator_reported_at ?? null,
       keys,
       identityBound: Boolean(node.operator_installation_id),
     }),
@@ -705,6 +712,17 @@ function operatorPinStatusView(node: Node): {
     retiredKids: keys.filter((key) => key.retiredAt !== null).map((key) => key.kid),
     state: reading.state,
   };
+}
+
+/** Whether this node still accepts each key this hub has retired. Empty for the local node. */
+function retiredKeyStates(node: Node): Array<{ kid: string; state: RetirementState }> {
+  const delivery = readRetirementDeliveryEvidence();
+  return HubOperatorKeyService.getInstance().listAllPublicKeys()
+    .filter((key) => key.retiredAt !== null)
+    .flatMap((key) => {
+      const state = deriveRetirementState(node, key, delivery);
+      return state === null ? [] : [{ kid: key.kid, state }];
+    });
 }
 
 /**
@@ -800,6 +818,7 @@ nodesRouter.get('/:id/operator-identity', (req: Request, res: Response): void =>
   const status = operatorPinStatusView(node);
   res.set('Cache-Control', 'no-store');
   res.json({
+    retiredKeys: retiredKeyStates(node),
     bound: node.operator_installation_id ?? null,
     boundAt: node.operator_identity_bound_at ?? null,
     pending: node.operator_pending_installation_id ?? null,
@@ -939,6 +958,10 @@ nodesRouter.put('/:id', async (req: Request, res: Response) => {
     delete updates.pilot_credential_verified_at;
     delete updates.pilot_credential_generation;
     delete updates.pilot_reenrollment_requested_at;
+    // The same holds for the keys the node reported: only its own connect says so.
+    delete updates.operator_reported_key_ids;
+    delete updates.operator_reported_at;
+    delete updates.operator_reported_retired_key_ids;
 
     // Keep the existing credential unless a real new token is supplied: the
     // stored token is never returned to the client, so an untouched edit form

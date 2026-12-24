@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { Badge, badgeVariants } from '@/components/ui/badge';
 import { useOperatorTrust } from '@/hooks/useOperatorTrust';
+import { PILOT_CANNOT_ENFORCE_LABEL, pilotCannotEnforceLine } from '@/lib/operatorKeyRetirement';
 import {
     OPERATOR_TRUST_BADGE_VARIANT,
     OPERATOR_TRUST_LABEL,
@@ -23,6 +24,8 @@ export interface OperatorTrustIndicatorProps {
     onLoadCapabilities?: () => void;
     /** A phone row can make the chip a sibling control instead of nesting a button. */
     interactive?: boolean;
+    /** Read the state again when this changes: the node reconnected, or the operator asked. */
+    refreshKey?: string;
 }
 
 const STATE_ICON: Record<OperatorTrustStateId, typeof ShieldCheck> = {
@@ -43,6 +46,9 @@ const STATE_ICON: Record<OperatorTrustStateId, typeof ShieldCheck> = {
  * Reading and loading are their own states: neither is allowed to read as
  * offline or unpinned. The chip opens the full panel, where the missing
  * condition and its resolving action live.
+ *
+ * A Pilot that cannot stop accepting a retired hub key gets a second chip. It
+ * only reports: the update that fixes it is offered in the panel it opens.
  */
 export function OperatorTrustIndicator({
     nodeId,
@@ -53,8 +59,16 @@ export function OperatorTrustIndicator({
     onOpen,
     onLoadCapabilities,
     interactive = true,
+    refreshKey,
 }: OperatorTrustIndicatorProps) {
     const trust = useOperatorTrust({ nodeId, enabled, readPinBlock: false });
+    const { reload } = trust;
+    const readKey = useRef(refreshKey);
+    useEffect(() => {
+        if (readKey.current === refreshKey) return;
+        readKey.current = refreshKey;
+        void reload();
+    }, [refreshKey, reload]);
     const intent = mode === 'pilot_agent' ? 'pin' as const : undefined;
     const capabilitiesRequested = useRef(false);
 
@@ -137,20 +151,7 @@ export function OperatorTrustIndicator({
         interactive && 'cursor-pointer max-md:min-h-11 max-md:px-2',
     );
 
-    if (!interactive) {
-        return (
-            <span
-                className={className}
-                data-testid="operator-trust-indicator"
-                data-state={state}
-                title={stale ? `${label}. ${trust.error}` : label}
-            >
-                {content}
-            </span>
-        );
-    }
-
-    return (
+    const chip = interactive ? (
         <button
             type="button"
             onClick={() => (intent ? onOpen(nodeId, intent) : onOpen(nodeId))}
@@ -162,5 +163,56 @@ export function OperatorTrustIndicator({
         >
             {content}
         </button>
+    ) : (
+        <span
+            className={className}
+            data-testid="operator-trust-indicator"
+            data-state={state}
+            title={stale ? `${label}. ${trust.error}` : label}
+        >
+            {content}
+        </span>
+    );
+
+    const unenforced = mode === 'pilot_agent'
+        ? trust.identity.retiredKeys.filter((key) => key.state === 'cannot_enforce').length
+        : 0;
+    if (unenforced === 0) return chip;
+    return (
+        <>
+            {chip}
+            <UnenforcedRetirementChip count={unenforced} onOpen={interactive ? () => onOpen(nodeId) : undefined} />
+        </>
+    );
+}
+
+/** Reports that this Pilot still accepts retired hub keys. Opening the panel is all it does. */
+function UnenforcedRetirementChip({ count, onOpen }: { count: number; onOpen?: () => void }) {
+    const line = pilotCannotEnforceLine(count === 1 ? '1 retired hub key' : `${count} retired hub keys`);
+    const className = cn(
+        badgeVariants({ variant: 'warning', size: 'compact' }),
+        // Longer than a narrow card is wide, so it wraps rather than overflows.
+        'h-auto min-h-4 max-w-full shrink gap-1 whitespace-normal text-left',
+        onOpen && 'cursor-pointer max-md:min-h-11 max-md:px-2',
+    );
+    const content = (
+        <>
+            <ShieldAlert className="h-2.5 w-2.5 shrink-0" strokeWidth={1.5} aria-hidden />
+            {PILOT_CANNOT_ENFORCE_LABEL}
+        </>
+    );
+    return onOpen ? (
+        <button
+            type="button"
+            onClick={onOpen}
+            className={className}
+            data-testid="retirement-unenforced-chip"
+            aria-label={`${PILOT_CANNOT_ENFORCE_LABEL}. ${line}`}
+            title={line}
+        >
+            {content}
+        </button>
+    ) : (
+        <span className={className} data-testid="retirement-unenforced-chip" title={line}>{content}</span>
     );
 }
