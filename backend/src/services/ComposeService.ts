@@ -3001,12 +3001,13 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, confirmHeldImages) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
+              confirmHeldImages,
             ),
           ),
           (message) => {
@@ -3254,8 +3255,8 @@ export class ComposeService {
    * compensation. When `invocation` is set, Compose args come from the
    * generation capture instead of the live database-derived invocation.
    * `beforeUp` runs once every guard has passed, just before Compose is
-   * spawned; a refused up never runs it, and a Compose failure after it does
-   * not undo it. A project another folder claims refuses the up with
+   * spawned; a refused up never runs it, one that rejects refuses the up, and a
+   * Compose failure after it does not undo it. A project another folder claims refuses the up with
    * `ComposeProjectClaimError`.
    */
   async composeUpWithRecoveryOverride(
@@ -3264,7 +3265,7 @@ export class ComposeService {
     ws?: WebSocket,
     invocation?: RollbackInvocationRecord | null,
     overlay?: Pick<DeployInvocationContext, 'overlayDir' | 'overlayBinding'>,
-    beforeUp?: () => void,
+    beforeUp?: () => void | Promise<void>,
   ): Promise<ComposeMutationResult> {
     // Same confidentiality boundary as a deploy against an overlay: a manual
     // rollback restores into one and streams its Compose output.
@@ -3332,7 +3333,7 @@ export class ComposeService {
       // step for a restore that is going ahead runs only once none did.
       const lease = await admitComposeProcess({ cwd: stackDir, args, env });
       try {
-        beforeUp?.();
+        await beforeUp?.();
         await this.execute('docker', args, stackDir, ws, true, env, getComposeStallTimeoutMs(), undefined, lease);
       } finally {
         lease.release();
@@ -3394,6 +3395,39 @@ export class ComposeService {
       invocation: out,
     });
     return out;
+  }
+
+  /**
+   * The platform each service of a project runs as: its own `platform`, or the
+   * project-wide `DOCKER_DEFAULT_PLATFORM`, which `up` applies and `config` does
+   * not show. Null leaves the choice to the daemon. `source` reads a captured
+   * file set, through the invocation it was captured with, instead of the live
+   * project.
+   */
+  public async servicePlatforms(
+    stackName: string,
+    source?: { dir: string; invocation: RollbackInvocationRecord | null },
+  ): Promise<Map<string, string | null>> {
+    const dir = source?.dir ?? this.resolveValidatedStackDir(stackName);
+    // The Mesh layer names no platform, and regenerating it writes live state.
+    const invocation = source?.invocation ? { ...source.invocation, meshEnabled: false } : null;
+    const read = async (action: string[]): Promise<string> => {
+      const [, ...args] = await this.buildComposeArgsWithRecoveryOverride(
+        stackName, action, null, invocation, source?.dir,
+      );
+      return this.captureCompose(args, dir, 20_000);
+    };
+    const model = JSON.parse(await read(['config', '--format', 'json', '--no-env-resolution'])) as {
+      services?: Record<string, { platform?: string } | null>;
+    };
+    const defaults = (await read(['config', '--environment'])).split(/\r?\n/)
+      .filter((line) => line.startsWith('DOCKER_DEFAULT_PLATFORM='))
+      .map((line) => line.slice('DOCKER_DEFAULT_PLATFORM='.length).trim());
+    // A value that spans lines can print a second one, and which is real is unknowable.
+    if (defaults.length > 1) throw new Error('DOCKER_DEFAULT_PLATFORM could not be read from the project environment');
+    const fallback = defaults[0] || null;
+    return new Map(Object.entries(model.services ?? {})
+      .map(([name, service]) => [name, service?.platform || fallback]));
   }
 
   /**
@@ -4135,12 +4169,13 @@ export class ComposeService {
         const rolledBack = await compensateOrSwallow(() =>
           recoverySvc.compensateWithCandidate(
             generationId,
-            (overridePath, invocation, overlay) => this.composeUpWithRecoveryOverride(
+            (overridePath, invocation, overlay, confirmHeldImages) => this.composeUpWithRecoveryOverride(
               stackName,
               overridePath,
               ws,
               invocation,
               overlay,
+              confirmHeldImages,
             ),
           ),
           (message) => {

@@ -1047,7 +1047,9 @@ class TrivyService {
         }
         const scanners = normalizeScanners(options.scanners);
         const scannersUsed = scanners.join(',');
-        const key = this.scanKey(nodeId, imageRef);
+        // Two platform variants of one reference are two images, so a scan of
+        // one does not stand in the way of the other's.
+        const key = this.scanKey(nodeId, options.platform ? `${imageRef}#${options.platform}` : imageRef);
         if (this.scanningImages.has(key)) {
             throw new Error('Already scanning this image');
         }

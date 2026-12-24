@@ -100,7 +100,7 @@ vi.mock('../services/GitProjectManifestService', () => ({
 
 
 vi.mock('../services/PolicyEnforcement', () => ({
-  enforcePolicyForImageRefs: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
+  enforcePolicyForCapturedImages: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
   enforcePolicyPreDeploy: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
 }));
 
@@ -948,8 +948,8 @@ describe('StackUpdateRecoveryService', () => {
   });
 
   it('refuses compensation when held recovery images fail policy (B4)', async () => {
-    const { enforcePolicyForImageRefs } = await import('../services/PolicyEnforcement');
-    vi.mocked(enforcePolicyForImageRefs).mockResolvedValueOnce({
+    const { enforcePolicyForCapturedImages } = await import('../services/PolicyEnforcement');
+    vi.mocked(enforcePolicyForCapturedImages).mockResolvedValueOnce({
       ok: false,
       bypassed: false,
       violations: [{ imageRef: 'sha256:abc', reasons: ['critical'] }] as never,
@@ -1048,13 +1048,11 @@ describe('StackUpdateRecoveryService', () => {
     expect(update).not.toHaveBeenCalledWith(genId, expect.objectContaining({ status: 'restored_current' }));
     // The caller's in-request callback must survive the options being rebuilt
     // here, or a rollback through a recovery generation loses its decision.
-    expect(enforcePolicyForImageRefs).toHaveBeenCalledWith(
+    expect(enforcePolicyForCapturedImages).toHaveBeenCalledWith(
       'my-stack',
       1,
-      ['sha256:abc'],
+      [expect.objectContaining({ ref: 'sha256:abc', platform: null })],
       expect.objectContaining({ actor: 'admin', onAllowed }),
-      undefined,
-      true,
     );
   });
 

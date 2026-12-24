@@ -25,7 +25,7 @@ vi.mock('../services/RollbackGenerationStore', () => ({
 }));
 
 vi.mock('../services/PolicyEnforcement', () => ({
-  enforcePolicyForImageRefs: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
+  enforcePolicyForCapturedImages: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
 }));
 
 import { assessGenerationEligibility } from '../services/rollbackEligibility';
@@ -102,25 +102,23 @@ describe('assessGenerationEligibility', () => {
   });
 
   it('asks the gate not to record an allowed decision, since a poll allows nothing', async () => {
-    const { enforcePolicyForImageRefs } = await import('../services/PolicyEnforcement');
+    const { enforcePolicyForCapturedImages } = await import('../services/PolicyEnforcement');
     await assessGenerationEligibility(baseRow());
-    expect(enforcePolicyForImageRefs).toHaveBeenCalledWith(
+    expect(enforcePolicyForCapturedImages).toHaveBeenCalledWith(
       'my-stack',
       1,
-      [IMAGE_ID],
+      [expect.objectContaining({ ref: IMAGE_ID, platform: null })],
       expect.objectContaining({ actor: 'rollback-eligibility', recordAllowedEvidence: false }),
-      undefined,
-      true,
     );
   });
 
   it('leaves the security posture to the caller when it asks to defer it', async () => {
-    const { enforcePolicyForImageRefs } = await import('../services/PolicyEnforcement');
-    vi.mocked(enforcePolicyForImageRefs).mockResolvedValueOnce({ ok: false, bypassed: false, violations: [] });
+    const { enforcePolicyForCapturedImages } = await import('../services/PolicyEnforcement');
+    vi.mocked(enforcePolicyForCapturedImages).mockResolvedValueOnce({ ok: false, bypassed: false, violations: [] });
 
     // A blocking posture would prohibit a normal assessment; deferred, it is not consulted.
     await expect(assessGenerationEligibility(baseRow(), { deferSecurityPosture: true })).resolves.toBe('unknown');
-    expect(enforcePolicyForImageRefs).not.toHaveBeenCalled();
+    expect(enforcePolicyForCapturedImages).not.toHaveBeenCalled();
   });
 
   it('still prohibits on integrity when the security posture is deferred', async () => {

@@ -19,6 +19,10 @@ const { state } = vi.hoisted(() => ({
     invalidate: vi.fn(),
     createIfEligible: vi.fn(),
     tag: vi.fn(),
+    capturedGate: vi.fn(),
+    servicePlatforms: vi.fn(),
+    /** The variants the node holds of the captured image; the first is the daemon's default. */
+    variants: [] as string[],
     model: null as EffectiveServiceModelResult | null,
   },
 }));
@@ -29,6 +33,7 @@ vi.mock('../services/ComposeService', () => ({
       evaluateDockerEndpoint: state.evaluateDockerEndpoint,
       updateService: state.updateService,
       recreateServiceFromLocal: state.recreateServiceFromLocal,
+      servicePlatforms: state.servicePlatforms,
     }),
   },
 }));
@@ -53,6 +58,7 @@ vi.mock('../services/AutoHealService', () => ({
 
 vi.mock('../services/PolicyEnforcement', () => ({
   enforcePolicyForImageRefs: vi.fn().mockResolvedValue({ ok: true, bypassed: false, violations: [] }),
+  enforcePolicyForCapturedImages: state.capturedGate,
 }));
 
 vi.mock('../services/DockerController', () => ({
@@ -60,7 +66,21 @@ vi.mock('../services/DockerController', () => ({
     getInstance: () => ({
       getDocker: () => ({
         listContainers: vi.fn().mockResolvedValue([]),
-        getImage: () => ({ inspect: vi.fn().mockResolvedValue({ Id: 'sha256:held', RepoDigests: [] }), tag: state.tag }),
+        getImage: () => ({
+          inspect: async () => (state.variants.length === 0 ? { Id: 'sha256:held', RepoDigests: [] } : {
+            Id: 'sha256:held', RepoDigests: ['registry.example.com/proxy@sha256:held'],
+            Os: state.variants[0].split('/')[0], Architecture: state.variants[0].split('/')[1],
+          }),
+          tag: state.tag,
+        }),
+        modem: {
+          dial: (_options: unknown, done: (error: unknown, data: unknown) => void) => done(null, {
+            Manifests: state.variants.map((platform) => ({
+              Kind: 'image', Available: true,
+              ImageData: { Platform: { os: platform.split('/')[0], architecture: platform.split('/')[1] } },
+            })),
+          }),
+        },
       }),
     }),
   },
@@ -77,7 +97,7 @@ vi.mock('../services/ServiceUpdateRecoveryService', () => ({
         status: 'active',
         majority_image_id: 'sha256:held',
         declared_image_ref: 'proxy:1',
-        replicas_json: '[]',
+        replicas_json: JSON.stringify([{ imageId: 'sha256:held', repoDigest: null, imageRef: 'proxy:1' }]),
       }),
       claim: state.claim,
       startClaimRenewal: vi.fn(),
@@ -117,6 +137,8 @@ beforeEach(() => {
   state.claim.mockReturnValue({ id: 'rec-1' });
   state.createIfEligible.mockReturnValue({ eligible: false });
   state.tag.mockResolvedValue(undefined);
+  state.variants = [];
+  state.capturedGate.mockResolvedValue({ ok: true, bypassed: false, violations: [] });
 });
 
 describe('service-scoped update', () => {
@@ -162,6 +184,26 @@ describe('service-scoped update', () => {
 
 describe('service-scoped restore', () => {
   const restoreOptions = { policyOptions, recoveryId: 'rec-1' };
+
+  it.each([
+    ['the variant the live project gives the service', new Map([['socket-proxy', 'linux/386']]),
+      { ref: 'registry-1.docker.io/library/proxy@sha256:held', platform: 'linux/386', names: ['proxy:1'] }],
+    ['the image as the daemon reads it when that is the variant it starts', new Map([['socket-proxy', null]]),
+      { ref: 'sha256:held', platform: null, names: ['proxy:1'] }],
+    ['an unproven variant when the project cannot say', new Map(),
+      { ref: 'sha256:held', platform: null, names: ['proxy:1'], unproven: expect.stringContaining('could not be established') }],
+  ])('asks the policy about %s, and a refusal comes before the claim', async (_name, platforms, target) => {
+    state.variants = ['linux/amd64', 'linux/386'];
+    state.servicePlatforms.mockResolvedValue(platforms);
+    state.capturedGate.mockResolvedValue({ ok: false, bypassed: false, violations: [], policy: { name: 'no-criticals' } });
+
+    const result = await orch().restore({ ...ctx, recoveryId: 'rec-1' } as never, { policyOptions } as never);
+
+    expect(state.capturedGate).toHaveBeenCalledWith('web', 0, [target], policyOptions);
+    expect(result).toMatchObject({ kind: 'service_failed', code: 'policy_blocked' });
+    expect(state.claim).not.toHaveBeenCalled();
+    expect(state.tag).not.toHaveBeenCalled();
+  });
 
   it('refuses up front, before the claim, the retag, or the gate', async () => {
     state.evaluateDockerEndpoint.mockResolvedValue(refusal);

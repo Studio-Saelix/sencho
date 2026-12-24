@@ -7,8 +7,9 @@
  *
  * Real: the database, the policy engine, the recovery service, the eligibility
  * probe the readiness panel reads, and ComposeService's deploy. Stand-ins: the
- * Docker daemon's image store and containers, the Compose processes, the file
- * restore, and the Trivy binary (including its refusal of held tags).
+ * Docker daemon's image store and containers, the Compose processes, the
+ * captured files and their restore, and the Trivy binary (including its refusal
+ * of held tags).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
@@ -17,22 +18,32 @@ import path from 'path';
 import { setupTestDb, cleanupTestDb } from './helpers/setupTestDb';
 import type { StackRecoveryReplicaCapture } from '../services/recoveryServicesJson';
 
-const { restoreFromContext } = vi.hoisted(() => ({ restoreFromContext: vi.fn() }));
+const { restoreFromContext, project } = vi.hoisted(() => ({
+  restoreFromContext: vi.fn(),
+  /** What Compose answers for the project files: each service's platform, and the project environment. */
+  project: { services: {} as Record<string, { platform?: string }>, environment: '', fails: false },
+}));
 
 vi.mock('../services/composeProjectContext', async () => {
   const actual = await vi.importActual<typeof import('../services/composeProjectContext')>('../services/composeProjectContext');
-  return { ...actual, resolveComposeProjectContext: vi.fn().mockResolvedValue({ restoreFromContext }) };
+  return {
+    ...actual,
+    resolveComposeProjectContext: vi.fn(async () => ({ restoreFromContext })),
+    resolveComposeProjectContextForGeneration: vi.fn(async () => ({ restoreFromContext })),
+  };
 });
 
 vi.mock('child_process', async () => {
   const actual = await vi.importActual<typeof import('child_process')>('child_process');
   return {
     ...actual,
-    spawn: vi.fn(() => {
+    spawn: vi.fn((_command: string, args: string[] = []) => {
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
       setImmediate(() => {
-        child.stdout.emit('data', Buffer.from('{"services":{}}'));
-        child.emit('close', 0);
+        child.stdout.emit('data', Buffer.from(
+          args.includes('--environment') ? project.environment : JSON.stringify({ services: project.services }),
+        ));
+        child.emit('close', project.fails && args.includes('config') ? 1 : 0);
       });
       return child;
     }),
@@ -49,12 +60,17 @@ const HOLD_WEB = 'sencho-rb/aaaaaaaaaaaa/web:hold';
 const HOLD_API = 'sencho-rb/aaaaaaaaaaaa/api:hold';
 const DIGEST_REF = `registry.example.com/web@${id('d')}`;
 const CRASH = 'CONTAINER_CRASHED';
+const CVE = 'CVE-2026-0001';
 
 /** What the Docker daemon holds: reference or image ID to the image ID it resolves to. */
 const local = new Map<string, string>();
+/** Image IDs that cover several platforms, with what each variant holds; the first is the daemon's default. */
+const variants = new Map<string, Record<string, 'clean' | 'critical'>>();
 /** References whose lookup fails for a reason other than "no such image". */
 const unreadable = new Set<string>();
 const scanned: string[] = [];
+/** Whether the daemon can list the variants it holds; older ones cannot. */
+let listsVariants = true;
 
 let tmpDir: string;
 let nodeId: number;
@@ -66,6 +82,7 @@ let m: {
   trivy: import('../services/TrivyService').default;
   docker: typeof import('../services/DockerController').default.prototype;
   assess: typeof import('../services/rollbackEligibility').assessGenerationEligibility;
+  store: typeof import('../services/RollbackGenerationStore').RollbackGenerationStore;
 };
 
 function replica(imageId: string, rollbackTag: string | null, repoDigest: string | null = null): StackRecoveryReplicaCapture {
@@ -90,36 +107,47 @@ function insertPoint(services: unknown[], over: Record<string, unknown> = {}) {
 }
 
 /** The scanner's answer: held tags refused, everything else judged by the image it resolves to. */
-async function fakeScan(imageRef: string) {
-  scanned.push(imageRef);
+async function fakeScan(imageRef: string, _node?: number, _stack?: string | null, opts: { platform?: string | null } = {}) {
+  scanned.push(opts.platform ? `${imageRef} ${opts.platform}` : imageRef);
   if (imageRef.startsWith('sencho-rb/')) throw new Error('Sencho rollback-hold images are recovery state and cannot be scanned');
-  const imageId = local.get(imageRef);
+  const registryDigest = opts.platform ? imageRef.split('@')[1] : undefined;
+  const imageId = local.get(imageRef) ?? registryDigest;
   if (!imageId) throw new Error('unable to find the image');
-  const critical = imageId === BLOCKED ? 1 : 0;
+  const held = variants.get(imageId);
+  const contents = held ? held[opts.platform ?? Object.keys(held)[0]] : imageId === BLOCKED ? 'critical' : 'clean';
+  if (!contents) throw new Error('no such platform');
+  const critical = contents === 'critical' ? 1 : 0;
   const scanId = m.db.createVulnerabilityScan({
-    node_id: nodeId, image_ref: imageRef, image_digest: null, platform: null, scanned_at: Date.now(),
+    node_id: nodeId, image_ref: imageRef, image_digest: imageId, platform: opts.platform ?? null, scanned_at: Date.now(),
     total_vulnerabilities: critical, critical_count: critical, high_count: 0, medium_count: 0, low_count: 0,
     unknown_count: 0, fixable_count: 0, secret_count: 0, misconfig_count: 0, scanners_used: 'vuln',
     highest_severity: critical ? 'CRITICAL' : null, os_info: null, trivy_version: '0.0.0', scan_duration_ms: 1,
     triggered_by: 'deploy-preflight', status: 'completed', error: null, stack_context: STACK,
   });
+  if (critical) {
+    m.db.insertVulnerabilityDetails(scanId, [{
+      vulnerability_id: CVE, pkg_name: 'openssl', installed_version: '1', fixed_version: null, severity: 'CRITICAL',
+      title: null, description: null, primary_url: null,
+    }]);
+  }
   return m.db.getVulnerabilityScan(scanId)!;
 }
 
-type Outcome = { rolledBack: true } | { refused: string; policy: boolean };
+type Outcome = { rolledBack: true } | { refused: string; policy: boolean; why?: string };
 
 /** Roll back as a person (`bypass` is the administrator's override) or, with no options, as Sencho itself. */
 async function rollback(options?: { bypass: boolean }): Promise<Outcome> {
+  restoreFromContext.mockClear();
   try {
     const done = await m.recovery.compensateWithCandidate(GEN, async () => undefined, options ? { ...options, actor: 'admin' } : undefined);
     expect(done).toBe(true);
     return { rolledBack: true };
   } catch (error) {
-    const refusal = error as Error & { code?: string; failureClass?: string; policy?: unknown };
+    const refusal = error as Error & { code?: string; failureClass?: string; policy?: unknown; violations?: Array<{ error?: string }> };
     expect(refusal.code).toBe('ROLLBACK_PROHIBITED');
     expect(refusal.failureClass).toBe('pre_mutation');
     expect(restoreFromContext).not.toHaveBeenCalled();
-    return { refused: refusal.message, policy: Boolean(refusal.policy) };
+    return { refused: refusal.message, policy: Boolean(refusal.policy), why: refusal.violations?.map((v) => v.error).join() };
   }
 }
 
@@ -139,10 +167,13 @@ beforeAll(async () => {
     trivy: (await import('../services/TrivyService')).default.getInstance(),
     docker: (await import('../services/DockerController')).default.prototype,
     assess: (await import('../services/rollbackEligibility')).assessGenerationEligibility,
+    store: (await import('../services/RollbackGenerationStore')).RollbackGenerationStore,
   };
   const stackDir = path.join(process.env.COMPOSE_DIR as string, STACK);
   mkdirSync(stackDir, { recursive: true });
   writeFileSync(path.join(stackDir, 'compose.yaml'), 'services:\n  web:\n    image: web:latest\n');
+  // The captured content only has to exist: what it says comes from `project`.
+  writeFileSync(path.join(tmpDir, 'generation.json'), '{}');
   m.db.createScanPolicy({
     name: 'no-criticals', node_id: null, node_identity: '', stack_pattern: null, max_severity: 'CRITICAL',
     block_on_deploy: 1, block_on_severity: 1, block_on_kev: 0, block_on_fixable: 0, enabled: 1, replicated_from_control: 0,
@@ -155,21 +186,37 @@ beforeEach(() => {
   local.clear();
   unreadable.clear();
   scanned.length = 0;
+  variants.clear();
+  listsVariants = true;
+  Object.assign(project, { services: {}, environment: '', fails: false });
   for (const imageId of [PASSING, BLOCKED, OTHER]) local.set(imageId, imageId);
   restoreFromContext.mockReset().mockResolvedValue(undefined);
-  m.db.updateGlobalSettings({ security_scanner_unavailable: 'block', security_scan_failure: 'block' });
-  m.db.getDb().prepare('DELETE FROM stack_update_recovery_generations').run();
+  m.db.updateGlobalSettings({ security_scanner_unavailable: 'block', security_scan_failure: 'block', deploy_block_honor_suppressions: '1' });
+  for (const table of ['stack_update_recovery_generations', 'vulnerability_scans', 'cve_suppressions']) {
+    m.db.getDb().prepare(`DELETE FROM ${table}`).run();
+  }
   vi.spyOn(m.docker, 'getDocker').mockReturnValue({
     getImage: (ref: string) => ({
       inspect: async () => {
         if (unreadable.has(ref)) throw Object.assign(new Error('daemon timeout'), { statusCode: 500 });
         const imageId = local.get(ref);
         if (!imageId) throw Object.assign(new Error(`No such image: ${ref}`), { statusCode: 404 });
-        return { Id: imageId };
+        const held = variants.get(imageId);
+        if (!held) return { Id: imageId };
+        const [Os, Architecture] = Object.keys(held)[0].split('/');
+        return { Id: imageId, Os, Architecture, Descriptor: { mediaType: 'application/vnd.oci.image.index.v1+json' } };
       },
       tag: async () => undefined,
       remove: async () => undefined,
     }),
+    modem: {
+      dial: ({ path: url }: { path: string }, done: (error: unknown, data?: unknown) => void) => done(null, {
+        Manifests: listsVariants ? Object.keys(variants.get(url.split('/')[2]) ?? {}).map((platform) => ({
+          Kind: 'image', Available: true,
+          ImageData: { Platform: { os: platform.split('/')[0], architecture: platform.split('/')[1] } },
+        })) : undefined,
+      }),
+    },
     listVolumes: async () => ({ Volumes: [] }),
     listContainers: async () => [{ Id: 'new-1', State: 'exited', Labels: { 'com.docker.compose.project': STACK } }],
     getContainer: () => ({
@@ -180,6 +227,12 @@ beforeEach(() => {
   vi.spyOn(m.trivy, 'isTrivyAvailable').mockReturnValue(true);
   vi.spyOn(m.trivy, 'scanImagePreflight').mockImplementation(fakeScan);
   vi.spyOn(m.recovery, 'probeRecoveredStack').mockResolvedValue(true);
+  vi.spyOn(m.store, 'verifyGenerationContent').mockResolvedValue(true);
+  vi.spyOn(m.store, 'copyPresentFilesToDir').mockResolvedValue(undefined);
+  vi.spyOn(m.store, 'readVerifiedGeneration').mockResolvedValue({ managedRelativePaths: [], entries: [], invocation: null } as never);
+  vi.spyOn(m.store, 'reconcileInterruptedRestore').mockResolvedValue(false);
+  vi.spyOn(m.store, 'commitRestoreTransaction').mockResolvedValue(undefined);
+  vi.spyOn(m.store, 'getGenerationDir').mockReturnValue(tmpDir);
 });
 
 afterEach(() => {
@@ -217,7 +270,7 @@ describe('a rollback is judged by the image it will run', () => {
     insertPoint([service('web', [replica(PASSING, HOLD_WEB)])]);
     expect(await panel()).toBe('prohibited');
     for (const options of [{ bypass: false }, { bypass: true }, undefined]) {
-      expect(await rollback(options)).toEqual({ policy: false, refused: expect.stringContaining('no longer points at the image') });
+      expect(await rollback(options)).toEqual({ policy: false, refused: expect.stringMatching(/no longer the one.*Deploy the version you want again\./) });
     }
     expect(scanned).toEqual([]);
   });
@@ -284,9 +337,203 @@ describe('a rollback is judged by the image it will run', () => {
   });
 });
 
+describe('services that share one image ID on different platforms', () => {
+  const SHARED = id('e');
+  const point = (over: Record<string, unknown> = {}) => {
+    local.set(HOLD_WEB, SHARED);
+    local.set(HOLD_API, SHARED);
+    const digest = `registry.example.com/web@${SHARED}`;
+    return insertPoint(
+      [service('web', [replica(SHARED, HOLD_WEB, digest)]), service('api', [replica(SHARED, HOLD_API, digest)])],
+      { content_path: '11111111-1111-4111-8111-111111111111', ...over },
+    );
+  };
+
+  beforeEach(() => {
+    local.set(SHARED, SHARED);
+    variants.set(SHARED, { 'linux/amd64': 'clean', 'linux/386': 'critical' });
+    project.services = { web: {}, api: { platform: 'linux/386' } };
+  });
+
+  it('refuses when only the variant the daemon does not read by default is blocked, and the panel agrees', async () => {
+    point();
+    expect(await panel()).toBe('prohibited');
+    for (const outcome of [await rollback({ bypass: false }), await rollback()]) {
+      expect(outcome).toMatchObject({ policy: true, refused: expect.stringContaining(SHARED) });
+      expect((outcome as { refused: string }).refused).not.toContain('scan failed');
+    }
+    expect(scanned).toContain(`registry.example.com/web@${SHARED} linux/386`);
+  });
+
+  it('runs when every variant it would start passes, whatever another variant holds', async () => {
+    project.services = { web: {}, api: { platform: 'linux/amd64' } };
+    point();
+    expect(await panel()).not.toBe('prohibited');
+    expect(await rollback()).toEqual({ rolledBack: true });
+  });
+
+  it('follows the platform the project sets for services that name none', async () => {
+    project.services = { web: {}, api: {} };
+    point();
+    expect(await rollback()).toEqual({ rolledBack: true });
+    project.environment = 'HOME=/root\nDOCKER_DEFAULT_PLATFORM=linux/386\n';
+    expect(await panel()).toBe('prohibited');
+    expect(await rollback()).toMatchObject({ policy: true });
+  });
+
+  it('reads the variant from where the image ran, not from another name the node also holds it under', async () => {
+    local.set(HOLD_API, SHARED);
+    insertPoint([service('api', [{ ...replica(SHARED, HOLD_API, `kept/copy@${SHARED}`), imageRef: 'registry.example.com/api:1' }])],
+      { content_path: '11111111-1111-4111-8111-111111111111' });
+    expect(await rollback()).toMatchObject({ policy: true });
+    expect(scanned).toEqual([`registry.example.com/api@${SHARED} linux/386`]);
+  });
+
+  it('needs no project files when the node holds a single variant', async () => {
+    variants.set(SHARED, { 'linux/amd64': 'clean' });
+    project.fails = true;
+    point();
+    expect(await rollback()).toEqual({ rolledBack: true });
+  });
+
+  it.each<[string, () => Record<string, unknown> | void]>([
+    ['the captured files cannot be rendered', () => { project.fails = true; }],
+    ['the point holds no captured files', () => ({ content_path: null })],
+    ['the captured files do not have the service', () => { project.services = { web: {} }; }],
+    ['the node no longer holds the variant', () => { project.services.api = { platform: 'linux/arm64' }; }],
+    ['the platform is not readable', () => { project.services.api = { platform: 'a/b/c/d' }; }],
+    ['the project default is ambiguous', () => { project.environment = 'DOCKER_DEFAULT_PLATFORM=linux/386\nDOCKER_DEFAULT_PLATFORM=linux/amd64'; }],
+  ])('leaves it to the scan failure setting when %s', async (_name, arrange) => {
+    variants.set(SHARED, { 'linux/amd64': 'clean', 'linux/386': 'clean' });
+    point(arrange() ?? {});
+    expect(await panel()).toBe('prohibited');
+    expect(await rollback()).toMatchObject({ policy: true, why: expect.stringContaining('could not be established') });
+    m.db.updateGlobalSettings({ security_scan_failure: 'warn' });
+    expect(await panel()).not.toBe('prohibited');
+    expect(await rollback()).toEqual({ rolledBack: true });
+  });
+
+  it('reads the captured files when the daemon cannot list the variants it holds', async () => {
+    listsVariants = false;
+    point();
+    expect(await rollback()).toMatchObject({ policy: true });
+  });
+});
+
+describe('an accepted finding scoped to an image name', () => {
+  const accept = (imagePattern: string) => m.db.createCveSuppression({
+    cve_id: CVE, pkg_name: null, image_pattern: imagePattern, reason: 'accepted', created_by: 'admin',
+    created_at: Date.now(), expires_at: null, replicated_from_control: 0,
+  } as never);
+  /** `ranAs` is what the container was created from; undefined is a point captured before that was recorded. */
+  const point = (ranAs?: string, declaredImageRef = 'web:1') => {
+    local.set(HOLD_WEB, BLOCKED);
+    insertPoint([{
+      ...service('web', [{ ...replica(BLOCKED, HOLD_WEB), ...(ranAs ? { imageRef: ranAs } : {}) }]), declaredImageRef,
+    }]);
+  };
+  const blocked = { policy: true, refused: expect.stringContaining('blocked rollback') };
+
+  it('still allows that image, and the refusal without it names the image', async () => {
+    point('web:1');
+    expect(await rollback()).toMatchObject({ policy: true, refused: expect.stringContaining('web:1') });
+    accept('web:1');
+    expect(await panel()).not.toBe('prohibited');
+    expect(await rollback()).toEqual({ rolledBack: true });
+  });
+
+  it('does not reach an image it was not given for', async () => {
+    point('web:1');
+    accept('web:2');
+    accept('api:*');
+    expect(await rollback()).toMatchObject(blocked);
+  });
+
+  it('does not reach the captured image through a tag the file declared before it was deployed', async () => {
+    point('web:1', 'web:2');
+    accept('web:2');
+    expect(await rollback()).toMatchObject(blocked);
+  });
+
+  it('is not honored while accepted findings do not count for the policy', async () => {
+    point('web:1');
+    accept('web:1');
+    m.db.updateGlobalSettings({ deploy_block_honor_suppressions: '0' });
+    expect(await rollback()).toMatchObject(blocked);
+  });
+
+  it('reaches an older point only when a scan recorded this image under the declared name', async () => {
+    point();
+    accept('web:1');
+    expect(await rollback()).toMatchObject(blocked);
+    local.set('web:1', BLOCKED);
+    await fakeScan('web:1');
+    expect(await rollback()).toEqual({ rolledBack: true });
+  });
+
+  it('is not taken from a name the container only holds as recovery state', async () => {
+    point(HOLD_WEB);
+    accept('*:hold');
+    expect(await rollback()).toMatchObject(blocked);
+  });
+});
+
+describe('a held image that changes while the policy is being checked', () => {
+  const CONTENT = '11111111-1111-4111-8111-111111111111';
+  /** Runs `change` after the gate, then the check the up makes before Compose starts. */
+  async function rollbackWhile(change: () => void) {
+    const started = vi.fn();
+    const revert = vi.mocked(m.store.reconcileInterruptedRestore);
+    const error = await m.recovery.compensateWithCandidateOutcome(GEN, async (_path, _invocation, _overlay, confirm) => {
+      change();
+      revert.mockClear();
+      await confirm?.();
+      started();
+    }).then(() => null, (e: Error) => e);
+    return { error, started, revert };
+  }
+
+  it('refuses before anything starts, puts the files back and keeps the rollback point', async () => {
+    local.set(HOLD_WEB, PASSING);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    const { error, started, revert } = await rollbackWhile(() => { local.set(HOLD_WEB, BLOCKED); });
+    expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect(error?.message).toMatch(/service "web".*Deploy the version you want again\./);
+    expect(started).not.toHaveBeenCalled();
+    expect(restoreFromContext).toHaveBeenCalled();
+    expect(revert).toHaveBeenCalledWith(nodeId, STACK, CONTENT);
+    expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'active', is_current: 1 });
+  });
+
+  it('refuses when the same ID now starts another variant', async () => {
+    const SHARED = id('e');
+    local.set(HOLD_WEB, SHARED);
+    local.set(SHARED, SHARED);
+    variants.set(SHARED, { 'linux/amd64': 'clean' });
+    insertPoint([service('web', [replica(SHARED, HOLD_WEB)])], { content_path: CONTENT });
+    const { error, started } = await rollbackWhile(() => { variants.set(SHARED, { 'linux/386': 'critical', 'linux/amd64': 'clean' }); });
+    expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'pre_mutation' });
+    expect(started).not.toHaveBeenCalled();
+  });
+
+  it('holds the point for recovery when the files cannot be put back', async () => {
+    local.set(HOLD_WEB, PASSING);
+    insertPoint([service('web', [replica(PASSING, HOLD_WEB)])], { content_path: CONTENT });
+    const { error } = await rollbackWhile(() => {
+      local.set(HOLD_WEB, BLOCKED);
+      vi.mocked(m.store.reconcileInterruptedRestore).mockRejectedValue(new Error('disk full'));
+    });
+    expect(error).toMatchObject({ code: 'ROLLBACK_PROHIBITED', failureClass: 'post_mutation' });
+    expect(m.db.getStackUpdateRecoveryGeneration(GEN)).toMatchObject({ status: 'recovery_required' });
+  });
+});
+
 describe.each(['deploy', 'update'] as const)('the automatic rollback after a failed %s', (operation) => {
   /** Start a version that crashes; `up` for the previous version is recorded instead of run. */
-  async function failingOperation(imageId: string) {
+  async function failingOperation(
+    imageId: string,
+    up: typeof m.compose.composeUpWithRecoveryOverride = async () => ({ mutatedByCompose: true }),
+  ) {
     const inner = m.compose as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
     for (const step of [
       'assertSopsOverlayOrRefuse', 'ensureExternalNetworksForDeploy', 'noteComposeVersionSkew',
@@ -298,7 +545,7 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     vi.spyOn(m.docker, 'removeContainers').mockResolvedValue([]);
     vi.spyOn(m.docker, 'classifyLegacyOrphansForUpdate').mockResolvedValue({ status: 'none' });
     vi.spyOn(m.compose as unknown as { assertProjectClaimForUp: () => Promise<void> }, 'assertProjectClaimForUp').mockResolvedValue(undefined);
-    const upPrevious = vi.spyOn(m.compose, 'composeUpWithRecoveryOverride').mockResolvedValue({ mutatedByCompose: true } as never);
+    const upPrevious = vi.spyOn(m.compose, 'composeUpWithRecoveryOverride').mockImplementation(up);
     local.set(HOLD_WEB, imageId);
     vi.spyOn(m.recovery, 'captureCandidate').mockImplementation(async () => insertPoint(
       [service('web', [replica(imageId, HOLD_WEB)])], { status: 'candidate', phase: 'captured', is_current: 0 },
@@ -321,5 +568,18 @@ describe.each(['deploy', 'update'] as const)('the automatic rollback after a fai
     expect(error?.message).toContain('The rollback did not run: Policy "no-criticals" blocked rollback');
     expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
     expect(upPrevious).not.toHaveBeenCalled();
+  });
+
+  it('refuses the previous version when its held image moves before it starts', async () => {
+    const started = vi.fn();
+    const { error } = await failingOperation(PASSING, async (...args) => {
+      local.set(HOLD_WEB, BLOCKED);
+      await args[5]?.();
+      started();
+      return { mutatedByCompose: true };
+    });
+    expect(error?.message).toContain('Deploy the version you want again.');
+    expect(m.rollbackInfo(error)).toEqual({ attempted: true, rolledBack: false });
+    expect(started).not.toHaveBeenCalled();
   });
 });

@@ -8,7 +8,7 @@
  */
 import type { StackUpdateRecoveryGenerationRow } from './DatabaseService';
 import { inspectLocalImage, resolveHeldImageTargets } from './capturedImageTarget';
-import { enforcePolicyForImageRefs } from './PolicyEnforcement';
+import { enforcePolicyForCapturedImages } from './PolicyEnforcement';
 import {
   collectImageIds,
   collectRollbackTags,
@@ -128,16 +128,16 @@ async function checkSecurityPostureBlocked(
 ): Promise<boolean | null> {
   if (!held.ok) return null;
   try {
-    const targets = await resolveHeldImageTargets(row.node_id, held.services);
+    const targets = await resolveHeldImageTargets(row, held.services);
     if (!targets.ok) return targets.reason === 'mismatch' ? true : null;
-    if (targets.refs.length === 0) return false;
-    const gate = await enforcePolicyForImageRefs(row.stack_name, row.node_id, targets.refs, {
+    if (targets.images.length === 0) return false;
+    const gate = await enforcePolicyForCapturedImages(row.stack_name, row.node_id, targets.images, {
       bypass: false,
       actor: 'rollback-eligibility',
       auditMethod: 'GET',
       auditPath: '/api/stacks/rollback-eligibility',
       recordAllowedEvidence: false,
-    }, undefined, true);
+    });
     return !gate.ok;
   } catch (error) {
     console.warn(

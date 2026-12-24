@@ -3754,17 +3754,20 @@ stacksRouter.post('/:stackName/rollback', async (req: Request, res: Response) =>
           // the restore lands it arms its own recovery observation, so ending
           // the gates after it would end that one too and the rollback could
           // never be verified healthy.
-          (overridePath, invocation, overlay) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
+          (overridePath, invocation, overlay, confirmHeldImages) => ComposeService.getInstance(req.nodeId).composeUpWithRecoveryOverride(
             stackName,
             overridePath,
             getTerminalWs(req.get(DEPLOY_SESSION_HEADER)),
             invocation,
             overlay,
-            () => HealthGateService.getInstance().supersedeForContainerOp(
-              req.nodeId,
-              stackName,
-              'the stack was rolled back during the observation',
-            ),
+            async () => {
+              await confirmHeldImages();
+              HealthGateService.getInstance().supersedeForContainerOp(
+                req.nodeId,
+                stackName,
+                'the stack was rolled back during the observation',
+              );
+            },
           ),
           buildPolicyGateOptions(req, { actor: req.user?.username ?? 'system' }),
         );

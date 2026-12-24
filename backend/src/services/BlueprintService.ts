@@ -1828,9 +1828,11 @@ export class BlueprintService {
                             const { StackUpdateRecoveryService } = await import('./StackUpdateRecoveryService');
                             const recovered = await StackUpdateRecoveryService.getInstance().compensateWithCandidate(
                                 recoveryId,
-                                async (overridePath, invocation, overlay) => {
+                                async (overridePath, invocation, overlay, confirmHeldImages) => {
                                     await ComposeService.getInstance(nodeId)
-                                        .composeUpWithRecoveryOverride(stackName, overridePath, undefined, invocation, overlay);
+                                        .composeUpWithRecoveryOverride(
+                                            stackName, overridePath, undefined, invocation, overlay, confirmHeldImages,
+                                        );
                                 },
                             );
                             // The compose file this apply found is not the
