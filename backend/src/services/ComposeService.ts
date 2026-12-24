@@ -1092,6 +1092,7 @@ export class ComposeService {
         + `Nothing was started or replaced; ${claim.remedy ?? 'fix that'}, then try again.`,
       );
     }
+    await DockerController.getInstance(this.nodeId).recordStackComposeFile(stackName);
   }
 
   /**
@@ -1135,6 +1136,26 @@ export class ComposeService {
       );
     }
     return claim.accepted ?? [];
+  }
+
+  /**
+   * The volumes a delete with volumes may remove, read before the take down (see
+   * `DockerController.stackVolumeNames`). Every profile counts, because the take
+   * down reaches only the active ones. A model that cannot be read gives none:
+   * the cleanup then keeps what it cannot show is the stack's.
+   */
+  public async stackVolumeNames(stackName: string): Promise<ReadonlySet<string>> {
+    for (const opts of [{ allProfiles: true }, undefined]) {
+      try {
+        const { rendered } = await this.renderConfig(stackName, opts);
+        if (rendered === null) continue;
+        const model = parseEffectiveModel(JSON.parse(rendered), stackName);
+        return await DockerController.getInstance(this.nodeId).stackVolumeNames(stackName, Object.values(model.volumes));
+      } catch (error) {
+        console.warn('[ComposeService] Could not read the volumes of %s before its delete:', sanitizeForLog(stackName), sanitizeForLog(getErrorMessage(error, 'unknown')));
+      }
+    }
+    return new Set();
   }
 
   /**

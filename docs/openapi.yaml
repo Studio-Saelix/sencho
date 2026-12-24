@@ -3486,16 +3486,25 @@ paths:
           required: false
           schema:
             type: boolean
-          description: When `true`, also removes the stack's compose volumes. Refused with `423` when the stack declares a recovery repository volume.
+          description: When `true`, also removes the volumes the stack's Compose files declare and those its own containers use. Refused with `423` when the stack declares a recovery repository volume.
       responses:
         "200":
           description: Stack deleted.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SuccessMessage"
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                  keptVolumes:
+                    type: array
+                    items:
+                      type: string
+                    description: Present with `pruneVolumes=true` when volumes that carry the stack's Compose project name were kept because nothing shows they are this stack's.
               example:
-                message: Stack deleted successfully
+                success: true
         "403":
           $ref: "#/components/responses/Forbidden"
         "423":
@@ -7324,7 +7333,13 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: One or more snapshot files for the stack could not be decrypted.
+          description: |
+            The restore was refused. `SNAPSHOT_FILE_UNAVAILABLE`: one or more
+            snapshot files for the stack could not be decrypted.
+            `project_claim_conflict`: the snapshot files were restored, but the
+            stack was not redeployed, because its Compose project is claimed by
+            another stack or holds containers that are not known to be this
+            stack's.
           content:
             application/json:
               schema:
@@ -7335,7 +7350,7 @@ paths:
                     type: string
                   code:
                     type: string
-                    enum: [SNAPSHOT_FILE_UNAVAILABLE]
+                    enum: [SNAPSHOT_FILE_UNAVAILABLE, project_claim_conflict]
         "500":
           $ref: "#/components/responses/InternalError"
   /api/scheduled-tasks:

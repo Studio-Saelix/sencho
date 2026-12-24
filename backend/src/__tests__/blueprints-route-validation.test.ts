@@ -173,7 +173,7 @@ describe('POST /api/blueprints/apply-local (node-to-node atomic apply)', () => {
     it('returns 409 project_claim_conflict with the reason when the project-claim guard refuses the deploy', async () => {
         const { BlueprintService } = await import('../services/BlueprintService');
         const { ComposeProjectClaimError } = await import('../services/ComposeService');
-        const message = 'Sencho cannot run this operation on "apply-local-claimed" because the Compose project has a running container from a folder that no longer exists (gone). Nothing was started or replaced; stop or remove that container, then try again.';
+        const message = 'Sencho cannot run this operation on "apply-local-claimed" because the Compose project has a running container from a folder Sencho cannot find (gone). Nothing was started or replaced; stop or remove that container, then try again.';
         const apply = vi.spyOn(BlueprintService.prototype, 'applyLocalUnderLock')
             .mockRejectedValue(new ComposeProjectClaimError(message));
         try {

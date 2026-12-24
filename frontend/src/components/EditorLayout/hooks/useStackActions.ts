@@ -2879,7 +2879,12 @@ export function useStackActions(options: UseStackActionsOptions) {
         }
         throw parseStackActionError(errText, 'Failed to delete stack', response.status);
       }
-      toast.success('Stack deleted successfully!');
+      const { keptVolumes } = await response.json().catch(() => ({})) as { keptVolumes?: string[] };
+      if (keptVolumes?.length) {
+        toast.warning(`Stack deleted. Volumes kept because they may belong to another project: ${keptVolumes.join(', ')}`);
+      } else {
+        toast.success('Stack deleted successfully!');
+      }
       overlayState.closeDeleteDialog();
       const selected = stackListState.selectedFile;
       const nodeId = activeNode?.id;

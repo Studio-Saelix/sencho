@@ -80,7 +80,7 @@ beforeEach(async () => {
   mocks.downStack.mockRejectedValue(new ComposeExpansionRefusal(REFUSAL));
   mocks.listBound.mockResolvedValue([]);
   mocks.pruneManagedOnly.mockResolvedValue(undefined);
-  mocks.pruneVolumesForDeletedStack.mockResolvedValue({ removed: 0, remaining: [] });
+  mocks.pruneVolumesForDeletedStack.mockResolvedValue({ removed: 0, remaining: [], kept: [] });
   vi.spyOn(ComposeService.prototype, 'evaluateDockerEndpoint').mockResolvedValue(null);
   vi.spyOn(ComposeService.prototype, 'runDown').mockImplementation(mocks.runDown);
   vi.spyOn(ComposeService.prototype, 'downStack').mockImplementation(mocks.downStack);
@@ -242,11 +242,13 @@ describe('refused stack: Delete never orphans running containers', () => {
     expect(fs.existsSync(path.join(stackDir('refused'), 'compose.yaml'))).toBe(true);
   });
 
-  it('prunes the volumes of a refused delete once nothing is bound to the stack', async () => {
+  it('passes on the volumes a delete kept when the model could not be read', async () => {
+    mocks.pruneVolumesForDeletedStack.mockResolvedValue({ removed: 0, remaining: [], kept: ['refused_data'] });
     const res = await request(app).delete('/api/stacks/refused?pruneVolumes=true').set('Cookie', authCookie);
 
     expect(res.status).toBe(200);
-    expect(mocks.pruneVolumesForDeletedStack).toHaveBeenCalledWith('refused');
+    expect(res.body).toEqual({ success: true, keptVolumes: ['refused_data'] });
+    expect(mocks.pruneVolumesForDeletedStack).toHaveBeenCalledWith('refused', new Set());
   });
 
   it('returns 409 project_claim_conflict when the teardown project is claimed twice', async () => {

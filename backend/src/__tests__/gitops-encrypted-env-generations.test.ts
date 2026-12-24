@@ -177,7 +177,7 @@ describe('encrypted env stack across three generations', () => {
     CacheService.getInstance().flush();
     const foreign = await DockerController.getInstance(nodeId).upProjectClaim(copy, stack);
     expect(foreign.safe).toBe(false);
-    expect(foreign.reason).toContain('from a folder that no longer exists');
+    expect(foreign.reason).toContain('from a folder Sencho cannot find');
     fs.rmSync(path.join(composeDir, copy), { recursive: true });
   });
 });

@@ -182,7 +182,7 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     writeData(theirs, 'theirs');
     docker('stop', '-t', '1', theirs);
 
-    await expectRefused(stack, /a stopped container \(.+-web-1\) from a folder that no longer exists .* \(container ids: [0-9a-f]{12}\)\. .*check that it does not belong to another project.*data inside the containers and in anonymous volumes is lost/);
+    await expectRefused(stack, /a stopped container \(.+-web-1\) from a folder Sencho cannot find .* \(container ids: [0-9a-f]{12}\)\. .*check that it does not belong to another project.*data inside the containers and in anonymous volumes is lost/);
     expect(only(stack)).toBe(theirs);
     expect(readData(stack)).toBe('theirs');
 
@@ -210,7 +210,7 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
 
     const refused = await call('post', `${after}/deploy`);
     expect(refused.status, JSON.stringify(refused.body)).toBe(409);
-    expect(refused.body.error).toMatch(/a running container \(.+-web-1\) from a folder that no longer exists/);
+    expect(refused.body.error).toMatch(/a running container \(.+-web-1\) from a folder Sencho cannot find/);
     const stopped = await call('post', `${after}/stop`);
     expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
     expect(docker('inspect', '-f', '{{.State.Running}}', old)).toBe('false');
@@ -715,6 +715,82 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     expect(only(stack)).toBe(theirs);
     docker('rm', '-f', theirs);
     await rollback();
+  });
+
+  it('leaves a project alone that lives in a folder inside the stack folder', async () => {
+    const stack = newProject('claimnested');
+    const nested = path.join(composeDir, stack, stack);
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine'));
+    fs.writeFileSync(path.join(nested, 'compose.yaml'), compose('theirs').replace('  web:', '  db:'));
+    docker('compose', '--project-directory', nested, 'up', '-d');
+    const theirs = only(stack);
+    writeData(theirs, 'theirs');
+
+    await expectRefused(stack, /a running container \(.+-db-1\) from another folder/);
+    expect((await call('post', `${stack}/update`)).status).toBe(409);
+    expect((await call('post', `${stack}/down`)).status).toBe(409);
+    docker('stop', '-t', '1', theirs);
+    await expectRefused(stack, /a stopped container \(.+-db-1\) from another folder/);
+    expect((await call('post', `${stack}/down`)).body).not.toHaveProperty('confirmContainers');
+    expect(only(stack)).toBe(theirs);
+    expect(readData(stack)).toBe('theirs');
+  });
+
+  it('keeps a stack\'s containers its own when COMPOSE_FILE moves to another folder in it', async () => {
+    const stack = newProject('claimselect');
+    const stackDir = path.join(composeDir, stack);
+    fs.mkdirSync(stackDir);
+    fs.writeFileSync(path.join(stackDir, 'compose.yaml'), compose('unused'));
+    for (const env of ['dev', 'prod']) {
+      fs.mkdirSync(path.join(stackDir, env));
+      fs.writeFileSync(path.join(stackDir, env, 'compose.yaml'), `name: ${stack}\n${compose(env)}`);
+    }
+    for (const env of ['dev', 'prod', 'dev']) {
+      fs.writeFileSync(path.join(stackDir, '.env'), `COMPOSE_FILE=${env}/compose.yaml\n`);
+      const deployed = await call('post', `${stack}/deploy`);
+      expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+      expect(docker('exec', only(stack), 'printenv', 'VALUE')).toBe(env);
+    }
+    const deleted = await call('delete', `${stack}?pruneVolumes=true`);
+    expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+    expect(ids(stack)).toEqual([]);
+    expect(volumeExists(stack)).toBe(false);
+  });
+
+  it('deletes the volumes of a stack and keeps and names those of a project that is down', async () => {
+    const stack = newProject('claimvolumes');
+    const stackDir = path.join(composeDir, stack);
+    fs.mkdirSync(stackDir);
+    // One service that is gone from the file and one of a profile that is off.
+    const withService = (yaml: string, name: string, extra = '') => yaml.replace(/^volumes:\n/m,
+      `  ${name}:\n    image: ${IMAGE}\n${extra}    init: true\n    command: ["sleep", "600"]\n    volumes: ["${name}:/data"]\nvolumes:\n  ${name}:\n`);
+    const file = path.join(stackDir, 'compose.yaml');
+    fs.writeFileSync(file, withService(withService(compose('mine'), 'gone'), 'batch', '    profiles: ["batch"]\n'));
+    expect((await call('post', `${stack}/deploy`)).status).toBe(200);
+    docker('compose', '--project-directory', stackDir, '--profile', 'batch', 'up', '-d');
+    docker('compose', '--project-directory', stackDir, '--profile', 'batch', 'rm', '--stop', '--force', 'batch');
+    fs.writeFileSync(file, withService(compose('mine'), 'batch', '    profiles: ["batch"]\n'));
+    // Another project with the same name, started after the stack and taken down.
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'elsewhere-'));
+    fs.writeFileSync(path.join(elsewhere, 'compose.yaml'), withService(compose('theirs'), 'extdb').replace('  web:', '  other:'));
+    docker('compose', '--project-directory', elsewhere, '-p', stack, 'up', '-d', '--no-deps', 'extdb');
+    docker('exec', docker('ps', '-q', '--filter', `label=com.docker.compose.project=${stack}`, '--filter', 'label=com.docker.compose.service=extdb'), 'sh', '-c', 'echo theirs > /data/f');
+    docker('compose', '--project-directory', elsewhere, '-p', stack, 'rm', '--stop', '--force', 'extdb');
+    const volumes = () => docker('volume', 'ls', '-q', '--filter', `label=com.docker.compose.project=${stack}`).split('\n').filter(Boolean).sort();
+    try {
+      expect(volumes()).toEqual(['batch', 'data', 'extdb', 'gone'].map((name) => `${stack}_${name}`));
+
+      const deleted = await call('delete', `${stack}?pruneVolumes=true`);
+      expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
+      expect(deleted.body).toEqual({ success: true, keptVolumes: [`${stack}_extdb`] });
+      expect(fs.existsSync(stackDir)).toBe(false);
+      expect(volumes()).toEqual([`${stack}_extdb`]);
+      expect(docker('run', '--rm', '--network', 'none', '-v', `${stack}_extdb:/data`, IMAGE, 'cat', '/data/f')).toBe('theirs');
+    } finally {
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+      for (const name of volumes()) docker('volume', 'rm', '-f', name);
+    }
   });
 
   it('takes a stack through stop, deploy, take down and delete with its own containers', async () => {

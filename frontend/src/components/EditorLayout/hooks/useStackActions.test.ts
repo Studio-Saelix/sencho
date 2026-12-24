@@ -16,7 +16,7 @@ vi.mock('@/lib/api', () => ({
   }),
 }));
 vi.mock('@/components/ui/toast-store', () => ({
-  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), loading: vi.fn(() => 'loading-id'), dismiss: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn(), loading: vi.fn(() => 'loading-id'), dismiss: vi.fn() },
 }));
 
 import { apiFetch } from '@/lib/api';
@@ -4244,6 +4244,28 @@ describe('useStackActions.deleteStack', () => {
     expect(onDeletedOpenStack).toHaveBeenCalledTimes(1);
     expect(overlayState.closeDeleteDialog).toHaveBeenCalled();
     expect(stackListState.refreshStacks).toHaveBeenCalled();
+  });
+
+  it('names the volumes a delete kept, and reports a plain success otherwise', async () => {
+    vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ success: true, keptVolumes: ['web_a', 'web_b'] }), { status: 200 }));
+    const options = { overlay: { deleteTarget: { name: 'web.yml', nodeId: 1 } } };
+    const { result, overlayState } = setup(options);
+    vi.mocked(toast.warning).mockClear();
+    vi.mocked(toast.success).mockClear();
+
+    await act(async () => { await result.current.deleteStack(true); });
+
+    expect(toast.warning).toHaveBeenCalledWith('Stack deleted. Volumes kept because they may belong to another project: web_a, web_b');
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(overlayState.closeDeleteDialog).toHaveBeenCalled();
+
+    vi.mocked(toast.warning).mockClear();
+    vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ success: true }), { status: 200 }));
+    const plain = setup(options);
+    await act(async () => { await plain.result.current.deleteStack(true); });
+
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledWith('Stack deleted successfully!');
   });
 
   it('passes pruneVolumes=true through unconditionally, including on nodes without the capability', async () => {

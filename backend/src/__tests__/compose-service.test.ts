@@ -219,6 +219,7 @@ vi.mock('../services/DockerController', () => ({
       noEnvTeardownProjectIsSafe: mockNoEnvTeardownProjectIsSafe,
       teardownProjectClaim: mockTeardownProjectClaim,
       upProjectClaim: mockUpProjectClaim,
+      recordStackComposeFile: vi.fn(),
       removeConfirmedContainers: mockRemoveConfirmedContainers,
       getLegacyOrphanContainersByStack: mockGetLegacyOrphanContainersByStack,
       classifyLegacyOrphansForUpdate: mockClassifyLegacyOrphansForUpdate,
@@ -1293,7 +1294,7 @@ describe('ComposeService - same-named Compose project', () => {
     mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
     mockUpProjectClaim.mockResolvedValue({
       safe: false,
-      reason: 'the Compose project has a running container from a folder that no longer exists (hand-made-shop)',
+      reason: 'the Compose project has a running container from a folder Sencho cannot find (hand-made-shop)',
     });
 
     await expect(run(ComposeService.getInstance(1))).rejects.toMatchObject({
@@ -1653,13 +1654,13 @@ describe('ComposeService - same-named Compose project', () => {
       mockReadComposeProjectIdentity.mockResolvedValue({ project: 'shop', unknown: false });
       mockUpProjectClaim.mockResolvedValue({
         safe: false,
-        reason: 'the Compose project has a stopped container (shop-web-1) from a folder that no longer exists (old-shop)',
+        reason: 'the Compose project has a stopped container (shop-web-1) from a folder Sencho cannot find (old-shop)',
         remedy: 'check that it does not belong to another project. If it is this stack\'s own, take it down once',
       });
 
       await expect(ComposeService.getInstance(1).updateStack('my-stack', undefined, true)).rejects.toMatchObject({
         code: 'project_claim_conflict',
-        message: 'Sencho cannot run this operation on "my-stack" because the Compose project has a stopped container (shop-web-1) from a folder that no longer exists (old-shop). Nothing was started or replaced; check that it does not belong to another project. If it is this stack\'s own, take it down once, then try again.',
+        message: 'Sencho cannot run this operation on "my-stack" because the Compose project has a stopped container (shop-web-1) from a folder Sencho cannot find (old-shop). Nothing was started or replaced; check that it does not belong to another project. If it is this stack\'s own, take it down once, then try again.',
       });
     });
 

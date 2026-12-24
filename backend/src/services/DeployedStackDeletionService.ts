@@ -81,7 +81,12 @@ export interface DeleteDeployedStackInput {
 }
 
 export type DeleteDeployedStackResult =
-  | { ok: true; status: 'deleted' | 'already_absent' }
+  | {
+      ok: true;
+      status: 'deleted' | 'already_absent';
+      /** Volumes with the project's label left in place: nothing shows they are this stack's. */
+      keptVolumes?: string[];
+    }
   | {
       ok: false;
       code: 'lock_conflict' | 'fs_failed' | 'tombstone_failed' | 'db_failed' | 'name_conflict' | 'source_claimed_by_blueprint' | 'docker_endpoint_protected' | 'recovery_volume_protected' | 'secret_volume_protected' | 'compose_inputs_refused' | 'compose_down_failed' | 'volume_cleanup_failed' | 'project_claim_conflict' | 'data_restore' | 'failed';
@@ -335,11 +340,16 @@ export class DeployedStackDeletionService {
       return { ok: false, code: 'tombstone_failed', error: 'Deletion intent is not prepared' };
     }
 
+    let keptVolumes: string[] = [];
     if (!skipPhysical) {
+      const removeVolumes = intent.prune_volumes_requested === 1 && !stackDirAbsent;
+      const ownVolumes = removeVolumes
+        ? await ComposeService.getInstance(nodeId).stackVolumeNames(stackName)
+        : new Set<string>();
       try {
         if (!stackDirAbsent) {
           await ComposeService.getInstance(nodeId).downStack(stackName, {
-            removeVolumes: intent.prune_volumes_requested === 1,
+            removeVolumes,
           });
         }
       } catch (downErr) {
@@ -421,7 +431,7 @@ export class DeployedStackDeletionService {
       // The folder was already gone, so there is no stack identity to attribute
       // a volume to; the cleanup would guess the folder name and could remove a
       // differently started project's volume.
-      if (intent.prune_volumes_requested === 1 && !stackDirAbsent) {
+      if (removeVolumes) {
         const cleanupCause = (reason: string | undefined, unreadableStack: string | undefined, detail: string | undefined): string => {
           switch (reason) {
             case 'identity-unreadable': return 'its Compose identity could not be read';
@@ -444,7 +454,8 @@ export class DeployedStackDeletionService {
         let unreadableStack: string | undefined;
         let detail: string | undefined;
         try {
-          const cleanup = await DockerController.getInstance(nodeId).pruneVolumesForDeletedStack(stackName);
+          const cleanup = await DockerController.getInstance(nodeId).pruneVolumesForDeletedStack(stackName, ownVolumes);
+          keptVolumes = cleanup.kept;
           remaining = cleanup.remaining;
           reason = cleanup.reason;
           unreadableStack = cleanup.unreadableStack;
@@ -492,7 +503,17 @@ export class DeployedStackDeletionService {
 
     const finalized = await this.finalizeLogicalDeletion(input, intentId);
     if (!finalized.ok) return finalized;
-    return { ok: true, status: skipPhysical ? 'already_absent' : 'deleted' };
+    if (keptVolumes.length > 0) {
+      console.log(
+        '[DeployedStackDeletion] Kept %d volume(s) of the Compose project of %s that nothing shows are its own: %s',
+        keptVolumes.length, sanitizeForLog(stackName), sanitizeForLog(keptVolumes.join(', ')),
+      );
+    }
+    return {
+      ok: true,
+      status: skipPhysical ? 'already_absent' : 'deleted',
+      ...(keptVolumes.length > 0 ? { keptVolumes } : {}),
+    };
   }
 
   /**

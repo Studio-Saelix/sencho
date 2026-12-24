@@ -1718,7 +1718,7 @@ stacksRouter.delete('/:stackName', async (req: Request, res: Response) => {
 
   invalidateNodeCaches(req.nodeId);
   dlog(`[Stacks] Stack deleted: ${sanitizeForLog(stackName)}`);
-  res.json({ success: true });
+  res.json({ success: true, ...(result.keptVolumes ? { keptVolumes: result.keptVolumes } : {}) });
 });
 
 stacksRouter.get('/:stackName/containers', async (req: Request, res: Response) => {

@@ -86,6 +86,7 @@ vi.mock('../services/DatabaseService', () => ({
   DatabaseService: {
     getInstance: () => ({
       hasStackDecryptOverlay: (node: number, stack: string, id: string) => recordedOverlaysRef.current.has(`${node}/${stack}/${id}`),
+      getStackComposeFiles: () => [],
       getGitSource: () => undefined,
       getStackProjectEnvFiles: () => [],
     }),
@@ -5300,9 +5301,9 @@ describe('DockerController - deleted stack volume cleanup', () => {
       remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
     }));
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('healthy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('healthy', new Set(['healthy_old']));
 
-    expect(result).toEqual({ removed: 1, remaining: [] });
+    expect(result).toEqual({ removed: 1, remaining: [], kept: [] });
     expect(removed).toEqual(['healthy_old']);
   });
 
@@ -5329,11 +5330,11 @@ describe('DockerController - deleted stack volume cleanup', () => {
       remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
     }));
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('healthy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('healthy', new Set(['healthy_old']));
 
     expect(result).toEqual({
       removed: 0,
-      remaining: ['healthy_old'],
+      remaining: ['healthy_old'], kept: [],
       reason: 'unreadable-stack',
       unreadableStack: 'badyaml',
     });
@@ -5368,13 +5369,13 @@ describe('DockerController - deleted stack volume cleanup', () => {
       remove: vi.fn().mockImplementation(async () => { removed.push(name); }),
     }));
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('copy', new Set(['shared_data']));
 
     expect(result).toEqual({
       removed: 0,
-      remaining: ['shared_data'],
+      remaining: ['shared_data'], kept: [],
       reason: 'container-outside-stack',
-      detail: `the Compose project has a ${state === 'running' ? 'running' : 'stopped'} container (c1) from a folder that no longer exists (original); ${REMOVED_FOLDER_REMEDY}`,
+      detail: `the Compose project has a ${state === 'running' ? 'running' : 'stopped'} container (c1) from a folder Sencho cannot find (original); ${REMOVED_FOLDER_REMEDY}`,
     });
     expect(removed).toEqual([]);
   });
@@ -5390,9 +5391,9 @@ describe('DockerController - deleted stack volume cleanup', () => {
     });
     mockDocker.listVolumes.mockResolvedValue({ Volumes: [] });
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('empty-env');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('empty-env', new Set(['empty-env_data']));
 
-    expect(result).toEqual({ removed: 0, remaining: [] });
+    expect(result).toEqual({ removed: 0, remaining: [], kept: [] });
   });
 
   it('refuses to remove a volume when the deleted stack project is ambiguous', async () => {
@@ -5410,11 +5411,11 @@ describe('DockerController - deleted stack volume cleanup', () => {
       { Name: 'shop_data', Labels: { 'com.docker.compose.project': 'shop' } },
     ] });
 
-    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop-a');
+    const result = await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop-a', new Set(['shop_data']));
 
     expect(result).toEqual({
       removed: 0,
-      remaining: ['shop_data'],
+      remaining: ['shop_data'], kept: [],
       reason: 'ambiguous-project',
     });
   });
@@ -5886,7 +5887,7 @@ describe('DockerController - teardown project claim', () => {
     const controller = DockerController.getInstance(1);
     const refusal = {
       safe: false,
-      reason: 'the Compose project has a stopped container (c1) from a folder that no longer exists (shop)',
+      reason: 'the Compose project has a stopped container (c1) from a folder Sencho cannot find (shop)',
       remedy: REMOVED_FOLDER_REMEDY,
       containerIds: ['c1'],
     };
@@ -5944,7 +5945,7 @@ describe('DockerController - teardown project claim', () => {
     });
 
     it.each([
-      ['runs', from('live', { State: 'running' }), 'a running container (live) from a folder that no longer exists (shop)'],
+      ['runs', from('live', { State: 'running' }), 'a running container (live) from a folder Sencho cannot find (shop)'],
       ['has a folder on disk', from('live', { dir: '/srv/live' }), 'a stopped container (live) from another folder (/srv/live)'],
     ])('does not offer a confirmation while one of them %s, and names that one', async (_label, blocker, reason) => {
       mockDocker.listContainers.mockResolvedValue([from('old'), blocker]);
@@ -5996,7 +5997,7 @@ describe('DockerController - teardown project claim', () => {
       ['no folder', {}, 'that records no Compose folder'],
       ['no folder and a config file of this stack', { [CONFIG_FILES]: `${own}/compose.yaml` }, 'that records no Compose folder'],
       ['this stack\'s folder and another stack\'s config file', { [WORKING_DIR]: own, [CONFIG_FILES]: '/test/compose/other/compose.yaml' }, 'whose Compose labels name the folders of more than one stack'],
-      ['an unknown folder and the config files of two stacks', { [WORKING_DIR]: '/srv/gone', [CONFIG_FILES]: `${own}/compose.yaml,/test/compose/other/compose.yaml` }, 'from a folder that no longer exists (gone)'],
+      ['an unknown folder and the config files of two stacks', { [WORKING_DIR]: '/srv/gone', [CONFIG_FILES]: `${own}/compose.yaml,/test/compose/other/compose.yaml` }, 'from a folder Sencho cannot find (gone)'],
     ] as Array<[string, Record<string, string>, string]>)('%s', (_label, labels, reason) => {
       it.each(['running', 'exited'])('is refused by every action while %s', async (state) => {
         mockDocker.listContainers.mockResolvedValue([odd('odd', state, labels)]);
@@ -6175,7 +6176,7 @@ describe('DockerController - teardown project claim', () => {
 
     expect(result).toEqual({
       safe: false,
-      reason: 'the Compose project has a running container (c1) from a folder that no longer exists (original)',
+      reason: 'the Compose project has a running container (c1) from a folder Sencho cannot find (original)',
       remedy: REMOVED_FOLDER_REMEDY,
       containerIds: ['c1'],
     });
@@ -6206,7 +6207,7 @@ describe('DockerController - teardown project claim', () => {
 
     expect(result).toEqual({
       safe: false,
-      reason: 'the Compose project has a running container (c1) from a folder that no longer exists (original)',
+      reason: 'the Compose project has a running container (c1) from a folder Sencho cannot find (original)',
       remedy: REMOVED_FOLDER_REMEDY,
       containerIds: ['c1'],
     });
@@ -6520,7 +6521,7 @@ describe('DockerController - up project claim', () => {
 
     expect(result).toEqual({
       safe: false,
-      reason: 'the Compose project has a running container (c1) from a folder that no longer exists (hand-made-shop)',
+      reason: 'the Compose project has a running container (c1) from a folder Sencho cannot find (hand-made-shop)',
       remedy: REMOVED_FOLDER_REMEDY,
       containerIds: ['c1'],
     });
@@ -6546,7 +6547,7 @@ describe('DockerController - up project claim', () => {
 
     expect(result).toEqual({
       safe: false,
-      reason: `the Compose project has a ${shown} container (c1) from a folder that no longer exists (hand-made-shop)`,
+      reason: `the Compose project has a ${shown} container (c1) from a folder Sencho cannot find (hand-made-shop)`,
       remedy: REMOVED_FOLDER_REMEDY,
       containerIds: ['c1'],
     });
@@ -6792,7 +6793,7 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
 
     const refusal = {
       safe: false,
-      reason: `the Compose project has a running container (shop-web-1) from a folder that no longer exists (${path.basename(path.resolve(dir))})`,
+      reason: `the Compose project has a running container (shop-web-1) from a folder Sencho cannot find (${path.basename(path.resolve(dir))})`,
       remedy: REMOVED_FOLDER_REMEDY,
       containerIds: ['c1'],
     };
@@ -6861,9 +6862,9 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
       mockDocker.listContainers.mockResolvedValue([runningFrom(overlay('1', 'shop', UNRECORDED))]);
       mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'shop_data', Labels: { 'com.docker.compose.project': 'shop' } }] });
 
-      expect(await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop')).toEqual({
+      expect(await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop', new Set(['shop_data']))).toEqual({
         removed: 0,
-        remaining: ['shop_data'],
+        remaining: ['shop_data'], kept: [],
         reason: 'container-outside-stack',
         detail: `${refusal.reason}; ${refusal.remedy}`,
       });
@@ -6901,7 +6902,7 @@ describe('DockerController - project claim of a stack deployed from its decrypt 
       mockDocker.listContainers.mockResolvedValue([rolledBackFrom(overlay('1', 'shop', UNRECORDED))]);
       mockDocker.listVolumes.mockResolvedValue({ Volumes: [{ Name: 'shop_data', Labels: { 'com.docker.compose.project': 'shop' } }] });
 
-      expect(await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop'))
+      expect(await DockerController.getInstance(1).pruneVolumesForDeletedStack('shop', new Set(['shop_data'])))
         .toMatchObject({ removed: 0, remaining: ['shop_data'], reason: 'container-outside-stack' });
     });
 
