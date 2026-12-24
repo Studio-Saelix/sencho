@@ -56,6 +56,7 @@ const {
   mockRecordRegistryDeliveryEvent,
   mockPreparedSourceFinalize,
   mockAssertComposeInputs,
+  mockComposeFileVariable,
   MockComposeExpansionRefusal,
 } = vi.hoisted(() => {
   const mockCleanupDockerAuthTempDir = vi.fn();
@@ -66,6 +67,7 @@ const {
     }
   }
   return {
+  mockComposeFileVariable: vi.fn<(opts: unknown) => Promise<{ files: string; separator: string } | null>>().mockResolvedValue(null),
   mockAssertComposeInputs: vi.fn<(opts: unknown) => Promise<void>>().mockResolvedValue(undefined),
   MockComposeExpansionRefusal,
   mockSpawn: vi.fn(),
@@ -304,6 +306,7 @@ vi.mock('../services/recoveryHeldImages', () => ({
 // refuses.
 vi.mock('../helpers/composeExpansionGuard', () => ({
   assertComposeInputsWithinExpansionLimits: mockAssertComposeInputs,
+  composeFileVariable: mockComposeFileVariable,
   ComposeExpansionRefusal: MockComposeExpansionRefusal,
 }));
 
@@ -446,6 +449,7 @@ beforeEach(() => {
   mockTeardownProjectClaim.mockResolvedValue({ safe: true });
   mockLoadStackBuildServices.mockResolvedValue([]);
   mockAssertComposeInputs.mockResolvedValue(undefined);
+  mockComposeFileVariable.mockResolvedValue(null);
   mockResolveMissingExternalNetworks.mockResolvedValue({
     status: 'ok',
     autoCreateEnabled: false,
@@ -1793,12 +1797,11 @@ describe('ComposeService - same-named Compose project', () => {
     const marker = () => /"name":"(sencho-image-step-[^"]+)"/.exec(String(mockPromisesWriteFile.mock.calls.at(-1)?.[1]))?.[1] ?? '';
 
     /** Compose as it answers here: `step` is what the image step prints and how it exits. */
-    function compose({ step, environment = '' }: { step?: () => [string, number]; environment?: string } = {}): void {
+    function compose({ step }: { step?: () => [string, number] } = {}): void {
       mockSpawn.mockImplementation((_command: string, args: string[]) => {
         const proc = createMockProcess();
-        const [output, code] = args.includes('--environment') ? [environment, 0]
-          : isStep(args) ? (step ?? (() => [` Image nginx:1 Pulled \nexternal volume "${marker()}" not found\n`, 1] as [string, number]))()
-            : ['', 0];
+        const [output, code] = isStep(args) ? (step ?? (() => [` Image nginx:1 Pulled \nexternal volume "${marker()}" not found\n`, 1] as [string, number]))()
+          : ['', 0];
         void Promise.resolve().then(() => {
           if (output) proc.stdout.emit('data', Buffer.from(output));
           proc.emit('close', code);
@@ -1867,11 +1870,13 @@ describe('ComposeService - same-named Compose project', () => {
     });
 
     it.each([
-      ['COMPOSE_FILE=../shared/a.yaml:compose.yaml\n', '../shared/a.yaml:compose.yaml:', ':'],
-      ['A=1\nCOMPOSE_FILE=a.yaml;b.yaml\nCOMPOSE_PATH_SEPARATOR=;\n', 'a.yaml;b.yaml;', ';'],
-    ])('adds its file to the ones COMPOSE_FILE selects: %j', async (environment, files, separator) => {
-      compose({ environment });
+      ['../shared/a.yaml:compose.yaml', ':'],
+      ['a.yaml;b.yaml', ';'],
+    ])('adds its file to the ones COMPOSE_FILE selects: %s', async (selected, separator) => {
+      mockComposeFileVariable.mockResolvedValue({ files: selected, separator });
       await deploy();
+      expect(mockComposeFileVariable).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/test/compose/my-stack', invocation: ['compose'] }));
+      const files = `${selected}${separator}`;
       const [, args, { env }] = stepCall();
       expect(args).toEqual(['compose', 'up', '--no-start', '--no-recreate']);
       expect(env.COMPOSE_FILE.startsWith(files)).toBe(true);
@@ -1881,15 +1886,9 @@ describe('ComposeService - same-named Compose project', () => {
       expect(up[2].env.COMPOSE_FILE).toBeUndefined();
     });
 
-    it('starts nothing when Compose cannot read which files the stack selects', async () => {
-      mockSpawn.mockImplementation(() => {
-        const proc = createMockProcess();
-        void Promise.resolve().then(() => { proc.stderr.emit('data', Buffer.from('yaml: line 2')); proc.emit('close', 15); });
-        return proc;
-      });
-      const ws = createMockWs();
-      await expect(deploy(ws)).rejects.toThrow('yaml: line 2');
-      expect(ws.send).toHaveBeenCalledWith('yaml: line 2\n');
+    it('starts nothing when the files the stack selects cannot be read', async () => {
+      mockComposeFileVariable.mockRejectedValue(new MockComposeExpansionRefusal('Env file ".env" was refused.'));
+      await expect(deploy()).rejects.toThrow('Env file ".env" was refused.');
       expect(commands().filter((line) => line.includes(' up '))).toEqual([]);
     });
 

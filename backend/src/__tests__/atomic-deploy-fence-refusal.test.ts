@@ -220,7 +220,11 @@ function harness(over: { fenceAtCapture?: boolean } = {}) {
 describe('an atomic deploy refused before Compose is handed its up leaves the previous rollback point current', () => {
   it('refuses at the up admission after the verification pull, and abandons the candidate it captured', async () => {
     const { svc, removed, compensate, begin } = harness();
-    const execute = vi.spyOn(svc as unknown as { execute: () => Promise<void> }, 'execute').mockResolvedValue(undefined);
+    const inner = svc as unknown as { execute: (...a: unknown[]) => Promise<void> };
+    const realExecute = inner.execute.bind(svc);
+    // Only the pull is stubbed: the run that prepares the images asks for its own admission.
+    const execute = vi.spyOn(inner, 'execute')
+      .mockImplementation(async (...args: unknown[]) => ((args[1] as string[]).includes('pull') ? undefined : realExecute(...args)));
     const error = await refusal(svc.deployStack(STACK, undefined, true, undefined, {
       pullServices: ['web'],
       pullRefs: [],
@@ -232,7 +236,8 @@ describe('an atomic deploy refused before Compose is handed its up leaves the pr
     expect(compensate).not.toHaveBeenCalled();
     expect(removed).not.toHaveBeenCalled();
     expect(begin).not.toHaveBeenCalled();
-    expect(execute).toHaveBeenCalledTimes(1);
+    expect(realUps(execute)).toEqual([]);
+    expect(composeMutations()).toEqual([]);
     expect(m.fsWorkInFlightCountForTests()).toBe(0);
   });
 

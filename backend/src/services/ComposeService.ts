@@ -45,6 +45,7 @@ import {
 } from '../utils/authoredComposeArgs';
 import {
   assertComposeInputsWithinExpansionLimits,
+  composeFileVariable,
   ComposeExpansionRefusal,
 } from '../helpers/composeExpansionGuard';
 import type { RollbackInvocationRecord } from '../types/rollbackGeneration';
@@ -272,7 +273,6 @@ export function getComposeCommandTimeoutMs(): number {
 // by default because a working pull can be briefly silent while a large layer
 // extracts; operators on slow links or heavy local builds can raise it.
 const DEFAULT_COMPOSE_STALL_TIMEOUT_MS = 10 * 60 * 1000;
-const COMPOSE_ENVIRONMENT_TIMEOUT_MS = 20_000;
 
 /** An empty env input: naming it replaces Compose's discovery of the default `.env`. */
 const EMPTY_ENV_FILE = '/dev/null';
@@ -995,7 +995,10 @@ export class ComposeService {
     try {
       const file = path.join(dir, 'image-step.json');
       await fs.promises.writeFile(file, imageStepOverride(marker), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      const selected = prefix.includes('-f') ? null : await this.selectedComposeFiles(prefix, stackDir, ws, env);
+      // A `-f` list cannot stand in for COMPOSE_FILE: Compose then leaves out the
+      // `.env` of the stack when the first file is elsewhere.
+      const selected = prefix.includes('-f') ? null
+        : await composeFileVariable({ cwd: stackDir, invocation: prefix, env: (name) => env[name] });
       if (!selected) {
         await this.ensureExplicitComposeFiles(stackName, prefix, true);
         prefix.push('-f', file);
@@ -1011,32 +1014,6 @@ export class ComposeService {
       await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
     return [...(pullFlags.length > 0 ? [] : ['--pull', 'never']), '--no-build'];
-  }
-
-  /**
-   * The files COMPOSE_FILE selects for a command without `-f`, as Compose reads
-   * it, or null when it is not set. A `-f` list cannot stand in for it: Compose
-   * then leaves out the `.env` of the stack when the first file is elsewhere.
-   */
-  private async selectedComposeFiles(
-    prefix: readonly string[],
-    stackDir: string,
-    ws: WebSocket | undefined,
-    env: Record<string, string | undefined>,
-  ): Promise<{ files: string; separator: string } | null> {
-    let environment: string;
-    try {
-      environment = await this.captureCompose([...prefix.slice(1), 'config', '--environment'], stackDir, COMPOSE_ENVIRONMENT_TIMEOUT_MS, env);
-    } catch (error) {
-      if (isDataRestoreFenceError(error)) throw error;
-      const message = decryptedComposeOutputWithheld()
-        ? WITHHELD_DECRYPTED_COMPOSE_OUTPUT
-        : redactSensitiveText(getErrorMessage(error, 'docker compose config failed'));
-      if (ws?.readyState === WebSocket.OPEN) ws.send(`${message}\n`);
-      throw new Error(message);
-    }
-    const files = /^COMPOSE_FILE=(.+)$/m.exec(environment)?.[1];
-    return files ? { files, separator: /^COMPOSE_PATH_SEPARATOR=(.+)$/m.exec(environment)?.[1] ?? path.delimiter } : null;
   }
 
   /** Whether a project name can be repeated: the stack's own name or the one the live files give. */
@@ -4836,19 +4813,14 @@ export class ComposeService {
     );
   }
 
-  private async captureCompose(
-    args: string[],
-    cwd: string,
-    timeoutMs?: number,
-    env: Record<string, string | undefined> = process.env,
-  ): Promise<string> {
+  private async captureCompose(args: string[], cwd: string, timeoutMs?: number): Promise<string> {
     const admission = await prepareComposeAdmission({ cwd, args: ['compose', ...args] });
     return new Promise((resolve, reject) => {
       const child = spawnUnderLease(admission, () => spawn('docker', ['compose', ...args], {
         cwd,
         env: {
-          ...env,
-          PATH: env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+          ...process.env,
+          PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         },
       }));
       let stdout = '';

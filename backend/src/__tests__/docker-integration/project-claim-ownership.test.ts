@@ -607,11 +607,21 @@ describe.skipIf(!dockerAvailable())('ownership of a shared Compose project', () 
     docker('image', 'rm', '-f', `${stack}-base`, `${stack}-app`);
   });
 
+  it('deploys a stack with a line that starts with COMPOSE_FILE= inside another variable', async () => {
+    const stack = newProject('claimnote');
+    fs.mkdirSync(path.join(composeDir, stack));
+    fs.writeFileSync(path.join(composeDir, stack, 'compose.yaml'), compose('mine'));
+    fs.writeFileSync(path.join(composeDir, stack, '.env'), 'NOTE="first\nCOMPOSE_FILE=nope.yaml\nlast"\n');
+    const deployed = await call('post', `${stack}/deploy`);
+    expect(deployed.status, JSON.stringify(deployed.body)).toBe(200);
+    docker('rm', '-f', only(stack));
+  });
+
   it('builds what the files COMPOSE_FILE selects ask for', async () => {
     const stack = newProject('claimselect');
     const dir = path.join(composeDir, stack);
     fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
-    fs.writeFileSync(path.join(dir, '.env'), `COMPOSE_FILE=sub/base.yaml:compose.yaml\nCOMPOSE_PROJECT_NAME=${stack}\nWHICH=stack\n`);
+    fs.writeFileSync(path.join(dir, '.env'), `COMPOSE_FILE=sub/base.yaml:compose.yaml\nCOMPOSE_PROJECT_NAME=${stack}\nWHICH=stack\nNOTE="first\nCOMPOSE_FILE=nope.yaml\nlast"\n`);
     fs.writeFileSync(path.join(dir, 'sub', '.env'), 'WHICH=sub\n');
     fs.writeFileSync(path.join(dir, 'sub', 'base.yaml'), compose('mine'));
     fs.writeFileSync(path.join(dir, 'compose.yaml'), [

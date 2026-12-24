@@ -248,8 +248,7 @@ describe('ComposeService secret volume guard', () => {
   let listVolumes: ReturnType<typeof vi.fn>;
   let listContainers: ReturnType<typeof vi.fn>;
 
-  /** The renders; `config --environment` only reads the variables. */
-  const configSpawns = () => dockerSpawns.filter((args) => args.includes('config') && !args.includes('--environment'));
+  const configSpawns = () => dockerSpawns.filter((args) => args.includes('config'));
   const mutations = () => dockerSpawns.filter((args) => !args.includes('config'));
   /** Events before the first Compose mutation, or all of them when none ran. */
   const beforeMutation = () => {
@@ -330,7 +329,7 @@ describe('ComposeService secret volume guard', () => {
     h.fakeDocker = (args) => {
       dockerSpawns.push(args);
       if (args.includes('config')) {
-        events.push(args.includes('--environment') ? 'environment' : 'config');
+        events.push('config');
         const rendered = renderFor(args);
         return makeRenderProc(rendered === null ? '' : JSON.stringify(rendered), rendered === null ? 1 : 0);
       }

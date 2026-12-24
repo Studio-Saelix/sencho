@@ -315,7 +315,10 @@ describe('a Compose process is admitted by the files it opens, and held until it
 
     it('refuses a verified deploy whose up became fenced during the verification pull: no orphan removed, no up, no GitOps record', async () => {
       const svc = ComposeService.getInstance(NODE);
+      const realExecute = (svc as unknown as { execute: (...a: unknown[]) => Promise<void> }).execute.bind(svc);
       const { execute } = stubPreliminaries(svc);
+      // Only the pull is stubbed: the run that prepares the images asks for its own admission.
+      execute.mockImplementation(async (...args: unknown[]) => ((args[1] as string[]).includes('pull') ? undefined : realExecute(...args)));
       const begin = vi.spyOn(svc as unknown as { beginGitOpsDeploy: () => null }, 'beginGitOpsDeploy');
       const orphans = vi.spyOn(DockerController.prototype, 'getLegacyOrphanContainersByStack').mockResolvedValue([{ Id: 'old' }]);
       const removed = vi.spyOn(DockerController.prototype, 'removeContainers').mockResolvedValue([]);
@@ -326,8 +329,10 @@ describe('a Compose process is admitted by the files it opens, and held until it
         verifyPulled: async () => { holdFence(); },
       }));
       expect(isDataRestoreFenceError(error), String(error)).toBe(true);
-      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledTimes(2);
       expect(execute.mock.calls[0][1]).toEqual(expect.arrayContaining(['pull', 'web']));
+      expect(execute.mock.calls[1][1]).toEqual(expect.arrayContaining(['up', '--no-start']));
+      expect(spawned).toHaveLength(0);
       expect(orphans).not.toHaveBeenCalled();
       expect(removed).not.toHaveBeenCalled();
       expect(begin).not.toHaveBeenCalled();
